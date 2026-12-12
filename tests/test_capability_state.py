@@ -35,6 +35,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
 
 from ._inline_snapshot import snapshot
+from ._timeouts import READINESS_WAIT_TIMEOUT
 
 
 def _tool_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
@@ -322,4 +323,179 @@ def test_state_is_not_configuration() -> None:
     assert CallCounter.counts.scope == 'run'
     assert 'counts' not in {f.name for f in fields(CallCounter)}
     assert 'counts' not in inspect.signature(CallCounter).parameters
-    assert repr(Tally.activation_counts) == "CapabilityState(Tally.activation_counts, scope='activation')"
+    assert (
+        repr(Tally.activation_counts)
+        == "CapabilityState(Tally.activation_counts, scope='activation', durable='refuse')"
+    )
+
+
+@dataclass
+class Notebook(AbstractCapability[Any]):
+    """Tools write in `pages` and `margins`, which each tool call changes on its own copy; a hook reports them."""
+
+    reports: list[tuple[list[str], list[str], int]] = field(default_factory=list[tuple[list[str], list[str], int]])
+
+    @dataclass
+    class Lines:
+        lines: list[str] = field(default_factory=list[str])
+
+    pages: ClassVar[CapabilityState[Lines]] = CapabilityState(Lines, durable='snapshot')
+    margins: ClassVar[CapabilityState[Lines]] = CapabilityState(Lines, durable='snapshot')
+    shared: ClassVar[CapabilityState[Lines]] = CapabilityState(Lines)
+
+    async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        self.reports.append((self.pages(ctx).lines, self.margins(ctx).lines, len(self.shared(ctx).lines)))
+        return result
+
+
+def _in_parallel(*tool_names: str):
+    """Calls every tool in one response, then answers."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(name, {}) for name in tool_names])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return model_fn
+
+
+class _AllStarted:
+    """Lets each of `parties` tool calls through once all of them have started, so they overlap."""
+
+    def __init__(self, parties: int) -> None:
+        self._waiting = parties
+        self._released = anyio.Event()
+
+    async def wait(self) -> None:
+        self._waiting -= 1
+        if not self._waiting:
+            self._released.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await self._released.wait()
+
+
+async def test_a_tool_call_changes_snapshot_state_on_its_own_copy() -> None:
+    notebook = Notebook()
+    seen_by_hook: list[list[str]] = []
+    agent = Agent(FunctionModel(_calls('write', 2)), capabilities=[notebook])
+
+    @agent.tool
+    async def write(ctx: RunContext[Any]) -> str:
+        page = notebook.pages(ctx)
+        page.lines.append(f'line {len(page.lines)}')
+        # The run's value doesn't change until the call finishes.
+        seen_by_hook.append(list(notebook.pages(ctx).lines))
+        return 'written'
+
+    await agent.run('write')
+
+    # Each call started from the value the previous one wrote back.
+    assert seen_by_hook == [['line 0'], ['line 0', 'line 1']]
+    assert notebook.reports == [(['line 0', 'line 1'], [], 0)]
+
+
+async def test_parallel_tool_calls_changing_the_same_snapshot_state_raise() -> None:
+    notebook = Notebook()
+    agent = Agent(FunctionModel(_in_parallel('first', 'second')), capabilities=[notebook])
+    all_started = _AllStarted(2)
+
+    @agent.tool
+    async def first(ctx: RunContext[Any]) -> str:
+        notebook.pages(ctx).lines.append('first')
+        await all_started.wait()
+        return 'first'
+
+    @agent.tool
+    async def second(ctx: RunContext[Any]) -> str:
+        notebook.pages(ctx).lines.append('second')
+        await all_started.wait()
+        return 'second'
+
+    with pytest.raises(
+        UserError, match=r'^`Notebook\.pages` was changed by a tool call or durable unit, and while it ran'
+    ):
+        await agent.run('write')
+
+
+async def test_parallel_tool_calls_changing_different_states_or_only_reading_dont_conflict() -> None:
+    notebook = Notebook()
+    read: list[list[str]] = []
+    agent = Agent(FunctionModel(_in_parallel('page', 'margin', 'look', 'tally', 'tally')), capabilities=[notebook])
+    all_started = _AllStarted(5)
+
+    @agent.tool
+    async def page(ctx: RunContext[Any]) -> str:
+        notebook.pages(ctx).lines.append('page')
+        await all_started.wait()
+        return 'page'
+
+    @agent.tool
+    async def margin(ctx: RunContext[Any]) -> str:
+        notebook.margins(ctx).lines.append('margin')
+        await all_started.wait()
+        return 'margin'
+
+    @agent.tool
+    async def look(ctx: RunContext[Any]) -> str:
+        await all_started.wait()
+        read.append(list(notebook.pages(ctx).lines))
+        return 'look'
+
+    @agent.tool
+    async def tally(ctx: RunContext[Any]) -> str:
+        # `durable='refuse'` state isn't copied: parallel calls change the run's value, as before.
+        notebook.shared(ctx).lines.append('tally')
+        await all_started.wait()
+        return 'tally'
+
+    await agent.run('write')
+
+    # The reading call started before the writing one finished, so it read the value from before.
+    assert read == [[]]
+    assert notebook.reports == [(['page'], ['margin'], 2)]
+
+
+def test_snapshot_state_needs_a_value_pydantic_can_serialize() -> None:
+    class Opaque:
+        pass
+
+    def annotated() -> list[int]:
+        return []
+
+    assert CapabilityState(annotated, durable='snapshot').durable == 'snapshot'
+    with pytest.raises(UserError) as exc_info:
+        CapabilityState(lambda: 0, durable='snapshot')
+    assert str(exc_info.value) == snapshot(
+        "`CapabilityState(..., durable='snapshot')` needs a factory that's a class, or a function with a return annotation Python can resolve, so the value can be serialized."
+    )
+    with pytest.raises(
+        UserError, match=r"^`CapabilityState\(\.\.\., durable='snapshot'\)` needs a value Pydantic can serialize"
+    ):
+        CapabilityState(Opaque, durable='snapshot')
+    # `durable='refuse'` state is never serialized, so it can hold anything.
+    assert CapabilityState(Opaque).durable == 'refuse'
+
+
+async def test_snapshot_state_of_two_capabilities_of_one_class_needs_distinct_ids() -> None:
+    def build(*notebooks: Notebook) -> Agent[None, str]:
+        agent = Agent(FunctionModel(_calls('write', 1)), capabilities=list(notebooks))
+
+        @agent.tool
+        async def write(ctx: RunContext[Any]) -> str:
+            for notebook in notebooks:
+                notebook.pages(ctx).lines.append(notebook.id or '')
+            return 'written'
+
+        return agent
+
+    # Without `id`s, the copies of their states can't be told apart.
+    with pytest.raises(UserError) as exc_info:
+        await build(Notebook(), Notebook()).run('write')
+    assert str(exc_info.value) == snapshot(
+        "More than one `Notebook` in this run holds `Notebook.pages` with `durable='snapshot'`, which a tool call or durable unit finds by the capability's `id`: construct each with a distinct `id`, such as `Notebook(id='...')`."
+    )
+
+    first, second = Notebook(id='first'), Notebook(id='second')
+    await build(first, second).run('write')
+    assert first.reports == [(['first'], [], 0)]
+    assert second.reports == [(['second'], [], 0)]

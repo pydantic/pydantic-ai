@@ -66,6 +66,8 @@ class ToolBudgets(AbstractCapability[AgentDepsT]):
     legitimately repeats its call.
     """
 
+    # Only `wrap_tool_execute` reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `durable='refuse'` keeps it out of every durable unit's payload.
     _spent: ClassVar[CapabilityState[_Spent]] = CapabilityState(_Spent)
 
     def __post_init__(self) -> None:

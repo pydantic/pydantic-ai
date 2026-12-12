@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -1547,13 +1547,17 @@ class ToolManager(Generic[AgentDepsT]):
 
         name = validated.call.tool_name
 
+        run_state = validated.ctx._run_state  # pyright: ignore[reportPrivateUsage]
         try:
-            tool_result = await self.toolset.call_tool(
-                name,
-                validated.validated_args,
-                validated.ctx,
-                validated.tool,
-            )
+            # The call works on its own copies of `durable='snapshot'` capability state, as it would inside a durable
+            # unit, and writes back what it changed when it finishes.
+            with run_state.tool_call_scope() if run_state is not None else nullcontext():
+                tool_result = await self.toolset.call_tool(
+                    name,
+                    validated.validated_args,
+                    validated.ctx,
+                    validated.tool,
+                )
         except ToolFailed as e:
             if not wrap_validation_errors:
                 raise

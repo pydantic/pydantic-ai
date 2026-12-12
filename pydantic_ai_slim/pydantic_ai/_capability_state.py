@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from functools import partial
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, overload
+from collections.abc import Callable, Generator, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import cache, partial
+from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, get_origin, get_type_hints, overload
 
+from pydantic import PydanticSchemaGenerationError, PydanticUndefinedAnnotation, TypeAdapter
 from typing_extensions import TypeVar
 
 from ._utils import own_annotations
@@ -15,7 +19,7 @@ if TYPE_CHECKING:
     from .capabilities.abstract import AbstractCapability
     from .tools import RunContext
 
-__all__ = ('CapabilityState', 'CapabilityStateScope', 'CapabilityStateStore')
+__all__ = ('CapabilityState', 'CapabilityStateDurability', 'CapabilityStateScope', 'CapabilityStateStore')
 
 StateT = TypeVar('StateT')
 
@@ -26,6 +30,25 @@ CapabilityStateScope: TypeAlias = Literal['run', 'activation']
 - `'activation'`: until the capability is deactivated, after its
   [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] returns. Activating it again starts
   from a fresh value.
+"""
+
+CapabilityStateDurability: TypeAlias = Literal['refuse', 'snapshot']
+"""What a tool call, and code inside a durable unit, gets of a capability's
+[`CapabilityState`][pydantic_ai.capabilities.CapabilityState].
+
+Capability hooks run in the run's own code, which under durable execution is the durable container (a Temporal
+workflow, a DBOS workflow, a Prefect flow), and always read and change the run's value. Every engine rebuilds that
+value on recovery by running the container's code again, so state that only hooks touch works the same in either
+mode. The mode decides what code inside a durable unit, such as a tool, gets:
+
+- `'refuse'`: reading the state inside a durable unit raises a [`UserError`][pydantic_ai.exceptions.UserError],
+  because a change made there would be lost when the engine replays the unit's recorded result. Outside durable
+  execution, a tool reads and changes the run's value.
+- `'snapshot'`: each tool call, durable or not, works on its own copy of the value, taken when the call starts, and
+  what it changes is written back when the call returns or raises. Under durable execution the copy crosses into
+  the durable unit and the change comes back in the unit's recorded result, so a replay or recovery writes back the
+  same change. The value must be serializable by Pydantic. Two calls running at the same time that change the same
+  state raise: see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState].
 """
 
 
@@ -54,8 +77,20 @@ class CapabilityState(Generic[StateT]):
             return result
     ```
 
-    The value can't be read inside a durable unit, such as a Temporal activity, DBOS step or Prefect task: read it
-    in a capability hook, which runs in the workflow, and pass what the unit needs as an argument.
+    State that only capability hooks read and change works under every durable execution engine as it is, because
+    the hooks run in the durable container, which the engine replays. For state a tool reads or changes, pass
+    `durable='snapshot'`: each tool call then works on its own copy, which under durable execution crosses into the
+    durable unit and comes back in its recorded result. With the default, `durable='refuse'`, reading the state
+    inside a durable unit raises instead.
+
+    With `durable='snapshot'`, a change conflicts when a tool call or durable unit changes a state that something
+    else changed after the call started: another call running at the same time, or a hook. The call started from
+    the value before that other change, so writing its value back would lose the other change, and with parallel
+    calls which change was kept would depend on which call finished last. So the call raises a
+    [`UserError`][pydantic_ai.exceptions.UserError] when it finishes instead. Calls that only read the state, that
+    change different states, or that run one after the other never conflict. A change is any difference in the
+    serialized value, so parallel calls that change two different fields of one value conflict too: give values that
+    change independently their own `CapabilityState`, or make the tool `sequential`.
     """
 
     factory: Callable[[], StateT]
@@ -64,18 +99,38 @@ class CapabilityState(Generic[StateT]):
     scope: CapabilityStateScope
     """How long the value lasts. See [`CapabilityStateScope`][pydantic_ai.capabilities.CapabilityStateScope]."""
 
-    def __init__(self, factory: Callable[[], StateT], /, *, scope: CapabilityStateScope = 'run') -> None:
+    durable: CapabilityStateDurability
+    """What a tool call and code inside a durable unit get.
+
+    See [`CapabilityStateDurability`][pydantic_ai.capabilities.CapabilityStateDurability].
+    """
+
+    def __init__(
+        self,
+        factory: Callable[[], StateT],
+        /,
+        *,
+        scope: CapabilityStateScope = 'run',
+        durable: CapabilityStateDurability = 'refuse',
+    ) -> None:
         """Declare state created by `factory`, a function or class called with no arguments.
 
         Args:
             factory: Creates the value. Setup that needs the run context or I/O goes in
-                [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] instead.
+                [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] instead. With
+                `durable='snapshot'`, it must be a class (such as a dataclass or `list[str]`) or a function with a
+                return annotation, of a type Pydantic can serialize, and it should return equal values each time it's
+                called.
             scope: How long the value lasts: `'run'` (the default) or `'activation'`. Keep limits and anything else
                 that must not reset when the model unloads and reloads the capability at `'run'`.
+            durable: `'refuse'` (the default) or `'snapshot'`, which a tool that reads or changes the state needs.
+                See [`CapabilityStateDurability`][pydantic_ai.capabilities.CapabilityStateDurability].
         """
         self.factory = factory
         self.scope = scope
+        self.durable = durable
         self._label = 'CapabilityState'
+        self._adapter: TypeAdapter[StateT] | None = _snapshot_adapter(factory) if durable == 'snapshot' else None
 
     def __set_name__(self, owner: type[Any], name: str) -> None:
         annotation = own_annotations(owner).get(name)
@@ -111,8 +166,152 @@ class CapabilityState(Generic[StateT]):
             )
         return store.get(capability, self)
 
+    def _dump(self, value: StateT) -> Any:
+        """`value` as JSON-compatible Python, to compare, copy and carry across a durable boundary."""
+        assert self._adapter is not None, "only `durable='snapshot'` state is serialized"
+        return self._adapter.dump_python(value, mode='json')
+
+    def _load(self, data: Any) -> StateT:
+        """A new value from what `_dump` returned."""
+        assert self._adapter is not None, "only `durable='snapshot'` state is serialized"
+        return self._adapter.validate_python(data)
+
     def __repr__(self) -> str:
-        return f'CapabilityState({self._label}, scope={self.scope!r})'
+        return f'CapabilityState({self._label}, scope={self.scope!r}, durable={self.durable!r})'
+
+
+def _snapshot_adapter(factory: Callable[[], Any]) -> TypeAdapter[Any]:
+    """The adapter that serializes the values `factory` creates, or `UserError` if Pydantic can't."""
+    if isinstance(factory, type) or get_origin(factory) is not None:
+        # A class, or a parameterized generic such as `list[str]`, which is called to create the value.
+        value_type: Any = factory
+    else:
+        try:
+            value_type = get_type_hints(factory).get('return')
+        except (NameError, TypeError):
+            value_type = None
+        if value_type is None:
+            raise UserError(
+                "`CapabilityState(..., durable='snapshot')` needs a factory that's a class, or a function with a "
+                'return annotation Python can resolve, so the value can be serialized.'
+            )
+    try:
+        return TypeAdapter(value_type)
+    except (PydanticSchemaGenerationError, PydanticUndefinedAnnotation) as error:
+        raise UserError(
+            f"`CapabilityState(..., durable='snapshot')` needs a value Pydantic can serialize, and {value_type!r} "
+            f"isn't one: {error}"
+        ) from error
+
+
+def state_key(capability: AbstractCapability[Any], state: CapabilityState[Any]) -> str:
+    """The name a `durable='snapshot'` value has across a durable boundary: the capability's `id` and the state."""
+    label = state._label  # pyright: ignore[reportPrivateUsage]
+    return label if capability.id is None else f'{capability.id}:{label}'
+
+
+@cache
+def _snapshot_states(capability_type: type[Any]) -> tuple[CapabilityState[Any], ...]:
+    """The `durable='snapshot'` states a capability class declares, including inherited ones."""
+    states: dict[int, CapabilityState[Any]] = {}
+    for klass in capability_type.__mro__:
+        for value in vars(klass).values():
+            if isinstance(value, CapabilityState) and value.durable == 'snapshot':
+                states.setdefault(id(value), value)  # pyright: ignore[reportUnknownArgumentType]
+    return tuple(states.values())
+
+
+def _conflict_error(state: CapabilityState[Any]) -> UserError:
+    return UserError(
+        f'`{state._label}` was changed by a tool call or durable unit, and while it ran, by another call running at '  # pyright: ignore[reportPrivateUsage]
+        'the same time or by a hook. The call started from the value before the other change, so writing its value '
+        'back would lose that change. Change the state from one call at a time, for example by making the tool '
+        '`sequential`, or give values that change independently their own `CapabilityState`.'
+    )
+
+
+def _ambiguous_error(capability: AbstractCapability[Any], state: CapabilityState[Any]) -> UserError:
+    name = type(capability).__name__
+    return UserError(
+        f"More than one `{name}` in this run holds `{state._label}` with `durable='snapshot'`, which a tool call or "  # pyright: ignore[reportPrivateUsage]
+        f"durable unit finds by the capability's `id`: construct each with a distinct `id`, such as "
+        f"`{name}(id='...')`."
+    )
+
+
+@dataclass
+class CapabilityStateWrite:
+    """A change a durable unit made to `durable='snapshot'` state, carried in the unit's recorded result."""
+
+    base: Any
+    """The serialized value the unit started from: the run takes the change only if its value still serializes so."""
+
+    value: Any
+    """The serialized value the unit left."""
+
+
+@dataclass
+class _Copy:
+    capability: AbstractCapability[Any]
+    state: CapabilityState[Any]
+    base: Any
+    value: Any
+
+
+class StateCopies:
+    """The copies of `durable='snapshot'` state that one tool call or durable unit body works on.
+
+    Each is made the first time it's read, from `snapshot`: the serialized values when the call or unit started, by
+    `state_key`. A state the snapshot doesn't hold starts from its factory.
+
+    With `one_capability_per_key`, two capabilities whose state has the same key raise `UserError`. Only the run's own
+    store can check that: inside a durable unit, the instance a tool holds and the one a hook gets can differ, and the
+    container finds an ambiguous key when it writes the change back.
+    """
+
+    def __init__(self, snapshot: Mapping[str, Any], *, one_capability_per_key: bool = False) -> None:
+        self._snapshot = snapshot
+        self._copies: dict[str, _Copy] = {}
+        self._one_capability_per_key = one_capability_per_key
+
+    def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
+        return self._copy(capability, state).value
+
+    def set(self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT) -> None:
+        self._copy(capability, state).value = value
+
+    def view(self) -> dict[str, Any]:
+        """The serialized values as this call or unit sees them now, for a durable unit it starts."""
+        return {**self._snapshot, **{key: copy.state._dump(copy.value) for key, copy in self._copies.items()}}  # pyright: ignore[reportPrivateUsage]
+
+    def changes(self) -> Iterator[tuple[str, _Copy, Any]]:
+        """Each copy whose serialized value differs from the one it started from, with its key and that value."""
+        for key, copy in self._copies.items():
+            if (value := copy.state._dump(copy.value)) != copy.base:  # pyright: ignore[reportPrivateUsage]
+                yield key, copy, value
+
+    def _copy(self, capability: AbstractCapability[Any], state: CapabilityState[Any]) -> _Copy:
+        key = state_key(capability, state)
+        if (copy := self._copies.get(key)) is None:
+            if key in self._snapshot:
+                base = self._snapshot[key]
+                value = state._load(base)  # pyright: ignore[reportPrivateUsage]
+            else:
+                value = state.factory()
+                base = state._dump(value)  # pyright: ignore[reportPrivateUsage]
+            copy = self._copies[key] = _Copy(capability, state, base, value)
+        elif self._one_capability_per_key and copy.capability is not capability:
+            raise _ambiguous_error(capability, state)
+        return copy
+
+
+@dataclass
+class _ToolCallScope:
+    store: CapabilityStateStore
+    copies: StateCopies
+
+
+_TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
 
 
 class CapabilityStateStore:
@@ -120,7 +319,7 @@ class CapabilityStateStore:
 
     Shared by reference with every `RunContext` of the run. A capability's `for_run` copy and the instance it was made
     from share one set of values, so a toolset built on the instance the agent was constructed with reads the state
-    of the run's copy.
+    of the run's copy. Inside `tool_call_scope`, `durable='snapshot'` state reads and writes the call's own copies.
     """
 
     def __init__(self) -> None:
@@ -132,15 +331,54 @@ class CapabilityStateStore:
 
     def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
         """The value of `state` for `capability` in this run, created on first read."""
-        if self._closed:
-            raise UserError(
-                f'`{state._label}` is only available during an agent run, and this run has ended.'  # pyright: ignore[reportPrivateUsage]
-            )
-        handle = self._handle(capability)
-        _, values = self._values.setdefault(id(handle), (handle, {}))
-        if state not in values:
-            values[state] = state.factory()
-        return values[state]
+        self._check_open(state)
+        if (copies := self._scope_copies(state)) is not None:
+            return copies.get(self._handle(capability), state)
+        return self._get(self._handle(capability), state)
+
+    def set(self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT) -> None:
+        """Replace the value of `state` for `capability` in this run."""
+        self._check_open(state)
+        if (copies := self._scope_copies(state)) is not None:
+            copies.set(self._handle(capability), state, value)
+        else:
+            self._set(self._handle(capability), state, value)
+
+    def snapshot(self) -> dict[str, Any]:
+        """The serialized `durable='snapshot'` values by `state_key`, for a durable unit to start from."""
+        if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
+            return scope.copies.view()
+        return self._snapshot()
+
+    def apply_writes(
+        self, root_capability: AbstractCapability[Any] | None, writes: Mapping[str, CapabilityStateWrite]
+    ) -> None:
+        """Write back what a durable unit changed, or raise `UserError` for a change that conflicts with another."""
+        for key, write in writes.items():
+            capability, state = self._resolve(root_capability, key)
+            self._merge(capability, state, write.base, state._load(write.value))  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def tool_call_scope(self) -> Generator[None]:
+        """Give the tool call that runs inside this scope its own copies of `durable='snapshot'` state.
+
+        What the call changed is written back when it returns or raises, or `UserError` is raised if another call
+        changed the same state since this one started.
+        """
+        copies = StateCopies(self.snapshot(), one_capability_per_key=True)
+        # Restored with `set` rather than `reset`, as `recording_unit_side_effects` does: a Temporal workflow torn
+        # down while the call is suspended closes it in another `Context`.
+        previous = _TOOL_CALL_SCOPE.get()
+        _TOOL_CALL_SCOPE.set(_ToolCallScope(self, copies))
+        try:
+            yield
+        except Exception:
+            _TOOL_CALL_SCOPE.set(previous)
+            self._merge_copies(copies)
+            raise
+        finally:
+            _TOOL_CALL_SCOPE.set(previous)
+        self._merge_copies(copies)
 
     def alias(self, source: AbstractCapability[Any], resolved: AbstractCapability[Any]) -> None:
         """Record that `for_run` resolved `source` to `resolved` for this run, so both read the same values."""
@@ -165,6 +403,74 @@ class CapabilityStateStore:
         self._closed = True
         self._values.clear()
         self._handles.clear()
+
+    def _get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
+        _, values = self._values.setdefault(id(capability), (capability, {}))
+        if state not in values:
+            values[state] = state.factory()
+        return values[state]
+
+    def _set(self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT) -> None:
+        _, values = self._values.setdefault(id(capability), (capability, {}))
+        values[state] = value
+
+    def _snapshot(self) -> dict[str, Any]:
+        snapshot: dict[str, Any] = {}
+        owners: dict[str, AbstractCapability[Any]] = {}
+        for capability, values in self._values.values():
+            for state, value in values.items():
+                if state.durable != 'snapshot':
+                    continue
+                key = state_key(capability, state)
+                if (owner := owners.setdefault(key, capability)) is not capability:
+                    raise _ambiguous_error(owner, state)
+                snapshot[key] = state._dump(value)  # pyright: ignore[reportPrivateUsage]
+        return snapshot
+
+    def _merge(
+        self, capability: AbstractCapability[Any], state: CapabilityState[StateT], base: Any, value: StateT
+    ) -> None:
+        if state._dump(self.get(capability, state)) != base:  # pyright: ignore[reportPrivateUsage]
+            raise _conflict_error(state)
+        self.set(capability, state, value)
+
+    def _merge_copies(self, copies: StateCopies) -> None:
+        for _, copy, _ in copies.changes():
+            self._merge(copy.capability, copy.state, copy.base, copy.value)
+
+    def _resolve(
+        self, root_capability: AbstractCapability[Any] | None, key: str
+    ) -> tuple[AbstractCapability[Any], CapabilityState[Any]]:
+        """The capability and state a durable unit named `key`, among this run's capabilities."""
+        from .capabilities.abstract import leaf_capabilities
+
+        capabilities = [capability for capability, _ in self._values.values()]
+        if root_capability is not None:
+            capabilities.extend(self._handle(capability) for capability in leaf_capabilities(root_capability))
+        matches: dict[tuple[int, int], tuple[AbstractCapability[Any], CapabilityState[Any]]] = {}
+        for capability in capabilities:
+            for state in _snapshot_states(type(capability)):
+                if state_key(capability, state) == key:
+                    matches[id(capability), id(state)] = (capability, state)
+        if len(matches) > 1:
+            raise _ambiguous_error(*next(iter(matches.values())))
+        if not matches:
+            raise UserError(
+                f'A durable unit changed capability state {key!r}, but no capability of this run declares it: the '
+                "worker that ran the unit must be built with the same capabilities, and `id`s, as the run's agent."
+            )
+        return next(iter(matches.values()))
+
+    def _scope_copies(self, state: CapabilityState[Any]) -> StateCopies | None:
+        if state.durable == 'snapshot' and (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
+            return scope.copies
+        return None
+
+    def _check_open(self, state: CapabilityState[Any]) -> None:
+        if self._closed:
+            raise UserError(
+                f'`{state._label}` is only available during an agent run, and this run has ended.'  # pyright: ignore[reportPrivateUsage]
+            )
 
     def _handle(self, capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
         entry = self._handles.get(id(capability))

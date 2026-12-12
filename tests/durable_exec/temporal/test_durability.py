@@ -3598,12 +3598,73 @@ async def test_durability_capability_state_is_refused_inside_an_activity(client:
         with workflow_activity_raises(
             UserError,
             '`_CountedRequests.counts` is not available inside a durable activity: capability state lives in the '
-            'workflow, and a change made here would be lost when the activity is replayed. Read it in a capability '
-            'hook, which runs in workflow-level code, and pass what the operation needs as an argument.',
+            'workflow, and a change made here would be lost when the activity is replayed. Declare it with '
+            "`CapabilityState(..., durable='snapshot')` to give tools a copy whose changes are recorded with the "
+            'activity, or read it in a capability hook, which runs in workflow-level code, and pass what the '
+            'operation needs as an argument.',
         ):
             await client.execute_workflow(
                 CountedRequestsWorkflow.run, args=['hi'], id=CountedRequestsWorkflow.__name__, task_queue=TASK_QUEUE
             )
+
+
+class _SnapshotCalls(AbstractCapability[Any]):
+    """A tool counts its calls in `durable='snapshot'` state, from inside its activity."""
+
+    id = 'snapshot_calls'
+
+    @dataclass
+    class Counts:
+        calls: int = 0
+
+    counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, durable='snapshot')
+
+    def get_toolset(self) -> FunctionToolset[Any]:
+        toolset = FunctionToolset[Any](id=self.id)
+
+        @toolset.tool
+        def count_call(ctx: RunContext[Any]) -> int:
+            counts = self.counts(ctx)
+            counts.calls += 1
+            return counts.calls
+
+        return toolset
+
+
+def _snapshot_calls_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if len(returns) < 2:
+        return ModelResponse(parts=[ToolCallPart(tool_name='count_call', args='{}')])
+    return ModelResponse(parts=[TextPart(f'counted {returns[-1].content}')])
+
+
+_snapshot_calls_agent = Agent(
+    FunctionModel(_snapshot_calls_model_fn),
+    name='snapshot_calls',
+    capabilities=[_SnapshotCalls(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class SnapshotCallsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _snapshot_calls_agent.run(prompt)).output
+
+
+async def test_durability_snapshot_capability_state_crosses_into_activities(client: Client):
+    """Each tool activity gets the value the workflow holds, and its change comes back in the activity's result."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[SnapshotCallsWorkflow],
+        plugins=[AgentPlugin(_snapshot_calls_agent)],
+    ):
+        output = await client.execute_workflow(
+            SnapshotCallsWorkflow.run, args=['hi'], id=SnapshotCallsWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+    # The second activity started from the change the first one recorded.
+    assert output == 'counted 2'
 
 
 # --- Durability outside workflow (transparent passthrough) ---

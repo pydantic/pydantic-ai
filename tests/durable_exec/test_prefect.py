@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, Self, cast
+from typing import Any, ClassVar, Literal, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -69,6 +69,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._capability_state import CapabilityStateStore
 from pydantic_ai._instrumentation import include_content_ctx
 from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -77,6 +78,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
     Capability,
+    CapabilityState,
     CompactionRequest,
     CompactionResult,
     DynamicCapability,
@@ -789,6 +791,51 @@ async def test_prefect_durability_submit_output_needs_the_tool_in_flow_code(wher
     else:
         with pytest.raises(UserError, match='cannot be called from a tool that runs as a durable step or task'):
             await run_durable_agent()
+
+
+class _SnapshotCalls(AbstractCapability[None]):
+    """A tool counts its calls in `durable='snapshot'` state, from inside its task."""
+
+    counts: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], durable='snapshot')
+
+
+async def test_prefect_durability_snapshot_capability_state_survives_cached_tool_tasks() -> None:
+    """Each tool task gets the value the flow holds, and its change comes back in its result, cached ones included."""
+    counter = _SnapshotCalls()
+    tool_runs: list[int] = []
+
+    async def count_call(ctx: RunContext[None]) -> int:
+        counts = counter.counts(ctx)
+        counts.append('call')
+        tool_runs.append(len(counts))
+        return len(counts)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if len(returns) < 2:
+            return ModelResponse(parts=[ToolCallPart('count_call', {}, tool_call_id=f'call-{len(returns)}')])
+        return ModelResponse(parts=[TextPart(f'counted {returns[-1].content}')])
+
+    agent = Agent(
+        FunctionModel(model),
+        name='prefect_durability_snapshot_state',
+        deps_type=type(None),
+        tools=[count_call],
+        # Cached by input alone, so a second flow run replays each tool task's result.
+        capabilities=[counter, PrefectDurability(tool_task_config=TaskConfig(cache_policy=PrefectAgentInputs()))],
+    )
+    prompt = f'Count {uuid.uuid4()}'
+
+    @flow(name='test_prefect_durability_snapshot_state')
+    async def run_durable_agent() -> str:
+        return (await agent.run(prompt)).output
+
+    # The second task started from the change the first one recorded.
+    assert await run_durable_agent() == 'counted 2'
+    assert tool_runs == [1, 2]
+    # A second flow run with the same inputs gets each task's result from the cache, change included.
+    assert await run_durable_agent() == 'counted 2'
+    assert tool_runs == [1, 2]
 
 
 class Deps(BaseModel):
@@ -3567,7 +3614,6 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_durable_operations',  # runtime callables are derived from the static agent and do not vary cache identity
         '_run_capabilities_by_id',  # live instances are represented by their projected capability state instead
         '_activated_capabilities',  # live capability instances `on_activate` ran for, tracked workflow-side; not run inputs
-        '_run_state',  # the run's capability state, held in flow code and refused inside a task; not a task input
         '_output_submitter',  # live view of the run's graph state; carries no inputs and must not fork the cache key
         # Toolsets the run holds entered, built from `deps`, which is projected: they carry no
         # input the task's own resolution wouldn't reach, so they must not fork the key.
@@ -3576,6 +3622,9 @@ def test_cache_key_run_context_projection_is_exhaustive():
     }
     projected_via_derived_key = {
         'workspace',  # projected as `workspace_id`, known without connecting a deferred workspace
+        # Projected as `_capability_state`, the serialized `durable='snapshot'` values a tool task starts from, and
+        # only when there are any.
+        '_run_state',
     }
     projected_only_when_set = {
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
@@ -3625,6 +3674,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
             discovered_tool_names=frozenset({'anchored-tool'}), loaded_capability_ids=frozenset({'anchored-cap'})
         ),
         _tool_name_path=('prefix_',),
+        _run_state=_run_state_with_notes(['noted']),
     )
     assert projected_cache_inputs({'ctx': populated}) == snapshot(
         {
@@ -3670,9 +3720,20 @@ def test_cache_key_run_context_projection_is_exhaustive():
                 'workspace': {'provider': 'fake', 'id': 'ws'},
                 '_tool_name_path': ('prefix_',),
                 'deadline': datetime(2030, 1, 1, tzinfo=UTC),
+                '_capability_state': {'_Notes.lines': ['noted']},
             }
         }
     )
+
+
+class _Notes(AbstractCapability[Any]):
+    lines: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], durable='snapshot')
+
+
+def _run_state_with_notes(lines: list[str]) -> CapabilityStateStore:
+    run_state = CapabilityStateStore()
+    run_state.set(_Notes(), _Notes.lines, lines)
+    return run_state
 
 
 async def test_repeated_run_hits_cache():

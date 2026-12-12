@@ -32,6 +32,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai._capability_state import CapabilityStateWrite
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs
 from pydantic_ai.durable_exec import (
@@ -122,12 +123,14 @@ class _Counted(AbstractCapability[Any]):
         calls: int = 0
 
     counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts)
+    snapshot_counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, durable='snapshot')
 
 
 _STATE_REFUSAL = (
     '`_Counted.counts` is not available inside a durable {unit}: capability state lives in the {container}, and a '
-    'change made here would be lost when the {unit} is replayed. Read it in a capability hook, which runs in '
-    '{container}-level code, and pass what the operation needs as an argument.'
+    'change made here would be lost when the {unit} is replayed. Declare it with `CapabilityState(..., '
+    "durable='snapshot')` to give tools a copy whose changes are recorded with the {unit}, or read it in a "
+    'capability hook, which runs in {container}-level code, and pass what the operation needs as an argument.'
 )
 
 
@@ -171,6 +174,41 @@ async def test_guarded_run_context_refuses_capability_state():
     with pytest.raises(UserError) as exc_info:
         counted.counts(guarded[0])
     assert str(exc_info.value) == _STATE_REFUSAL.format(unit='step', container='workflow')
+
+
+async def test_restore_carries_snapshot_state_into_the_unit_and_records_its_change():
+    """A unit outside the run's process works on a copy of the `durable='snapshot'` state serialized at dispatch."""
+    payloads: list[dict[str, Any]] = []
+    counted = _Counted()
+    agent = Agent(TestModel(), name='example', capabilities=[counted])
+
+    @agent.tool
+    def capture(ctx: RunContext[Any]) -> str:
+        counted.snapshot_counts(ctx).calls += 1
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    await agent.run('hello')
+    # The tool's own call scope holds its change, which the payload carries.
+    assert payloads[0]['_capability_state'] == {'_Counted.snapshot_counts': {'calls': 1}}
+
+    ctx = DurableRunContext.restore(payloads[0], deps=None, agent=agent, engine_spec=SPEC)
+    for _ in range(2):
+        # Each execution of the unit's body, such as a retry, starts from the dispatched value.
+        with recording_unit_side_effects() as effects:
+            counted.snapshot_counts(ctx).calls += 1
+            # A copy made inside the unit, such as a tool's `prepare` context, works on the same copy.
+            assert counted.snapshot_counts(replace(ctx, retry=1)).calls == 2
+        assert effects.capability_state == {
+            '_Counted.snapshot_counts': CapabilityStateWrite(base={'calls': 1}, value={'calls': 2})
+        }
+
+    # Outside a unit whose result carries its side effects, the change would be lost.
+    with pytest.raises(UserError) as exc_info:
+        counted.snapshot_counts(ctx)
+    assert str(exc_info.value) == snapshot(
+        '`_Counted.snapshot_counts` is not available inside this durable job: only the result of a tool call or a capability durable operation carries changes to capability state back to the pipeline. Read it in a capability hook, which runs in pipeline-level code, instead.'
+    )
 
 
 async def test_subclass_carries_extra_fields():

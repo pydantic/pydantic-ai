@@ -1732,7 +1732,63 @@ The first read in a run creates the value by calling the factory you passed, her
 - **Scope.** By default the value lasts until the run ends, through [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run] and the end of [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run]. With `scope='activation'`, it lasts until the capability is [deactivated](#activation-hooks): it's dropped once [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] returns, so that hook can still read it to release what the activation held, and activating the capability again starts from a fresh value. Keep limits, and anything else that must not reset when the model unloads and reloads an [on-demand capability](on-demand.md), at the default `'run'` scope.
 - **Setup.** The factory takes no arguments. State that needs the run context or I/O to set up is filled in from [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate].
 - **Copies.** A run's copy of the capability from [`for_run`](#per-run-configuration) and the instance it was made from read the same value, so a toolset the capability built before the run reaches the run's state too.
-- **Durable execution.** The value lives in workflow code, where capability hooks run. Reading it inside a durable unit, like a [Temporal](../durable_execution/temporal.md) activity, a [DBOS](../durable_execution/dbos.md) step or a [Prefect](../durable_execution/prefect.md) task, raises a [`UserError`][pydantic_ai.exceptions.UserError]: a unit may run in another process, and a change it made would be lost when its recorded result is replayed. Read it in a hook and pass what the tool or [durable operation](#durable-capability-operations) needs as an argument. Like the hooks that change it, the value is rebuilt when a workflow replays.
+- **Durable execution.** See [State tools change](#state-tools-change).
+
+### State tools change
+
+Capability hooks run in the run's own code, which under [durable execution](../durable_execution/overview.md) is the durable container: a Temporal workflow, a DBOS workflow or a Prefect flow. That's where the value lives, and every engine rebuilds it on recovery by running the hooks that change it again. So state that only hooks read and change, like `RequestCounter`'s above, works the same under every engine as it does without one.
+
+Tools are different: under durable execution, each tool call runs inside a durable unit, like a [Temporal](../durable_execution/temporal.md) activity, a [DBOS](../durable_execution/dbos.md) step or a [Prefect](../durable_execution/prefect.md) task, which may run in another process, and whose recorded result is replayed without running the tool again. The `durable` argument says what a tool gets:
+
+- **`durable='refuse'`** (the default): reading the state inside a durable unit raises a [`UserError`][pydantic_ai.exceptions.UserError] that names `durable='snapshot'`, rather than letting a change be lost on replay. Outside durable execution, tools read and change the run's value directly. Use it for state only hooks touch, or that holds values that can't be serialized, like a handle; then read it in a hook and pass what the tool or [durable operation](#durable-capability-operations) needs as an argument.
+- **`durable='snapshot'`**: each tool call works on its own copy of the value, taken when the call starts, and what it changes is written back to the run when the call returns or raises. Under durable execution, the copy is serialized into the durable unit and the change comes back in the unit's recorded result, so a replay, a recovery or a cached result writes back the same change, on every engine. The same applies to a capability's [durable operations](#durable-capability-operations). The value must be one Pydantic can serialize, so the factory must be a class, such as a dataclass or `list[str]`, or a function with a return annotation; this is checked when the state is declared. Two capabilities of the same class that both hold such state need distinct `id`s, which is how a durable unit tells their values apart.
+
+```python {title="capability_state_snapshot.py"}
+from dataclasses import dataclass, field
+from typing import Any, ClassVar
+
+from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
+from pydantic_ai.toolsets import FunctionToolset
+
+saved_per_run: list[list[str]] = []
+
+
+@dataclass
+class Scratchpad(AbstractCapability[Any]):
+    """Gives the model a scratchpad tool, and reports what it saved."""
+
+    @dataclass
+    class Notes:
+        lines: list[str] = field(default_factory=list[str])
+
+    notes: ClassVar[CapabilityState[Notes]] = CapabilityState(Notes, durable='snapshot')
+
+    def get_toolset(self) -> FunctionToolset[Any]:
+        toolset = FunctionToolset[Any]()
+
+        @toolset.tool
+        def save_note(ctx: RunContext[Any], note: str) -> str:
+            """Save a note for later."""
+            self.notes(ctx).lines.append(note)
+            return 'Saved.'
+
+        return toolset
+
+    async def after_run(
+        self, ctx: RunContext[Any], *, result: AgentRunResult[Any]
+    ) -> AgentRunResult[Any]:
+        saved_per_run.append(self.notes(ctx).lines)
+        return result
+
+
+agent = Agent('test', capabilities=[Scratchpad()])
+agent.run_sync('Take a note.')
+print(saved_per_run)
+#> [['a']]
+```
+
+As each call writes back its own copy, two calls that run at the same time can't both change the same state: the second to finish started from the value before the first one's change, so writing back its value would lose that change. A tool call or durable unit that changed a state that another call running at the same time, or a hook, changed after it started raises a [`UserError`][pydantic_ai.exceptions.UserError] when it finishes, rather than letting whichever finished last win. Calls that only read the state, that change different states, or that run one after the other never conflict. A change is any difference in the serialized value, so give values that parallel calls change independently their own `CapabilityState`, or make the tool [`sequential`](../tools-advanced.md#parallel-tool-calls-concurrency).
 
 ### Per-run configuration
 

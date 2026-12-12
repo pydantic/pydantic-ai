@@ -7,7 +7,7 @@ state for the pending message queue, not part of the wire-serializable message h
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -17,6 +17,7 @@ from pydantic import Discriminator, Field
 
 from ._appended_messages import append_to_history
 from ._capability_parts import operator_voice_lookalike
+from ._capability_state import CapabilityStateWrite, StateCopies
 from ._framing import resembles_frame
 from ._utils import fill_run_metadata
 from ._uuid import uuid7
@@ -619,6 +620,12 @@ class UnitSideEffects:
     )
     """Events from `ctx.emit()`, in the order they were emitted."""
 
+    capability_state: Annotated[dict[str, CapabilityStateWrite], Field(exclude_if=lambda writes: not writes)] = field(
+        default_factory=dict[str, CapabilityStateWrite]
+    )
+    """What the unit changed of `durable='snapshot'` [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], by
+    state key. The container writes each change back unless the run's value changed since the unit started."""
+
     events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True
     """Whether `emit` checked each event against its emitter and stamped its capability inside the unit.
 
@@ -634,7 +641,7 @@ class UnitSideEffects:
     """
 
     def __bool__(self) -> bool:
-        return bool(self.enqueued or self.emitted)
+        return bool(self.enqueued or self.emitted or self.capability_state)
 
 
 RecordedSideEffects: TypeAlias = Annotated[UnitSideEffects | None, Field(exclude_if=lambda effects: effects is None)]
@@ -649,6 +656,7 @@ and payloads recorded before it existed load as having none.
 class _UnitRecording:
     effects: UnitSideEffects
     open: bool = True
+    state_copies: StateCopies | None = None
 
 
 _UNIT_RECORDING: ContextVar[_UnitRecording | None] = ContextVar('pydantic_ai.unit_recording', default=None)
@@ -661,6 +669,9 @@ def recording_unit_side_effects() -> Generator[UnitSideEffects]:
     The recording closes when the body returns. A task the body started without awaiting it keeps a copy of
     this scope, but what it enqueues or emits later can't reach a result that's already recorded, so it's
     refused as in a unit that doesn't carry side effects rather than silently dropped.
+
+    When the body returns, what it changed of `durable='snapshot'` capability state is recorded too. Each execution
+    of the body, such as an engine's retry, starts from the snapshot the unit was dispatched with.
     """
     recording = _UnitRecording(UnitSideEffects())
     # Restored with `set` rather than `reset`: a Temporal workflow torn down while the body is suspended, such as
@@ -670,9 +681,26 @@ def recording_unit_side_effects() -> Generator[UnitSideEffects]:
     _UNIT_RECORDING.set(recording)
     try:
         yield recording.effects
+        if (copies := recording.state_copies) is not None:
+            recording.effects.capability_state = {
+                key: CapabilityStateWrite(base=copy.base, value=value) for key, copy, value in copies.changes()
+            }
     finally:
         recording.open = False
         _UNIT_RECORDING.set(previous)
+
+
+def unit_state_copies(snapshot: Callable[[], Mapping[str, Any]]) -> StateCopies | None:
+    """The copies of capability state the durable unit body running now works on, made from `snapshot` on first use.
+
+    `None` outside a unit whose result carries its side effects, where a change would be lost.
+    """
+    recording = _UNIT_RECORDING.get()
+    if recording is None or not recording.open:
+        return None
+    if recording.state_copies is None:
+        recording.state_copies = StateCopies(snapshot())
+    return recording.state_copies
 
 
 def recorded_unit_side_effects() -> UnitSideEffects | None:

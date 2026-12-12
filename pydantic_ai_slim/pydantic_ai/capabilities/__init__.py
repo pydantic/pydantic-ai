@@ -1,6 +1,6 @@
 from typing import Any, TypeAlias
 
-from pydantic_ai._capability_state import CapabilityState, CapabilityStateScope
+from pydantic_ai._capability_state import CapabilityState, CapabilityStateDurability, CapabilityStateScope
 from pydantic_ai._history_processor import HistoryProcessor
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction
 from pydantic_ai._run_context import AgentDepsT
@@ -138,6 +138,7 @@ __all__ = [
     'CapabilityPosition',
     'CapabilityRef',
     'CapabilityState',
+    'CapabilityStateDurability',
     'CapabilityStateScope',
     'ModelSelection',
     'ModelSelector',

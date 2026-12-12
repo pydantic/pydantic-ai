@@ -27,9 +27,15 @@ from pydantic_core import PydanticCustomError, PydanticSerializationError, to_js
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
-from pydantic_ai._capability_state import CapabilityState, CapabilityStateStore, StateT
+from pydantic_ai._capability_state import CapabilityState, CapabilityStateStore, StateCopies, StateT
 from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
-from pydantic_ai._enqueue import EnqueueGuard, RecordedSideEffects, UnitSideEffects, recording_unit_side_effects
+from pydantic_ai._enqueue import (
+    EnqueueGuard,
+    RecordedSideEffects,
+    UnitSideEffects,
+    recording_unit_side_effects,
+    unit_state_copies,
+)
 from pydantic_ai._run_context import ToolNamePath, with_tool_name_path, without_tool_name_path
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import (
@@ -640,6 +646,9 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     authority. Parallel tool calls' units complete in an order a replay doesn't reproduce, so a tool call's
     messages are queued in the order of the calls in the model response, not the order the units complete.
 
+    What the unit changed of `durable='snapshot'` capability state is written back first, so a conflicting change
+    raises before anything else is applied.
+
     `run_here` holds the executions of unit bodies that ran in this process during the call (see
     `unit_bodies_run_here`). Such a body delivered its events live, so they aren't emitted again. Otherwise an
     event the unit already checked and attributed is published as it is, and one from a context rebuilt
@@ -647,6 +656,10 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     """
     if effects is None:
         return
+    if effects.capability_state:
+        run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+        assert run_state is not None, 'a durable unit carries capability state only from a run'
+        run_state.apply_writes(ctx.root_capability, effects.capability_state)
     call_order = ctx._tool_call_order()  # pyright: ignore[reportPrivateUsage]
     for pending in effects.enqueued:
         ctx._queue_pending(pending, call_order=call_order)  # pyright: ignore[reportPrivateUsage]
@@ -787,32 +800,67 @@ def cancel_not_supported_message(unit_noun: str, container_noun: str) -> str:
     )
 
 
-class CapabilityStateGuard(CapabilityStateStore):
-    """Replaces the run's `CapabilityState` values inside a durable unit, where reading them is refused.
+class UnitCapabilityState(CapabilityStateStore):
+    """The run's `CapabilityState` as code inside a durable unit sees it.
 
-    The values live in the durable container's memory: an out-of-process unit (a Temporal activity) can't reach
-    them, and a change an in-process unit (a DBOS step, a Prefect task) made would be lost when its recorded result
-    is replayed. So every engine refuses a read with the same explanation, worded with its own nouns.
+    The run's values live in the durable container's memory: an out-of-process unit (a Temporal activity) can't reach
+    them, and a change an in-process unit (a DBOS step, a Prefect task) made to them would be lost when its recorded
+    result is replayed. So `durable='refuse'` state is refused, with the same explanation on every engine, worded with
+    its own nouns. `durable='snapshot'` state is read from `snapshot`, the serialized values when the unit was
+    dispatched: each execution of the unit's body works on its own copies, and what it changes is recorded in the
+    unit's result, which the container writes back. A unit whose result doesn't carry side effects refuses it too.
     """
 
-    def __init__(self, unit_noun: str, container_noun: str):
+    def __init__(self, snapshot: Mapping[str, Any], unit_noun: str, container_noun: str):
         super().__init__()
+        self._unit_snapshot = snapshot
         self._unit_noun = unit_noun
         self._container_noun = container_noun
 
-    def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
-        raise UserError(
-            f'`{state._label}` is not available inside a durable {self._unit_noun}: capability state lives in '  # pyright: ignore[reportPrivateUsage]
-            f'the {self._container_noun}, and a change made here would be lost when the {self._unit_noun} is '
-            f'replayed. Read it in a capability hook, which runs in {self._container_noun}-level code, and pass '
-            'what the operation needs as an argument.'
-        )
+    def _get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
+        return self._copies(state).get(capability, state)
+
+    def _set(self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT) -> None:
+        self._copies(state).set(capability, state, value)
+
+    def _snapshot(self) -> dict[str, Any]:
+        copies = unit_state_copies(lambda: self._unit_snapshot)
+        return dict(self._unit_snapshot) if copies is None else copies.view()
+
+    def _copies(self, state: CapabilityState[Any]) -> StateCopies:
+        label = state._label  # pyright: ignore[reportPrivateUsage]
+        if state.durable == 'refuse':
+            raise UserError(
+                f'`{label}` is not available inside a durable {self._unit_noun}: capability state lives in the '
+                f'{self._container_noun}, and a change made here would be lost when the {self._unit_noun} is replayed. '
+                f"Declare it with `CapabilityState(..., durable='snapshot')` to give tools a copy whose changes are "
+                f'recorded with the {self._unit_noun}, or read it in a capability hook, which runs in '
+                f'{self._container_noun}-level code, and pass what the operation needs as an argument.'
+            )
+        if (copies := unit_state_copies(lambda: self._unit_snapshot)) is None:
+            raise UserError(
+                f'`{label}` is not available inside this durable {self._unit_noun}: only the result of a tool call or '
+                f'a capability durable operation carries changes to capability state back to the {self._container_noun}. '
+                f'Read it in a capability hook, which runs in {self._container_noun}-level code, instead.'
+            )
+        return copies
+
+
+def unit_capability_state(
+    store: CapabilityStateStore | None, *, unit_noun: str, container_noun: str
+) -> UnitCapabilityState:
+    """The capability state for code in a durable unit dispatched with `store`, the state of the run or of an outer unit."""
+    if isinstance(store, UnitCapabilityState):
+        return store
+    return UnitCapabilityState({} if store is None else store.snapshot(), unit_noun, container_noun)
 
 
 def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_noun: str) -> RunContext[AgentDepsT]:
     """Return a copy of `ctx` for user code in a durable unit, whose `request_compaction()` and `cancel()` raise.
 
-    Reading [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] raises too.
+    Reading [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] raises too, unless it's declared with
+    `durable='snapshot'` and the unit carries its side effects: then the unit works on a copy (see
+    `UnitCapabilityState`).
 
     Its `enqueue()` is recorded in the unit's result when the unit carries its side effects (see
     `record_tool_call_result`), and raises otherwise.
@@ -831,7 +879,11 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
             compaction_request_not_supported_message(unit_noun, container_noun)
         ),
         _cancellation=CancelGuard(cancel_not_supported_message(unit_noun, container_noun)),
-        _run_state=CapabilityStateGuard(unit_noun, container_noun),
+        _run_state=unit_capability_state(
+            ctx._run_state,  # pyright: ignore[reportPrivateUsage]
+            unit_noun=unit_noun,
+            container_noun=container_noun,
+        ),
     )
 
 

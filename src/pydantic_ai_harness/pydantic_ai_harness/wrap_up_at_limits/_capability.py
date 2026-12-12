@@ -109,6 +109,8 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     Pass a distinct `id` to keep them apart.
     """
 
+    # Only the model request hooks read and change it, in the run's own code, which a durable engine replays, so the
+    # default `durable='refuse'` keeps it out of every durable unit's payload.
     _timing: ClassVar[CapabilityState[_Timing]] = CapabilityState(_Timing)
 
     def __post_init__(self) -> None:
