@@ -296,11 +296,6 @@ A model operation that does not use the agent's default model records its model 
 (for example, `{name}__model.request.{model_id}`), so the execution history shows which model each
 checkpoint came from. The default model keeps the plain, suffix-less name.
 
-A step served from its checkpoint emits no telemetry: [instrumentation](https://pydantic.dev/docs/ai/integrations/logfire/)
-records a model request's or tool call's span, and a model request's token and cost metrics, in the
-invocation that ran it, and an agent run's span in each invocation that did work for it. A resumed
-execution's traces show only the work that invocation did, and costs are counted once.
-
 Upgrading Pydantic AI to a version in which stateless
 [`OpenAICompaction`](../models/openai.md#message-compaction) emits
 [compaction events](../capabilities/compaction.md#compaction-events) adds two
@@ -461,6 +456,10 @@ overrides it key by key, so a tool that sets only `step_semantics` keeps the bas
 
 `AWSLambdaDurability` orders itself innermost, so any other capability's contribution to a model
 request is already applied inside the durable step. Attach it alongside other capabilities as usual.
+
+## Telemetry
+
+`AWSLambdaDurability` emits no spans of its own. A step served from its checkpoint emits no telemetry: [instrumentation](../capabilities/instrumentation.md) records a model request's or tool call's span, and a model request's token and cost metrics, in the invocation that ran it, and an agent run's span in each invocation that did work for it. A resumed execution's traces show only the work that invocation did, and costs are counted once.
 
 ## Further reading
 

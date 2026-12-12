@@ -40,7 +40,8 @@ from ._enqueue import (
     set_pending_priority,
     stamp_capability_parts,
 )
-from ._telemetry import RunInstrumentation
+from ._run_durability import RunDurability
+from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
 
@@ -582,6 +583,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     _capability: AbstractCapability[RunContextAgentDepsT] | None = field(default=None, repr=False)
     """The capability whose hook is currently being dispatched, if any."""
 
+    _dispatched_capability: AbstractCapability[RunContextAgentDepsT] | None = field(
+        default=None, repr=False, compare=False
+    )
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The capability that owned the current tool when its call was dispatched. A realtime session's per-step refresh can
+    take it out of `capabilities` while the call still runs; what the call enqueues or emits after that is still its.
+    """
+
     _dispatched_tool_name: str | None = field(default=None, repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -595,6 +605,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     Who approved the current tool call, from `DeferredToolResults.answered_by`, set when a resumed call is
     approved. The `Instrumentation` capability records it on the call's `execute_tool` span.
+    """
+
+    _run_span: SpanReference | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The run's span, stored when the context is built so it travels with the context, also into a durable unit.
+    Read through `RunInstrumentation.run_span`. Excluded from equality because span ids differ on every attempt.
+    """
+
+    _tool_call_span: SpanReference | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The `execute_tool` span of the tool call a durable unit's context belongs to, carried in from the dispatching
+    process, where the span is bound for the call instead. Read through `RunInstrumentation.tool_call_span`.
     """
 
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
@@ -616,6 +640,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     still receives it, so an unrelated toolset it lists with that context reads its tools' counts
     under the wrapper's names. Excluded from equality because it is listing bookkeeping, not run
     state.
+    """
+
+    user_id: str | None = None
+    """Identifier of the end user this run is for, if the application set one.
+
+    The `user_id` argument to `Agent.run` (etc.), or the one inherited from the run that started this one
+    (for example a tool or delegate calling `agent.run(...)` without its own `user_id`), fixed for the run.
+    It is only ever set by the application: never read from message history, run metadata or client input.
+    It names the user; it doesn't change what anyone, user or model, is allowed to do.
     """
 
     @property
@@ -700,8 +733,20 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return find_durability(self.agent.root_capability if self.agent is not None else None)
 
     @property
+    def durability(self) -> RunDurability:
+        """How the durable engine running this code runs it, for a capability that adapts to durable execution.
+
+        Always set: outside a durable workflow or flow, [`active`][pydantic_ai.tools.RunDurability.active] is `False`.
+        Its properties say what the engine does, such as whether it replays this code or runs function tools in it, so a
+        capability can adapt without checking which engine it is. See
+        [`RunDurability`][pydantic_ai.tools.RunDurability].
+        """
+        return RunDurability(self._run_durability)
+
+    @property
     def _run_durability(self) -> BaseDurabilityCapability[object] | None:
-        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too.
+        # Searches the run's own capability tree, so an engine passed to `run(capabilities=...)` counts too. A run has
+        # at most one: the agent refuses a second before the run starts.
         return find_durability(self.root_capability) if self.root_capability is not None else self._durability
 
     @property
@@ -1216,10 +1261,57 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # consumer to drain the buffered event and dispatch it a second time.
         await dispatch_event_immediate(self, event)
 
+    def attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
+        """A copy of this context that acts as `capability`'s own, as the context its hooks receive during a run does.
+
+        Use it to call a capability's hook directly, as in a unit test: on the copy,
+        [`instrumentation`][pydantic_ai.tools.RunContext.instrumentation] records the hook's spans for the capability,
+        stamped with its `telemetry_namespace` and its `id` if it has one, instead of raising a `UserError`. During a
+        run, what the copy [`enqueue`s][pydantic_ai.tools.RunContext.enqueue] is held to the capability's
+        [`authority`][pydantic_ai.capabilities.AbstractCapability.authority], and its
+        [`emit`][pydantic_ai.tools.RunContext.emit] stamps the capability's id on events that don't already carry one.
+        An event's `capability_id` records provenance, not proof: any capability can set it on an event it emits, so
+        don't authorize on it. A context built outside a run has no event stream or message queue, so `emit` and
+        `enqueue` still raise.
+
+        Only a context application code holds can be attributed: a context a capability's hook or tool received already
+        belongs to that capability. A durable unit's context whose payload doesn't say which capability its tool belongs
+        to, such as one from an older worker or a custom serializer, or one for a unit that isn't a tool call, is refused
+        too.
+
+        Args:
+            capability: The capability to attribute this context to. It doesn't have to be registered with the run.
+
+        Returns:
+            A new context; this one is unchanged.
+
+        Raises:
+            UserError: If this context belongs to a capability, or is a durable unit's that doesn't say whether it does.
+        """
+        # A hook's context names its capability; a capability's tool is stamped with its id, even one this run can't
+        # find, which still makes the tool the capability's, not the application's. Named by its id or class, never
+        # its repr, which could quote the capability's configuration.
+        own = self._own_capability()
+        owner = (own.id or type(own).__name__) if own is not None else self._dispatched_tool_capability_id()
+        if owner is not None:
+            raise UserError(
+                f'This context already belongs to capability {owner!r}, and a capability cannot act as another one. '
+                'Use the context as it is: it already records and enqueues for its own capability. To call a hook '
+                'directly, as in a unit test, attribute a `RunContext` you built yourself.'
+            )
+        if self._tool_owner_unresolved():
+            raise UserError(
+                "This durable unit's context can't tell whether its tool belongs to a capability, so it can't be "
+                'attributed to one. To call a hook directly, as in a unit test, attribute a `RunContext` you built '
+                'yourself.'
+            )
+        return self._attributed_to(capability)
+
     def _attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
         """This context as `capability`'s own, so what it enqueues is held to the capability's authority.
 
-        For code a capability runs outside its hooks, such as its `for_run` or a `DynamicCapability` factory.
+        For code a capability runs outside its hooks, such as its `for_run` or a `DynamicCapability` factory. The
+        framework attributes top-down, so unlike `attributed_to` it may re-attribute a context a capability owns.
         """
         if type(self) is RunContext:
             ctx = copy(self)
@@ -1233,16 +1325,35 @@ class RunContext(Generic[RunContextAgentDepsT]):
         capability = self._capability
         if capability is not None:
             return next((run_id for run_id, cap in self.capabilities.items() if cap is capability), capability.id)
+        tool_capability_id = self._dispatched_tool_capability_id()
+        # A tool whose capability a refresh took out of the run while it ran still names that capability.
+        if tool_capability_id in self.capabilities or self._dispatched_capability is not None:
+            return tool_capability_id
+        return None
+
+    def _tool_owner_unresolved(self) -> bool:
+        """Whether this context's tool may belong to a capability it can't name, so `attributed_to` must fail closed."""
+        return False
+
+    def _own_capability(self) -> AbstractCapability[RunContextAgentDepsT] | None:
+        """The capability this context was attributed to, or `None`.
+
+        Read so that a durable unit's context, which carries one only for a capability's own operation, doesn't raise.
+        """
+        return self.__dict__.get('_capability')
+
+    def _dispatched_tool_capability_id(self) -> str | None:
+        """The capability id stamped on the tool this context is for, whether or not the run has that capability."""
         if (
-            (tool_name := self._dispatched_tool_name or self.tool_name) is not None
-            and self.tool_manager is not None
+            # The tool manager first: a durable unit's context has none, and may not carry the tool's name either.
+            self.tool_manager is not None
             and self.tool_manager.tools is not None
+            and (tool_name := self._dispatched_tool_name or self.tool_name) is not None
+            and (tool := self.tool_manager.tools.get(tool_name)) is not None
         ):
-            if (tool := self.tool_manager.tools.get(tool_name)) is not None:
-                # `CapabilityOwnedToolset` stamps the owning capability's run id on the tool definition,
-                # covering capabilities that rely on an implicit (derived) id as well as explicit ones.
-                tool_capability_id = tool.tool_def.capability_id
-                return tool_capability_id if tool_capability_id in self.capabilities else None
+            # `CapabilityOwnedToolset` stamps the owning capability's run id on the tool definition,
+            # covering capabilities that rely on an implicit (derived) id as well as explicit ones.
+            return tool.tool_def.capability_id
         return None
 
     def enqueue(
@@ -1376,6 +1487,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """
         capability_id = self._calling_capability_id()
         owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
+        if owner is None:
+            # A tool whose capability a refresh took out of the run while it ran is still held to its authority.
+            owner = self._dispatched_capability
         # An app-facing callback capability, such as `Hooks`, runs the application's own functions: what they enqueue
         # is the application's, as `emit` treats their events.
         if owner is not None and owner._emits_app_events:  # pyright: ignore[reportPrivateUsage]
@@ -1406,7 +1520,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 stacklevel=stacklevel,
             )
 
-    def request_compaction(self, *, reason: _messages.CompactionReason = 'manual', focus: str | None = None) -> None:
+    def request_compaction(
+        self,
+        *,
+        reason: _messages.CompactionReason = 'manual',
+        focus: str | None = None,
+        capability: AbstractCapability[Any] | None = None,
+        fallback: bool = False,
+    ) -> None:
         """Ask for the message history to be compacted before the next attempt at a model request.
 
         The next attempt runs the capabilities' [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history]
@@ -1428,13 +1549,29 @@ class RunContext(Generic[RunContextAgentDepsT]):
         the earlier one on a tie. It keeps every focus: when both have a different one, the earlier first, separated
         by a blank line.
 
+        With `capability`, only that capability compacts, like a trigger that comes with its own way of compacting
+        and shouldn't make a summarizer next to it compact sooner than it was configured to. A capability that
+        wraps it, like a plugin's guard, compacts for it; a capability that only a compaction capability like
+        `FallbackCompaction` holds isn't one of the run's, so scope the request to the one the agent was given.
+        With `fallback=True` as well, the other capabilities may compact once it declined. A request for one
+        capability merged into one for any capability can be served by any; two requests for different
+        capabilities merge into one for both, with a fallback when either had one.
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
+
         Args:
             reason: Why compaction is needed, passed on to the hooks and the compaction events.
             focus: What the compaction should keep, like the argument to a `/compact` command.
+            capability: The capability to compact with, the same object the agent was given, or `None` for any
+                of them, in capability order. See
+                [`CompactionRequest.capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities].
+            fallback: Let the other capabilities compact when `capability` declines. Only valid with `capability`.
 
         Raises:
             UserError: If this `RunContext` isn't backed by a running agent, or it's inside a durable unit
-                such as a Temporal activity, whose result is replayed without running it again.
+                such as a Temporal activity, whose result is replayed without running it again, or if `fallback`
+                is set without `capability`.
         """
         # Read via `__dict__`, like `cancel`: a context rebuilt inside a durable unit raises for fields it
         # wasn't given, and this one never crosses that boundary.
@@ -1444,7 +1581,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 '`request_compaction` is only available during an agent run (from tools or capability hooks) '
                 'in the same process as the run itself. This `RunContext` has no run to compact.'
             )
-        requests.request(RequestedCompaction(reason=reason, focus=focus))
+        requests.request(
+            RequestedCompaction.scoped(reason=reason, focus=focus, capability=capability, fallback=fallback)
+        )
 
     def dequeue(self, enqueue_id: str) -> bool:
         """Remove a message queued with [`enqueue`][pydantic_ai.tools.RunContext.enqueue] before it's delivered.
@@ -1745,10 +1884,18 @@ _CURRENT_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
 
 
 def get_current_run_context() -> RunContext[Any] | None:
-    """Get the current run context, if one is set.
+    """Get the current run context, so code without a `RunContext` argument can find the run it belongs to.
+
+    It is set for the whole agent run once `wrap_run` calls its handler: the run's other hooks, tools, output
+    validators, history processors and event stream handlers see it, and so does any task they start, which
+    inherits it. `wrap_run` gets `ctx` as an argument, and before it calls its handler there is no current run
+    context, so a durable operation it calls there without a `RunContext` runs inline. Where a step has a context of its
+    own (a model request, a tool call), that step's context is current for its duration. A run started inside
+    another, such as a sub-agent run from a tool, sees its own context and restores the outer run's when it ends.
+    Inside a durable execution unit (a Temporal activity, a DBOS step, ...) it's the context the unit was given.
 
     Returns:
-        The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` if not in an agent run.
+        The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` outside an agent run.
     """
     return _CURRENT_RUN_CONTEXT.get()
 
@@ -1768,6 +1915,18 @@ def set_current_run_context(run_context: RunContext[Any] | None) -> Generator[No
         yield
     finally:
         _CURRENT_RUN_CONTEXT.reset(token)
+
+
+def swap_current_run_context(run_context: RunContext[Any] | None) -> RunContext[Any] | None:
+    """Make `run_context` the current run context and return the one it replaced.
+
+    For a scope that can be closed in a different `Context` than it was entered in, where
+    `set_current_run_context`'s `reset` raises:
+    restore by swapping the returned context back in.
+    """
+    previous = _CURRENT_RUN_CONTEXT.get()
+    _CURRENT_RUN_CONTEXT.set(run_context)
+    return previous
 
 
 _CURRENT_REQUEST_ATTEMPT: ContextVar[int] = ContextVar('pydantic_ai.current_request_attempt', default=1)

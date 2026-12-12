@@ -16,7 +16,14 @@ from typing import Literal, Protocol
 
 from pr_gates import Commit, GateError, GhCli, Label
 from pydantic import BaseModel, Field, TypeAdapter
-from review_areas import LABEL_PREFIX, floor_areas, label_for, valid_claims
+
+# Optional: a pull request runs its own branch's copy of this workflow but this script from the default branch, and a
+# branch older than #16568 does not check `review_areas.py` out. Area labeling is then skipped until the branch merges
+# main; the status itself still publishes.
+try:
+    import review_areas
+except ImportError:
+    review_areas = None
 
 CONTEXT = 'PR Review Checks'
 RUN_LABEL = 'trusted:ci-run'
@@ -327,15 +334,18 @@ def area_labels(
     the gate recomputes the path floor itself. The labeler's ids come from model output, so only ids in the area table
     count, and a label failure never fails the publish.
     """
+    if review_areas is None:
+        print(f'{LABELER}: review_areas.py is not checked out (a branch older than #16568); area labels skipped.')
+        return {}
     wanted: dict[str, AreaEvidence] = {}
     if result is not None:
         claims = [(claim.area, claim.evidence) for claim in result.areas]
-        accepted = valid_claims(claims)
+        accepted = review_areas.valid_claims(claims)
         if len(claims) != len(accepted):
             print(f'{LABELER}: discarded {len(claims) - len(accepted)} claims that name no area or repeat one.')
-        wanted = {label_for(area): ('claim', evidence) for area, evidence in accepted.items()}
-    floor = floor_areas(path for file in files for path in (file.filename, file.previous_filename))
-    wanted |= {label_for(area): ('floor', path) for area, path in floor.items()}
+        wanted = {review_areas.label_for(area): ('claim', evidence) for area, evidence in accepted.items()}
+    floor = review_areas.floor_areas(path for file in files for path in (file.filename, file.previous_filename))
+    wanted |= {review_areas.label_for(area): ('floor', path) for area, path in floor.items()}
     wanted = {label: evidence for label, evidence in wanted.items() if label not in existing}
     if not wanted:
         return {}
@@ -344,7 +354,7 @@ def area_labels(
         writers: dict[str, bool] = {}
         declined: set[str] = set()
         for actor, label in github.label_removals():
-            if actor.type != 'User':
+            if actor.type != 'User' or not label.startswith(review_areas.LABEL_PREFIX):
                 continue
             if actor.login not in writers:
                 writers[actor.login] = github.permission(actor.login) in WRITE_PERMISSIONS
@@ -502,16 +512,13 @@ class ReviewChecksGhCli(GhCli):
         self._api('--method', 'POST', '--input', '-', f'{self._issue}/labels', input=json.dumps({'labels': labels}))
 
     def label_removals(self) -> list[tuple[Actor, str]]:
-        """Each removal of an area label from this pull request, with the account that removed it."""
+        """Each label removal from this pull request, with the account that removed it."""
         pages = _EVENT_PAGES.validate_json(self._api('--paginate', '--slurp', f'{self._issue}/events?per_page=100'))
         return [
             (event.actor, event.label.name)
             for page in pages
             for event in page
-            if event.event == 'unlabeled'
-            and event.label is not None
-            and event.label.name.startswith(LABEL_PREFIX)
-            and event.actor is not None
+            if event.event == 'unlabeled' and event.label is not None and event.actor is not None
         ]
 
     def status(self, head: str, state: CommitStatus, description: str, url: str) -> None:

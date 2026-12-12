@@ -50,9 +50,18 @@ AREAS: tuple[Area, ...] = (
             'model profiles, providers and their clients, embeddings, image generation, batch APIs, fallback and '
             'model settings, and the known model names.'
         ),
-        doc='pydantic_ai_slim/pydantic_ai/models/AGENTS.md, agent_docs/provider-adapters.md',
+        doc=(
+            'pydantic_ai_slim/pydantic_ai/models/AGENTS.md, pydantic_ai_slim/pydantic_ai/providers/AGENTS.md, '
+            'pydantic_ai_slim/pydantic_ai/profiles/AGENTS.md, pydantic_ai_slim/pydantic_ai/embeddings/AGENTS.md, '
+            'pydantic_ai_slim/pydantic_ai/images/AGENTS.md, agent_docs/provider-adapters.md'
+        ),
         floor=_floor(
-            rf'{_SLIM}(models|providers|profiles|embeddings|images)/.*|docs/models/.*|tests/(models|providers|profiles)/.*'
+            rf'{_SLIM}(models|providers|profiles|embeddings|images)/.*|{_SLIM}(_model_errors|_fallback|direct)\.py'
+            r'|pydantic_ai_slim/pyproject\.toml|agent_docs/provider-adapters\.md'
+            r'|docs/(models|api/models)/.*|docs/api/(embeddings|images|direct|profiles|providers)\.md'
+            r'|docs/(embeddings|image-generation|batch)\.md'
+            r'|tests/(models|providers|profiles|cassettes/test_embeddings|cassettes/test_images)/.*'
+            r'|tests/(test_embeddings|test_embeddings_error_categories|test_images|test_direct)\.py'
         ),
     ),
     Area(
@@ -89,7 +98,7 @@ AREAS: tuple[Area, ...] = (
             'Tools, toolsets and MCP: tool definitions and schemas, JSON schema handling, the tool manager, '
             'toolset wrappers, MCP clients and servers, native (builtin) tools and the common tools.'
         ),
-        doc='pydantic_ai_slim/pydantic_ai/toolsets/AGENTS.md, native_tools/AGENTS.md',
+        doc='agent_docs/tools-and-mcp.md, pydantic_ai_slim/pydantic_ai/toolsets/AGENTS.md, native_tools/AGENTS.md',
         floor=_floor(
             rf'{_SLIM}(tools|tool_manager|mcp|_mcp|_mcp_apps|_mcp_compat|_function_schema|_tool_execution'
             rf'|_ssrf|_tool_search|_json_schema[^/]*)\.py'
@@ -117,7 +126,8 @@ AREAS: tuple[Area, ...] = (
         doc='pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md',
         floor=_floor(
             rf'{_SLIM}(durable_exec/.*|_durable_replay\.py)|docs/durable_execution/.*|tests/durable_exec/.*'
-            rf'|{_HARNESS}(_durable\.py|temporal/.*|dbos/.*|prefect/.*|absurd/.*|azure_durable_task/.*)'
+            rf'|{_HARNESS}(_durable\.py|temporal/.*|dbos/.*|prefect/.*|absurd/.*|azure_durable_task/.*'
+            r'|aws_lambda/.*|pgtask/.*|render/.*|sub_agents/_capability\.py|sub_agents/_toolset\.py)'
             r'|scripts/durable_exec_contract\.(json|py)|tests/temporal_utils\.py'
         ),
     ),
@@ -185,8 +195,8 @@ AREAS: tuple[Area, ...] = (
     ),
     Area(
         id='evals-graph',
-        scope='pydantic_evals and pydantic_graph: evaluators, datasets, reporting, graph nodes and persistence.',
-        doc='none yet',
+        scope='pydantic_evals and pydantic_graph: evaluators, datasets, reporting, graph nodes.',
+        doc='agent_docs/evals.md, agent_docs/graph.md',
         floor=_floor(r'(pydantic_evals|pydantic_graph)/.*|docs/(evals|graph)/.*|tests/(evals|graph)/.*'),
     ),
     Area(

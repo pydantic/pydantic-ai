@@ -224,6 +224,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/__init__.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_bridge.py::<module>"
       ]
@@ -882,6 +883,30 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context"
       ]
     },
+    "RunContext._dispatched_capability": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field"
+      ]
+    },
+    "RunContext._dispatched_tool_capability_id": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._dispatched_tool_capability_id"
+      ]
+    },
     "RunContext._dispatched_tool_name": {
       "engines": [
         "durable_exec"
@@ -893,7 +918,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::_dispatched_tool_def"
       ]
     },
     "RunContext._durable_operations": {
@@ -1091,6 +1116,19 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_run_held_toolset"
       ]
     },
+    "RunContext._run_span": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field"
+      ]
+    },
     "RunContext._tool_call_order": {
       "engines": [
         "durable_exec"
@@ -1100,6 +1138,19 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects"
+      ]
+    },
+    "RunContext._tool_call_span": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field"
       ]
     },
     "RunContext._tool_name_path": {
@@ -1118,6 +1169,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::DurableDynamicToolset._ctx_for_unit",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::DurableDynamicToolset.get_tools",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_project_run_context"
+      ]
+    },
+    "RunContext._tool_owner_unresolved": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._tool_owner_unresolved"
       ]
     },
     "RunContext.active_capability_ids": {
@@ -1303,6 +1365,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_project_run_context"
       ]
     },
+    "RunContext.durability": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_patches.py::replay_patched"
+      ]
+    },
     "RunContext.emit": {
       "engines": [
         "durable_exec",
@@ -1319,6 +1392,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_run_context.py::TemporalRunContext.emit",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_compat.py::RenderRunContext.emit",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_protocol.py::apply_effects"
+      ]
+    },
+    "RunContext.instrumentation": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context"
       ]
     },
     "RunContext.instrumentation_version": {
@@ -1590,6 +1674,8 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::HatchetDurability._publish_terminal_event",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::HatchetDurability.wrap_run",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::HatchetDurability.wrap_run_event_stream",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::PrefectDurability._replay_stable_token",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::PrefectExternalEventWaiter.wait",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_operation_backend.py::PrefectOperationBackend.execute"
       ]
     },
@@ -1678,7 +1764,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::_dispatched_tool_def"
       ]
     },
     "RunContext.tool_name": {
@@ -1793,6 +1879,27 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_project_run_context"
       ]
     },
+    "RunContext.user_id": {
+      "engines": [
+        "durable_exec",
+        "prefect",
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._durable_run_context_scope",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_project_run_context",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability._tool_run_context_scope",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel.__init__.cancel_suspended_response_activity",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_run_context.py::activity_run_context"
+      ]
+    },
     "RunContext.validation_context": {
       "engines": [
         "durable_exec",
@@ -1897,6 +2004,7 @@
     "get_current_run_context": {
       "engines": [
         "durable_exec",
+        "prefect",
         "temporal"
       ],
       "kinds": [
@@ -1906,6 +2014,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::<module>"
       ]
     },
@@ -1925,13 +2034,27 @@
     },
     "set_current_run_context": {
       "engines": [
-        "durable_exec"
+        "durable_exec",
+        "temporal"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_run_context.py::<module>"
+      ]
+    },
+    "swap_current_run_context": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::<module>"
       ]
     },
     "with_tool_name_path": {
@@ -1954,6 +2077,94 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
+      ]
+    }
+  },
+  "pydantic_ai_slim/pydantic_ai/_run_durability.py": {
+    "RunDurability._patched": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_patches.py::replay_patched"
+      ]
+    }
+  },
+  "pydantic_ai_slim/pydantic_ai/_run_user.py": {
+    "bind_user_id": {
+      "engines": [
+        "durable_exec",
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._durable_run_context_scope",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel.__init__.cancel_suspended_response_activity",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_run_context.py::activity_run_context"
+      ]
+    },
+    "resolve_user_id": {
+      "engines": [
+        "dbos"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.compact_history",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.run",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.run_sync"
+      ]
+    },
+    "swap_user_id": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability._tool_run_context_scope"
+      ]
+    }
+  },
+  "pydantic_ai_slim/pydantic_ai/_telemetry.py": {
+    "RunInstrumentation.run_span": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context"
+      ]
+    },
+    "RunInstrumentation.tool_call_span": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context"
+      ]
+    },
+    "SpanReference": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>"
       ]
     }
   },
@@ -2155,7 +2366,8 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::<module>"
       ]
     },
     "override_now_utc": {
@@ -3067,11 +3279,13 @@
       ],
       "kinds": [
         "annotation_only",
+        "attribute_read",
         "import"
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::_overridden_base_hooks",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::<module>",
@@ -3321,13 +3535,16 @@
     },
     "AbstractCapability.for_run": {
       "engines": [
+        "dbos",
         "durable_exec"
       ],
       "kinds": [
-        "attribute_read"
+        "attribute_read",
+        "override"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::recover_capability"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::recover_capability",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::DBOSDurability.for_run"
       ]
     },
     "AbstractCapability.get_default_conversation_id": {
@@ -3488,6 +3705,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_operation_capability_id",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::_marked_methods",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::durable_operation_dispatch",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::operation_capability",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::recover_capability",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_unclaimed_native_url_ids"
       ]
@@ -3579,6 +3797,7 @@
         "durable_exec",
         "hatchet",
         "pgtask",
+        "prefect",
         "temporal"
       ],
       "kinds": [
@@ -3590,6 +3809,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::DBOSDurability.wrap_run",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::HatchetDurability.wrap_run",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::_TerminalEventPublisher.wrap_run",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::PrefectDurability.wrap_run",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability.wrap_run",
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_capability.py::AbsurdDurability.wrap_run",
         "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_capability.py::AWSLambdaDurability.wrap_run",
@@ -3675,6 +3895,7 @@
         "durable_exec",
         "hatchet",
         "pgtask",
+        "prefect",
         "temporal"
       ],
       "kinds": [
@@ -3685,6 +3906,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_capability.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_capability.py::<module>",
@@ -3978,7 +4200,19 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>"
+      ]
+    },
+    "WrapperCapability.id": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::operation_capability"
       ]
     },
     "WrapperCapability.wrapped": {
@@ -3992,6 +4226,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._find_in",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_override_capabilities",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_holds_durability",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::operation_capability",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::has_retry_on_model_errors.visit"
       ]
     }
@@ -4520,6 +4755,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_spec.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_transports.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_mcp_toolset.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/__init__.py::<module>",
@@ -4607,6 +4843,7 @@
         "dbos",
         "durable_exec",
         "pgtask",
+        "prefect",
         "temporal"
       ],
       "kinds": [
@@ -4616,6 +4853,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/__init__.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_capability.py::<module>",
@@ -4629,6 +4867,7 @@
         "dbos",
         "durable_exec",
         "pgtask",
+        "prefect",
         "temporal"
       ],
       "kinds": [
@@ -4638,6 +4877,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/__init__.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_capability.py::<module>",
@@ -4650,6 +4890,7 @@
         "aws_lambda",
         "dbos",
         "pgtask",
+        "prefect",
         "temporal"
       ],
       "kinds": [
@@ -4657,6 +4898,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::DBOSExternalEventWaiter.wait",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::PrefectExternalEventWaiter.wait",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::TemporalExternalEventWaiter.wait",
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_external_events.py::AbsurdExternalEventWaiter.wait",
         "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_capability.py::_CallbackWaiter.wait",
@@ -4685,6 +4927,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::TemporalExternalEventWaiter._ask"
       ]
     },
+    "_announce_wait": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>"
+      ]
+    },
     "_refuse_unsupported_external_events": {
       "engines": [
         "durable_exec"
@@ -4701,6 +4954,7 @@
         "absurd",
         "dbos",
         "pgtask",
+        "prefect",
         "temporal"
       ],
       "kinds": [
@@ -4708,6 +4962,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/pgtask/_external_events.py::<module>"
@@ -4720,6 +4975,7 @@
         "dbos",
         "durable_exec",
         "pgtask",
+        "prefect",
         "temporal"
       ],
       "kinds": [
@@ -4729,6 +4985,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/__init__.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_capability.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_capability.py::<module>",
@@ -4947,6 +5204,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
       ]
     },
+    "BaseToolReturnPart.ui_visibility": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+      ]
+    },
     "CapabilityEvent": {
       "engines": [
         "durable_exec",
@@ -5039,6 +5307,28 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
+      ]
+    },
+    "CapabilityLoadDeltaPart": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
+      ]
+    },
+    "CapabilityLoadDeltaPart.unloaded": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
       ]
     },
     "CapabilityPart": {
@@ -5160,6 +5450,50 @@
       ],
       "sites": [
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_compat.py::RenderRunContext.emit"
+      ]
+    },
+    "DeferredToolCallsWaitEndEvent.event_kind": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
+      ]
+    },
+    "DeferredToolCallsWaitEndEvent.name": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "projected_field"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.name"
+      ]
+    },
+    "DeferredToolCallsWaitStartEvent.event_kind": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
+      ]
+    },
+    "DeferredToolCallsWaitStartEvent.name": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "projected_field"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.name"
       ]
     },
     "DeferredToolRequestsEvent.event_kind": {
@@ -5449,7 +5783,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_excluded_fields"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
       ]
     },
     "ModelResponse.provider_name": {
@@ -5616,6 +5950,28 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
       ]
     },
+    "PartDeltaEvent": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>"
+      ]
+    },
+    "PartDeltaEvent.delta": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_publishing"
+      ]
+    },
     "PartDeltaEvent.event_kind": {
       "engines": [
         "temporal"
@@ -5770,6 +6126,39 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_tool_return_with_raw_content"
       ]
     },
+    "TextPartDelta.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_publishing"
+      ]
+    },
+    "ThinkingPartDelta": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>"
+      ]
+    },
+    "ThinkingPartDelta.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_publishing"
+      ]
+    },
     "ToolAvailabilityDeltaEvent.event_kind": {
       "engines": [
         "temporal"
@@ -5779,6 +6168,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
+      ]
+    },
+    "ToolCallPartDelta.provider_details": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_publishing"
       ]
     },
     "ToolKindLike": {
@@ -5862,6 +6262,28 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
+      ]
+    },
+    "ToolReturnPart": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
+      ]
+    },
+    "ToolReturnPart.answered_by": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
       ]
     },
     "ToolsetInstructionSource": {
@@ -5961,17 +6383,15 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace._ensure"
       ]
     },
-    "_JOURNAL_CONTEXT": {
+    "_FILE_DIGESTS_KEY": {
       "engines": [
-        "durable_exec",
-        "temporal"
+        "absurd"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_codec.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_payload_converter.py::<module>"
+        "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_operation_backend.py::<module>"
       ]
     },
     "_PYDANTIC_AI_METADATA_KEY": {
@@ -7968,6 +8388,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_event_stream.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>",
@@ -8098,7 +8519,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::_dispatched_tool_def"
       ]
     },
     "ToolManager.parallel_execution_mode": {
@@ -8420,6 +8841,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_operation.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_mcp_toolset.py::<module>",
@@ -8442,11 +8864,12 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_excluded_fields"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
       ]
     },
     "ToolDefinition.capability_id": {
       "engines": [
+        "durable_exec",
         "render",
         "temporal"
       ],
@@ -8454,6 +8877,7 @@
         "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_legacy_url_ids",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_compat.py::prepare_function_call_params"
       ]
@@ -8468,6 +8892,18 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._durable_opts_out",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::resolve_tool_durable_config"
+      ]
+    },
+    "ToolDefinition.kind": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_check_rebuilt_tool_def",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::tool_def_fingerprint"
       ]
     },
     "ToolDefinition.metadata": {
@@ -8508,7 +8944,20 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_engine_support.py::_validating_function_schema",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_check_rebuilt_tool_def",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::run_args_validator"
+      ]
+    },
+    "ToolDefinition.parameters_json_schema": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_check_rebuilt_tool_def",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::tool_def_fingerprint"
       ]
     },
     "ToolDefinition.sequential": {
@@ -8554,7 +9003,18 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_excluded_fields"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+      ]
+    },
+    "ToolDefinitionKind": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
       ]
     },
     "ToolFuncEither": {
@@ -8889,6 +9349,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_runtime_toolsets.py::reject_unsupported_runtime_toolsets",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::DurableToolsetBase.id",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_check_rebuilt_tool_def",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_dynamic_tool",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_run_held_toolset",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::prefectify_toolset",

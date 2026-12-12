@@ -34,7 +34,6 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai_harness._capability_tree import capabilities_of_type
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._plan_mode_kinds import (
     EXIT_PLAN_MODE_KIND,
@@ -172,7 +171,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
             return _approved_in(ctx.messages, run_id=ctx.run_id)
         if (
             ctx.conversation_id is not None
-            and not in_durable_context(ctx)
+            and not ctx.durability.active
             and ctx.conversation_id in self._approved_conversations
         ):
             return True
@@ -237,7 +236,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
             result = self.on_approve(ctx)
             if inspect.isawaitable(result):
                 await result
-        if not callable(self.active) and ctx.conversation_id is not None and not in_durable_context(ctx):
+        if not callable(self.active) and ctx.conversation_id is not None and not ctx.durability.active:
             self._approved_conversations.add(ctx.conversation_id)
         # If the caller's `on_approve` already switched a dynamic `active` flag off, leave `_approved`
         # unset so re-entering plan mode later in the same run takes effect immediately.
@@ -292,7 +291,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
 class PlanMode(CombinedCapability[AgentDepsT]):
     """Planning mode that bundles `Planning`, filters mutating built-in tools while active, and exits in-run on approval.
 
-    While active, `PlanMode` denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`),
+    While active, `PlanMode` denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`) and the ACP editor's `write_file`,
     shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells,
     and `SubAgents` delegations (plus `message_task`/`answer_task` calls) whose target delegate is not marked
     `read_only=True`. `CodeMode` `'read-write'` mounts are downgraded to `'read-only'` while active. Other

@@ -65,7 +65,9 @@ from pydantic_ai.capabilities import (
     WrapModelRequestHandler,
     WrapperCapability,
 )
+from pydantic_ai.capabilities.conformance import CALLS
 from pydantic_ai.capabilities.model_fallback import _SpecFallbackError  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.durable_exec import conformance as durable_conformance
 from pydantic_ai.exceptions import (
     ContentFilterError,
     FallbackExceptionGroup,
@@ -4089,6 +4091,22 @@ Attempt 3.\
 """,
         ]
     )
+
+
+async def test_the_model_fallback_case_falls_back_without_an_engine(tmp_path: Path) -> None:
+    """Outside an engine, and unstreamed, the `ModelFallback` case's fallback makes the call and the step model answers.
+
+    It runs the case's own stand-ins offline, with no provider exchange to record, so it isn't a VCR test.
+    """
+    calls = CALLS['ModelFallback']
+    model = durable_conformance._scripted_model(calls.made, calls.model_profile)  # pyright: ignore[reportPrivateUsage]
+    capabilities = [part for part in calls.build(tmp_path) if isinstance(part, AbstractCapability)]
+    result = await Agent(model, deps_type=type(None), capabilities=capabilities).run(durable_conformance.PROMPT)
+    assert result.output == durable_conformance.ANSWER
+    assert [message.model_name for message in result.all_messages() if isinstance(message, ModelResponse)] == [
+        'conformance:fallback',
+        model.model_name,
+    ]
 
 
 # --- `passes`: going through the whole chain again ---

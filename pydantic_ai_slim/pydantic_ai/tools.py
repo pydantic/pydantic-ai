@@ -39,9 +39,10 @@ from ._deferred import (
     ToolApproved as ToolApproved,
     ToolDenied as ToolDenied,
 )
-from ._json_schema import UseEnumMemberDocstrings
+from ._json_schema import UseAsRubric, UseEnumMemberDocstrings, require_rubric_scale
 from ._run_context import AgentDepsT, RunContext
-from ._telemetry import RunInstrumentation
+from ._run_durability import RunDurability
+from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import EnumDocstringsUnavailableWarning, UserError
 from .function_signature import FunctionSignature
@@ -58,7 +59,9 @@ __all__ = (
     'ArgsValidatorFunc',
     'DocstringFormat',
     'RunContext',
+    'RunDurability',
     'RunInstrumentation',
+    'SpanReference',
     'SystemPromptFunc',
     'ToolFuncContext',
     'ToolFuncPlain',
@@ -316,6 +319,47 @@ def _warn_enum_source_unavailable(enum_cls: type[Enum]) -> None:
     )
 
 
+def _bound_rubric_levels(enum_cls: type[Enum], json_schema: JsonSchemaValue) -> None:
+    """Make the lowest and highest level of a `UseAsRubric` enum its `minimum` and `maximum`.
+
+    Plain JSON Schema bounds say the levels lie on one scale, where a custom keyword would be rejected by a
+    provider's strict mode.
+    """
+    levels = json_schema.get('enum', ())
+    if not levels or not all(isinstance(level, int) and not isinstance(level, bool) for level in levels):
+        raise UserError(
+            f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, so its members have to be whole numbers, '
+            f'one per level, but its values are {list(levels)!r}.'
+        )
+    # An alias member repeats its level in the schema's `enum`, so the scale is checked on the distinct levels.
+    require_rubric_scale(sorted(set(levels)), f'`{enum_cls.__qualname__}`', pick_one='a plain `IntEnum`')
+    json_schema['minimum'] = min(levels)
+    json_schema['maximum'] = max(levels)
+
+
+def _require_rubric_descriptions(enum_cls: type[Enum], declared: dict[str, str] | None) -> None:
+    """Refuse a `UseAsRubric` enum with a level whose docstring is missing or cannot be read.
+
+    Refused here rather than by a decision model, so that the bounds only ever mark levels that are all described: a
+    bounded whole-number set without descriptions is how a plain bounded choice is often written by hand, and a
+    decision model has to keep asking it as one.
+    """
+    if declared is None:
+        raise UserError(
+            f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, but the source its level docstrings are read from is '
+            'not available, and every level of a rubric has to say what it means. Define it with a `class` statement '
+            'in a notebook cell or in a module whose `.py` source is installed, or build the levels with `Rubric()`.'
+        )
+    # An alias's docstring describes the member it is an alias of, as in `GenerateToolJsonSchema.enum_schema`.
+    # A blank docstring says nothing about its level, so it counts as missing.
+    described = {member.name for name, member in enum_cls.__members__.items() if declared.get(name, '').strip()}
+    if undescribed := [member.name for member in enum_cls if member.name not in described]:
+        raise UserError(
+            f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, but {undescribed!r} have no docstring, and every '
+            'level of a rubric has to say what it means. Write a docstring under each member.'
+        )
+
+
 class GenerateToolJsonSchema(GenerateJsonSchema):
     def enum_schema(self, schema: core_schema.EnumSchema) -> JsonSchemaValue:
         # A docstring under an enum member describes that option, as `anyOf` of `const`s with descriptions
@@ -332,12 +376,16 @@ class GenerateToolJsonSchema(GenerateJsonSchema):
         enum_cls: type[Enum] = schema['cls']
         if not issubclass(enum_cls, UseEnumMemberDocstrings):
             return json_schema
+        if issubclass(enum_cls, UseAsRubric):
+            _bound_rubric_levels(enum_cls, json_schema)
         # A docstring is read under the name it was declared under, but an alias (`urgent = 'high'` beside
         # `high = 'high'`) is the same member, so the schema only ever names the canonical one. Resolve the
         # declared names through `__members__` so an alias's docstring describes the option it was written
         # for; `setdefault` keeps the canonical name's own docstring when both have one, since `__members__`
         # lists a member before its aliases.
         declared = _utils.enum_member_docstrings(enum_cls)
+        if issubclass(enum_cls, UseAsRubric):
+            _require_rubric_descriptions(enum_cls, declared)
         if declared is None:
             _warn_enum_source_unavailable(enum_cls)
             return json_schema
@@ -762,8 +810,10 @@ class ToolAnnotations:
     They state the tool author's intent so that capabilities (permission safelists, mutation tracking,
     staleness/checkpointing) can reason about how a tool behaves without pattern-matching tool
     names. A capability may act on an annotation that's set, since it was set on purpose; one left `None`
-    means nothing and never changes behavior. They're never sent to the model. Annotations on tools from
-    an MCP server are what that server declares, so only act on them for servers you trust.
+    means nothing and never changes behavior. They are not part of the tool schema a model receives; a
+    realtime session acts on [`long_running`][pydantic_ai.tools.ToolAnnotations.long_running] per
+    provider. Annotations on tools from an MCP server are what that server declares, so only act on them
+    for servers you trust.
 
     The default for every hint is `None`, meaning "unknown/unspecified", which is distinct from an
     explicit `True` or `False`.
@@ -879,9 +929,11 @@ class ToolDefinition:
     annotations: ToolAnnotations | None = None
     """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing how this tool behaves (read-only, destructive, idempotent, open-world, long-running, model-facing).
 
-    They're never sent to the model. They let capabilities reason
-    about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP `ToolAnnotations`
-    or from the `annotations` argument on `@agent.tool` / `Tool(...)`. Defaults to `None` (unknown).
+    They are not part of the tool schema a model receives; a realtime session acts on
+    [`long_running`][pydantic_ai.tools.ToolAnnotations.long_running] per provider. They let capabilities
+    reason about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP
+    `ToolAnnotations` or from the `annotations` argument on `@agent.tool` / `Tool(...)`. Defaults to `None`
+    (unknown).
     """
 
     timeout: float | None = None

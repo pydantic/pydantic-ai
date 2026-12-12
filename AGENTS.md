@@ -112,8 +112,8 @@ The repo contains a `uv` workspace defining multiple Python packages:
 
 - `pydantic-ai-slim` in `pydantic_ai_slim/`: the [agent framework](docs/agent.md), including the `Agent` class and `Model` classes for each model provider/API
     - This is a slim package with minimal dependencies and optional dependency groups for each model provider (e.g. `openai`, `anthropic`, `google`) or integration (e.g. `logfire`, `mcp`, `temporal`).
-- `pydantic-graph` in `pydantic_graph/`: the type-hint based [graph library](docs/graph.md) that powers the agent loop
-- `pydantic-evals` in `pydantic_evals/`: the [evaluation framework](docs/evals.md) for evaluating the arbitrary stochastic functions including LLMs and agents
+- `pydantic-graph` in `pydantic_graph/`: the type-hint based [graph library](docs/graph.md) that powers the agent loop ([contributor guide](agent_docs/graph.md))
+- `pydantic-evals` in `pydantic_evals/`: the [evaluation framework](docs/evals.md) for evaluating the arbitrary stochastic functions including LLMs and agents ([contributor guide](agent_docs/evals.md))
 - `clai` in `clai/`: a [CLI](docs/cli.md) (with an optional [web UI](docs/web.md)) to chat with Pydantic AI agents
 - `pydantic-ai-harness` in `src/pydantic_ai_harness/`: the [capability library](docs/harness/index.md) built on the packages above, with tests in `tests/harness/` and a contributor guide in `src/pydantic_ai_harness/AGENTS.md`. Released as `0.X.Y` alongside pydantic-ai `2.X.Y`.
 - `pydantic-ai-pax` in `src/pydantic_ai_pax/`: a capability-aware terminal client built on the harness, with tests in `tests/pax/` and a guide in `src/pydantic_ai_pax/AGENTS.md`. Released with the harness, alongside `pydantic-clai2` in `src/pydantic_clai2/`, its deprecated former name.
@@ -164,6 +164,8 @@ Additionally, always read the directory-specific instructions when working in th
 - [pydantic_ai_slim/pydantic_ai/agent/AGENTS.md](pydantic_ai_slim/pydantic_ai/agent/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/capabilities/AGENTS.md](pydantic_ai_slim/pydantic_ai/capabilities/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md](pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md)
+- [pydantic_ai_slim/pydantic_ai/embeddings/AGENTS.md](pydantic_ai_slim/pydantic_ai/embeddings/AGENTS.md)
+- [pydantic_ai_slim/pydantic_ai/images/AGENTS.md](pydantic_ai_slim/pydantic_ai/images/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/models/AGENTS.md](pydantic_ai_slim/pydantic_ai/models/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/models/anthropic/AGENTS.md](pydantic_ai_slim/pydantic_ai/models/anthropic/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/models/openai/AGENTS.md](pydantic_ai_slim/pydantic_ai/models/openai/AGENTS.md)

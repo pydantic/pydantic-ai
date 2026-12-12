@@ -20,6 +20,7 @@ from collections.abc import (
 from contextlib import (
     AbstractAsyncContextManager,
     AsyncExitStack,
+    ExitStack,
     asynccontextmanager,
     contextmanager,
 )
@@ -52,6 +53,7 @@ from .. import (
     _enqueue,
     _instructions,
     _output,
+    _run_user,
     _system_prompt,
     _usage_attribution,
     _utils,
@@ -109,6 +111,7 @@ from ..capabilities._dynamic import (
     DynamicCapability,
     ResolvedDynamicCapability,
     called_factories,
+    has_per_step_capabilities,
     wrap_capability_funcs,
 )
 from ..capabilities._ordering import collect_leaves, has_capability_type
@@ -379,10 +382,8 @@ class _WrapRunHandoff:
         # The run body executes in the caller's task. Bring its latest ContextVar values back
         # into this wrapper task before running the post-body lifecycle, so error/after hooks and
         # the post-handler half of `wrap_run` observe state produced while the run was active.
-        body_context = self.body_context
-        if body_context is not None:
-            for var in body_context:
-                var.set(body_context[var])
+        if self.body_context is not None:
+            _restore_body_context(self.body_context)
         if self.run_error is not None:
             error = self.extract(self.run_error)
             # The `finally` in `_run_lifecycle_hooks` cancels this task before it resumes on these, so this only
@@ -447,6 +448,17 @@ class _WrapRunHandoff:
             elif not isinstance(wrap_exc, asyncio.CancelledError) and wrap_exc is not run_error:
                 # Reached when `wrap_run` raises its own error, e.g. one that translates the handler's.
                 run_error.__context__ = wrap_exc  # pragma: lax no cover
+
+
+def _restore_body_context(body_context: contextvars.Context) -> None:
+    """Set the run body's latest context variable values in the post-body lifecycle task.
+
+    Except the `user_id` binding: that task was started with this run's, and a run a post-body hook starts is for this
+    run's user, not whichever the caller's task had bound.
+    """
+    for var in body_context:
+        if var is not _run_user.USER_ID_VAR:
+            var.set(body_context[var])
 
 
 @asynccontextmanager
@@ -1490,6 +1502,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """Construct an Agent from a spec dict or `AgentSpec`.
 
         This allows defining agents declaratively in YAML/JSON/dict form.
+        It constructs the class it's called on, so a subclass gets an instance of itself.
+        The subclass's `__init__` must accept the keyword arguments passed to it, or the call raises `TypeError`.
         Keyword arguments supplement the spec: scalar spec fields (like `name`,
         `retries`) are used as defaults that explicit arguments override, while
         `capabilities` from both sources are merged.
@@ -1556,7 +1570,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             model_from_spec(validated_spec.model, custom_provider_types) if validated_spec.model is not None else None
         )
 
-        agent = Agent(
+        agent = cls(
             model=effective_model,
             output_type=effective_output_type,
             instructions=merged_instructions or None,
@@ -1734,7 +1748,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """Construct an Agent from a YAML or JSON spec file.
 
         This is a convenience method equivalent to
-        `Agent.from_spec(AgentSpec.from_file(path), ...)`.
+        `Agent.from_spec(AgentSpec.from_file(path), ...)`. Like `from_spec`, it constructs the class it's called on.
 
         The file format is inferred from the extension (`.yaml`/`.yml` or `.json`)
         unless overridden with the `fmt` argument.
@@ -1875,6 +1889,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         deferred_tool_results: DeferredToolResults | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[AgentDepsT] = None,
@@ -1904,6 +1919,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         deferred_tool_results: DeferredToolResults | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[AgentDepsT] = None,
@@ -1933,6 +1949,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         deferred_tool_results: DeferredToolResults | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[AgentDepsT] = None,
@@ -2027,6 +2044,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             message_history: History of the conversation so far.
             deferred_tool_results: Optional results for deferred tool calls in the message history.
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
+            user_id: ID of the end user this run is for, readable as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id]. Set it from your application's own authentication, never from client input. If omitted, the run inherits the `user_id` of the run it was started from (say, by a tool or delegate), if any.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
                 Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
@@ -2071,34 +2089,37 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Claimed before any user-supplied code runs in this context, for the run's whole lifetime: a run a hook or
         # tool starts inside it isn't compaction-only. See `AbstractAgent.compact_history`.
         with claim_compaction_only_run() as compaction_only:
-            prepared = await self._prepare_run(
-                user_prompt,
-                output_type=output_type,
-                message_history=message_history,
-                deferred_tool_results=deferred_tool_results,
-                conversation_id=conversation_id,
-                conversation_revision=conversation_revision,
-                conversation_unsaved=conversation_unsaved,
-                conversation_unchecked=conversation_unchecked,
-                conversation_deferred_tool_requests=conversation.deferred_tool_requests if conversation else None,
-                run_id=run_id,
-                model=model,
-                instructions=instructions,
-                deps=deps,
-                model_settings=model_settings,
-                usage_limits=usage_limits,
-                cancellation_token=cancellation_token,
-                timeout=timeout,
-                usage=usage,
-                metadata=metadata,
-                retries=retries,
-                toolsets=toolsets,
-                capabilities=capabilities,
-                workspace=workspace,
-                compact=compact,
-                compaction_only=compaction_only,
-                spec=spec,
-            )
+            # `for_run()` hooks run during preparation, before the run's state exists.
+            with _run_user.bind_user_id(_run_user.resolve_user_id(user_id)):
+                prepared = await self._prepare_run(
+                    user_prompt,
+                    output_type=output_type,
+                    message_history=message_history,
+                    deferred_tool_results=deferred_tool_results,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    conversation_revision=conversation_revision,
+                    conversation_unsaved=conversation_unsaved,
+                    conversation_unchecked=conversation_unchecked,
+                    conversation_deferred_tool_requests=conversation.deferred_tool_requests if conversation else None,
+                    run_id=run_id,
+                    model=model,
+                    instructions=instructions,
+                    deps=deps,
+                    model_settings=model_settings,
+                    usage_limits=usage_limits,
+                    cancellation_token=cancellation_token,
+                    timeout=timeout,
+                    usage=usage,
+                    metadata=metadata,
+                    retries=retries,
+                    toolsets=toolsets,
+                    capabilities=capabilities,
+                    workspace=workspace,
+                    compact=compact,
+                    compaction_only=compaction_only,
+                    spec=spec,
+                )
             async with prepared.open() as agent_run:
                 yield agent_run
 
@@ -2110,6 +2131,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         deferred_tool_results: DeferredToolResults | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         conversation_revision: str | None = None,
         conversation_unsaved: list[_messages.ModelMessage] | None = None,
         conversation_unchecked: bool = False,
@@ -2215,6 +2237,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 message_history,
                 default=bootstrap_capability.get_default_conversation_id(resolved_run_id),
             ),
+            user_id=_run_user.resolve_user_id(user_id),
             conversation_revision=conversation_revision,
             conversation_unsaved=conversation_unsaved,
             conversation_unchecked=conversation_unchecked,
@@ -2223,6 +2246,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         _request_initial_compaction(state, compact)
 
         run_clock, deadline = await _run_clock_and_deadline(bootstrap_capability, resolved_run_id, timeout)
+        warn_near_request_limit = usage_limits is None
         usage_limits = usage_limits or _usage.UsageLimits()
 
         # `model_id` is the string the run's model was selected from, if any — carried through to
@@ -2316,6 +2340,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             pending_messages=state.pending_messages,
             run_id=state.run_id,
             conversation_id=state.conversation_id,
+            user_id=state.user_id,
             _cancellation=cancellation,
         )
 
@@ -2536,6 +2561,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             enter_model=model_resources.enter_selected_model,
             get_model_settings=model_settings_resolver.resolve,
             usage_limits=usage_limits,
+            warn_near_request_limit=warn_near_request_limit,
             max_output_retries=effective_output_toolset_max_retries,
             end_strategy=self.end_strategy,
             output_schema=output_schema,
@@ -4120,6 +4146,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         skipping it uses a capability that overrides `for_agent` (e.g. the durability capabilities)
         unbound, a silent divergence. KEEP the two call sites in sync.
         """
+        # Combined before they bind, as the agent's own are at construction, so `for_run` resolves one of each `id`.
+        extra_capabilities = _combine_layer_duplicates(extra_capabilities)
         root = self._effective_root_capability()
         _reject_second_of_a_kind([root, *extra_capabilities])
         _reject_under_a_new_engine([root, *extra_capabilities], unbound=extra_capabilities)
@@ -4378,13 +4406,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         # Re-extract get_*() from the resolved capability if anything is contributed per-run.
         capabilities = _build_run_capabilities(run_capability)
-        # Inject the loader only if a deferred capability is present AND `for_run` didn't already return
-        # one, or a second loader toolset then errors on the reserved `load_capability` name
-        # (cf. https://github.com/pydantic/pydantic-ai/issues/5047).
-        if inject_deferred_loader and (
-            any(capability.defer_loading is True for capability in capabilities.values())
-            and not has_capability_type([run_capability], DeferredCapabilityLoader)
-        ):
+        if inject_deferred_loader and _needs_deferred_loader(run_capability, capabilities):
             run_capability = CombinedCapability([run_capability, DeferredCapabilityLoader()])
             capabilities = _build_run_capabilities(run_capability)
 
@@ -4662,6 +4684,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         usage_limits: _usage.UsageLimits | None = None,
         metadata: AgentMetadata[AgentDepsT] | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         message_history: Sequence[_messages.ModelMessage] | None = None,
         run_lifecycle: bool = False,
@@ -4690,6 +4713,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # "fork off this history" here too rather than becoming a literal id shared by every such session.
         conversation_id = _agent_graph.resolve_conversation_id(conversation_id, message_history)
         run_id = _agent_graph.resolve_run_id(run_id, message_history)
+        user_id = _run_user.resolve_user_id(user_id)
         max_tool_retries = self._resolve_tool_retries()
         cancellation = RunCancellation() if run_lifecycle else None
         run_context = RunContext[AgentDepsT](
@@ -4705,6 +4729,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             usage_limits=usage_limits if usage_limits is not None else _usage.UsageLimits(request_limit=None),
             model_settings=None,
             conversation_id=conversation_id,
+            user_id=user_id,
             run_id=run_id,
             # Seed `ctx.messages` from `message_history` like `iter` does, so dynamic `@agent.instructions`
             # functions and capability `for_run` hooks see the prior conversation. KEEP IN SYNC with `iter`.
@@ -4749,14 +4774,16 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Realtime keeps its own surroundings: no `InstrumentedModel` unwrap, once-only model settings
         # (below), and the `_keep_native` drop plus the shared native ↔ local-tool swap (below). Keep
         # this in sync with the `iter` call site.
-        resolved_caps = await self._resolve_run_capabilities(
-            run_context,
-            base_capability=base_capability,
-            extra_capabilities=extra_capabilities,
-            instrumentation_cap=instrumentation_cap,
-            inject_deferred_loader=True,
-            base_is_override=base_is_override,
-        )
+        # `for_run` hooks a session's setup runs start nested runs as the session's user, as for a classic run.
+        with _run_user.bind_user_id(user_id):
+            resolved_caps = await self._resolve_run_capabilities(
+                run_context,
+                base_capability=base_capability,
+                extra_capabilities=extra_capabilities,
+                instrumentation_cap=instrumentation_cap,
+                inject_deferred_loader=True,
+                base_is_override=base_is_override,
+            )
         run_capability = resolved_caps.run_capability
         if run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
             # Realtime does not select a workspace yet; don't suggest attaching a capability that is already here.
@@ -4788,6 +4815,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             usage=run_context.usage,
             run_id=run_id,
             conversation_id=conversation_id,
+            user_id=user_id,
             metadata=run_context.metadata,
         )
 
@@ -4809,7 +4837,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             cap_toolsets=resolved_caps.toolsets,
             run_capability=run_capability,
         )
-        toolset = await toolset.for_run(run_context)
+        with _run_user.bind_user_id(user_id):
+            toolset = await toolset.for_run(run_context)
 
         # The hooks run before the session exists — and a `wrap_run` that short-circuits means it never
         # will — so the session and the result standing in for it are handed back through this holder.
@@ -4817,6 +4846,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         yielded = False
         async with AsyncExitStack() as session_stack:
+            # Runs a setup or lifecycle hook starts without a `user_id` of its own inherit the session's, until
+            # the session is handed to its caller: bound across the yield, interleaved sessions would leak it to
+            # each other. Afterwards the session binds it around each event it handles instead.
+            setup_user = session_stack.enter_context(ExitStack())
+            setup_user.enter_context(_run_user.bind_user_id(user_id))
             if lifecycle_state is not None:
                 # As for a classic run: nothing the session records is credited to an enclosing run's span.
                 session_stack.enter_context(_usage_attribution.accumulate(None))
@@ -4851,6 +4885,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     # after a short-circuit), the error is suppressed at the exit stack and execution
                     # resumes below — without this, that clean resume would yield a second time and
                     # `asynccontextmanager` would raise `RuntimeError: generator didn't stop after athrow()`.
+                    setup_user.close()
                     try:
                         yield _RealtimeSessionResolution(
                             model=model,
@@ -4871,20 +4906,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                         yielded = True
                     return
             await session_stack.enter_async_context(toolset)
-            # As in a standard run (`UserPromptNode`), the agent's system prompts open a fresh conversation,
-            # while seeded history is taken to carry its own, with its dynamic system prompts re-evaluated.
-            # The model sends this standing prompt as instructions, and the session records it.
+            # Seeded history is taken to carry its own system prompts, with the dynamic ones re-evaluated.
             # Seeded from the run's own history, as `iter` is, so what `for_run` and `before_run` hooks change in
             # `ctx.messages` is what the session is seeded with.
             seeded_history = list(run_context.messages)
-            system_prompt_parts: list[_messages.SystemPromptPart] = []
             if seeded_history:
                 await _system_prompt.reevaluate_dynamic_system_prompts(
                     seeded_history, self._system_prompt_dynamic_functions, run_context, append=False
-                )
-            else:
-                system_prompt_parts = await _system_prompt.resolve_system_prompts(
-                    self._system_prompts, self._system_prompt_functions, run_context
                 )
 
             # As before a standard run's request, the history processors (`process_history` hooks) run over the
@@ -4894,6 +4922,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # history's start, and what a reconnect replays. The state loaded above, from the raw seed, is what a
             # deferred processor the seed loaded runs on.
             seeded_history = await _process_realtime_seed(run_capability, run_context, seeded_history)
+            # The agent's system prompts open a fresh conversation. This is decided on the processed seed, so one the
+            # processors emptied counts as fresh too (a standard run raises there instead). The model sends this
+            # standing prompt as instructions, and the session records it.
+            system_prompt_parts: list[_messages.SystemPromptPart] = []
+            if not seeded_history:
+                system_prompt_parts = await _system_prompt.resolve_system_prompts(
+                    self._system_prompts, self._system_prompt_functions, run_context
+                )
             # What the model has loaded and had revealed follows the processed seed, as a standard run refreshes it
             # after its `before_run` and history processing: a processor that drops the turn which loaded a capability
             # drops its tools, hooks and instructions too. KEEP IN SYNC with `_refresh_loaded_capability_ids` and
@@ -4996,6 +5032,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     if runner.context_id is not None
                 },
             )
+            setup_user.close()
             try:
                 yield resolution
             finally:
@@ -5042,6 +5079,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         usage_limits: _usage.UsageLimits | None = None,
         metadata: AgentMetadata[AgentDepsT] | None = None,
         conversation_id: str | None = None,
+        user_id: str | None = None,
         run_id: str | None = None,
         message_history: Sequence[_messages.ModelMessage] | None = None,
         audio_retention: AudioRetention = 'transcript_only',
@@ -5084,6 +5122,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             usage_limits=usage_limits,
             metadata=metadata,
             conversation_id=conversation_id,
+            user_id=user_id,
             run_id=run_id,
             message_history=message_history,
             run_lifecycle=True,
@@ -5567,6 +5606,11 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # `Instrumentation.wrap_run`), so an uninstrumented run started from inside an
             # instrumented one doesn't report its usage on the caller's span.
             stack.enter_context(_usage_attribution.accumulate(None))
+            # A run that setup hooks and the run lifecycle hooks start without a `user_id` of its own inherits this
+            # run's. Only until the run is handed to its caller: bound across the yield, interleaved runs would
+            # leak their `user_id` to each other, so afterwards each node and tool call binds its own run's.
+            setup_user = stack.enter_context(ExitStack())
+            setup_user.enter_context(_run_user.bind_user_id(state.user_id))
 
             # Bind the run's cancellation controller to this task and register the token BEFORE any
             # potentially-blocking setup (the concurrency limiter, model entry): a run queued behind
@@ -5696,6 +5740,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 await stack.enter_async_context(self.toolset)
                 # Exits before the toolset, which in-flight work may still be calling.
                 stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
+                setup_user.close()
                 try:
                     yield agent_run
                 finally:
@@ -6024,6 +6069,21 @@ def _run_instrumentation_settings(
     return instrumentations[-1].settings if instrumentations else default
 
 
+def _combine_layer_duplicates(
+    layer: list[AbstractCapability[AgentDepsT]],
+) -> list[AbstractCapability[AgentDepsT]]:
+    """`layer` with the capabilities that share an `id` combined into one, so `for_run` resolves that one.
+
+    `for_run` resolves each of a layer's capabilities on its own, so two that share an `id` would each build what they
+    contribute to the run, such as the capability `Skills` builds for each skill, before `combine` could make them one.
+    The agent's own capabilities were combined when it was constructed.
+    """
+    ids = [leaf.id for capability in layer for leaf in leaf_capabilities(capability) if leaf.id is not None]
+    if len(ids) == len(set(ids)):
+        return layer
+    return [_combine_duplicate_capabilities(CombinedCapability(list(layer)), [layer])]
+
+
 def _compose_run_capabilities(
     agent_layer: Sequence[AbstractCapability[AgentDepsT]], run_layer: Sequence[AbstractCapability[AgentDepsT]]
 ) -> tuple[AbstractCapability[AgentDepsT], AbstractCapability[AgentDepsT] | None, AbstractCapability[AgentDepsT]]:
@@ -6061,7 +6121,8 @@ async def _select_capability_function_workspace(
     factories: dict[int, DynamicCapability[AgentDepsT]] = {}
 
     def collect(capability: AbstractCapability[AgentDepsT]) -> None:
-        if isinstance(capability, DynamicCapability):
+        # A per-step factory is called once per step from its `for_run` on, and returns only on-demand capabilities.
+        if isinstance(capability, DynamicCapability) and not capability.per_run_step:
             factories[id(capability)] = capability
 
     for layer in (base_capability, *extra_capabilities):
@@ -6393,6 +6454,22 @@ def _resolve_layered_model_settings(
         layered = merge_model_settings(layered, resolved)
         run_context.model_settings = merged
     return _agent_graph.StepModelSettings(merged=merged, layered=layered)
+
+
+def _needs_deferred_loader(
+    run_capability: AbstractCapability[Any], capabilities: dict[str, AbstractCapability[Any]]
+) -> bool:
+    """Whether the run needs the `DeferredCapabilityLoader` injected.
+
+    Only if a deferred capability is present AND `for_run` didn't already return a loader, or a second loader toolset
+    then errors on the reserved `load_capability` name (cf. https://github.com/pydantic/pydantic-ai/issues/5047). A
+    per-step `DynamicCapability` may return one at any later step, so it gets the loader from the start: adding the
+    `load_capability` tool then would change the cached tool definitions.
+    """
+    may_defer = any(capability.defer_loading is True for capability in capabilities.values())
+    return (may_defer or has_per_step_capabilities(capabilities.values())) and not has_capability_type(
+        [run_capability], DeferredCapabilityLoader
+    )
 
 
 def _session_loaded_capability_ids(
