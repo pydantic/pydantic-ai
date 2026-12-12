@@ -75,13 +75,13 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
     def name(self, value: str | None) -> None:
         self.wrapped.name = value
 
-    @property
-    def _inferred_name(self) -> str | None:  # pyright: ignore[reportIncompatibleVariableOverride]
-        return self.wrapped._inferred_name
+    def _name_owner(self) -> AbstractAgent[Any, Any]:
+        # A subclass with a `name` of its own, like `TemporalAgent`, keeps it whatever the wrapped agent is called.
+        return self.wrapped._name_owner() if type(self).name is WrapperAgent.name else self
 
-    @_inferred_name.setter
-    def _inferred_name(self, value: str | None) -> None:
-        self.wrapped._inferred_name = value
+    def _developer_set_name(self) -> str | None:
+        owner = self._name_owner()
+        return super()._developer_set_name() if owner is self else owner._developer_set_name()
 
     @property
     def description(self) -> str | None:

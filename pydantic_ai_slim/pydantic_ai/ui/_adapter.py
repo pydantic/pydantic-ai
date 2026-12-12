@@ -1163,9 +1163,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     AG-UI interrupt's `id`, with its `expiresAt`. The ticket binds the call's tool name and arguments, the
     [`conversation_id`][pydantic_ai.ui.UIAdapter.conversation_id] the run is given (none, when it has none, and then the
     ticket binds the call and its arguments only) and the
-    [`conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope], and the agent's `name`, so a ticket from
-    another agent that shares the signer's key isn't valid. Give agents that share a key different names. An approval or denial from the client
-    is then accepted only with its ticket. A request with one that is missing, wasn't issued by this signer
+    [`conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope], and the `name` you gave the agent, so a ticket
+    from another agent that shares the signer's key isn't valid. Give agents that share a key different names: an agent
+    you didn't name binds none, even once a run has inferred a name for it. An approval or denial from the client is then accepted only with its ticket. A request with one that is missing, wasn't issued by this signer
     for this scope, or was issued for another conversation or other arguments is rejected with a protocol
     error event, and no tool runs. Editing the arguments, with `ToolApproved.override_args`, is not supported with a
     `history_signer`: an approval that changes them is rejected the same way, so a call is approved or denied as proposed.

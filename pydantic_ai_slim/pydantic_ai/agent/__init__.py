@@ -1824,7 +1824,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     def name(self, value: str | None) -> None:
         """Set the name of the agent, used for logging."""
         self._name = value
-        self._inferred_name = None
+        self._name_inferred = False
+
+    def _developer_set_name(self) -> str | None:
+        if override := self._override_name.get():
+            return override.value
+        return super()._developer_set_name()
 
     @property
     def description(self) -> str | None:

@@ -16,7 +16,7 @@ from dirty_equals import IsStr
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied, _utils
 from pydantic_ai._approval_tickets import ApprovalTickets, args_digest, conversation_digest
-from pydantic_ai.agent import WrapperAgent
+from pydantic_ai.agent import AbstractAgent, WrapperAgent
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.history_signing import HistorySigner, HMACHistorySigner
@@ -880,10 +880,46 @@ async def test_ag_ui_a_ticket_outlives_the_inference_of_an_agents_name(wrapped: 
     assert agent.executed == [('a.txt', None)]
 
     # A name the developer sets binds, even the one that was inferred.
+    rejected = [IsStr(regex='.*carries no valid approval ticket.*')]
+    with agent.agent.override(name='support_agent'):
+        assert _run_errors(await _agui_events(agent, _agui_input(resume), signer)) == rejected
     agent.agent.name = 'support_agent'
-    assert _run_errors(await _agui_events(agent, _agui_input(resume), signer)) == [
-        IsStr(regex='.*carries no valid approval ticket.*')
-    ]
+    assert _run_errors(await _agui_events(agent, _agui_input(resume), signer)) == rejected
+
+
+@requires_ag_ui_interrupts
+async def test_ag_ui_a_ticket_binds_the_name_a_wrapper_was_given():
+    """A wrapper with a name of its own, as the durable ones have, keeps it when a run names the agent it wraps."""
+
+    class NamedAgent(WrapperAgent[None, str | DeferredToolRequests]):
+        @property
+        def name(self) -> str | None:
+            return 'support_agent'
+
+        @name.setter
+        def name(self, value: str | None) -> None:
+            raise NotImplementedError
+
+    agent = DeleteAgent()
+    signer = HMACHistorySigner({'k1': KEY_A})
+    named = NamedAgent(agent.agent)
+
+    async def events(target: AbstractAgent[None, str | DeferredToolRequests], *resume: ResumeEntry):
+        adapter = AGUIAdapter(
+            target, _agui_input(*resume), ag_ui_version='0.1.19', history_signer=signer, conversation_scope='alice'
+        )
+        return [json.loads(e.removeprefix('data: ')) async for e in adapter.encode_stream(adapter.run_stream())]
+
+    interrupt = next(e for e in await events(named) if e['type'] == 'RUN_FINISHED')['outcome']['interrupts'][0]
+    support_agent = agent.agent
+    async with support_agent.run_stream('delete a.txt') as result:
+        await result.get_output()
+    assert agent.agent.name == named.name == 'support_agent'
+
+    unnamed = await events(agent.agent, _approve(interrupt['id']))
+    assert _run_errors(unnamed) == [IsStr(regex='.*carries no valid approval ticket.*')]
+    assert _run_errors(await events(named, _approve(interrupt['id']))) == []
+    assert agent.executed == [('a.txt', None)]
 
 
 @requires_ag_ui_interrupts
