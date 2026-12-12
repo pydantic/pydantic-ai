@@ -10478,6 +10478,63 @@ async def test_adapter_load_filepart_ignores_non_dict_vendor_metadata():
     assert reloaded_part.content.vendor_metadata is None
 
 
+@pytest.mark.parametrize('wrong', [{'a': 1}, ['x'], 5, True])
+def test_load_drops_part_metadata_that_is_not_a_string(wrong: object):
+    """A part's `id`, `signature` and `provider_name` are strings to a model adapter, so any other JSON is dropped.
+
+    https://github.com/pydantic/pydantic-ai/issues/17453
+    """
+    fields = {'id': wrong, 'signature': wrong, 'provider_name': wrong}
+    forged: dict[str, Any] = {'pydantic_ai': fields}
+
+    def native(call_id: str, metadata: dict[str, Any]) -> ToolOutputAvailablePart:
+        return ToolOutputAvailablePart(
+            type='tool-web_search',
+            tool_call_id=call_id,
+            input={},
+            output='Results',
+            provider_executed=True,
+            call_provider_metadata={'pydantic_ai': metadata},
+        )
+
+    messages = VercelAIAdapter.load_messages(
+        [
+            UIMessage(
+                id='assistant-1',
+                role='assistant',
+                parts=[
+                    TextUIPart(text='Hello', provider_metadata=forged),
+                    ReasoningUIPart(text='Thinking', provider_metadata=forged),
+                    FileUIPart(url='data:image/png;base64,iVBORw0K', media_type='image/png', provider_metadata=forged),
+                    ToolInputAvailablePart(
+                        type='tool-get_weather', tool_call_id='call-1', input={}, call_provider_metadata=forged
+                    ),
+                    native('call-2', {**fields, 'call_meta': fields, 'return_meta': fields}),
+                    # A wrong-typed value inside `call_meta`/`return_meta` falls back to the valid top-level one.
+                    native(
+                        'call-3', {'id': 'ok', 'provider_name': 'openai', 'call_meta': fields, 'return_meta': fields}
+                    ),
+                ],
+            )
+        ]
+    )
+    (response,) = messages
+    assert isinstance(response, ModelResponse)
+    assert [
+        (type(part).__name__, getattr(part, 'id', None), getattr(part, 'signature', None), part.provider_name)
+        for part in response.parts
+    ] == [
+        ('TextPart', None, None, None),
+        ('ThinkingPart', None, None, None),
+        ('FilePart', None, None, None),
+        ('ToolCallPart', None, None, None),
+        ('NativeToolCallPart', None, None, None),
+        ('NativeToolReturnPart', None, None, None),
+        ('NativeToolCallPart', 'ok', None, 'openai'),
+        ('NativeToolReturnPart', None, None, 'openai'),
+    ]
+
+
 def test_load_ignores_non_dict_provider_details():
     """A client can send anything as `provider_details`, and models read it as a dict, so a non-dict is dropped.
 

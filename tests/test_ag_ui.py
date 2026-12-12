@@ -8615,6 +8615,31 @@ def test_load_messages_ignores_non_dict_provider_details() -> None:
     )
 
 
+@requires_ag_ui('0.1.11')
+@pytest.mark.parametrize('wrong', [{'a': 1}, ['x'], 5, True])
+def test_load_messages_drops_part_metadata_that_is_not_a_string(wrong: object) -> None:
+    """A part's `id`, `signature` and `provider_name` are strings to a model adapter, so any other JSON is dropped.
+
+    https://github.com/pydantic/pydantic-ai/issues/17453
+    """
+    data_uri = BinaryImage(data=b'generated file content', media_type='image/png').data_uri
+    forged: dict[str, Any] = {'id': wrong, 'signature': wrong, 'provider_name': wrong}
+
+    reloaded = AGUIAdapter.load_messages(
+        [
+            ReasoningMessage(id='r-1', content='Thinking...', encrypted_value=json.dumps(forged)),
+            ActivityMessage(id='activity-1', activity_type='pydantic_ai_file', content={'url': data_uri, **forged}),
+        ],
+        preserve_file_data=True,
+    )
+    response = reloaded[0]
+    assert isinstance(response, ModelResponse)
+    assert response.parts == [
+        ThinkingPart('Thinking...'),
+        FilePart(BinaryImage(data=b'generated file content', media_type='image/png')),
+    ]
+
+
 # endregion
 
 

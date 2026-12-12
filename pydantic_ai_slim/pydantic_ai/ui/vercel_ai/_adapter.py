@@ -93,6 +93,7 @@ from .._utils import (
     client_view,
     custom_file_identifier,
     get_ui_message_id,
+    load_optional_str,
     load_provider_details,
     set_ui_message_id,
     without_internal_text_metadata,
@@ -514,9 +515,11 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                 context.builder.add(
                     ThinkingPart(
                         content=part.text,
-                        id=provider_meta.get('id'),
-                        signature=None if part.state == 'streaming' else provider_meta.get('signature'),
-                        provider_name=provider_meta.get('provider_name'),
+                        id=load_optional_str(provider_meta.get('id')),
+                        signature=None
+                        if part.state == 'streaming'
+                        else load_optional_str(provider_meta.get('signature')),
+                        provider_name=load_optional_str(provider_meta.get('provider_name')),
                         provider_details=load_provider_details(provider_meta.get('provider_details')),
                     )
                 )
@@ -541,8 +544,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                 context.builder.add(
                     FilePart(
                         content=file,
-                        id=provider_meta.get('id'),
-                        provider_name=provider_meta.get('provider_name'),
+                        id=load_optional_str(provider_meta.get('id')),
+                        provider_name=load_optional_str(provider_meta.get('provider_name')),
                         provider_details=load_provider_details(provider_meta.get('provider_details')),
                     )
                 )
@@ -620,14 +623,14 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             else {}
         )
         provider_meta = load_provider_metadata(part.call_provider_metadata) or result_meta
-        provider_name = provider_meta.get('provider_name')
+        provider_name = load_optional_str(provider_meta.get('provider_name'))
         tool_kind = _claimed_tool_kind(provider_meta)
         context.builder.add(
             ToolCallPart(
                 tool_name=tool_name,
                 tool_call_id=part.tool_call_id,
                 args=args,
-                id=provider_meta.get('id'),
+                id=load_optional_str(provider_meta.get('id')),
                 provider_name=provider_name,
                 provider_details=load_provider_details(provider_meta.get('provider_details')),
                 tool_kind=tool_kind,
@@ -702,7 +705,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         # The call and return metadata are combined in the output part.
         # So we extract and return them to the respective parts
         provider_meta = load_provider_metadata(part.call_provider_metadata)
-        provider_name = provider_meta.get('provider_name')
+        provider_name = load_optional_str(provider_meta.get('provider_name'))
         provider_details = load_provider_details(provider_meta.get('provider_details'))
         tool_kind = _claimed_tool_kind(provider_meta)
         call_meta = return_meta = {}
@@ -715,13 +718,13 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         # to a known `ToolPartKind` (else dropped) before being set on the base part;
         # the final `narrow_message_parts` pass then promotes it best-effort. A claim
         # whose data doesn't validate leaves a base part; only core's kinds are stripped.
-        call_provider_name = call_meta.get('provider_name') or provider_name
+        call_provider_name = load_optional_str(call_meta.get('provider_name')) or provider_name
         builder.add(
             NativeToolCallPart(
                 tool_name=tool_name,
                 tool_call_id=part.tool_call_id,
                 args=args,
-                id=call_meta.get('id') or provider_meta.get('id'),
+                id=load_optional_str(call_meta.get('id')) or load_optional_str(provider_meta.get('id')),
                 provider_name=call_provider_name,
                 provider_details=load_provider_details(call_meta.get('provider_details')) or provider_details,
                 tool_kind=_claimed_tool_kind(call_meta) or tool_kind,
@@ -751,7 +754,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                     tool_name=tool_name,
                     tool_call_id=part.tool_call_id,
                     content=output,
-                    provider_name=return_meta.get('provider_name') or provider_name,
+                    provider_name=load_optional_str(return_meta.get('provider_name')) or provider_name,
                     provider_details=load_provider_details(return_meta.get('provider_details')) or provider_details,
                     outcome=outcome,
                     # Kept on every outcome: a return that isn't a success is never
