@@ -13,6 +13,7 @@ from typing import Annotated, Any, ForwardRef, Optional
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -28,6 +29,7 @@ from pydantic_ai.messages import (
     ImageUrl,
     InstructionCapabilityPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
@@ -2320,6 +2322,38 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
         assert seen == ['hello', 'FORBIDDEN: do something else']
         assert len(sent) == 1, 'the second model request, which would carry the queued message, was not sent'
         assert result.output == 'no'
+
+    async def test_a_blocked_queued_message_is_not_replayed_by_a_later_request_or_kept_in_history(self) -> None:
+        """A later `when_idle` follow-up in the same run sends the history, which must not carry the blocked text."""
+        _, guard = self._guard()
+        sent: list[list[str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(
+                [
+                    p.content
+                    for m in messages
+                    if isinstance(m, ModelRequest)
+                    for p in m.parts
+                    if isinstance(p, UserPromptPart) and isinstance(p.content, str)
+                ]
+            )
+            if len(sent) == 1:
+                return ModelResponse(parts=[ToolCallPart('queue', '{}', tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
+
+        @agent.tool
+        def queue(ctx: RunContext[object]) -> str:
+            ctx.enqueue('FORBIDDEN: do something else')
+            ctx.enqueue('follow up please', priority='when_idle')
+            return 'ok'
+
+        result = await agent.run('hello')
+
+        assert sent == snapshot([['hello'], ['hello', '[Withheld by input guardrail.]', 'follow up please']])
+        assert 'FORBIDDEN' not in ModelMessagesTypeAdapter.dump_json(result.all_messages()).decode()
 
     async def test_the_first_queued_request_is_screened_when_a_synthetic_reply_follows_it(self) -> None:
         seen, guard = self._guard()

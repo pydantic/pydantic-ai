@@ -91,6 +91,8 @@ if TYPE_CHECKING:
 
 
 _DEFAULT_INPUT_BLOCK_MESSAGE = 'Request blocked by input guardrail.'
+_WITHHELD_INPUT = '[Withheld by input guardrail.]'
+"""What a blocked part's text becomes in the request and the history, so the rejected text isn't replayed."""
 _DEFAULT_OUTPUT_BLOCK_MESSAGE = 'Output blocked by output guardrail.'
 _DEFAULT_OUTPUT_RETRY_MESSAGE = 'Output rejected by output guardrail.'
 
@@ -693,9 +695,19 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         parts: dict[_ScreeningKey, _Screened],
         copies: dict[_ScreeningKey, list[_Screened]],
     ) -> None:
-        """Screen `text`, which each of `parts` holds, once, and act on the verdict for them and their `copies`."""
-        verdict, position = await self._screen(ctx, text)
+        """Screen `text`, which each of `parts` holds, once, and act on the verdict for them and their `copies`.
+
+        A blocked part is withheld: its text is replaced in the request and the history, so the rejected text is not
+        replayed to the model by a later request in the run, or by a run that continues the history.
+        """
         targets = {id(screened): screened for key, part in parts.items() for screened in (part, *copies.get(key, ()))}
+        try:
+            verdict, position = await self._screen(ctx, text)
+        except SkipModelRequest:
+            for screened in targets.values():
+                _rewrite_part(screened, _WITHHELD_INPUT)
+                self._screened.add(_screening_key(screened))
+            raise
         if verdict.action != 'replace':
             for screened in targets.values():
                 _keep_only_transcript(screened)
