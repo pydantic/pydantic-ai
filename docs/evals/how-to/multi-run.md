@@ -93,7 +93,7 @@ With `repeat > 1`, the report's [`averages()`][pydantic_evals.reporting.Evaluati
 1. **Per-group averages**: Each case's runs are averaged into a group summary
 2. **Cross-group averages**: The group summaries are averaged to produce the final result
 
-This ensures each original case contributes equally to the overall averages, regardless of how many runs succeeded or failed.
+Each original case with at least one successful task run contributes equally to the overall averages. Failed task runs are excluded, and a case whose task fails on every run does not contribute.
 
 ```python
 from pydantic_evals import Case, Dataset
