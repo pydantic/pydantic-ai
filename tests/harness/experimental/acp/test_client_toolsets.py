@@ -208,7 +208,7 @@ async def test_guards_see_the_editor_write_as_a_file_write(tmp_path: Path, guard
         capabilities.append(Permissions('read-only'))
     elif guard == 'protected-path':
         path = '.pax/settings.json'  # relative: the toolset resolves it against `cwd`
-        capabilities.append(Permissions('auto', protected_paths=['.pax']))
+        capabilities.append(Permissions('auto', protected_paths=[str(tmp_path / '.pax')]))
     else:
         capabilities.append(PlanMode())
     agent = Agent(
