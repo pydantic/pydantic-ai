@@ -345,6 +345,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             c._can_change_executed_args for c in self._dispatch
         )
 
+    def _can_change_executed_args_outside(self, capability: AbstractCapability[AgentDepsT]) -> bool:
+        for member in self._dispatch:
+            if member is capability:
+                return False
+            if member._can_change_executed_args:
+                return True
+        # Not a direct member: it may sit inside one that wraps it, so the answer is the conservative one.
+        return True
+
     @property
     def _can_change_validated_args(self) -> bool:
         return _overrides_any(self, CombinedCapability, _VALIDATED_ARGS_HOOKS) or any(

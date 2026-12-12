@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import base64
 import copy
+import datetime
 import json
 import warnings
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -4681,6 +4682,47 @@ def test_masked_arguments_compare_a_single_dict_argument_with_the_models_argumen
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_an_execute_hook_that_changes_nothing_leaves_a_converted_value_as_the_model_sent_it(
+    capfire: CaptureLogfire,
+) -> None:
+    """A date the model sends as a string is a date to the tool: the span still shows the string, as on main.
+
+    Harness capabilities such as `Permissions` and `ToolBudgets` override an execute hook without changing any
+    argument, so marking every converted value would change what their users' spans show.
+    """
+
+    class ChangesNothing(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return args
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('book', '{"when": "2024-01-01",  "count": 2}', tool_call_id='c1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(version=5, include_content=True)),
+            ChangesNothing(),
+        ],
+    )
+    booked: list[datetime.date] = []
+
+    @agent.tool_plain
+    def book(when: datetime.date, count: int) -> str:
+        booked.append(when)
+        return 'ok'
+
+    agent.run_sync('Hello')
+
+    assert booked == [datetime.date(2024, 1, 1)]
+    assert _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments'] == {'when': '2024-01-01', 'count': 2}
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize('include_content', [True, False])
 def test_a_removed_key_shows_the_marker(include_content: bool) -> None:
     probe = probe_tool_span([DropNote()], call_args={'url': 'u', 'note': 'n'}, include_content=include_content)
@@ -4798,8 +4840,7 @@ def test_arguments_that_are_not_json_never_fail_the_run(source: str) -> None:
         opaque_url=source == 'validator',
     )
 
-    # A value validation converted is not the model's, so it is marked, as any value that differs.
-    assert probe.at_end == ({'url': REDACTED} if source == 'validator' else {'url': 'u'})
+    assert probe.at_end == {'url': 'u'}
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

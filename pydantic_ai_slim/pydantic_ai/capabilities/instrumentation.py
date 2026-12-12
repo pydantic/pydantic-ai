@@ -893,6 +893,13 @@ class Instrumentation(AbstractCapability[Any]):
         can_change_executed = root_capability is None or root_capability._can_change_executed_args
         can_change_validated = root_capability is None or root_capability._can_change_validated_args
         include_content = self.settings.include_content
+        # Arguments that serialize like the validated ones are the model's call, when nothing outside this capability
+        # changed them before it was handed them and no validation hook could have.
+        shortcut = (
+            root_capability is not None
+            and not can_change_validated
+            and not root_capability._can_change_executed_args_outside(self)
+        )
 
         def serialize_args(tool_args: dict[str, Any]) -> str:
             # Value by value: one that JSON cannot encode becomes its text, and is not the model's value.
@@ -936,6 +943,7 @@ class Instrumentation(AbstractCapability[Any]):
                 args,
                 model_args,
                 active=can_change_executed and include_content and span.is_recording(),
+                shortcut=shortcut,
             )
             try:
                 # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
@@ -1080,6 +1088,7 @@ class _ExecutedArgsRecorder:
         model_args: JsonValue,
         *,
         active: bool,
+        shortcut: bool,
     ) -> None:
         self._serialize = serialize
         self._attribute = attribute
@@ -1087,6 +1096,8 @@ class _ExecutedArgsRecorder:
         self._model_args = model_args
         self._active = active
         self._args = args
+        # With no validation hook, arguments that serialize like the validated ones are the model's call.
+        self._validated_json = serialize(args) if active and shortcut else None
         self._handed_over_json: str | None = None
 
     def record(self, final_args: dict[str, Any], handed_over: bool) -> None:
@@ -1101,9 +1112,11 @@ class _ExecutedArgsRecorder:
         # Without a hand-over a hook raised, and the tool never ran: the last object a hook was handed holds
         # what the hooks left, including an edit made in place before the raise.
         executed_json = self._handed_over_json if self._handed_over_json is not None else self._serialize(self._args)
-        span.set_attribute(
-            self._attribute, _masked_arguments_json(self._call, self._model_args, _json_value(executed_json))
-        )
+        if executed_json == self._validated_json:
+            arguments = self._call.args_as_json_str()
+        else:
+            arguments = _masked_arguments_json(self._call, self._model_args, _json_value(executed_json))
+        span.set_attribute(self._attribute, arguments)
 
 
 def _record_retry(span: Span, names: InstrumentationNames, error: BaseException, run_context: RunContext[Any]) -> None:
