@@ -96,8 +96,10 @@ from pydantic_ai.messages import (
     FileUrl,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
+    ModelSource,
     RealtimeSessionErrorEvent,
     ToolReturnContent,
+    UserSource,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
     _file_digest,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
@@ -3877,6 +3879,14 @@ def test_speech_part_content():
     """`SpeechPart.content` mirrors `TextPart.content`: the transcript, or `''` when unavailable."""
     assert SpeechPart(speaker='user', transcript='Hello').content == 'Hello'
     assert SpeechPart(speaker='user').content == ''
+
+
+def test_speech_part_source_follows_its_speaker():
+    """What the user said carries the user's authority; what the assistant said is the model's own words."""
+    user, assistant = SpeechPart(speaker='user', transcript='Hi'), SpeechPart(speaker='assistant', transcript='Hello')
+
+    assert user.source == UserSource()
+    assert assistant.source == ModelSource('model')
 
 
 def test_model_response_text_includes_speech_transcript() -> None:

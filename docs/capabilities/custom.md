@@ -471,6 +471,8 @@ Model-written text is `'none'` even when you configured the model: it read the c
 | [`ImportedSource(harness)`][pydantic_ai.messages.ImportedSource]: another agent harness added it to a conversation that was imported, such as Claude Code's `<system-reminder>` blocks, which `harness` names | `'none'` |
 | [`CapabilitySource(capability_id, authority=...)`][pydantic_ai.messages.CapabilitySource]: stored by `ctx.enqueue` in place of a source with more authority than the capability's ceiling (below) | The capability's ceiling |
 
+You build `OperatorSource`, `UserSource`, `ModelSource` and `WorkspaceSource.from_workspace(...)` yourself. `ToolResultSource` and `CapabilitySource` are made by the framework, so treat them as read-only: the first is what a tool-return part's [`source`][pydantic_ai.messages.ToolReturnPart.source] reports, and the second is stored by `ctx.enqueue`, so treat both as read-only. The other message parts state their source too, as a read-only property: a user prompt's is `UserSource()`, a system prompt's `OperatorSource()`, and a retry's or a compaction summary's is the model's, which is why they carry no authority.
+
 A part reaches the model with the lower of its source's authority and the authority its kind asks for: an instruction kind asks for `'operator'`, a data kind for `'none'`. A source with less authority than the kind asks for downgrades the part rather than being refused:
 
 - `'operator'`: the content is a system message in the application's voice. Only an instruction part from an operator-level source gets there.

@@ -437,6 +437,21 @@ def test_a_stored_authority_that_is_not_a_level_is_rejected_as_before():
         assert [detail['type'] for detail in error.value.errors()] == ['literal_error']
 
 
+def test_a_part_that_already_has_a_source_is_loaded_as_it_is():
+    """Only a stored mapping with `authority` and no `source` is translated; a part or a mapping with a source isn't."""
+    part = InstructionDeltaPart(
+        id=InstructionId(CapabilityInstructionSource('mcp')),
+        content='Note.',
+        source=CapabilitySource(capability_id='mcp', authority='none'),
+    )
+    adapter = TypeAdapter(InstructionDeltaPart)
+
+    assert adapter.validate_python(part) == part
+    loaded = adapter.validate_python(adapter.dump_python(part, exclude={'authority'}))
+    assert loaded == part
+    assert loaded.authority == 'none'
+
+
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
 def test_a_dump_carries_the_derived_authority_for_an_older_reader(authority: Authority):
     """Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated."""
