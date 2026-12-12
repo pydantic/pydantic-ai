@@ -6,7 +6,7 @@ from collections.abc import Iterator
 import pytest
 
 
-@pytest.fixture(scope='session')
+@pytest.fixture(scope='session', autouse=True)
 def pixeltable_catalog() -> None:
     """Start Pixeltable's embedded Postgres once, outside the per-test budget, which skips session-scoped setup.
 
@@ -18,7 +18,7 @@ def pixeltable_catalog() -> None:
 
 
 @pytest.fixture
-def root(pixeltable_catalog: None) -> Iterator[str]:
+def root() -> Iterator[str]:
     import pixeltable as pxt
 
     name = f'harness_pxt_{uuid.uuid4().hex[:8]}'
