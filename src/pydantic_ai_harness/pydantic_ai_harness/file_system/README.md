@@ -465,7 +465,7 @@ need `**`.
 | `denied_patterns` | Matching paths are rejected (denylist), even when `allowed_patterns` matches them. Matching ignores case. |
 | `read_only_patterns` | Matching paths are read-only: reads succeed, writes are rejected. Matching ignores case. |
 
-A directory pattern also applies to descendants: `denied_patterns=['private']` denies `private/notes.txt` as well as `private`. Read-only directory patterns similarly protect writes below them.
+A directory pattern also applies to descendants: `denied_patterns=['private']` denies `private/notes.txt` as well as `private`. Read-only directory patterns similarly protect writes below them. A trailing `/` is allowed: `.git/` behaves like `.git`.
 
 `read_only_patterns` defaults to `**/.git`, `**/.env`, `**/.env.*`, `*.pem`, `*.key`,
 `**/secrets*`, and `**/.pydantic-ai-harness/**`, which match at any depth. For example,
