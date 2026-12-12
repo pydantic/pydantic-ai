@@ -700,7 +700,7 @@ class Instrumentation(AbstractCapability[Any]):
         of the failure.
         """
         names = self._instrumentation_names
-        attributes = self._tool_span_attributes(ctx, call, arguments=call.args_as_json_str())
+        attributes = self._tool_span_attributes(ctx, call, arguments=call.args_as_json_str(), declare_arguments=True)
         # The tool never ran: keep the `execute_tool` operation name so backends find the
         # span, but say so in the message and mark the failure stage for querying.
         attributes['logfire.msg'] = f'invalid tool call: {call.tool_name}'
@@ -727,13 +727,14 @@ class Instrumentation(AbstractCapability[Any]):
         raise error
 
     def _tool_span_attributes(
-        self, ctx: RunContext[Any], call: ToolCallPart, *, arguments: str | None
+        self, ctx: RunContext[Any], call: ToolCallPart, *, arguments: str | None, declare_arguments: bool
     ) -> dict[str, Any]:
         """Build the span attributes shared by `wrap_tool_execute` and `wrap_output_process`.
 
         Both spans use `gen_ai.operation.name='execute_tool'` and the same `gen_ai.tool.*`
         attributes — they only differ in how the result is serialized and which exceptions
-        are special-cased, which stays in the call-site `try/except`.
+        are special-cased, which stays in the call-site `try/except`. `declare_arguments` says whether the span
+        will carry the arguments, at start or when it ends, so its schema declares them only then.
         """
         names = self._instrumentation_names
         include_content = self.settings.include_content
@@ -749,12 +750,10 @@ class Instrumentation(AbstractCapability[Any]):
                 {
                     'type': 'object',
                     'properties': {
+                        **({names.tool_result_attr: {'type': 'object'}} if include_content else {}),
                         **(
-                            {
-                                names.tool_arguments_attr: {'type': 'object'},
-                                names.tool_result_attr: {'type': 'object'},
-                            }
-                            if include_content
+                            {names.tool_arguments_attr: {'type': 'object'}}
+                            if include_content and declare_arguments
                             else {}
                         ),
                         'gen_ai.tool.name': {},
@@ -889,16 +888,21 @@ class Instrumentation(AbstractCapability[Any]):
         # An execute hook's change is known only when the call ends, so the span carries no arguments until then:
         # a span exported while the call runs never holds a value that hook removes. Without a trace nothing was
         # compared, so the model's arguments are recorded only when no hook can change them. A context with no root
-        # capability runs no hooks of its own, as when a tool is called outside a run.
-        can_change_executed = root_capability is not None and root_capability._can_change_executed_args
-        can_change = can_change_executed or (root_capability is not None and root_capability._can_change_validated_args)
+        # capability, such as a durable unit's, cannot say which hooks ran, so it counts as one where they can change.
+        can_change_executed = root_capability is None or root_capability._can_change_executed_args
+        can_change = can_change_executed or root_capability is None or root_capability._can_change_validated_args
         arguments_at_start: str | None = None
         if include_content and not can_change_executed:
             if trace is not None:
                 arguments_at_start = trace.masked_arguments(call)
             elif not can_change:
                 arguments_at_start = call.args_as_json_str()
-        attributes = self._tool_span_attributes(ctx, call, arguments=arguments_at_start)
+        attributes = self._tool_span_attributes(
+            ctx,
+            call,
+            arguments=arguments_at_start,
+            declare_arguments=arguments_at_start is not None or (trace is not None and can_change_executed),
+        )
         if ctx.realtime:
             # Realtime spans all carry this marker (see `docs/realtime/observability.md`) so
             # backends can recognize the session tree; the tool span is shared with classic runs,
