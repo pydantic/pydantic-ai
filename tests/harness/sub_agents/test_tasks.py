@@ -23,7 +23,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import ReinjectSystemPrompt
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
     AgentStreamEvent,
@@ -995,9 +995,10 @@ async def test_tasks_saved_without_tool_file_records_load_by_the_default_rules(t
         (tmp_path / f'{record.id}.json').write_text(
             json.dumps(json.loads(TASK.dump_json(record)) | {'messages': record_less})
         )
-    async with DelegationTasks(directory=tmp_path).opened() as owner:
-        assert_record_less_tool_files_loaded(owner.records[interrupted.id].messages)
-        assert_record_less_tool_files_loaded(await saved_history(owner, settled.id))
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        async with DelegationTasks(directory=tmp_path).opened() as owner:
+            assert_record_less_tool_files_loaded(owner.records[interrupted.id].messages)
+            assert_record_less_tool_files_loaded(await saved_history(owner, settled.id))
 
 
 async def test_an_owner_reads_only_task_files_changed_since_indexed(tmp_path: Path) -> None:

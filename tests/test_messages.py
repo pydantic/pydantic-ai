@@ -1527,6 +1527,7 @@ def test_deferred_tool_events_serialization_roundtrip():
                         'tools': None,
                         'kind': 'tool-return',
                         'content_file_digests': [],
+                        'file_positions': [],
                     },
                     'call_3': {'message': 'Try again', 'kind': 'model-retry'},
                 },
@@ -2048,7 +2049,8 @@ def test_tool_return_content_with_explicit_image_url():
     ]
     """
 
-    deserialized = ModelMessagesTypeAdapter.validate_json(serialized_history)
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        deserialized = ModelMessagesTypeAdapter.validate_json(serialized_history)
 
     tool_return_part = message_part(deserialized, ToolReturnPart, message_index=1)
 
@@ -2088,7 +2090,8 @@ def test_tool_return_content_nested_multimodal():
     ]
     """
 
-    deserialized = ModelMessagesTypeAdapter.validate_json(serialized_history)
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        deserialized = ModelMessagesTypeAdapter.validate_json(serialized_history)
     tool_return_part = message_part(deserialized, ToolReturnPart)
 
     # `ToolReturnPart`'s typed `ToolSearchReturnPart` subclass narrows `content` to a
@@ -2312,10 +2315,11 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
         ModelRequest(parts=[ToolReturnPart(tool_name='t', content=items, tool_call_id='c')])
     ]
     stored = json.loads(ModelMessagesTypeAdapter.dump_json(messages))
-    del stored[0]['parts'][0]['content_file_digests']
+    del stored[0]['parts'][0]['content_file_digests'], stored[0]['parts'][0]['file_positions']
     dumped = stored[0]['parts'][0]['content']
 
-    reloaded = message_part(ModelMessagesTypeAdapter.validate_json(json.dumps(stored)), ToolReturnPart).content
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        reloaded = message_part(ModelMessagesTypeAdapter.validate_json(json.dumps(stored)), ToolReturnPart).content
 
     assert reloaded == snapshot(
         [
@@ -2341,13 +2345,15 @@ def test_tool_return_saved_before_records_rebuilds_its_files_on_request(mode: Li
         ModelRequest(parts=[ToolReturnPart(tool_name='t', content=items, tool_call_id='c')])
     ]
     stored = json.loads(ModelMessagesTypeAdapter.dump_json(messages))
-    del stored[0]['parts'][0]['content_file_digests']
+    del stored[0]['parts'][0]['content_file_digests'], stored[0]['parts'][0]['file_positions']
     context = {'pydantic_ai': {'rebuild_unrecorded_tool_files': True}}
 
     if mode == 'json':
-        loaded = ModelMessagesTypeAdapter.validate_json(json.dumps(stored), context=context)
+        with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+            loaded = ModelMessagesTypeAdapter.validate_json(json.dumps(stored), context=context)
     else:
-        loaded = ModelMessagesTypeAdapter.validate_python(stored, context=context)
+        with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+            loaded = ModelMessagesTypeAdapter.validate_python(stored, context=context)
 
     assert message_part(loaded, ToolReturnPart).content == items
     resaved = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(loaded))
@@ -2365,7 +2371,7 @@ def test_tool_return_rebuild_unrecorded_tool_files_needs_the_exact_flag(context:
         )
     ]
     stored = json.loads(ModelMessagesTypeAdapter.dump_json(messages))
-    del stored[0]['parts'][0]['content_file_digests']
+    del stored[0]['parts'][0]['content_file_digests'], stored[0]['parts'][0]['file_positions']
 
     loaded = ModelMessagesTypeAdapter.validate_python(stored, context=context)
 
@@ -2492,15 +2498,15 @@ def test_tool_return_records_only_the_files_in_its_content():
 
 
 def test_tool_return_file_without_a_json_form_still_dumps():
-    """A file whose `vendor_metadata` has no JSON form can't be recorded, so it reloads as its mapping.
+    """A file whose `vendor_metadata` has no JSON form dumps, and reloads as that file from its listed position.
 
-    Dumping must not fail over it.
+    It can't be recorded for earlier versions, which load it as its mapping. Dumping must not fail over it.
     """
     for metadata in ({'raw': b'\xff'}, {'object': object()}):
         uploaded = UploadedFile('file-1', 'openai', vendor_metadata=metadata)
         reloaded = _round_trip(uploaded, 'python')
-        assert type(reloaded) is dict
-        assert reloaded['file_id'] == 'file-1'
+        assert isinstance(reloaded, UploadedFile)
+        assert reloaded.file_id == 'file-1'
 
 
 def test_tool_return_python_dump_encoded_as_json_keeps_its_files():
@@ -2675,30 +2681,28 @@ def test_url_serialization_error_unrelated_to_media_type_still_raises(url: str) 
         TypeAdapter(ImageUrl).dump_json(item)
 
 
-def test_tool_return_mapping_spelling_out_a_multimodal_item_becomes_one():
-    """A mapping that spells one of our items out in full is that item, extra keys and all.
+def test_tool_return_mapping_spelling_out_a_multimodal_item_stays_the_mapping():
+    """A mapping that spells one of our items out in full stays that mapping, extra keys and all.
 
-    Whatever separates our shape from a mapping that stops short of it — `BinaryContent`'s required
-    fields here, a `media_type` for a URL item — cannot separate it from a mapping that *is* our shape
-    with a key added, and the added key goes with the mapping. `docs/message-history.md` names this
-    boundary — keep `kind` off a dictionary that has to come back verbatim.
+    Only the items a tool result lists under `file_positions` load as files, so no shape in the output can make
+    data load as one. History saved before positions existed still rebuilds such a mapping, as it did then.
     """
     content = {'kind': 'binary', 'data': 'eA==', 'media_type': 'text/plain', 'label': 'keep'}
     messages: list[ModelMessage] = [
         ModelRequest(parts=[ToolReturnPart(tool_name='t', content=content, tool_call_id='c')])
     ]
+    stored = json.loads(ModelMessagesTypeAdapter.dump_json(messages))
 
-    loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+    loaded = ModelMessagesTypeAdapter.validate_json(json.dumps(stored))
 
-    assert message_part(loaded, ToolReturnPart).content == snapshot(BinaryContent(data=b'x', media_type='text/plain'))
-    assert json.loads(ModelMessagesTypeAdapter.dump_json(loaded))[0]['parts'][0]['content'] == snapshot(
-        {
-            'data': 'eA==',
-            'media_type': 'text/plain',
-            'vendor_metadata': None,
-            'kind': 'binary',
-            'identifier': '11f6ad',
-        }
+    assert message_part(loaded, ToolReturnPart).content == content
+    assert stored[0]['parts'][0]['file_positions'] == []
+
+    del stored[0]['parts'][0]['content_file_digests'], stored[0]['parts'][0]['file_positions']
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        saved_before_records = ModelMessagesTypeAdapter.validate_python(stored)
+    assert message_part(saved_before_records, ToolReturnPart).content == snapshot(
+        BinaryContent(data=b'x', media_type='text/plain')
     )
 
 
@@ -3107,10 +3111,9 @@ def test_tool_return_mapping_with_non_str_key_stays_mapping():
     `ModelMessagesTypeAdapter` load; left-to-right resolution falls through to the `Any` arm and keeps
     the value as it is.
 
-    The trade that buys: `Any` doesn't recurse, so a multimodal leaf under a non-`str` key stays a
-    plain dict instead of rehydrating. It only bites a python-mode dump, which is the only path that
-    preserves a non-`str` key at all — JSON stringifies it, so the leaf reaches the `Mapping` arm and
-    rehydrates as usual. Both directions are pinned below.
+    A multimodal leaf under an integer key is listed under `file_positions` with that key, so it rehydrates
+    from a python-mode dump, which keeps the key, and from a JSON dump, which stringifies it. Both directions
+    are pinned below.
     """
     content: dict[Any, Any] = {1: 'int key', 'nested': {(2, 3): 'tuple key'}}
     messages: list[ModelMessage] = [
@@ -3129,16 +3132,7 @@ def test_tool_return_mapping_with_non_str_key_stays_mapping():
     via_json = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
 
     kept_int_key: Any = message_part(via_python, ToolReturnPart).content
-    assert kept_int_key[1] == snapshot(
-        {
-            'url': 'https://example.com/x.png',
-            'force_download': False,
-            'vendor_metadata': None,
-            'kind': 'image-url',
-            'media_type': 'image/png',
-            'identifier': 'f27cce',
-        }
-    )
+    assert kept_int_key[1] == ImageUrl(url='https://example.com/x.png')
     stringified_key: Any = message_part(via_json, ToolReturnPart).content
     assert stringified_key['1'] == ImageUrl(url='https://example.com/x.png')
 

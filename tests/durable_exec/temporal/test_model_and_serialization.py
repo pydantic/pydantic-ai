@@ -4650,13 +4650,14 @@ def test_payload_converter_decodes_journal_entries_written_before_records():
         ImageUrl('https://example.com/chart.png', force_download=True),
     ]
     journaled = TypeAdapter[Any](CallToolResult).dump_python(_ToolReturn(result=files), mode='json')
-    del journaled['content_file_digests']
+    del journaled['content_file_digests'], journaled['file_positions']
     payload = temporalio.api.common.v1.Payload(
         metadata={'encoding': b'json/plain'}, data=json.dumps(journaled).encode()
     )
 
     converter = temporal_payload_converter.PydanticAIJSONPlainPayloadConverter()
-    loaded = converter.from_payload(payload, cast(type, CallToolResult)).result
+    with pytest.warns(PydanticAIDeprecationWarning, match='saved before `file_positions`'):
+        loaded = converter.from_payload(payload, cast(type, CallToolResult)).result
     assert loaded == [
         journaled['result'][0],
         journaled['result'][1],

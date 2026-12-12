@@ -12151,6 +12151,7 @@ def test_tool_call_with_validation_value_error_serializable():
                     'answered_by': None,
                     'part_kind': 'tool-return',
                     'content_file_digests': [],
+                    'file_positions': [],
                 }
             ],
             'timestamp': IsStr(),

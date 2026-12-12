@@ -760,6 +760,7 @@ class TestToolResults:
                     },
                     'kind': 'tool_return',
                     'content_file_digests': [],
+                    'file_positions': [],
                 }
             }
         )
@@ -902,6 +903,7 @@ class TestToolResults:
                     ],
                     'kind': 'tool_return',
                     'content_file_digests': ['099f7312342c54fb6b8188c9bd203d651565113cbca9327543667cfb6f7f5672'],
+                    'file_positions': [['result', 0]],
                 }
             }
         )

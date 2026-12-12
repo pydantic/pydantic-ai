@@ -777,7 +777,7 @@ def test_the_ask_of_a_wait_for_an_external_event_has_a_pinned_operation_name() -
 @pytest.mark.parametrize(
     ('value', 'expected'),
     [
-        (_ToolReturn('ok'), {'result': 'ok', 'kind': 'tool_return'}),
+        (_ToolReturn('ok'), {'result': 'ok', 'kind': 'tool_return', 'file_positions': []}),
         (_ApprovalRequired({'scope': 'write'}), {'metadata': {'scope': 'write'}, 'kind': 'approval_required'}),
         (_CallDeferred({'ticket': 7}), {'metadata': {'ticket': 7}, 'kind': 'call_deferred'}),
         (
@@ -1596,7 +1596,7 @@ async def test_durable_run_rejects_non_user_content_tool_return_content_like_pla
 
 
 async def test_valid_tool_return_content_payload_is_unchanged() -> None:
-    """A `ToolReturn` whose `content` is all `UserContent` records the payload it did before raw items were kept.
+    """A `ToolReturn` whose `content` is all `UserContent` records the payload it did before, plus its file positions.
 
     Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
     provider request, so no cassette could catch a change to it.
@@ -1648,6 +1648,7 @@ async def test_valid_tool_return_content_payload_is_unchanged() -> None:
             'metadata': None,
             'tools': None,
             'kind': 'tool-return',
+            'file_positions': [['content', 1], ['content', 2], ['content', 3]],
         },
         'kind': 'tool_return',
         'content_file_digests': [
@@ -1655,6 +1656,7 @@ async def test_valid_tool_return_content_payload_is_unchanged() -> None:
             'cf02548c20cb09be0ba635500d901345ee3216a54282a4a945acd7d625272639',
             'd3de7927d7c91630bdc6c64d48402fe9425e5286a16af0c6af005984b50759ad',
         ],
+        'file_positions': [],
     }
     assert unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == await tool()
 
@@ -1854,9 +1856,11 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
             ],
             'metadata': None,
             'tools': None,
+            'file_positions': [],
         },
         'kind': 'tool_return_with_raw_content',
         'content_file_digests': ['121350cdb00ce0673d307818fd6600c69b6a889c5329d44defba578cd3e6a849'],
+        'file_positions': [],
     }
     # A payload recorded without side effects loads as carrying none.
     assert JSON_CODEC.load(CallToolResult, payload).side_effects is None

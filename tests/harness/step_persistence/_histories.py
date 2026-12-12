@@ -81,6 +81,7 @@ def record_less_json(messages: list[ModelMessage]) -> str:
     for message in stored:
         for part in message['parts']:
             part.pop('content_file_digests', None)
+            part.pop('file_positions', None)
     return json.dumps(stored)
 
 

@@ -847,6 +847,8 @@ def _with_cleared_nested_returns(metadata: dict[str, object]) -> dict[str, objec
             cleared[key] = _cleared_nested(nested)
         elif is_str_dict(nested):
             entry = {**nested, 'content': _NESTED_RETURN_CLEARED}
+            # The record of the content's files, and the list of where they were, went with it.
+            entry.pop('file_positions', None)
             entry.pop('content_file_digests', None)
             cleared[key] = entry
         else:

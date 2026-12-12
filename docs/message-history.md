@@ -778,17 +778,26 @@ _(This example is complete, it can be run "as is")_
 
     A [multi-modal item][pydantic_ai.messages.MultiModalContent] your tool returned is reconstructed
     as its own type wherever it sits — on its own, in a list, or nested at any depth inside a
-    mapping. A tool return records the URL-based and [`UploadedFile`][pydantic_ai.messages.UploadedFile]
-    items it holds when it is serialized, under `content_file_digests` next to `content`, and only those
-    are reconstructed. Keep that key when you transform stored history. A mapping your tool
-    returned stays that mapping, even one that spells out one of our items in full, so a round trip
-    hands back exactly what your tool returned.
+    mapping. A tool return lists where each of them is when it is serialized, under `file_positions`
+    next to `content`: the field holding it, then the key or index of each level down to it, such as
+    `["content", 1]` or `["content", "rows", 0, "chart"]`. Only the items at those paths are
+    reconstructed, and the rest of `content` loads as the data it is, so a mapping your tool returned
+    stays that mapping, even one that spells out one of our items in full, and a round trip hands back
+    exactly what your tool returned. A [`ToolReturn`][pydantic_ai.messages.ToolReturn] you serialize, such
+    as in [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults], lists the files of its
+    `return_value` and its `content` the same way. One in a deferred tool call's answer in JSON form without
+    `file_positions` loads its files as earlier versions did, with a deprecation warning; see
+    [Handle deferred tool calls](capabilities/handle-deferred-tool-calls.md). Keep `file_positions` when you
+    transform stored history, and keep the paths pointing at the items if you move them around.
 
-    The record identifies each item by its saved form. To change a file item in stored history, such as
-    to refresh a presigned URL, load the history, edit the item and save it again: an item edited in the
-    stored JSON directly no longer matches its record, and loads as a mapping.
+    A tool return also records its URL-based and [`UploadedFile`][pydantic_ai.messages.UploadedFile] items
+    under `content_file_digests`, the record versions before `file_positions` read, so history you save
+    now loads with its files in those versions too.
 
-    History saved by an earlier version has no such record. In it, a mapping shaped like a URL-based
+    History saved by an earlier version has no `file_positions`. One saved with `content_file_digests`
+    reconstructs the items its record names, which it identifies by their saved form: such an item edited in
+    the stored JSON directly no longer matches its record, and loads as a mapping. Load the history and save it
+    again, and it lists its file positions. One saved before records existed has neither. In it, a mapping shaped like a URL-based
     item is reconstructed only as an HTTP(S) URL with `force_download` reset, and only when it carries
     `media_type`. A mapping shaped like an uploaded file or a non-HTTP URL stays a mapping, and so do
     the uploaded files and non-HTTP URLs your tools returned before the upgrade. If that history's
@@ -797,8 +806,22 @@ _(This example is complete, it can be run "as is")_
     `ModelMessagesTypeAdapter.validate_json(data, context={'pydantic_ai': {'rebuild_unrecorded_tool_files': True}})`
     (or `validate_python`) and its files load as they did before. This rebuilds every file-shaped
     mapping in those tool results as a file, whatever produced it. Save the history again afterwards,
-    and it carries the record and no longer needs the context. Load other history without it; saving that
+    and it lists its file positions and no longer needs the context. Load other history without it; saving that
     history again keeps only what it loaded as.
+
+    Every tool return saved now lists `file_positions`, an empty list if it holds no files, so only history
+    from an earlier version goes without. When loading such history reconstructs a file, by its record or by
+    its shape, the load warns once with a `PydanticAIDeprecationWarning`: in v3, the output of a tool return
+    without `file_positions` will load as data. To migrate saved history, load it and save it again:
+
+    ```python {title="migrate_history.py"}
+    from pydantic_ai import ModelMessagesTypeAdapter
+
+
+    def migrate(saved: bytes) -> bytes:
+        """Save history an earlier version saved again, listing its file positions."""
+        return ModelMessagesTypeAdapter.dump_json(ModelMessagesTypeAdapter.validate_json(saved))
+    ```
 
     Pydantic AI's own loaders don't pass that context: a [durable execution](durable_execution/overview.md)
     journal Pydantic AI decodes (Temporal's, or one an engine writes with the JSON codec), the harness's
@@ -812,17 +835,20 @@ _(This example is complete, it can be run "as is")_
 
     A URL whose media type Pydantic AI can't infer from the URL is serialized with `media_type: null`,
     which validates back into the URL part's default (no media type) and dumps `null` again, in a tool
-    return as anywhere else. A [`BinaryContent`][pydantic_ai.messages.BinaryContent] item is recognized
-    by the fields its type requires. A mapping that merely reuses one of our `kind` values stays a plain
-    mapping, and dumping it back never raises. Spelling a `BinaryContent` out in full does reconstruct
-    it, and the keys it doesn't declare are dropped along the way, so keep `kind` off any dictionary you
-    want handed back verbatim.
+    return as anywhere else. In history saved before `file_positions` existed, a
+    [`BinaryContent`][pydantic_ai.messages.BinaryContent] item is recognized by the fields its type requires:
+    a mapping that merely reuses one of our `kind` values stays a plain mapping, while one that spells a
+    `BinaryContent` out in full is reconstructed as it, and the keys it doesn't declare are dropped.
 
-    A tool return keyed by something other than a string is the one place that reconstruction
-    doesn't reach. Such a mapping's keys have no JSON form, so only a `dump_python` round-trip
-    preserves them — and because the mapping is carried through as-is, a multi-modal item nested
-    underneath one comes back as a plain dict there, while the JSON round-trip stringifies the key
-    and restores the item. Use string keys in a tool return if you need both.
+    `ModelMessagesTypeAdapter` trusts the history you load as your own store's: the files it lists load as
+    they were saved, and history from an earlier version loads its files by the rules above. For history a
+    client or a workspace supplied, pass it through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages]
+    before you continue it, as the [UI adapters](ui/overview.md#trust-model-for-client-submitted-messages) do.
+
+    A tool return keyed by something other than a string or an integer is the one place that
+    reconstruction doesn't reach. Such a key can't be part of a file position, so a multi-modal item
+    nested underneath one comes back as a plain dict. Only a `dump_python` round-trip preserves such keys
+    at all. Use string keys in a tool return if you need both.
 
     A tool return value with no JSON-native form does not survive as its own type:
     `ToolReturnPart.content` is typed `Any`, so a `datetime`, `UUID`, `Decimal` or `Path` reloads as
