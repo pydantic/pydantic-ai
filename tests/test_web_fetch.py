@@ -487,17 +487,31 @@ class TestWebFetchLocalTool:
         with pytest.raises(ModelRetry, match='Failed to fetch'):
             await tool('not-a-url')
 
-    async def test_idna_invalid_hostname_raises_model_retry(self, monkeypatch: pytest.MonkeyPatch):
-        """A hostname httpx2's IDNA parser rejects raises ModelRetry, not `httpx2.InvalidURL`.
+    async def test_idna_invalid_hostname_raises_model_retry(self):
+        """A hostname with no IDNA form raises ModelRetry, not a `UnicodeError` or `httpx2.InvalidURL`.
 
-        The SSRF check resolves the hostname before httpx2 parses it, and the resolver's IDNA
-        encoding accepts it. Resolution is stubbed with a public address, so the test reaches
-        httpx2's rejection without the runner's DNS, which can fail and raise first.
+        `safe_download` encodes a Unicode host before it is resolved or handed to httpx2, so a host
+        whose label is too long to encode is refused there.
+        """
+        # An over-long label of "\u00df" (U+00DF), spelled as an escape so a tool normalizing this file cannot change it.
+        url = 'https://' + '\u00df' * 64 + '.example/'
+
+        tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
+        with pytest.raises(ModelRetry, match='not a valid internationalized domain name') as exc_info:
+            await tool(url)
+
+        assert isinstance(exc_info.value.__cause__, ValueError)
+
+    async def test_host_httpx2_rejects_raises_model_retry(self, monkeypatch: pytest.MonkeyPatch):
+        """A hostname httpx2 rejects raises ModelRetry, not `httpx2.InvalidURL`.
+
+        The SSRF check resolves the hostname before httpx2 parses it, and the resolver accepts it.
+        Resolution is stubbed with a public address, so the test reaches httpx2's rejection without
+        the runner's DNS, which can fail and raise first. The host is ASCII, so `safe_download` passes
+        it to httpx2 without IDNA-encoding it.
         """
         monkeypatch.setattr('pydantic_ai._ssrf.resolve_hostname', AsyncMock(return_value=['93.184.215.14']))
-        # A fullwidth "e" (U+FF45), spelled as an escape so the hostname survives any normalization
-        # a tool might apply to this file, and so a reader can tell it apart from a plain "e".
-        url = 'https://\uff45xample.com/'
+        url = 'https://a\x7fb.example/'
 
         tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
         with pytest.raises(ModelRetry, match='Failed to fetch') as exc_info:
