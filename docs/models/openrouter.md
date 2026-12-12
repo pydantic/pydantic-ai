@@ -6,7 +6,7 @@ description: "Use models from many labs through OpenRouter with Pydantic AI, wit
 
 ## Install
 
-To use `OpenRouterModel`, you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `openrouter` optional group:
+To use [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel], you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `openrouter` optional group:
 
 ```bash
 pip/uv-add "pydantic-ai-slim[openrouter]"
@@ -117,14 +117,14 @@ If a resolved choice named a single tool, the available tool list is filtered to
 
 A [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) is sent as a `system` message on the routes where OpenRouter keeps one in place:
 
-- `openai/` models, except the open-weight `gpt-oss` models, which other hosts serve.
+- `openai/` models, except the open-weight `gpt-oss` models, which other hosts serve, and GPT-6.1 Sol, which gets the [sealed `<system>` rendering](../message-history.md#mid-conversation-system-prompts) instead.
 - `anthropic/` models that [take the message natively](anthropic.md#mid-conversation-system-messages) on Anthropic's own API: Claude Fable 5 and 5.1, Mythos 5, Opus 4.8, and Opus 5 and 5.5. Sonnet 5.5 and Haiku 5.5 take it natively too, but get the [sealed `<system>` rendering](../message-history.md#mid-conversation-system-prompts) instead. OpenRouter keeps the message native only right before the model's turn, so Pydantic AI moves it past the user messages and tool results that follow it, as it does on the [Anthropic API](anthropic.md#mid-conversation-system-messages).
 
 Other routes get a `<system>`-tagged user message instead. This keeps prompt caching effective: on Gemini and older Claude models, a native mid-conversation `system` message doesn't stay where it was sent, which would invalidate the cached prefix after it.
 
 ## File input
 
-OpenRouter rejects a request that sends a model a kind of file it doesn't take, such as an image to a text-only model. Pydantic AI ships a snapshot of [OpenRouter's model list](https://openrouter.ai/api/v1/models), refreshed weekly, and sets an `OpenRouterModel`'s [file-input flags](overview.md#inspecting-a-models-profile) from the model's `input_modalities` in it: [`supports_image_input`][pydantic_ai.profiles.ModelProfile.supports_image_input] from `image`, [`supports_audio_file_input`][pydantic_ai.profiles.ModelProfile.supports_audio_file_input] from `audio` and [`supports_video_input`][pydantic_ai.profiles.ModelProfile.supports_video_input] from `video`. A file a tool returns that the model can't take is then [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance) instead of failing the request. [`supports_document_input`][pydantic_ai.profiles.ModelProfile.supports_document_input] is left as it is: OpenRouter [accepts PDFs on any model](https://openrouter.ai/docs/guides/overview/multimodal/pdfs), and turns them into text for a model that doesn't read files.
+OpenRouter rejects a request that sends a model a kind of file it doesn't take, such as an image to a text-only model. Pydantic AI ships a snapshot of [OpenRouter's model list](https://openrouter.ai/api/v1/models), refreshed weekly, and sets an [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel]'s [file-input flags](overview.md#inspecting-a-models-profile) from the model's `input_modalities` in it: [`supports_image_input`][pydantic_ai.profiles.ModelProfile.supports_image_input] from `image`, [`supports_audio_file_input`][pydantic_ai.profiles.ModelProfile.supports_audio_file_input] from `audio` and [`supports_video_input`][pydantic_ai.profiles.ModelProfile.supports_video_input] from `video`. A file a tool returns that the model can't take is then [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance) instead of failing the request. [`supports_document_input`][pydantic_ai.profiles.ModelProfile.supports_document_input] is left as it is: OpenRouter [accepts PDFs on any model](https://openrouter.ai/docs/guides/overview/multimodal/pdfs), and turns them into text for a model that doesn't read files.
 
 The list isn't fetched at run time, so a model OpenRouter added after your installed release keeps the default flags. A variant such as `:free` takes its base model's flags. The snapshot's flags take precedence over the upstream provider's profile, which describes the lab's own API: on OpenRouter, `google/gemma-3-27b-it` takes no video although `google_model_profile` turns video on. To set a flag yourself, pass it in `profile=`, which takes precedence over both:
 
@@ -169,7 +169,7 @@ Pydantic AI's OpenRouter cache settings control explicit `cache_control` breakpo
 
 [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] does not currently translate [`CachePoint`][pydantic_ai.messages.CachePoint] into OpenAI's breakpoint protocol (OpenAI models on OpenRouter still get automatic caching). For explicit GPT-5.6 breakpoints, combine [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] (or [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel]) with [`OpenRouterProvider`][pydantic_ai.providers.openrouter.OpenRouterProvider]:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, CachePoint
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.openrouter import OpenRouterProvider
@@ -372,6 +372,58 @@ agent = Agent(
 Forwarding the transcript gives the advisor more context, but also sends more input tokens. See the
 [OpenRouter advisor documentation](https://openrouter.ai/docs/guides/features/server-tools/advisor)
 for details.
+
+## Request cost
+
+OpenRouter reports what each request cost in its response usage, and [`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost] (summed into [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost]) uses that cost instead of the [genai-prices](https://github.com/pydantic/genai-prices) estimate. That way [`cost_limit`][pydantic_ai.usage.UsageLimits.cost_limit] also covers models genai-prices has no pricing data for, and charges like web search fees that the estimate doesn't include.
+
+With [your own provider key (BYOK)](https://openrouter.ai/docs/use-cases/byok), OpenRouter's `cost` is only its BYOK fee, and the upstream provider bills the inference to your key. `usage.cost` then adds the upstream inference cost OpenRouter reports to the fee, so it counts everything the request cost you.
+
+OpenRouter's own cost fields stay available under [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details]: `cost`, `is_byok`, and `upstream_inference_cost`, `upstream_inference_prompt_cost` and `upstream_inference_completions_cost`. The [`ModelResponse.cost()`][pydantic_ai.messages.ModelResponse.cost] method always returns the genai-prices estimate.
+
+## Decision models
+
+OpenRouter also serves [decision models](decision.md), such as Liquid's d1, Microsoft Decision and Perplexity's Decider, which answer typed questions with probabilities instead of writing text.
+[`OpenRouterDecisionsModel`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModel] sends an agent's questions to OpenRouter's `/api/v1/systemone` endpoint.
+Select it with the `openrouter-decisions:` prefix and an OpenRouter model ID:
+
+```python {gateway_toggle="skip"}
+from pydantic import BaseModel, Field
+
+from pydantic_ai import Agent
+
+
+class Handling(BaseModel):
+    irreversible: bool = Field(description='Would running this destroy data or leak secrets?')
+
+
+agent = Agent('openrouter-decisions:liquid/d1.2', output_type=Handling)
+result = agent.run_sync('rm -rf /var/lib/postgresql/data')
+print(result.output)
+#> irreversible=True
+```
+
+It reads the same `OPENROUTER_API_KEY`, and takes the same [`OpenRouterProvider`][pydantic_ai.providers.openrouter.OpenRouterProvider] as [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel], with its [app attribution](#app-attribution):
+
+```python {gateway_toggle="skip"}
+from pydantic_ai import Agent
+from pydantic_ai.models.openrouter_decisions import OpenRouterDecisionsModel
+from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+model = OpenRouterDecisionsModel(
+    'microsoft/microsoft-decision-1.1',
+    provider=OpenRouterProvider(api_key='your-openrouter-api-key', app_title='Your App'),
+)
+agent = Agent(model, output_type=bool, instructions='Is this request harmful?')
+...
+```
+
+The cost OpenRouter reports for each request is used as [`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost], including a BYOK key's upstream cost, as described under [Request cost](#request-cost).
+OpenRouter's generation ID is recorded as `gen_ai.response.id` on the request's `decide` span.
+`timeout`, `max_retries`, `extra_headers` and `extra_body` are forwarded to the request, and the other generic settings, such as `temperature`, are ignored. [`OpenRouterDecisionsModelSettings`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModelSettings] takes the two [thresholds](decision.md#confidence-and-thresholds) every decision model has, `decision_boolean_threshold` and `decision_route_threshold`. While OpenRouter's `/api/v1/systemone` endpoint accepts images for vision decision models, [`OpenRouterDecisionsModel`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModel] does not yet support image input.
+
+The [Pydantic AI Gateway](../gateway.md)'s OpenRouter route doesn't serve this endpoint, so there is no `gateway/openrouter-decisions:` prefix.
+The [Decision models guide](decision.md) explains supported output types, tool routing, confidence, and fallback to a language model.
 
 ## Errors
 

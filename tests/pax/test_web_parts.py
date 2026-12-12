@@ -8,9 +8,11 @@ import os
 import re
 import socket
 import sys
-from collections.abc import Callable
+import weakref
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import ParamSpec
 
 import anyio
 import httpx
@@ -19,6 +21,7 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import (
+    Agent,
     AgentRunResult,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -28,6 +31,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.messages import (
     BinaryContent,
+    ModelMessage,
     ModelRequest,
     ModelResponse,
     NativeToolCallPart,
@@ -40,7 +44,9 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import DeferredToolRequests, Tool
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.file_system import (
@@ -51,7 +57,12 @@ from pydantic_ai_harness.file_system import (
 )
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
-from pydantic_ai_pax.builtin_plugins.web import WebPlugin, channel as channel_module, server as server_module
+from pydantic_ai_pax.builtin_plugins.web import (
+    WebPlugin,
+    channel as channel_module,
+    live as live_module,
+    server as server_module,
+)
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER, Receive, Scope, Send
 from pydantic_ai_pax.builtin_plugins.web.dialogs import BrowserDialogs
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer, Hub
@@ -70,8 +81,10 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     LiveEntry,
     Notice,
     OrchestratorMessage,
+    Questions,
     ServerMessage,
     ShellDone,
+    Snapshot,
     StatusChanged,
     SubCall,
     SubCallAdded,
@@ -95,7 +108,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 )
 from pydantic_ai_pax.builtin_plugins.web.server import WebServer
 from pydantic_ai_pax.builtin_plugins.web.service import Observer
-from pydantic_ai_pax.cli import cli
+from pydantic_ai_pax.cli import cli, web as web_module
 from pydantic_ai_pax.cli.web import run_web
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -103,11 +116,14 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import CommandEnd, ForkEnd, ForkInfo, PluginHost, Transcript
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime.monty_cells import MontyCell
+from pydantic_ai_pax.runtime.permissions import call_approval_question
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from tests._ports import reserve_loopback_port
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_web import WIRE
 
 REQUEST = AskUserRequest(
@@ -311,11 +327,9 @@ def test_history_items() -> None:
     assert (listed.text, listed.images) == ('', [hashlib.sha256(b'png').hexdigest()])
     assert history_items([image_only], image_ids=ids)[0].images == listed.images, 'from the IDs already hashed'
     assert history_items([ModelRequest(parts=[UserPromptPart('plain')])], image_ids=ids)[0].images == []
-    assert ids.find(listed.images[0]) is image
-    ids.keep([image])
-    assert ids.find(listed.images[0]) is image
-    ids.keep([])
-    assert ids.find(listed.images[0]) is None, 'not once the session no longer holds it'
+    freed = weakref.ref(image)
+    del image, image_only, listed
+    assert freed() is None, 'not kept alive by its ID'
     note = MontyCell(code='x = 1', returned='{}').note()
     assert history_items([ModelRequest(parts=[UserPromptPart([note, 'what is x?'])])])[0].text == 'what is x?'
     assert items[3].text.endswith('\n… 5 more characters') and len(items[3].text) < len(long) + 40
@@ -341,6 +355,49 @@ def test_a_reloaded_edit_without_a_diff() -> None:
         ),
     ]
     assert [item.diffs for item in history_items(messages)] == [[], [], [], [], []]
+
+
+def test_reloaded_shell_exit_code_reads_metadata_only() -> None:
+    """`history_items` reads integer `exit_code` from `ToolReturnPart.metadata` and ignores text or malformed values."""
+    cases: dict[str, tuple[str, object, int | None]] = {
+        'failed': ('out\n{"pid": 1, "exit_code": 3}', {'exit_code': 3}, 3),
+        'ok': ('out\n{"pid": 1, "exit_code": 0}', {'exit_code': 0}, 0),
+        'running': ('out\n{"pid": 1, "exit_code": null}', {'exit_code': None}, None),
+        'user-shell': ('Status: completed\n{"exit_code": 2}', None, None),
+        'bool-true': ('out', {'exit_code': True}, None),
+        'bool-false': ('out', {'exit_code': False}, None),
+        'str-code': ('out', {'exit_code': '3'}, None),
+        'float-code': ('out', {'exit_code': 3.5}, None),
+        'empty-meta': ('out', {}, None),
+        'non-mapping': ('out', 'exit_code=3', None),
+        'list-meta': ('out', ['exit_code', 3], None),
+    }
+    messages = [
+        ModelResponse(parts=[ToolCallPart('shell', {'command': key}, tool_call_id=key) for key in cases]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('shell', content, tool_call_id=key, metadata=metadata)
+                for key, (content, metadata, _) in cases.items()
+            ]
+        ),
+    ]
+    assert [(item.id, item.exit_code) for item in history_items(messages)] == [
+        (key, expected) for key, (_, _, expected) in cases.items()
+    ]
+
+
+def test_live_and_reloaded_non_shell_tool_exit_code_metadata_match() -> None:
+    """Any tool returning integer `exit_code` metadata gets the same `Item.exit_code` live and on reload."""
+    call = ToolCallPart('run_tests', {}, tool_call_id='t1')
+    result = ToolReturnPart('run_tests', '1 failed', tool_call_id='t1', metadata={'exit_code': 2})
+    translator = EventTranslator()
+    log = ItemLog()
+    for event in (FunctionToolCallEvent(part=call), FunctionToolResultEvent(part=result)):
+        for message in translator.translate(event):
+            log.apply(message)
+    [live_item] = log.items.values()
+    [reloaded_item] = history_items([ModelResponse(parts=[call]), ModelRequest(parts=[result])])
+    assert live_item.exit_code == reloaded_item.exit_code == 2
 
 
 def test_history_entries_follow_each_turn_with_its_usage_as_usage_reports_it() -> None:
@@ -517,6 +574,20 @@ def test_the_browser_status_shows_the_known_window_before_a_request_measures_one
     assert channel.status().context_window == 100_000
 
 
+def test_the_browser_activity_names_the_subagent_it_belongs_to() -> None:
+    child = Status(agent='Explore [abcd1234]', activity='running: run_code')
+    shown: list[Status] = [child]
+    status = Status(activity='running: delegate_task', subagent=lambda: shown[0] if shown else None)
+    host = PluginHost[None](
+        name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript(), status=status
+    )
+    channel = WebPlugin.from_host(host).service.default()
+    channel.running = True
+    assert channel.status().activity == 'running: run_code (Explore [abcd1234])'
+    shown.clear()
+    assert channel.status().activity == 'running: delegate_task'
+
+
 async def test_runs_of_the_held_conversation_are_turns() -> None:
     """A run woken by a finished task has no prompt; a failure without a message is named by its type."""
     host = PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript())
@@ -565,16 +636,28 @@ async def test_windows_keeps_its_port_exclusive(monkeypatch: pytest.MonkeyPatch)
 
 
 class _Output(io.StringIO):
-    """Console output that tells when `pax --web` is ready for its user."""
+    """Console output that tells when `pax --web` is ready for its user, and when it has logged a line."""
 
     def __init__(self) -> None:
         super().__init__()
         self.ready = anyio.Event()
+        self._awaited: dict[str, anyio.Event] = {}
 
     def write(self, s: str) -> int:
         if 'Press Ctrl+C to quit.' in s:
             self.ready.set()
-        return super().write(s)
+        written = super().write(s)
+        for text, event in self._awaited.items():
+            if text in self.getvalue():
+                event.set()
+        return written
+
+    def logged(self, text: str) -> anyio.Event:
+        """Set once the output holds `text`."""
+        event = self._awaited.setdefault(text, anyio.Event())
+        if text in self.getvalue():
+            event.set()
+        return event
 
 
 @pytest.mark.parametrize('resume', [False, True])
@@ -616,7 +699,7 @@ async def test_run_web_serves_until_cancelled(resume: bool, tmp_path: Path, monk
 
 
 async def test_run_web_works_in_each_sessions_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`pax --web` works where a session runs: `--resume` starts in its directory, `/workspace` starts one elsewhere.
+    """`pax --web` works where a session runs: `--resume` starts in its directory, `/cd` starts one elsewhere.
 
     The process's working directory never changes.
     """
@@ -647,7 +730,7 @@ async def test_run_web_works_in_each_sessions_directory(tmp_path: Path, monkeypa
             found = re.search(r'(http://\S+)/\?token=(\S+)', output.getvalue())
             assert found is not None
             async with httpx.AsyncClient(base_url=found[1], headers={HEADER: found[2]}) as client:
-                sent = await client.post('/api/input', json={'text': f'/workspace {launch}'})
+                sent = await client.post('/api/input', json={'text': f'/cd {launch}'})
                 assert sent.json() == {'menu': None}
                 while 'New session in' not in output.getvalue():
                     await anyio.sleep(0.01)
@@ -703,7 +786,6 @@ async def test_run_web_needs_a_session_id_to_resume(tmp_path: Path) -> None:
     ('argv', 'error'),
     [
         (['--web', '-p', 'hi'], '--web cannot be combined'),
-        (['--web', '--agent', 'a:b'], '--web cannot be combined'),
         (['--web', '--resume'], '--web requires an explicit --resume SESSION-ID'),
         (['--port', '8000'], '--port and --token-file need --web'),
         (['--token-file', 'token'], '--port and --token-file need --web'),
@@ -831,6 +913,239 @@ async def test_run_web_on_a_launchers_port_and_token(
     else:
         assert found[1] == f'http://127.0.0.1:{port}/' and opened == []
         assert token not in output.getvalue()
+
+
+_P = ParamSpec('_P')
+
+CLI_AGENT = Agent(TestModel())
+"""What `pax --web --agent tests.pax.test_web_parts:CLI_AGENT` imports."""
+
+
+def test_web_flag_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pax --web --agent MODULE:ATTR` hands `run_web` that agent, keeping its own model over the saved one."""
+    calls: list[dict[str, object]] = []
+
+    async def fake_run_web(**kwargs: object) -> None:
+        calls.append(kwargs)
+
+    monkeypatch.setattr('pydantic_ai_pax.cli.web.run_web', fake_run_web)
+    store = SettingsStore(tmp_path / 'c.db')
+    store.set('model', 'openai:gpt-5')
+    argv = ['pax', '--web', '--database', str(store.path), '--agent', 'tests.pax.test_web_parts:CLI_AGENT']
+    monkeypatch.setattr(sys, 'argv', argv)
+    cli.run()
+    [call] = calls
+    assert call['agent'] is CLI_AGENT
+    settings_for = call['settings_for']
+    assert callable(settings_for)
+    settings = settings_for(ProjectSettings())
+    assert isinstance(settings, Settings)
+    assert (settings.model, settings.code_mode) == (None, False)
+
+
+async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pax --web --agent` runs that agent, with its tools, model and deps, loading no plugin but `web`: in the session
+    Pax starts with, and in a session opened from the browser.
+
+    Their conversations are saved, so the sidebar can resume them, as for the stock agent.
+    """
+    opened: list[str] = []
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', opened.append)
+    offered: list[list[str]] = []
+    instructions: list[str] = []
+    answered = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        offered.append(sorted(tool.name for tool in info.function_tools))
+        instructions.append(info.instructions or '')
+        if not any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            yield {0: DeltaToolCall(name='shout', json_args='{"text": "hello"}')}
+        else:
+            if len(offered) == 4:
+                answered.set()
+            yield 'Shouted.'
+
+    agent = Agent(FunctionModel(stream_function=respond, model_name='custom'), deps_type=object)
+
+    shouted: list[tuple[str, object]] = []
+
+    @agent.tool
+    def shout(ctx: RunContext[object], text: str) -> str:
+        """Shout `text`."""
+        shouted.append((text, ctx.deps))
+        return text.upper()
+
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('model', 'openai:gpt-5')
+    shells: list[SessionRuntime[object, object]] = []
+
+    def recording(build: Callable[_P, SessionRuntime[object, object]]) -> Callable[_P, SessionRuntime[object, object]]:
+        def web_session(*args: _P.args, **kwargs: _P.kwargs) -> SessionRuntime[object, object]:
+            shells.append(build(*args, **kwargs))
+            return shells[-1]
+
+        return web_session
+
+    monkeypatch.setattr(web_module, '_web_session', recording(web_module._web_session))  # pyright: ignore[reportPrivateUsage]
+    output = _Output()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_web(
+                    settings_for=cli._settings_for(  # pyright: ignore[reportPrivateUsage]
+                        store, model=None, request_limit=None, agent=True, agent_model=True
+                    ),
+                    store=store,
+                    project=ProjectSettings(),
+                    console=Console(file=output, force_terminal=False, width=500),
+                    agent=agent,
+                    deps='launch deps',
+                )
+            )
+            await output.ready.wait()
+            found = re.search(r'(http://\S+)/\?token=(\S+)', output.getvalue())
+            assert found is not None
+            async with httpx.AsyncClient(base_url=found[1], headers={HEADER: found[2]}, trust_env=False) as client:
+
+                async def snapshot() -> Snapshot:
+                    message = WIRE.validate_json((await client.get('/api/state')).content)
+                    assert isinstance(message, Snapshot)
+                    return message
+
+                await client.post('/api/input', json={'text': 'Shout hello'})
+                await output.logged('Done in').wait()
+                state = await snapshot()
+                assert [(item.kind, item.text) for item in state.items if isinstance(item, Item)] == [
+                    ('user', 'Shout hello'),
+                    ('tool', 'HELLO'),
+                    ('assistant', 'Shouted.'),
+                ]
+                assert state.status.model == 'custom', "the agent's own model, not the saved one"
+                # The model picker replaces the agent's model, as `/model` does in the terminal.
+                await client.post('/api/model', json={'name': 'test'})
+                await output.logged('Saved model. Applied.').wait()
+                assert (await snapshot()).status.model == 'test'
+            # A session opened from the browser is built by `live.build`, here driven in-process.
+            [main] = shells
+            opened_session = await main.process.live.new(workspace=tmp_path)
+            assert len(shells) == 2 and shells[1].agent is agent
+            opened_session.send_input('Shout hello')
+            await answered.wait()
+            group.cancel_scope.cancel()
+    # Only its own tool: the web UI adds no question tool to an agent of your own, nor any stock plugin's tools.
+    assert offered == [['shout']] * 4
+    # Both sessions ran the agent's own tool, once each, with the launch's deps.
+    assert shouted == [('hello', 'launch deps')] * 2
+    # Nor the guidance that tells the model to call it.
+    assert not any('ask_user_question' in text for text in instructions)
+    assert len(await SqliteSessionStore(database=store.path.with_name('sessions.db')).listing(limit=10)) == 2
+
+
+async def test_run_web_asks_in_the_browser_about_your_own_agents_approvals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`pax --web --agent` puts each call of the agent's `requires_approval` tools to the browser, one at a time:
+    an approved call runs, and a typed answer denies it with that reason."""
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', list[str]().append)
+    returned: list[tuple[str, str]] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            yield {
+                0: DeltaToolCall(name='delete', json_args='{"path": "a.txt"}', tool_call_id='first'),
+                1: DeltaToolCall(name='delete', json_args='{"path": "b.txt"}', tool_call_id='second'),
+            }
+        else:
+            returned.extend((part.outcome, part.model_response_str()) for part in returns)
+            yield 'Done.'
+
+    agent = Agent(FunctionModel(stream_function=respond, model_name='custom'))
+    deleted: list[str] = []
+
+    @agent.tool_plain(requires_approval=True)
+    def delete(path: str) -> str:
+        """Delete `path`."""
+        deleted.append(path)
+        return f'Deleted {path}'
+
+    # Each question is open in the browser once the next one is built.
+    building, built = anyio.create_memory_object_stream[None](2)
+
+    def observed(call: ToolCallPart) -> AskUserRequest:
+        building.send_nowait(None)
+        return call_approval_question(call)
+
+    monkeypatch.setattr(live_module, 'call_approval_question', observed)
+    store = SettingsStore(tmp_path / 'config.db')
+    output = _Output()
+    with building, built, anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_web(
+                    settings_for=cli._settings_for(  # pyright: ignore[reportPrivateUsage]
+                        store, model=None, request_limit=None, agent=True, agent_model=True
+                    ),
+                    store=store,
+                    project=ProjectSettings(),
+                    console=Console(file=output, force_terminal=False, width=500),
+                    agent=agent,
+                )
+            )
+            await output.ready.wait()
+            found = re.search(r'(http://\S+)/\?token=(\S+)', output.getvalue())
+            assert found is not None
+            async with httpx.AsyncClient(base_url=found[1], headers={HEADER: found[2]}, trust_env=False) as client:
+
+                async def asked() -> Questions:
+                    await built.receive()
+                    message = WIRE.validate_json((await client.get('/api/state')).content)
+                    assert isinstance(message, Snapshot)
+                    [question] = message.questions
+                    return question
+
+                await client.post('/api/input', json={'text': 'Delete both'})
+                first = await asked()
+                assert first.id == 'first' and first.approval is None
+                [question] = first.questions
+                assert (question.header, [option.label for option in question.options]) == (
+                    'Approve?',
+                    ['Approve', 'Deny'],
+                )
+                assert question.question == 'Run delete({"path":"a.txt"})?'
+                approve = {'answers': [{'header': 'Approve?', 'selected': ['Approve']}]}
+                assert (await client.post('/api/questions/first', json=approve)).status_code == 204
+                second = await asked()
+                assert second.id == 'second'
+                deny = {'answers': [{'header': 'Approve?', 'custom': 'Keep b.txt'}]}
+                assert (await client.post('/api/questions/second', json=deny)).status_code == 204
+                await output.logged('Done in').wait()
+            group.cancel_scope.cancel()
+    assert deleted == ['a.txt']
+    assert returned == [
+        ('success', 'Deleted a.txt'),
+        ('denied', 'The user denied this tool call, so it did not run. Their reason: Keep b.txt'),
+    ]
+
+
+async def test_web_leaves_approvals_alone_for_the_stock_agent() -> None:
+    """With the stock agent, `web` leaves approvals as they were, for a later handler or the run's output, as before
+    `pax --web --agent`. The agent of your own is covered by `test_run_web_asks_in_the_browser_about_your_own_agents_approvals`."""
+    plugin = WebPlugin.from_host(PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}))
+    ran: list[str] = []
+    delete = Tool(lambda: ran.append('delete') or 'deleted', name='delete', requires_approval=True)
+    agent = Agent(
+        TestModel(call_tools=['delete']),
+        deps_type=type(None),
+        tools=[delete],
+        output_type=[str, DeferredToolRequests],
+        capabilities=plugin.get_capabilities(),
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        result = await agent.run('Delete a.txt')
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [call.tool_name for call in result.output.approvals] == ['delete']
+    assert ran == []
 
 
 def test_web_flag_returns_after_the_web_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

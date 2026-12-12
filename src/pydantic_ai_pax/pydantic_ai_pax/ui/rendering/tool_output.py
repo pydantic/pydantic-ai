@@ -26,6 +26,7 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.command_syntax import highlight_command
+from pydantic_ai_pax.ui.rendering.native_tool_calls import NativeToolResultEvent
 
 ColorSystemName = Literal['standard', '256', 'truecolor', 'windows']
 
@@ -154,7 +155,9 @@ EXPAND_HINT = 'ctrl+o to expand'
 """Ends a live result row whose output Ctrl+O can show."""
 
 
-def _draw_row(console: Console, *, text: str, role: str, label: str, log: str | None, hint: bool) -> None:
+def draw_result_row(
+    console: Console, *, text: str, role: str, label: str = '', log: str | None = None, hint: bool = False
+) -> None:
     """Print a result row at `console`'s width, naming the call `label` last when it is not under its header.
 
     `role` is resolved when the row is drawn, so a row drawn again after a theme change takes its colours.
@@ -172,6 +175,36 @@ def _draw_row(console: Console, *, text: str, role: str, label: str, log: str | 
         row.truncate(console.width, overflow='ellipsis')
         # The path wraps rather than clips, so it stays usable.
         console.print(row + Text(f' · log {terminal_text(log, keep="")}', style=muted))
+
+
+def tool_failure_reason(event: FunctionToolResultEvent, *, change: FileChangeRequestedEvent | None = None) -> str:
+    """One-line reason a tool call failed, was retried, or had its file change refused; empty on success."""
+    if event.part.outcome != 'success':
+        if event.part.retry is not None and event.part.retry.cause == 'validation_error':
+            # Its reason is a dump of validation errors, not a sentence.
+            return 'invalid arguments'
+        lines = event.part.model_response_str(wrap_if_error=False).strip().splitlines()
+        return lines[0] if lines else event.part.outcome
+    # A refused file change still succeeds, telling the model why nothing changed.
+    if not (change and change.cancelled):
+        return ''
+    refusal = (change.cancel_reason or '').strip().split('\n', 1)[0]
+    return f'refused: {refusal or "not approved"}'
+
+
+def print_diff(console: Console, diff: str, *, truncated: bool) -> None:
+    """Print a file diff with syntax highlighting on terminals, plus a truncation note if clipped."""
+    safe_diff = terminal_text(diff).rstrip('\n')
+    if safe_diff:
+        if console.is_terminal:
+            # Termflow drops file and hunk headers, so a diff of headers only renders no rows.
+            if rendered := theme.diff_renderer(width=console.width).render(safe_diff):
+                console.file.write(rendered + '\n')
+                console.file.flush()
+        else:
+            console.print(safe_diff, markup=False, highlight=False)
+    if truncated:
+        console.print('Diff truncated.', style=theme.color(theme.MUTED))
 
 
 def _row_ansi(
@@ -252,6 +285,39 @@ class ShellPreview:
         return self.completed_lines
 
 
+class FileChangeTracker:
+    """Correlate `FileChangeRequestedEvent` proposals with `FileWrittenEvent` and tool results."""
+
+    def __init__(self) -> None:
+        self._changes: dict[str | None, FileChangeRequestedEvent] = {}
+        self._writes: dict[tuple[str | None, str, str], FileChangeRequestedEvent] = {}
+
+    def record(self, event: FileChangeRequestedEvent) -> None:
+        """Remember a proposed file edit or write until its result or write event arrives."""
+        self._changes[event.tool_call_id] = event
+        if event.operation == 'write':
+            self._writes[event.tool_call_id, event.root_dir, event.path] = event
+
+    def take_write(self, event: FileWrittenEvent) -> FileChangeRequestedEvent | None:
+        """Return and remove the uncancelled write proposal for `event`, if one was recorded."""
+        request = self._writes.pop((event.tool_call_id, event.root_dir, event.path), None)
+        return request if request is not None and not request.cancelled else None
+
+    def change(self, tool_call_id: str | None) -> FileChangeRequestedEvent | None:
+        """Return the latest recorded change proposal for `tool_call_id`, if any."""
+        return self._changes.get(tool_call_id)
+
+    def discard(self, tool_call_id: str | None) -> FileChangeRequestedEvent | None:
+        """Remove and return any pending proposals for `tool_call_id` after its tool result."""
+        self._writes = {key: value for key, value in self._writes.items() if key[0] != tool_call_id}
+        return self._changes.pop(tool_call_id, None)
+
+    def clear(self) -> None:
+        """Release all pending proposals when a turn finishes or aborts."""
+        self._writes.clear()
+        self._changes.clear()
+
+
 class ToolOutput:
     """Present bounded shell chunks, Termflow-highlighted file diffs, and one result row per command or failure.
 
@@ -278,9 +344,7 @@ class ToolOutput:
         self.tool_calls = tool_calls
         self._shells: dict[str | None, ShellPreview] = {}
         self._headers: set[tuple[str | None, str]] = set()
-        self._writes: dict[tuple[str | None, str, str], FileChangeRequestedEvent] = {}
-        self._changes: dict[str | None, FileChangeRequestedEvent] = {}
-        """Each call's latest file change request, which a listener may cancel before the result."""
+        self._file_changes = FileChangeTracker()
         self._labels: dict[str | None, str] = {}
         """What each shown call's header said, for a row that does not land under it."""
         self._owed: str | None = None
@@ -328,7 +392,7 @@ class ToolOutput:
         if not under_header:
             self.separate()
         label = '' if under_header else self._labels.get(tool_call_id, name)
-        draw = partial(_draw_row, text=text, role=role, label=label, log=log)
+        draw = partial(draw_result_row, text=text, role=role, label=label, log=log)
         self._blank_owed = False
         self._owed = None
         surface = self.console.file
@@ -376,18 +440,8 @@ class ToolOutput:
         self._labels[tool_call_id] = label
 
     def render_result(self, event: FunctionToolResultEvent) -> None:
-        """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows nothing more."""
-        if event.part.outcome != 'success':
-            lines = event.part.model_response_str(wrap_if_error=False).strip().splitlines()
-            reason = lines[0] if lines else event.part.outcome
-            if event.part.retry is not None and event.part.retry.cause == 'validation_error':
-                # Its reason is a dump of validation errors, not a sentence.
-                reason = 'invalid arguments'
-        else:
-            # A refused file change still succeeds, telling the model why nothing changed.
-            request = self._changes.get(event.part.tool_call_id)
-            refusal = (request.cancel_reason or '').strip().split('\n', 1)[0] if request else ''
-            reason = f'refused: {refusal or "not approved"}' if request and request.cancelled else ''
+        """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows only a native call's summary."""
+        reason = tool_failure_reason(event, change=self._file_changes.change(event.part.tool_call_id))
         pending = self._outputs.pop(event.part.tool_call_id, None)
         if pending is not None and isinstance(event.part.content, str):
             block, pid = pending
@@ -395,6 +449,10 @@ class ToolOutput:
             block.extend(command_output(event.part.content, pid=pid))
         if reason:
             self._row(event.part.tool_call_id, reason, role=theme.ERROR, name=event.part.tool_name)
+            self.console.print()
+        elif isinstance(event, NativeToolResultEvent):
+            summary = event.part.model_response_str().strip().split('\n', 1)[0]
+            self._row(event.part.tool_call_id, summary, role=theme.MUTED, name=event.part.tool_name)
             self.console.print()
 
     def _shell_chunk(self, event: CommandOutputEvent) -> None:
@@ -459,23 +517,12 @@ class ToolOutput:
     def _diff(self, diff: str, *, truncated: bool) -> None:
         self.separate()
         # Neither form ends in a newline, so the blank line printed below is a row of its own.
-        safe_diff = terminal_text(diff).rstrip('\n')
-        if safe_diff:
-            if self.console.is_terminal:
-                # Termflow drops file and hunk headers, so a diff of headers only renders no rows.
-                if rendered := theme.diff_renderer().render(safe_diff):
-                    self.console.file.write(rendered + '\n')
-                    self.console.file.flush()
-            else:
-                self.console.print(safe_diff, markup=False, highlight=False)
-        if truncated:
-            self.console.print('Diff truncated.', style=theme.color(theme.MUTED))
+        print_diff(self.console, diff, truncated=truncated)
         self.console.print()
 
     def abort(self) -> None:
         """Release pending events when a run ends without tool results."""
-        self._writes.clear()
-        self._changes.clear()
+        self._file_changes.clear()
         self._headers.clear()
         self._shells.clear()
         self._labels.clear()
@@ -483,8 +530,7 @@ class ToolOutput:
 
     def discard_call(self, tool_call_id: str) -> None:
         """Release proposed diffs and the header label after a tool result, including refusals and retries."""
-        self._writes = {key: value for key, value in self._writes.items() if key[0] != tool_call_id}
-        self._changes.pop(tool_call_id, None)
+        self._file_changes.discard(tool_call_id)
         self._labels.pop(tool_call_id, None)
 
     def render(self, event: AgentStreamEvent) -> bool:
@@ -501,9 +547,7 @@ class ToolOutput:
                 else:
                     self._shells.pop(event.tool_call_id, None)
             case FileChangeRequestedEvent():
-                self._changes[event.tool_call_id] = event
-                if event.operation == 'write':
-                    self._writes[event.tool_call_id, event.root_dir, event.path] = event
+                self._file_changes.record(event)
             case FileEditedEvent():
                 self._file_edited(event)
             case FileWrittenEvent():
@@ -532,8 +576,7 @@ class ToolOutput:
         if key not in self._headers:
             self.header(event.tool_call_id, name='write_file', argument=event.path)
         self._headers.discard(key)
-        request = self._writes.pop((event.tool_call_id, event.root_dir, event.path), None)
-        if request is not None and not request.cancelled:
+        if (request := self._file_changes.take_write(event)) is not None:
             self._diff(request.diff, truncated=request.truncated)
         else:
             self.separate()

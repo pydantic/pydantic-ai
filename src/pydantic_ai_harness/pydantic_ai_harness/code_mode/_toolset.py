@@ -13,13 +13,14 @@ from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias
 
+import anyio
 from pydantic import TypeAdapter
 from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.durable_exec._base import BaseDurabilityCapability
+from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolRetryError, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature
@@ -31,6 +32,8 @@ from pydantic_ai.messages import (
     ToolReturnContent,
     ToolReturnPart,
     UserContent,
+    _rebuild_recorded_file,  # pyright: ignore[reportPrivateUsage]
+    _recording_files,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
@@ -76,14 +79,23 @@ from pydantic_ai_harness._monty_exec import (
     TurnFeed,
     WorkerFailure,
     check_monty_sandbox,
+    in_durable_task_orchestration,
     in_temporal_workflow,
     module_attrs,
     module_functions,
+    replay_safe_limits,
     resolve_limits,
+    unbounded_replay_engine,
     worker_failure,
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, renamed_duration_limit, warn_argument_renamed
+from pydantic_ai_harness._mount_guard import requires_read_only_mounts
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    renamed_duration_limit,
+    stacklevel_past_positional_shim,
+    warn_argument_renamed,
+)
 from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NAME, RunCodeArgs
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
@@ -92,7 +104,7 @@ from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 if TYPE_CHECKING:
     from anyio.from_thread import BlockingPortal
 
-    from pydantic_ai_harness.code_mode._speculation import SpeculationCoordinator
+    from pydantic_ai_harness.code_mode._speculation import SpeculationCoordinator, SpeculativeCall
 
 # Deprecated: a positional `(name, args, kwargs)` OS callback. Pass Monty's keyword-only `OsHandler`
 # instead; this form is still accepted and will be removed in the next breaking release.
@@ -180,7 +192,8 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
         'instead, as `pydantic_monty.OsHandler` does: `def handler(*, name, args, kwargs, **_): ...`. '
         'The positional form will be removed in the next breaking release.',
         category=HarnessDeprecationWarning,
-        stacklevel=4,  # this function, `__post_init__`, the dataclass `__init__`, then the caller
+        # this function, `__post_init__`, the dataclass `__init__`, then the caller (plus shim when wrapped)
+        stacklevel=stacklevel_past_positional_shim(4),
     )
     callback: Callable[..., object] = os_access
 
@@ -190,37 +203,71 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
     return handler
 
 
-def _active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability[object]]:
-    """The run's durability capabilities whose durable container is executing this code."""
-    return [
-        capability
-        for capability in ctx.capabilities.values()
-        if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
-    ]
-
-
-def in_durable_execution(ctx: RunContext[object]) -> bool:
-    """Whether a durable executor is active, where streamed execution tiers must stay disabled."""
-    return bool(_active_durability(ctx))
-
-
-def _replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:
-    """`configured` without the elapsed-time limit when `run_code` executes in code a durable engine replays.
-
-    An elapsed timer may make the original run and replay take different branches, so they call tools in
-    another order. Inside a Temporal workflow `replayed` also covers the deprecated `TemporalAgent`, which
-    has no durability capability.
-    """
-    return configured | {'max_feed_duration_secs': None} if replayed else configured
-
-
-def _nondeterminism_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
-    """The errors the run's durable engine fails a diverged replay with, which must not reach the sandbox."""
-    return tuple(
-        error_type
-        for capability in _active_durability(ctx)
-        for error_type in capability.engine_spec.nondeterminism_error_types
+def _downgrade_mount(mount: MountDir) -> MountDir:
+    if mount.mode != 'read-write':
+        return mount
+    return MountDir(
+        virtual_path=mount.virtual_path,
+        host_path=mount.host_path,
+        mode='read-only',
+        write_bytes_limit=mount.write_bytes_limit,
     )
+
+
+def downgrade_read_write_mounts(mount: CodeModeMount) -> CodeModeMount:
+    """`mount`, with `'read-write'` mounts downgraded to `'read-only'` (`'overlay'` and `'read-only'` stay as-is)."""
+    if isinstance(mount, list):
+        return [_downgrade_mount(item) for item in mount]
+    return _downgrade_mount(mount)
+
+
+def _in_replayed_durable_code(ctx: RunContext[object]) -> bool:
+    """Whether this code runs in a durable container the engine replays, where an elapsed-time limit could diverge.
+
+    Engines that run container code once, such as Prefect and Render Workflows, keep the limit.
+    """
+    return ctx.durability.replays_code
+
+
+def _in_temporal_agent_workflow(ctx: RunContext[object]) -> bool:
+    """Whether this runs in a Temporal workflow with no durability capability active, as under `TemporalAgent`.
+
+    TODO(v3): remove with the deprecated `TemporalAgent`, whose runs have no capability to declare an engine spec.
+    """
+    return not ctx.durability.active and in_temporal_workflow()
+
+
+def _blocks_thread_wakeups(ctx: RunContext[object]) -> bool:
+    """Whether the durable container's event loop can't be woken from another thread, as the engine spec declares.
+
+    Monty completes each call from a thread of its own, so there it's called through a blocking portal, which
+    holds orchestrator code until the sandbox suspends. A snippet's turns therefore run in their own durable
+    units where they can.
+    """
+    return not ctx.durability.thread_wakeable_loop or _in_temporal_agent_workflow(ctx)
+
+
+def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
+    """The errors from a sandbox call that fail a durable run instead of reaching the sandbox.
+
+    The errors the run's durable engine fails a diverged replay with, and `UserError`: a configuration
+    error the model can't fix, such as an engine refusing to wait for an external event, fails the run as
+    it does for a direct tool call, rather than reaching the model as a retry a `try/except` can hide.
+    """
+    durability = ctx.durability
+    if not durability.active:
+        return ()
+    return (UserError, *durability.nondeterminism_error_types)
+
+
+def _refuse_storeless_server(unbounded: DurabilityEngineSpec | None) -> None:
+    """Raise when turns had to be activities, since the snippet would otherwise rerun in orchestrator code."""
+    if unbounded is not None:
+        raise UserError(
+            f"The `monty_sandbox` server doesn't store sessions, which `CodeMode` needs to run each turn in its own "
+            f'{unbounded.durable_unit_noun} in this {unbounded.engine_name} {unbounded.durable_container_noun}. '
+            'Use a Monty server with a session store.'
+        )
 
 
 def _exhausted_sandbox_limit(error: MontyFailure) -> str | None:
@@ -441,14 +488,15 @@ def _split_by_placement(
 _RUN_CODE_ADAPTER = TypeAdapter(_RunCodeArgs)
 _RUN_CODE_JSON_SCHEMA = _RUN_CODE_ADAPTER.json_schema()
 _RUN_CODE_ARGS_VALIDATOR: SchemaValidatorProt = _RUN_CODE_ADAPTER.validator  # pyright: ignore[reportAssignmentType]
-# Used to serialize tool return values before sending into Monty (dump_python)
-# and to reconstruct multimodal types (e.g. BinaryContent) from Monty results (validate_python).
+# Used to serialize tool return values before sending into Monty.
 _TOOL_RETURN_CONTENT_TA: TypeAdapter[Any] = TypeAdapter(ToolReturnContent)
 
 # Values Monty holds as-is. `bytes` is here because Monty carries binary payloads
 # natively and JSON would utf-8 decode them, which arbitrary bytes fail. `Ellipsis`
 # is here because Monty holds it and JSON has no form for it at all.
 _SANDBOX_NATIVE_SCALARS = (str, bytes, bytearray, bool, int, float, type(None), type(Ellipsis))
+# Leaves `_jsonable_for_sandbox` returns as they are, so they skip the call.
+_PLAIN_SANDBOX_SCALARS = frozenset({str, bool, int, float, type(None)})
 
 
 def _jsonable_key(key: Any) -> Any:
@@ -459,6 +507,8 @@ def _jsonable_key(key: Any) -> Any:
     key is rejected by Monty and an `int` key silently contradicts that stub, so a
     snippet indexing with the declared `str` raises `KeyError` at runtime.
     """
+    if type(key) is str:
+        return key
     (jsonable_key,) = to_jsonable_python({key: None})
     return jsonable_key
 
@@ -479,20 +529,37 @@ def _jsonable_for_sandbox(value: Any) -> Any:
     if isinstance(value, _SANDBOX_NATIVE_SCALARS):
         return value
     if isinstance(value, Mapping):
-        jsonable: dict[Any, Any] = {}
-        for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
-            jsonable_key = _jsonable_key(key)
-            if jsonable_key in jsonable:
-                raise UserError(
-                    f'A tool returned a mapping where key {key!r} renders as the JSON key '
-                    f'{jsonable_key!r}, which an earlier key already produced. The sandbox holds '
-                    'one entry per JSON key, so one of the two values would be dropped.'
-                )
-            jsonable[jsonable_key] = _jsonable_for_sandbox(item)
-        return jsonable
+        return _jsonable_mapping_for_sandbox(value)  # pyright: ignore[reportUnknownArgumentType]
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_jsonable_for_sandbox(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+        return [item if type(item) in _PLAIN_SANDBOX_SCALARS else _jsonable_for_sandbox(item) for item in value]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
     return to_jsonable_python(value)
+
+
+def _rebuild_returned_files(result: Any, record: frozenset[str]) -> Any:
+    """Rebuild the file items in a snippet's result that tools handed the sandbox, so they reach the model as files.
+
+    Only the result itself, or an item of a list or tuple it is, is rebuilt, and only if `record` holds it: a file
+    nested deeper, a mapping the snippet built, and one a tool returned as data stay as they are, whatever their shape.
+    """
+    if isinstance(result, list | tuple):
+        items = [_rebuild_recorded_file(item, record) for item in result]  # pyright: ignore[reportUnknownVariableType]
+        return tuple(items) if isinstance(result, tuple) else items
+    return _rebuild_recorded_file(result, record)
+
+
+def _jsonable_mapping_for_sandbox(value: Mapping[Any, Any]) -> dict[Any, Any]:
+    """`_jsonable_for_sandbox` for a mapping, refusing two keys that render as the same JSON key."""
+    jsonable: dict[Any, Any] = {}
+    for key, item in value.items():
+        jsonable_key = _jsonable_key(key)
+        if jsonable_key in jsonable:
+            raise UserError(
+                f'A tool returned a mapping where key {key!r} renders as the JSON key '
+                f'{jsonable_key!r}, which an earlier key already produced. The sandbox holds '
+                'one entry per JSON key, so one of the two values would be dropped.'
+            )
+        jsonable[jsonable_key] = item if type(item) in _PLAIN_SANDBOX_SCALARS else _jsonable_for_sandbox(item)
+    return jsonable
 
 
 # Every module the sandbox imports, as `test_advertised_modules_cover_every_importable_module` checks against
@@ -817,6 +884,25 @@ class RunCodeExecution:
     # Set once the snippet calls an output function (`allow_final_output`): `'accepted'`, or the
     # retry the rejected output answers `run_code` with. The snippet stops there either way.
     output_submission: Literal['accepted'] | ToolReturnPart | None = None
+    # The digests of the typed file items tool results handed the sandbox: the session's record, which each
+    # feed points this at, so a file kept in a variable can be returned by a later call.
+    file_digests: set[str] = field(default_factory=set[str])
+    # Speculative launches dispatches took over, which the feed stops if it ends before they do.
+    claimed_launches: list[SpeculativeCall] = field(default_factory=list['SpeculativeCall'])
+
+    async def stop_claimed_launches(self) -> None:
+        """Cancel each claimed launch still running, for a dispatch that could not stop its own.
+
+        A cancelled dispatch stops its launch, but a task cancelled before its first step never runs its coroutine,
+        and the claim took the launch off every queue, so nothing else would before the run ends. The wait is
+        bounded: a launch gives up on its tool after `CANCEL_TIMEOUT_SECONDS`.
+        """
+        for launch in self.claimed_launches:
+            launch.work.cancel()
+        with anyio.CancelScope(shield=True):
+            for launch in self.claimed_launches:
+                await launch.work.wait()
+        self.claimed_launches.clear()
 
     @property
     def output_accepted(self) -> bool:
@@ -847,8 +933,11 @@ class RunCodeExecution:
             if outcome.usage_limit_exceeded is not None:
                 self.run_ending_error = outcome.usage_limit_exceeded
             raise outcome.error
-        # Serialize to JSON-compatible form so Monty receives only plain data.
-        return _jsonable_for_sandbox(_TOOL_RETURN_CONTENT_TA.dump_python(outcome.content, warnings=False))
+        # Serialize to JSON-compatible form so Monty receives only plain data, recording the file items in it.
+        with _recording_files() as digests:
+            content = _TOOL_RETURN_CONTENT_TA.dump_python(outcome.content, warnings=False)
+        self.file_digests.update(digests)
+        return _jsonable_for_sandbox(content)
 
     def make_tool_return(self, result: Any) -> ToolReturn[Any]:
         """Build the single public result for the logical `run_code` call."""
@@ -1005,7 +1094,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     Some tools always stay native rather than being sandboxed:
 
-    - Framework control tools (`tool_kind` of `'tool-search'` or `'capability-load'`).
+    - Tools annotated `model_facing=True` (such as `search_tools`, `load_capability`, and
+      `ComputerUse`'s `computer`; those kinds also stay native when `model_facing` is
+      unset, while `model_facing=False` lets them be sandboxed).
     - `defer_loading=True` tools, until tool search or capability loading reveals them.
     - `unless_native` tools, so `Model.prepare_request` can drop them when the
       provider supports the native tool.
@@ -1457,7 +1548,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         A durable workflow replays its code, so store I/O there would need to be deterministic.
         """
-        return None if in_durable_execution(ctx) else self._repl
+        return None if ctx.durability.active else self._repl
 
     def _capability_id(self, ctx: RunContext[AgentDepsT]) -> str | None:
         """The id `capability` is registered under this run, so `run_code` is attributed to it."""
@@ -1465,33 +1556,83 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             return None
         return next((run_id for run_id, cap in ctx.capabilities.items() if cap is self.capability), None)
 
-    def _durable_turn(self, ctx: RunContext[AgentDepsT]) -> Callable[[TurnRequest], Awaitable[MontyTurn]] | None:
-        """The operation that runs each Monty turn in a Temporal activity, or `None` to run turns here.
+    def _turn_operation(self, ctx: RunContext[AgentDepsT]) -> Callable[[TurnRequest], Awaitable[MontyTurn]] | None:
+        """`CodeMode`'s `monty_turn` operation for this run, or `None` when it isn't bound.
 
-        A remote sandbox otherwise keeps the workflow task waiting on the network while a snippet
-        computes, and Temporal fails a workflow task that does not yield within 2 seconds. Turns move
-        out only where they behave as they do here: an `os_access` handler may use workflow APIs, and
-        Monty restarts a mount's `write_bytes_limit` count and drops its `'overlay'` writes when a
-        stored session loads. The operation is bound only for a `CodeMode` with an `id` that was on the
-        agent when it was built, so one a `DynamicCapability` returns keeps its turns here. The answer
-        is fixed for the run, so every `run_code` call takes the same path, and `workflow.patched`
-        keeps runs that started before this existed on the path they started on.
+        It is bound only for a `CodeMode` with an `id` that was on the agent when it was built, so one a
+        `DynamicCapability` returns has none. It also needs the run's durability capability to be
+        executing this code: another engine's dispatcher, such as an inner agent's `TemporalDurability` in an
+        Azure Durable Task orchestration, runs the turn inline outside its own durable container.
         """
         from pydantic_ai_harness.code_mode._capability import CodeMode  # imports this module
 
         capability = self.capability
-        if not isinstance(capability, CodeMode) or durable_operation_dispatch(ctx, capability.id, 'monty_turn') is None:
-            return None
-        if self.monty_sandbox is None or self.os_access is not None:
-            return None
-        mounts = self.mount if isinstance(self.mount, list) else [self.mount] if self.mount is not None else []
-        if any(mount.mode == 'overlay' or mount.write_bytes_limit is not None for mount in mounts):
-            return None
-        from temporalio import workflow  # only once a workflow is known to be running
-
-        if not workflow.patched(_DURABLE_TURNS_PATCH):
+        if (
+            not isinstance(capability, CodeMode)
+            or not ctx.durability.active
+            or durable_operation_dispatch(ctx, capability, 'monty_turn') is None
+        ):
             return None
         return partial(capability._monty_turn, ctx)  # pyright: ignore[reportPrivateUsage]
+
+    def _turn_config_blockers(self) -> list[str]:
+        """The settings that keep Monty turns out of activities, each as the change that would allow them.
+
+        An `os_access` handler may use workflow APIs, and Monty restarts a mount's `write_bytes_limit`
+        count and drops its `'overlay'` writes when a stored session loads, so turns move out only
+        where they behave as they do in orchestrator code.
+        """
+        blockers: list[str] = []
+        if self.monty_sandbox is None:
+            blockers.append('set `monty_sandbox` to a Monty server that stores sessions')
+        if self.os_access is not None:
+            blockers.append('remove `os_access`')
+        mounts = self.mount if isinstance(self.mount, list) else [self.mount] if self.mount is not None else []
+        if any(mount.mode == 'overlay' or mount.write_bytes_limit is not None for mount in mounts):
+            blockers.append("use only mounts without `mode='overlay'` or `write_bytes_limit`")
+        return blockers
+
+    def _durable_turn(self, ctx: RunContext[AgentDepsT]) -> Callable[[TurnRequest], Awaitable[MontyTurn]] | None:
+        """The operation that runs each Monty turn in an activity, or `None` to run turns here.
+
+        A remote sandbox otherwise keeps the workflow waiting on the network while a snippet computes:
+        Temporal fails a workflow task that does not yield within 2 seconds, and nothing stops a snippet
+        in Azure Durable Task orchestrator code. The answer is fixed for the run, so every `run_code`
+        call takes the same path, and under Temporal `workflow.patched` keeps runs that started before
+        this existed on the path they started on.
+        """
+        run_turn = self._turn_operation(ctx)
+        if run_turn is None or self._turn_config_blockers():
+            return None
+        if in_temporal_workflow():
+            from temporalio import workflow  # only once a workflow is known to be running
+
+            if not workflow.patched(_DURABLE_TURNS_PATCH):
+                return None
+        return run_turn
+
+    def _refuse_unbounded_snippets(self, ctx: RunContext[AgentDepsT]) -> DurabilityEngineSpec | None:
+        """The engine whose replayed code nothing bounds, if this run is in it; raise unless turns can be activities.
+
+        Only there do a snippet's turns have to run as activities, where `max_duration_seconds` stops them.
+        """
+        if (spec := unbounded_replay_engine()) is None:
+            return None
+        blockers = self._turn_config_blockers()
+        if self._turn_operation(ctx) is None:
+            blockers.append(
+                'give `CodeMode` an `id` and add it to the agent directly, not from a `DynamicCapability`'
+                if ctx.durability.active
+                else f'add {spec.engine_name} durability to the agent that runs `CodeMode`'
+            )
+        if blockers:
+            raise UserError(
+                f"`CodeMode` can't run snippets in this {spec.engine_name} {spec.durable_container_noun}: "
+                f'{spec.engine_name} replays orchestrator code, so a snippet there has no time limit, and nothing '
+                f'stops one that computes forever. To run each turn in its own {spec.durable_unit_noun}, where '
+                f'`max_duration_seconds` applies, {"; ".join(blockers)}.'
+            )
+        return spec
 
     async def _feed_start(
         self,
@@ -1502,17 +1643,25 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         *,
         type_check_stubs: str | None,
         limits: ResourceLimits,
-        in_workflow: bool,
+        blocks_thread_wakeups: bool,
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
-        if in_workflow and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
+        read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
+        if blocks_thread_wakeups and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
             # The configured limits: Monty's elapsed-time check is replay-safe in an activity, and it is
-            # what stops a turn, since Temporal's timeout does not stop a running activity.
-            feed = TurnFeed(run_turn, run_state, capture, _resolve_resource_limits(self.resource_limits))
+            # what stops a turn, since neither engine's timeout stops a running activity.
+            feed = TurnFeed(
+                run_turn,
+                run_state,
+                capture,
+                _resolve_resource_limits(self.resource_limits),
+                read_only_mounts=read_only_mounts,
+                escaped=in_durable_task_orchestration(),
+            )
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
         session = await run_state.get_session(
-            type_check=type_check, type_check_stubs=type_check_stubs, limits=limits, in_temporal_workflow=in_workflow
+            type_check=type_check, type_check_stubs=type_check_stubs, limits=limits, use_portal=blocks_thread_wakeups
         )
         start = partial(
             session.feed_start,
@@ -1520,7 +1669,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             print_callback=capture.callback,
             # Already converted in `__post_init__`; this narrows the field's type.
             os=as_os_handler(self.os_access),
-            mount=self.mount,
+            mount=downgrade_read_write_mounts(self.mount)
+            if read_only_mounts and self.mount is not None
+            else self.mount,
             skip_type_check=not type_check,
         )
         return start, run_state.portal
@@ -1548,6 +1699,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             if retry is None:
                 raise
             raise retry from exc
+        finally:
+            await execution.stop_claimed_launches()
         run_state.has_executed_feed = True
         return completed
 
@@ -1597,6 +1750,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """Run one REPL feed, turning sandbox failures into retries for the model."""
         run_state = self._run_state
         assert run_state is not None, '`CodeModeToolset` must be entered before calling `run_code`'
+        unbounded = self._refuse_unbounded_snippets(ctx)
 
         repl = self._persistent_repl(ctx)
         if repl is not None:
@@ -1624,7 +1778,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         sequential_tools = {name for name, td in callable_defs.items() if td.sequential}
 
         speculation = self.speculation
-        if speculation is not None and not in_durable_execution(ctx):
+        if speculation is not None and not ctx.durability.active:
             # The code is complete here, so every literal eligible call not already in flight
             # launches now; the snippet's sequential awaits then collect from tasks that are all
             # already running instead of blocking one another.
@@ -1639,13 +1793,20 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # behavior as a normal call while presenting one combined result to the model.
         capture = execution.capture
 
-        in_workflow = in_temporal_workflow()
+        # Where the engine's loop can't be woken from another thread, a snippet's turns run in durable units when
+        # they can. Under Azure Durable Task they always do (see `_refuse_unbounded_snippets`), so only Temporal
+        # calls a live session through the portal.
+        blocks_thread_wakeups = _blocks_thread_wakeups(ctx)
         configured = _resolve_resource_limits(self.resource_limits)
-        limits = _replay_safe_limits(configured, replayed=in_workflow or in_durable_execution(ctx))
-        reraise = _nondeterminism_error_types(ctx)
-        if repl is not None and await repl.restore(run_state, limits=limits, in_temporal_workflow=in_workflow):
+        limits = replay_safe_limits(
+            configured, replayed=_in_replayed_durable_code(ctx) or _in_temporal_agent_workflow(ctx)
+        )
+        reraise = _durable_run_ending_error_types(ctx)
+        if repl is not None and await repl.restore(run_state, limits=limits, use_portal=blocks_thread_wakeups):
             # The type checker would reject the names the restored state defines.
             fresh_repl = type_check = False
+        # Set after any restore, which can reset the session and with it the record.
+        execution.file_digests = run_state.file_digests
         executor = partial(
             MontyExecutor,
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
@@ -1653,7 +1814,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             sequential_names=sequential_tools,
             global_sequential=global_sequential,
             # The configured limit, kept under durable execution too: Monty's elapsed-time
-            # check is dropped there for replay, but sleeps are charged what they request.
+            # check is dropped where the engine replays, but sleeps are charged what they request.
             max_sleep_seconds=configured.get('max_feed_duration_secs'),
             # Already converted in `__post_init__`; this narrows the field's type.
             os_handler=as_os_handler(self.os_access),
@@ -1670,23 +1831,22 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 capture,
                 type_check_stubs=type_check_stubs if type_check else None,
                 limits=limits,
-                in_workflow=in_workflow,
+                blocks_thread_wakeups=blocks_thread_wakeups,
             )
             return await self._feed(executor(portal=portal), start, run_state, execution, fresh_repl=fresh_repl)
 
         try:
             completed = await run_feed()
         except MontyStoresNoSessions:
+            _refuse_storeless_server(unbounded)
             # The first turn ran no code, so the snippet runs in the workflow, as before turns were activities.
             run_state.stores_sessions = False
             completed = await run_feed()
 
         _raise_run_ending_error(execution)
         result = completed.output
-        # Validate result to reconstruct multimodal types (e.g. BinaryContent from
-        # serialized dicts) so they flow through to the model natively.
         if result is not None:
-            result = model_safe_result(_TOOL_RETURN_CONTENT_TA.validate_python(result))
+            result = model_safe_result(_rebuild_returned_files(result, frozenset(run_state.file_digests)))
 
         return result
 
@@ -1794,6 +1954,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if speculation is not None:
             claimed = speculation.claim(execution.parent_tool_call_id, sandbox_name, kwargs)
             if claimed is not None:
+                execution.claimed_launches.append(claimed)
                 return speculation.adopt(ctx, execution, claimed, call_part)
         return self._run_tool_call(ctx, execution, tool_manager, sandbox_name, call_part)
 

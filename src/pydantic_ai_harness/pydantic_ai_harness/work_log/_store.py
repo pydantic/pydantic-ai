@@ -15,10 +15,10 @@ import os
 import posixpath
 import re
 import weakref
-from collections import defaultdict
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Generic, Literal, Protocol, TypeVar
 
 import anyio
 import anyio.to_thread
@@ -39,8 +39,8 @@ WorkLogOutcome = Literal['success', 'failed', 'retried']
 """How a recorded tool call ended, in `ToolReturnPart.outcome`'s terms."""
 
 
-class WorkLogRecord(TypedDict):
-    """One tool call, model reply or thought as `WorkLog` records it. JSON-serializable."""
+class UnstampedWorkLogRecord(TypedDict):
+    """A `WorkLogRecord` before `WorkLog`'s durable `append` stamps its `timestamp`."""
 
     key: str
     """Idempotency key: a store writes a record whose key the log already holds only once."""
@@ -62,6 +62,11 @@ class WorkLogRecord(TypedDict):
     """The tool's full result, its failure, or the reply's text."""
     chars: int
     """`len(content)`."""
+
+
+class WorkLogRecord(UnstampedWorkLogRecord):
+    """One tool call, model reply or thought as `WorkLog` records it. JSON-serializable."""
+
     timestamp: str
     """When it was recorded, in ISO 8601, UTC."""
 
@@ -148,8 +153,33 @@ class InMemoryWorkLogStore:
         self._seqs.pop(log_id, None)
 
 
-def _locks() -> defaultdict[str, anyio.Lock]:
-    return defaultdict(anyio.Lock)
+_T = TypeVar('_T')
+
+
+class _RecentLogs(Generic[_T]):
+    """Per-log state a persistent store rebuilds from storage on a miss, kept for the most recently used logs only.
+
+    A long-lived store gets a new log per conversation, so keeping every log's state would grow without end.
+    """
+
+    _MAX_LOGS = 256
+    """How many logs to keep; the least recently used beyond them is dropped, and rebuilt on its next use."""
+
+    def __init__(self) -> None:
+        self._items: OrderedDict[str, _T] = OrderedDict()
+
+    def get(self, log_id: str) -> _T | None:
+        if (value := self._items.get(log_id)) is not None:
+            self._items.move_to_end(log_id)
+        return value
+
+    def __setitem__(self, log_id: str, value: _T) -> None:
+        self._items[log_id] = value
+        if len(self._items) > self._MAX_LOGS:
+            self._items.popitem(last=False)
+
+    def pop(self, log_id: str) -> None:
+        self._items.pop(log_id, None)
 
 
 @dataclass
@@ -157,18 +187,22 @@ class FileWorkLogStore:
     """One JSONL file per log on the machine running the agent, `<directory>/<log>.jsonl`.
 
     The handle a reset notice shows is the file's absolute path. The keys already written are read
-    from the file the first time this process touches a log, then kept in memory. The directory is
-    kept owner-only (`0700`) and each file is created `0600`: a log holds full tool results.
+    from the file the first time this process touches a log, then kept in memory for the 256 most
+    recently used logs; a log beyond them has its file read again on its next append. The directory
+    is kept owner-only (`0700`) and each file is created `0600`: a log holds full tool results.
     """
 
     directory: str | os.PathLike[str]
     """The directory holding the log files. Created on the first write."""
 
     _root: Path = field(init=False, repr=False, compare=False)
-    _seqs: dict[str, dict[str, int]] = field(
-        default_factory=dict[str, dict[str, int]], init=False, repr=False, compare=False
+    _seqs: _RecentLogs[dict[str, int]] = field(
+        default_factory=_RecentLogs[dict[str, int]], init=False, repr=False, compare=False
     )
-    _locks: defaultdict[str, anyio.Lock] = field(default_factory=_locks, init=False, repr=False, compare=False)
+    _locks: weakref.WeakValueDictionary[str, anyio.Lock] = field(
+        default_factory=weakref.WeakValueDictionary[str, anyio.Lock], init=False, repr=False, compare=False
+    )
+    """Each log's append lock; weak, so a lock is dropped once nothing holds or waits for it."""
 
     def __post_init__(self) -> None:
         self._root = Path(self.directory).absolute()
@@ -177,7 +211,7 @@ class FileWorkLogStore:
         return self._root / f'{file_name(log_id)}.jsonl'
 
     async def append(self, log_id: str, record: WorkLogRecord) -> int:
-        async with self._locks[log_id]:
+        async with self._locks.setdefault(log_id, anyio.Lock()):
             seqs = self._seqs.get(log_id)
             if seqs is None:
                 entries = await anyio.to_thread.run_sync(self._load, log_id)
@@ -191,7 +225,7 @@ class FileWorkLogStore:
 
     async def read(self, log_id: str, start: int = 1, stop: int | None = None) -> list[WorkLogEntry]:
         # Under the append lock: an append writes from a worker thread, so an unlocked read could see half a line.
-        async with self._locks[log_id]:
+        async with self._locks.setdefault(log_id, anyio.Lock()):
             entries = await anyio.to_thread.run_sync(self._load, log_id)
         return [entry for entry in entries if start <= entry['seq'] and (stop is None or entry['seq'] < stop)]
 
@@ -199,13 +233,12 @@ class FileWorkLogStore:
         return str(self._path(log_id))
 
     def forget(self, log_id: str) -> None:
-        """Drop the keys and lock this process holds for `log_id`'s log, such as when its conversation has ended.
+        """Drop the keys this process holds for `log_id`'s log, such as when its conversation has ended.
 
-        The file stays, and the next append to the log reads its keys from the file again. Call it only while
-        no run appends to the log: an append that holds the dropped lock would not exclude a later one.
+        The file stays, and the next append to the log reads its keys from the file again. The store keeps
+        the keys of the 256 most recently used logs only, so this just frees them sooner.
         """
-        self._seqs.pop(log_id, None)
-        self._locks.pop(log_id, None)
+        self._seqs.pop(log_id)
 
     def _load(self, log_id: str) -> list[WorkLogEntry]:
         path = self._path(log_id)
@@ -261,8 +294,9 @@ class WorkspaceWorkLogStore:
     can read them there too. The `Workspace` protocol has no append, so each entry is its own file,
     named after its `seq` and its key's digest: idempotency is checked from file names alone.
 
-    The store caches only file names and keys, never entries: `read` loads the files it returns, so
-    a search reads every entry file, one round trip each in a remote sandbox.
+    The store caches only file names and keys, never entries, for the 256 most recently used logs
+    per workspace: `read` loads the files it returns, so a search reads every entry file, one round
+    trip each in a remote sandbox.
     """
 
     workspace: WorkspaceBackend | None = None
@@ -272,27 +306,29 @@ class WorkspaceWorkLogStore:
     """
 
     _workspace: Workspace | None = field(init=False, repr=False, compare=False)
-    _directories: weakref.WeakKeyDictionary[Workspace, dict[str, _LogDirectory]] = field(
-        default_factory=weakref.WeakKeyDictionary[Workspace, dict[str, _LogDirectory]],
+    _directories: weakref.WeakKeyDictionary[Workspace, _RecentLogs[_LogDirectory]] = field(
+        default_factory=weakref.WeakKeyDictionary[Workspace, _RecentLogs[_LogDirectory]],
         init=False,
         repr=False,
         compare=False,
     )
     """Each workspace's log directories; weak, so no finished run's workspace is kept."""
-    _locks: defaultdict[str, anyio.Lock] = field(default_factory=_locks, init=False, repr=False, compare=False)
+    _locks: weakref.WeakValueDictionary[str, anyio.Lock] = field(
+        default_factory=weakref.WeakValueDictionary[str, anyio.Lock], init=False, repr=False, compare=False
+    )
+    """Each log's append lock; weak, so a lock is dropped once nothing holds or waits for it."""
 
     def __post_init__(self) -> None:
         self._workspace = secondary_workspace(self.workspace, 'WorkspaceWorkLogStore')
 
     def forget(self, log_id: str) -> None:
-        """Drop the file names, keys and lock this process holds for `log_id`'s log, in every workspace.
+        """Drop the file names and keys this process holds for `log_id`'s log, in every workspace.
 
-        The entries stay, and the next append to the log lists its directory again. Call it only while no run
-        appends to the log: an append that holds the dropped lock would not exclude a later one.
+        The entries stay, and the next append to the log lists its directory again. The store keeps those of
+        the 256 most recently used logs per workspace only, so this just frees them sooner.
         """
         for directories in self._directories.values():
-            directories.pop(log_id, None)
-        self._locks.pop(log_id, None)
+            directories.pop(log_id)
 
     def bind(self, workspace: Workspace) -> WorkLogStore:
         """Bind a run's workspace to the common store interface."""
@@ -315,7 +351,7 @@ class WorkspaceWorkLogStore:
         """
         workspace = self._workspace or workspace
         digest = hashlib.sha256(record['key'].encode()).hexdigest()[:16]
-        async with self._locks[log_id]:
+        async with self._locks.setdefault(log_id, anyio.Lock()):
             directory = await self._directory(workspace, log_id)
             seqs = directory.seqs
             if seqs is None:
@@ -365,7 +401,7 @@ class WorkspaceWorkLogStore:
 
     async def _directory(self, workspace: Workspace, log_id: str) -> _LogDirectory:
         """The log's directory in `workspace`, created and checked on first use, then cached."""
-        directories = self._directories.setdefault(workspace, {})
+        directories = self._directories.setdefault(workspace, _RecentLogs())
         if (directory := directories.get(log_id)) is None:
             base = await metadata_dir(workspace, WORK_LOG_DIR)
             path = posixpath.join(base, file_name(log_id))

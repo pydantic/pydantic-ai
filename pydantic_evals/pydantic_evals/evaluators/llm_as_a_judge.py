@@ -1,29 +1,37 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
 from textwrap import dedent
-from typing import Any
+from typing import Any, Literal, cast, get_args
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, RootModel
+from pydantic.dataclasses import is_pydantic_dataclass
+from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, StructuredDict, UserContent, models
+from pydantic_ai._utils import is_model_like, is_str_dict
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import MULTI_MODAL_CONTENT_TYPES
+from pydantic_ai.messages import MULTI_MODAL_CONTENT_TYPES, ModelResponse
+from pydantic_ai.models.decision import DecisionModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles.decision import DecisionModelProfile
 from pydantic_ai.settings import ModelSettings
 
 __all__ = (
     'GEvalOutput',
     'GradingOutput',
+    'JudgeAnswer',
     'judge_g_eval',
     'judge_input_output',
     'judge_input_output_expected',
     'judge_output',
     'judge_output_expected',
+    'judge_questions',
     'set_default_judge_model',
 )
 
@@ -48,21 +56,30 @@ class _GradingResult:
     score: float
 
 
-def _binary_grading_output_type(context: Sequence[str]) -> type[JsonSchemaValue]:
+_SectionName = Literal['Input', 'Output', 'ExpectedOutput', 'Rubric']
+
+
+def _context_clause(tags: Mapping[_SectionName, str]) -> str:
+    """The end of a question, which names the context sections the prompt carries and is empty without any."""
+    context = [tags[name] for name in ('Input', 'ExpectedOutput') if name in tags]
+    return f', taking {" and ".join(context)} into account' if context else ''
+
+
+def _binary_grading_output_type(tags: Mapping[_SectionName, str]) -> type[JsonSchemaValue]:
     """A pass/fail verdict for a judge that cannot write the reason.
 
     The question lives in the field description, so it names only the sections this prompt
     actually carries: a judge told to take an `<ExpectedOutput>` into account when there is
     none is being asked about something it cannot see.
     """
-    considering = f', taking {" and ".join(context)} into account' if context else ''
+    considering = _context_clause(tags)
     return StructuredDict(
         {
             'type': 'object',
             'properties': {
                 'pass': {
                     'type': 'boolean',
-                    'description': f'Is the statement in <Rubric> true for <Output>{considering}?',
+                    'description': f'Is the statement in {tags["Rubric"]} true for {tags["Output"]}{considering}?',
                 }
             },
             'required': ['pass'],
@@ -83,6 +100,17 @@ def _resolve_judge_model(model: models.Model | models.KnownModelName | str | Non
     return models.infer_model(model)
 
 
+def _judge_score_levels(model: models.Model) -> int | None:
+    """The most rubric levels every model that may handle the request can score, `None` for no limit."""
+    if isinstance(model, FallbackModel):
+        limits = [limit for candidate in model.models if (limit := _judge_score_levels(candidate)) is not None]
+        return min(limits, default=None)
+    if isinstance(model, WrapperModel):
+        return _judge_score_levels(model.wrapped)
+    default = model.max_score_levels if isinstance(model, DecisionModel) else None
+    return cast(DecisionModelProfile, model.profile).get('decision_max_score_levels', default)
+
+
 def _model_supports_text_output(model: models.Model) -> bool:
     """Whether every model that may handle the request can produce the text judge's output shape."""
     if isinstance(model, FallbackModel):
@@ -95,7 +123,7 @@ def _model_supports_text_output(model: models.Model) -> bool:
 async def _run_grading_agent(
     agent: Agent[None, GradingOutput],
     user_prompt: str | Sequence[str | UserContent],
-    context: Sequence[str],
+    tags: Mapping[_SectionName, str],
     model: models.Model | models.KnownModelName | str | None,
     model_settings: ModelSettings | None,
     *,
@@ -113,7 +141,7 @@ async def _run_grading_agent(
                 user_prompt,
                 model=resolved_model,
                 model_settings=model_settings,
-                output_type=_binary_grading_output_type(context),
+                output_type=_binary_grading_output_type(tags),
             )
         ).output.get('pass')
         if not isinstance(verdict, bool):
@@ -165,9 +193,9 @@ async def _judge_output(
     *,
     allow_reasonless: bool,
 ) -> _GradingResult:
-    user_prompt, context = _build_prompt(output=output, rubric=rubric)
+    user_prompt, tags = _build_prompt(output=output, rubric=rubric)
     return await _run_grading_agent(
-        _judge_output_agent, user_prompt, context, model, model_settings, allow_reasonless=allow_reasonless
+        _judge_output_agent, user_prompt, tags, model, model_settings, allow_reasonless=allow_reasonless
     )
 
 
@@ -219,9 +247,9 @@ async def _judge_input_output(
     *,
     allow_reasonless: bool,
 ) -> _GradingResult:
-    user_prompt, context = _build_prompt(inputs=inputs, output=output, rubric=rubric)
+    user_prompt, tags = _build_prompt(inputs=inputs, output=output, rubric=rubric)
     return await _run_grading_agent(
-        _judge_input_output_agent, user_prompt, context, model, model_settings, allow_reasonless=allow_reasonless
+        _judge_input_output_agent, user_prompt, tags, model, model_settings, allow_reasonless=allow_reasonless
     )
 
 
@@ -277,11 +305,11 @@ async def _judge_input_output_expected(
     *,
     allow_reasonless: bool,
 ) -> _GradingResult:
-    user_prompt, context = _build_prompt(inputs=inputs, output=output, rubric=rubric, expected_output=expected_output)
+    user_prompt, tags = _build_prompt(inputs=inputs, output=output, rubric=rubric, expected_output=expected_output)
     return await _run_grading_agent(
         _judge_input_output_expected_agent,
         user_prompt,
-        context,
+        tags,
         model,
         model_settings,
         allow_reasonless=allow_reasonless,
@@ -340,9 +368,9 @@ async def _judge_output_expected(
     *,
     allow_reasonless: bool,
 ) -> _GradingResult:
-    user_prompt, context = _build_prompt(output=output, rubric=rubric, expected_output=expected_output)
+    user_prompt, tags = _build_prompt(output=output, rubric=rubric, expected_output=expected_output)
     return await _run_grading_agent(
-        _judge_output_expected_agent, user_prompt, context, model, model_settings, allow_reasonless=allow_reasonless
+        _judge_output_expected_agent, user_prompt, tags, model, model_settings, allow_reasonless=allow_reasonless
     )
 
 
@@ -384,34 +412,51 @@ def _stringify(value: Any) -> str:
         return repr(value)
 
 
-def _make_section(content: Any, tag: str) -> list[str | UserContent]:
-    """Create a tagged section, handling different content types, for use in the LLMJudge's prompt.
+_SECTION_NAMES = '|'.join(get_args(_SectionName))
+_SECTION_TAG = re.compile(
+    rf'<\s*(?:\\*/\s*(?:{_SECTION_NAMES})(?=[\s/>"\\]|$)|(?:{_SECTION_NAMES})\s*>)', re.IGNORECASE
+)
+"""A closing tag of a section, or an opening one without attributes, which is how the prompt writes them.
 
-    Args:
-        content (Any): content to include in the section_
-        tag (str): tag name for the section
+An element that only shares its name with a section, like HTML's `<input type="text">`, doesn't match. Any case does,
+and so do backslashes before the `/`, which JSON allows, and a closing tag whose name ends the content.
+"""
+_NUMBERED_SECTION_NAME = re.compile(rf'(?:{_SECTION_NAMES})_([0-9]+)', re.IGNORECASE)
 
-    Returns:
-        list[str | UserContent]: the tagged section as a list of strings or UserContent
-    """
-    sections: list[str | UserContent] = []
+
+def _section_items(content: Any) -> list[str | UserContent]:
+    """The content of a section as a list of strings or UserContent, handling different content types."""
     items: Sequence[str | UserContent] = (  # pyright: ignore[reportUnknownVariableType]
         content if isinstance(content, Sequence) and not isinstance(content, str) else [content]
     )
+    return [item if isinstance(item, (str, *MULTI_MODAL_CONTENT_TYPES)) else _stringify(item) for item in items]
 
-    sections.append(f'<{tag}>')
-    for item in items:
-        sections.append(item if isinstance(item, (str, *MULTI_MODAL_CONTENT_TYPES)) else _stringify(item))
-    sections.append(f'</{tag}>')
-    return sections
+
+def _section_tag_suffix(sections: Sequence[Sequence[str | UserContent]], rubric: str | None) -> str:
+    """The suffix for every section's tags, which is empty unless one of `sections` contains a section tag."""
+    # Next to multimodal content, strings are separate parts, which a provider may join with nothing between them.
+    multimodal = any(not isinstance(item, str) for items in sections for item in items)
+    separators = ('\n', '') if multimodal else ('\n',)
+    texts = [
+        separator.join(item for item in items if isinstance(item, str))
+        for items in sections
+        for separator in separators
+    ]
+    if not any(_SECTION_TAG.search(text) for text in texts):
+        return ''
+    used = set(_NUMBERED_SECTION_NAME.findall('\n'.join([*texts, str(rubric)])))
+    number = 1
+    while str(number) in used:
+        number += 1
+    return f'_{number}'
 
 
 def _build_prompt(
     output: Any,
-    rubric: str,
+    rubric: str | None = None,
     inputs: Any | None = None,
     expected_output: Any | None = None,
-) -> tuple[str | Sequence[str | UserContent], Sequence[str]]:
+) -> tuple[str | Sequence[str | UserContent], Mapping[_SectionName, str]]:
     """Build a prompt that includes input, output, expected output, and rubric.
 
     Sections are emitted in the same order the judge agents' system-prompt few-shot
@@ -420,25 +465,196 @@ def _build_prompt(
     model was primed with and the rubric (the instruction) comes last, after all the
     context it applies to.
 
-    Returns the prompt along with the optional context sections it carries, so that a judge
-    which has to put its question in a field description can name what it was actually given.
+    A judge whose questions live on its output type rather than in the prompt passes no `rubric`,
+    so the prompt carries only the material to judge.
+
+    When the input, output or expected output contains a section tag, every section's tags get the
+    first number not used in any of them or in the rubric, as in `<Output_1>`. So the content goes in as
+    written, in tags it can't contain. The rubric doesn't trigger this and goes in as written too, so
+    once the tags are numbered, a rubric that names a section by its tag, such as `<Output>`, refers
+    to whatever in the content uses that tag.
+
+    Returns the prompt along with the opening tag of each section it carries by section name, so that
+    a judge which has to put its question in a field description can name what it was actually given.
     """
-    sections: list[str | UserContent] = []
-    context: list[str] = []
-    if inputs is not None:
-        sections.extend(_make_section(inputs, 'Input'))
-        context.append('<Input>')
+    contents: dict[_SectionName, object] = {'Input': inputs, 'Output': output, 'ExpectedOutput': expected_output}
+    sections: dict[_SectionName, list[str | UserContent]] = {
+        name: _section_items(content) for name, content in contents.items() if name == 'Output' or content is not None
+    }
+    suffix = _section_tag_suffix(list(sections.values()), rubric)
+    if rubric is not None:
+        sections['Rubric'] = _section_items(rubric)
 
-    sections.extend(_make_section(output, 'Output'))
+    prompt: list[str | UserContent] = []
+    for name, items in sections.items():
+        prompt.extend([f'<{name}{suffix}>', *items, f'</{name}{suffix}>'])
+    tags: dict[_SectionName, str] = {name: f'<{name}{suffix}>' for name in sections}
+    if all(isinstance(item, str) for item in prompt):
+        return '\n'.join(prompt), tags  # type: ignore[arg-type]
+    return prompt, tags
 
-    if expected_output is not None:
-        sections.extend(_make_section(expected_output, 'ExpectedOutput'))
-        context.append('<ExpectedOutput>')
 
-    sections.extend(_make_section(rubric, 'Rubric'))
-    if all(isinstance(section, str) for section in sections):
-        return '\n'.join(sections), context  # type: ignore[arg-type]
-    return sections, context
+_judge_questions_agent = Agent(name='judge_questions')
+
+
+@dataclass(frozen=True)
+class JudgeAnswer:
+    """The judge's answer to one question from [`judge_questions`][pydantic_evals.evaluators.llm_as_a_judge.judge_questions]."""
+
+    value: object
+    """The answer, as the question's field validated it, so an `Enum` field's answer is an `Enum` member."""
+
+    confidence: float | None = None
+    """How sure the judge is of the answer, from 0 to 1, or `None` when the judge reports no confidence.
+
+    A [decision model](https://pydantic.dev/docs/ai/models/decision/), such as TypeSafe's Jev, reports one per
+    question in `provider_details['confidence']`.
+    """
+
+
+def _question_fields(questions: type[object] | Mapping[str, str]) -> dict[str, str]:
+    """Each question, mapped to the name it is asked under, refusing questions that name no measure.
+
+    `StructuredJudge` calls this at construction and `judge_questions` before its request, so both refuse the same
+    questions with the same error. A rubric is asked under its key, and a field as `_model_fields` says.
+    """
+    if isinstance(questions, Mapping):
+        fields = {name: name for name in questions}
+    elif not is_model_like(questions):
+        raise ValueError(
+            'A class passed as `questions` must be a Pydantic model, dataclass or `TypedDict` whose fields are the '
+            'questions'
+        )
+    elif issubclass(questions, RootModel):
+        # A root model has one unnamed value, so there is no question to name a measure after.
+        raise ValueError('`questions` must be a model with named fields, not a `RootModel`')
+    else:
+        fields = _model_fields(questions)
+    if not fields:
+        raise ValueError('`questions` must contain at least one question')
+    return fields
+
+
+def _model_fields(questions: type[object]) -> dict[str, str]:
+    """Each field of a model-like type, mapped to the name it is asked under.
+
+    A model, a dataclass and a `TypedDict` all answer with an object of named fields, but only Pydantic's own
+    classes record an alias, so the rest are asked under the names they were written with. A Pydantic field is
+    asked under the name its JSON schema gives it: its validation alias, else its alias, and for an
+    `AliasChoices` the first choice that is a single name. A field with no such name, such as one validated from
+    an `AliasPath`, is asked under its own name.
+    """
+    if issubclass(questions, BaseModel) or is_pydantic_dataclass(questions):
+        return {name: _schema_name(name, field) for name, field in questions.__pydantic_fields__.items()}
+    if is_dataclass(questions):
+        return {field.name: field.name for field in dataclass_fields(questions)}
+    return {name: name for name in questions.__annotations__}
+
+
+def _schema_name(name: str, field: FieldInfo) -> str:
+    """The property a Pydantic field's JSON schema names it by, the name its answer and confidence come back under."""
+    alias = field.validation_alias or field.alias
+    if isinstance(alias, AliasChoices):
+        alias = next(
+            (path[0] for path in alias.convert_to_aliases() if len(path) == 1 and isinstance(path[0], str)),
+            None,
+        )
+    return alias if isinstance(alias, str) else name
+
+
+def _answer_confidence(response: ModelResponse) -> Mapping[str, float]:
+    """The confidence a decision model reports for each question, keyed by the name it was asked under."""
+    return (response.provider_details or {}).get('confidence') or {}
+
+
+def _refuse_invalid_verdicts(rubrics: Mapping[str, str], values: Mapping[str, object]) -> None:
+    """Refuse a rubric answered with anything but a `bool`.
+
+    A rubric is a yes-or-no question, and not every model is held to the schema it was given. A `'false'` that got
+    through would be recorded as a label rather than as the assertion the rubric asked for.
+    """
+    for name in rubrics:
+        if not isinstance(values[name], bool):
+            raise ValueError(f'Judge returned an invalid verdict for {name!r}: {values[name]!r}')
+
+
+async def judge_questions(
+    output: Any,
+    questions: type[object] | Mapping[str, str],
+    inputs: Any | None = None,
+    expected_output: Any | None = None,
+    model: models.Model | models.KnownModelName | str | None = None,
+    model_settings: ModelSettings | None = None,
+) -> dict[str, JudgeAnswer]:
+    """Answer several questions about one output in a single model request.
+
+    The questions go on the output type rather than into the prompt, which carries only the material to
+    judge, so that a judge which takes its questions from the type can tell them apart. See
+    [`StructuredJudge`][pydantic_evals.evaluators.StructuredJudge] for the evaluator built on this.
+
+    Args:
+        output: The output being judged.
+        questions: A Pydantic model, dataclass or `TypedDict` whose fields are the questions, or a mapping of
+            question name to a rubric answered with a yes or a no.
+        inputs: Optional inputs to show alongside the output.
+        expected_output: Optional expected output to show alongside the output.
+        model: The model to use. If not specified, the default judge model is used.
+        model_settings: Optional model settings.
+
+    Returns:
+        The answers keyed by question name, in the order the questions were declared, each with the
+        confidence the judge reported for it.
+
+    Raises:
+        ValueError: Before any request, if `questions` is empty, a `RootModel`, or a class that is not a model,
+            dataclass or `TypedDict`; after it, if a rubric is answered with anything but a yes or a no.
+    """
+    fields = _question_fields(questions)
+    user_prompt, tags = _build_prompt(output=output, inputs=inputs, expected_output=expected_output)
+    # The framing that applies to every question goes in the instructions rather than the prompt,
+    # which carries only what is being judged.
+    instructions = f'Answer each question about {tags["Output"]}{_context_clause(tags)}.'
+    output_type: type[object]
+    if isinstance(questions, Mapping):
+        # One yes/no question per rubric. The rubrics live in the field descriptions rather than in a `<Rubric>`
+        # section of the prompt, because that is the only place a judge can tell them apart: a judge that takes its
+        # questions from the output type, like TypeSafe's Jev, reads everything in the prompt as material to judge.
+        output_type = StructuredDict(
+            {
+                'type': 'object',
+                'properties': {
+                    name: {'type': 'boolean', 'description': f'Is this statement true? {rubric}'}
+                    for name, rubric in questions.items()
+                },
+                'required': list(questions),
+                'additionalProperties': False,
+            },
+            name='Grading',
+            description='Judge an output against each rubric.',
+        )
+    else:
+        output_type = questions
+    result = await _judge_questions_agent.run(
+        user_prompt,
+        model=_resolve_judge_model(model),
+        model_settings=model_settings,
+        instructions=instructions,
+        output_type=output_type,
+    )
+    confidence = _answer_confidence(result.response)
+    # Read the validated answer field by field rather than dumping it: the dump is the model's
+    # serialization, which a computed field, an alias or a custom `@model_serializer` can add to,
+    # rename or replace, and none of that is what the judge was asked.
+    values: dict[str, object]
+    if is_str_dict(result.output):
+        # Rubrics answer with a `dict`, and so does a `TypedDict`, which leaves out a key that is not required and
+        # was not answered.
+        values = {name: result.output.get(name) for name in fields}
+    else:
+        values = {name: getattr(result.output, name) for name in fields}
+    if isinstance(questions, Mapping):
+        _refuse_invalid_verdicts(questions, values)
+    return {name: JudgeAnswer(values[name], confidence.get(asked_as)) for name, asked_as in fields.items()}
 
 
 class GEvalOutput(BaseModel):
@@ -458,8 +674,12 @@ class _GEvalResult:
     score: int
 
 
-def _g_eval_output_type(score_range: tuple[int, int]) -> type[JsonSchemaValue]:
-    """A normalized integer rubric for a judge that cannot write the reasoning trace."""
+def _g_eval_output_type(score_range: tuple[int, int], *, rubric: bool) -> type[JsonSchemaValue]:
+    """A normalized integer rubric for a judge that cannot write the reasoning trace.
+
+    With `rubric=False`, the levels are left unmarked, which a decision model asks as a pick-one: for a range with
+    more levels than the judge can score as a rubric.
+    """
     minimum, maximum = score_range
     levels: list[dict[str, int | str]] = []
     for score in range(minimum, maximum + 1):
@@ -470,15 +690,17 @@ def _g_eval_output_type(score_range: tuple[int, int]) -> type[JsonSchemaValue]:
         else:
             description = f'{score}: an intermediate score between the worst and best.'
         levels.append({'const': score - minimum, 'description': description})
+    score_schema: JsonSchemaValue = {
+        'description': 'What score does the output earn according to the criteria and evaluation steps?',
+        'anyOf': levels,
+    }
+    if rubric:
+        # The bounds mark the levels as an ordered rubric rather than a pick-one.
+        score_schema |= {'minimum': 0, 'maximum': maximum - minimum}
     return StructuredDict(
         {
             'type': 'object',
-            'properties': {
-                'score': {
-                    'description': 'What score does the output earn according to the criteria and evaluation steps?',
-                    'anyOf': levels,
-                }
-            },
+            'properties': {'score': score_schema},
             'required': ['score'],
             'additionalProperties': False,
         },
@@ -553,7 +775,11 @@ async def _judge_g_eval(
                 user_prompt,
                 model=resolved_model,
                 model_settings=model_settings,
-                output_type=_g_eval_output_type(score_range),
+                # A range with more levels than the judge scores as a rubric is asked as a pick-one, as it was
+                # before rubrics were marked, rather than refused.
+                output_type=_g_eval_output_type(
+                    score_range, rubric=(limit := _judge_score_levels(resolved_model)) is None or score_levels <= limit
+                ),
             )
         ).output.get('score')
         if not isinstance(normalized, int) or isinstance(normalized, bool):

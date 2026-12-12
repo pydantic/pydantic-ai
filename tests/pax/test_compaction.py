@@ -1,10 +1,14 @@
 """The built-in `compaction` plugin, loaded with `collect` and driven through one `chat()` run."""
 
 import asyncio
+import hashlib
 import io
-from collections.abc import AsyncIterator, Sequence
+import stat
+import warnings
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 
@@ -17,14 +21,23 @@ from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent, ModelHTTPError, RunContext, capture_run_messages
-from pydantic_ai.capabilities import AbstractCapability, ResolveModelId
+from pydantic_ai import Agent, ModelHTTPError, RunContext
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    ResolveModelId,
+)
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    PartStartEvent,
     TextPart,
     ThinkingPart,
     ToolCallPart,
@@ -35,11 +48,14 @@ from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     RelevanceCompaction,
+    ResetCompaction,
+    ResetNoticePart,
     SlidingWindowCompaction,
     SummarizingCompaction,
     compact_now,
@@ -47,14 +63,18 @@ from pydantic_ai_harness.compaction import (
     estimate_message_tokens,
     resolve_context_window,
 )
+from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkLog, WorkLogRecord
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session, chat
 from pydantic_ai_pax.builtin_plugins.compaction import (
     CompactionPlugin,
     CompactionSettings,
     CompactionSource,
     build_chain,
+    build_threshold,
 )
+from pydantic_ai_pax.builtin_plugins.work_logs import SessionWorkLogStore
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -63,21 +83,29 @@ from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
+    ConversationDeleted,
     LoadedPlugin,
     PluginHost,
     SessionEnd,
     SessionStart,
     TaskInfo,
+    TaskProgress,
     Transcript,
     TurnEnd,
     collect,
+    load_plugin,
 )
+from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, agent_yielded
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import FieldRow
+from pydantic_ai_pax.runtime.session import agent_capabilities, step_store
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.sessions import PersistencePlugin
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.pax.compaction_triggers import compacts_past_share
 from tests.pax.decision_models import (
     NAME,
     BrokenDecisionModel,
@@ -87,19 +115,40 @@ from tests.pax.decision_models import (
 )
 from tests.pax.menu_script import Script, pick, typed
 from tests.pax.test_app_edges import inputs
+from tests.pax.test_plugin_loader import Catalog
 
 
 def make_plugin(
-    conversation: Transcript | Session[None, str] | None = None, **settings: JsonValue
+    conversation: Transcript | Session[None, str] | None = None,
+    settings_database: Path | None = None,
+    /,
+    **settings: JsonValue,
 ) -> LoadedPlugin[None]:
     host = PluginHost[None](
-        name='compaction', console=Console(file=io.StringIO()), settings=dict(settings), conversation=conversation
+        name='compaction',
+        console=Console(file=io.StringIO()),
+        settings=dict(settings),
+        conversation=conversation,
+        settings_database=settings_database,
+        sessions=None if settings_database is None else Catalog(),
     )
     return collect(CompactionPlugin.from_host(host))
 
 
-def summary_prompt(summary_run: Sequence[ModelMessage]) -> str:
-    """The user turn the summariser received, as `capture_run_messages` recorded it."""
+def summariser(text: str) -> tuple[FunctionModel, list[list[ModelMessage]]]:
+    """A summary model that answers `text`, and the requests it was sent."""
+    requests: list[list[ModelMessage]] = []
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests.append(messages)
+        return ModelResponse(parts=[TextPart(text)])
+
+    return FunctionModel(summarize), requests
+
+
+def summary_prompt(requests: Sequence[Sequence[ModelMessage]]) -> str:
+    """The user turn the summariser received."""
+    [summary_run] = requests
     request = summary_run[0]
     assert isinstance(request, ModelRequest)
     [prompt] = request.parts
@@ -132,12 +181,12 @@ def two_turns() -> list[ModelMessage]:
     ],
 )
 async def test_compact_sends_the_history_and_focus_to_the_summariser(focus: str) -> None:
-    transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='the gist'))
+    model, requests = summariser('the gist')
+    transcript = Transcript(messages=two_turns(), model=model)
     plugin = make_plugin(transcript, protected_tokens=0)
     plugin.host.status.context_alert = True
-    with capture_run_messages() as summary_run:
-        notice = await plugin.commands.execute_async(f'/compact {focus}')
-    prompt = summary_prompt(summary_run)
+    notice = await plugin.commands.execute_async(f'/compact {focus}')
+    prompt = summary_prompt(requests)
     assert (
         f'<message role="user">\nhello there\n</message>\n'
         f'<message role="assistant">\n{REPLY}\n</message>\n'
@@ -147,28 +196,45 @@ async def test_compact_sends_the_history_and_focus_to_the_summariser(focus: str)
         assert prompt.endswith(f'Give particular weight to: {focus}')
     else:
         assert 'Give particular weight to:' not in prompt
-    assert notice == 'Compacted 4 messages down to 3; about 56 of 60 tokens saved.'
-    # The first prompt precedes the summary of everything after it.
-    first_request, summary, last_response = transcript.messages
-    assert isinstance(summary, ModelRequest) and isinstance(first_request, ModelRequest)
-    [request_part] = first_request.parts
+    assert notice == 'Compacted 4 messages down to 2; about 58 of 60 tokens saved.'
+    # The summary carries the first prompt along with everything after it.
+    summary, last_response = transcript.messages
+    assert isinstance(summary, ModelRequest)
     [summary_part] = summary.parts
     assert isinstance(summary_part, CompactionPart) and summary_part.content == 'the gist'
-    assert isinstance(request_part, UserPromptPart)
-    assert request_part.content == 'hello there', 'harness keeps the first user message verbatim'
     assert isinstance(last_response, ModelResponse)
     assert plugin.host.status.context_alert, 'the colour follows the figure: both wait for the next reading'
+
+
+async def test_compact_closes_the_model_it_ran_on() -> None:
+    """Not a VCR test: a cassette records the request sent, not whether the model was entered and closed."""
+
+    class Counted(TestModel):
+        enters = exits = 0
+
+        async def __aenter__(self) -> 'Counted':
+            self.enters += 1
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            self.exits += 1
+
+    model = Counted(custom_output_text='the gist')
+    await make_plugin(Transcript(messages=two_turns(), model=model), protected_tokens=0).commands.execute_async(
+        '/compact'
+    )
+    assert (model.enters, model.exits) == (1, 1)
 
 
 async def test_compact_says_when_there_is_nothing_to_do() -> None:
     plugin = make_plugin()
     assert plugin.commands.runs_live('/compact'), 'a long summary must keep the spinner up and stay cancellable'
     assert await plugin.commands.execute_async('/compact') == 'Nothing to compact: the conversation is empty.'
-    short = Transcript(messages=[ModelRequest.user_text_prompt('hi')], model='test')
+    model, requests = summariser('the gist')
+    short = Transcript(messages=[ModelRequest.user_text_prompt('hi')], model=model)
     plugin = make_plugin(short)
-    with capture_run_messages() as summary_run:
-        notice = await plugin.commands.execute_async('/compact')
-    assert notice == 'Nothing to compact: compacting would not make the conversation smaller.' and not summary_run
+    notice = await plugin.commands.execute_async('/compact')
+    assert notice == 'Nothing to compact: compacting would not make the conversation smaller.' and not requests
     with pytest.raises(ValueError, match='Choose a model first'):
         await make_plugin(
             Transcript(messages=[ModelRequest.user_text_prompt('hi')]), protected_tokens=0
@@ -200,11 +266,11 @@ async def test_compact_shrinks_a_history_just_over_the_protected_tail(strategy: 
 
 async def test_compact_keeps_the_history_when_the_summary_is_no_smaller() -> None:
     before = two_turns()
-    transcript = Transcript(messages=before, model=TestModel(custom_output_text='gist ' * 500))
-    with capture_run_messages() as summary_run:
-        notice = await make_plugin(transcript, protected_tokens=0).commands.execute_async('/compact')
+    model, requests = summariser('gist ' * 500)
+    transcript = Transcript(messages=before, model=model)
+    notice = await make_plugin(transcript, protected_tokens=0).commands.execute_async('/compact')
     assert notice == 'Nothing to compact: compacting would not make the conversation smaller.'
-    assert summary_run, 'the summary was written, then discarded'
+    assert requests, 'the summary was written, then discarded'
     assert transcript.messages == before and len(before) == 4
 
 
@@ -221,9 +287,9 @@ async def test_compact_counts_tokens_the_provider_reported() -> None:
         history.append(ModelRequest.user_text_prompt(f'next {turn}'))
     transcript = Transcript(messages=history, model=TestModel(custom_output_text='the gist'))
     notice = await make_plugin(transcript, protected_tokens=15_000).commands.execute_async('/compact')
-    assert notice == 'Compacted 13 messages down to 6; about 39,998 of 59,002 tokens saved.'
-    first, summary, *tail = transcript.messages
-    assert isinstance(summary.parts[0], CompactionPart) and first is history[0]
+    assert notice == 'Compacted 13 messages down to 5; about 39,999 of 59,002 tokens saved.'
+    summary, *tail = transcript.messages
+    assert isinstance(summary.parts[0], CompactionPart)
     assert tail == history[-4:], 'at least the last 15,000 reported tokens are kept verbatim'
 
 
@@ -250,20 +316,23 @@ async def test_compact_reports_the_context_size_the_status_row_shows() -> None:
     assert estimate_context_tokens(history) == 60_100 and sum(estimate_message_tokens(history)) > 400_000
     transcript = Transcript(messages=history, model=TestModel(custom_output_text='the gist'))
     notice = await make_plugin(transcript, strategy='truncation').commands.execute_async('/compact')
-    assert sum(estimate_message_tokens(transcript.messages)) == 50_602, 'the kept tool results are sent in full'
-    assert notice == 'Compacted 82 messages down to 12; about 9,498 of 60,100 tokens saved.'
-    # The kept responses still report the context from before; the second total is the history's own size.
+    # The kept tool results are sent in full, after a note of what was left out.
+    assert sum(estimate_message_tokens(transcript.messages)) == 50_615
+    assert notice == 'Compacted 82 messages down to 13; about 9,485 of 60,100 tokens saved.'
+    # The kept responses still report the context from before; the second total is the history's own size:
+    # behind the compaction's note, their usage no longer anchors the count.
     notice = await make_plugin(transcript, strategy='truncation').commands.execute_async('/compact')
-    saved = 50_602 - sum(estimate_message_tokens(transcript.messages))
+    size = 50_033
+    saved = size - sum(estimate_message_tokens(transcript.messages))
     assert (
-        notice == f'Compacted 12 messages down to {len(transcript.messages)}; about {saved:,} of 50,602 tokens saved.'
+        notice == f'Compacted 13 messages down to {len(transcript.messages)}; about {saved:,} of {size:,} tokens saved.'
     )
 
 
 async def test_compact_claims_no_saving_when_the_kept_tail_outweighs_the_context() -> None:
     transcript = Transcript(messages=cleared_tool_results(30_000), model=TestModel(custom_output_text='the gist'))
     notice = await make_plugin(transcript, strategy='truncation').commands.execute_async('/compact')
-    assert notice == 'Compacted 82 messages down to 12.'
+    assert notice == 'Compacted 82 messages down to 13.'
 
 
 async def test_compact_is_traced_with_the_global_agent_instrumentation() -> None:
@@ -278,21 +347,421 @@ async def test_compact_is_traced_with_the_global_agent_instrumentation() -> None
         Agent.instrument_all(False)
     names = {span.name for span in exporter.get_finished_spans()}
     assert {'compact_messages', 'invoke_agent summarizing_compaction'} <= names
+    # One span for the chain, as on the release before compaction moved to handlers.
+    [compacted] = [span for span in exporter.get_finished_spans() if span.name == 'compact_messages']
+    assert compacted.attributes is not None
+    assert compacted.attributes['compaction.strategy'] == 'fallback'
+    assert compacted.attributes['compaction.reason'] == 'manual'
+
+
+def _has_summary(messages: Sequence[ModelMessage]) -> bool:
+    """Whether the history holds a summary: a compaction part other than a note of what was left out."""
+    return any(
+        isinstance(part, CompactionPart) and not (part.content or '').endswith('were left out.')
+        for message in messages
+        for part in message.parts
+    )
 
 
 def assert_truncated_without_a_summary(transcript: Transcript) -> None:
-    request, response = transcript.messages
-    assert isinstance(request, ModelRequest) and isinstance(response, ModelResponse)
-    assert all(isinstance(part, UserPromptPart) for part in request.parts), 'no SystemPromptPart summary'
+    note, request, response = transcript.messages
+    assert isinstance(note, ModelRequest) and isinstance(request, ModelRequest) and isinstance(response, ModelResponse)
+    [note_part] = note.parts
+    assert isinstance(note_part, CompactionPart)
+    assert note_part.content is not None
+    assert note_part.content.endswith('were left out.'), 'a note of what was dropped, not a summary'
+    assert all(isinstance(part, UserPromptPart) for part in request.parts)
 
 
 async def test_truncation_strategy_drops_older_messages_without_a_summary() -> None:
-    transcript = Transcript(messages=two_turns(), model=TestModel())
+    model, requests = summariser('the gist')
+    transcript = Transcript(messages=two_turns(), model=model)
     plugin = make_plugin(transcript, strategy='truncation', protected_tokens=0)
-    with capture_run_messages() as summary_run:
-        notice = await plugin.commands.execute_async('/compact')
-    assert notice.startswith('Compacted 4 messages down to 2;') and not summary_run
+    notice = await plugin.commands.execute_async('/compact')
+    assert notice.startswith('Compacted 4 messages down to 3;') and not requests
     assert_truncated_without_a_summary(transcript)
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_reset_strategy_clears_the_conversation_and_points_at_its_work_log(tmp_path: Path) -> None:
+    """Above the trigger, the history is cleared with no summary call, and the notice names the log the plugin keeps.
+
+    The log is a file beside the settings database, so the plugin loaded again with a one-token trigger, as
+    `/auto-compact` does, finds the tool call the first turn recorded there with its full result.
+    """
+    requests: list[list[ModelMessage]] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        requests.append(messages)
+        last = messages[-1].parts[-1]
+        if isinstance(last, UserPromptPart) and last.content == 'first':
+            yield {0: DeltaToolCall(name='read', json_args='{}', tool_call_id='r1')}
+        else:
+            yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=respond))
+    result = 'line ' * 1500
+
+    @agent.tool_plain
+    def read() -> str:
+        return result
+
+    session = Session(agent, deps=None)
+    database = tmp_path / 'config.db'
+    session.plugins = make_plugin(session, database, strategy='reset', threshold_tokens=100_000).capabilities
+    await session.prompt('first')
+    plugin = make_plugin(session, database, strategy='reset', threshold_tokens=1)
+    [work_log, threshold, chain, *_] = plugin.capabilities
+    assert threshold == CompactionThreshold(tokens=1)
+    assert isinstance(work_log, WorkLog) and isinstance(work_log.store, SessionWorkLogStore)
+    assert isinstance(work_log.store.files, FileWorkLogStore)
+    assert isinstance(chain, FallbackCompaction)
+    session.plugins = plugin.capabilities
+    await session.prompt('second')
+
+    assert len(requests) == 3, 'the turns only: no summary was asked for'
+    [notice] = [part for message in session.messages for part in message.parts if isinstance(part, ResetNoticePart)]
+    log = work_log.store.locate(session.conversation_id)
+    assert log is not None
+    assert (notice.number, notice.work_log, notice.work_log_incomplete) == (1, log, False)
+    assert Path(log).parent == tmp_path / 'work-logs'
+    assert 'search_work_log' in str(notice.content) and 'read_work_log' in str(notice.content)
+    sent = [part for message in requests[2] for part in message.parts]
+    assert not any(isinstance(part, ToolReturnPart) for part in sent), 'the model got the cleared history'
+    [entry] = [entry for entry in await work_log.store.read(session.conversation_id) if entry['kind'] == 'tool']
+    assert (entry['tool_name'], entry['content']) == ('read', result)
+
+
+async def test_compact_resets_without_a_model_call() -> None:
+    """`/compact` runs the reset too, with the log in memory on a host that saves no conversations."""
+    model = TestModel()
+    transcript = Transcript(messages=tool_rounds(3, 4000), model=model)
+    plugin = make_plugin(transcript, strategy='reset')
+    assert isinstance(plugin.plugin, CompactionPlugin)
+    store = plugin.plugin.work_log.store
+    assert isinstance(store, SessionWorkLogStore) and isinstance(store.files, InMemoryWorkLogStore)
+    notice = await plugin.commands.execute_async('/compact')
+    assert notice.startswith('Compacted 8 messages down to ') and model.last_model_request_parameters is None
+    [reset] = [part for message in transcript.messages for part in message.parts if isinstance(part, ResetNoticePart)]
+    assert reset.number == 1 and reset.work_log is None, 'a log in memory has no file to name'
+
+
+def test_reset_strategy_runs_reset_compaction_alone() -> None:
+    """No summary to write, so no background compaction and no truncation fallback; it needs the agent's work log."""
+    work_log = WorkLog[None](InMemoryWorkLogStore())
+    settings = CompactionSettings(strategy='reset', threshold_tokens=1000, background_compaction=True)
+    chain = build_chain(settings, work_log=work_log)
+    [reset] = chain.fallback_chain
+    assert isinstance(reset, ResetCompaction) and reset.work_log is work_log
+    assert (chain.max_tokens, chain.max_fraction, chain.background_start) == (None, None, None)
+    with pytest.raises(ValueError, match='needs the `WorkLog` registered on the agent'):
+        build_chain(settings)
+
+
+@pytest.mark.parametrize(('strategy', 'tagged'), [('summarization', False), ('truncation', False), ('reset', True)])
+def test_only_a_saved_reset_is_tagged_for_older_builds(strategy: str, tagged: bool) -> None:
+    """A build without `reset` drops a saved `reset` and summarizes, while it keeps the strategies it knows."""
+    host = PluginHost[None](name='compaction', console=Console(file=io.StringIO()), settings={'strategy': strategy})
+    CompactionPlugin.from_host(host)
+    assert host.requirements.get('strategy') == (frozenset({'compaction-reset'}) if tagged else None)
+    source = CompactionSource(host)
+    [row] = [row for row in source.rows() if row.key == 'strategy']
+    source.apply(row, 'truncation' if tagged else 'reset')
+    assert host.requirements.get('strategy') == (None if tagged else frozenset({'compaction-reset'})), (
+        'tagged as saved, before the plugin loads again'
+    )
+
+
+def work_log_record(key: str) -> WorkLogRecord:
+    return WorkLogRecord(
+        key=key,
+        run_id=None,
+        step=1,
+        context=0,
+        kind='tool',
+        tool_name='read',
+        tool_call_id=key,
+        parent_tool_call_id=None,
+        args=None,
+        outcome='success',
+        content=key,
+        chars=len(key),
+        timestamp='2026-12-10T00:00:00+00:00',
+    )
+
+
+async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
+    """A conversation shown again rereads its log, which another session may have written; deleting it deletes it."""
+    database = tmp_path / 'config.db'
+    here, there = (make_plugin(None, database, strategy='reset') for _ in range(2))
+    logs: list[FileWorkLogStore] = []
+    for loaded in (here, there):
+        assert isinstance(loaded.plugin, CompactionPlugin)
+        store = loaded.plugin.work_log.store
+        assert isinstance(store, SessionWorkLogStore) and isinstance(store.files, FileWorkLogStore)
+        logs.append(store.files)
+    mine, theirs = logs
+    assert await mine.append('c', work_log_record('1')) == 1
+    assert await theirs.append('c', work_log_record('2')) == 2
+    await here.dispatch(ConversationChanged(conversation_id='c', title=None))
+    assert await mine.append('c', work_log_record('3')) == 3
+
+    # Deleted with its conversation, whatever the strategy, and nothing left to delete is not an error.
+    await make_plugin(None, database).dispatch(ConversationDeleted(conversation_id='c'))
+    assert not Path(mine.locate('c')).exists()
+    await here.dispatch(ConversationDeleted(conversation_id='c'))
+    assert await mine.append('c', work_log_record('4')) == 1
+    # A host that saves no conversations has no file to delete.
+    await make_plugin(strategy='reset').dispatch(ConversationDeleted(conversation_id='c'))
+
+
+def reads_then_recalls(reads: list[str], *, tools: list[list[str]] | None = None) -> FunctionModel:
+    """A streaming model that calls `read` on the prompts `first`, `middle` and `after`, and `read_work_log` on `recall`.
+
+    It records what each `read_work_log` returned in `reads`, and the names of the tools each request offered in `tools`.
+    """
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if tools is not None:
+            tools.append([tool.name for tool in info.function_tools])
+        last = messages[-1].parts[-1]
+        if isinstance(last, UserPromptPart) and last.content in ('first', 'middle', 'after'):
+            yield {0: DeltaToolCall(name='read', json_args='{}', tool_call_id=f'read-{last.content}')}
+        elif isinstance(last, UserPromptPart) and last.content == 'recall':
+            yield {0: DeltaToolCall(name='read_work_log', json_args='{"seq": 1}', tool_call_id='recall')}
+        else:
+            if isinstance(last, ToolReturnPart) and last.tool_name == 'read_work_log':
+                reads.append(last.model_response_str())
+            yield 'done'
+
+    return FunctionModel(stream_function=respond)
+
+
+def reset_session(agent: Agent[None, str], store: SqliteSessionStore, tmp_path: Path) -> Session[None, str]:
+    return Session(agent, deps=None, conversations=store, workspace=tmp_path)
+
+
+def session_work_logs(loaded: LoadedPlugin[None]) -> SessionWorkLogStore:
+    assert isinstance(loaded.plugin, CompactionPlugin)
+    store = loaded.plugin.work_log.store
+    assert isinstance(store, SessionWorkLogStore)
+    return store
+
+
+async def tool_calls_logged(store: SessionWorkLogStore, conversation_id: str) -> list[str | None]:
+    return [entry['tool_call_id'] for entry in await store.read(conversation_id) if entry['kind'] == 'tool']
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+async def test_a_reset_conversation_keeps_its_work_log_tools_under_another_strategy(
+    tmp_path: Path, strategy: str
+) -> None:
+    """The reset notice stays in the history and names `search_work_log` and `read_work_log`, so a run of that
+    conversation keeps both after the strategy changes, and reads the result the reset cleared.
+
+    A conversation no reset cleared gets neither tool under the other strategy.
+    """
+    reads: list[str] = []
+    tools: list[list[str]] = []
+    agent = Agent(reads_then_recalls(reads, tools=tools))
+    result = 'line ' * 1500
+
+    @agent.tool_plain
+    def read() -> str:
+        return result
+
+    database = tmp_path / 'config.db'
+    session = Session(agent, deps=None)
+    session.plugins = make_plugin(session, database, strategy='reset', threshold_tokens=100_000).capabilities
+    await session.prompt('first')
+    session.plugins = make_plugin(session, database, strategy='reset', threshold_tokens=1).capabilities
+    await session.prompt('second')
+    assert any(isinstance(part, ResetNoticePart) for message in session.messages for part in message.parts)
+
+    session.plugins = make_plugin(session, database, strategy=strategy).capabilities
+    tools.clear()
+    await session.prompt('recall')
+    [recalled] = reads
+    assert result in recalled
+    assert {'search_work_log', 'read_work_log'} <= set(tools[0])
+
+    other = Session(agent, deps=None)
+    other.plugins = make_plugin(other, database, strategy=strategy).capabilities
+    tools.clear()
+    await other.prompt('hello')
+    assert tools == [['read']]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_fork_reads_the_work_log_of_the_conversation_it_was_forked_from(tmp_path: Path) -> None:
+    """A fork keeps the reset notice that points the model at the log, so its own log starts with its source's.
+
+    The reset keeps the prompts of `middle` and `more` in one message stamped with the run of `more`, so no
+    message of the fork names the run of `middle`; its entries are copied all the same. The source runs again
+    after the fork; that run is not in the fork's history, so its entries stay out of the fork's log. The log is
+    copied as the session shows the fork, so deleting the source before the fork's first run loses nothing.
+    Loading the plugin again doesn't copy the log a second time.
+    """
+    reads: list[str] = []
+    agent = Agent(reads_then_recalls(reads))
+    result = 'line ' * 1500
+
+    @agent.tool_plain
+    def read() -> str:
+        return result
+
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    database = tmp_path / 'config.db'
+    source = reset_session(agent, store, tmp_path)
+    source.plugins = make_plugin(source, database, strategy='reset', threshold_tokens=100_000).capabilities
+    await source.prompt('first')
+    await source.prompt('middle')
+    middle = source.messages[-1].run_id
+    await source.prompt('more')
+    source.plugins = make_plugin(source, database, strategy='reset', threshold_tokens=1).capabilities
+    await source.prompt('second')
+    assert any(isinstance(part, ResetNoticePart) for message in source.messages for part in message.parts)
+    assert all(message.run_id != middle for message in source.messages), 'no kept message names the run of middle'
+
+    fork = reset_session(agent, store, tmp_path)
+    await fork.resume(source.summary.id)
+    await fork.fork()
+    source.plugins = make_plugin(source, database, strategy='reset', threshold_tokens=100_000).capabilities
+    await source.prompt('after')
+    loaded = make_plugin(fork, database, strategy='reset', threshold_tokens=100_000)
+    logs = session_work_logs(loaded)
+    await loaded.dispatch(ConversationChanged(conversation_id=fork.conversation_id, title=None))
+    await loaded.dispatch(ConversationDeleted(conversation_id=source.conversation_id))
+    assert await tool_calls_logged(logs, source.conversation_id) == []
+    fork.plugins = loaded.capabilities
+    await fork.prompt('recall')
+    await fork.prompt('thanks')
+
+    [recalled] = reads
+    assert result in recalled
+    assert await tool_calls_logged(logs, fork.conversation_id) == ['read-first', 'read-middle']
+    fork.plugins = make_plugin(fork, database, strategy='reset', threshold_tokens=100_000).capabilities
+    await fork.prompt('thanks')
+    assert await tool_calls_logged(logs, fork.conversation_id) == ['read-first', 'read-middle']
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_delegated_task_keeps_its_work_log_with_its_conversation(tmp_path: Path) -> None:
+    """A task runs under its own conversation ID, which no `ConversationDeleted` names, and Pax resumes it from its
+    saved history after a restart, so its log is a file in a folder beside the log of the conversation that started
+    it, deleted with that conversation.
+
+    The task is known as the conversation's from its start, so a task that first logs once `/tasks` lists another
+    conversation's tasks, as after `/new`, is kept there too. A conversation run in the background while another is
+    shown, as a `/fork` prompt's copy is, has a log file of its own.
+    """
+    reads: list[str] = []
+    agent = Agent(reads_then_recalls(reads), deps_type=type(None))
+    result = 'line ' * 1500
+
+    @agent.tool_plain
+    def read() -> str:
+        return result
+
+    session = Session(agent, deps=None)
+    database = tmp_path / 'config.db'
+    task = replace(listed_task(), id='task')
+    tasks = OneTask(task)
+
+    def load(threshold_tokens: int) -> LoadedPlugin[None]:
+        host = PluginHost[None](
+            name='compaction',
+            console=Console(file=io.StringIO()),
+            settings={'strategy': 'reset', 'threshold_tokens': threshold_tokens},
+            conversation=session,
+            settings_database=database,
+            sessions=Catalog(),
+            tasks=lambda: tasks,
+        )
+        return collect(CompactionPlugin.from_host(host))
+
+    loaded = load(100_000)
+    await loaded.dispatch(SessionStart(agent=agent))
+    work_logs = tmp_path / 'work-logs'
+    assert stat.S_IMODE(work_logs.stat().st_mode) == 0o700
+    session.plugins = loaded.capabilities
+    await session.prompt('first')
+    await loaded.dispatch(TaskProgress(task=task))
+    tasks.task = replace(task, id='another')
+    first = await agent.run('first', conversation_id='task', capabilities=loaded.capabilities)
+    await agent.run('first', conversation_id='background', capabilities=loaded.capabilities)
+
+    logs = session_work_logs(loaded)
+    task_log = logs.locate('task')
+    assert (
+        task_log is not None
+        and Path(task_log).parent == work_logs / hashlib.sha256(session.conversation_id.encode()).hexdigest()
+    )
+    files = {logs.locate(session.conversation_id), logs.locate('background')}
+    assert {str(path) for path in work_logs.iterdir() if path.is_file()} == files
+
+    tasks.task = task
+    second = await agent.run(
+        'second', conversation_id='task', message_history=first.all_messages(), capabilities=load(1).capabilities
+    )
+    assert any(isinstance(part, ResetNoticePart) for message in second.all_messages() for part in message.parts)
+    restarted = load(100_000)
+    await agent.run(
+        'recall', conversation_id='task', message_history=second.all_messages(), capabilities=restarted.capabilities
+    )
+    [recalled] = reads
+    assert result in recalled
+
+    await restarted.dispatch(ConversationDeleted(conversation_id=session.conversation_id))
+    assert [str(path) for path in work_logs.iterdir()] == [logs.locate('background')]
+
+
+def test_work_logs_stay_in_memory_where_no_conversation_is_saved(tmp_path: Path) -> None:
+    """`pax acp` has a settings database but saves no conversation, so nothing would delete a log's file."""
+    host = PluginHost[None](
+        name='compaction',
+        console=Console(file=io.StringIO()),
+        settings={'strategy': 'reset'},
+        settings_database=tmp_path / 'config.db',
+    )
+    logs = session_work_logs(collect(CompactionPlugin.from_host(host)))
+    assert isinstance(logs.files, InMemoryWorkLogStore)
+
+
+async def test_a_finished_task_leaves_its_work_log_where_it_started(tmp_path: Path) -> None:
+    transcript = Transcript(conversation_id='started')
+    loaded = make_plugin(transcript, tmp_path / 'config.db', strategy='reset')
+    logs = session_work_logs(loaded)
+    task = listed_task()
+    await loaded.dispatch(TaskProgress(task=task))
+    log = logs.locate(task.id)
+    assert log is not None and Path(log).parent.name == hashlib.sha256(b'started').hexdigest()
+    transcript.conversation_id = 'shown'
+    await loaded.dispatch(TaskProgress(task=replace(task, status='finished', outcome='ok')))
+    assert logs.locate(task.id) == log
+
+
+async def test_a_task_outliving_its_conversation_brings_no_deleted_log_back(tmp_path: Path) -> None:
+    """A task `/new` left running logs in memory once the conversation that started it is deleted. A new conversation
+    that claims an ID, as `--session-id` does, keeps its tasks' logs in files."""
+    transcript = Transcript(conversation_id='started')
+    loaded = make_plugin(transcript, tmp_path / 'config.db', strategy='reset')
+    logs = session_work_logs(loaded)
+    tasks = tmp_path / 'work-logs' / hashlib.sha256(b'started').hexdigest()
+    await loaded.dispatch(TaskProgress(task=listed_task()))
+    await logs.append('task-1', work_log_record('1'))
+    assert tasks.is_dir()
+
+    transcript.conversation_id = 'shown'
+    await loaded.dispatch(ConversationDeleted(conversation_id='started'))
+    await logs.append('task-1', work_log_record('2'))
+    assert not tasks.exists()
+    assert [entry['key'] for entry in await logs.read('task-1')] == ['2']
+
+    await loaded.dispatch(ConversationDeleted(conversation_id='started', reason='reused'))
+    await logs.append('task-1', work_log_record('3'))
+    assert tasks.is_dir()
 
 
 async def test_summariser_failure_falls_back_to_truncation() -> None:
@@ -302,7 +771,7 @@ async def test_summariser_failure_falls_back_to_truncation() -> None:
     transcript = Transcript(messages=two_turns(), model=FunctionModel(refuse))
     plugin = make_plugin(transcript, protected_tokens=0)
     notice = await plugin.commands.execute_async('/compact')
-    assert notice.startswith('Compacted 4 messages down to 2;')
+    assert notice.startswith('Compacted 4 messages down to 3;')
     assert_truncated_without_a_summary(transcript)
 
 
@@ -338,7 +807,7 @@ async def test_automatic_compaction_truncates_when_the_summary_fails() -> None:
         for message in session.messages
         for part in message.parts
     )
-    assert not any(isinstance(part, CompactionPart) for message in session.messages for part in message.parts)
+    assert not _has_summary(session.messages)
 
 
 async def test_compact_raises_when_the_summary_fails() -> None:
@@ -359,20 +828,70 @@ def protected_tails(chain: FallbackCompaction[None]) -> list[int | None]:
     return tails
 
 
+@dataclass
+class _RecordCompactionRequests(AbstractCapability[None]):
+    """Records the model of each attempt compaction was requested for, and leaves the history to the next handler."""
+
+    models: list[str]
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        self.models.append(request.conversation_request.model.model_name)
+        return None
+
+
+@pytest.mark.parametrize(
+    ('settings', 'window', 'input_tokens', 'compacts'),
+    [
+        pytest.param({'threshold': 0.7}, None, 135_000, False, id='unknown-window-under-70%-of-200k'),
+        pytest.param({'threshold': 0.7}, None, 145_000, True, id='unknown-window-past-70%-of-200k'),
+        pytest.param({'threshold': 0.7}, 100_000, 65_000, False, id='known-window-under-70%'),
+        pytest.param({'threshold': 0.7}, 100_000, 75_000, True, id='known-window-past-70%'),
+        pytest.param(
+            {'threshold': 0.7, 'context_window': 400_000}, 100_000, 75_000, False, id='configured-window-wins'
+        ),
+    ],
+)
+async def test_threshold_measures_the_window_or_200k(
+    settings: dict[str, JsonValue], window: int | None, input_tokens: int, compacts: bool
+) -> None:
+    """The threshold is of the configured window, else the model's, else 200k for a model that doesn't know its own."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=input_tokens))
+        return ModelResponse(parts=[TextPart('done')])
+
+    recorder = _RecordCompactionRequests([])
+    threshold = build_threshold(CompactionSettings.model_validate(settings))
+    agent = Agent(
+        FunctionModel(respond, model_name='primary', profile=ModelProfile(context_window=window)),
+        deps_type=type(None),
+        capabilities=[recorder, threshold],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert recorder.models == (['primary'] if compacts else [])
+
+
 @pytest.mark.parametrize(('strategy', 'strategies'), [('summarization', 2), ('truncation', 1)])
-def test_threshold_and_protected_tokens_reach_every_strategy(strategy: str, strategies: int) -> None:
-    """Unset, the chain compacts at 85% and keeps the last 50,000 tokens; set, it uses the chosen values."""
-    default = build_chain(CompactionSettings.model_validate({'strategy': strategy}))
-    assert default.max_fraction == 0.85 and protected_tails(default) == [50_000] * strategies
-    chosen = build_chain(
-        CompactionSettings.model_validate({'strategy': strategy, 'threshold': 0.6, 'protected_tokens': 0})
-    )
-    assert chosen.max_fraction == 0.6 and protected_tails(chosen) == [0] * strategies
-    tokens = build_chain(
-        CompactionSettings.model_validate({'strategy': strategy, 'threshold': 0.6, 'threshold_tokens': 120_000})
-    )
-    assert (tokens.max_tokens, tokens.max_fraction) == (120_000, None), 'a token count replaces the fraction'
-    assert default.max_tokens is None
+async def test_threshold_and_protected_tokens_reach_every_strategy(strategy: str, strategies: int) -> None:
+    """Unset, it compacts at 85% and keeps the last 50,000 tokens; set, it uses the chosen values."""
+    default = CompactionSettings.model_validate({'strategy': strategy})
+    assert await compacts_past_share(build_threshold(default), 0.85)
+    assert protected_tails(build_chain(default)) == [50_000] * strategies
+    chosen = CompactionSettings.model_validate({'strategy': strategy, 'threshold': 0.6, 'protected_tokens': 0})
+    assert await compacts_past_share(build_threshold(chosen), 0.6)
+    assert protected_tails(build_chain(chosen)) == [0] * strategies
+    tokens = CompactionSettings.model_validate({'strategy': strategy, 'threshold': 0.6, 'threshold_tokens': 120_000})
+    assert build_threshold(tokens) == CompactionThreshold(tokens=120_000), 'a token count replaces the fraction'
 
 
 @pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
@@ -418,7 +937,7 @@ async def test_settings_are_validated_on_activation() -> None:
 async def test_direct_fallback_capability_compacts_before_gauging(strategy: str) -> None:
     session = Session(Agent(TestModel(custom_output_text='gist')), deps=None)
     plugin = make_plugin(session, strategy=strategy, context_window=1000, protected_tokens=0)
-    assert isinstance(plugin.capabilities[0], FallbackCompaction)
+    assert any(isinstance(capability, FallbackCompaction) for capability in plugin.capabilities)
     session.plugins = plugin.capabilities
     session.replace_messages(
         [
@@ -434,9 +953,7 @@ async def test_direct_fallback_capability_compacts_before_gauging(strategy: str)
         for message in session.messages
         for part in message.parts
     )
-    assert any(isinstance(part, CompactionPart) for message in session.messages for part in message.parts) == (
-        strategy == 'summarization'
-    )
+    assert _has_summary(session.messages) == (strategy == 'summarization')
     assert not plugin.host.status.context_alert, 'the gauge measures the compacted request'
     assert plugin.host.status.context_tokens is not None and plugin.host.status.context_tokens < 850
     assert plugin.host.status.context_window == 1000
@@ -510,22 +1027,48 @@ async def test_compact_keeps_the_latest_workspace_response(strategy: str) -> Non
     notice = await make_plugin(transcript, strategy=strategy, protected_tokens=0).commands.execute_async('/compact')
     assert notice.startswith('Compacted 5 messages down to ')
     # The next turn finds its sandbox from this response, so it stays.
-    assert transcript.messages[-2:] == [workspace_response, log]
+    kept_response, kept_log = transcript.messages[-2:]
+    assert isinstance(kept_response, ModelResponse) and kept_response.workspace_ref == sandbox
+    assert (kept_response.parts, kept_log.parts) == (workspace_response.parts, log.parts)
+
+
+@dataclass
+class _AtFirstPart(AbstractCapability[None]):
+    """Calls `read` as each response's first part reaches the stream's consumer, where a user sees the status row."""
+
+    read: Callable[[], object]
+
+    async def wrap_run_event_stream(
+        self, ctx: RunContext[None], *, stream: AsyncIterable[AgentStreamEvent]
+    ) -> AsyncIterable[AgentStreamEvent]:
+        first = True
+        async for event in stream:
+            if first and isinstance(event, PartStartEvent):
+                first = False
+                self.read()
+            yield event
 
 
 async def test_gauge_marks_its_reading_estimated_until_a_response_reports_usage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The first request's reading counts characters and no tool definitions, so it reads `~`."""
+    """The first request's reading counts characters and no tool definitions, so it reads `~`.
+
+    Read as the response starts streaming, where a user sees it: the gauge's reading reaches listeners once the
+    request's stream opens, ahead of the model's own events.
+    """
     inputs(monkeypatch, ['hi', '/inspect', 'again', '/exit'])
     readings: list[str] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        readings.append(shell.status.text())
         yield 'hello'
 
     shell = create_shell(
-        Agent(FunctionModel(stream_function=stream)),
+        Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[_AtFirstPart(lambda: readings.append(shell.status.text()))],
+        ),
         deps=None,
         plugins=(),
         usage_limits=None,
@@ -555,17 +1098,23 @@ async def test_gauge_marks_its_reading_estimated_until_a_response_reports_usage(
 
 
 async def test_gauge_clears_the_estimate_mark_within_a_turn() -> None:
-    """After a tool call, the turn's next request is anchored on the first response's usage."""
+    """After a tool call, the turn's next request is anchored on the first response's usage.
+
+    Read as each response starts streaming, where a user sees the gauge.
+    """
     estimated: list[bool] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        estimated.append(plugin.host.status.context_estimated)
         if len(messages) == 1:
             yield {0: DeltaToolCall(name='work', json_args='{}')}
         else:
             yield 'done'
 
-    agent = Agent(FunctionModel(stream_function=stream))
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        deps_type=type(None),
+        capabilities=[_AtFirstPart(lambda: estimated.append(plugin.host.status.context_estimated))],
+    )
 
     @agent.tool_plain
     def work() -> str:
@@ -594,7 +1143,7 @@ async def test_shell_loads_the_plugin_and_compacts(tmp_path: Path, monkeypatch: 
         ),
     )
     text = output.getvalue()
-    assert 'Compacted 4 messages down to 3' in text
+    assert 'Compacted 4 messages down to 2' in text
     assert 'compaction' in text and 'pydantic_ai_pax.builtin_plugins.compaction (built-in)' in text
 
 
@@ -607,7 +1156,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         save_settings=saved.append,
     )
     source = CompactionSource(host)
-    compact_at, strategy, protected, window, summarizer, background, start = source.rows()
+    compact_at, strategy, protected, window, summarizer, background, start, search = source.rows()
     assert [source.current(row) for row in source.rows()] == [
         '85%',
         'summarization',
@@ -616,6 +1165,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         '(not set)',
         'false',
         '0.85',
+        'false',
     ]
     assert [row.default for row in source.rows()] == [
         '85%',
@@ -625,16 +1175,19 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         '(not set)',
         'false',
         '0.85',
+        'false',
     ]
     assert background.choices == ('true', 'false') and not background.allow_custom
+    assert search.choices == ('true', 'false') and not search.allow_custom
     assert source.problem(start, '1') == 'Input should be less than 1'
-    assert strategy.choices == ('summarization', 'truncation') and not strategy.allow_custom
+    assert strategy.choices == ('summarization', 'truncation', 'reset') and not strategy.allow_custom
     assert source.problem(protected, '2.5') == 'Input should be a valid integer'
     assert source.apply(window, '200000') == 'Saved Context window.'
     assert source.apply(summarizer, 'openai:gpt-5-mini') == 'Saved Summarization model.'
     assert source.apply(strategy, 'truncation') == 'Saved Strategy.'
     assert source.apply(background, 'true') == 'Saved Background compaction.'
     assert source.apply(start, '0.9') == 'Saved Background start.'
+    assert source.apply(search, 'true') == 'Saved Search history.'
     assert source.apply(compact_at, '70%') == 'Saved Compact at.'
     assert saved[-1] == {
         'protected_tokens': 0,
@@ -643,6 +1196,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         'strategy': 'truncation',
         'background_compaction': True,
         'background_start': 0.9,
+        'search_history': True,
         'threshold': 0.7,
     }, 'only chosen settings are saved, so later default changes still apply'
     assert source.current(window) == '200000'
@@ -751,15 +1305,15 @@ async def test_configured_settings_rebuild_the_chain_for_the_next_turn(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(coder, compaction),
     )
     try:
         await plugins.load_all()
         assert [entry.state for entry in plugins.entries()] == ['enabled, loaded', 'enabled, loaded']
         before = plugins.entries()[1].loaded
-        assert before is not None and isinstance(before.capabilities[0], FallbackCompaction)
-        assert before.capabilities[0].max_fraction == 0.85
+        assert before is not None and await compacts_past_share(before.capabilities[0], 0.85)
+        assert isinstance(before.capabilities[1], FallbackCompaction)
         assert isinstance(before.plugin, CompactionPlugin) and protected_tails(before.plugin.chain) == [50_000, 50_000]
 
         async def save() -> str:
@@ -770,8 +1324,8 @@ async def test_configured_settings_rebuild_the_chain_for_the_next_turn(
         assert await plugins.configure('compaction') == 'saved'
         after = plugins.entries()[1].loaded
         assert after is not None and after is not before
-        chain = after.capabilities[0]
-        assert isinstance(chain, FallbackCompaction) and chain.max_fraction == 0.6
+        assert await compacts_past_share(after.capabilities[0], 0.6)
+        assert isinstance(after.capabilities[1], FallbackCompaction)
         assert isinstance(after.plugin, CompactionPlugin) and protected_tails(after.plugin.chain) == [1000, 1000]
         assert store.plugins()[0].settings == {'threshold': 0.6, 'protected_tokens': 1000}
     finally:
@@ -787,14 +1341,14 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
         store=store,
         console=Console(file=io.StringIO()),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(compaction,),
     )
 
-    def chain() -> FallbackCompaction[None]:
+    def threshold() -> AgentCapability[None]:
         loaded = plugins.entries()[0].loaded
-        assert loaded is not None and isinstance(loaded.plugin, CompactionPlugin)
-        return loaded.plugin.chain
+        assert loaded is not None
+        return loaded.capabilities[0]
 
     try:
         await plugins.load_all()
@@ -803,7 +1357,7 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
             'or in the compaction settings.'
         )
         assert await commands.execute_async('/auto-compact 150k') == 'Auto-compaction now runs above 150,000 tokens.'
-        assert (chain().max_tokens, chain().max_fraction) == (150_000, None)
+        assert threshold() == CompactionThreshold(tokens=150_000)
         assert store.plugins()[0].settings == {'threshold_tokens': 150_000}
         assert await commands.execute_async('/auto-compact 150,000') == (
             'Auto-compaction unchanged: it runs above 150,000 tokens.'
@@ -821,7 +1375,7 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
         assert await commands.execute_async('/auto-compact 70%') == (
             'Auto-compaction now runs above 70% of the context window.'
         )
-        assert (chain().max_tokens, chain().max_fraction) == (None, 0.7)
+        assert await compacts_past_share(threshold(), 0.7)
         assert store.plugins()[0].settings == {'threshold': 0.7}
         assert await commands.execute_async('/auto-compact 85%') == (
             'Auto-compaction now runs above 85% of the context window.'
@@ -834,7 +1388,7 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
         assert await commands.execute_async('/auto-compact RESET') == (
             'Auto-compaction now runs above 85% of the context window.'
         )
-        assert (chain().max_tokens, chain().max_fraction) == (None, 0.85)
+        assert await compacts_past_share(threshold(), 0.85)
         assert store.plugins()[0].settings == {}
     finally:
         await plugins.close('exit')
@@ -884,14 +1438,14 @@ async def test_auto_compact_alone_opens_the_compaction_settings(
         store=store,
         console=Console(file=io.StringIO(), force_terminal=True),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(compaction,),
     )
 
-    def chain() -> FallbackCompaction[None]:
+    def threshold() -> AgentCapability[None]:
         loaded = plugins.entries()[0].loaded
-        assert loaded is not None and isinstance(loaded.plugin, CompactionPlugin)
-        return loaded.plugin.chain
+        assert loaded is not None
+        return loaded.capabilities[0]
 
     try:
         await plugins.load_all()
@@ -899,7 +1453,7 @@ async def test_auto_compact_alone_opens_the_compaction_settings(
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
         assert await commands.execute_async('/auto-compact') == 'Saved Compact at.'
         assert script.opened == ['list', 'choice', 'list']
-        assert chain().max_fraction == 0.7 and store.plugins()[0].settings == {'threshold': 0.7}
+        assert await compacts_past_share(threshold(), 0.7) and store.plugins()[0].settings == {'threshold': 0.7}
 
         monkeypatch.setattr(dialogs, 'RUNNERS', Script([MenuResult(cancelled=True)], [], []).runners)
         assert await commands.execute_async('/auto-compact') == (
@@ -1067,26 +1621,29 @@ class OneTask:
         raise NotImplementedError  # pragma: no cover
 
 
+def listed_task() -> TaskInfo:
+    """A running background task, `task-1`, as `/tasks` lists it."""
+    return TaskInfo(
+        id='task-1',
+        parent_id=None,
+        agent='general-purpose',
+        model=None,
+        prompt='next',
+        status='running',
+        outcome=None,
+        started_at=datetime.now(UTC),
+        finished_at=None,
+        background=True,
+        resumable=True,
+        activity='thinking',
+        usage=RunUsage(),
+    )
+
+
 async def test_a_finished_task_drops_its_background_summary() -> None:
     """A delegated task runs as a conversation of its own; once it finishes, the next turn's end drops its summary."""
     model = Summaries()
-    tasks = OneTask(
-        TaskInfo(
-            id='task-1',
-            parent_id=None,
-            agent='general-purpose',
-            model=None,
-            prompt='next',
-            status='running',
-            outcome=None,
-            started_at=datetime.now(UTC),
-            finished_at=None,
-            background=True,
-            resumable=True,
-            activity='thinking',
-            usage=RunUsage(),
-        )
-    )
+    tasks = OneTask(listed_task())
     host = PluginHost[None](
         name='compaction',
         console=Console(file=io.StringIO()),
@@ -1116,28 +1673,280 @@ async def test_unloading_cancels_the_background_summary() -> None:
     assert session.conversation_id not in chain.background_conversations and model.written == 0
 
 
-async def test_feature_settings_are_tagged_for_older_builds(tmp_path: Path) -> None:
-    store = SettingsStore(tmp_path / 'settings.db')
+def compaction_loader(store: SettingsStore) -> PluginLoader[None]:
     compaction = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction')
-    plugins = PluginLoader[None](
+    return PluginLoader[None](
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(compaction,),
     )
+
+
+async def test_feature_settings_are_tagged_for_older_builds(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    plugins = compaction_loader(store)
     try:
         await plugins.load_all()
         loaded = plugins.entries()[0].loaded
         assert loaded is not None
         loaded.host.save_settings(
-            CompactionSettings(background_compaction=True, background_start=0.9, threshold_tokens=150_000)
+            CompactionSettings(
+                background_compaction=True, background_start=0.9, threshold_tokens=150_000, search_history=True
+            )
         )
         assert store.plugin_requirements('compaction') == {
             'background_compaction': ['compaction-background'],
             'background_start': ['compaction-background'],
             'threshold_tokens': ['compaction-threshold-tokens'],
+            'search_history': ['compaction-search-history'],
         }
+    finally:
+        await plugins.close('exit')
+
+
+QUESTION = 'what was the codeword?'
+
+
+def searches_on_question(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Calls the search tool when asked `QUESTION`, answers with what it returned, and says `ok` otherwise.
+
+    The summariser gets `ok` too, as its summary.
+    """
+    last = messages[-1]
+    assert isinstance(last, ModelRequest)
+    if returned := [part for part in last.parts if isinstance(part, ToolReturnPart)]:
+        return ModelResponse(parts=[TextPart(returned[0].model_response_str())])
+    if any(isinstance(part, UserPromptPart) and part.content == QUESTION for part in last.parts):
+        return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'codeword'})])
+    return ModelResponse(parts=[TextPart('ok')])
+
+
+async def streams_on_question(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+    """`searches_on_question`, streamed, as Pax's turns are."""
+    [part] = searches_on_question(messages, info).parts
+    if isinstance(part, ToolCallPart):
+        yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+    else:
+        assert isinstance(part, TextPart)
+        yield part.content
+
+
+def searching_session(store: SqliteSessionStore, tmp_path: Path, **settings: JsonValue) -> Session[None, str]:
+    """A saved session whose turns persist their steps and compact before every request, keeping the newest message.
+
+    `FunctionModel` reports 50 input tokens per streamed request, above the 51-token threshold once a prompt follows.
+    """
+    session = Session(
+        Agent(FunctionModel(searches_on_question, stream_function=streams_on_question)),
+        deps=None,
+        conversations=store,
+        workspace=tmp_path,
+    )
+    persistence = load_plugin(
+        PersistencePlugin,
+        PluginHost[None](name='persistence', console=Console(file=io.StringIO()), settings={}, conversation=session),
+    )
+    compaction = make_plugin(session, context_window=60, protected_tokens=0, **settings)
+    session.plugins = [*persistence.capabilities, *compaction.capabilities]
+    return session
+
+
+async def said_then_compacted(session: Session[None, str], codeword: str) -> None:
+    """Say `codeword` in the second turn, then have the next turn's compaction drop it; the first prompt is kept."""
+    await session.prompt('start')
+    await session.prompt(f'The codeword is {codeword}.')
+    await session.prompt('next')
+    said = [part for message in session.messages for part in message.parts if isinstance(part, UserPromptPart)]
+    assert all(codeword not in str(part.content) for part in said), 'compaction dropped the codeword turn'
+
+
+@pytest.mark.moves_cache_prefix(reason='compaction rewrites the history before every request')
+@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+async def test_search_history_finds_what_compaction_dropped(tmp_path: Path, strategy: str) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    other = searching_session(store, tmp_path, strategy=strategy, search_history=True)
+    await other.prompt('The codeword is OSPREY.')
+    session = searching_session(store, tmp_path, strategy=strategy, search_history=True)
+    await said_then_compacted(session, 'PELICAN')
+
+    result = await session.prompt(QUESTION)
+
+    assert 'PELICAN' in result.output
+    assert 'OSPREY' not in result.output, "another session's text never reaches this conversation"
+
+
+@pytest.mark.moves_cache_prefix(reason='compaction rewrites the history before every request')
+async def test_search_history_survives_resume_and_stays_out_of_forks(tmp_path: Path) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    session = searching_session(store, tmp_path, search_history=True)
+    await said_then_compacted(session, 'PELICAN')
+
+    forked = searching_session(store, tmp_path, search_history=True)
+    await forked.resume(session.summary.id)
+    await forked.fork()
+    answer = (await forked.prompt(QUESTION)).output
+    assert 'PELICAN' not in answer, 'a fork is a conversation of its own, so what its parent compacted stays unsearched'
+
+    restored = searching_session(store, tmp_path, search_history=True)
+    await restored.resume(session.summary.id)
+    assert 'PELICAN' in (await restored.prompt(QUESTION)).output
+
+
+def tools_and_instructions(requests: list[tuple[list[str], str | None]]) -> FunctionModel:
+    """A streaming model recording each request's tool names and instructions; Pax's turns stream."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(([tool.name for tool in info.function_tools], info.instructions))
+        yield 'ok'
+
+    return FunctionModel(stream_function=stream)
+
+
+@pytest.mark.moves_cache_prefix(reason='turning `search_history` on between turns adds its tool')
+@pytest.mark.parametrize('saved', [True, False])
+async def test_search_history_is_off_unless_chosen_and_needs_saved_sessions(tmp_path: Path, saved: bool) -> None:
+    """Off by default, so requests carry no search tool or instructions; without saved sessions nothing is searchable."""
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db') if saved else None
+    requests: list[tuple[list[str], str | None]] = []
+    session = Session(Agent(tools_and_instructions(requests)), deps=None, conversations=conversations)
+    for settings in ({}, {'search_history': True}):
+        plugin = make_plugin(session, **settings)
+        session.plugins = plugin.capabilities
+        await session.prompt('hi')
+    [(default_tools, default_instructions), (chosen_tools, chosen_instructions)] = requests
+    assert 'search_conversation_history' not in default_tools
+    assert 'search_conversation_history' in chosen_tools if saved else chosen_tools == default_tools
+    assert chosen_instructions != default_instructions if saved else chosen_instructions == default_instructions
+
+
+def test_search_history_needs_a_store_it_can_read_snapshots_from() -> None:
+    """Every shipped store implements `list_snapshots`, so this defensive branch cannot be covered by a VCR test."""
+
+    class StepsOnly:
+        """A step store without `list_snapshots`, which harness search cannot read."""
+
+    transcript = Transcript()
+    transcript.step_store = StepsOnly()  # pyright: ignore[reportAttributeAccessIssue]
+    assert len(make_plugin(transcript, search_history=True).capabilities) == 5
+
+
+@pytest.mark.moves_cache_prefix(reason='disabling coder between turns changes the active toolset')
+async def test_search_history_yields_to_coder_session_recall(tmp_path: Path) -> None:
+    """With `coder`'s `session_recall` on, `compaction` yields its `ConversationSearch` so turns don't fail."""
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    requests: list[tuple[list[str], str | None]] = []
+    session = Session(Agent(tools_and_instructions(requests)), deps=None, conversations=conversations)
+    builtin = tuple(
+        plugin.model_copy(update={'settings': {'search_history': True}}) if plugin.id == 'compaction' else plugin
+        for plugin in DEFAULT_PLUGINS
+        if plugin.id in {'coder', 'compaction'}
+    )
+    plugins = PluginLoader[None](
+        store=SettingsStore(tmp_path / 'settings.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=session.agent),
+        conversation=session,
+        workspace=lambda: tmp_path,
+        builtin=builtin,
+    )
+
+    def searches(capabilities: Sequence[object]) -> list[object]:
+        return [cap for cap in capabilities if isinstance(cap, ConversationSearch)]
+
+    try:
+        await plugins.load_all()
+        by_id = {entry.name: entry.loaded for entry in plugins.entries()}
+        assert by_id['coder'] is not None and by_id['compaction'] is not None
+        coder_searches = searches(by_id['coder'].capabilities)
+        compaction_searches = searches(by_id['compaction'].capabilities)
+        assert len(coder_searches) == 1 and len(compaction_searches) == 1
+
+        assert searches(plugins.run_capabilities()) == coder_searches
+        source = CompactionSource(by_id['compaction'].host)
+        search_row = next(row for row in source.rows() if row.key == 'search_history')
+        assert 'inactive while coder provides conversation search' in search_row.description
+        assert 'inactive while coder provides conversation search' in source.apply(search_row, 'true')
+        session.plugins = plugins.run_capabilities()
+        await session.prompt('hi')
+        assert 'search_conversation_history' in requests[-1][0]
+
+        await plugins.disable('coder')
+        assert searches(plugins.run_capabilities()) == compaction_searches
+        search_row = next(row for row in source.rows() if row.key == 'search_history')
+        assert 'inactive while' not in search_row.description
+        assert source.apply(search_row, 'true') == 'Saved Search history.'
+        session.plugins = plugins.run_capabilities()
+        await session.prompt('hi again')
+        assert 'search_conversation_history' in requests[-1][0]
+    finally:
+        await plugins.close('exit')
+
+
+async def test_listing_reports_yielded_to_before_search_history_is_enabled(tmp_path: Path) -> None:
+    """`PluginInfo.yielded_to` names the owner even while `search_history` is off, so `/plugins configure` can warn first."""
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    session = Session(Agent(TestModel()), deps=None, conversations=conversations)
+    builtin = tuple(plugin for plugin in DEFAULT_PLUGINS if plugin.id in {'coder', 'compaction'})
+    plugins = PluginLoader[None](
+        store=SettingsStore(tmp_path / 'settings.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=session.agent),
+        conversation=session,
+        workspace=lambda: tmp_path,
+        builtin=builtin,
+    )
+    try:
+        await plugins.load_all()
+        compaction_info = next(info for info in plugins.listing() if info.name == 'compaction')
+        assert compaction_info.yielded_to == 'coder'
+
+        await plugins.disable('coder')
+        compaction_info = next(info for info in plugins.listing() if info.name == 'compaction')
+        assert compaction_info.yielded_to is None
+    finally:
+        await plugins.close('exit')
+
+
+async def test_search_history_yields_to_agent_conversation_search(tmp_path: Path) -> None:
+    """When the supplied agent already binds `ConversationSearch`, `compaction` yields to `the agent`."""
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    requests: list[tuple[list[str], str | None]] = []
+    agent_search: ConversationSearch[None] = ConversationSearch(
+        SnapshotHistorySource(step_store(conversations)), scope='conversation'
+    )
+    agent = Agent(tools_and_instructions(requests), deps_type=type(None), capabilities=[agent_search])
+    session = Session(agent, deps=None, conversations=conversations)
+    compaction = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction').model_copy(
+        update={'settings': {'search_history': True}}
+    )
+    plugins = PluginLoader[None](
+        store=SettingsStore(tmp_path / 'settings.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=agent),
+        conversation=session,
+        workspace=lambda: tmp_path,
+        builtin=(compaction,),
+        agent_yields=agent_yielded(agent_capabilities(agent) or ()),
+    )
+    try:
+        await plugins.load_all()
+        assert not any(isinstance(cap, ConversationSearch) for cap in plugins.run_capabilities())
+        compaction_info = next(info for info in plugins.listing() if info.name == 'compaction')
+        assert compaction_info.yielded_to == AGENT_OWNER
+        loaded = plugins.entries()[0].loaded
+        assert loaded is not None
+        source = CompactionSource(loaded.host)
+        search_row = next(row for row in source.rows() if row.key == 'search_history')
+        assert f'inactive while {AGENT_OWNER} provides conversation search' in search_row.description
+        assert f'inactive while {AGENT_OWNER} provides conversation search' in source.apply(search_row, 'true')
+        session.plugins = plugins.run_capabilities()
+        await session.prompt('hi')
+        assert 'search_conversation_history' in requests[-1][0]
     finally:
         await plugins.close('exit')
 
@@ -1181,18 +1990,27 @@ async def test_a_decision_model_puts_relevance_compaction_first(strategy: str, c
     assert isinstance(relevance, RelevanceCompaction)
     assert relevance.model is judge and relevance.keep_tokens == 9000
     assert (relevance.summarizer is not None) == (strategy == 'summarization')
-    assert (relevance.max_fraction, relevance.max_tokens) == (0.85, None)
+    assert (relevance.target_fraction, relevance.target_tokens) == (0.425, None), 'half the threshold'
 
 
 async def test_relevance_compaction_triggers_at_the_token_count_too() -> None:
-    """With `threshold_tokens` set, the judged step aims at the same trigger as the rest of the chain."""
+    """With `threshold_tokens` set, the judged step aims at half that count, which also triggers compaction."""
     plugin_host = decision_host('compaction', decision_model=NAME, judge=StubDecisionModel(), threshold_tokens=150_000)
-    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    loaded = await load_prepared(CompactionPlugin, plugin_host)
+    compaction = loaded.plugin
     assert isinstance(compaction, CompactionPlugin)
     relevance = compaction.chain.fallback_chain[0]
     assert isinstance(relevance, RelevanceCompaction)
-    assert (relevance.max_fraction, relevance.max_tokens) == (None, 150_000)
-    assert (compaction.chain.max_fraction, compaction.chain.max_tokens) == (None, 150_000)
+    assert (relevance.target_fraction, relevance.target_tokens) == (None, 75_000)
+    assert loaded.capabilities[0] == CompactionThreshold(tokens=150_000)
+
+
+async def test_a_decision_model_leaves_the_reset_strategy_alone() -> None:
+    """A reset calls no model, so `run.decision_model` adds no judged step ahead of it."""
+    plugin_host = decision_host('compaction', decision_model=NAME, judge=StubDecisionModel(), strategy='reset')
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [ResetCompaction]
 
 
 @pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
@@ -1210,7 +2028,7 @@ async def test_a_failed_judgment_falls_back_to_the_rest_of_the_chain(strategy: s
     chain = build_chain(settings, judge=judge)
     after = await compact_now(chain, before, model=TestModel(custom_output_text='the gist'))
     assert judge.judged and len(after) < len(before)
-    summarized = any(isinstance(part, CompactionPart) for message in after for part in message.parts)
+    summarized = _has_summary(after)
     assert summarized == (strategy == 'summarization')
 
 
@@ -1223,7 +2041,7 @@ async def test_compact_summarizes_without_the_decision_model() -> None:
         'compaction', decision_model=NAME, judge=judge, conversation=transcript, protected_tokens=0
     )
     notice = await (await load_prepared(CompactionPlugin, plugin_host)).commands.execute_async('/compact')
-    assert not judge.judged and notice is not None and notice.startswith('Compacted 4 messages down to 3')
+    assert not judge.judged and notice is not None and notice.startswith('Compacted 4 messages down to 2')
     assert any(isinstance(part, CompactionPart) for message in transcript.messages for part in message.parts)
 
 
@@ -1285,3 +2103,250 @@ async def test_a_saved_window_applies_to_the_model_another_resolver_builds(tmp_p
     assert plugin.host.status.context_window == 8_000
     response = session.messages[-1]
     assert isinstance(response, ModelResponse) and response.text == 'from the custom resolver'
+
+
+async def test_compaction_records_auxiliary_usage_in_cost_usage_and_footer(tmp_path: Path) -> None:
+    """Manual `/compact` (with `/new`/`/resume` persistence), discarded summaries, and truncation record compaction usage."""
+
+    def summary_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('the gist')],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=300, output_tokens=40, cost=Decimal('0.0050')),
+        )
+
+    def long_summary_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('gist ' * 500)],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=200, output_tokens=500, cost=Decimal('0.0040')),
+        )
+
+    # 1. Manual `/compact` records compaction usage, updates footer cost, and persists across `/resume`.
+    store = SettingsStore(tmp_path / 'config.db')
+    seeded: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('hello there'),
+        ModelResponse(
+            parts=[TextPart(REPLY)],
+            model_name='gpt-4o',
+            usage=RequestUsage(input_tokens=100, output_tokens=50, cost=Decimal('0.0100')),
+        ),
+        ModelRequest.user_text_prompt('and again'),
+        ModelResponse(
+            parts=[TextPart('yo')],
+            model_name='gpt-4o',
+            usage=RequestUsage(input_tokens=120, output_tokens=10, cost=Decimal('0.0020')),
+        ),
+    ]
+    shell = create_shell(
+        Agent(FunctionModel(summary_model)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=store,
+        builtin_plugins=[
+            PluginSettings(
+                id='compaction',
+                factory='pydantic_ai_pax.builtin_plugins.compaction',
+                settings={'protected_tokens': 0},
+            )
+        ],
+        project=ProjectSettings(),
+        message_history=seeded,
+        headless=True,
+    )
+    await shell.loader.load_all()
+    try:
+        assert shell.status.cost == Decimal('0.0120')
+        notice = await shell.commands.execute_async('/compact')
+        assert notice is not None and notice.startswith('Compacted 4 messages down to 2')
+        # First response ($0.0100) was compacted away; kept tail ($0.0020) + compaction summary ($0.0050) = $0.0070.
+        assert shell.status.cost == Decimal('0.0070')
+        cost = await shell.commands.execute_async('/cost')
+        assert cost is not None and cost == (
+            'Retained history and auxiliary cost $0.0070: 470 tokens (420 in, 50 out) over 2 requests '
+            '(compaction 1 request, $0.0050)'
+        )
+        saved_id = shell.session.conversation_id
+        await shell.commands.execute_async('/new')
+        assert shell.status.cost is None
+        await shell.commands.execute_async(f'/resume {saved_id}')
+        assert shell.status.cost == Decimal('0.0070')
+        assert await shell.commands.execute_async('/cost') == cost
+
+        # 2. A discarded summary (not smaller) still records its billed summary request.
+        transcript = Transcript(messages=two_turns(), model=FunctionModel(long_summary_model))
+        plugin = make_plugin(transcript, protected_tokens=0)
+        assert (
+            await plugin.commands.execute_async('/compact')
+            == 'Nothing to compact: compacting would not make the conversation smaller.'
+        )
+        assert [entry.source for entry in transcript.auxiliary_usage] == ['compaction']
+        assert transcript.auxiliary_usage[0].usage.requests == 1
+        assert transcript.auxiliary_usage[0].usage.cost == Decimal('0.0040')
+
+        # 3. Truncation strategy makes no model request and records no auxiliary usage.
+        trunc_transcript = Transcript(messages=two_turns(), model=FunctionModel(summary_model))
+        await make_plugin(trunc_transcript, strategy='truncation', protected_tokens=0).commands.execute_async(
+            '/compact'
+        )
+        assert trunc_transcript.auxiliary_usage == ()
+    finally:
+        await shell.loader.close('exit')
+
+
+@pytest.mark.moves_cache_prefix(reason='compaction')
+async def test_automatic_and_background_compaction_record_usage_once(tmp_path: Path) -> None:
+    """Automatic in-run compaction and background compaction record their summary request once per conversation."""
+    summary_calls = 0
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal summary_calls
+        summary_calls += 1
+        return ModelResponse(
+            parts=[TextPart('short summary')],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=400, output_tokens=20, cost=Decimal('0.0030')),
+        )
+
+    store = SettingsStore(tmp_path / 'config.db')
+    seeded: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('start'),
+        ModelResponse(
+            parts=[TextPart('old ' * 4_000)],
+            model_name='gpt-4o',
+            usage=RequestUsage(input_tokens=9_000, output_tokens=50, cost=Decimal('0.0100')),
+        ),
+    ]
+    shell = create_shell(
+        Agent(FunctionModel(summarize, stream_function=reply)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=store,
+        builtin_plugins=[
+            PluginSettings(
+                id='compaction',
+                factory='pydantic_ai_pax.builtin_plugins.compaction',
+                settings={'protected_tokens': 0, 'context_window': 10_000},
+            )
+        ],
+        project=ProjectSettings(),
+        message_history=seeded,
+        headless=True,
+    )
+    await shell.loader.load_all()
+    try:
+        # Running through `_prompt` exercises `_run_prompt`'s live `on_usage_changed` footer update too.
+        await shell._prompt('continue')  # pyright: ignore[reportPrivateUsage]
+        assert summary_calls == 1
+        assert [entry.source for entry in shell.session.auxiliary_usage] == ['compaction']
+        assert shell.session.auxiliary_usage[0].usage.requests == 1
+        assert shell.session.auxiliary_usage[0].usage.cost == Decimal('0.0030')
+        assert shell.status.cost == Decimal('0.0030')
+        cost = await shell.commands.execute_async('/cost')
+        assert cost is not None and 'compaction 1 request, $0.0030' in cost
+    finally:
+        await shell.loader.close('exit')
+
+    # Background compaction: recorded once when the background task finishes, not again on take_background_compaction.
+    class PricedSummaries(Summaries):
+        async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            response = await super().__call__(messages, info)
+            return replace(
+                response,
+                model_name='gpt-4o-mini',
+                usage=RequestUsage(input_tokens=400, output_tokens=20, cost=Decimal('0.0030')),
+            )
+
+    bg_model = PricedSummaries()
+    bg_store = SettingsStore(tmp_path / 'bg.db')
+    bg_shell = create_shell(
+        Agent(FunctionModel(bg_model, stream_function=reply)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=bg_store,
+        builtin_plugins=[
+            PluginSettings(
+                id='compaction',
+                factory='pydantic_ai_pax.builtin_plugins.compaction',
+                settings={
+                    'protected_tokens': 0,
+                    'context_window': 10_000,
+                    'background_compaction': True,
+                },
+            )
+        ],
+        project=ProjectSettings(),
+        message_history=above_the_background_start(),
+        headless=True,
+    )
+    await bg_shell.loader.load_all()
+    try:
+        bg_shell.session.plugins = bg_shell.run_plugins()
+        await bg_shell.session.prompt('next')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await bg_model.started.wait()
+        bg_model.release.set()
+        notice = await bg_shell.commands.execute_async('/compact')
+        assert notice is not None and notice.startswith('Compacted 4 messages down to ')
+        assert bg_model.written == 1
+        assert [entry.source for entry in bg_shell.session.auxiliary_usage] == ['compaction']
+        assert bg_shell.session.auxiliary_usage[0].usage.requests == 1
+        assert bg_shell.session.auxiliary_usage[0].usage.cost == Decimal('0.0030')
+    finally:
+        await bg_shell.loader.close('exit')
+
+
+async def test_relevance_compaction_records_judge_and_summary_usage() -> None:
+    """With `run.decision_model` set, `CompactionPlugin` records both judge and summary requests under `compaction`."""
+    judge_calls = 0
+
+    def judge_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal judge_calls
+        judge_calls += 1
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})],
+            model_name='judge-model',
+            usage=RequestUsage(input_tokens=80, output_tokens=10, cost=Decimal('0.0010')),
+        )
+
+    def summarize_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('reduced summary')],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=200, output_tokens=30, cost=Decimal('0.0050')),
+        )
+
+    transcript = Transcript()
+    plugin_host = decision_host(
+        'compaction',
+        decision_model=NAME,
+        judge=FunctionModel(judge_respond),
+        conversation=transcript,
+        threshold=0.5,
+        protected_tokens=1,
+        context_window=1000,
+    )
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    await compact_now(
+        compaction.chain,
+        tool_rounds(4, 400),
+        model=FunctionModel(summarize_respond),
+        conversation_id=transcript.conversation_id,
+    )
+    assert judge_calls >= 1
+    assert [entry.source for entry in transcript.auxiliary_usage] == ['compaction']
+    recorded = transcript.auxiliary_usage[0].usage
+    assert recorded.requests == judge_calls + 1
+    assert recorded.input_tokens == judge_calls * 80 + 200
+    assert recorded.output_tokens == judge_calls * 10 + 30
+    assert recorded.cost == Decimal('0.0010') * judge_calls + Decimal('0.0050')

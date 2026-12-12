@@ -1,14 +1,18 @@
-"""`CompactOnRequest`: the model asks for a compaction, and it runs before the next request."""
+"""`CompactOnRequest`: the model asks for a compaction, and the agent's handlers compact before the next request."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+import warnings
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -18,43 +22,35 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai_harness.compaction import (
-    CompactOnRequest,
-    SlidingWindowCompaction,
-    TieredCompaction,
-    estimate_token_count,
-)
+from pydantic_ai_harness.compaction import CompactOnRequest, SlidingWindowCompaction, SummarizingCompaction
 from tests.conftest import try_import
-from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+
+from .._recording_durability import FunctionToolsetRejectingDurability, RecordingDurability
 
 with try_import() as logfire_import_successful:
     from logfire.testing import CaptureLogfire
 
 
 @dataclass
-class Tail:
-    """A strategy keeping the last two messages, recording each call's focus."""
+class Tail(AbstractCapability[None]):
+    """A handler keeping the last two messages after a note, recording each request's reason and focus."""
 
-    calls: list[str | None] = field(default_factory=list[str | None])
+    calls: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
 
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-        self.calls.append(None)
-        return messages[-2:]
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        self.calls.append((request.reason, request.focus))
+        part = CompactionPart(content='Earlier messages were left out.')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='tail', kept_from=1
+        )
 
 
 @dataclass
-class FocusedTail:
-    """`Tail`, steerable with `with_focus`."""
+class Decline(AbstractCapability[None]):
+    """A handler that compacts nothing."""
 
-    calls: list[str | None] = field(default_factory=list[str | None])
-    focus: str | None = None
-
-    def with_focus(self, focus: str) -> FocusedTail:
-        return replace(self, focus=focus)
-
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-        self.calls.append(self.focus)
-        return messages[-2:]
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        return None
 
 
 @dataclass
@@ -107,8 +103,8 @@ SCHEDULED = 'Compaction scheduled: older history will be compacted before your n
 
 
 class TestCompactOnRequest:
-    async def test_compacts_before_the_next_request_with_focus(self) -> None:
-        strategy = FocusedTail()
+    async def test_requests_compaction_before_the_next_request_with_focus(self) -> None:
+        handler = Tail()
         script = Script(
             [
                 ModelResponse(parts=[_compact(focus='the plan'), ToolCallPart('look', {}, tool_call_id='l1')]),
@@ -116,46 +112,49 @@ class TestCompactOnRequest:
             ]
         )
 
-        result = await _agent(script, CompactOnRequest(strategy)).run('continue', message_history=_history())
+        result = await _agent(script, handler, CompactOnRequest()).run('continue', message_history=_history())
 
         assert script.tools == ['look', 'compact_context']
-        assert strategy.calls == ['the plan']
+        assert handler.calls == [('model_requested', 'the plan')]
         # Compaction ran before the second request, not inside the tool call: the first request
-        # saw the whole history, the second only the call and its return, still paired.
+        # saw the whole history, the second the note, then the call and its return, still paired.
         assert len(script.seen[0]) == 3
-        response, returns = script.seen[1]
+        note, response, returns = script.seen[1]
+        assert isinstance(note, ModelRequest) and isinstance(note.parts[0], CompactionPart)
         assert isinstance(response, ModelResponse)
         assert [part.tool_call_id for part in response.parts if isinstance(part, ToolCallPart)] == ['c1', 'l1']
         assert isinstance(returns, ModelRequest)
         assert {part.tool_call_id for part in returns.parts if isinstance(part, ToolReturnPart)} == {'c1', 'l1'}
         assert _returns(result.all_messages()) == [SCHEDULED]
-
-    async def test_focus_is_ignored_by_a_strategy_that_cannot_honour_it(self) -> None:
-        strategy = Tail()
-        script = Script([ModelResponse(parts=[_compact(focus='the plan')]), ModelResponse(parts=[TextPart('done')])])
-
-        # Above `min_tokens`, the request is accepted.
-        await _agent(script, CompactOnRequest(strategy, min_tokens=1)).run('continue', message_history=_history())
-
-        assert strategy.calls == [None]
-        assert len(script.seen[1]) == 2
+        assert [(record.reason, record.handler) for record in result.compactions] == [('model_requested', 'tail')]
 
     async def test_below_min_tokens_is_refused_with_the_reason(self) -> None:
-        strategy = Tail()
+        handler = Tail()
         script = Script([ModelResponse(parts=[_compact()]), ModelResponse(parts=[TextPart('done')])])
 
-        result = await _agent(script, CompactOnRequest(strategy, min_tokens=10_000)).run(
+        result = await _agent(script, handler, CompactOnRequest(min_tokens=10_000)).run(
             'continue', message_history=_history()
         )
 
-        assert strategy.calls == []
+        assert handler.calls == []
         assert len(script.seen[1]) == 5
         [refusal] = _returns(result.all_messages())
         assert refusal.startswith('Not compacted: the history is about ')
         assert refusal.endswith(' tokens, below the minimum of 10000, so compacting would save little.')
 
+    async def test_at_min_tokens_compaction_is_requested(self) -> None:
+        handler = Tail()
+        script = Script([ModelResponse(parts=[_compact()]), ModelResponse(parts=[TextPart('done')])])
+
+        result = await _agent(script, handler, CompactOnRequest(min_tokens=10)).run(
+            'continue', message_history=_history()
+        )
+
+        assert handler.calls == [('model_requested', None)]
+        assert _returns(result.all_messages()) == [SCHEDULED]
+
     async def test_requests_past_max_per_run_are_refused(self) -> None:
-        strategy = Tail()
+        handler = Tail()
         script = Script(
             [
                 ModelResponse(parts=[_compact('c1')]),
@@ -163,11 +162,11 @@ class TestCompactOnRequest:
                 ModelResponse(parts=[TextPart('done')]),
             ]
         )
-        agent = _agent(script, CompactOnRequest(strategy, max_per_run=1))
+        agent = _agent(script, handler, CompactOnRequest(max_per_run=1))
 
         result = await agent.run('continue', message_history=_history())
 
-        assert strategy.calls == [None]
+        assert len(handler.calls) == 1
         assert _returns(result.all_messages())[-1] == (
             'Not compacted: the limit of 1 compaction requests for this run has been reached.'
         )
@@ -175,25 +174,15 @@ class TestCompactOnRequest:
         # The count is per run.
         script.responses += [ModelResponse(parts=[_compact('c3')]), ModelResponse(parts=[TextPart('done')])]
         await agent.run('again')
-        assert strategy.calls == [None, None]
+        assert len(handler.calls) == 2
 
-    async def test_a_second_call_in_one_response_is_refused(self) -> None:
-        strategy = Tail()
-        script = Script(
-            [ModelResponse(parts=[_compact('c1'), _compact('c2')]), ModelResponse(parts=[TextPart('done')])]
-        )
-
-        result = await _agent(script, CompactOnRequest(strategy)).run('continue', message_history=_history())
-
-        assert strategy.calls == [None]
-        assert sorted(_returns(result.all_messages())) == [
-            SCHEDULED,
-            'Not compacted again: a compaction is already scheduled before your next turn.',
-        ]
-
-    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-    async def test_stands_down_when_automatic_compaction_already_ran(self) -> None:
-        strategy = Tail()
+    @pytest.mark.parametrize(
+        'compactors',
+        [pytest.param([Decline()], id='declined'), pytest.param([], id='nothing_compacts')],
+    )
+    async def test_a_request_that_compacted_nothing_does_not_count_against_max_per_run(
+        self, compactors: list[AbstractCapability[None]]
+    ) -> None:
         script = Script(
             [
                 ModelResponse(parts=[_compact('c1')]),
@@ -201,39 +190,169 @@ class TestCompactOnRequest:
                 ModelResponse(parts=[TextPart('done')]),
             ]
         )
-        automatic = TieredCompaction(tiers=[SlidingWindowCompaction(max_messages=1, keep_messages=2)], target_tokens=1)
+        agent = _agent(script, *compactors, CompactOnRequest(max_per_run=1))
 
-        # Listed first, it still runs after `TieredCompaction`, and sees that one compacted already.
-        result = await _agent(script, CompactOnRequest(strategy, max_per_run=1), automatic).run(
+        with warnings.catch_warnings():
+            # With nothing that compacts, core drops the request with a warning.
+            warnings.simplefilter('ignore', UserWarning)
+            result = await agent.run('continue', message_history=_history())
+
+        assert result.compactions == []
+        assert _returns(result.all_messages()) == [SCHEDULED, SCHEDULED]
+
+    async def test_a_request_whose_summary_was_paid_for_and_discarded_counts_against_max_per_run(self) -> None:
+        """A summary that isn't smaller is discarded, but the summary request was billed, so the request counts."""
+        summaries: list[list[ModelMessage]] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            summaries.append(messages)
+            return ModelResponse(parts=[TextPart('an oversized summary ' * 2_000)])
+
+        script = Script(
+            [
+                ModelResponse(parts=[_compact('c1')]),
+                ModelResponse(parts=[_compact('c2')]),
+                ModelResponse(parts=[TextPart('done')]),
+            ]
+        )
+        agent = _agent(
+            script,
+            SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1),
+            CompactOnRequest(max_per_run=1),
+        )
+
+        result = await agent.run('continue', message_history=_history())
+
+        assert result.compactions == []
+        assert len(summaries) == 1
+        assert _returns(result.all_messages()) == [
+            SCHEDULED,
+            'Not compacted: the limit of 1 compaction requests for this run has been reached.',
+        ]
+
+    async def test_a_second_call_while_one_is_pending_counts_against_max_per_run(self) -> None:
+        """A request waiting for the next model request counts, so a second call in its response is refused."""
+        handler = Tail()
+        script = Script(
+            [ModelResponse(parts=[_compact('c1'), _compact('c2')]), ModelResponse(parts=[TextPart('done')])]
+        )
+
+        result = await _agent(script, handler, CompactOnRequest(max_per_run=1)).run(
             'continue', message_history=_history()
         )
 
-        assert strategy.calls == []
-        # A dropped request does not use up `max_per_run`.
-        assert _returns(result.all_messages())[-1] == SCHEDULED
+        assert len(handler.calls) == 1
+        assert _returns(result.all_messages()) == [
+            SCHEDULED,
+            'Not compacted: the limit of 1 compaction requests for this run has been reached.',
+        ]
+
+    async def test_runs_under_a_durable_engine_that_refuses_runtime_function_toolsets(self) -> None:
+        """Each run's copy contributes the toolset the engine registered, and still counts its own requests."""
+        handler = Tail()
+        script = Script(
+            [
+                ModelResponse(parts=[_compact('c1')]),
+                ModelResponse(parts=[_compact('c2')]),
+                ModelResponse(parts=[TextPart('done')]),
+                ModelResponse(parts=[_compact('c3')]),
+                ModelResponse(parts=[TextPart('done')]),
+            ]
+        )
+        agent = Agent(
+            script.model(),
+            name='durable',
+            deps_type=type(None),
+            capabilities=[handler, CompactOnRequest(max_per_run=1), FunctionToolsetRejectingDurability()],
+        )
+
+        first = await agent.run('continue', message_history=_history())
+        await agent.run('again')
+
+        assert len(handler.calls) == 2
+        assert _returns(first.all_messages())[-1] == (
+            'Not compacted: the limit of 1 compaction requests for this run has been reached.'
+        )
+
+    async def test_two_calls_in_one_response_compact_once_with_both_focuses(self) -> None:
+        handler = Tail()
+        script = Script(
+            [
+                ModelResponse(parts=[_compact('c1', focus='the plan'), _compact('c2', focus='the paths')]),
+                ModelResponse(parts=[TextPart('done')]),
+            ]
+        )
+
+        result = await _agent(script, handler, CompactOnRequest()).run('continue', message_history=_history())
+
+        assert handler.calls == [('model_requested', 'the plan\n\nthe paths')]
+        assert _returns(result.all_messages()) == [SCHEDULED, SCHEDULED]
+
+    async def test_compacts_with_the_agents_summarizer_under_durable_execution(self) -> None:
+        """The model's request is compacted by the run's own compaction step: the summary is its durable operation."""
+        summarized: list[str] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            request = messages[-1]
+            assert isinstance(request, ModelRequest)
+            summarized.append(str(request.parts[-1]))
+            return ModelResponse(parts=[TextPart('the summary')])
+
+        script = Script([ModelResponse(parts=[_compact(focus='the plan')]), ModelResponse(parts=[TextPart('done')])])
+        agent = Agent(
+            script.model(),
+            name='requested',
+            capabilities=[
+                SummarizingCompaction(FunctionModel(summarize), keep_messages=2),
+                CompactOnRequest(),
+                RecordingDurability(),
+            ],
+        )
+
+        result = await agent.run('continue', message_history=_history())
+
+        assert len(summarized) == 1
+        assert 'Give particular weight to: the plan' in summarized[0]
+        assert [record.handler for record in result.compactions] == ['summarizing']
+        durability = RecordingDurability.from_agent(agent)
+        assert durability is not None
+        assert [name for name, _ in durability.calls] == snapshot(
+            [
+                'requested__model.request',
+                'requested__capability__summarizing_compaction.summarize',
+                'requested__model.request',
+            ]
+        )
+
+    def test_rejects_a_strategy(self) -> None:
+        with pytest.raises(TypeError, match='`CompactOnRequest` no longer takes a `strategy`'):
+            CompactOnRequest(SlidingWindowCompaction())  # pyright: ignore[reportCallIssue]
+        with pytest.raises(TypeError, match='`CompactOnRequest` no longer takes a `strategy`'):
+            CompactOnRequest(strategy=SlidingWindowCompaction())  # pyright: ignore[reportCallIssue]
+
+    def test_another_positional_argument_is_not_taken_for_a_strategy(self) -> None:
+        with pytest.raises(TypeError, match='positional argument') as raised:
+            CompactOnRequest(30_000)  # pyright: ignore[reportCallIssue]
+        assert 'strategy' not in str(raised.value)
 
     def test_rejects_non_positive_guards(self) -> None:
         with pytest.raises(ValueError, match='min_tokens must be positive'):
-            CompactOnRequest(Tail(), min_tokens=0)
+            CompactOnRequest(min_tokens=0)
         with pytest.raises(ValueError, match='max_per_run must be positive'):
-            CompactOnRequest(Tail(), max_per_run=0)
+            CompactOnRequest(max_per_run=0)
 
 
 @pytest.mark.skipif(not logfire_import_successful(), reason='logfire not installed')
-async def test_span_marks_the_compaction_model_requested(capfire: CaptureLogfire) -> None:
+async def test_span_records_the_model_requested_reason(capfire: CaptureLogfire) -> None:
     script = Script([ModelResponse(parts=[_compact()]), ModelResponse(parts=[TextPart('done')])])
-    agent = _agent(script, CompactOnRequest(Tail(), tokenizer=len))
+    agent = _agent(script, SlidingWindowCompaction(keep_messages=2), CompactOnRequest())
     agent.instrument = InstrumentationSettings()
 
     await agent.run('continue', message_history=_history())
-    before = [*script.seen[0], *script.seen[1]]
 
     [span] = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'compact_messages']
     attributes = span['attributes']
-    assert attributes['compaction.strategy'] == 'Tail'
-    assert attributes['compaction.model_requested'] is True
+    assert attributes['compaction.strategy'] == 'sliding_window'
+    assert attributes['compaction.handler'] == 'sliding_window'
+    assert attributes['compaction.reason'] == 'model_requested'
     assert attributes['compaction.messages_before'] == 5
-    assert attributes['compaction.messages_after'] == 2
-    # Measured with the configured tokenizer, not the characters-per-token heuristic.
-    assert attributes['compaction.tokens_before'] == estimate_token_count(before, len)
-    assert estimate_token_count(before, len) != estimate_token_count(before)

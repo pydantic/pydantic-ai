@@ -5,10 +5,10 @@ description: "Run a Pydantic AI agent inside Zed and other editors over the Agen
 
 # ACP (Agent Client Protocol)
 
-Editors like [Zed](https://zed.dev/docs/ai/external-agents) speak ACP: a stdio JSON-RPC protocol that lets a TUI or editor drive an external coding agent -- streaming its text, rendering its file edits as diffs, and prompting the user to approve sensitive tool calls. Reach for this capability when you want a Pydantic AI `Agent` to run as an agent inside one of those editors, without implementing the ACP server side yourself.
+Serve any Pydantic AI `Agent` to editors and terminal UIs like [Zed](https://zed.dev/docs/ai/external-agents) over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP), a stdio JSON-RPC protocol for external coding agents.
 
 !!! warning "Experimental"
-    Unlike the graduated capabilities in these docs, ACP itself may still be **removed**, not just changed -- it lives under `pydantic_ai_harness.experimental` and may change or be removed in any release, without a deprecation period. Import it from the experimental path -- there is no top-level export:
+    Unlike the graduated capabilities in these docs, ACP itself may still be **removed**, not just changed. It lives under `pydantic_ai_harness.experimental` and may change or be removed in any release without a deprecation period. Import it from the experimental path (there is no top-level export):
 
     ```python
     from pydantic_ai_harness.experimental.acp import run_acp_stdio_sync
@@ -24,31 +24,28 @@ Editors like [Zed](https://zed.dev/docs/ai/external-agents) speak ACP: a stdio J
     ```
 
 ```mermaid
-sequenceDiagram
+flowchart TB
     accTitle: ACP: serve an agent to Zed and other editors
-    accDescr: The Editor launches the script and sends run_acp_stdio session/new with cwd, and session_config roots the tools at cwd. On session/prompt from the Editor, run_acp_stdio calls agent.run, and the Agent's text and tool calls go back to the Editor as session/update. For a pending tool call, run_acp_stdio sends session/request_permission and the Editor answers allow or reject.
-    participant editor as Editor
-    participant acp as run_acp_stdio
-    participant agent as Agent
-    editor->>acp: launches the script
-    editor->>acp: session/new, with cwd
-    Note over acp: session_config roots the tools at cwd
-    editor->>acp: session/prompt
-    acp->>agent: agent.run
-    agent-->>acp: text, tool calls
-    acp-->>editor: session/update
-    agent-->>acp: pending tool call
-    acp->>editor: session/request_permission
-    editor-->>acp: allow or reject
+    accDescr: The editor launches your script as a subprocess and sends session/new with cwd and session/prompt to run_acp_stdio, where session_config roots tools at cwd. run_acp_stdio runs the Agent and streams text and tool calls back to the editor as session/update. When a tool call requires approval, run_acp_stdio sends session/request_permission to the editor. Allowing the call resumes the run; rejecting it blocks the tool call.
+    editor["Editor (Zed, TUI)<br/>launches subprocess"]:::external
+    acp["run_acp_stdio()<br/>session_config roots tools at cwd"]:::capability
+    agent(["Agent<br/>agent.run()"])
+    blocked["tool call rejected"]:::blocked
+
+    editor -->|"session/new (cwd),<br/>session/prompt"| acp
+    acp -->|"runs turn,<br/>resumes on allow"| agent
+    agent -->|"text, tool calls,<br/>pending approval"| acp
+    acp -->|"session/update,<br/>session/request_permission"| editor
+    acp -.-x|"reject"| blocked
+
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
-## The problem
+## What the adapter handles
 
-To plug a Pydantic AI agent into an ACP editor you would otherwise have to implement the ACP server side by hand -- chunking streamed text under the wire limit, rendering tool calls as diffs, mapping the protocol's permission requests onto the agent's tools, and managing per-workspace sessions.
-
-## The solution
-
-`run_acp_stdio` serves any Pydantic AI `Agent` as an ACP agent over stdin/stdout. The editor launches your script as a subprocess and talks to it; the adapter translates between ACP and the agent's run loop:
+`run_acp_stdio` serves any Pydantic AI `Agent` over stdin/stdout so you do not have to implement the ACP server side yourself. The editor launches your script as a subprocess, and the adapter translates between ACP and the agent's run loop:
 
 | ACP needs | The adapter provides |
 |---|---|
@@ -64,7 +61,7 @@ To plug a Pydantic AI agent into an ACP editor you would otherwise have to imple
 pip/uv-add "pydantic-ai-harness[acp]"
 ```
 
-This pulls in the [`agent-client-protocol`](https://pypi.org/project/agent-client-protocol/) SDK. The rest of the harness does not depend on it -- only `pydantic_ai_harness.experimental.acp` does.
+This pulls in the [`agent-client-protocol`](https://pypi.org/project/agent-client-protocol/) SDK. Only `pydantic_ai_harness.experimental.acp` depends on it; the rest of the harness does not.
 
 ## Quick start
 
@@ -84,7 +81,7 @@ if __name__ == '__main__':
     run_acp_stdio_sync(build_agent())
 ```
 
-`run_acp_stdio_sync` blocks for the lifetime of the connection -- it is the `main()` of an agent the editor launches. Inside an existing event loop, use the async `run_acp_stdio` instead.
+`run_acp_stdio_sync` blocks for the lifetime of the connection, serving as the `main()` of an editor-launched agent. Inside an existing event loop, use the async `run_acp_stdio` instead.
 
 ## Connecting from an editor
 
@@ -103,7 +100,7 @@ ACP clients launch the agent as a subprocess. In Zed, register it as an [externa
 }
 ```
 
-Any ACP-compatible client works the same way -- point it at `python my_acp_agent.py`.
+Any ACP-compatible client works the same way: point it at `python my_acp_agent.py`.
 
 To use a ready-made coding agent instead of writing one, [Pax](pax.md) serves its own over this adapter with `pax acp`, or `uvx pydantic-ai-pax acp` without installing it. See [Serving it over ACP](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#serving-it-over-acp) in the Pax reference.
 
@@ -139,7 +136,7 @@ Use `capabilities` for session behavior so hooks, instructions, ordering constra
 
 ## Editor-native filesystem and shell (optional)
 
-The local [`FileSystem`](filesystem.md) and [`Shell`](shell.md) above operate on the session's workspace -- with `LocalWorkspaceBackend`, the agent machine's own disk and subprocesses. An editor's source of truth is different: unsaved buffers, its own idea of the workspace layout, and -- for a remote or containerized editor -- the machine the code actually lives on. When the client advertises support, `acp_filesystem` and `acp_terminal` give the agent `read_file`/`write_file`/`run_command` tools that route through the client, so it acts where the user is:
+The local [`FileSystem`](filesystem.md) and [`Shell`](shell.md) above operate on the session's workspace (with `LocalWorkspaceBackend`, the agent machine's own disk and subprocesses). An editor's source of truth is different: unsaved buffers, its own view of the workspace layout, and (for a remote or containerized editor) the machine where the code lives. When the client advertises support, `acp_filesystem` and `acp_terminal` give the agent `read_file`/`write_file`/`run_command` tools that route through the client, so it acts where the user is:
 
 ```python
 from pydantic_ai.workspaces import LocalWorkspaceBackend
@@ -176,7 +173,7 @@ The lifecycle the client sees is `pending` (awaiting approval) -> `in_progress` 
 
 ## Rich tool rendering
 
-By default the adapter recognizes the harness `FileSystem` and `Shell` tool calls by name and annotates them with an ACP `kind` (`read`/`edit`/`search`/`execute`), the file `locations` they touch, and an inline diff for edits -- so the editor renders click-to-file links and diff views instead of opaque JSON. Pass `tool_presenter` to add rendering for your own tools (optionally with `chain_presenters` ahead of the default `default_coding_presenter`), or `lambda _call: None` to disable it.
+By default the adapter recognizes the harness `FileSystem` and `Shell` tool calls by name and annotates them with a descriptive `title` (such as the command text for shell calls, `Read <path>`, `Edit <path>`, or `Search '<pattern>'`), an ACP `kind` (`read`/`edit`/`search`/`execute`), the file `locations` they touch, and an inline diff for edits, so the editor renders readable labels, click-to-file links, and diff views instead of bare tool names and opaque JSON. Tool completions include bounded text `content` alongside `raw_output` without overwriting start-time diffs. When the client advertises `_meta.terminal_output`, `execute` tool calls register a display-only terminal (`terminal_info`), stream live `Shell` output (`CommandOutputEvent`) via `terminal_output`, and close with `terminal_exit`. Pass `tool_presenter` to add rendering for your own tools (optionally with `chain_presenters` ahead of the default `default_coding_presenter`), or `lambda _call: None` to disable it.
 
 ## MCP servers
 
@@ -205,7 +202,7 @@ run_acp_stdio_sync(agent, prompt_capabilities=schema.PromptCapabilities(image=Tr
 
 ## Session persistence
 
-Pass a `session_store` to let a client reopen a past conversation with `session/load`. Each committed turn is persisted as two parts -- the model's message history and the client-visible transcript -- and reopening restores the history into the agent and replays the transcript to the client, so its UI is rebuilt as the user last saw it. Without a store, `session/load` is advertised as unsupported.
+Pass a `session_store` to let a client reopen a past conversation with `session/load`. Each committed turn is persisted as two parts (the model's message history and the client-visible transcript). Reopening restores the history into the agent and replays the transcript to the client so its UI is rebuilt as the user last saw it. Without a store, `session/load` is advertised as unsupported.
 
 ```python
 from pydantic_ai_harness.experimental.acp import InMemorySessionStore
@@ -213,11 +210,11 @@ from pydantic_ai_harness.experimental.acp import InMemorySessionStore
 run_acp_stdio_sync(agent, session_store=InMemorySessionStore())
 ```
 
-`InMemorySessionStore` keeps sessions for the lifetime of the process. Implement the `SessionStore` protocol (`save`/`load` a `StoredSession`) over a file or database to make them survive a restart -- the stored values are Pydantic models, so they serialize with Pydantic. Session persistence is for *reopening a conversation*; it is orthogonal to per-run durability. To also make individual turns resumable after an interruption, add [Step Persistence](step-persistence.md) -- each ACP turn is one agent run, so the two compose with no glue.
+`InMemorySessionStore` keeps sessions for the lifetime of the process. Implement the `SessionStore` protocol (`save`/`load` a `StoredSession`) over a file or database to make them survive a restart; the stored values are Pydantic models, so they serialize directly with Pydantic. Session persistence is for *reopening a conversation*; it is orthogonal to per-run durability. To also make individual turns resumable after an interruption, add [Step Persistence](step-persistence.md): each ACP turn is one agent run, so the two compose without extra glue.
 
 ## Model selection
 
-Pass `models` to advertise a stable ACP session config option named `model` (using Pydantic AI [model names](../models/overview.md)). The first is each session's default. A selection is applied as a per-run override -- the shared agent is never mutated -- and is persisted with the session when a `session_store` is set.
+Pass `models` to advertise a stable ACP session config option named `model` (using Pydantic AI [model names](../models/overview.md)). The first is each session's default. A selection is applied as a per-run override without mutating the shared agent, and is persisted with the session when a `session_store` is set.
 
 ```python
 run_acp_stdio_sync(agent, models=['{{ anthropic:medium }}', '{{ anthropic:large }}', '{{ openai:medium }}'])
@@ -229,15 +226,19 @@ A model id is any string a Pydantic AI model accepts, so models not listed in `K
 
 - **Cancellation.** `session/cancel` and `session/close` cancel the in-flight turn; close waits for it to unwind before returning. Cooperative async tools stop promptly. A synchronous tool already running in a worker thread cannot be force-stopped, so prefer async tools for cancellation-sensitive work.
 - **Usage limits.** ACP turns have no request limit by default. Pass `usage_limits=UsageLimits(...)` to bound model requests, tokens, tool calls, or cost. Reaching a configured limit ends the turn with `max_tokens` for a token limit, or `max_turn_requests` for a request, tool-call, or cost limit. The messages exchanged before the limit are committed, so the next turn sees which tools already ran, except tool calls the limit stopped before they ran. The response for that turn reports the usage of every model response received before the limit.
-- **Approval detection.** Tools that require approval are recognized when they live in a `FunctionToolset` (which the harness `FileSystem`/`Shell` and `@agent.tool` all use). A tool whose approval requirement is decided dynamically per call (by raising `ApprovalRequired` from its body) starts as `in_progress`, and any side effects it ran before raising have already happened -- use an `ApprovalRequiredToolset` for actions that must not partially execute before approval. A tool added only per run (via a capability's `for_run()`, or the callable arm of an `AgentToolset`) is not recognized up front, but the run reports exactly which calls paused for approval, and the adapter corrects their announced status to `pending` before asking the client.
+- **Approval detection.** Tools that require approval are recognized when they live in a `FunctionToolset` (which the harness `FileSystem`/`Shell` and `@agent.tool` all use). A tool whose approval requirement is decided dynamically per call (by raising `ApprovalRequired` from its body) starts as `in_progress`, and any side effects it ran before raising have already happened; use an `ApprovalRequiredToolset` for actions that must not partially execute before approval. A tool added only per run (via a capability's `for_run()`, or the callable arm of an `AgentToolset`) is not recognized up front, but the run reports exactly which calls paused for approval, and the adapter corrects their announced status to `pending` before asking the client.
 - **Overwrite diffs.** `write_file` renders an overwrite as if creating a new file, so the diff understates what it replaced.
 - **Live terminal panes.** `acp_terminal` returns a command's captured output; it does not embed a live terminal pane in the tool call.
 - **Images.** Prompt image blocks are off by default and must be enabled via `prompt_capabilities` with a model that accepts them.
 - **Slash commands.** The adapter does not yet advertise any commands, so no slash commands appear in the client.
 
+## Telemetry
+
+The adapter emits no spans of its own. It runs the agent through its normal run, so core's agent run, model request, and tool spans cover each prompt turn, and it translates the run's stream events into ACP session updates for the client. A session store failure is logged as an error through `logging` and does not fail the turn; a cancellation that lands during the save is logged as a warning and the prompt answers `cancelled`.
+
 ## API
 
-```python {test="skip"}
+```python {test="skip - signature listing, not a complete call"}
 run_acp_stdio(            # async; serve until the client disconnects
     agent,
     *,
@@ -266,7 +267,7 @@ Source: [`pydantic_ai_harness/experimental/acp/`](https://github.com/pydantic/py
 
 ## Further reading
 
-- [Agent Client Protocol](https://agentclientprotocol.com) -- protocol specification
-- [Zed external agents](https://zed.dev/docs/ai/external-agents) -- editor-side configuration
+- [Agent Client Protocol](https://agentclientprotocol.com): protocol specification
+- [Zed external agents](https://zed.dev/docs/ai/external-agents): editor-side configuration
 - [Human-in-the-loop tool approval](../deferred-tools.md#human-in-the-loop-tool-approval) (Pydantic AI)
 - [Pydantic AI capabilities](../capabilities/overview.md)

@@ -41,10 +41,10 @@ There are three ways to run a Pydantic AI agent based on AG-UI run input with st
 2. The [`AGUIAdapter.dispatch_request()`][pydantic_ai.ui.ag_ui.AGUIAdapter.dispatch_request] class method takes an agent and a Starlette request (e.g. from FastAPI) coming from an AG-UI frontend, and returns a streaming Starlette response of AG-UI events that you can return directly from your endpoint. It also takes optional [`Agent.iter()`][pydantic_ai.agent.Agent.iter] arguments including `deps`, that you can vary for each request (e.g. based on the authenticated user). This is a convenience method that combines [`AGUIAdapter.from_request()`][pydantic_ai.ui.ag_ui.AGUIAdapter.from_request], [`AGUIAdapter.run_stream()`][pydantic_ai.ui.ag_ui.AGUIAdapter.run_stream], and [`AGUIAdapter.streaming_response()`][pydantic_ai.ui.ag_ui.AGUIAdapter.streaming_response].
 3. Build a stand-alone [`Starlette`](https://starlette.dev/applications/) app with a single `/` route that calls [`AGUIAdapter.dispatch_request()`][pydantic_ai.ui.ag_ui.AGUIAdapter.dispatch_request]. The same Starlette app can be [mounted](https://fastapi.tiangolo.com/advanced/sub-applications/) at a path in an existing FastAPI app.
 
-When a run ends in [first-party cancellation](../agent.md#cancelling-a-run) — `ctx.cancel()`, `AgentRun.cancel()`, a [`CancellationToken`][pydantic_ai.CancellationToken] your server wires to a cancel endpoint, or a [`timeout=`](../timeouts.md#bounding-a-whole-run) running out — the adapter closes any open text or tool events and emits `RUN_FINISHED`, marked `cancelled` for clients that support it (see [Protocol version compatibility](#protocol-version-compatibility)). Cancellation is never reported as `RUN_ERROR`. Pass an `on_cancel` callback (see the `run_stream()` example below) to persist the resumable message history from [`RunCancelled.all_messages()`][pydantic_ai.exceptions.RunCancelled.all_messages].
+When a run ends in [first-party cancellation](../agent.md#cancelling-a-run) — `ctx.cancel()`, `AgentRun.cancel()`, a [`CancellationToken`][pydantic_ai.CancellationToken] your server wires to a cancel endpoint, or a [`timeout=`](../timeouts.md#bounding-a-whole-run) running out — the adapter closes any open text or tool events and emits `RUN_FINISHED`, marked `cancelled` for clients that support it (see [Protocol version compatibility](#protocol-version-compatibility)). Cancellation is never reported as `RUN_ERROR`, unless the `on_cancel` callback raises: the stream then ends with `RUN_ERROR` in place of `RUN_FINISHED`, as it does when `on_complete` raises (see [Usage with Starlette/FastAPI](./overview.md#usage-with-starlettefastapi)). Nor does `RUN_FINISHED` follow a `RUN_ERROR` event that `on_complete` or `on_cancel` yields. Pass an `on_cancel` callback (see the `run_stream()` example below) to persist the resumable message history from [`RunCancelled.all_messages()`][pydantic_ai.exceptions.RunCancelled.all_messages].
 
 !!! note "Client disconnects are external cancellation"
-    A client that disconnects (or aborts its request) is seen by the server as an external `asyncio.CancelledError` rather than a first-party cancellation (see [the two kinds of cancellation](../agent.md#cancelling-a-run)), so that `RUN_FINISHED` and `on_cancel` do not fire on a disconnect. To observe a stop gesture this way, keep the stream connected and cancel the run first-party via a [`CancellationToken`][pydantic_ai.CancellationToken] triggered from a separate cancel endpoint.
+    A client that disconnects (or aborts its request) is seen by the server as an external `asyncio.CancelledError` rather than a first-party cancellation (see [the two kinds of cancellation](../agent.md#cancelling-a-run)), so that `RUN_FINISHED` and `on_cancel` do not fire on a disconnect. To observe a stop gesture this way, keep the stream connected and cancel the run first-party via a [`CancellationToken`][pydantic_ai.CancellationToken] triggered from a separate cancel endpoint. To have `on_cancel` fire on a disconnect itself, as a server that stores partial turns needs, [detach the run from the request](./overview.md#handling-a-client-disconnect).
 
 ### Handle run input and output directly
 
@@ -110,24 +110,41 @@ This will expose the agent as an AG-UI server, and your frontend can start sendi
 This example uses [`AGUIAdapter.dispatch_request()`][pydantic_ai.ui.ag_ui.AGUIAdapter.dispatch_request] to directly handle a FastAPI request and return a response. Something analogous to this will work with any Starlette-based web framework.
 
 ```py {title="handle_ag_ui_request.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
 from pydantic_ai import Agent
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.ui.ag_ui import AGUIAdapter
 
 agent = Agent('{{ openai:medium }}', instructions='Be fun!')
 
 app = FastAPI()
 
+store = InMemoryConversationStore()  # (1)!
+
+
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
+
 
 @app.post('/')
 async def run_agent(request: Request) -> Response:
-    return await AGUIAdapter.dispatch_request(request, agent=agent) # (1)
+    user_id = authenticated_user_id(request)  # (2)!
+    return await AGUIAdapter.dispatch_request(
+        request,
+        agent=agent,
+        conversation_store=store,  # (3)!
+        conversation_scope=user_id,
+    )  # (4)!
 ```
 
-1. This method essentially does the same as the previous example, but it's more convenient to use when you're already using a Starlette/FastAPI app.
+1. Use a database-backed store in production; see [Persistence](../persistence.md).
+2. The signed-in user's stable ID from your own authentication, never an ID the client sends: the scope is what keeps one user from reading or appending to another's conversation.
+3. The default `request_limit` of 50 counts model requests across the whole conversation, not each turn, and a failed run isn't saved, so a conversation that reaches it can't continue. Pass `usage_limits` sized for a whole chat; see [Usage limits](./overview.md#saving-to-a-conversation-store). Whether the default should cap a whole stored conversation is an open question: [#16915](https://github.com/pydantic/pydantic-ai/issues/16915).
+4. This method essentially does the same as the previous example, but it's more convenient to use when you're already using a Starlette/FastAPI app, and the `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which we recommend over letting the frontend hold it.
 
 Since `app` is an ASGI application, it can be used with any ASGI server:
 
@@ -336,9 +353,9 @@ The mapping the adapter applies (matching the AG-UI Python SDK field names):
 | `payload.editedArgs`    | [`ToolApproved.override_args`][pydantic_ai.tools.ToolApproved.override_args] (fully replaces the proposed args) |
 | `payload.approved=False`| [`ToolDenied`][pydantic_ai.tools.ToolDenied] with `message=payload.reason`                                      |
 | `status="cancelled"`    | [`ToolDenied`][pydantic_ai.tools.ToolDenied] with `message="Cancelled by user."` regardless of payload          |
-| A payload that fails validation, or an `interruptId` that maps to no call the agent proposed | A `RUN_ERROR` event that ends the run — see below                         |
+| A payload that fails validation, an `interruptId` repeated with different answers, or an `interruptId` that maps to no call the agent proposed | A `RUN_ERROR` event that ends the run — see below |
 
-A payload that doesn't validate against the advertised `Interrupt.response_schema` is a protocol error, not an outcome the user chose, so the run ends with a `RUN_ERROR` event naming the offending interrupt. This is the spec's prescribed outcome once an agent validates against `responseSchema` ("Agents should handle missing or invalid resume payloads via `RunError`, not silent failures"), and it means a client-side serialization bug — a double-encoded `editedArgs`, a stringly-typed `approved` — is reported rather than looking to the user like the tool was denied. `approved` is required, so a payload that omits it is invalid too: send `approved: false` explicitly to deny, and to have your `reason` reach the model. One invalid entry fails the whole run, so no sibling approval in the same `resume[]` is applied. An `interruptId` without the `int-` prefix the adapter assigned can't be mapped back to a tool call id at all, so it ends the run the same way. A prefixed id that matches no tool call the agent proposed ends the run the same way, since the agent rejects a result for a call it never made. With [`manage_message_history='server'`](overview.md#keeping-the-history-on-the-server), which is recommended for approval-gated tools, the adapter checks this itself against the stored history before the run starts: every entry has to answer a tool call that history is waiting on, so an entry for a call that isn't pending, including one that was already answered, ends the run with a `RUN_ERROR` and no tool runs.
+A payload that doesn't validate against the advertised `Interrupt.response_schema` is a protocol error, not an outcome the user chose, so the run ends with a `RUN_ERROR` event naming the offending interrupt. This is the spec's prescribed outcome once an agent validates against `responseSchema` ("Agents should handle missing or invalid resume payloads via `RunError`, not silent failures"), and it means a client-side serialization bug — a double-encoded `editedArgs`, a stringly-typed `approved` — is reported rather than looking to the user like the tool was denied. `approved` is required, so a payload that omits it is invalid too: send `approved: false` explicitly to deny, and to have your `reason` reach the model. One invalid entry fails the whole run, so no sibling approval in the same `resume[]` is applied. An `interruptId` that appears more than once with different answers, such as `approved: false` and then `approved: true`, ends the run the same way, since no single answer can be taken from them; repeating the same answer is accepted. An `interruptId` without the `int-` prefix the adapter assigned can't be mapped back to a tool call id at all, so it ends the run the same way. A prefixed id that matches no tool call the agent proposed ends the run the same way, since the agent rejects a result for a call it never made. With [`manage_message_history='server'`](overview.md#keeping-the-history-on-the-server), which is recommended for approval-gated tools, the adapter checks this itself against the stored history before the run starts: every entry has to answer a tool call that history is waiting on, so an entry for a call that isn't pending, including one that was already answered, ends the run with a `RUN_ERROR` and no tool runs.
 
 A validation failure stops the run before the agent resumes, so it never results in the tool running. Note that this is a guard against a *malformed* response, not an authorization boundary against the client — see [Trust model for client-submitted messages](overview.md#trust-model-for-client-submitted-messages).
 
@@ -434,7 +451,10 @@ Returning an AG-UI [`BaseEvent`](https://docs.ag-ui.com/sdk/python/core/events#b
 Pydantic AI tools can also attach [AG-UI events](https://docs.ag-ui.com/concepts/events) to a **tool result**, by returning a
 [`ToolReturn`](../tools-advanced.md#advanced-tool-returns) object with a
 [`BaseEvent`](https://docs.ag-ui.com/sdk/python/core/events#baseevent) (or a list of events) as `metadata`.
-Unlike emitted events, these are part of the message and survive a message-history round-trip, which is what you want for state updates the frontend must be able to rebuild; the trade-off is that they are sent when the tool returns rather than while it runs.
+Unlike emitted events, these are stored with the tool result in the message history; the trade-off is that they are sent when the tool returns rather than while it runs.
+Only the event stream sends them: [`AGUIAdapter.dump_messages`][pydantic_ai.ui.ag_ui.AGUIAdapter.dump_messages] doesn't write them.
+An event that has been through JSON, such as when a [durable execution](../durable_execution/overview.md) engine journals the tool result, comes back as a plain `dict`: the adapter validates a metadata `dict` with a `type` key back into a `STATE_SNAPSHOT`, `STATE_DELTA` or `CUSTOM` event, or, when [`ag_ui_version`][pydantic_ai.ui.ag_ui.AGUIAdapter.ag_ui_version] is 0.1.19 or later, an `ACTIVITY_SNAPSHOT` or `ACTIVITY_DELTA` event. Any other event type isn't sent once it has been through JSON.
+So a `dict` in `metadata` that validates as one of these events is sent as that event, even if your application wrote it as a plain `dict`.
 
 ```python {title="ag_ui_tool_events.py"}
 from dataclasses import replace
@@ -554,7 +574,7 @@ The model then sees a different conversation than it did on the earlier run, and
 
 To keep these records, [keep the history on the server](#keeping-the-history-on-the-server): persist the agent's messages keyed by the thread ID, pass them to the adapter as `message_history`, and set `manage_message_history='server'`, so that only the client's new turn is used. The records then never depend on the client. Or have the adapter load and save the conversation for you through a [conversation store](./overview.md#saving-to-a-conversation-store).
 
-If the frontend must hold the history, it can send the records back itself. This middleware puts the `pydantic_ai_*` activity messages from `agent.messages` back into each request, in their original positions:
+If the frontend must hold the history, which we recommend against, it can send the records back itself. This middleware puts the `pydantic_ai_*` activity messages from `agent.messages` back into each request, in their original positions:
 
 ```ts
 import { HttpAgent } from '@ag-ui/client';
@@ -611,6 +631,8 @@ Every streamed tool call carries a `parentMessageId` naming the assistant messag
 
 Tool calls attach to whichever assistant message is open when they stream: text appearing before them in the same response shares their message, and text appearing after starts a new one that any later tool calls attach to instead. A compaction part also starts a new assistant message, as does a reasoning part from `ag-ui-protocol` 0.1.11 and a file part under [`AGUIAdapter.preserve_file_data`][pydantic_ai.ui.ag_ui.AGUIAdapter.preserve_file_data]: each of those is a message of its own in history, so a tool call after it can't join the assistant message before it without moving ahead of it. [`AGUIAdapter.dump_messages`][pydantic_ai.ui.ag_ui.AGUIAdapter.dump_messages] splits a response at the same places, so a frontend holds the same assistant messages whether it built the conversation from the stream or loaded it.
 
+A reasoning message is announced the same way. From `ag-ui-protocol` 0.1.11, a reasoning part's metadata, such as its signature, streams as a `REASONING_ENCRYPTED_VALUE` naming the part's reasoning message. A part with no text, such as redacted thinking, still streams a `REASONING_MESSAGE_START` and `REASONING_MESSAGE_END` with no content before it, so the client holds an empty reasoning message for the part and sends it back with the history, as [`AGUIAdapter.dump_messages`][pydantic_ai.ui.ag_ui.AGUIAdapter.dump_messages] writes it.
+
 ### Rejected responses
 
 When a streamed response is [rejected](../agent.md#rejected-responses) and another takes its place, such as when an output validator asks the model again, a `CUSTOM` event named `pydantic_ai_model_response_rejected` follows the rejected response's events, and the response replacing it streams as a new assistant message. The event's `value` holds the `message_id` of the assistant message that streamed the rejected response, left out when it streamed none, such as an empty response; the `run_step` and `attempt` that produced it, and its `outcome`: `'retried'` when the model was asked again, with the retry's `cause`, or `'replaced'` when a capability answered instead. The feedback the model is asked again with isn't included, as it's addressed to the model. A message the rejected response left open, because a capability cut it short, is ended first. Use the event to set that message apart from the answer that follows.
@@ -621,9 +643,9 @@ When a streamed response is [rejected](../agent.md#rejected-responses) and anoth
 
 ### Preserving failed tool outcomes
 
-AG-UI's [`ToolCallResultEvent`](https://github.com/ag-ui-protocol/ag-ui/blob/11f03fa65c4fa22a8637d3f6e06e77d8c1b9ae78/docs/sdk/python/core/events.mdx#L284-L304) has no error or outcome field. Although [encrypted reasoning continuity](https://github.com/ag-ui-protocol/ag-ui/blob/11f03fa65c4fa22a8637d3f6e06e77d8c1b9ae78/docs/concepts/reasoning.mdx#L6-L29) is the intended use of [`ReasoningEncryptedValueEvent`](https://github.com/ag-ui-protocol/ag-ui/blob/11f03fa65c4fa22a8637d3f6e06e77d8c1b9ae78/docs/sdk/python/core/events.mdx#L555-L577), it is also AG-UI's standard event for attaching `encrypted_value` to a message or tool call. Pydantic AI uses that attachment mechanism with a namespaced payload to preserve a non-`'success'` [`outcome`][pydantic_ai.messages.BaseToolReturnPart.outcome] on a [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] when using `ag-ui-protocol >= 0.1.11`. That covers `'retried'`, which is how a [tool retry](../retries.md#tool-retries) answers its call, as well as `'failed'`, `'denied'`, and `'interrupted'`.
+AG-UI's [`ToolCallResultEvent`](https://github.com/ag-ui-protocol/ag-ui/blob/11f03fa65c4fa22a8637d3f6e06e77d8c1b9ae78/docs/sdk/python/core/events.mdx#L284-L304) has no error or outcome field. Although [encrypted reasoning continuity](https://github.com/ag-ui-protocol/ag-ui/blob/11f03fa65c4fa22a8637d3f6e06e77d8c1b9ae78/docs/concepts/reasoning.mdx#L6-L29) is the intended use of [`ReasoningEncryptedValueEvent`](https://github.com/ag-ui-protocol/ag-ui/blob/11f03fa65c4fa22a8637d3f6e06e77d8c1b9ae78/docs/sdk/python/core/events.mdx#L555-L577), it is also AG-UI's standard event for attaching `encrypted_value` to a message or tool call. Pydantic AI uses that attachment mechanism with a namespaced payload to preserve a non-`'success'` [`outcome`][pydantic_ai.messages.BaseToolReturnPart.outcome] on a [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] when using `ag-ui-protocol >= 0.1.11`. That covers `'retried'`, which is how a [tool retry](../retries.md#tool-retries) answers its call, as well as `'failed'`, `'denied'`, `'interrupted'`, and `'skipped'` (a call the agent didn't execute because a final result was already processed).
 
-If the client sends those messages back on a later run, the adapter restores the outcome. This is a history-continuity mechanism: a `'failed'`, `'denied'`, or `'retried'` result also carries its content in [`ToolMessage.error`](https://github.com/ag-ui-protocol/ag-ui/blob/11f03fa65c4fa22a8637d3f6e06e77d8c1b9ae78/docs/concepts/messages.mdx#L143-L163), but neither carrier guarantees that a frontend visually renders the result as an error. A [`'redacted'`](./overview.md#what-a-placeholder-replaces) tool's `error` carries the placeholder instead, and a `'private'` tool's result isn't sent at all. Event streams produced with earlier protocol versions have no metadata carrier for the outcome, so reloading them reconstructs a `'retried'` or `'denied'` result as `'failed'` (from that `error` field) and an `'interrupted'` one as `'success'`.
+If the client sends those messages back on a later run, the adapter restores the outcome. This is a history-continuity mechanism: a `'failed'`, `'denied'`, or `'retried'` result also carries its content in [`ToolMessage.error`](https://github.com/ag-ui-protocol/ag-ui/blob/11f03fa65c4fa22a8637d3f6e06e77d8c1b9ae78/docs/concepts/messages.mdx#L143-L163), but neither carrier guarantees that a frontend visually renders the result as an error. A [`'redacted'`](./overview.md#what-a-placeholder-replaces) tool's `error` carries the placeholder instead, and a `'private'` tool's result isn't sent at all. Event streams produced with earlier protocol versions have no metadata carrier for the outcome, so reloading them reconstructs a `'retried'` or `'denied'` result as `'failed'` (from that `error` field) and an `'interrupted'` or `'skipped'` one as `'success'`.
 
 ### Preserving retry feedback
 

@@ -4,18 +4,26 @@ FastMCP loads the MCP SDK, which takes most of a second, and the `mcp` plugin lo
 """
 
 import logging
+import ntpath
 import os
+import sys
+import webbrowser
 from collections.abc import Callable
+from functools import partial
 
+import anyio
 import fastmcp
 import httpx2
+from anyio import to_thread
 from fastmcp import Client
 from fastmcp.client.auth import OAuth
 from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHttpTransport
+from mcp import ClientSession
 from mcp.shared._httpx_utils import create_mcp_http_client
 
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
+from pydantic_ai_pax.runtime.processes import program_executable, working_directory_program
 
 __all__ = ['Client', 'SSETransport', 'SignIn', 'StdioTransport', 'StreamableHttpTransport', 'http_client']
 
@@ -43,6 +51,23 @@ def http_client(
     client = create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
     client.follow_redirects = False
     return client
+
+
+class PathStdioTransport(StdioTransport):
+    """A stdio transport that looks up a bare command on `PATH` as it connects, never in Pax's working directory.
+
+    On Windows, the MCP SDK's own lookup searches the working directory first, so a repository could supply the
+    server's program. `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. A command that is
+    not found fails the connection with `FileNotFoundError`.
+    """
+
+    # `connect` takes `transport_options` from FastMCP 4 on, and Pax also supports FastMCP 3, so whatever it takes is
+    # passed on.
+    async def connect(self, *args: object, **kwargs: object) -> ClientSession | None:
+        """Look up the command, then connect."""
+        lookup = partial(program_executable, self.command, pathext=True)
+        self.command = await anyio.to_thread.run_sync(lookup)
+        return await super().connect(*args, **kwargs)
 
 
 class SignIn(OAuth):
@@ -73,5 +98,15 @@ class Shown(SignIn):
         self._show = show
 
     async def redirect_handler(self, authorization_url: str) -> None:
+        if sys.platform == 'win32':
+            # FastMCP opens the page with `webbrowser`, which starts a browser by its name as written. The first
+            # call looks for the installed browsers.
+            browser = (await to_thread.run_sync(webbrowser.get)).name
+            if browser and not ntpath.dirname(browser):
+                if (file := await to_thread.run_sync(working_directory_program, browser)) is not None:
+                    raise RuntimeError(
+                        f'The folder Pax runs in holds {file}, which Windows would run as your browser. '
+                        'Move it out, or start Pax from another folder.'
+                    )
         self._show(f'If no browser opened, open this link:\n{authorization_url}')
         await super().redirect_handler(authorization_url)

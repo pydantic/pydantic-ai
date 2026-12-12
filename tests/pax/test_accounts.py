@@ -7,6 +7,7 @@ from pathlib import Path
 
 import keyring
 import pytest
+from pydantic import ValidationError
 from rich.console import Console
 from termflow.tui import MenuItem
 from termflow.tui.keys import Key
@@ -18,18 +19,32 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.auth import CodexAuth, login_command
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.credential_store import has_credentials, save_codex_credentials
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.errors import error_message
-from pydantic_ai_pax.models import accounts as accounts_module, key_profiles
-from pydantic_ai_pax.models.accounts import Account, LoginChoice, accounts, login_choices, pool, remember, sign_out
+from pydantic_ai_pax.models import SignInCancelled, accounts as accounts_module, key_profiles
+from pydantic_ai_pax.models.accounts import (
+    Account,
+    LoginChoice,
+    account_settings,
+    accounts,
+    login_choices,
+    login_target,
+    pool,
+    remember,
+    sign_out,
+)
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginLogin
+from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import accounts_menu
 from pydantic_ai_pax.ui.menus.accounts_menu import (
     AccountsMenu,
+    account_options,
+    accounts_settings_menu,
     choose_account,
     new_account,
     open_accounts_menu,
@@ -173,7 +188,9 @@ async def test_login_records_accounts_it_signs_in(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(key_profiles, 'prompt_api_key', prompt_api_key)
     assert (await login_command(['openai@work'], codex=codex, store=store)).startswith('openai@work connected')
     # A cancelled prompt saves nothing, so nothing is listed.
-    assert await login_command(['openai@side'], codex=codex, store=store) == 'Sign-in cancelled.'
+    cancelled = await login_command(['openai@side'], codex=codex, store=store)
+    assert cancelled == 'Sign-in cancelled.'
+    assert isinstance(cancelled, SignInCancelled)
     plugins = {'claude': plugin_login()}
     assert await login_command(['claude@work'], codex=codex, plugins=plugins, store=store) == 'Signed in as work.'
     assert await login_command(['claude'], codex=codex, plugins=plugins, store=store) == 'Signed in.'
@@ -223,7 +240,10 @@ def pooling_resolver(store: SettingsStore, pooled: Callable[[], bool]) -> ModelR
 
     providers = {'claude-code': ModelProvider(prefix='claude-code', resolve=resolve, resolve_profile=resolve_profile)}
     return ModelResolver(
-        console=Console(file=io.StringIO()), plugins=lambda: providers, store=store, pool_accounts=pooled
+        console=Console(file=io.StringIO()),
+        plugins=lambda: providers,
+        store=store,
+        settings=lambda: Settings(pool_accounts=pooled()),
     )
 
 
@@ -298,10 +318,10 @@ class ClaudePool(Plugin):
     # The running turn keeps the model it bound, so `/accounts` opens at once instead of queueing.
     assert shell.commands.runs_during_turn('/accounts')
     try:
-        assert answers(await shell.session.resolved_model()) == ['default', 'work']
-        assert shell.context.set_setting(['accounts.pool', 'false']) == 'Saved accounts.pool. Applied.'
         assert answers(await shell.session.resolved_model()) == ['default']
-        assert store.load().pool_accounts is False
+        assert shell.context.set_setting(['accounts.pool', 'true']) == 'Saved accounts.pool. Applied.'
+        assert answers(await shell.session.resolved_model()) == ['default', 'work']
+        assert store.load().pool_accounts is True
     finally:
         await shell.loader.disable('claude_pool')
 
@@ -572,3 +592,264 @@ async def test_a_chain_can_pool_accounts_before_another_provider(tmp_path: Path)
     assert isinstance(model, FallbackModel)
     assert answers(model) == ['work answered opus', 'side answered opus', None]
     assert (await Agent(model).run('hi')).output == 'work answered opus'
+
+
+LISTED = Settings.model_validate(
+    {
+        'accounts': [
+            {'account': 'openai-codex@work', 'label': 'Work'},
+            {'account': 'openai-codex@default', 'settings': {'max_tokens': 7}},
+            {'account': 'openai-codex@lab'},
+        ]
+    }
+)
+
+
+def test_listed_accounts_are_validated() -> None:
+    assert LISTED.accounts[1].account == 'openai-codex' and LISTED.accounts[1].profile is None
+    assert LISTED.accounts[0].provider == 'openai-codex' and LISTED.accounts[0].profile == 'work'
+    # Keys a newer Pax adds are ignored, so a shared file still loads.
+    later = Settings.model_validate(
+        {'accounts': [{'account': 'openai', 'threshold': 0.8, 'settings': {'max_tokens': 5, 'future_field': 1}}]}
+    )
+    assert later.accounts[0].account == 'openai'
+    assert account_settings(later.accounts, 'openai:gpt-5') == {'max_tokens': 5, 'future_field': 1}
+    assert Settings.model_validate({'accounts': [{'account': 'openai', 'settings': {}}]}).accounts[0].settings == {}
+    for bad, message in [
+        ({'account': 'openai@*'}, 'name one account'),
+        ({'account': 'openai@Work'}, 'Profile'),
+        ({'account': 'openai:gpt-5'}, 'name one account'),
+        ({'account': 'mcp\\tools'}, 'name one account'),
+        ({'account': '../keys'}, 'name one account'),
+        ({'account': 'openai', 'label': 'bad\x1b[2J'}, 'printable'),
+        ({'account': 'openai', 'settings': {'api_key': 'KEY'}}, 'Set api_key in /model settings'),
+        ({'account': 'openai', 'settings': {'custom_params': 'x', 'base_url': 'x'}}, 'Set base_url, custom_params in'),
+        ({'account': 'openai', 'settings': {'max_tokens': 'many'}}, 'max_tokens'),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            Settings.model_validate({'accounts': [bad]})
+    with pytest.raises(ValidationError, match='listed more than once: openai'):
+        Settings.model_validate({'accounts': [{'account': 'openai'}, {'account': 'openai@default'}]})
+
+
+def test_listed_accounts_come_first_and_alone_make_the_pool(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    for profile in ('home', 'work'):
+        save_codex_credentials(account=f'openai-codex@{profile}', value=CODEX)
+    save_codex_credentials(account='openai-codex', value=CODEX)
+    store.add_account(StoredAccount(provider='openai-codex', profile=None))
+    store.rename_account(provider='openai-codex', profile=None, label='Mine')
+    store.add_account(StoredAccount(provider='claude-code', profile=None, plugin_login='claude'))
+    found = accounts(store, LISTED.accounts)
+    assert [(item.provider, item.profile, item.name, item.listed, item.signed_in) for item in found] == [
+        ('claude-code', None, 'default', False, True),
+        ('openai-codex', 'work', 'Work', True, True),
+        ('openai-codex', None, 'Mine', True, True),
+        ('openai-codex', 'lab', 'lab', True, False),
+        ('openai-codex', 'home', 'home', False, True),
+    ]
+    assert [item.profile for item in pool(store, 'openai-codex', LISTED.accounts)] == ['work', None]
+    assert [item.profile for item in pool(store, 'openai-codex')] == [None, 'home', 'work']
+    # Listing never saves: without the setting, the saved order is back.
+    assert [row.profile for row in store.accounts() if row.provider == 'openai-codex'] == [None, 'home', 'work']
+    assert [option.value for option in account_options(store, 'openai-codex:gpt-6', LISTED.accounts)] == [
+        'openai-codex@work:gpt-6',
+        'openai-codex@default:gpt-6',
+        'openai-codex@home:gpt-6',
+        'openai-codex@*:gpt-6',
+    ]
+
+
+def test_the_menu_keeps_listed_accounts_in_place(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    for name in ('openai-codex', 'openai-codex@home', 'openai-codex@work'):
+        save_codex_credentials(account=name, value=CODEX)
+    menu = AccountsMenu(store, listed=LISTED.accounts)
+    rows = {row.description: row for row in menu.items() if row.description}
+    fake = FakeMenu()
+    menu.move_up(fake, rows['openai-codex@lab'])
+    assert menu.notice == 'Its place comes from the accounts.list setting.' and fake.redraws
+    menu.notice = None
+    assert 'this one is number 1.' in menu.details(rows['openai-codex@work'])
+    assert '@*:MODEL skips it: accounts.list lists the ones it tries.' in menu.details(rows['openai-codex@home'])
+    # `[` and `]` move unlisted accounts among themselves, past the listed ones' places.
+    save_codex_credentials(account='openai-codex@side', value=CODEX)
+    rows = {row.description: row for row in menu.items() if row.description}
+    menu.move_up(fake, rows['openai-codex@home'])  # already the first unlisted account
+    menu.move_down(fake, rows['openai-codex@home'])
+    assert [row.description for row in menu.items() if row.description] == [
+        'openai-codex@work',
+        'openai-codex',
+        'openai-codex@lab',
+        'openai-codex@side',
+        'openai-codex@home',
+    ]
+    assert menu.read_key() == Key.DOWN
+    assert [row.profile for row in store.accounts()] == [None, 'side', 'work', 'home']
+    store.move_account(provider='openai-codex', profile='home', offset=-1, fixed=['work', None])
+    assert [row.profile for row in store.accounts()] == [None, 'home', 'work', 'side']
+
+
+def test_a_listed_plugin_account_signs_in_through_its_plugin(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    listed = Settings.model_validate({'accounts': [{'account': 'claude-code@work'}]}).accounts
+    (item,) = accounts(store, listed)
+    assert not item.signed_in and item.login == 'claude-code@work'
+    assert login_target(item, {'claude': plugin_login()}) == 'claude@work'
+    remember(store, login='claude', profile='work', plugin=plugin_login())
+    (item,) = accounts(store, listed)
+    assert item.signed_in and login_target(item, {}) == 'claude@work'
+
+
+def test_account_settings_are_for_one_account() -> None:
+    assert account_settings(LISTED.accounts, 'openai-codex:gpt-6') == {'max_tokens': 7}
+    assert account_settings(LISTED.accounts, 'openai-codex@default:gpt-6') == {'max_tokens': 7}
+    for model in ('openai-codex@*:gpt-6', 'openai-codex@work:gpt-6', 'chain:team', 'openai@BAD:x', 'gpt-6'):
+        assert account_settings(LISTED.accounts, model) == {}
+
+
+def test_a_listed_account_pax_has_no_record_of_is_left_alone(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    save_codex_credentials(account='mcp-tools', value='{}')
+    listed = Settings.model_validate({'accounts': [{'account': 'mcp-tools'}]}).accounts
+    (item,) = accounts(store, listed)
+    assert not item.signed_in
+    assert sign_out(store, item) == 'mcp-tools is only listed in accounts.list; there is nothing to sign out of.'
+    assert has_credentials(account='mcp-tools')
+    # A stored account whose credentials are gone still leaves the list.
+    store.add_account(StoredAccount(provider='openai', profile='gone'))
+    (gone,) = [item for item in accounts(store) if item.profile == 'gone']
+    assert not gone.signed_in and sign_out(store, gone) == 'Signed out of openai@gone.'
+    assert all(row.profile != 'gone' for row in store.accounts())
+
+
+async def test_listed_accounts_set_the_pool_and_its_order(tmp_path: Path) -> None:
+    def resolve_profile(name: str, profile: str) -> Model:
+        return TestModel(custom_output_text=f'{profile} answered {name}')
+
+    providers = {
+        'claude-code': ModelProvider(
+            prefix='claude-code', resolve=lambda name: TestModel(), resolve_profile=resolve_profile
+        )
+    }
+    store = store_at(tmp_path)
+    for profile in ('work', 'side', 'home'):
+        remember(store, login='claude', profile=profile, plugin=plugin_login())
+    settings = Settings.model_validate(
+        {
+            'accounts': [{'account': 'claude-code@home'}, {'account': 'claude-code@work'}],
+            'chains': {'team': ['claude-code@*:opus', 'claude-code@side:haiku']},
+        }
+    )
+    resolver = ModelResolver(
+        console=Console(file=io.StringIO()), plugins=lambda: providers, store=store, settings=lambda: settings
+    )
+    assert answers(await resolver.resolve('claude-code@*:opus')) == ['home answered opus', 'work answered opus']
+    # `accounts.pool` keeps to the listed accounts, even with one signed in, and never falls back to another.
+    settings = settings.model_copy(update={'pool_accounts': True})
+    assert answers(await resolver.resolve('claude-code:opus')) == ['home answered opus', 'work answered opus']
+    store.remove_account(provider='claude-code', profile='work')
+    assert answers(await resolver.resolve('claude-code:opus')) == ['home answered opus']
+    store.remove_account(provider='claude-code', profile='home')
+    with pytest.raises(UserError, match='No claude-code account is signed in'):
+        await resolver.resolve('claude-code:opus')
+    settings = settings.model_copy(update={'pool_accounts': False})
+    assert await resolver.expand('claude-code:opus') == ['claude-code:opus']
+    store.add_account(StoredAccount(provider='claude-code', profile='home', plugin_login='claude'))
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    model = await resolver.resolve('chain:team')
+    assert isinstance(model, FallbackModel)
+    assert answers(model) == ['home answered opus', 'work answered opus', 'side answered haiku']
+
+
+def test_account_settings_sit_beneath_each_models_own(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.settings = Settings.model_validate(
+        {
+            'accounts': [
+                {'account': 'openai@work', 'settings': {'max_tokens': 7, 'temperature': 0.5}},
+                {'account': 'openai@home', 'settings': {'max_tokens': 9}},
+            ]
+        }
+    )
+    context.store.save_model_settings('openai@work:gpt-5', {'temperature': 0.2})
+    applied = context.model_settings('openai@work:gpt-5')
+    assert applied is not None and applied.get('max_tokens') == 7 and applied.get('temperature') == 0.2
+    assert context.model_overrides('openai@work:gpt-5') == {'temperature': 0.2}
+    own = context.model_defaults('openai@work:gpt-5')('openai@work:gpt-5')
+    assert own is not None and own.get('max_tokens') == 7 and 'temperature' not in own
+    # A chain's or pool's models each get their own account's settings beneath the selection's.
+    chain = context.model_defaults('chain:team')
+    work, home = chain('openai@work:gpt-5'), chain('openai@home:gpt-5')
+    assert work is not None and work.get('max_tokens') == 7 and work.get('temperature') == 0.5
+    assert home is not None and home.get('max_tokens') == 9
+    assert context.account_settings('openai@*:gpt-5') == {}
+    # An account's tier picks a Codex model's speed, as the model's own saved tier does.
+    context.settings = Settings.model_validate(
+        {'accounts': [{'account': 'openai-codex', 'settings': {'service_tier': 'default'}}]}
+    )
+    codex = context.model_defaults('openai-codex:gpt-6-astra')('openai-codex:gpt-6-astra')
+    assert codex is not None and codex.get('openai_service_tier') != 'ultrafast'
+
+
+async def test_a_listed_keyed_default_account_uses_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = store_at(tmp_path)
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
+    save_codex_credentials(account='openai@team', value='{}')
+    settings = Settings.model_validate(
+        {'accounts': [{'account': 'openai', 'settings': {'max_tokens': 32000}}, {'account': 'openai@team'}]}
+    )
+    default, team = accounts(store, settings.accounts)
+    assert default.signed_in and default.profile is None and team.signed_in
+    assert [item.profile for item in pool(store, 'openai', settings.accounts)] == [None, 'team']
+    assert [option.value for option in account_options(store, 'openai:gpt-5', settings.accounts)] == [
+        'openai@default:gpt-5',
+        'openai@team:gpt-5',
+        'openai@*:gpt-5',
+    ]
+    resolver = ModelResolver(
+        console=Console(file=io.StringIO()),
+        store=store,
+        settings=lambda: settings.model_copy(update={'pool_accounts': True}),
+    )
+    assert await resolver.expand('openai:gpt-5') == ['openai@default:gpt-5', 'openai@team:gpt-5']
+    # Without the key in the environment, the default account is signed out and the pool skips it.
+    monkeypatch.delenv('OPENAI_API_KEY')
+    assert [item.signed_in for item in accounts(store, settings.accounts)] == [False, True]
+    assert await resolver.expand('openai:gpt-5') == ['openai@team:gpt-5']
+    # Only `PROVIDER_API_KEY` is read: an SDK credential chain, as Bedrock's, is never built to draw a row.
+    monkeypatch.setenv('AWS_ACCESS_KEY_ID', 'id')
+    monkeypatch.setattr('pydantic_ai.providers.infer_provider', None)
+    others = Settings.model_validate({'accounts': [{'account': 'bedrock'}, {'account': 'not-a-provider'}]}).accounts
+    assert [item.signed_in for item in accounts(store, others) if item.listed] == [False, False]
+    # Each provider's own variable counts, such as Cohere's `CO_API_KEY`.
+    monkeypatch.setenv('CO_API_KEY', 'co')
+    cohere = Settings.model_validate({'accounts': [{'account': 'cohere'}]}).accounts
+    assert [item.signed_in for item in accounts(store, cohere) if item.listed] == [True]
+    # A login alias names the account it signs in to, so it is never a second one.
+    alias = Settings.model_validate({'accounts': [{'account': 'codex@work'}]}).accounts
+    assert alias[0].account == 'openai-codex@work'
+    with pytest.raises(ValidationError, match='listed more than once: openai-codex@work'):
+        Settings.model_validate({'accounts': [{'account': 'codex@work'}, {'account': 'openai-codex@work'}]})
+
+
+async def test_a_listed_account_is_never_offered_a_move(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    for name in ('openai-codex@work', 'openai-codex@home', 'openai-codex@side'):
+        save_codex_credentials(account=name, value=CODEX)
+
+    async def sign_in(target: str, dialogs: Dialogs) -> str:
+        raise AssertionError(target)  # pragma: no cover
+
+    menu = accounts_settings_menu(store, sign_in=sign_in, plugins=dict, forget=print, listed=LISTED.accounts)
+    offered: dict[str, list[str]] = {}
+    for key in ('openai-codex@work', 'openai-codex@home'):
+        dialogs = ScriptedDialogs([Back()])
+        assert await menu.actions[key](dialogs) == []
+        offered[key] = [option.value for option in dialogs.asked[0].options]
+    assert offered == {
+        'openai-codex@work': ['sign-in', 'rename', 'sign-out'],
+        'openai-codex@home': ['sign-in', 'rename', 'later', 'sign-out'],
+    }

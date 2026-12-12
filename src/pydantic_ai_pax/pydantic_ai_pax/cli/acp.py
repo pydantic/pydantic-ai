@@ -1,28 +1,82 @@
-"""`pax acp`: the stock agent served to an Agent Client Protocol client, such as an editor, on stdin and stdout.
+"""`pax acp`: Pax served to an Agent Client Protocol client, such as an editor, on stdin and stdout.
 
 stdout carries the protocol alone, so anything else Pax says goes to stderr.
 """
 
+import io
+import os
 import sys
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
+from typing import TextIO
 
 import acp
+import acp.stdio
 from acp import schema
-from anyio import to_thread
+from anyio import CancelScope, to_thread
+from pydantic import JsonValue
+from rich.console import Console
 
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai import RunContext
+from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.agent.wrapper import WrapperAgent
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    Capability,
+    CapabilityOrdering,
+    DynamicCapability,
+)
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
-from pydantic_ai_harness.permissions import Permissions
-from pydantic_ai_pax.app import open_stock_agent
+from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
+from pydantic_ai_harness.experimental.acp import (
+    ACPSession,
+    ACPSessionConfig,
+    PydanticAIACPAgent,
+    ToolCallPresentation,
+    default_coding_presenter,
+)
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
+from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
+from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
+from pydantic_ai_pax.config.hooks import PROJECT_HOOKS
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.session import local_workspace
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
+from pydantic_ai_pax.models.accounts import account_settings
+from pydantic_ai_pax.models.chains import chain_name
+from pydantic_ai_pax.models.context_window import saved_context_window
+from pydantic_ai_pax.models.model_settings import family_model_defaults, live_model_overrides
+from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
+from pydantic_ai_pax.plugins.loader import SessionPlugins
+from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins, handling
+from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked, without_interactive_handlers
+from pydantic_ai_pax.runtime.session import (
+    ModelDefaults,
+    SavedContextWindows,
+    SelectionFallback,
+    SessionModels,
+    StockAgent,
+    local_workspace,
+    requested_model,
+    resolve_model_name,
+    set_folder_authority,
+    supplies_workspace,
+    workspace_path_authority,
+)
+from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
+from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, local_workspace_roots, undecided_notice
 
 TERMINAL_AUTH_ID = 'terminal'
 """The id of the one authentication method `pax acp` offers: `--login`, run by the client in a terminal."""
@@ -35,13 +89,46 @@ arguments, giving `pax --login`. Both sign in and exit, as the RFD asks.
 """
 
 
+_EXCLUDED_PLUGINS: dict[str, str] = {
+    'ask_user': 'requires a terminal',
+    PROJECT_HOOKS: 'project `.pax/settings.json` does not apply',
+}
+"""Plugins `pax acp` excludes before loading and rejects via `-x`/`--plugin`, with their error reasons."""
+
+
+_ACP_PERMISSION_RULES: tuple[PermissionRule[None], ...] = (
+    PermissionRule(
+        'ask',
+        tools=lambda _ctx, tool_def: tool_def.tool_kind == IPYTHON_RUN_CODE_KIND.id,
+        reason='Read-only mode asks before executing IPython code.',
+    ),
+)
+"""Extra `Permissions` rules for `pax acp`: hold unsandboxed `IPythonCodeMode` execution for client approval."""
+
+
+class _SessionAgent(WrapperAgent[None, str]):
+    """Dispatches each ACP prompt to that session's bound `StockAgent` via a `ContextVar`.
+
+    Fails closed if accessed outside `prompt()`. Workaround while harness's `PydanticAIACPAgent` accepts a
+    single agent and reads `self._agent` only inside `prompt()`; once `ACPSessionConfig` supports a
+    per-session agent (https://github.com/pydantic/pydantic-ai/issues/15766), `_ManagedPaxACPAgent` can drop
+    this wrapper.
+    """
+
+    def __init__(self, current: ContextVar[AbstractAgent[None, str] | None]) -> None:
+        self._current = current
+
+    @property
+    def wrapped(self) -> AbstractAgent[None, str]:
+        if (agent := self._current.get()) is None:
+            raise RuntimeError('ACP session agent accessed outside an active prompt')
+        return agent
+
+
 class PaxACPAgent(PydanticAIACPAgent[None, str]):
     """Harness's ACP adapter, offering Terminal Auth to a client that supports it.
 
     The client runs `pax acp --login` (or `pax --login`) in a terminal: the sign-in picker, which exits when done.
-    Only the sign-ins kept with your credentials reach `open_stock_agent`'s models: `openai-codex`,
-    `github-copilot`, and `PROVIDER@PROFILE` for `PROVIDER@PROFILE:MODEL`. A `/keys` entry reaches a model only
-    through `/model settings`, in the settings database `open_stock_agent` does not read, so it is not offered.
     `authenticate` stays harness's no-op: credentials are read when a turn runs.
     """
 
@@ -69,6 +156,123 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         return response.model_copy(update={'auth_methods': [method]})
 
 
+@dataclass(frozen=True)
+class _PreviewTarget:
+    """How ACP tool-call previews map paths when a plugin supplies the session's workspace."""
+
+    local_root: str | None
+    """Single `LocalWorkspace` root to resolve relative paths against, or `None` for a non-local workspace."""
+
+
+def _preview_target(configured: Sequence[AgentCapability[None]], folder: Path) -> _PreviewTarget | None:
+    """Return the preview mapping for a plugin-supplied workspace, or `None` when using `session.cwd`."""
+    if not supplies_workspace(configured, include_dynamic=False):
+        return None
+    roots = local_workspace_roots(configured)
+    if len(roots) == 1:
+        root = str(Path(next(iter(roots))).resolve())
+        return None if root == str(folder) else _PreviewTarget(local_root=root)
+    return _PreviewTarget(local_root=None)
+
+
+def _resolve_in_root(path: str, root: str) -> str | None:
+    if os.path.isabs(path):
+        return path
+    resolved = os.path.normpath(os.path.join(root, path))
+    relative = os.path.relpath(resolved, os.path.normpath(root))
+    if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+        return None
+    return resolved
+
+
+def _remap_content(
+    item: schema.ContentToolCallContent | schema.FileEditToolCallContent | schema.TerminalToolCallContent,
+    root: str,
+) -> schema.ContentToolCallContent | schema.FileEditToolCallContent | schema.TerminalToolCallContent | None:
+    # `default_coding_presenter` only emits `FileEditToolCallContent` today; keep other content items unchanged.
+    if not isinstance(item, schema.FileEditToolCallContent):  # pragma: no cover
+        return item
+    resolved = _resolve_in_root(item.path, root)
+    return None if resolved is None else item.model_copy(update={'path': resolved})
+
+
+def _present_for_workspace(call: ToolCallPart, target: _PreviewTarget | None) -> ToolCallPresentation | None:
+    """Adjust `default_coding_presenter` paths for a plugin-supplied workspace before harness absolutizes them."""
+    presentation = default_coding_presenter(call)
+    if presentation is None or target is None:
+        return presentation
+    if target.local_root is None:
+        content = tuple(item for item in presentation.content if not isinstance(item, schema.FileEditToolCallContent))
+        title = f'[plugin workspace] {presentation.title}' if presentation.title else None
+        return replace(presentation, title=title, locations=(), content=content)
+    root = target.local_root
+    locations = tuple(
+        loc.model_copy(update={'path': resolved})
+        for loc in presentation.locations
+        if (resolved := _resolve_in_root(loc.path, root)) is not None
+    )
+    content = tuple(remapped for item in presentation.content if (remapped := _remap_content(item, root)) is not None)
+    return replace(presentation, locations=locations, content=content)
+
+
+class _ManagedPaxACPAgent(PaxACPAgent):
+    """`PaxACPAgent` that dispatches each prompt to its session's bound agent and live-session context."""
+
+    def __init__(
+        self,
+        *,
+        session_context: Callable[[str], tuple[AbstractAgent[None, str], LiveRuntime, _PreviewTarget | None]],
+        on_close: Callable[[str], Awaitable[None]],
+        name: str,
+        version: str,
+        session_config: Callable[[ACPSession], Awaitable[ACPSessionConfig[None]]] | None = None,
+        prompt_capabilities: schema.PromptCapabilities | None = None,
+        models: Sequence[str] | None = None,
+        usage_limits: UsageLimits | None = None,
+    ) -> None:
+        self._current_agent: ContextVar[AbstractAgent[None, str] | None] = ContextVar('pax_acp_agent', default=None)
+        self._current_preview: ContextVar[_PreviewTarget | None] = ContextVar('pax_acp_preview', default=None)
+        super().__init__(
+            _SessionAgent(self._current_agent),
+            name=name,
+            version=version,
+            session_config=session_config,
+            prompt_capabilities=prompt_capabilities,
+            tool_presenter=lambda call: _present_for_workspace(call, self._current_preview.get()),
+            models=models,
+            usage_limits=usage_limits,
+        )
+        self._session_context = session_context
+        self._on_close = on_close
+
+    async def prompt(
+        self,
+        session_id: str,
+        prompt: list[
+            schema.TextContentBlock
+            | schema.ImageContentBlock
+            | schema.AudioContentBlock
+            | schema.ResourceContentBlock
+            | schema.EmbeddedResourceContentBlock
+        ],
+        **kwargs: object,
+    ) -> schema.PromptResponse:
+        agent, live_session, preview_target = self._session_context(session_id)
+        agent_token = self._current_agent.set(agent)
+        preview_token = self._current_preview.set(preview_target)
+        with handling(live_session):
+            try:
+                return await super().prompt(session_id=session_id, prompt=prompt, **kwargs)
+            finally:
+                self._current_preview.reset(preview_token)
+                self._current_agent.reset(agent_token)
+
+    async def close_session(self, session_id: str, **kwargs: object) -> schema.CloseSessionResponse | None:
+        response = await super().close_session(session_id, **kwargs)
+        await self._on_close(session_id)
+        return response
+
+
 def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     """Whether the client can run a terminal authentication method, so the agent may offer one.
 
@@ -82,59 +286,413 @@ def _runs_terminal_auth(capabilities: schema.ClientCapabilities | None) -> bool:
     return (capabilities.field_meta or {}).get('terminal-auth') is True
 
 
-async def _session_config(session: ACPSession, *, store: SettingsStore) -> ACPSessionConfig[None]:
+async def _session_config(
+    session: ACPSession,
+    *,
+    store: SettingsStore,
+    configured: Sequence[AgentCapability[None]] = (),
+    global_file_paths: Sequence[str] = (),
+) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
+
+    As in the terminal app, vendored code, git submodules and `workspace.untrusted_paths` get no authority there.
 
     Pax does not put its trust question to an ACP client, so, as with `pax -p`, a folder you never decided about
     stays untrusted, and stderr says so. The MCP servers a client offers are not connected yet; stderr names them.
+    If a loaded plugin already supplies a workspace, it is kept instead of replacing it with a local workspace.
     """
     folder = Path(session.cwd)
     trust = await to_thread.run_sync(lambda: WorkspaceTrust.saved(store, folder))
+    resolved = str(await to_thread.run_sync(folder.resolve))
     if (notice := undecided_notice(trust)) is not None:
         print(notice, file=sys.stderr)
     if session.mcp_servers:
         names = ', '.join(server.name for server in session.mcp_servers)
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
-    # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
-    workspace: AgentCapability[None] | None = local_workspace([], folder, authority=trust.authority)
-    # Cannot fail: with `configured` empty, `local_workspace` always returns a `LocalWorkspace` (a `WindowsWorkspace`
-    # on Windows), never `None` or a capability function. The assert only narrows the declared return type.
-    assert workspace is not None and not callable(workspace)
-    return ACPSessionConfig(deps=None, capabilities=[workspace])
+
+    async def workspace(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        # Built each turn, so a `workspace.untrusted_paths` you change applies from the next prompt.
+        path_authority = await to_thread.run_sync(
+            lambda: workspace_path_authority(
+                global_file_paths, store.load().workspace_untrusted_paths, working_dir=folder, authority=trust.authority
+            )
+        )
+        # For `folder_authority` and Review, as `Session` sets it in the terminal.
+        set_folder_authority(resolved, trust.authority, path_authority)
+        local: AgentCapability[None] | None = local_workspace(
+            configured, folder, authority=trust.authority, path_authority=path_authority
+        )
+        if local is None:
+            return None
+        assert not callable(local)
+        return await local.for_run(ctx) if type(local) is DynamicCapability else local
+
+    return ACPSessionConfig(deps=None, capabilities=[DynamicCapability[None](workspace)])
+
+
+@dataclass
+class _SavedModelOverrides(AbstractCapability[None]):
+    """Saved `/model settings` overrides for the requested model, innermost so they win over plugin capabilities."""
+
+    overrides: Callable[[str], ModelSettings]
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='innermost', wrapped_by=[AbstractCapability])
+
+    def get_model_settings(self) -> Callable[[RunContext[None]], ModelSettings]:
+        return lambda ctx: self.overrides(requested_model(ctx))
+
+
+def _acp_model_overrides(store: SettingsStore, selected_model: str | None) -> Callable[[str], ModelSettings]:
+    """Live `/model settings` overrides for ACP, using `selected_model` when it is a chain.
+
+    Validates `selected_model` immediately (matching the shell) so invalid saved settings fail before a run.
+    """
+    is_chain = selected_model is not None and chain_name(selected_model) is not None
+    resolvers: dict[str, Callable[[object], ModelSettings]] = {}
+    if selected_model is not None:
+        resolvers[selected_model] = live_model_overrides(store, selected_model)
+
+    def resolve(name: str) -> ModelSettings:
+        key = selected_model if is_chain and selected_model is not None else name
+        if key not in resolvers:
+            resolvers[key] = live_model_overrides(store, key)
+        return resolvers[key](None)
+
+    return resolve
+
+
+async def _close_session_parts(loader: SessionPlugins[None], stack: AsyncExitStack, reason: SessionEndReason) -> None:
+    """Close a session's agent stack and plugins independently so one error never skips the other."""
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(loader.close, reason)
+        cleanup.push_async_callback(stack.aclose)
+
+
+async def _open_session_agent(
+    session: ACPSession,
+    *,
+    process: ProcessPlugins[None],
+    store: SettingsStore,
+    console: Console,
+    effective: Settings,
+    session_settings: Settings,
+    template: StockAgent[None, str],
+    model_name: str | None,
+) -> tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, ACPSessionConfig[None], _PreviewTarget | None]:
+    """Load per-session plugins rooted at `session.cwd`, bind them onto a `StockAgent`, and return its ACP config."""
+    folder = Path(session.cwd).resolve()
+    models = ModelResolver(console=console, store=store, settings=lambda: effective)
+    loader: SessionPlugins[None]
+    model_defaults = ModelDefaults[None](
+        family_model_defaults(store, model_name, account_settings=partial(account_settings, effective.accounts))
+    )
+    loader = SessionPlugins[None](
+        process=process,
+        console=console,
+        commands=Commands(workspace=lambda: folder),
+        session_start=lambda: SessionStart(agent=template),
+        setting=lambda key: session_settings.model_dump(mode='json', include={SETTING_FIELDS[key]})[
+            SETTING_FIELDS[key]
+        ],
+        workspace=lambda: folder,
+        resolve_model=models.resolve,
+        model_settings=model_defaults.defaults,
+        settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
+    )
+    models.plugins = loader.model_providers
+    permissions = Permissions[None]('read-only', rules=_ACP_PERMISSION_RULES)
+    stack = AsyncExitStack()
+    try:
+        await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
+        # Drop ApprovalHandler and AskUser capabilities, and mask approvals on other HandleDeferredToolCalls
+        # so held writes/commands always reach the ACP client while plugin CallDeferred handlers still work.
+        plugin_capabilities = without_interactive_handlers(loader.run_capabilities())
+        expanded = await models.expand(model_name) if model_name is not None else []
+        selected_model = expanded[0] if expanded else model_name
+        bound: list[AgentCapability[None]] = [
+            *plugin_capabilities,
+            permissions,
+            KeepDelegatesChecked[None](permissions=permissions),
+            NON_STRICT_SCHEMAS,
+            SessionModels[None](lambda _, name: resolve_model_name(models.resolve, name)),
+            *([] if len(expanded) <= 1 else [SelectionFallback[None](*expanded)]),
+            *([] if not effective.instructions else [Capability[None](instructions=effective.instructions)]),
+            SavedContextWindows[None](partial(saved_context_window, store)),
+            model_defaults,
+            _SavedModelOverrides(_acp_model_overrides(store, model_name)),
+        ]
+        session_agent = template.with_plugins(bound, model=selected_model)
+        await stack.enter_async_context(session_agent)
+        config = await _session_config(
+            session,
+            store=store,
+            configured=plugin_capabilities,
+            global_file_paths=active_global_file_paths(loader.loaded_plugins()),
+        )
+        preview_target = _preview_target(plugin_capabilities, folder)
+    except BaseException:
+        with CancelScope(shield=True):
+            await _close_session_parts(loader, stack, 'error')
+        raise
+    return session_agent, loader, stack, config, preview_target
+
+
+_PROMPT_CAPABILITIES = schema.PromptCapabilities(embedded_context=True)
+
+
+async def _advertised_models(model: Model | str | None, *, store: SettingsStore) -> tuple[str, ...] | None:
+    """Selectable models for ACP's `model` config option: the configured model first, then saved non-chain models.
+
+    Returns `None` for a `Model` instance or a `chain:` selection, so ACP does not override the launch selection
+    with the first saved non-chain model.
+    """
+    if isinstance(model, Model) or (isinstance(model, str) and chain_name(model) is not None):
+        return None
+    saved = await to_thread.run_sync(store.models)
+    candidates = (model, *saved) if model is not None else saved
+    advertised = tuple(dict.fromkeys(name for name in candidates if chain_name(name) is None))
+    return advertised or None
+
+
+def _validate_launch_plugins(launch_plugins: Sequence[str]) -> None:
+    for plugin_name in launch_plugins:
+        if (excluded_reason := _EXCLUDED_PLUGINS.get(plugin_name)) is not None:
+            raise ValueError(f'`{plugin_name}` cannot run under `acp` ({excluded_reason})')
+
+
+def _lookup_session(
+    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, _PreviewTarget | None]],
+    session_id: str,
+) -> tuple[AbstractAgent[None, str], LiveRuntime, _PreviewTarget | None]:
+    entry = sessions.get(session_id)
+    if entry is None:
+        # Same -32002 harness's adapter raises for an unknown session; its helper is private.
+        raise acp.RequestError(-32002, 'Resource not found', {'sessionId': session_id})
+    return entry[0], entry[1].live_session, entry[3]
+
+
+async def _close_all_sessions(
+    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, _PreviewTarget | None]],
+    reason: SessionEndReason,
+) -> None:
+    with CancelScope(shield=True):
+        async with AsyncExitStack() as cleanup:
+            for _agent, loader, stack, _preview in list(sessions.values()):
+                cleanup.push_async_callback(_close_session_parts, loader, stack, reason)
+            sessions.clear()
+
+
+def _saved_global_file_paths(store: SettingsStore) -> tuple[str, ...]:
+    """Saved user-global instruction paths for `pax acp --stock`, honoring `/set` and saved `repo_context` opt-outs."""
+    for plugin in store.plugins():
+        if plugin.id == 'repo_context' and (not plugin.enabled or plugin.settings.get('global_files') is False):
+            return ()
+    return tuple(store.load().repo_context_global_file_paths)
 
 
 @asynccontextmanager
-async def open_acp_agent(
-    *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
+async def _open_stock_acp_agent(
+    *,
+    workspace: Path,
+    model: Model | str | None,
+    store: SettingsStore,
+    usage_limits: UsageLimits,
+    name: str,
+    version: str,
+    advertised: tuple[str, ...] | None,
 ) -> AsyncGenerator[PaxACPAgent]:
-    """The ACP adapter over the stock agent, open until the context exits.
-
-    `workspace` is where `pax acp` started; each session replaces it with the folder the client opens.
-
-    Every file write and shell command is held for approval, which the adapter asks the client for. `sub_agents`
-    is off: a delegated task cannot pass an approval up to the client yet
-    (https://github.com/pydantic/pydantic-ai/issues/4302).
-    """
-    async with open_stock_agent(
+    global_file_paths = await to_thread.run_sync(_saved_global_file_paths, store)
+    acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
+    async with open_configured_stock_agent(
         workspace=workspace,
         model=model,
         capabilities=[Permissions[None]('read-only')],
-        plugin_settings={'coder': {'sub_agents': False}},
+        plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
+        setting=acp_settings.__getitem__,
     ) as agent:
         yield PaxACPAgent(
             agent,
-            # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
-            name=agent_name(),
-            version=installed().version,
-            session_config=lambda session: _session_config(session, store=store),
+            name=name,
+            version=version,
+            session_config=lambda session: _session_config(session, store=store, global_file_paths=global_file_paths),
+            prompt_capabilities=_PROMPT_CAPABILITIES,
+            models=advertised,
             usage_limits=usage_limits,
         )
 
 
+@asynccontextmanager
+async def open_acp_agent(
+    *,
+    workspace: Path,
+    model: Model | str | None,
+    store: SettingsStore,
+    usage_limits: UsageLimits,
+    settings: Settings | None = None,
+    stock: bool = False,
+    launch_plugins: Sequence[str] = (),
+) -> AsyncGenerator[PaxACPAgent]:
+    """The ACP adapter over Pax, open until the context exits.
+
+    `workspace` is where `pax acp` started; each session loads its own `SessionPlugins` rooted at the folder
+    the client opens (`session.cwd`) and closes it on `session/close` or when this context exits. By default,
+    loads the user's enabled, drop-in, and `-x` plugins (excluding `ask_user` and `project_hooks`, and without reading
+    `.pax/settings.json`), applying their capabilities and model providers, with `coder`'s `sub_agents`
+    governed by the user-only `acp.sub_agents` setting (off by default while delegated approvals cannot reach
+    an ACP client). Pass `stock=True` to opt out and serve `open_stock_agent` alone.
+
+    File writes, shell commands (tools declaring a write `tool_kind` or recognized by `shell_command()`), and
+    `IPythonCodeMode` `run_code` calls are held for the client's approval; other tools from loaded plugins run
+    without prompting, as in the shell. `KeepDelegatesChecked` refuses any delegate that would run without
+    `Permissions('read-only')`.
+    """
+    # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
+    name, version = agent_name(), installed().version
+    advertised = await _advertised_models(model, store=store)
+    if stock:
+        if launch_plugins:
+            raise ValueError('--stock cannot be combined with launch_plugins')
+        async with _open_stock_acp_agent(
+            workspace=workspace,
+            model=model,
+            store=store,
+            usage_limits=usage_limits,
+            name=name,
+            version=version,
+            advertised=advertised,
+        ) as adapter:
+            yield adapter
+        return
+
+    _validate_launch_plugins(launch_plugins)
+    effective = (
+        settings
+        if settings is not None
+        else await to_thread.run_sync(lambda: resolve_settings(store.overrides(), stored=True))
+    )
+    console = Console(file=sys.stderr, force_terminal=False)
+    process = ProcessPlugins[None](store=store, builtin=STOCK_PLUGINS, launch=launch_plugins)
+    if launch_plugins:
+        process.check_launch({}, console=console)
+
+    model_name = model if isinstance(model, str) else None
+    acp_updates: dict[str, object] = {'permissions': 'read-only'}
+    if model_name is not None:
+        acp_updates['model'] = model_name
+    session_settings = effective.model_copy(update=acp_updates)
+    template = StockAgent(
+        model if isinstance(model, Model) else None,
+        deps_type=type(None),
+        output_type=str,
+        capabilities=[],
+    )
+    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, _PreviewTarget | None]] = {}
+
+    async def close_session(session_id: str) -> None:
+        if (entry := sessions.pop(session_id, None)) is not None:
+            _agent, loader, stack, _preview = entry
+            with CancelScope(shield=True):
+                await _close_session_parts(loader, stack, 'exit')
+
+    async def build_session(session: ACPSession) -> ACPSessionConfig[None]:
+        await close_session(session.session_id)
+        session_agent, loader, stack, config, preview_target = await _open_session_agent(
+            session,
+            process=process,
+            store=store,
+            console=console,
+            effective=effective,
+            session_settings=session_settings,
+            template=template,
+            model_name=model_name,
+        )
+        sessions[session.session_id] = (session_agent, loader, stack, preview_target)
+        return config
+
+    reason: SessionEndReason = 'error'
+    try:
+        yield _ManagedPaxACPAgent(
+            on_close=close_session,
+            session_context=partial(_lookup_session, sessions),
+            name=name,
+            version=version,
+            session_config=build_session,
+            prompt_capabilities=_PROMPT_CAPABILITIES,
+            models=advertised,
+            usage_limits=usage_limits,
+        )
+        reason = 'exit'
+    finally:
+        await _close_all_sessions(sessions, reason)
+
+
+@contextmanager
+def _protocol_stdout() -> Generator[TextIO | None]:
+    """Reserve original stdout for ACP JSON-RPC and redirect `sys.stdout` and fd 1 to stderr.
+
+    Keeps plugin `print()` calls and inherited child-process stdout off the protocol stream. Returns
+    `None` on Windows or when stdout/stderr lack real OS file descriptors (such as in-process capture
+    streams).
+    """
+    if sys.platform == 'win32':  # pragma: no cover
+        yield None
+        return
+    try:
+        stdout_fd = sys.stdout.fileno()
+        stderr_fd = sys.stderr.fileno()
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        yield None
+        return
+    sys.stdout.flush()
+    protocol_out = os.fdopen(os.dup(stdout_fd), 'w', encoding='utf-8')
+    restore_fd = os.dup(stdout_fd)
+    saved_stdout = sys.stdout
+    os.dup2(stderr_fd, stdout_fd)
+    sys.stdout = sys.stderr
+    try:
+        yield protocol_out
+    finally:
+        sys.stdout.flush()
+        os.dup2(restore_fd, stdout_fd)
+        os.close(restore_fd)
+        sys.stdout = saved_stdout
+        protocol_out.close()
+
+
 async def serve_acp(
-    *, workspace: Path, model: Model | str | None, store: SettingsStore, usage_limits: UsageLimits
+    *,
+    workspace: Path,
+    model: Model | str | None,
+    store: SettingsStore,
+    usage_limits: UsageLimits,
+    settings: Settings | None = None,
+    stock: bool = False,
+    launch_plugins: Sequence[str] = (),
 ) -> None:
-    """Serve the stock agent over ACP on stdin and stdout until the client disconnects."""
-    async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=usage_limits) as adapter:
-        # `session/close` is still unstable in the ACP SDK, whose router rejects it without this, as harness's does.
-        await acp.run_agent(adapter, use_unstable_protocol=True)
+    """Serve Pax over ACP on stdin and stdout until the client disconnects."""
+    with _protocol_stdout() as protocol_out:
+        async with open_acp_agent(
+            workspace=workspace,
+            model=model,
+            store=store,
+            usage_limits=usage_limits,
+            settings=settings,
+            stock=stock,
+            launch_plugins=launch_plugins,
+        ) as adapter:
+            # `session/close` is still unstable in the ACP SDK, whose router rejects it without this, as harness's does.
+            if protocol_out is None:
+                await acp.run_agent(adapter, use_unstable_protocol=True)
+                return
+            sys.stdout = protocol_out
+            try:
+                output_stream, input_stream = await acp.stdio.stdio_streams()
+            finally:
+                sys.stdout = sys.stderr
+            await acp.run_agent(
+                adapter,
+                input_stream=input_stream,
+                output_stream=output_stream,
+                use_unstable_protocol=True,
+            )

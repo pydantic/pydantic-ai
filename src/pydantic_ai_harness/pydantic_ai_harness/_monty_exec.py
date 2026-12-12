@@ -32,6 +32,7 @@ from opentelemetry import context as otel_context
 from typing_extensions import TypeIs, TypeVarTuple, Unpack
 
 from pydantic_ai._utils import is_async_callable, run_in_executor
+from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._typeguards import is_object_tuple, is_str_keyed_dict
 
@@ -96,15 +97,51 @@ def in_temporal_workflow() -> bool:
     return workflow is not None and workflow.in_workflow()
 
 
-# Running Monty inside a Temporal workflow
-# ----------------------------------------
+def in_durable_task_orchestration() -> bool:
+    """Whether this code runs in an Azure Durable Task orchestration, where Code Mode turns run as activities.
+
+    Reads `sys.modules` so the optional extra is never imported.
+    """
+    bridge = sys.modules.get('pydantic_ai_harness.azure_durable_task._bridge')
+    return bridge is not None and bridge.current_loop() is not None
+
+
+def unbounded_replay_engine() -> DurabilityEngineSpec | None:
+    """The engine running this code, when it's Azure Durable Task, which replays code on a loop that can't be stopped.
+
+    The Azure Durable Task SDK replays the orchestrator on a loop of its own, and nothing stops orchestrator
+    code that blocks without yielding. Sandboxed code there can't have an elapsed-time limit, since every
+    replay must take the recorded path, so a snippet that computes forever must not run there.
+
+    Only Azure Durable Task is gated for now. Every other engine keeps its current behavior until Monty has
+    a deterministic step budget (https://github.com/pydantic/monty/issues/1457), which every engine will then apply.
+    """
+    if not in_durable_task_orchestration():
+        return None
+    # In an orchestration the bridge is loaded, so the optional extra is imported.
+    azure = sys.modules['pydantic_ai_harness.azure_durable_task']
+    azure_spec: DurabilityEngineSpec = azure.AzureDurableTaskDurability.engine_spec
+    return azure_spec
+
+
+def replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:
+    """`configured` without the elapsed-time limit when sandboxed code runs in code a durable engine replays.
+
+    An elapsed timer may fire on the original run but not on its replay, and engines match recorded
+    units by position and type, not input, so the replay would silently take another branch.
+    """
+    return configured | {'max_feed_duration_secs': None} if replayed else configured
+
+
+# Running Monty on a loop that can't be woken from another thread
+# ---------------------------------------------------------------
 # Monty's bindings are async and complete each awaited call from Monty's own I/O thread by waking
 # the event loop the `await` started on (`loop.call_soon_threadsafe`). A Temporal workflow's event
-# loop cannot be woken that way, so the call would never complete. Inside a workflow, the
+# loop cannot be woken that way, so the call would never complete. On such a loop, the
 # helpers below therefore route every Monty call through an `anyio` blocking portal: a helper
 # thread running a normal asyncio loop. The workflow thread blocks until the sandbox suspends or
 # completes, exactly as it did with Monty's former sync bindings, and control is back in the
-# workflow between calls, where nested tools run as activities. Outside a workflow the portal is
+# workflow between calls, where nested tools run as activities. On any other loop the portal is
 # `None` and every helper is a plain `await`.
 
 
@@ -294,6 +331,8 @@ class MontyRunState:
     """False once a turn found that the server stores no sessions; the run's turns then stay in the workflow."""
     suspensions: int = 0
     """The pauses the session's turns made, which count toward its `max_suspensions` (see `TurnFeed`)."""
+    file_digests: set[str] = field(default_factory=set[str])
+    """The digests of the typed file items tool results handed the session, which Code Mode rebuilds from a result."""
     _pool_stack: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
     _session_stack: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
 
@@ -303,7 +342,7 @@ class MontyRunState:
         type_check: bool,
         type_check_stubs: str | None,
         limits: ResourceLimits,
-        in_temporal_workflow: bool = False,
+        use_portal: bool = False,
     ) -> AsyncMontySession:
         """Return the live REPL session, spawning or dialing the pool on first use.
 
@@ -311,7 +350,7 @@ class MontyRunState:
         """
         if self.pool is None:
             try:
-                if in_temporal_workflow:
+                if use_portal:
                     self.portal = self._pool_stack.enter_context(start_blocking_portal())
                 pool = AsyncMonty() if self.sandbox is None else await build_remote_pool(self.sandbox, limits)
                 self.pool = await _enter_monty(self._pool_stack, pool, self.portal)
@@ -349,6 +388,7 @@ class MontyRunState:
         self.stored_state = None
         self.suspensions = 0
         self.has_executed_feed = False
+        self.file_digests = set()
         await _release_monty(stack)
 
     async def aclose(self) -> None:
@@ -487,11 +527,22 @@ class TurnFeed:
     run_state: MontyRunState
     capture: PrintCapture
     limits: ResourceLimits
+    read_only_mounts: bool = False
+    escaped: bool = False
+    """Size turns with non-ASCII text escaped, as the engine sends them; see `wire_bytes`."""
 
     async def start(self, code: str, type_check_stubs: str | None) -> TurnSnapshot:
         state = self.run_state.stored_state
         limits = self._limits(restored_pauses=0)
-        request = TurnRequest(state, limits, self.capture.unused_bytes, code=code, type_check_stubs=type_check_stubs)
+        request = TurnRequest(
+            state,
+            limits,
+            self.capture.unused_bytes,
+            code=code,
+            type_check_stubs=type_check_stubs,
+            read_only_mounts=self.read_only_mounts,
+            escaped=self.escaped,
+        )
         return await self._turn(request)
 
     async def resume(self, encode: Callable[[], TurnResume]) -> TurnSnapshot:
@@ -503,7 +554,14 @@ class TurnFeed:
         except TypeError as error:  # pragma: lax no cover
             raise _unsendable_turn('TypeError', str(error), resuming=True) from None
         limits = self._limits(restored_pauses=1)
-        request = TurnRequest(self.run_state.stored_state, limits, self.capture.unused_bytes, resume=resume)
+        request = TurnRequest(
+            self.run_state.stored_state,
+            limits,
+            self.capture.unused_bytes,
+            resume=resume,
+            read_only_mounts=self.read_only_mounts,
+            escaped=self.escaped,
+        )
         return await self._turn(request)
 
     def _limits(self, *, restored_pauses: int) -> ResourceLimits:

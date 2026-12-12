@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
 
 import anyio
 
@@ -38,8 +39,9 @@ _FOREIGN_KEY_VIOLATION = '23503'
 class PostgresConversationStore(ConversationStore):
     """A [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore] in PostgreSQL.
 
-    Takes a caller-owned asyncpg-compatible pool, which the store never closes, like
-    `PostgresStepStore`. `table` is a prefix for the store's tables, created on first use, and
+    Pass either `pool` (a caller-owned asyncpg-compatible pool, like `PostgresStepStore` takes; a
+    connection is acquired per call) or `connection=` (a caller-owned asyncpg-compatible connection).
+    The store closes neither. `table` is a prefix for the store's tables, created on first use, and
     defaults to the step store's, so the two can share one prefix:
 
     - `{table}_conv_records(conversation_id PK, revision, head_id, scope, updated_at, record, title, metadata)`:
@@ -50,25 +52,47 @@ class PostgresConversationStore(ConversationStore):
     - `{table}_conv_branches(conversation_id, entry_id)`: the last entry of each branch a record lists.
 
     Binary and text parts at or above `media_threshold_bytes` (default 64 KiB) are externalized to
-    `media_store`, by default a `PostgresMediaStore` on the same pool with the table `{table}_media`,
-    which the step store shares too: media is keyed by content.
+    `media_store`, by default a `PostgresMediaStore` on the same pool or connection with the table
+    `{table}_media`, which the step store shares too: media is keyed by content.
 
     A save writes its new entries and the record in one transaction. Deleting a conversation also
     deletes the entries and messages no other conversation's history or branch uses; externalized
-    media stays. A save that continues from an entry a concurrent delete
+    media stays. A save, branch or fork that continues from an entry a concurrent delete
     is removing raises `ConversationConflict`; a message the delete is removing is written again.
+
+    On a pool, each write sets `READ COMMITTED` itself: its revision checks re-read a row a concurrent
+    write changed, which a stricter pool default would refuse with a serialization error instead.
+    On a `connection=`, the caller's transaction sets the isolation level.
+
+    On a `connection=`, every call runs in the transaction the caller has open, if any, so what the
+    store writes is committed or rolled back with the caller's own writes. A save or delete runs in a
+    savepoint, so a `ConversationConflict` undoes its writes to the conversation tables and the transaction
+    stays usable; media it externalized stays, as on a pool.
+    This store's calls take turns on the connection, as it runs one statement at a time; the caller must
+    not use it, directly or through another store, while one is running. The locks a call takes are held
+    until the caller's transaction ends: the ones on the histories a save or delete touches, and on first
+    use the one that creates the tables.
     """
 
     def __init__(
         self,
-        pool: PostgresPool,
+        pool: PostgresPool | None = None,
         *,
+        connection: PostgresConnection | None = None,
         table: str = 'step_persistence',
         media_store: MediaStore | None | _AutoMedia = 'auto',
         media_threshold_bytes: int = _DEFAULT_MEDIA_THRESHOLD_BYTES,
     ) -> None:
+        if (pool is None) == (connection is None):
+            raise ValueError('provide exactly one of `pool` or `connection=`')
         if not _TABLE_RE.fullmatch(table):
             raise ValueError(f'invalid table name: {table!r}')
+        media_store_type = PostgresMediaStore
+        if pool is None:
+            assert connection is not None
+            pool = _CallerConnection(connection)
+            media_store_type = _CallerConnectionMediaStore
+        self._on_caller_connection = connection is not None
         self._pool = pool
         self._table = table
         self._records = f'{table}_conv_records'
@@ -76,7 +100,7 @@ class PostgresConversationStore(ConversationStore):
         self._messages = f'{table}_conv_messages'
         self._branches = f'{table}_conv_branches'
         if media_store == 'auto':
-            media_store = PostgresMediaStore(pool, table=f'{table}_media')
+            media_store = media_store_type(pool, table=f'{table}_media')
         self._media_store: MediaStore | None = media_store
         self._media_threshold_bytes = media_threshold_bytes
         self._schema_ready = False
@@ -93,7 +117,9 @@ class PostgresConversationStore(ConversationStore):
             async with self._pool.acquire() as connection:
                 exists = ' AND '.join(f'to_regclass(${i}) IS NOT NULL' for i in range(1, len(tables) + 1))
                 if await connection.fetchval(f'SELECT {exists}', *tables):
-                    self._schema_ready = True
+                    # Tables created in a caller's open transaction are gone if it rolls back, and nothing
+                    # tells the store whether the ones it found are committed, so it looks on every call.
+                    self._schema_ready = not self._on_caller_connection
                     return
             async with self._pool.acquire() as connection, connection.transaction():
                 # `CREATE TABLE IF NOT EXISTS` is not race-free in Postgres: concurrent
@@ -145,7 +171,7 @@ class PostgresConversationStore(ConversationStore):
                 await connection.execute(
                     f'CREATE INDEX IF NOT EXISTS {self._branches}_entry ON {self._branches} (entry_id)'
                 )
-            self._schema_ready = True
+            self._schema_ready = not self._on_caller_connection
 
     async def read_record(self, conversation_id: str) -> ConversationRecord | None:
         await self._ensure_schema()
@@ -170,6 +196,13 @@ class PostgresConversationStore(ConversationStore):
             rows = await connection.fetch(query, *args)
         return [load_record(*row) for row in rows]
 
+    @asynccontextmanager
+    async def _write_transaction(self) -> AsyncGenerator[PostgresConnection]:
+        async with self._pool.acquire() as connection, connection.transaction():
+            if not self._on_caller_connection:
+                await connection.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+            yield connection
+
     async def write_record(
         self,
         record: ConversationRecord,
@@ -182,7 +215,7 @@ class PostgresConversationStore(ConversationStore):
             new_entries, media_store=self._media_store, threshold_bytes=self._media_threshold_bytes
         )
         try:
-            async with self._pool.acquire() as connection, connection.transaction():
+            async with self._write_transaction() as connection:
                 await self._write_record(connection, record, new_entries, messages, expected_revision)
         except Exception as error:
             # A concurrent delete released an entry this save points at: its parent, or a fork's head.
@@ -294,7 +327,7 @@ class PostgresConversationStore(ConversationStore):
             f' AND {column} IS NOT DISTINCT FROM ${i}' for i, column in enumerate(checks, start=len(columns) + 3)
         )
         await self._ensure_schema()
-        async with self._pool.acquire() as connection:
+        async with self._write_transaction() as connection:
             row = await connection.fetchrow(
                 f'UPDATE {self._records} SET {sets} WHERE conversation_id = $1 AND revision = $2{conditions} '
                 'RETURNING record, title, metadata',
@@ -309,7 +342,7 @@ class PostgresConversationStore(ConversationStore):
 
     async def delete_record(self, conversation_id: str, *, expected_revision: str) -> None:
         await self._ensure_schema()
-        async with self._pool.acquire() as connection, connection.transaction():
+        async with self._write_transaction() as connection:
             row = await connection.fetchrow(
                 f'SELECT head_id FROM {self._records} WHERE conversation_id = $1 AND revision = $2',
                 conversation_id,
@@ -447,3 +480,31 @@ class PostgresConversationStore(ConversationStore):
                 )
             )
         return entries
+
+
+class _CallerConnection:
+    """A `PostgresPool` over one caller-owned connection, which hands it to one call at a time.
+
+    An asyncpg connection runs one statement at a time, and two saves at once would nest one's
+    savepoint in the other's.
+    """
+
+    def __init__(self, connection: PostgresConnection) -> None:
+        self._connection = connection
+        self._lock = anyio.Lock()
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncGenerator[PostgresConnection]:
+        async with self._lock:
+            yield self._connection
+
+
+class _CallerConnectionMediaStore(PostgresMediaStore):
+    """A `PostgresMediaStore` on a caller-owned connection, which looks for its table on every call.
+
+    The table may have been created in a transaction the caller then rolled back.
+    """
+
+    async def _ensure_schema(self) -> None:
+        await super()._ensure_schema()
+        self._schema_ready = False

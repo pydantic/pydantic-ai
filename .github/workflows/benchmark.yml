@@ -77,6 +77,8 @@ jobs:
               # Root fixtures reset event-loop/instrumentation/cache state, share test timeouts and ports, track HTTP/test costs and check cache prefixes and span schemas.
               tests/_inline_snapshot.py|tests/_ports.py|tests/_timeouts.py|tests/cassette_hooks.py|tests/cassette_utils.py|tests/function_model_prefix.py) return 0 ;;
               tests/manifests.py|tests/span_schema.py) return 0 ;;
+              # `function_model_prefix.py` imports `ReplayModel` from the harness tests' package.
+              tests/harness/__init__.py|tests/harness/_replay_model.py) return 0 ;;
               # Other suites, cassettes and binary assets are not collected or requested by the workloads.
               tests/*) return 1 ;;
               pydantic_ai_slim/pydantic_ai/*)
@@ -85,7 +87,7 @@ jobs:
                   # Requests/replay use TestModel/FunctionModel; public exports also import these utilities.
                   models/__init__.py|models/_abstract.py|models/_continuation.py|models/_known_model_names.py) return 0 ;;
                   models/_prompt_cache.py|models/_request_timeout.py|models/_speech.py|models/_tool_call_ids.py) return 0 ;;
-                  models/_unwrap.py|models/concurrency.py) return 0 ;;
+                  models/_streamed_before_failing.py|models/_unwrap.py|models/concurrency.py) return 0 ;;
                   models/fallback.py|models/function.py|models/instrumented.py|models/test.py|models/wrapper.py) return 0 ;;
                   # `BatchModelRequests` and the `Model.batch_*` methods are exported, so these load with the core.
                   models/_batch_codec.py|models/_batch_model.py|models/_batch_settings.py|models/_in_memory_batch.py) return 0 ;;
@@ -101,7 +103,7 @@ jobs:
                   images/result.py|images/settings.py|images/test.py|images/wrapper.py) return 0 ;;
                   # Model instances bypass string dispatch; the remaining adapters/integrations stay unloaded.
                   workspaces/conformance.py) return 1 ;;
-                  __main__.py|_mcp.py|_mcp_apps.py|_mcp_compat.py|_model_errors.py|_ssrf.py|_thinking_part.py) return 1 ;;
+                  __main__.py|_mcp.py|_mcp_apps.py|_mcp_compat.py|_model_errors.py|_thinking_part.py) return 1 ;;
                   direct.py|mcp.py|prices.py|retries.py) return 1 ;;
                   _cli/*|common_tools/*|ext/*|durable_exec/*|embeddings/*|images/*) return 1 ;;
                   models/*|profiles/*|providers/*|realtime/*|ui/*) return 1 ;;
@@ -175,7 +177,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: '3.14'
-          enable-cache: true
+          enable-cache: false
 
       - name: Install dependencies
         run: uv sync --frozen
@@ -184,6 +186,7 @@ jobs:
         uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
         with:
           mode: simulation
+          cache-instruments: "false"
           # Simulation runs some benchmarks for minutes, past `faulthandler_timeout`. The stack dump it triggers reads
           # the running thread's frames without the GIL, and under Valgrind that read is slow enough to hit a freed
           # frame and segfault the process.

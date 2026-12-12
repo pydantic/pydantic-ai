@@ -18,7 +18,7 @@ flowchart TB
     accTitle: Skills: load SKILL.md instructions on demand
     accDescr: At run start, the Skills capability reads the workspace files under .agents/skills/, here code-review/SKILL.md and release-notes/SKILL.md. It puts each skill's name and description in the model's instructions. When a skill is needed, the model calls load_capability and gets a heading, the skill directory and the SKILL.md body.
     subgraph workspace["Workspace"]
-        files[".agents/skills/<br/>code-review/SKILL.md<br/>release-notes/SKILL.md"]
+        files[".agents/skills/<br/>code-review/SKILL.md<br/>release-notes/SKILL.md"]:::external
     end
     skills["Skills()"]:::capability
     model(["model"])
@@ -27,6 +27,8 @@ flowchart TB
     skills -->|"instructions: each skill's<br/>name and description"| model
     model <-->|"when a skill is needed:<br/>heading, skill directory,<br/>SKILL.md body"| load
     classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
 ## Installation
@@ -79,6 +81,8 @@ agent = Agent(
     capabilities=[LocalWorkspace('.'), Skills('.agents/skills')],
 )
 ```
+
+[Why the workspace is a separate capability](https://pydantic.dev/docs/ai/core-concepts/workspace/#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
 
 `Skills` does not search `.agents`, `.claude`, or your home directory
 automatically. Pass each library you want it to load; to layer several the way
@@ -166,17 +170,21 @@ reads the instructions at run time.
 The model reads the catalog as your instructions, so a skill whose `SKILL.md` is
 below `'operator'`
 [authority](https://pydantic.dev/docs/ai/core-concepts/workspace/#workspace-authority),
-such as one in a repository the operator doesn't control, stays out of it. The
-instructions point the model at two tools instead: it calls
-`list_skills` for their names and descriptions, with any `when_to_use` as the
-catalog shows it, and `load_skill` for one's instructions. Both reach it as
-tool output rather than as your instructions. With `read_files=True`,
-`read_skill_file` also reads the files of a skill `list_skills` lists, without
-loading it first, and they reach the model as tool output too.
-This costs a tool call when a task may need a skill. The tools offer the skills
-the run started with, read again on each call, and a skill skipped on that read,
-such as one an artifact scan now flags, is reported to the model in the tool's
-result rather than as a warning: the run warns about skips once, at its start.
+such as one in a repository the operator doesn't control, stays out of it.
+Instead, the instructions point the model at two tools whose results reach it as
+tool output rather than as your instructions:
+
+- `list_skills` returns those skills' names and descriptions, with any
+  `when_to_use` text.
+- `load_skill` returns one skill's instructions.
+
+With `read_files=True`, `read_skill_file` also reads the files of a skill
+`list_skills` lists, without loading it first. Each of these costs a tool call
+when a task may need a skill.
+
+The tools offer the skills the run started with, read again on each call. A
+skill skipped on that read, such as one an artifact scan now flags, is reported
+in the tool's result; the run warns about skips only once, at its start.
 
 Each skill takes the level of its own file, `Workspace.authority_of(path)`, in
 the workspace its library is read from. So with a run workspace at
@@ -350,19 +358,21 @@ works for [skills shipped with your application](#ship-skills-with-your-applicat
 A read returns at most 50,000 characters, and says which `offset` to pass to
 read on. A file over 10 MiB is refused.
 
-The tool refuses a skill the model has neither loaded with `load_capability`
-nor seen in `list_skills`, an
-absolute path, a path that leads outside the skill's directory through `..` or
-a symlink, and a file that is not UTF-8 text. It does not read a skill with
-`disable-model-invocation: true`, even after a host sends its `render()` as a
-prompt. A host-rendered skill the model can load becomes readable once the
-model loads it. The tool reads nothing from a workspace whose backend
-implements neither `SupportsRealpath` nor `SupportsCommands`, since it cannot
-resolve symlinks. When two `Skills` combine, only the libraries of one with
-`read_files=True` are readable. With a `scanner`, the text a read returns is
-scanned first, along with 1,000 characters on each side, and withheld if
-flagged, with a zero-duration `artifact_scan flagged` span whose action is
-`withheld`.
+The tool refuses:
+
+- a skill the model has neither loaded with `load_capability` nor seen in
+  `list_skills`
+- a skill with `disable-model-invocation: true`, even after a host sends its
+  `render()` as a prompt; a host-rendered skill the model can load becomes
+  readable once the model loads it
+- an absolute path, or a path that leads outside the skill's directory through
+  `..` or a symlink
+- a file that is not UTF-8 text
+
+It reads nothing from a workspace that can't resolve symlinks, such as a custom
+backend that only stores files. When two `Skills` combine, only the libraries of
+one with `read_files=True` are readable. With a `scanner`, the text a read
+returns is scanned first and withheld if flagged.
 
 `Skills` reads the libraries itself: the model does not need `FileSystem` or
 `Shell` to load a skill, and adding either does not change which files `Skills`
@@ -533,9 +543,17 @@ Skills(
 ```
 
 Pass at least one library directory, not the path of an individual skill
-package. Malformed frontmatter, invalid UTF-8, invalid or mismatched names, and an unreadable skill directory or `SKILL.md` warn and skip that skill. Missing libraries are skipped, and library paths that are files or skill packages and unreadable libraries are skipped with a warning, unless `missing_directories='error'`. Unknown selections and duplicate selected names fail at run start unless `unknown_names` or `duplicate_names` say otherwise.
+package. `missing_directories`, `duplicate_names`, and `unknown_names` decide
+whether a missing library, a duplicate skill name, or an unknown `include` or
+`exclude` name fails the run at its start.
 
 Two `Skills` on one agent combine into one catalog.
+
+## Telemetry
+
+`Skills` emits no spans of its own, apart from the scan decision below. It reads skill libraries through the run's workspace at the start of a run, and the model's `load_capability` and file reads are ordinary tool calls in core's tool spans.
+
+With an `ArtifactScanner`, each flagged skill adds a zero-duration `artifact_scan flagged` span with `artifact_scan.artifact='skill'` and an action of `skipped` or `withheld` (see [Artifact Scanning](https://pydantic.dev/docs/ai/harness/artifact-scanning/)); the matched text is recorded only when instrumentation includes content. A skill that is skipped or flagged is also reported once at the start of the run as a `UserWarning`.
 
 ## Further reading
 

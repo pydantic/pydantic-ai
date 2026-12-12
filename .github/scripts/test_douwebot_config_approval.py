@@ -10,10 +10,11 @@ import subprocess
 from pathlib import Path
 from typing import Any, get_args
 
+import publish_douwebot_review
 import pytest
 import yaml
 from category_classify_opencode import TOOL_GUIDANCE, Classification
-from douwebot_opencode_run import OPENCODE_GO, ZAI
+from douwebot_opencode_run import OPENCODE_GO, REFUSELESS
 from publish_douwebot_review import (
     EARLIER_REVIEW_ATTRIBUTIONS,
     REVIEW_ENGINES,
@@ -163,23 +164,7 @@ def test_ordinary_douwebot_keeps_config_denial_and_author_exemption(tmp_path: Pa
     assert 'skipping agent-config guard' in exempt.stdout
 
 
-def _at_claude_fork_guard() -> dict[str, Any]:
-    workflow = yaml.safe_load(WORKFLOW.with_name('at-claude.yml').read_text(encoding='utf-8'))
-    steps = workflow['jobs']['at-claude-fork']['steps']
-    return next(step for step in steps if step.get('name') == 'Check for modified config files')
-
-
-def _path_matcher(step: dict[str, Any]) -> str:
-    match = re.search(r"grep -qiE '([^']+)'", step['run'])
-    assert match is not None
-    return match.group(1)
-
-
-def test_fork_at_claude_guard_matches_douwebot_guard():
-    """The `@claude` fork job and douwebot guard the same agent config paths."""
-    assert _path_matcher(_at_claude_fork_guard()) == _path_matcher(_step('Check for modified config files'))
-
-
+@pytest.mark.skipif(shutil.which('jq') is None, reason='the gh stub filters payloads with jq')
 @pytest.mark.parametrize(
     ('path', 'denied'),
     [
@@ -193,12 +178,12 @@ def test_fork_at_claude_guard_matches_douwebot_guard():
         ('pydantic_ai_slim/pydantic_ai/agent/__init__.py', False),
     ],
 )
-def test_fork_at_claude_guard_denies_agent_config(tmp_path: Path, path: str, denied: bool):
-    """A fork author without write access cannot hand `@claude` a change to agent config."""
+def test_douwebot_guard_denies_agent_config(tmp_path: Path, path: str, denied: bool):
+    """An author without write access cannot hand douwebot a change to agent config."""
     result, _ = _run_step(
-        _at_claude_fork_guard(),
+        _step('Check for modified config files'),
         tmp_path,
-        {'AUTHOR_PERMISSION': 'read', 'FAKE_DIFF': f'diff --git a/{path} b/{path}\n'},
+        {'FAKE_PERMISSION': 'read', 'FAKE_DIFF': f'diff --git a/{path} b/{path}\n'},
     )
     assert result.returncode == (1 if denied else 0), f'stdout:\n{result.stdout}\nstderr:\n{result.stderr}'
 
@@ -384,7 +369,7 @@ def test_workflow_only_publishes_the_successful_review() -> None:
     assert '--model claude-opus-5-5[1m]' in claude['with']['claude_args']
     assert 'claude-opus-5-5' in REVIEW_ENGINES['claude']
     assert 'DEEPINFRA_API_KEY' not in opencode['env']
-    for provider in (OPENCODE_GO, ZAI):
+    for provider in (OPENCODE_GO, REFUSELESS):
         assert opencode['env'][provider.secret_variable] == f'${{{{ secrets.{provider.secret_variable} }}}}'
         assert REVIEW_ENGINES[provider.review_engine] == f'Reviewer: OpenCode ({provider.model})'
 
@@ -418,7 +403,7 @@ def test_category_classify_falls_back_to_opencode_only_on_a_usage_limit() -> Non
     assert opencode['env']['CLASSIFY_PROMPT'] == steps['classify']['with']['prompt']
     assert 'GH_TOKEN' not in opencode['env']
     assert 'DEEPINFRA_API_KEY' not in opencode['env']
-    for provider in (OPENCODE_GO, ZAI):
+    for provider in (OPENCODE_GO, REFUSELESS):
         assert opencode['env'][provider.secret_variable] == f'${{{{ secrets.{provider.secret_variable} }}}}'
 
     assert apply['needs'] == ['category-classify', 'category-classify-opencode']
@@ -563,6 +548,14 @@ def _douwebot_review(
             False,
             '',
             id='clean-opencode-deepinfra',
+        ),
+        pytest.param(
+            _douwebot_review(
+                17, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[], discussion=''), engine='opencode-refuseless'
+            ),
+            False,
+            '',
+            id='clean-opencode-refuseless',
         ),
         pytest.param(
             _douwebot_review(
@@ -725,3 +718,37 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
         assert entry['integrity'].startswith('sha512-'), path
     version = manifest['dependencies']['@opencode/cli']
     assert locked['node_modules/@opencode/cli']['version'] == locked['node_modules/@opencode/cli-linux-x64']['version'] == version
+
+
+@pytest.mark.skipif(shutil.which('jq') is None, reason='the step reads the payload with jq')
+@pytest.mark.parametrize(
+    ('repo', 'is_fork'),
+    [(None, 'true'), ({'fork': True}, 'true'), ({'fork': False}, 'false')],
+    ids=['head-repo-gone', 'fork', 'same-repository'],
+)
+def test_at_claude_counts_a_gone_head_repository_as_a_fork(
+    tmp_path: Path, repo: dict[str, bool] | None, is_fork: str
+):
+    """`at-claude` skips a pull request unless `get-pr-info` reports that it is not from a fork."""
+    workflow = yaml.safe_load(WORKFLOW.with_name('at-claude.yml').read_text(encoding='utf-8'))
+    (step,) = [step for step in workflow['jobs']['get-pr-info']['steps'] if step.get('id') == 'pr-info']
+    run = step['run'].replace('${{ github.event.pull_request.number || github.event.issue.number }}', PR_NUMBER)
+    output = tmp_path / 'output.txt'
+
+    result, _ = _run_step(
+        {'run': run},
+        tmp_path / 'step',
+        {'GITHUB_OUTPUT': str(output), 'FAKE_PULL_JSON': json.dumps({'head': {'repo': repo}})},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert output.read_text(encoding='utf-8') == f'is_fork={is_fork}\n'
+
+
+@pytest.mark.parametrize('engine', ['opencode-zai', 'opencode-deepinfra'])
+def test_publisher_publishes_no_new_review_under_a_retired_engine(monkeypatch: pytest.MonkeyPatch, engine: str):
+    """Old receipts still parse, but no run signs a new review with a provider the chain dropped."""
+    monkeypatch.setenv('HEAD_SHA', REVIEWED_HEAD)
+    monkeypatch.setenv('REVIEW_ENGINE', engine)
+    with pytest.raises(ValueError, match='Unknown review engine'):
+        publish_douwebot_review.main()

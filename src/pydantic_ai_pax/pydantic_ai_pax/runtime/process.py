@@ -1,6 +1,6 @@
 """What the live sessions of one Pax process share."""
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -109,15 +109,17 @@ class ClaiProcess(Generic[DepsT]):
         store: SettingsStore | None = None,
         *,
         builtin_plugins: Sequence[PluginSettings] = (),
+        only_plugins: Collection[str] | None = None,
         launch_plugins: Sequence[str] = (),
     ) -> Self:
         """The process over `store`, by default the user's settings database, with `builtin_plugins` shipped.
 
-        `launch_plugins` are loaded at the start of every session, enabled or not, without saving anything.
+        `only_plugins` limits this launch to those plugins, as `pax --minimal` does. `launch_plugins` are loaded at
+        the start of every session, enabled or not, without saving anything.
         """
         store = store or SettingsStore()
         conversations = SqliteSessionStore(database=store.path.with_name('sessions.db'))
-        plugins = ProcessPlugins[DepsT](store=store, builtin=builtin_plugins, launch=launch_plugins)
+        plugins = ProcessPlugins[DepsT](store=store, builtin=builtin_plugins, only=only_plugins, launch=launch_plugins)
         plugins.live = live = LiveRuntimes(conversations=conversations)
         return cls(
             store=store,
