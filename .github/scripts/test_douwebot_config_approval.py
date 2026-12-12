@@ -357,7 +357,22 @@ def test_workflow_only_publishes_the_successful_review() -> None:
     assert 'douwebot-opencode' in publish['needs']
     publish_step = next(step for step in publish['steps'] if step.get('id') == 'publish')
     assert "needs.douwebot-opencode.result == 'success'" in publish_step['if']
-    assert 'needs.douwebot-opencode.outputs.result' in publish_step['env']['REVIEW_RESULT']
+    # The result travels as an artifact: GitHub drops a job output whose value matches any secret.
+    assert 'result' not in review['outputs']
+    assert 'result' not in fallback['outputs']
+    assert publish_step['env']['REVIEW_RESULT_FILE'] == '${{ runner.temp }}/douwebot-result/result.json'
+    uploads = {
+        job_name: next(step for step in job['steps'] if step.get('uses', '').startswith('actions/upload-artifact@'))
+        for job_name, job in (('review', review), ('douwebot-opencode', fallback))
+    }
+    assert uploads['review']['with']['name'] == 'douwebot-review-result'
+    assert uploads['douwebot-opencode']['with']['name'] == 'douwebot-opencode-result'
+    assert all(upload['with']['if-no-files-found'] == 'error' for upload in uploads.values())
+    downloads = [step for step in publish['steps'] if step.get('uses', '').startswith('actions/download-artifact@')]
+    assert len(downloads) == 2
+    for download in downloads:
+        assert "'douwebot-opencode-result' || 'douwebot-review-result'" in download['with']['name']
+        assert download['with']['path'] == '${{ runner.temp }}/douwebot-result'
     assert (
         publish_step['env']['REVIEW_ENGINE']
         == "${{ needs.review.outputs.fallback != 'true' && 'claude' || needs.douwebot-opencode.outputs.engine }}"
@@ -736,7 +751,11 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
         assert entry['resolved'].startswith('https://registry.npmjs.org/'), path
         assert entry['integrity'].startswith('sha512-'), path
     version = manifest['dependencies']['@opencode/cli']
-    assert locked['node_modules/@opencode/cli']['version'] == locked['node_modules/@opencode/cli-linux-x64']['version'] == version
+    assert (
+        locked['node_modules/@opencode/cli']['version']
+        == locked['node_modules/@opencode/cli-linux-x64']['version']
+        == version
+    )
 
 
 @pytest.mark.skipif(shutil.which('jq') is None, reason='the step reads the payload with jq')
@@ -745,9 +764,7 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
     [(None, 'true'), ({'fork': True}, 'true'), ({'fork': False}, 'false')],
     ids=['head-repo-gone', 'fork', 'same-repository'],
 )
-def test_at_claude_counts_a_gone_head_repository_as_a_fork(
-    tmp_path: Path, repo: dict[str, bool] | None, is_fork: str
-):
+def test_at_claude_counts_a_gone_head_repository_as_a_fork(tmp_path: Path, repo: dict[str, bool] | None, is_fork: str):
     """`at-claude` skips a pull request unless `get-pr-info` reports that it is not from a fork."""
     workflow = yaml.safe_load(WORKFLOW.with_name('at-claude.yml').read_text(encoding='utf-8'))
     (step,) = [step for step in workflow['jobs']['get-pr-info']['steps'] if step.get('id') == 'pr-info']

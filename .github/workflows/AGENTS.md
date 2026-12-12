@@ -15,6 +15,10 @@ driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 It then validates the JSON object that ends the answer, so prose before the object passes, even prose that holds a `{`.
 Text after the object or the closing fence still fails.
 
+The review jobs hand the result to the publisher as an artifact, never a job output: GitHub drops a job output
+whose value contains any secret's value, even by coincidence, and the publisher then got an empty result.
+The publisher fails with a message naming the cause when the artifact is missing or empty.
+
 If GitHub rejects inline publication with HTTP 422, retry once with the findings in the review body.
 Recheck the live head before that retry. Preserve the verdict; body findings still prevent a clean approval.
 Cancellation keeps ordinary-label cleanup and comments that the review did not finish, naming no cause and saying per label how to run it again. Report actual review or publisher failures separately.

@@ -443,8 +443,9 @@ jobs:
       issues: read
       pull-requests: read
       actions: read
+    # The review result travels to `publish-review` as an artifact, not a job output: GitHub drops a job output whose
+    # value contains any secret's value, even by coincidence, and the publisher then got an empty result.
     outputs:
-      result: ${{ steps.review.outputs.structured_output }}
       fallback: ${{ steps.usage-limit.outputs.fallback }}
     steps:
       # Triage, below write, can add labels too. `douwebot:review-agent-config`
@@ -834,6 +835,39 @@ jobs:
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/${GITHUB_REPOSITORY}/contents/.github/scripts/douwebot_usage_limit.py?ref=${TRUSTED_REF}" > "$RUNNER_TEMP/douwebot_usage_limit.py"
           python3 -I "$RUNNER_TEMP/douwebot_usage_limit.py"
 
+      - name: Save review result
+        if: steps.review.outcome == 'success'
+        env:
+          REVIEW_RESULT: ${{ steps.review.outputs.structured_output }}
+          # A job output holding a secret's value was blanked by GitHub; an artifact and a PR comment are not, so
+          # refuse to publish a result that contains the value of any secret this job can see.
+          GUARD_CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          GUARD_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GUARD_LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$REVIEW_RESULT" ]; then
+            echo '::error::Claude Code finished without a structured review result.'
+            exit 1
+          fi
+          python3 -I -c 'import os, sys
+          r = os.environ["REVIEW_RESULT"]
+          hit = [k[6:] for k, v in os.environ.items() if k.startswith("GUARD_") and len(v) >= 8 and v in r]
+          sys.exit("::error::The review result contains the value of " + " and ".join(hit) + "; not publishing it." if hit else 0)'
+          mkdir -p "$RUNNER_TEMP/douwebot-result"
+          printf '%s' "$REVIEW_RESULT" > "$RUNNER_TEMP/douwebot-result/result.json"
+
+      # Artifacts on this repository are public; the result holds only the fields the publisher posts on the PR.
+      - name: Upload review result
+        if: steps.review.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: douwebot-review-result
+          path: ${{ runner.temp }}/douwebot-result/result.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
   douwebot-opencode:
     name: douwebot-opencode
     needs: review
@@ -846,7 +880,6 @@ jobs:
       pull-requests: read
       actions: read
     outputs:
-      result: ${{ steps.result.outputs.result }}
       engine: ${{ steps.opencode.outputs.engine }}
     steps:
       - *douwebot-request-guard
@@ -900,9 +933,19 @@ jobs:
 
       - id: result
         name: Validate completed review
-        run: python3 .github/scripts/douwebot_opencode_result.py "$RUNNER_TEMP/douwebot-opencode.ndjson"
+        run: python3 .github/scripts/douwebot_opencode_result.py "$RUNNER_TEMP/douwebot-opencode.ndjson" "$RUNNER_TEMP/douwebot-result/result.json"
         env:
           PYTHONPATH: ${{ runner.temp }}/douwebot-tools/python
+
+      # Artifacts on this repository are public; the result holds only the fields the publisher posts on the PR.
+      - name: Upload review result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: douwebot-opencode-result
+          path: ${{ runner.temp }}/douwebot-result/result.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
   publish-review:
     name: Publish douwebot review
@@ -915,13 +958,39 @@ jobs:
       issues: write
       pull-requests: write
     steps:
+      # A missing artifact leaves no result file, and the publisher fails on that with a message naming it.
+      - name: Download review result
+        if: needs.review.result == 'success' && (needs.review.outputs.fallback != 'true' || needs.douwebot-opencode.result == 'success')
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.review.outputs.fallback == 'true' && 'douwebot-opencode-result' || 'douwebot-review-result' }}
+          path: ${{ runner.temp }}/douwebot-result
+      # The artifact service can list a finalized upload seconds late, and the download step looks only once
+      # (https://github.com/actions/download-artifact/issues/505), so wait and download again before failing.
+      - name: Wait for a result the artifact list missed
+        id: unlisted
+        if: needs.review.result == 'success' && (needs.review.outputs.fallback != 'true' || needs.douwebot-opencode.result == 'success')
+        run: |
+          if [ ! -f "$RUNNER_TEMP/douwebot-result/result.json" ]; then
+            echo 'Review result not listed yet.'
+            echo 'missing=true' >> "$GITHUB_OUTPUT"
+            sleep 30
+          fi
+      - name: Download review result again
+        if: steps.unlisted.outputs.missing == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.review.outputs.fallback == 'true' && 'douwebot-opencode-result' || 'douwebot-review-result' }}
+          path: ${{ runner.temp }}/douwebot-result
       - name: Publish structured review from trusted default-branch code
         id: publish
         if: needs.review.result == 'success' && (needs.review.outputs.fallback != 'true' || needs.douwebot-opencode.result == 'success')
         env:
           GH_TOKEN: ${{ github.token }}
           TRUSTED_REF: ${{ github.event.repository.default_branch }}
-          REVIEW_RESULT: ${{ needs.review.outputs.fallback == 'true' && needs.douwebot-opencode.outputs.result || needs.review.outputs.result }}
+          REVIEW_RESULT_FILE: ${{ runner.temp }}/douwebot-result/result.json
           # An empty fallback engine reaches the publisher, which rejects it, rather than becoming `claude`.
           REVIEW_ENGINE: ${{ needs.review.outputs.fallback != 'true' && 'claude' || needs.douwebot-opencode.outputs.engine }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

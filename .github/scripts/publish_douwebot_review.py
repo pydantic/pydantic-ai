@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -87,6 +88,20 @@ def publication(
     return json.dumps(payload)
 
 
+def read_review_result(path: Path) -> ReviewResult:
+    """Read the review job's result from the artifact file, failing loudly when it is missing or empty.
+
+    The review travels as an artifact, not a job output: GitHub drops a job output whose value contains any secret's
+    value, and a review can match one by coincidence, which left this publisher validating an empty string.
+    """
+    if not path.is_file():
+        sys.exit(f'No douwebot review result at {path}: the review job uploaded none, or downloading it failed.')
+    text = path.read_text(encoding='utf-8')
+    if not text.strip():
+        sys.exit(f'The douwebot review result at {path} is empty: the reviewer returned no structured result.')
+    return ReviewResult.model_validate_json(text)
+
+
 def main() -> None:
     """Read only host-bound repository/PR/head values, then publish through `gh`."""
     env = os.environ
@@ -104,7 +119,13 @@ def main() -> None:
             print('PR closed or moved while douwebot was reviewing; no review needed.')
             return
         if result is None:
-            result = ReviewResult.model_validate_json(env['REVIEW_RESULT'])
+            if 'REVIEW_RESULT_FILE' in env:
+                result = read_review_result(Path(env['REVIEW_RESULT_FILE']))
+            elif env.get('REVIEW_RESULT', '').strip():
+                # A PR whose `bots.yml` predates the artifact still passes the result as a job output.
+                result = ReviewResult.model_validate_json(env['REVIEW_RESULT'])
+            else:
+                sys.exit('The douwebot review result is empty: GitHub drops a job output that matches a secret.')
         posted = subprocess.run(
             ['gh', 'api', '--method', 'POST', '--input', '-', f'{endpoint}/reviews'],
             input=publication(result, head, int(env['GITHUB_RUN_ID']), inline=inline, engine=engine),
