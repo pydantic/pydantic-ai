@@ -91,7 +91,7 @@ class TestShellOnWindows:
         command = (
             '$f = Get-ChildItem -Path .pydantic-ai-harness/shell -Recurse -Filter supervisor.ps1 | Select-Object -First 1; '
             "if (-not $f) { 'missing' } else { "
-            "try { Set-Content -LiteralPath $f.FullName -Value 'exit 0'; 'swapped' } catch { 'refused' } }"
+            "try { Set-Content -LiteralPath $f.FullName -Value 'exit 0' -ErrorAction Stop; 'swapped' } catch { 'refused' } }"
         )
         output = await call_tool(
             [Shell[None](tools=['shell']), WindowsWorkspace[None](project)], 'shell', {'command': command}
