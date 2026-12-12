@@ -1389,8 +1389,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         output_names = self._add_output_functions(ctx, callable_defs) if self.allow_final_output else {}
         inline_names = set(output_names)
-        if not await self._renders_sequential_async(ctx):
-            inline_names.update(name for name, tool_def in callable_defs.items() if tool_def.sequential)
+        sequential = {name for name, tool_def in callable_defs.items() if tool_def.sequential}
+        if sequential and not await self._renders_sequential_async(ctx):
+            inline_names |= sequential
 
         # `dynamic_catalog` keeps the catalog out of `run_code.description` (cache-stable
         # tool-defs block) and surfaces it via `get_instructions` instead. Stash it for the
@@ -1463,7 +1464,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     async def _renders_sequential_async(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether `sequential` tools are `async def`, which a durable run recorded before that keeps `def` for its replay.
 
-        The answer is fixed at the run's first step, so every step renders the same catalog.
+        Asked only once a step has a `sequential` tool, so a run without one records nothing for it, and fixed from
+        then on, so every later step renders the same catalog.
         """
         run_state = self._run_state
         if run_state is None:
