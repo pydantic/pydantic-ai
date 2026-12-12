@@ -49,6 +49,7 @@ from pydantic_ai._utils import is_str_dict, merge_json_schema_defs
 from pydantic_ai.exceptions import UserError
 
 _TRANSFORMER_MODULES = (
+    'pydantic_ai.models.cohere',
     'pydantic_ai.profiles.google',
     'pydantic_ai.profiles.openai',
     'pydantic_ai.providers.anthropic',

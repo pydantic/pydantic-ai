@@ -1543,6 +1543,19 @@ def test_cohere_command_r_plus():
     assert _normalize(profile) == snapshot({'supports_inline_system_prompts': True})
 
 
+@pytest.mark.skipif(not cohere_imports(), reason='cohere not installed')
+def test_cohere_command_a_native_output():
+    """Structured output via `response_format` is enabled only for the probed model families."""
+    profile = CohereProvider.model_profile('command-a-03-2025')
+    assert _normalize(profile) == snapshot(
+        {
+            'supports_inline_system_prompts': True,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+        }
+    )
+
+
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_deepseek_provider_deepseek_chat():
     """DeepSeek's own provider (OpenAI-compat) — three-layer merge."""
