@@ -17,7 +17,7 @@ from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import Context, attach, detach
 from opentelemetry.trace import StatusCode
-from pydantic import AfterValidator, BaseModel, TypeAdapter, ValidationError, model_serializer
+from pydantic import AfterValidator, BaseModel, JsonValue, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -41,6 +41,7 @@ from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    CapabilityOrdering,
     CombinedCapability,
     HandleDeferredToolCalls,
     Hooks,
@@ -52,7 +53,7 @@ from pydantic_ai.capabilities import (
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
 )
-from pydantic_ai.capabilities.instrumentation import Instrumentation
+from pydantic_ai.capabilities.instrumentation import Instrumentation, _masked_arguments_json  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -4521,6 +4522,7 @@ class ToolSpanProbe:
 def probe_tool_span(
     capabilities: Sequence[AgentCapability[Any]],
     *,
+    outside: Sequence[AgentCapability[Any]] = (),
     call_args: dict[str, Any] | None = None,
     version: Literal[2, 5] = 5,
     include_content: bool = True,
@@ -4559,7 +4561,7 @@ def probe_tool_span(
 
     agent = Agent(
         FunctionModel(model_fn),
-        capabilities=[instrumentation, *capabilities],
+        capabilities=[*outside, instrumentation, *capabilities],
         output_type=[str, DeferredToolRequests],
     )
 
@@ -4642,6 +4644,40 @@ def test_an_argument_an_execute_hook_changed_shows_the_marker_and_nothing_at_sta
     assert REPLACEMENT_URL not in probe.exported()
     if 'raises' not in case:
         assert probe.ran == [{'url': REPLACEMENT_URL, 'note': '', 'conn': None, 'opts': None, 'items': None}]
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_wrapper_ordered_outside_instrumentation_that_changes_an_argument_shows_the_marker() -> None:
+    """The arguments `Instrumentation` is handed are already rewritten, so they are not what the span compares with."""
+
+    class OutermostChangeUrl(ChangeUrlInWrap):
+        def get_ordering(self) -> CapabilityOrdering:
+            return CapabilityOrdering(position='outermost')
+
+    probe = probe_tool_span([], outside=[OutermostChangeUrl()])
+
+    assert probe.ran[0]['url'] == REPLACEMENT_URL
+    assert 'gen_ai.tool.call.arguments' not in probe.started[0]
+    assert probe.at_end == {'url': REDACTED}
+    assert SECRET_URL not in probe.exported()
+
+
+def test_masked_arguments_compare_a_single_dict_argument_with_the_models_arguments_only_for_a_key_it_did_not_send():
+    """A unit test: the single-parameter unwrap has no call that reaches it with a key the model also sent.
+
+    A hook that removes `note` and leaves one dict argument that itself holds the same `note` must not show the
+    removed value, and a value validation converted is marked like any other that differs from the model's.
+    """
+    model: JsonValue = {'note': 'x', 'opts': {'note': 'x'}}
+    call = ToolCallPart('fetch', model)
+
+    assert json.loads(_masked_arguments_json(call, model, {'opts': {'note': 'x'}})) == {
+        'note': REDACTED,
+        'opts': {'note': 'x'},
+    }
+    assert json.loads(_masked_arguments_json(call, model, {'params': {'note': 'x', 'opts': {'note': 'x'}}})) == model
+    converted = ToolCallPart('fetch', {'count': '5'})
+    assert json.loads(_masked_arguments_json(converted, {'count': '5'}, {'count': 5})) == {'count': REDACTED}
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
@@ -4762,7 +4798,8 @@ def test_arguments_that_are_not_json_never_fail_the_run(source: str) -> None:
         opaque_url=source == 'validator',
     )
 
-    assert probe.at_end == {'url': 'u'}
+    # A value validation converted is not the model's, so it is marked, as any value that differs.
+    assert probe.at_end == ({'url': REDACTED} if source == 'validator' else {'url': 'u'})
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

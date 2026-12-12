@@ -936,7 +936,6 @@ class Instrumentation(AbstractCapability[Any]):
                 args,
                 model_args,
                 active=can_change_executed and include_content and span.is_recording(),
-                shortcut=not can_change_validated,
             )
             try:
                 # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
@@ -1060,7 +1059,7 @@ def _masked_arguments_json(call: ToolCallPart, model_args: JsonValue, executed: 
     if isinstance(executed, dict) and isinstance(model_args, dict) and len(executed) == 1:
         # A tool with a single model parameter receives the model's arguments under its name.
         [(key, value)] = executed.items()
-        if isinstance(value, dict) and list(model_args) != [key]:
+        if isinstance(value, dict) and key not in model_args:
             executed = value
     masked = _mask_argument(model_args, executed)
     return call.args_as_json_str() if masked == model_args else safe_to_json(masked).decode()
@@ -1081,7 +1080,6 @@ class _ExecutedArgsRecorder:
         model_args: JsonValue,
         *,
         active: bool,
-        shortcut: bool,
     ) -> None:
         self._serialize = serialize
         self._attribute = attribute
@@ -1089,8 +1087,6 @@ class _ExecutedArgsRecorder:
         self._model_args = model_args
         self._active = active
         self._args = args
-        # With no validation hook, arguments that serialize like the validated ones are the model's call.
-        self._validated_json = serialize(args) if active and shortcut else None
         self._handed_over_json: str | None = None
 
     def record(self, final_args: dict[str, Any], handed_over: bool) -> None:
@@ -1105,11 +1101,9 @@ class _ExecutedArgsRecorder:
         # Without a hand-over a hook raised, and the tool never ran: the last object a hook was handed holds
         # what the hooks left, including an edit made in place before the raise.
         executed_json = self._handed_over_json if self._handed_over_json is not None else self._serialize(self._args)
-        if executed_json == self._validated_json:
-            arguments = self._call.args_as_json_str()
-        else:
-            arguments = _masked_arguments_json(self._call, self._model_args, _json_value(executed_json))
-        span.set_attribute(self._attribute, arguments)
+        span.set_attribute(
+            self._attribute, _masked_arguments_json(self._call, self._model_args, _json_value(executed_json))
+        )
 
 
 def _record_retry(span: Span, names: InstrumentationNames, error: BaseException, run_context: RunContext[Any]) -> None:
