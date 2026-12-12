@@ -48,6 +48,7 @@ from .._enqueue import (
     PendingMessagePriority,
     PendingMessageQueue,
 )
+from .._file_input import text_file_content
 from .._framing import (
     SYSTEM_TAG,
     LookalikeSource,
@@ -616,15 +617,19 @@ def _tool_lookalikes(
     result (`ToolReturn.content`) is a user prompt in a standard run, so the user's. Read from what the tool returned,
     not from the wire content, which holds the frames the session itself wraps a file in.
     """
-    tool_texts = _item_texts(result_part.content_items(mode='str', wrap_if_error=False))
-    user_texts = _item_texts([user_content] if isinstance(user_content, str) else user_content or [])
+    tool_items = result_part.content_items(mode='str', wrap_if_error=False)
+    user_items = [user_content] if isinstance(user_content, str) else user_content or []
+    # The frame the session wraps a tool's file in names it by identifier, which the tool wrote.
+    tool_texts = [*_item_texts(tool_items), *(file.identifier for file in result_part.files)]
     found: _LiveLookalikes = []
-    if tags := lookalike_tags('\n\n'.join(tool_texts)):
+    if tags := lookalike_tags('\n\n'.join([*tool_texts, *_file_item_texts(tool_items)])):
         found.append(
             ('tool', tags, LookalikeNaming(tool_name=call_part.tool_name, tool_call_id=call_part.tool_call_id))
         )
-    if tags := lookalike_tags('\n\n'.join(user_texts)):
+    if tags := lookalike_tags('\n\n'.join(_item_texts(user_items))):
         found.append(('user', tags, LookalikeNaming()))
+    if tags := lookalike_tags('\n\n'.join(_file_item_texts(user_items))):
+        found.append(('file', tags, LookalikeNaming()))
     return found
 
 
@@ -635,6 +640,12 @@ def _item_texts(items: Sequence[object]) -> list[str]:
         for item in items
         if isinstance(item, (str, TextContent))
     ]
+
+
+def _file_item_texts(items: Sequence[object]) -> list[str]:
+    """The text of the text files among `items`, as a standard run checks them (`text_file_content`)."""
+    texts = (text_file_content(item, inlines_text_file=lambda _: False) for item in items)
+    return [text for text in texts if text is not None]
 
 
 @dataclass(frozen=True)

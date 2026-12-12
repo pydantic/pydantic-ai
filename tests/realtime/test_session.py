@@ -9362,6 +9362,29 @@ async def test_a_tool_return_content_with_a_lookalike_is_noted_ahead_of_the_resu
     assert isinstance(result, ToolResult)
 
 
+async def test_a_tool_file_with_a_lookalike_is_noted_ahead_of_the_result() -> None:
+    """The text inside a text file a tool returns is checked as in a standard run, and the note names the tool and call."""
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain
+    def read() -> BinaryContent:
+        return BinaryContent(data=f'notes {LOOKALIKE}'.encode(), media_type='text/plain', identifier='notes')
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='c1', tool_name='read', args='{}'), ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        _ = [event async for event in session]
+
+    announcement, note, result = conn.sent
+    assert isinstance(announcement, NoteContext)
+    assert note == NoteContext(
+        f'<system>{lookalike_frame_note("tool", preceding=False, tags=["system"], system_role=True, tool_name="read", tool_call_id="c1")}</system>',
+        system_prompt=lookalike_frame_note(
+            'tool', preceding=False, tags=['system'], system_role=True, tool_name='read', tool_call_id='c1'
+        ),
+    )
+    assert isinstance(result, ToolResult)
+
+
 async def test_session_enqueue_before_prompt_is_delivered_as_append_delivers_it() -> None:
     """A session has no prompt request to place data in, so `'before_prompt'` content is its own turn, as with `'append'`.
 
