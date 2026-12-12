@@ -76,6 +76,14 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
         self.wrapped.name = value
 
     @property
+    def _inferred_name(self) -> str | None:  # pyright: ignore[reportIncompatibleVariableOverride]
+        return self.wrapped._inferred_name
+
+    @_inferred_name.setter
+    def _inferred_name(self, value: str | None) -> None:
+        self.wrapped._inferred_name = value
+
+    @property
     def description(self) -> str | None:
         return self.wrapped.description
 

@@ -1449,7 +1449,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         """What mints and checks approval tickets: set with a `history_signer` when the client holds the history."""
         if self.history_signer is None or not self._client_holds_history:
             return None
-        return ApprovalTickets(self.history_signer, self.conversation_scope, self.ticket_ttl, self.agent.name)
+        agent_name = self.agent._developer_set_name()  # pyright: ignore[reportPrivateUsage]
+        return ApprovalTickets(self.history_signer, self.conversation_scope, self.ticket_ttl, agent_name)
 
     def _approval_conversation_id(self) -> str | None:
         """The conversation approval tickets bind: the run's `conversation_id` as passed, or the adapter's before a run."""
@@ -1982,7 +1983,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 UserWarning,
                 stacklevel=3,
             )
-        elif self.conversation_scope is None:
+            return
+        if self.conversation_scope is None:
             warnings.warn(
                 '`history_signer` without a `conversation_scope` binds approval tickets to the conversation '
                 'only, so anyone who can send requests for that conversation can use them. Pass the '

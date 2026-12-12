@@ -109,7 +109,7 @@ class ApprovalTickets:
     """The authenticated user or tenant the tickets are for: `UIAdapter.conversation_scope`."""
     ttl: timedelta | None
     audience: str | None = None
-    """The agent the tickets are for, by its `name`: a ticket from another agent sharing the signer's key isn't valid here."""
+    """The agent the tickets are for, by the `name` its developer gave it: a ticket from another agent sharing the signer's key isn't valid here."""
 
     @property
     def _context(self) -> bytes:

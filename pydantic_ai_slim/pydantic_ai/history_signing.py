@@ -22,8 +22,10 @@ __all__ = ('HistorySigner', 'HMACHistorySigner')
 class HistorySigner(ABC):
     """Signs payloads into tokens a client holds, and checks the tokens it sends back.
 
-    Implement it to sign with a key management service or with public-key signatures. Pydantic AI
-    ships [`HMACHistorySigner`][pydantic_ai.history_signing.HMACHistorySigner].
+    Implement it to sign with public-key signatures, for example. `sign` and `verify` are called on the
+    event loop, so they have to be fast and local: load the key when the app starts, rather than calling a
+    service for each token. Pydantic AI ships
+    [`HMACHistorySigner`][pydantic_ai.history_signing.HMACHistorySigner].
     """
 
     @abstractmethod

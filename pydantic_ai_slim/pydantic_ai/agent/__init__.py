@@ -1824,6 +1824,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     def name(self, value: str | None) -> None:
         """Set the name of the agent, used for logging."""
         self._name = value
+        self._inferred_name = None
 
     @property
     def description(self) -> str | None:

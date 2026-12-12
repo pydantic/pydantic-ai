@@ -16,6 +16,7 @@ from dirty_equals import IsStr
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied, _utils
 from pydantic_ai._approval_tickets import ApprovalTickets, args_digest, conversation_digest
+from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.history_signing import HistorySigner, HMACHistorySigner
@@ -449,10 +450,26 @@ async def test_protocol_without_tickets_rejects_every_approval():
         ModelRequest.user_text_prompt('delete a.txt'),
         ModelResponse(parts=[ToolCallPart('delete_file', {'path': 'a.txt'}, tool_call_id='del-1')]),
     ]
-    run_input = MessagesInput(history, DeferredToolResults(approvals={'del-1': True}))
-    adapter = NoTicketsAdapter(
-        agent.agent, run_input, history_signer=HMACHistorySigner({'k1': KEY_A}), conversation_scope='alice'
+    approved = DeferredToolResults(approvals={'del-1': True})
+    signer = HMACHistorySigner({'k1': KEY_A})
+
+    # With the history on the server the signer is ignored, so there's nothing to say about tickets.
+    server_held = NoTicketsAdapter(
+        agent.agent,
+        MessagesInput([], approved),
+        history_signer=signer,
+        conversation_scope='alice',
+        manage_message_history='server',
     )
+    with pytest.warns(UserWarning) as record:
+        async for _ in server_held.run_stream_native(message_history=history):
+            pass
+    assert [str(warning.message).split(' when ')[0] for warning in record] == ['`history_signer` is ignored']
+    assert agent.executed == [('a.txt', None)]
+    agent.executed.clear()
+
+    run_input = MessagesInput(history, approved)
+    adapter = NoTicketsAdapter(agent.agent, run_input, history_signer=signer, conversation_scope='alice')
 
     with (
         pytest.warns(UserWarning, match='`NoTicketsAdapter`, which carries no approval tickets'),
@@ -580,7 +597,7 @@ async def test_vercel_results_handed_to_another_worker_are_checked():
     signer = HMACHistorySigner({'k1': KEY_A})
     request = await _vercel_ask(agent, signer)
 
-    def adapter(signature: str | None) -> VercelAIAdapter[None, str | DeferredToolRequests]:
+    def adapter(signature: str | None, chat_id: str = 'chat-1') -> VercelAIAdapter[None, str | DeferredToolRequests]:
         responded = UIMessage(
             id='a1',
             role='assistant',
@@ -593,10 +610,14 @@ async def test_vercel_results_handed_to_another_worker_are_checked():
                 )
             ],
         )
-        return _vercel_adapter(agent, SubmitMessage(id='chat-1', messages=[_user(), responded]), signer)
+        return _vercel_adapter(agent, SubmitMessage(id=chat_id, messages=[_user(), responded]), signer)
 
     with pytest.raises(UserError, match="The answer to tool call 'del-1' carries no approval ticket"):
         adapter(None).deferred_tool_results
+    with pytest.raises(
+        UserError, match="The approval ticket for tool call 'del-1' was issued for another conversation"
+    ):
+        adapter(request['signature'], 'chat-2').deferred_tool_results
 
     results = adapter(request['signature']).deferred_tool_results
     assert results == DeferredToolResults(approvals={'del-1': True}, answered_by={'del-1': 'alice'})
@@ -840,6 +861,32 @@ async def test_ag_ui_a_ticket_is_only_valid_for_the_agent_that_issued_it():
 
 
 @requires_ag_ui_interrupts
+@pytest.mark.parametrize('wrapped', [False, True])
+async def test_ag_ui_a_ticket_outlives_the_inference_of_an_agents_name(wrapped: bool):
+    """A run started outside the adapter names an unnamed agent after a variable, which must not void its tickets.
+
+    It depends on what each process ran: a worker that calls `agent.run()` has a name the web process never gets.
+    """
+    agent = DeleteAgent()
+    signer = HMACHistorySigner({'k1': KEY_A})
+    resume = _approve((await _agui_interrupt(agent, signer))['id'])
+
+    support_agent = WrapperAgent(agent.agent) if wrapped else agent.agent
+    async with support_agent.run_stream('delete a.txt') as result:
+        await result.get_output()
+    assert agent.agent.name == 'support_agent'
+
+    assert _run_errors(await _agui_events(agent, _agui_input(resume), signer)) == []
+    assert agent.executed == [('a.txt', None)]
+
+    # A name the developer sets binds, even the one that was inferred.
+    agent.agent.name = 'support_agent'
+    assert _run_errors(await _agui_events(agent, _agui_input(resume), signer)) == [
+        IsStr(regex='.*carries no valid approval ticket.*')
+    ]
+
+
+@requires_ag_ui_interrupts
 @pytest.mark.parametrize(
     'case',
     [
@@ -1037,20 +1084,6 @@ def test_hmac_signer_binds_the_context():
     token = signer.sign(b'{}', context=b'alice')
     assert signer.verify(token, context=b'alice') == b'{}'
     assert signer.verify(token, context=b'bob') is None
-
-
-@requires_vercel
-def test_before_a_run_approval_tickets_bind_the_adapters_conversation():
-    agent = DeleteAgent()
-    adapter = VercelAIAdapter(
-        agent.agent,
-        SubmitMessage(id='chat-1', messages=[_user()]),
-        sdk_version=6,
-        history_signer=HMACHistorySigner({'k1': KEY_A}),
-        conversation_scope='alice',
-    )
-
-    assert adapter._approval_conversation_id() == 'chat-1'  # pyright: ignore[reportPrivateUsage]
 
 
 @requires_vercel

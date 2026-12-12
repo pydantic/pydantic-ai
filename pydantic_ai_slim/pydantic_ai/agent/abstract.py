@@ -468,6 +468,9 @@ class _FinalResultCut:
 class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     """Abstract superclass for [`Agent`][pydantic_ai.agent.Agent], [`WrapperAgent`][pydantic_ai.agent.WrapperAgent], and your own custom agent implementations."""
 
+    _inferred_name: str | None = None
+    """The name `_infer_name` gave this agent, `None` if it has none or its developer set one since."""
+
     @property
     @abstractmethod
     def model(self) -> models.Model | models.KnownModelName | str | None:
@@ -2409,6 +2412,14 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """Whether a model request hook rejected the response `run_stream()` streamed with `ModelRetry`."""
         return self.is_model_request_node(node) and isinstance(node._result, _agent_graph.ModelRequestNode)  # pyright: ignore[reportPrivateUsage]
 
+    def _developer_set_name(self) -> str | None:
+        """The agent's `name`, unless it was inferred.
+
+        An inferred name depends on which runs this process has started, so it can't identify the agent in anything
+        another process, or this one later, has to check.
+        """
+        return None if self.name == self._inferred_name else self.name
+
     def _infer_name_from_generator(self, generator_frame: FrameType | None) -> None:
         """Infer the agent name for a method that runs as an `asynccontextmanager` generator, from its caller's frame.
 
@@ -2437,6 +2448,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         # that name; the check and the assignment are not atomic, so only that last window remains.
         if found is not None and self.name is None:
             self.name = found
+            self._inferred_name = found
 
     def _entry_point_caller(self, function_frame: FrameType) -> FrameType | None:
         """The caller of the entry point running in `function_frame`, past the frames that hold this agent as `self`.
