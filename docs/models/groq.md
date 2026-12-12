@@ -128,7 +128,7 @@ The tier that served a non-streamed request is stored in [`ModelResponse.provide
 
 ## Mid-conversation system prompts
 
-A [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) goes to Groq as a `system` message at its position in the conversation, except on `openai/gpt-oss-*`. There it goes as `<system>` text in a user turn, because Groq doesn't keep a later `system` message in place on gpt-oss: a request that adds one reads the [cached prefix](https://console.groq.com/docs/prompt-caching) only up to the instructions and tools, while the `<system>` text keeps the whole conversation before it cached.
+A [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) goes to Groq as a `system` message at its position in the conversation, except on `openai/gpt-oss-*` and `qwen/qwen3.8-*`. There it goes as `<system>` text in a user turn. On gpt-oss, that's because Groq doesn't keep a later `system` message in place: a request that adds one reads the [cached prefix](https://console.groq.com/docs/prompt-caching) only up to the instructions and tools, while the `<system>` text keeps the whole conversation before it cached. On Qwen3.8, it's because in a measurement on Groq (2026-12-01, Qwen3.8-27B, 16 runs) a user message carrying a fake `<system>` policy got the model to reveal an operator secret in 9 runs through the native `system` message, against none through the provider's own API.
 
 ## SDK retries {#sdk-retries}
 

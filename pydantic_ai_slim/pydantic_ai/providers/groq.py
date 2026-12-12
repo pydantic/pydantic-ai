@@ -113,7 +113,9 @@ class GroqProvider(Provider[AsyncGroq]):
                 # Groq doesn't keep a mid-conversation `system` message in place on gpt-oss, so a request that adds
                 # one only reads the cached prefix up to the instructions and tools; the same text as `<system>` in
                 # a user turn keeps the whole prefix cached: https://github.com/pydantic/pydantic-ai/issues/14516
-                supports_inline_system_prompts=not model_name.startswith('openai/gpt-oss-'),
+                # Qwen3.8 is the family profile's call: it gives a native system message too much weight against a
+                # user message written to look like the application (see `qwen_model_profile`).
+                supports_inline_system_prompts=not model_name.startswith(('openai/gpt-oss-', 'qwen/qwen3.8-')),
                 supports_json_object_output=True,
                 # Groq answers other images with a 400, "supported formats are jpeg, png, webp, gif"
                 # (`tests/models/test_file_format_support.py`).
