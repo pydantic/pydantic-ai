@@ -40,6 +40,7 @@ from pydantic_ai._utils import get_traceparent
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    CombinedCapability,
     HandleDeferredToolCalls,
     Hooks,
     ProcessHistory,
@@ -4443,7 +4444,16 @@ def test_tool_span_records_the_arguments_a_before_tool_execute_hook_left_for_the
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-@pytest.mark.parametrize('chain', ['redact_then_raise', 'redact_in_place_then_defer'])
+@pytest.mark.parametrize(
+    'chain',
+    [
+        'redact_then_raise',
+        'redact_in_place_then_defer',
+        'wrapped_redact_then_raise',
+        'dynamic_redact_then_raise',
+        'wrapped_redact_in_place_then_defer',
+    ],
+)
 def test_tool_span_never_holds_an_argument_a_hook_removed(chain: str) -> None:
     """Whichever `before_tool_execute` hook removes a value, the `execute_tool` span never carries it, not even when it starts.
 
@@ -4455,7 +4465,7 @@ def test_tool_span_never_holds_an_argument_a_hook_removed(chain: str) -> None:
         async def before_tool_execute(
             self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
         ) -> dict[str, Any]:
-            if chain == 'redact_in_place_then_defer':
+            if chain.endswith('redact_in_place_then_defer'):
                 args['url'] = 'https://example.com/[redacted]'
                 raise ApprovalRequired()
             return {**args, 'url': 'https://example.com/[redacted]'}
@@ -4465,6 +4475,9 @@ def test_tool_span_never_holds_an_argument_a_hook_removed(chain: str) -> None:
             self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
         ) -> dict[str, Any]:
             raise ModelRetry('try again')
+
+    def dynamic_group(ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        return CombinedCapability([Redact(), Raise()])
 
     started: list[dict[str, Any]] = []
 
@@ -4478,9 +4491,12 @@ def test_tool_span_never_holds_an_argument_a_hook_removed(chain: str) -> None:
     provider = TracerProvider()
     provider.add_span_processor(RecordStarts())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    capabilities: dict[str, list[AbstractCapability[Any]]] = {
+    capabilities: dict[str, list[Any]] = {
         'redact_then_raise': [Redact(), Raise()],
         'redact_in_place_then_defer': [Redact()],
+        'wrapped_redact_then_raise': [WrapperCapability(CombinedCapability([Redact(), Raise()]))],
+        'dynamic_redact_then_raise': [dynamic_group],
+        'wrapped_redact_in_place_then_defer': [WrapperCapability(Redact())],
     }
     chain_capabilities = capabilities[chain]
 

@@ -1042,13 +1042,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: dict[str, Any],
     ) -> dict[str, Any]:
-        try:
-            for capability in self._dispatch:
-                if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                    args = await capability.before_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args)
-        finally:
-            # Also when a later capability raises: what the earlier ones left is what the span records.
-            record_executed_tool_args(ctx, args)
+        for capability in self._dispatch:
+            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                args = await capability.before_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args)
+                # After each hook, not once at the end: a later hook that raises must not lose what the earlier
+                # ones left, and an enclosing group, which has only the arguments it was handed, must not overwrite it.
+                record_executed_tool_args(ctx, args)
         return args
 
     async def after_tool_execute(
