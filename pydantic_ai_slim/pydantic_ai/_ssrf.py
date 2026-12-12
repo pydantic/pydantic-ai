@@ -645,9 +645,11 @@ def _domain_key(host: str) -> str:
     would otherwise key as `evil.com.` and miss an `evil.com` entry. Stripping afterwards covers
     every character that maps to a separator without this having to enumerate them.
 
-    A label `idna` rejects (empty, or longer than 63 characters) is left as-is: it names a
-    host DNS cannot resolve, so the raw string is the only key it can have. The separators are
-    folded before encoding as well, so that a repeated one does not push the host onto that path.
+    A host `idna` rejects, such as one with the symbol label `\u2603`, keys as the stdlib codec spells it, which
+    is the spelling a punycode URL for it keys to. Only a host neither codec encodes (an empty label, or one over 63
+    characters) or one longer than a DNS name is left as-is: it names a host DNS cannot resolve, so the raw string
+    is the only key it can have. The separators are folded before encoding as well, so that a repeated one does not
+    push the host onto that path.
     """
     for separator in _IDNA_LABEL_SEPARATORS:
         host = host.replace(separator, '.')
@@ -662,8 +664,6 @@ def _domain_key(host: str) -> str:
     except UnicodeError:
         if len(host) > _MAX_HOST_LENGTH:
             return host
-        # A label UTS 46 refuses, such as `\u2603.net`, still has the punycode spelling the stdlib codec gives
-        # it, which a URL written in punycode keys to. Keying the entry as-is would let that URL past a blocklist.
         try:
             key = host.encode('idna').decode('ascii')
         except UnicodeError:

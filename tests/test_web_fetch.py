@@ -507,8 +507,8 @@ class TestWebFetchLocalTool:
 
         The SSRF check resolves the hostname before httpx2 parses it, and the resolver accepts it.
         Resolution is stubbed with a public address, so the test reaches httpx2's rejection without
-        the runner's DNS, which can fail and raise first. A DEL character is not part of any IDNA
-        label, so it reaches httpx2 unchanged.
+        the runner's DNS, which can fail and raise first. The host is ASCII, so `safe_download` passes
+        it to httpx2 without IDNA-encoding it.
         """
         monkeypatch.setattr('pydantic_ai._ssrf.resolve_hostname', AsyncMock(return_value=['93.184.215.14']))
         url = 'https://a\x7fb.example/'

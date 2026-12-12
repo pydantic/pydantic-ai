@@ -2226,7 +2226,8 @@ class TestSafeDownload:
 
     async def test_host_longer_than_a_dns_name_is_not_encoded(self, mock_dns: AsyncMock) -> None:
         """A host longer than a DNS name is compared as written and refused as a URL, without reaching the encoder."""
-        host = '.'.join(['\u00df' * 50] * 6)
+        # UTS 46 ignores a soft hyphen, so without the cap this host would key and dial as `example.com`.
+        host = 'exa' + '\u00ad' * 250 + 'mple.com'
         assert _domain_key(host) == host
         with pytest.raises(ValueError, match='not a valid internationalized domain name'):
             await safe_download(f'http://{host}/')
