@@ -14,12 +14,12 @@ Let an agent delegate self-contained tasks to named child agents, each in its ow
 ```mermaid
 flowchart TB
     accTitle: Subagents: hand a task to another agent run
-    accDescr: The parent model calls delegate_task and gets a result. The SubAgents capability passes the task to researcher, writer or self, a new run with its own message history, and gets str(result.output) back. It does not run the child on an unknown agent name, max_calls used up or max_depth reached, and a child stops early if timeout_seconds or usage_limits is reached or it failed.
+    accDescr: The parent model calls delegate_task and gets a result. The SubAgents capability passes the task to researcher, writer or self, a new run with its own message history, and gets str(result.output) back. It does not run the child on an unknown agent name, max_calls used up or max_depth reached, and a child stops early if timeout or usage_limits is reached or it failed.
     model(["parent model"])
     subagents["SubAgents()<br/>delegate_task"]:::capability
     child["researcher, writer or self<br/>a new run with its<br/>own message history"]
     refused["unknown agent name,<br/>max_calls used up,<br/>or max_depth reached"]:::blocked
-    stopped["timeout_seconds or<br/>usage_limits reached,<br/>or the child failed"]:::blocked
+    stopped["timeout or<br/>usage_limits reached,<br/>or the child failed"]:::blocked
     model <-->|"tool call, result"| subagents
     subagents <-->|"task, str(result.output)"| child
     subagents -.-x|"does not run the child"| refused
@@ -113,8 +113,8 @@ orchestrator = Agent(
     capabilities=[
         SubAgents(
             agents=[
-                SubAgent(reproducer, usage_limits=UsageLimits(request_limit=35), timeout_seconds=600, max_calls=1),
-                SubAgent(librarian, usage_limits=UsageLimits(request_limit=18), timeout_seconds=300, max_calls=2),
+                SubAgent(reproducer, usage_limits=UsageLimits(request_limit=35), timeout=600, max_calls=1),
+                SubAgent(librarian, usage_limits=UsageLimits(request_limit=18), timeout=300, max_calls=2),
             ]
         )
     ],
@@ -125,12 +125,12 @@ orchestrator = Agent(
 |---|---|
 | `models` | The `SubAgents` menu keys this delegate may run on. The first key is its default. See [Per-delegation model selection](#per-delegation-model-selection). |
 | `usage_limits` | A request/token budget for one delegation. The child gets its own usage accounting, so the budget counts only that child's requests and tokens. With `forward_usage=True`, the child's usage is added to the parent's after the delegation. Reaching the budget is a soft outcome (see below), not a run-stopping `UsageLimitExceeded`. |
-| `timeout_seconds` | A wall-clock budget for one delegation. A child that exceeds it is cancelled and the parent gets a steering message. The cancelled child's `event_stream_handler` stops receiving events without a terminal event. |
+| `timeout` | A wall-clock budget for one delegation. A child that exceeds it is cancelled and the parent gets a steering message. The cancelled child's `event_stream_handler` stops receiving events without a terminal event. |
 | `max_calls` | The maximum delegations to this sub-agent per parent run. After that, delegations return a budget-exhausted steering message without running the child. Counts are per `Agent.run` (a `run_id`) and cleared when it ends, so each parent run and each level of a nested tree has its own budget. A delegation refused before it starts, by `max_running_tasks` or a listener's veto, doesn't count. |
 | `on_failure` | A steering message that replaces the built-in default for any soft outcome of this delegate. While `on_model_error` is unset, it also makes child failures soft (see below). |
 | `on_model_error` | What the parent gets when the child fails with a soft model error: `'retry'` raises a parent `ModelRetry`, `'return'` returns the error and the steering message as a normal tool result. Unset means `'return'`, with the `on_failure` message alone, when `on_failure` is set, and `'retry'` otherwise. |
 | `contain_errors` | Whether an unexpected crash in this delegate returns to the parent as a bounded `ModelRetry` instead of aborting the parent run. Unset inherits `SubAgents(contain_errors=...)` (off). |
-| `keep_partial_output` | Whether a child stopped by `timeout_seconds` or its own `usage_limits` passes its last text response to the parent. Off by default. |
+| `keep_partial_output` | Whether a child stopped by `timeout` or its own `usage_limits` passes its last text response to the parent. Off by default. |
 | `read_only` | Wrap the child's workspace in `ReadOnlyWorkspace`, which refuses commands and file changes through the workspace API. Off by default. |
 
 ## Per-delegation model selection
@@ -214,11 +214,11 @@ With `keep_partial_output=True`, a delegation stopped by its timeout or its own 
 
 A sub-agent run that ends with `DeferredToolRequests` (its `output_type` includes it and a tool needed approval or was deferred) is soft too by default. The parent's model cannot approve the child's tool calls or resume its run, and the same task would likely stop the same way again, so the delegation returns a steering message naming the sub-agent and why it stopped, or the `on_failure` message. With `forward_deferred_calls=True`, the calls go to the parent run's caller instead, and the child resumes once they are answered (see [Approving a delegate's tool calls](#approving-a-delegates-tool-calls)). A sub-agent that resolves its own deferred calls, for example with [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md), never ends this way. A run that ends with `PendingModelResponse` (a model request left waiting on the provider, for example in a batch) returns a steering message the same way, including on a remote worker, and the request is cancelled, since nobody will check on it later. Cancelling is best effort, and a [batch](../batch.md) is cancelled only once no other request in it is still waiting.
 
-A sub-agent run that fails with a *soft model error* (`ModelRetry`, or `UnexpectedModelBehavior` such as exhausted retries) becomes a `ModelRetry` for the parent by default: the parent's model sees `Sub-agent '<name>' failed: ...` and can re-delegate. The delegate tool defaults to `tool_retries=2`, so the parent aborts only after that many consecutive delegate failures; a successful delegation resets the count. Raise `tool_retries` for a flakier sub-agent, or set `None` to inherit the parent agent's default. `on_model_error='return'` makes a delegate's failures soft: the parent gets `Sub-agent '<name>' failed: ...` as a normal tool result, followed by the `on_failure` message or a default steering message. `on_model_error='retry'` keeps the parent `ModelRetry` even with `on_failure` set, so `on_failure` then customizes only the other soft outcomes. With `on_model_error` unset, `on_failure` makes failures soft and returns its message alone, without the error.
+A sub-agent run that fails with a *soft model error* (`ModelRetry`, or `UnexpectedModelBehavior` such as exhausted retries) becomes a `ModelRetry` for the parent by default: the parent's model sees `Sub-agent '<name>' failed: ...` and can re-delegate. The delegate tool defaults to `max_retries=2`, so the parent aborts only after that many consecutive delegate failures; a successful delegation resets the count. Raise `max_retries` for a flakier sub-agent, or set `None` to inherit the parent agent's default. `on_model_error='return'` makes a delegate's failures soft: the parent gets `Sub-agent '<name>' failed: ...` as a normal tool result, followed by the `on_failure` message or a default steering message. `on_model_error='retry'` keeps the parent `ModelRetry` even with `on_failure` set, so `on_failure` then customizes only the other soft outcomes. With `on_model_error` unset, `on_failure` makes failures soft and returns its message alone, without the error.
 
 Hard errors stop the whole run. A `UsageLimitExceeded` from a child with *no* per-delegate `usage_limits` (sharing the parent's accounting) means the whole tree is out of budget, and propagates; a child reaching its *own* `usage_limits` is soft, as above.
 
-An *unexpected crash*, any other exception the child raises (a provider `ModelAPIError` or `FallbackExceptionGroup`, a `ValueError` from a bad tool argument), propagates by default and aborts the parent run. `contain_errors=True` (per delegate, or as the `SubAgents` default) returns it to the parent as a bounded `ModelRetry` instead, so one crash cannot kill the whole run. The exception is in the retry message (`Sub-agent '<name>' crashed: ...`) and logged through `logging`, and `tool_retries` still turns consecutive crashes into an abort. A contained crash always raises this retry, never the `on_failure` return. These bypass containment: cancellation, a shared `UsageLimitExceeded`, Pydantic AI control-flow signals (`CallDeferred`, `ApprovalRequired`, the `Skip*` signals), and `UserError`. External cancellation (`asyncio.CancelledError`) propagates as-is. A child's own cancellation (`RunContext.cancel()` in the child, raising `RunCancelled`) leaves the delegate tool uncontained; Pydantic AI then isolates it as a failed `delegate_task` return the parent model can react to, not a crash retry that invites re-delegation.
+An *unexpected crash*, any other exception the child raises (a provider `ModelAPIError` or `FallbackExceptionGroup`, a `ValueError` from a bad tool argument), propagates by default and aborts the parent run. `contain_errors=True` (per delegate, or as the `SubAgents` default) returns it to the parent as a bounded `ModelRetry` instead, so one crash cannot kill the whole run. The exception is in the retry message (`Sub-agent '<name>' crashed: ...`) and logged through `logging`, and `max_retries` still turns consecutive crashes into an abort. A contained crash always raises this retry, never the `on_failure` return. These bypass containment: cancellation, a shared `UsageLimitExceeded`, Pydantic AI control-flow signals (`CallDeferred`, `ApprovalRequired`, the `Skip*` signals), and `UserError`. External cancellation (`asyncio.CancelledError`) propagates as-is. A child's own cancellation (`RunContext.cancel()` in the child, raising `RunCancelled`) leaves the delegate tool uncontained; Pydantic AI then isolates it as a failed `delegate_task` return the parent model can react to, not a crash retry that invites re-delegation.
 
 ### Approving a delegate's tool calls
 
@@ -285,7 +285,7 @@ Both are notifications. A start and its end share the `tool_call_id` core stamps
 `outcome` follows [Failure handling](#failure-handling):
 
 - `ok`: the child's output went back to the parent.
-- `timeout` or `budget`: the child hit its `timeout_seconds` or its own `usage_limits`.
+- `timeout` or `budget`: the child hit its `timeout` or its own `usage_limits`.
 - `failed`: a soft model error, returned or raised per `on_model_error`, or a run that ended with `DeferredToolRequests` or `PendingModelResponse`, including one whose deferred tool calls `forward_deferred_calls` passed to the caller.
 - `contained`: a crash `contain_errors` caught.
 

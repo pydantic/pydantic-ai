@@ -163,7 +163,7 @@ async def test_resumed_task_keeps_partial_output_of_its_own_run_only(tmp_path: P
         await asyncio.sleep(WAIT)
         return 'late'  # pragma: no cover - cancelled by the timeout
 
-    capability = SubAgents(agents=[SubAgent(child, timeout_seconds=0.1, keep_partial_output=True)], agent_folders=None)
+    capability = SubAgents(agents=[SubAgent(child, timeout=0.1, keep_partial_output=True)], agent_folders=None)
     owner = DelegationTasks(directory=tmp_path)
     with anyio.fail_after(WAIT):
         async with owner.opened():

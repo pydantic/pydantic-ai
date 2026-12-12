@@ -14,9 +14,10 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import anyio
+from pydantic import AliasChoices, Field
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
@@ -516,20 +517,25 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
     @recoverable
     async def run_command(
-        self, ctx: RunContext[AgentDepsT], command: str, *, timeout_seconds: float | None = None
+        self,
+        ctx: RunContext[AgentDepsT],
+        command: str,
+        *,
+        # `timeout_seconds`, the former name, still validates so calls recorded before the rename do too.
+        timeout: Annotated[float | None, Field(validation_alias=AliasChoices('timeout', 'timeout_seconds'))] = None,
     ) -> str:
         """Execute a shell command and return its output.
 
         Args:
             ctx: The current agent run context.
             command: The shell command to run.
-            timeout_seconds: Maximum seconds to wait (default: 30).
+            timeout: Maximum seconds to wait (default: 30).
 
         Returns:
             Labeled stdout/stderr output with exit code on non-zero exit.
         """
         self._check_command(command)
-        timeout = timeout_seconds if timeout_seconds is not None else self._default_timeout
+        timeout = timeout if timeout is not None else self._default_timeout
 
         marker = f'__harness_cwd_{uuid.uuid4().hex}_'
         interrupted = False

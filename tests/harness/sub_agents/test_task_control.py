@@ -3478,7 +3478,7 @@ class TestTaskControlEdges:
                 text('Done.'),
             ),
             capabilities=[
-                SubAgents(agents=[SubAgent(failing), SubAgent(slow, timeout_seconds=0.01)], task_control=TaskControl()),
+                SubAgents(agents=[SubAgent(failing), SubAgent(slow, timeout=0.01)], task_control=TaskControl()),
                 recorder,
             ],
         )

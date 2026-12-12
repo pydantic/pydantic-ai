@@ -1144,8 +1144,17 @@ class TestRunCommand:
             persist_cwd=False,
             allow_interactive=False,
         )
-        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout_seconds=0.5)
+        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout=0.5)
         assert 'timed out after 0.5s' in result
+
+    def test_run_command_schema_says_timeout_and_still_takes_timeout_seconds(self) -> None:
+        """Not a VCR test: it asserts the published argument schema and its validation alias, which no recording pins."""
+        toolset = Shell[None]().get_toolset()
+        assert isinstance(toolset, ShellToolset)
+        schema = toolset.tools['run_command'].function_schema
+        assert set(schema.json_schema['properties']) == {'command', 'timeout'}
+        assert schema.json_schema['properties']['timeout']['description'] == 'Maximum seconds to wait (default: 30).'
+        assert schema.validator.validate_python({'command': 'ls', 'timeout_seconds': 1})['timeout'] == 1
 
     async def test_persist_cwd_disabled_no_update(self, shell_dir: Path) -> None:
         ts = ShellToolset(
@@ -2805,7 +2814,7 @@ class TestDetachedJobRoundTrip:
             result = await call_tool(
                 [Shell[None](tools=['run_command'], denied_commands=[])],
                 'run_command',
-                {'command': wait, 'timeout_seconds': 10},
+                {'command': wait, 'timeout': 10},
                 workspace=LocalWorkspaceBackend(tmp_path),
             )
             assert 'exit code' not in result and 'timed out' not in result

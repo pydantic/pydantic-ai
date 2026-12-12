@@ -78,7 +78,7 @@ from pydantic_ai_harness._sub_agent_output import (
 )
 from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
-from pydantic_ai_harness._warn import positional_args_deprecated
+from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_renamed
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
@@ -289,10 +289,13 @@ class SubAgent(Generic[AgentDepsT]):
     usage is added to the parent's usage after the delegation. Hitting this budget
     is a soft outcome (steering message), not a run-stopping `UsageLimitExceeded`."""
 
-    timeout_seconds: float | None = None
-    """Wall-clock budget for one delegation. When the child exceeds it, the run
+    timeout: float | None = None
+    """Wall-clock budget for one delegation, in seconds. When the child exceeds it, the run
     is cancelled and the parent gets a soft steering message instead of hanging
     on the child."""
+
+    timeout_seconds: float | None = dataclass_field(default=None, repr=False)
+    """Deprecated: renamed to `timeout`."""
 
     max_calls: int | None = None
     """Maximum number of delegations to this sub-agent per parent run. Once
@@ -313,7 +316,7 @@ class SubAgent(Generic[AgentDepsT]):
     `ValueError` from a bad tool argument, etc.) is caught and returned to the parent
     as a bounded `ModelRetry`, so one delegate crash cannot kill the whole run. It
     stays loud: the exception rides the retry message and is logged, and
-    `tool_retries` still bounds consecutive crashes into an abort. Cancellation, a
+    `max_retries` still bounds consecutive crashes into an abort. Cancellation, a
     shared usage-limit, pydantic-ai control-flow signals, and `UserError` always
     propagate regardless. Unset inherits `SubAgents.contain_errors` (default off).
     Orthogonal to `on_failure`, which only sets the message for expected soft
@@ -322,7 +325,7 @@ class SubAgent(Generic[AgentDepsT]):
     on_model_error: Literal['retry', 'return'] | None = dataclass_field(default=None, kw_only=True)
     """What the parent gets when the child fails with `ModelRetry` or `UnexpectedModelBehavior`.
 
-    `'retry'` raises a parent `ModelRetry` naming the error, bounded by `SubAgents.tool_retries`. `'return'` returns
+    `'retry'` raises a parent `ModelRetry` naming the error, bounded by `SubAgents.max_retries`. `'return'` returns
     the error followed by the `on_failure` message, or a default steering message, as a normal tool result. Either
     way `on_failure` only sets message text. Unset keeps the earlier coupling: `'return'` with the `on_failure`
     message alone when `on_failure` is set, `'retry'` otherwise."""
@@ -340,10 +343,18 @@ class SubAgent(Generic[AgentDepsT]):
     `SubAgents.task_control` set. Not offered when the task can't run in the background."""
 
     keep_partial_output: bool = dataclass_field(default=False, kw_only=True)
-    """Whether a child stopped by `timeout_seconds` or its own `usage_limits` passes on its last text response.
+    """Whether a child stopped by `timeout` or its own `usage_limits` passes on its last text response.
     The parent gets it after the steering message, in a `<partial_output>` frame. It has not passed the child's
     output validation and can be text the child rejected, so leave this off for a child whose guardrails keep content
     from its parent."""
+
+    def __post_init__(self) -> None:
+        if self.timeout_seconds is not None:
+            if self.timeout is not None:
+                raise TypeError('Pass `timeout` only: `timeout_seconds` is its deprecated name.')
+            warn_argument_renamed('SubAgent', 'timeout_seconds', 'timeout', stacklevel=4)
+            object.__setattr__(self, 'timeout', self.timeout_seconds)
+            object.__setattr__(self, 'timeout_seconds', None)
 
     @property
     def resolved_name(self) -> str | None:
@@ -1880,7 +1891,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         the caller raises. With `forwarding`, a child's `DeferredToolRequests` instead become an `ApprovalRequired`
         the caller raises. Everything else propagates and aborts the delegation.
         """
-        timeout = sub_agent.timeout_seconds
+        timeout = sub_agent.timeout if sub_agent.timeout is not None else sub_agent.timeout_seconds
         try:
             result = await (asyncio.wait_for(run, timeout) if timeout is not None else run)  # noqa: TID251  (not converted to anyio yet)
         except TimeoutError as exc:
@@ -1957,7 +1968,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if not contain:
             raise exc
         # Contain the crash so it cannot abort the parent, but keep it loud: the
-        # exception rides the retry message and is logged, and `tool_retries`
+        # exception rides the retry message and is logged, and `max_retries`
         # bounds consecutive crashes into an abort.
         logger.warning('Contained crash from sub-agent %r', agent_name, exc_info=exc)
         return _Ended(

@@ -166,14 +166,14 @@ orchestrator = Agent(
         SubAgents(
             agents=[
                 SubAgent(researcher, usage_limits=UsageLimits(request_limit=20)),
-                SubAgent(writer, timeout_seconds=300, max_calls=2),
+                SubAgent(writer, timeout=300, max_calls=2),
             ],
         )
     ],
 )
 ```
 
-`SubAgent(agent, name=None, description=None, models=None, usage_limits=None, timeout_seconds=None,
+`SubAgent(agent, name=None, description=None, models=None, usage_limits=None, timeout=None,
 max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets per-delegate controls.
 
 `SubAgents` parameters that change behaviour:
@@ -204,7 +204,7 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   directory changes on resume. Remote and durable delegations reject this argument.
 - `include_self=False`: `True` lists the running agent as delegate `self` (fresh run with all bound
   capabilities). `max_depth=3` caps nesting, counting the top-level run.
-- `tool_retries=2`, `contain_errors=False`, `event_stream_handler=None`, `tool_name='delegate_task'`.
+- `max_retries=2`, `contain_errors=False`, `event_stream_handler=None`, `tool_name='delegate_task'`.
 - Disk agents: `agent_overrides={'name': AgentOverride(model=..., effort='high')}` and
   `tool_resolver` (maps frontmatter `tools` names to toolsets); from `pydantic_ai_harness.sub_agents`.
 

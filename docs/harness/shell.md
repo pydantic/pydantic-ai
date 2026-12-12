@@ -94,7 +94,7 @@ workspace can't run commands, so `Shell` offers no tools for that run.
 | `stop_command` | Terminate a background command and return its final output. |
 | `shell` | Opt-in: run a command in `foreground` (wait up to `timeout`, then hand back the still-running process) or `background` mode. Returns the PID and the paths of its output log and JSON status file. |
 
-`run_command` accepts an optional `timeout_seconds` argument that overrides
+`run_command` accepts an optional `timeout` argument that overrides
 `default_timeout` for a single call. `check_command` and `stop_command` take the
 `command_id` string returned by `start_command`.
 
@@ -323,7 +323,7 @@ capabilities = [Shell(), BackgroundTools(tools=['run_command'])]
 ```
 
 The model gets a started message at once and the command's output as a follow-up
-message when it exits, within its `timeout_seconds`; the run waits for it. To hear
+message when it exits, within its `timeout`; the run waits for it. To hear
 when a process prints something, have the command wait for it, such as
 `until grep -m1 ERROR server.log; do sleep 1; done`. Commands read stdin at end of
 file: there is no tool to write to a running command's input.
