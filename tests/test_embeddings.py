@@ -66,6 +66,7 @@ with try_import() as logfire_imports_successful:
 
 with try_import() as openai_imports_successful:
     from openai import AsyncOpenAI
+    from openai.types.create_embedding_response import Usage
 
     from pydantic_ai.embeddings.cloudflare import CloudflareEmbeddingModel, CloudflareEmbeddingModelName
     from pydantic_ai.embeddings.openai import LatestOpenAIEmbeddingModelNames, OpenAIEmbeddingModel
@@ -457,6 +458,7 @@ class TestOpenAI:
                 model_name='test-model',
                 provider_name='openai',
                 timestamp=IsDatetime(),
+                usage=RequestUsage(unmeasured_requests=1),
             )
         )
 
@@ -2758,6 +2760,72 @@ async def test_instrumented_embedding_invalid_usage_warns(capfire: CaptureLogfir
     with pytest.warns(CostCalculationFailedWarning, match='ValueError: unpriceable usage'):
         await model.embed('Hello, world!', input_type='query')
     [span] = capfire.exporter.exported_spans_as_dict()
+    assert 'operation.cost' not in span['attributes']
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
+async def test_openai_embed_omitted_usage_marks_unmeasured():
+    """Responses that omit usage are marked unmeasured, not measured-zero; present usage stays measured."""
+
+    def _mock_response(usage: Usage | None):
+        mock_embedding_item = MagicMock()
+        mock_embedding_item.embedding = [0.1, 0.2, 0.3]
+        mock_response = MagicMock()
+        mock_response.data = [mock_embedding_item]
+        mock_response.usage = usage
+        mock_response.model = 'test-model'
+        return mock_response
+
+    mock_client = AsyncMock()
+    mock_client.embeddings.create.return_value = _mock_response(None)
+    embedder = Embedder(OpenAIEmbeddingModel('test-model', provider=OpenAIProvider(openai_client=mock_client)))
+
+    result = await embedder.embed_query('test')
+    assert result.usage == RequestUsage(unmeasured_requests=1)
+    assert result.usage.input_tokens == 0
+
+    mock_client.embeddings.create.return_value = _mock_response(Usage(prompt_tokens=4, total_tokens=4))
+    result = await embedder.embed_query('test')
+    assert result.usage.input_tokens == 4
+    assert result.usage.unmeasured_requests == 0
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+async def test_openai_embed_instrumented_omitted_usage_suppresses_cost_estimate(capfire: CaptureLogfire):
+    """Instrumented omitted usage suppresses the automatic $0 estimate; present usage and explicit pricing still estimate."""
+
+    def _mock_response(usage: Usage | None):
+        mock_embedding_item = MagicMock()
+        mock_embedding_item.embedding = [0.1, 0.2, 0.3]
+        mock_response = MagicMock()
+        mock_response.data = [mock_embedding_item]
+        mock_response.usage = usage
+        mock_response.model = 'text-embedding-3-small'
+        return mock_response
+
+    mock_client = AsyncMock()
+    mock_client.embeddings.create.return_value = _mock_response(Usage(prompt_tokens=4, total_tokens=4))
+    embedder = Embedder(
+        InstrumentedEmbeddingModel(
+            OpenAIEmbeddingModel('text-embedding-3-small', provider=OpenAIProvider(openai_client=mock_client)),
+            InstrumentationSettings(),
+        )
+    )
+
+    # Present usage stays measured: the automatic estimate and explicit pricing both apply.
+    result = await embedder.embed_query('test')
+    assert result.usage.input_tokens == 4
+    [span] = capfire.exporter.exported_spans_as_dict()[-1:]
+    assert span['attributes']['operation.cost'] > 0
+    assert result.cost().total_price > 0
+
+    # Omitted usage is unmeasured: no $0 estimate is fabricated; explicit pricing stays 0.
+    mock_client.embeddings.create.return_value = _mock_response(None)
+    result = await embedder.embed_query('test')
+    assert result.usage == RequestUsage(unmeasured_requests=1)
+    assert result.cost().total_price == 0
+    [span] = capfire.exporter.exported_spans_as_dict()[-1:]
     assert 'operation.cost' not in span['attributes']
 
 
