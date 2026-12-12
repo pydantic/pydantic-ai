@@ -22,7 +22,6 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturn,
-    ToolReturnPart,
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -353,28 +352,19 @@ class TestRequireVerification:
 
     async def test_a_background_command_whose_result_a_limit_cut_is_not_a_check(self, tmp_path: Path) -> None:
         # The start message is cut from the head by `max_output_chars`, so the call is read as a background start
-        # from the tool, not from the text.
-        long_command = 'pytest -q ' + 'a' * 600
+        # from the tool's metadata, not from the text.
+        def start_command(command: str) -> str:
+            return '[... output truncated, showing last 5000 chars]\n' + 'ID: 1\n' * 1000
+
         agent = Agent[None, str](
-            _scripted(_write(), ToolCallPart('start_command', {'command': long_command}), 'Done.'),
+            _scripted(_write(), ToolCallPart('start_command', {'command': 'pytest -q'}), 'Done.'),
             deps_type=type(None),
-            capabilities=[
-                LocalWorkspace(tmp_path),
-                FileSystem(),
-                Shell[None](denied_commands=[], tools=['start_command'], max_output_chars=200),
-                RequireVerification(),
-            ],
+            tools=[Tool(start_command, metadata={**_SHELL, 'starts_background_command': True})],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem(), RequireVerification()],
         )
 
         result = await agent.run('Fix the bug')
 
-        started = [
-            str(part.content)
-            for message in result.all_messages()
-            for part in message.parts
-            if isinstance(part, ToolReturnPart) and part.tool_name == 'start_command'
-        ]
-        assert started and started[0].startswith('[... output truncated')
         assert _attempts(result.new_messages()) == [1]
 
     async def test_a_passing_check_whose_output_a_limit_cut_still_counts(self, tmp_path: Path) -> None:
@@ -410,16 +400,13 @@ class TestRequireVerification:
         assert _attempts(result.new_messages()) == [1]
 
     async def test_a_result_cut_with_no_marker_is_not_a_pass(self, tmp_path: Path) -> None:
-        # A cap too small for the truncation marker leaves a bare tail, which reads as a command's own output.
-        agent = Agent[None, str](
-            _scripted(_write(), _run('pytest -q'), 'Done.'),
-            deps_type=type(None),
-            capabilities=[
-                LocalWorkspace(tmp_path),
-                FileSystem(),
-                Shell[None](denied_commands=[], tools=['run_command'], max_output_chars=5),
-                RequireVerification(),
-            ],
+        # A cap too small for the truncation marker leaves a bare tail, which `ShellToolset` flags in the metadata.
+        agent = _agent(
+            tmp_path,
+            _write(),
+            _run('pytest -q'),
+            'Done.',
+            outputs=lambda command: ToolReturn('ok', metadata={'truncated': True}),
         )
 
         result = await agent.run('Fix the bug')

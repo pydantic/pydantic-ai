@@ -297,8 +297,7 @@ async def _launch_streaming(
         )
         group.start_soon(_launch_task, start, launched, launch_failures, group.cancel_scope)
     if stream_failures:
-        if not unit_abandoned(ctx):
-            await _stop_launched(ctx, directory, stream_failures[0])
+        await _stop_launched(ctx, directory, stream_failures[0])
         raise stream_failures[0]
     if launch_failures:
         raise launch_failures[0]

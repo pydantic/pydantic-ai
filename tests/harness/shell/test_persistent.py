@@ -637,9 +637,7 @@ class UnpublishedStatus(LocalWorkspaceBackend):
     """A workspace where a job's `status.json` is never there to read."""
 
     async def read_bytes(self, path: str) -> bytes:
-        if Path(path).name == 'status.json':
-            raise FileNotFoundError(path)
-        return await super().read_bytes(path)
+        raise FileNotFoundError(path)
 
 
 class TestUnpublishedStatus:
