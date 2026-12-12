@@ -3883,7 +3883,7 @@ def test_speech_part_source_follows_its_speaker():
     user, assistant = SpeechPart(speaker='user', transcript='Hi'), SpeechPart(speaker='assistant', transcript='Hello')
 
     assert user.source == UserSource()
-    assert assistant.source == ModelSource('model')
+    assert assistant.source == ModelSource('model', own_model=True)
 
 
 def test_model_response_text_includes_speech_transcript() -> None:
