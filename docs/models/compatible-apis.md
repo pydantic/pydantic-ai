@@ -541,6 +541,27 @@ Helmcode's model IDs, such as `glm5.3-flash` and `deepseek-v4-flash`, have no `<
 
 Helmcode [does not stream `/v1/responses`](https://helmcode.com/docs/pydantic-ai) yet, so use `OpenAIChatModel`.
 
+### Inference.net {#inference-net}
+
+[Inference.net](https://inference.net) serves open-source and frontier models through an [OpenAI-compatible Chat Completions API](https://inference.net/docs/api/quickstart/) at `https://api.inference.net/v1` (or `https://us.api.inference.net/v1` for US-only routing). Create an [API key](https://inference.net/docs/api-keys/) and pass it as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'inference-net',
+    base_url='https://api.inference.net/v1',
+    api_key='your-inference-net-api-key',
+)
+model = OpenAIChatModel('moonshotai/kimi-k3', provider=provider)
+agent = Agent(model)
+...
+```
+
+Names with a vendor prefix such as `moonshotai/kimi-k3` get the profile of their model family, while unprefixed names such as `deepseek-v4.1-flash` get the profile OpenAI-compatible APIs share, as [Other endpoints](#other-endpoints) explains; pass `profile=` when an unprefixed model needs a specific [model profile](#model-profile). Browse the [model catalog](https://inference.net/models/) or call `GET https://api.inference.net/v1/models` without an API key for current model IDs.
+
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
 [OCI Generative AI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/home.htm) serves an [OpenAI-compatible API](https://docs.oracle.com/en-us/iaas/Content/generative-ai/openai-compatible-api.htm) at `https://inference.generativeai.<region>.oci.oraclecloud.com/openai/v1`. Create a [Generative AI API key](https://docs.oracle.com/en-us/iaas/Content/generative-ai/api-keys.htm) in the region of the model you want to use, and pass it as `api_key`:
