@@ -40,6 +40,7 @@ from ._deferred import (
     ToolDenied as ToolDenied,
 )
 from ._json_schema import UseAsRubric, UseEnumMemberDocstrings, require_rubric_scale
+from ._json_schema_validation import json_schema_args_validator
 from ._run_context import AgentDepsT, RunContext
 from ._run_durability import RunDurability
 from ._telemetry import RunInstrumentation, SpanReference
@@ -615,6 +616,8 @@ class Tool(Generic[ToolAgentDepsT]):
         takes_ctx: bool = False,
         sequential: bool = False,
         args_validator: ArgsValidatorFunc[Any, ...] | None = None,
+        *,
+        validate_args: bool = False,
     ) -> Self:
         """Creates a Pydantic tool from a function and a JSON schema.
 
@@ -638,15 +641,24 @@ class Tool(Generic[ToolAgentDepsT]):
                 arguments and try again, or [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] to report a
                 terminal failure the model should adapt to instead of retrying. Return `None` on success.
                 See [`ArgsValidatorFunc`][pydantic_ai.tools.ArgsValidatorFunc].
+            validate_args: Whether to check the arguments against `json_schema`, and send any mismatch back to the
+                model to fix before the function is called. By default the schema is only sent to the model.
+                Needs the `jsonschema` extra, and an invalid schema raises a `UserError`. See
+                [validating raw-schema tool arguments](../tools-advanced.md#validate-args).
 
         Returns:
             A Pydantic tool that calls the function
         """
+        validator: SchemaValidator | SchemaValidatorProt = SchemaValidator(schema=core_schema.any_schema())
+        if validate_args:
+            validator = json_schema_args_validator(
+                validator, json_schema, tool_name=name, what='`Tool.from_schema(validate_args=True)`'
+            )
         function_schema = _function_schema.FunctionSchema(
             function=function,
             name=name,
             description=description,
-            validator=SchemaValidator(schema=core_schema.any_schema()),
+            validator=validator,
             json_schema=json_schema,
             takes_ctx=takes_ctx,
             is_async=_utils.is_async_callable(function),
@@ -721,6 +733,8 @@ Distinct from [`ToolKind`][pydantic_ai.messages.ToolKind], which says what a too
 """
 
 if TYPE_CHECKING:
+    from .toolsets.abstract import SchemaValidatorProt
+
     # TODO(v3): remove this deprecated alias and the `__getattr__` at the bottom of this module.
     ToolKind: TypeAlias = ToolDefinitionKind
 

@@ -60,6 +60,7 @@ class FakeMCPToolset(MCPToolset[object]):
         self.cache_tools = True
         self.include_instructions = include_instructions
         self.include_return_schema = None
+        self.validate_args = False
         self._instructions_text = instructions
         self._tool_metadata = tool_metadata
         self.tool_calls: list[tuple[str, dict[str, Any]]] = []

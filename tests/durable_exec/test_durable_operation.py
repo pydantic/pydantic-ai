@@ -7,7 +7,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, M
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, assert_never, cast
+from typing import TYPE_CHECKING, Any, Literal, assert_never, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -131,7 +131,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
-from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
+from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR, ExternalToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -139,6 +139,9 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import no_leaked_tasks
 from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..workspace_fakes import FakeWorkspace
+
+if TYPE_CHECKING:
+    from fastmcp import FastMCP
 
 JOURNAL_OPERATION_NAMES = {
     'compat__model.request',
@@ -3364,3 +3367,86 @@ def test_journal_with_a_record_keeps_its_files():
     assert loaded == result
     assert loaded.result['files'][2].force_download == 'allow-local'
     assert type(loaded.result['rows'][0]) is dict
+
+
+def _set_count_server() -> FastMCP[None]:
+    """An in-process MCP server with one tool that takes an integer `count`."""
+    from fastmcp import FastMCP
+
+    server: FastMCP[None] = FastMCP('counts')
+
+    @server.tool
+    def set_count(count: int) -> int:
+        return count
+
+    return server
+
+
+async def test_durable_mcp_toolset_tools_check_their_arguments_when_validating() -> None:
+    """Under durable execution, `MCPToolset(validate_args=True)` tools rebuilt from recorded definitions keep the check.
+
+    Not a VCR test: the tools are rebuilt from definitions inside the durable wrapper, which no recorded exchange shows.
+    """
+    pytest.importorskip('mcp')
+    pytest.importorskip('fastmcp.server')
+    from pydantic_ai.mcp import MCPToolset
+
+    schema = {'type': 'object', 'properties': {'count': {'type': 'integer'}}, 'required': ['count']}
+    tool_def = ToolDefinition(name='set_count', parameters_json_schema=schema)
+    durable = DurableMCPToolset(
+        MCPToolset(_set_count_server(), id='mcp', validate_args=True),
+        in_durable_context=lambda: True,
+        get_tools_operation=AsyncMock(return_value={'set_count': tool_def}),
+        get_instructions_operation=None,
+        call_tool_operation=AsyncMock(),
+        resolve_tool_config=lambda tool, name: False,
+        lifecycle='enter-never',
+    )
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    tool = (await durable.get_tools(ctx))['set_count']
+
+    assert tool.args_validator.validate_python({'count': 3}) == {'count': 3}
+    with pytest.raises(Exception, match="'lots' is not of type 'integer'"):
+        tool.args_validator.validate_python({'count': 'lots'})
+
+
+async def test_dynamic_mcp_tool_call_checks_its_arguments_when_validating() -> None:
+    """A dynamic `MCPToolset(validate_args=True)` tool's call unit checks the arguments before calling the server.
+
+    Not a VCR test: the check runs in the durable call unit's dispatch, against an in-process server, with no model
+    request to record.
+    """
+    pytest.importorskip('mcp')
+    pytest.importorskip('fastmcp.server')
+    from pydantic_ai.mcp import MCPToolset
+
+    dynamic = DynamicToolset(
+        lambda ctx: MCPToolset(_set_count_server(), id='mcp', validate_args=True), id='dynamic', per_run_step=False
+    )
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    assert await call_dynamic_tool(dynamic, 'set_count', {'count': 3}, ctx) == 3
+    with pytest.raises(Exception, match="'lots' is not of type 'integer'"):
+        await call_dynamic_tool(dynamic, 'set_count', {'count': 'lots'}, ctx)
+
+
+async def test_dynamic_discovery_rejects_an_external_toolset_that_validates_args() -> None:
+    """An external call never runs in a durable unit, so a schema check on it could never run: discovery refuses it.
+
+    Not a VCR test: the refusal happens in durable discovery, before any model request that a cassette could record.
+    """
+    schema = {'type': 'object', 'properties': {'count': {'type': 'integer'}}, 'required': ['count']}
+    tool_def = ToolDefinition(name='set_count', parameters_json_schema=schema)
+
+    def factory(ctx: RunContext[None]) -> ExternalToolset[None]:
+        return ExternalToolset([tool_def], validate_args=True)
+
+    dynamic = DynamicToolset(factory, id='dynamic', per_run_step=False)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    with pytest.raises(UserError, match="Tool 'set_count' in dynamic toolset 'dynamic' uses `validate_args=True`"):
+        await get_dynamic_tools(dynamic, ctx)
+
+    plain = DynamicToolset(lambda ctx: ExternalToolset([tool_def]), id='plain', per_run_step=False)
+    assert list((await get_dynamic_tools(plain, ctx)).tools) == ['set_count']

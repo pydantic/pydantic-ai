@@ -42,6 +42,7 @@ from .output import (
 )
 from .tool_manager import ToolManager
 from .tools import DeferredToolRequests
+from .toolsets.external import TOOL_SCHEMA_VALIDATOR as EXTERNAL_TOOL_SCHEMA_VALIDATOR
 from .usage import RunUsage, UsageLimits
 from .workspaces import Workspace, WorkspaceRef
 
@@ -362,6 +363,25 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 ) from e
             raise
 
+    async def _validate_deferred_tool_requests(
+        self, requests: DeferredToolRequests, *, allow_partial: bool
+    ) -> OutputDataT:
+        """`requests` as the output, once each external call whose toolset opted into `validate_args` is checked.
+
+        The application runs an external call itself, so `run()` checks its arguments before deferring it, and sends the
+        model a retry for invalid ones. `run_stream()` can't retry, so an invalid call raises, as invalid output does.
+        """
+        if not self._output_schema.allows_deferred_tools:
+            raise exceptions.UserError(
+                'A deferred tool call was present, but `DeferredToolRequests` is not among output types. To resolve this, add `DeferredToolRequests` to the list of output types for this agent.'
+            )
+        if not allow_partial:
+            for call in requests.calls:
+                tool = (self._tool_manager.tools or {}).get(call.tool_name)
+                if tool is not None and tool.args_validator is not EXTERNAL_TOOL_SCHEMA_VALIDATOR:
+                    await self._tool_manager.validate_tool_call(call, wrap_validation_errors=False)
+        return cast(OutputDataT, requests)
+
     async def _validate_output(
         self, message: _messages.ModelResponse, output_tool_name: str | None, *, allow_partial: bool
     ) -> OutputDataT:
@@ -382,11 +402,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 allow_partial=allow_partial,
             )
         elif deferred_tool_requests := _get_deferred_tool_requests(message.tool_calls, self._tool_manager):
-            if not self._output_schema.allows_deferred_tools:
-                raise exceptions.UserError(
-                    'A deferred tool call was present, but `DeferredToolRequests` is not among output types. To resolve this, add `DeferredToolRequests` to the list of output types for this agent.'
-                )
-            return cast(OutputDataT, deferred_tool_requests)
+            return await self._validate_deferred_tool_requests(deferred_tool_requests, allow_partial=allow_partial)
         elif self._output_schema.allows_image and message.images:
             return await self._validate_image_output(message.images[0], allow_partial=allow_partial)
         elif text_processor := self._output_schema.text_processor:

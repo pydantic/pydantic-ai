@@ -355,6 +355,18 @@ Structured error content is serialized as JSON in the model-visible message for 
 
 This is the MCP equivalent of the [tool retry](../tools-advanced.md#tool-retries) vs [failed tool result](../tools-advanced.md#tool-failed) distinction in local tool code.
 
+## Validating tool arguments {#validating-tool-arguments}
+
+[`MCPToolset`][pydantic_ai.mcp.MCPToolset] sends the model each tool's `inputSchema`, but only checks that the model's arguments are a JSON object. A server that doesn't validate its own input can act on arguments with the wrong types or missing keys.
+
+Pass `validate_args=True` to check each tool call's arguments against its `inputSchema` first, and send a mismatch back to the model to fix before the server is called. See [validating raw-schema tool arguments](../tools-advanced.md#validate-args) for details, including the `jsonschema` extra it needs.
+
+```python {title="mcp_validate_args.py"}
+from pydantic_ai.mcp import MCPToolset
+
+toolset = MCPToolset('http://localhost:8000/mcp', validate_args=True)
+```
+
 ## Tool prefixes to avoid naming conflicts
 
 When connecting to multiple MCP servers that might provide tools with the same name, wrap each `MCPToolset` with [`.prefixed(...)`][pydantic_ai.toolsets.AbstractToolset.prefixed] to prepend a prefix to its tool names:

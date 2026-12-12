@@ -185,7 +185,64 @@ print(result.output)
 #> {"sum":0}
 ```
 
-Pydantic AI does not validate tool arguments here; it passes them as keyword arguments.
+By default, Pydantic AI doesn't check the arguments against the schema here; it passes them as keyword arguments. See [validating raw-schema tool arguments](#validate-args) to have it check them first.
+
+### Validating Raw-Schema Tool Arguments {#validate-args}
+
+The model sees the JSON schema of a tool built from a raw schema, but a tool's arguments are only checked to be a JSON object. A model that sends the wrong type, leaves out a required key or adds one the schema forbids can therefore reach your function, your application or an [MCP server](mcp/client.md) that trusts the schema it advertises.
+
+Pass `validate_args=True` to check the arguments against the schema first. A mismatch is sent back to the model to fix, like the [validation error of a function tool](#tool-retries), before the function is called:
+
+- [`Tool.from_schema(..., validate_args=True)`][pydantic_ai.tools.Tool.from_schema]
+- [`ExternalToolset(..., validate_args=True)`][pydantic_ai.toolsets.ExternalToolset], so a call is [deferred](deferred-tools.md#external-tool-execution) only with valid arguments
+- [`MCPToolset(..., validate_args=True)`][pydantic_ai.mcp.MCPToolset], which checks each tool's `inputSchema` before the server is called
+
+```python {title="validate_args.py"}
+from pydantic_ai import Agent, Tool
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+def set_count(**kwargs: int) -> str:
+    return f'count set to {kwargs["count"]}'
+
+
+tool = Tool.from_schema(
+    function=set_count,
+    name='set_count',
+    description='Set the count.',
+    json_schema={
+        'type': 'object',
+        'properties': {'count': {'type': 'integer', 'minimum': 0}},
+        'required': ['count'],
+        'additionalProperties': False,
+    },
+    validate_args=True,
+)
+
+
+def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        # The `count` has the wrong type, so `set_count` isn't called and the model is asked to fix it.
+        return ModelResponse(parts=[ToolCallPart('set_count', {'count': 'lots'})])
+    elif len(messages) == 3:
+        return ModelResponse(parts=[ToolCallPart('set_count', {'count': 3})])
+    return ModelResponse(parts=[TextPart('Done.')])
+
+
+agent = Agent(FunctionModel(model), tools=[tool])
+result = agent.run_sync('Set the count to three.')
+print(result.output)
+#> Done.
+```
+
+Validation needs the [`jsonschema`](https://python-jsonschema.readthedocs.io/) package, installed with the `jsonschema` extra (`pip install "pydantic-ai[jsonschema]"`, or `"pydantic-ai-slim[jsonschema]"`), and uses the same checks as [`StructuredDict(validate=True)`](output.md#structured-dict). Patterns are matched in linear time, and references are resolved inside the schema only, never fetched.
+
+If a schema can't be checked, such as an invalid one, `Tool.from_schema` and `ExternalToolset` raise a [`UserError`][pydantic_ai.exceptions.UserError], since you supplied the schema. `MCPToolset` can't vouch for the schemas a server advertises, so for a tool whose schema can't be checked it emits a warning naming the tool and goes on checking only that its arguments are a JSON object, rather than make the whole toolset unusable.
+
+An `ExternalToolset` with `validate_args=True` lets the model retry a tool call as often as the [agent's tool retry limit](#tool-retries) allows.
+
+Under [durable execution](durable_execution/overview.md), `ExternalToolset(validate_args=True)` isn't supported inside a dynamic toolset yet and raises a `UserError` when its tools are discovered, since an external call never runs in a durable unit that could check it.
 
 ## Strict Mode {#strict-mode}
 

@@ -50,7 +50,7 @@ from .output import (
     _OutputSpecItem,  # type: ignore[reportPrivateUsage]
 )
 from .tools import DeferredToolRequests, GenerateToolJsonSchema, ObjectJsonSchema, ToolDefinition
-from .toolsets.abstract import OUTPUT_TOOLSET_ID, AbstractToolset, ToolsetTool
+from .toolsets.abstract import OUTPUT_TOOLSET_ID, AbstractToolset, SchemaValidatorProt, ToolsetTool
 
 if TYPE_CHECKING:
     from .capabilities.abstract import AbstractCapability, RawOutput
@@ -1055,7 +1055,7 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
     this is the function's *input* type — i.e. what the model produces — not its return
     type. `None` only for processors without a resolvable input type."""
     outer_typed_dict_key: str | None = None
-    validator: SchemaValidator
+    validator: SchemaValidator | SchemaValidatorProt
     _function_schema: _function_schema.FunctionSchema | None = None
     _choice_values: Mapping[str | int, Any] | None = None
     """What each key of a `Choices` set with callable values stands for, resolved by `call()`."""

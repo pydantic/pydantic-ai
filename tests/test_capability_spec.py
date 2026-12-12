@@ -3350,6 +3350,7 @@ def test_model_json_schema_with_capabilities():
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'include_instructions': {'title': 'Include Instructions', 'type': 'boolean'},
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                        'validate_args': {'title': 'Validate Args', 'type': 'boolean'},
                     },
                     'required': ['url'],
                     'title': 'spec_params_MCP',

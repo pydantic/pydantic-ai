@@ -39,9 +39,10 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefin
 # extra admits both. We only use their shared interfaces, so these unions type them without
 # importing a family that the other generation's installs don't ship.
 from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout
+from ._json_schema_validation import cached_json_schema_args_validator, require_jsonschema
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
-from .toolsets.abstract import AbstractToolset, ToolsetTool
+from .toolsets.abstract import AbstractToolset, SchemaValidatorProt, ToolsetTool
 
 try:
     from fastmcp.client import Client as FastMCPClient
@@ -901,6 +902,16 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     mid-run, and the instructions would appear then.
     """
 
+    validate_args: bool
+    """Whether to check each tool call's arguments against the tool's `inputSchema`.
+
+    By default the arguments are only checked to be a JSON object, so a server that trusts its advertised schema
+    can receive arguments of the wrong type. When `True`, a mismatch is sent back to the model to fix, like a
+    function tool's validation error, before the server is called. Needs the `jsonschema` extra. A tool whose
+    schema can't be checked, such as one with a remote `$ref`, warns once and is only checked to be an object.
+    See [validating raw-schema tool arguments](../tools-advanced.md#validate-args).
+    """
+
     include_return_schema: bool | None
     """Whether to include each tool's `outputSchema` in the schema sent to the model.
 
@@ -937,6 +948,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     _server_capabilities: ServerCapabilities | None
     _instructions: str | None
     _cached_tools: list[mcp_types.Tool] | None
+    _args_validators: dict[str, tuple[str, pydantic_core.SchemaValidator | SchemaValidatorProt]]
     _cached_resources: list[Resource] | None
     _cached_prompts: list[Prompt] | None
     _running_count: int
@@ -991,6 +1003,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         cache_prompts: bool = True,
         include_instructions: bool = False,
         include_return_schema: bool | None = None,
+        validate_args: bool = False,
         tools: Sequence[mcp_types.Tool] | None = None,
         # Sampling — high-level shortcut and low-level escape hatch
         sampling_model: models.Model | None = None,
@@ -1041,6 +1054,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 [`MCPToolset.include_instructions`][pydantic_ai.mcp.MCPToolset.include_instructions].
             include_return_schema: Whether to include return schemas in tool definitions. See
                 [`MCPToolset.include_return_schema`][pydantic_ai.mcp.MCPToolset.include_return_schema].
+            validate_args: Whether to check each tool call's arguments against the tool's `inputSchema`. See
+                [`MCPToolset.validate_args`][pydantic_ai.mcp.MCPToolset.validate_args].
             tools: A list of the server's tools, as returned by
                 [`list_tools()`][pydantic_ai.mcp.MCPToolset.list_tools], to build the agent's tools from
                 without connecting to the server. Then [`get_tools`][pydantic_ai.mcp.MCPToolset.get_tools]
@@ -1183,6 +1198,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self.cache_prompts = cache_prompts
         self.include_instructions = include_instructions
         self.include_return_schema = include_return_schema
+        if validate_args:
+            require_jsonschema('`MCPToolset(validate_args=True)`')
+        self.validate_args = validate_args
+        self._args_validators = {}
         self.log_level = log_level
 
         self._server_info = None
@@ -1647,7 +1666,18 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             toolset=self,
             tool_def=tool_def,
             max_retries=self.max_retries if self.max_retries is not None else ctx.max_retries,
-            args_validator=TOOL_SCHEMA_VALIDATOR,
+            args_validator=self._args_validator(tool_def),
+        )
+
+    def _args_validator(self, tool_def: ToolDefinition) -> pydantic_core.SchemaValidator | SchemaValidatorProt:
+        if not self.validate_args:
+            return TOOL_SCHEMA_VALIDATOR
+        return cached_json_schema_args_validator(
+            self._args_validators,
+            TOOL_SCHEMA_VALIDATOR,
+            tool_def,
+            what='`MCPToolset(validate_args=True)`',
+            on_unusable_schema='warn',
         )
 
     async def _call_tool_as_task(

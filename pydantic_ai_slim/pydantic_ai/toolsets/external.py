@@ -5,9 +5,10 @@ from typing import Any
 
 from pydantic_core import SchemaValidator, core_schema
 
+from .._json_schema_validation import cached_json_schema_args_validator, require_jsonschema
 from .._run_context import AgentDepsT, RunContext
 from ..tools import ToolDefinition
-from .abstract import AbstractToolset, ToolsetTool
+from .abstract import AbstractToolset, SchemaValidatorProt, ToolsetTool
 
 TOOL_SCHEMA_VALIDATOR = SchemaValidator(schema=core_schema.any_schema())
 
@@ -19,11 +20,29 @@ class ExternalToolset(AbstractToolset[AgentDepsT]):
     """
 
     tool_defs: list[ToolDefinition]
+    validate_args: bool
+    """Whether the arguments of each tool call are checked against the tool's `parameters_json_schema`."""
     _id: str | None
+    _args_validators: dict[str, tuple[str, SchemaValidator | SchemaValidatorProt]]
 
-    def __init__(self, tool_defs: list[ToolDefinition], *, id: str | None = None):
+    def __init__(self, tool_defs: list[ToolDefinition], *, id: str | None = None, validate_args: bool = False):
+        """Build a new `ExternalToolset`.
+
+        Args:
+            tool_defs: The definitions of the tools the application runs.
+            id: An optional unique identifier for this toolset.
+            validate_args: Whether to check the arguments of each tool call against the tool's
+                `parameters_json_schema`, and send any mismatch back to the model to fix before the call is deferred.
+                By default they're only checked to be a JSON object. Needs the `jsonschema` extra, and an invalid
+                schema raises a `UserError`. See [validating raw-schema tool arguments](../tools-advanced.md#validate-args).
+                Not supported yet inside a dynamic toolset under durable execution, which raises a `UserError`.
+        """
+        if validate_args:
+            require_jsonschema('`ExternalToolset(validate_args=True)`')
         self.tool_defs = tool_defs
+        self.validate_args = validate_args
         self._id = id
+        self._args_validators = {}
 
     @property
     def id(self) -> str | None:
@@ -34,11 +53,18 @@ class ExternalToolset(AbstractToolset[AgentDepsT]):
             tool_def.name: ToolsetTool(
                 toolset=self,
                 tool_def=replace(tool_def, kind='external'),
-                max_retries=0,
-                args_validator=TOOL_SCHEMA_VALIDATOR,
+                max_retries=ctx.max_retries if self.validate_args else 0,
+                args_validator=self._args_validator(tool_def),
             )
             for tool_def in self.tool_defs
         }
+
+    def _args_validator(self, tool_def: ToolDefinition) -> SchemaValidator | SchemaValidatorProt:
+        if not self.validate_args:
+            return TOOL_SCHEMA_VALIDATOR
+        return cached_json_schema_args_validator(
+            self._args_validators, TOOL_SCHEMA_VALIDATOR, tool_def, what='`ExternalToolset(validate_args=True)`'
+        )
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
