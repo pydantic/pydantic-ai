@@ -268,7 +268,7 @@ async def test_a_note_made_while_the_agent_works_joins_its_next_request(
 
 
 async def test_a_second_note_in_the_same_turn_gets_a_fresh_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A delivered note leaves the store a request later, and the history only after the turn: its id is not free."""
+    """A note sent mid-turn stays in the store until the turn is saved, so its id is not free for the next one."""
     plugin, conversation, store = loaded(tmp_path, messages=history(ANSWER))
     answering(monkeypatch, '+', None, '-')
     seen: list[list[ModelMessage]] = []
