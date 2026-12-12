@@ -50,6 +50,7 @@ OPT_OUT: dict[str, dict[str, str]] = {
         "Kept out of specs by `from_spec`: a spec-loaded instance uses the host run's model, the default browser and "
         'prose output.',
     ),
+    'AgentControl': {'logfire_instance': 'A `Logfire` instance, which a spec has no form for.'},
     'DaytonaSandbox': {'client': _RUNTIME_ONLY},
     'E2BSandbox': {'client': _RUNTIME_ONLY},
     'KubernetesSandbox': {'defer_loading': _NO_DEFERRED_WORKSPACE},

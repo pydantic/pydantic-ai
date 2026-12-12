@@ -941,6 +941,10 @@ DECLARES_CALLS = Contract(
         'Hooks': Exempt(
             "runs the user's hook functions and registers none by default; `tests/test_capability_hooks.py` covers each"
         ),
+        'AgentControl': Exempt(
+            'wraps the other toolsets to rename and redescribe their tools and has none of its own, so its calls '
+            "would run a tool of a case beside it; `tests/harness/logfire_variables/test_agent_control.py` runs it against an agent's tools"
+        ),
         'AzureDurableTaskDurability': Exempt(
             'a durable engine: its wrapper toolset runs tools only inside a Durable Task worker'
         ),

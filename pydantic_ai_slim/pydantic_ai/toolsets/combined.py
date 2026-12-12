@@ -38,7 +38,7 @@ class CombinedToolset(AbstractToolset[AgentDepsT]):
 
     @property
     def label(self) -> str:
-        return f'{self.__class__.__name__}({", ".join(toolset.label for toolset in self.toolsets)})'  # pragma: no cover
+        return f'{self.__class__.__name__}({", ".join(toolset.label for toolset in self.toolsets)})'
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         new_toolsets = await gather(*(t.for_run(ctx) for t in self.toolsets))

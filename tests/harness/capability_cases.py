@@ -107,6 +107,7 @@ from pydantic_ai_harness.conformance import CALLS
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
 from pydantic_ai_harness.github import GitHub
 from pydantic_ai_harness.linear import Linear
+from pydantic_ai_harness.logfire import AgentControl
 from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
@@ -296,6 +297,13 @@ COMBINE_ROOT_A = Path(tempfile.mkdtemp(prefix='combine-a-'))
 COMBINE_ROOT_B = Path(tempfile.mkdtemp(prefix='combine-b-'))
 """Two distinct roots, so a `Collides` pair differs in the way its `Anonymous` reason once claimed
 mattered -- and still collides."""
+
+
+def _check_agent_control(merged: AgentControl[None]) -> None:
+    # The later variable wins, so the merge is one managed config rather than two resolutions.
+    assert merged._variable is not None  # pyright: ignore[reportPrivateUsage]
+    assert merged._variable.name == 'agent__beta'  # pyright: ignore[reportPrivateUsage]
+    assert merged.render_template is True
 
 
 def _check_skills(merged: Skills[None]) -> None:
@@ -752,6 +760,22 @@ CASES: dict[str, CapabilityCase] = {
             'one effort policy per agent; each sets the same `thinking` setting',
             lambda: (AdaptiveReasoning[None](deliberate='xhigh'), AdaptiveReasoning[None](routine='low')),
             _check_adaptive_reasoning,
+        )
+    ),
+    'AgentControl': CapabilityCase(
+        Combines(
+            'one managed config per agent; a second resolution would fight the first over model and settings',
+            lambda: (
+                AgentControl[None](name='alpha'),
+                AgentControl[None](name='beta', render_template=True),
+            ),
+            _check_agent_control,
+        )
+    ),
+    '_AgentControlOverrides': CapabilityCase(
+        Anonymous(
+            'never user-constructed: `AgentControl.for_agent` stitches exactly one alongside the control '
+            'it shares state with, so there are as many of these as there are `AgentControl`s -- which is one'
         )
     ),
     'Advisor': CapabilityCase(
