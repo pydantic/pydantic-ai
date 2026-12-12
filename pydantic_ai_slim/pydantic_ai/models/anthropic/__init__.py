@@ -335,6 +335,7 @@ try:
         AnthropicStaleThinkingBlockWarning,
         drop_stale_thinking_blocks,
         is_stale_thinking_block_error,
+        mark_dropped_stale_thinking_blocks,
         mark_history_to_drop_stale_thinking_blocks_for_count_tokens,
         thinking_with_stale_block_history,
         warn_stale_thinking_block_recovery,
@@ -2783,6 +2784,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         )
         if (context_input_tokens := last_pass_input_tokens(response.usage)) is not None:
             mark_context_input_tokens(model_response, context_input_tokens)
+        mark_dropped_stale_thinking_blocks(model_response)
         return model_response
 
     def _map_text_block(self, item: BetaTextBlock, fetched_pages: Sequence[tuple[str, str]]) -> TextPart:
