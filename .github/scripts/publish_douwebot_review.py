@@ -90,24 +90,32 @@ def publication(
 
 
 def read_review_result(env: Mapping[str, str]) -> str:
-    """The result's JSON, from the artifact file the review job wrote or from the fallback engine's job output."""
+    """The result's JSON, from the artifact file the review job wrote or from the fallback engine's job output.
+
+    With a file, `REVIEW_RESULT` is the same result as a job output, kept as a canary: the runner drops a job output
+    that holds a value it masks, and the guard that wrote the file checks only some of those values.
+    """
     path = env.get('REVIEW_RESULT_FILE', '')
-    if path:
-        result = Path(path).read_text(encoding='utf-8') if Path(path).is_file() else ''
-    else:
-        result = env['REVIEW_RESULT']
+    output = env['REVIEW_RESULT']
+    if not path:
+        if not output.strip():
+            raise ValueError(
+                'Review result withheld: the job output arrived empty. The runner drops a job output that holds a '
+                'masked secret value; read the job that produced it.'
+            )
+        return output
+    result = Path(path).read_text(encoding='utf-8') if Path(path).is_file() else ''
     if not result.strip():
-        if path:
-            reason = (
-                'the review job uploaded no result. Its `Check the review result for secret values` step fails that '
-                'job on a result that holds a secret value; read that job and its artifact.'
-            )
-        else:
-            reason = (
-                'the job output arrived empty. The runner drops a job output that holds a masked secret value; '
-                'read the job that produced it.'
-            )
-        raise ValueError(f'Review result withheld: {reason}')
+        raise ValueError(
+            'Review result withheld: the review job uploaded no result. Its `Check the review result for secret '
+            'values` step fails that job on a result that holds a secret value; read that job and its artifact.'
+        )
+    if not output.strip():
+        raise ValueError(
+            'Review result withheld: the review job uploaded a result, but its job output arrived empty. The runner '
+            'dropped it because it holds a value the runner masks that is not one of the secrets the '
+            '`Check the review result for secret values` step checks; read the review job.'
+        )
     return result
 
 

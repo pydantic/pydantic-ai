@@ -759,18 +759,21 @@ def test_publisher_reads_the_result_file_and_reports_a_missing_one_as_withheld(t
     result = tmp_path / 'result.json'
     result.write_text('{"a": 1}', encoding='utf-8')
     assert (
-        publish_douwebot_review.read_review_result({'REVIEW_RESULT_FILE': str(result), 'REVIEW_RESULT': ''})
+        publish_douwebot_review.read_review_result({'REVIEW_RESULT_FILE': str(result), 'REVIEW_RESULT': '{"a": 1}'})
         == '{"a": 1}'
     )
     assert (
         publish_douwebot_review.read_review_result({'REVIEW_RESULT_FILE': '', 'REVIEW_RESULT': '{"b": 2}'})
         == '{"b": 2}'
     )
-    result.write_text(' \n', encoding='utf-8')
+    empty = tmp_path / 'empty.json'
+    empty.write_text(' \n', encoding='utf-8')
     uploaded_none = r'the review job uploaded no result.*Check the review result for secret values'
+    canary = r'the review job uploaded a result, but its job output arrived empty.*not one of the secrets'
     for env, wording in (
-        ({'REVIEW_RESULT_FILE': str(result), 'REVIEW_RESULT': ''}, uploaded_none),
+        ({'REVIEW_RESULT_FILE': str(empty), 'REVIEW_RESULT': '{"a": 1}'}, uploaded_none),
         ({'REVIEW_RESULT_FILE': str(tmp_path / 'missing.json'), 'REVIEW_RESULT': ''}, uploaded_none),
+        ({'REVIEW_RESULT_FILE': str(result), 'REVIEW_RESULT': ''}, canary),
         ({'REVIEW_RESULT_FILE': '', 'REVIEW_RESULT': ''}, r'the job output arrived empty.*runner drops a job output'),
     ):
         with pytest.raises(ValueError, match=r'Review result withheld: ' + wording):
