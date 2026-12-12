@@ -844,6 +844,7 @@ class DispatchSnapshots:
     _deferred_capability_ids: set[str] = field(repr=False)
     _tool_names_by_kind: dict[str, str] = field(repr=False)
     _model_call_args: dict[str, Any] = field(repr=False)
+    _tool_capability_id: str | None = field(repr=False)
 
 
 class CompactionRequestGuard(CompactionRequests):

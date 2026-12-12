@@ -152,6 +152,7 @@ SECRETS = {
     'external_tool_result': 'SENTINEL-external-tool-result',
     'model_settings': 'SENTINEL-model-settings',
     'deps': 'SENTINEL-deps',
+    'user_id': 'SENTINEL-user-id',
     'validation_context': 'SENTINEL-validation-context',
     'helper_content': 'SENTINEL-helper-content',
     'decision_content': 'SENTINEL-decision-content',
@@ -788,9 +789,13 @@ async def test_combined_mcp_keeps_the_winning_id_provenance(last_explicit: bool)
 
 
 @pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
-async def test_local_mcp_instruction_id_is_masked_without_tools() -> None:
+@pytest.mark.parametrize('explicit_id', [None, 'docs'])
+async def test_local_mcp_instruction_id_is_masked_without_tools(explicit_id: str | None) -> None:
+    """A URL-derived MCP id is masked wherever an instruction's source is exported; an id the caller chose is not."""
     server = FastMCP('test', instructions='server guidance')
-    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=False, local=Client(server))
+    capability = MCP(
+        'https://mcp.example.test/private/SENTINEL-path', id=explicit_id, native=False, local=Client(server)
+    )
     assert capability.id is not None
 
     def respond(_: list[ModelMessage], __: AgentInfo) -> ModelResponse:
@@ -808,8 +813,55 @@ async def test_local_mcp_instruction_id_is_masked_without_tools() -> None:
     assert isinstance(serialized, str)
     exported = json.loads(serialized)
     assert exported['function_tools'] == []
-    assert '[REDACTED]' in json.dumps(exported['instruction_parts'])
-    assert capability.id not in json.dumps(exported['instruction_parts'])
+    exported_id = explicit_id or '[REDACTED]'
+    assert exported_id in json.dumps(exported['instruction_parts'])
+    # The run span records the same identity as the request span, from the run's last request.
+    run = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    for span in (chat, run):
+        assert span.attributes is not None
+        instructions = span.attributes['pydantic_ai.instructions']
+        assert isinstance(instructions, str)
+        assert json.loads(instructions) == [
+            {'source': {'kind': 'toolset', 'id': exported_id}, 'name': None, 'dynamic': False}
+        ]
+    if explicit_id is None:
+        assert capability.id not in json.dumps(exported['instruction_parts'])
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+async def test_a_removed_mcp_toolsets_instruction_id_stays_masked() -> None:
+    """An append-mode instruction outlives its MCP toolset, and the trace masks its id with nothing left to classify it."""
+    server = FastMCP('test', instructions='server guidance')
+    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=False, local=Client(server))
+    assert capability.id is not None
+    sent: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    settings, exporter = redacted_setup()
+    first = await Agent(FunctionModel(respond), capabilities=[capability, Instrumentation(settings=settings)]).run('go')
+    exporter.clear()
+    await Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)]).run(
+        'again', message_history=first.all_messages()
+    )
+
+    # The model still reads the instruction; only the trace loses its source's id.
+    assert sent[-1] is not None and 'server guidance' in sent[-1]
+    spans = [span for span in exporter.get_finished_spans() if span.attributes]
+    assert all(capability.id not in json.dumps(dict(span.attributes or {})) for span in spans)
+    for span in spans:
+        if span.attributes and span.attributes.get('gen_ai.operation.name') in ('chat', 'invoke_agent'):
+            instructions = span.attributes['pydantic_ai.instructions']
+            assert isinstance(instructions, str)
+            assert json.loads(instructions) == [
+                {'source': {'kind': 'toolset', 'id': '[REDACTED]'}, 'name': None, 'dynamic': False}
+            ]
 
 
 @pytest.mark.parametrize('explicit_id', [None, 'chosen', 'matching'])
@@ -1658,6 +1710,24 @@ async def _probe_run_deps(settings: InstrumentationSettings) -> None:
     assert read == [SECRETS['deps']]
 
 
+async def _probe_run_user_id(settings: InstrumentationSettings) -> None:
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('read_user_id', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)])
+    read: list[str | None] = []
+
+    @agent.tool
+    def read_user_id(ctx: RunContext[object]) -> str:
+        read.append(ctx.user_id)
+        return 'read'
+
+    await agent.run('go', user_id=SECRETS['user_id'])
+    assert read == [SECRETS['user_id']]
+
+
 async def _probe_realtime_deps(settings: InstrumentationSettings) -> None:
     agent = Agent(deps_type=str, capabilities=[Instrumentation(settings=settings)])
     read: list[str] = []
@@ -1673,6 +1743,23 @@ async def _probe_realtime_deps(settings: InstrumentationSettings) -> None:
     async with agent.realtime(FakeRealtimeModel(connection), deps=SECRETS['deps']).session() as session:
         _ = [event async for event in session]
     assert read == [SECRETS['deps']]
+
+
+async def _probe_realtime_user_id(settings: InstrumentationSettings) -> None:
+    agent = Agent(capabilities=[Instrumentation(settings=settings)])
+    read: list[str | None] = []
+
+    @agent.tool
+    def read_user_id(ctx: RunContext[object]) -> str:
+        read.append(ctx.user_id)
+        return 'read'
+
+    connection = FakeRealtimeConnection(
+        [ToolCall(tool_call_id='call-1', tool_name='read_user_id', args='{}'), ResponseDone()]
+    )
+    async with agent.realtime(FakeRealtimeModel(connection), user_id=SECRETS['user_id']).session() as session:
+        _ = [event async for event in session]
+    assert read == [SECRETS['user_id']]
 
 
 EntryPointGroup = Literal['run', 'realtime']
@@ -1789,6 +1876,11 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
         'Handed to tools, instructions and hooks, which no span records it from; a `TemplateStr` `description` '
         'rendered from it is the description, exported by design. The probe has a tool read the sentinel.',
     ),
+    ('run', 'user_id'): NotExported(
+        _probe_run_user_id,
+        'The end user a run is for, handed to tools and hooks as `ctx.user_id`, which no span records it from. The '
+        'probe has a tool read the sentinel.',
+    ),
     ('run', 'usage_limits'): NotContent('Request and token counts.'),
     ('run', 'cancellation_token'): NotContent('A handle to cancel the run.'),
     ('run', 'timeout'): NotContent('Seconds.'),
@@ -1828,6 +1920,11 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('realtime', 'capabilities'): Swept(
         channels=('capability_instruction',),
         reason="A capability's instructions, in `test_no_content_reaches_telemetry_from_a_realtime_session`.",
+    ),
+    ('realtime', 'user_id'): NotExported(
+        _probe_realtime_user_id,
+        'The end user a session is for, handed to tools as `ctx.user_id`, which no span records it from. The probe '
+        'has a tool read the sentinel.',
     ),
     ('realtime', 'usage'): NotContent('Token and request counts to start from.'),
     ('realtime', 'usage_limits'): NotContent('Request and token counts.'),

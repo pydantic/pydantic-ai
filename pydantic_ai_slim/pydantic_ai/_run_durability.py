@@ -85,3 +85,15 @@ class RunDurability:
     def container_noun(self) -> str | None:
         """What the engine calls the code it records, like `'workflow'` or `'flow'`, for messages only."""
         return spec.durable_container_noun if (spec := self._spec) is not None else None
+
+    async def _patched(self, patch_id: str) -> bool:
+        """Whether this run takes the code path a change identified by `patch_id` introduced.
+
+        `False` only for a run the engine recorded before the change, which must replay along its old path: see
+        `BaseDurabilityCapability._patched`. Outside a durable workflow or flow, and inside a durable unit, nothing
+        replays this code, so it's `True`.
+        """
+        capability = self._capability
+        if capability is None or not capability.in_durable_context or capability.in_durable_unit:
+            return True
+        return await capability._patched(patch_id)  # pyright: ignore[reportPrivateUsage]
