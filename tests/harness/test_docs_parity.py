@@ -459,7 +459,6 @@ _TELEMETRY_PENDING = {
     'playwright': '#13585',
     'spend_limits': '#14250',
     'tool_call_judge': '#13585',
-    'tool_output_limits': '#13151',
 }
 
 _PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}
