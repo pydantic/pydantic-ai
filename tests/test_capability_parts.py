@@ -41,6 +41,7 @@ from pydantic_ai.capabilities import (
     Hooks,
     LocalWorkspace,
     PrepareTools,
+    WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -2134,6 +2135,57 @@ def test_a_capability_with_no_id_is_held_to_its_ceiling_in_for_run() -> None:
         history = agent.run_sync('Run the tests.').all_messages()
     [part] = [part for message in history for part in getattr(message, 'parts', []) if isinstance(part, CapabilityPart)]
     assert part.source == CapabilitySource('_EnqueuesFrom', authority='none')
+
+
+@dataclass
+class _InstructionsWrapper(WrapperCapability[Any]):
+    """A wrapper subclass that leaves the wrapped capability's instructions to the framework."""
+
+
+def _instructions_enqueue_sources(capability: AbstractCapability[Any]) -> list[CapabilitySource]:
+    """The sources of what `capability`'s instruction functions enqueue in a run, after checking none is a bare part."""
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])), capabilities=[capability]
+    )
+    with pytest.warns(UserWarning, match='enqueued a bare `SystemPromptPart`'):
+        history = agent.run_sync('Run the tests.').all_messages()
+    parts = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
+    assert not [part for part in parts if isinstance(part, SystemPromptPart)]
+    return [part.source for part in parts if isinstance(part, CapabilityPart)]
+
+
+@pytest.mark.parametrize(
+    ('wrap', 'capability_id'),
+    [
+        pytest.param(lambda inner: WrapperCapability[Any](inner), 'plugin', id='wrapper'),
+        # A wrapper over a container adopts no id, so it's named by its own.
+        pytest.param(
+            lambda inner: WrapperCapability[Any](CombinedCapability([inner]), id='wrapper'),
+            'wrapper',
+            id='wrapper-over-combined',
+        ),
+        pytest.param(lambda inner: _InstructionsWrapper(inner), 'plugin', id='wrapper-subclass'),
+    ],
+)
+def test_a_wrapper_lowered_with_authority_holds_what_its_wrapped_instructions_enqueue(
+    wrap: Callable[[AbstractCapability[Any]], AbstractCapability[Any]], capability_id: str
+) -> None:
+    """An instruction function of a capability inside a lowered wrapper enqueues at the wrapper's authority."""
+    lowered = wrap(_EnqueuesFrom(site='instructions', id='plugin')).with_authority('none')
+    assert _instructions_enqueue_sources(lowered) == [CapabilitySource(capability_id, authority='none')]
+
+
+def test_an_unlowered_wrapper_keeps_what_its_wrapped_instructions_enqueue_at_their_own_authority() -> None:
+    wrapper = WrapperCapability[Any](_EnqueuesFrom(site='instructions', id='plugin').with_authority('user'))
+    assert _instructions_enqueue_sources(wrapper) == [CapabilitySource('plugin', authority='user')]
+
+
+def test_a_wrapper_lowered_less_than_its_wrapped_capability_keeps_the_lower_authority() -> None:
+    """Lowering a wrapper never raises what's inside: a capability already below the wrapper keeps its own ceiling."""
+    wrapper = WrapperCapability[Any](_EnqueuesFrom(site='instructions', id='plugin').with_authority('none'))
+    assert _instructions_enqueue_sources(wrapper.with_authority('user')) == [
+        CapabilitySource('plugin', authority='none')
+    ]
 
 
 @pytest.mark.parametrize('ceiling', ['user', 'none'])

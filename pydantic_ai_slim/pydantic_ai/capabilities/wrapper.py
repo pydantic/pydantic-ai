@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -334,11 +334,22 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         if type(self).get_instructions is not WrapperCapability.get_instructions:
             relayed = self.wrapped._collect_instructions()
-            return self._attribute_container_instructions(normalize_instructions(self.get_instructions()), relayed)
-        # Pass through the wrapped capability's own attribution: a wrapper adopts the id of the
-        # capability it wraps, but a wrapper over a container has none to adopt and would
-        # otherwise flatten every leaf's contribution into one unaddressable part.
-        return self.wrapped._collect_instructions()
+            collected = self._attribute_container_instructions(normalize_instructions(self.get_instructions()), relayed)
+        else:
+            # Pass through the wrapped capability's own attribution: a wrapper adopts the id of the
+            # capability it wraps, but a wrapper over a container has none to adopt and would
+            # otherwise flatten every leaf's contribution into one unaddressable part.
+            collected = self.wrapped._collect_instructions()
+        # What a wrapped instruction function enqueues is held to this wrapper's authority when it's the lower one, as
+        # `with_authority` lowers the wrapper alone: attributing it to the capability inside would raise it back.
+        authority = self._effective_authority
+        return [
+            replace(sourced, owner=self)
+            if sourced.owner is not None
+            and _lower_authority(authority, owner_authority := sourced.owner._effective_authority) != owner_authority
+            else sourced
+            for sourced in collected
+        ]
 
     def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
         # A wrapper at operator authority passes its wrapped capability's instructions along, so any below it are the
