@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import NotRequired
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypedDict
 
@@ -54,6 +57,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset, ToolsetTool
@@ -404,6 +408,29 @@ class TestAzureDurableTaskDurability:
         )
         with registered_agent(durable_worker, agent):
             assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+
+    def test_tool_activity_traces_with_the_worker_tracer(self, durable_worker: InMemoryWorker) -> None:
+        """A tool in an activity gets the tracer of the worker's instrumented agent, so it can open spans."""
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = Agent(
+            TestModel(custom_output_text='done'),
+            name='traced_tool',
+            capabilities=[
+                Instrumentation(settings=InstrumentationSettings(tracer_provider=provider)),
+                AzureDurableTaskDurability(),
+            ],
+        )
+
+        @agent.tool
+        async def lookup(ctx: RunContext[object]) -> str:
+            with ctx.tracer.start_as_current_span('lookup work'):
+                return 'ok'
+
+        with registered_agent(durable_worker, agent):
+            assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+        assert 'lookup work' in [span.name for span in exporter.get_finished_spans()]
 
     def test_parallel_tools_are_scheduled_together(self, durable_worker: InMemoryWorker) -> None:
         calls: list[str] = []
