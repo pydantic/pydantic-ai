@@ -1,5 +1,6 @@
 """Utilities for handling Pydantic AI and Vercel data streams."""
 
+import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import replace
 from datetime import datetime
@@ -14,6 +15,7 @@ from pydantic_ai.messages import (
     Citation,
     ForceDownloadMode,
     ModelMessage,
+    ModelResponse,
     ProviderDetailsDelta,
     TextPart,
     ToolReturnPart,
@@ -54,6 +56,7 @@ from pydantic_ai.ui.vercel_ai.response_types import (
     SourceDocumentChunk,
     SourceUrlChunk,
 )
+from pydantic_ai.usage import RunUsage
 
 __all__ = []
 
@@ -96,11 +99,57 @@ class _PydanticAIMessageMetadata(BaseModel):
     trusts client input (e.g. a forged `provider_response_id` chaining into another user's
     conversation via OpenAI's `previous_response_id='auto'`). Exposing more fields needs an
     explicit, user-controlled opt-in -- see https://github.com/pydantic/pydantic-ai/issues/5174.
+
+    `include_usage` is one: the adapter then also writes `run_usage` under this key (see
+    `_RunUsageReport`). It is never read back, so it isn't a field here: a malformed copy from
+    the client would fail this model and drop the timestamp beside it.
     """
 
     model_config = ConfigDict(extra='ignore')
 
     timestamp: datetime | None = None
+
+
+class _RunUsageReport(BaseModel):
+    """One entry of the `run_usage` that `include_usage` adds under the `pydantic_ai` key of `UIMessage.metadata`.
+
+    The token counts the message's model calls from one run reported, summed, and the number of those calls.
+    `run_usage` keys each entry by a UUID derived from the run's id, so the id itself stays on the server. A zero
+    count is left out, as it is on AG-UI's `RUN_FINISHED` usage. Adding a field here extends the wire format.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    output_reasoning_tokens: int = 0
+    requests: int = 0
+
+
+def dump_run_usage(run_id: str | None, responses: Sequence[ModelResponse]) -> dict[str, dict[str, Any]]:
+    """The `run_usage` for `responses`, model calls the run `run_id` made, as `dump_message_metadata` takes it.
+
+    Empty when the run has no id to key its entry by, or when the responses report neither input nor
+    output tokens: a frontend can then tell usage that wasn't reported from usage that was zero.
+    """
+    if run_id is None:
+        return {}
+    usage = RunUsage()
+    for response in responses:
+        usage.incr(response.usage)  # usage-attribution: a sum reported to the client, not a run's usage
+    if not (usage.input_tokens or usage.output_tokens):
+        return {}
+    report = _RunUsageReport(
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        total_tokens=usage.total_tokens,
+        cache_read_tokens=usage.cache_read_tokens,
+        cache_write_tokens=usage.cache_write_tokens,
+        output_reasoning_tokens=usage.output_reasoning_tokens,
+        requests=len(responses),
+    )
+    return {str(uuid.uuid5(uuid.NAMESPACE_OID, run_id)): report.model_dump(exclude_defaults=True)}
 
 
 def tool_return_output(part: BaseToolReturnPart) -> Any:
@@ -278,12 +327,15 @@ def iter_citation_source_chunks(citations: Iterable[Citation], seen_urls: set[st
                 yield SourceUrlChunk(source_id=source.url, url=source.url, title=source.title)
 
 
-def dump_message_metadata(message: ModelMessage) -> dict[str, Any]:
+def dump_message_metadata(
+    message: ModelMessage, *, run_usage: dict[str, dict[str, Any]] | None = None
+) -> dict[str, Any]:
     """Dump application metadata plus framework message fields into `UIMessage.metadata`.
 
     May return an empty dict for a `ModelRequest` with no application metadata, since
     `ModelRequest.timestamp` is optional. For a `ModelResponse` the result always contains
     at least `{'pydantic_ai': {'timestamp': ...}}` since `ModelResponse.timestamp` is set.
+    A non-empty `run_usage`, from `dump_run_usage`, goes beside the timestamp.
 
     `UIMessage.metadata` is typed as `unknown` since AI SDK v5, so older frontends will
     silently ignore the field rather than reject the message.
@@ -295,7 +347,10 @@ def dump_message_metadata(message: ModelMessage) -> dict[str, Any]:
     )
 
     pydantic_metadata = _PydanticAIMessageMetadata(timestamp=message.timestamp)
-    if pydantic_metadata_dump := pydantic_metadata.model_dump(mode='json', exclude_defaults=True):
+    pydantic_metadata_dump = pydantic_metadata.model_dump(mode='json', exclude_defaults=True)
+    if run_usage:
+        pydantic_metadata_dump['run_usage'] = run_usage
+    if pydantic_metadata_dump:
         metadata[PROVIDER_METADATA_KEY] = pydantic_metadata_dump
     return metadata
 

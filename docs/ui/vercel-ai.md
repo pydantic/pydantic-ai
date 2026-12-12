@@ -259,7 +259,41 @@ When streaming, the timestamp is also emitted as a Vercel AI `message-metadata` 
 
 `dump_messages` also writes a `UIMessage` wherever a run produced [retry feedback that belongs to no tool call](../retries.md#feedback-that-belongs-to-no-tool-call), including for an agent with no configured `system_prompt` at all. Its `role` is the voice the model was shown the feedback in — `'user'` for a `'validation_error'` or `'model_retry'`, and `'system'` for `'no_output'` feedback in the framework's own words — and it holds the same text, with the [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] itself under a `retry_feedback` claim in the reserved `pydantic_ai` key of that text part's `providerMetadata` (not `UIMessage.metadata`). `load_messages` rebuilds the part from that claim alone, so a message the frontend wrote stays a plain [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]. A [`ModelRequest`][pydantic_ai.messages.ModelRequest] that mixes system-voice parts with user content goes out as one `UIMessage` per run of same-role parts, in the order the parts were authored, so feedback authored after a `UserPromptPart` reloads after it and the request re-sends the same bytes. The request's metadata rides on its last `role='user'` message, or on its last message when it has none, and is applied once on reload.
 
-`UIMessage.metadata` is fully client-controlled, so `timestamp` is the only server-owned field that is round-tripped. The `__pydantic_ai__` namespace and fields such as `usage`, `model_name`, and `provider_*` are deliberately excluded — dumping them could leak infrastructure details, and restoring them would trust client-submitted history for values the server owns. Keep framework and provider state in trusted server-side storage instead. The one exception is a response's [`canonical_system`][pydantic_ai.messages.ModelResponse.canonical_system]: `dump_messages` writes it beside `provider_name` on each part from the response's provider (in its `providerMetadata`, or in the `data` of a compaction data part), and `load_messages` restores it on the response along with that `provider_name`, so signed and encrypted data such as thinking signatures is still sent only to the system that can verify it. The event stream emits it in the same places, except on file parts, whose `file` chunks carry no provider metadata, so it also survives a frontend storing the streamed messages and sending them back. Broadening the round-trip behind an explicit user-controlled opt-in is tracked in [issue #5174](https://github.com/pydantic/pydantic-ai/issues/5174).
+`UIMessage.metadata` is fully client-controlled, so `timestamp` is the only server-owned field that is round-tripped. The `__pydantic_ai__` namespace and fields such as `usage`, `model_name`, and `provider_*` are deliberately excluded — dumping them could leak infrastructure details, and restoring them would trust client-submitted history for values the server owns. Token usage can be sent with [`include_usage`](#token-usage), and is never restored. Keep framework and provider state in trusted server-side storage instead. The one exception is a response's [`canonical_system`][pydantic_ai.messages.ModelResponse.canonical_system]: `dump_messages` writes it beside `provider_name` on each part from the response's provider (in its `providerMetadata`, or in the `data` of a compaction data part), and `load_messages` restores it on the response along with that `provider_name`, so signed and encrypted data such as thinking signatures is still sent only to the system that can verify it. The event stream emits it in the same places, except on file parts, whose `file` chunks carry no provider metadata, so it also survives a frontend storing the streamed messages and sending them back. Broadening the round-trip behind an explicit user-controlled opt-in is tracked in [issue #5174](https://github.com/pydantic/pydantic-ai/issues/5174).
+
+### Token usage
+
+With [`include_usage=True`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage], the `message-metadata` chunk a run ends with also reports the token usage of the run's own model calls, under `run_usage` in the reserved `pydantic_ai` key:
+
+```json
+{
+  "pydantic_ai": {
+    "timestamp": "2026-04-15T12:00:45Z",
+    "run_usage": {
+      "0b5c8f43-6d2e-5a0f-9a71-3e4f2b9d8c10": {
+        "input_tokens": 25,
+        "output_tokens": 5,
+        "total_tokens": 30,
+        "cache_read_tokens": 3,
+        "requests": 2
+      }
+    }
+  }
+}
+```
+
+Each entry is one run's usage: `input_tokens`, `output_tokens` and `total_tokens`, `cache_read_tokens`, `cache_write_tokens` and `output_reasoning_tokens`, and `requests`, the number of model calls. These follow [`RunUsage`][pydantic_ai.usage.RunUsage], so the cache and reasoning counts are already included in `input_tokens` and `output_tokens`. Zero counts are left out, and a run whose model calls report no tokens has no entry, so a frontend can tell usage that wasn't reported from usage that was zero. The key is a UUID derived from the run's ID, which stays on the server.
+
+A message can hold more than one entry. A run resumed after a [tool approval](#tool-approval) continues the assistant message the approval is on, and the AI SDK merges message metadata, so that run's entry joins the earlier one rather than replacing it. Add the entries up for the message's usage:
+
+```ts
+const runUsage = message.metadata?.pydantic_ai?.run_usage ?? {}
+const totalTokens = Object.values(runUsage).reduce((sum, run) => sum + (run.total_tokens ?? 0), 0)
+```
+
+[`dump_messages(include_usage=True)`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.dump_messages] writes the same for stored history: each response's usage, under the key of the run that made it, so a page reloaded from that history adds up to what was streamed. A response without a [`run_id`][pydantic_ai.messages.ModelResponse.run_id] gets no entry. [`load_messages`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.load_messages] never reads `run_usage` back, since the client controls it.
+
+Only a run that finishes reports its usage: one that errors or is cancelled sends no message metadata at all. Usage is off by default because the counts tell the client how much each run sent the model, including instructions and tool definitions the client never sees.
 
 ## Trust model
 

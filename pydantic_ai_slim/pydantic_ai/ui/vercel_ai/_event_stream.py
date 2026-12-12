@@ -19,6 +19,7 @@ from ...messages import (
     FinishReason as PydanticFinishReason,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelResponse,
     ModelResponseRejectedEvent,
     ModelSettingsDeltaEvent,
     NativeToolCallPart,
@@ -58,6 +59,7 @@ from ._utils import (
     DataCarryingChunk,
     dump_message_metadata,
     dump_provider_metadata,
+    dump_run_usage,
     dump_text_metadata,
     iter_citation_source_chunks,
     iter_metadata_chunks,
@@ -130,6 +132,8 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
     With `'server'`, `SystemPromptPart`s delivered by [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue]
     are left out of the enqueued messages sent to the frontend.
     """
+    include_usage: bool = False
+    """Whether the run's message metadata reports the token usage of its model calls, as [`VercelAIAdapter.include_usage`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage]."""
 
     _step_started: bool = False
     _finish_reason: FinishReason = None
@@ -188,10 +192,19 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         # The AI SDK *merges* `messageMetadata` into `message.metadata` rather than replacing it.
         # Emitting exactly one metadata chunk per run (and none at `start`) keeps merge equivalent
         # to assignment; adding a `start`-time or mid-stream chunk would need the merge revisited.
+        # Across runs the merge is what `run_usage` relies on: a run that continues an assistant
+        # message, as one does after a tool approval, adds its entry under its own key beside the
+        # earlier runs' entries instead of replacing them.
         # Request-side messages have no analogous chunk — frontends that rebuild history purely
         # from streamed chunks see timestamps only on assistant responses, whereas `dump_messages`
         # populates both sides.
-        yield MessageMetadataChunk(message_metadata=dump_message_metadata(event.result.response))
+        result = event.result
+        run_usage = (
+            dump_run_usage(result.run_id, [m for m in result.new_messages() if isinstance(m, ModelResponse)])
+            if self.include_usage
+            else None
+        )
+        yield MessageMetadataChunk(message_metadata=dump_message_metadata(result.response, run_usage=run_usage))
 
         # Emit tool approval requests for deferred approvals (only when sdk_version >= 6)
         output = event.result.output

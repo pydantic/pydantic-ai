@@ -110,6 +110,7 @@ from ._utils import (
     apply_message_metadata,
     dump_message_metadata,
     dump_provider_metadata,
+    dump_run_usage,
     dump_text_metadata,
     iter_citation_source_chunks,
     iter_metadata_chunks,
@@ -237,6 +238,20 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
     """
     server_message_id: str | None = None
     """Optional server-generated message ID to include in the `StartChunk`."""
+    include_usage: bool = False
+    """Whether an assistant message's metadata reports the token usage of the runs that wrote it.
+
+    The `message-metadata` chunk a run ends with then carries `run_usage` under the `pydantic_ai` key: one
+    entry for the run, keyed by a UUID derived from the run's id, with the token counts its own model calls
+    reported and the number of calls. A run resumed after a tool approval continues the message the approval
+    is on, and the AI SDK merges message metadata, so its entry joins the earlier run's: the message's usage
+    is the sum of its entries. [`dump_messages`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.dump_messages]
+    writes the same for stored history when passed `include_usage=True`. Entries the client sends back are
+    never read. See [Token usage](../ui/vercel-ai.md#token-usage).
+
+    Off by default because the counts tell the client how much each run sent the model, including
+    instructions and tool definitions the client never sees.
+    """
 
     preserve_file_data: InitVar[bool | None] = None  # TODO(v3): remove preserve_file_data
     """Deprecated alias for [`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files]."""
@@ -272,6 +287,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         preserve_file_data: bool | None = None,
         allowed_content_types: frozenset[str] | None = DEFAULT_ALLOWED_CONTENT_TYPES,
         keepalive_interval: float | None = DEFAULT_KEEPALIVE_INTERVAL,
+        include_usage: bool = False,
         **kwargs: Any,
     ) -> VercelAIAdapter[AgentDepsT, OutputDataT]:
         """Extends [`from_request`][pydantic_ai.ui.UIAdapter.from_request] with Vercel AI-specific parameters.
@@ -294,6 +310,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             allow_uploaded_files=allow_uploaded_files,
             allowed_content_types=allowed_content_types,
             keepalive_interval=keepalive_interval,
+            include_usage=include_usage,
             **kwargs,
         )
 
@@ -334,6 +351,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         preserve_file_data: bool | None = None,
         allowed_content_types: frozenset[str] | None = DEFAULT_ALLOWED_CONTENT_TYPES,
         keepalive_interval: float | None = DEFAULT_KEEPALIVE_INTERVAL,
+        include_usage: bool = False,
         **kwargs: Any,
     ) -> Response:
         """Extends [`dispatch_request`][pydantic_ai.ui.UIAdapter.dispatch_request] with Vercel AI-specific parameters.
@@ -374,6 +392,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             allow_uploaded_files=allow_uploaded_files,
             allowed_content_types=allowed_content_types,
             keepalive_interval=keepalive_interval,
+            include_usage=include_usage,
             **kwargs,
         )
 
@@ -385,6 +404,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             sdk_version=self.sdk_version,
             server_message_id=self.server_message_id,
             manage_system_prompt=self.manage_system_prompt,
+            include_usage=self.include_usage,
         )
 
     @cached_property
@@ -1139,6 +1159,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         | None = None,
         sdk_version: Literal[5, 6, 7] = 5,
         default_ui_visibility: ToolUIVisibility = 'public',
+        include_usage: bool = False,
     ) -> list[UIMessage]:
         """Transform Pydantic AI messages into Vercel AI messages, as the client is to be sent them.
 
@@ -1207,6 +1228,10 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                 [`UIAdapter.default_ui_visibility`][pydantic_ai.ui.UIAdapter.default_ui_visibility]. A stamped
                 part is dumped by its stamp, so this only reaches history without stamps, such as one from an
                 earlier version or a run that didn't set a default.
+            include_usage: Whether each assistant message's metadata reports its response's token usage, in the
+                shape [`include_usage`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage] streams it, keyed
+                by the run the response came from. A response without a `run_id` has no run to key it by, and
+                gets none.
 
         Returns:
             A list of UIMessage objects in Vercel AI format
@@ -1229,7 +1254,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                             UIMessage(
                                 id=id_generator(msg, 'assistant', len(result)),
                                 role='assistant',
-                                metadata=dump_message_metadata(msg),
+                                metadata=dump_message_metadata(
+                                    msg, run_usage=dump_run_usage(msg.run_id, [msg]) if include_usage else None
+                                ),
                                 parts=ui_parts,
                             )
                         )
