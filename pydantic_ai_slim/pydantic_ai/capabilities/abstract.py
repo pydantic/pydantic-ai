@@ -3,7 +3,7 @@ from __future__ import annotations
 import warnings
 from abc import ABC
 from collections import Counter
-from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Generator, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -285,7 +285,8 @@ class _CapabilityAuthority:
     out yourself.
 
     For a workspace capability, such as [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], it's also the
-    default authority of the workspace's files. A file another capability reads through a workspace carries the
+    default authority of the workspace's files. It can map paths to levels there, and then what the capability
+    enqueues itself gets the working directory's level, `'.'`. A file another capability reads through a workspace carries the
     workspace's authority for that file, capped again by the reader's own `authority`.
     """
 
@@ -738,7 +739,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         nothing about what it can say, so it carries no authority, rather than failing a capability that never
         enqueues a capability part.
         """
-        authority: Authority = self.authority if self.authority in _AUTHORITIES else 'none'
+        own = self.authority
+        if isinstance(own, Mapping):
+            # A workspace capability's `authority` can map paths to levels: what it enqueues itself gets the working
+            # directory's, `'.'`.
+            own = own.get('.', 'operator')
+        authority: Authority = own if own in _AUTHORITIES else 'none'
         ceiling = self._authority_ceiling
         return authority if ceiling is None else _lower_authority(authority, ceiling)
 

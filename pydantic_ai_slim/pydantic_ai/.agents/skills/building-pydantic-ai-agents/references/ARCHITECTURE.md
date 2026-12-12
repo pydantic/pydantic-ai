@@ -249,7 +249,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `WebFetch` | URL fetching — native only by default; `local=True` or a tool adds a local fallback for other models, but with domain filters set on `WebFetch` only `local=True` does (see [Restrictions and `native=`](https://pydantic.dev/docs/ai/capabilities/overview/#restrictions-and-native)) | Yes |
 | `ImageGeneration` | Image generation — native when supported, direct fallback via an image model name or `ImageGenerator` | Yes |
 | `MCP` | MCP server — runs the server locally by default; `native=True` uses the provider's MCP tool where supported | Yes |
-| `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `path_authority={path: level}` per directory or file | Yes |
+| `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `authority={path: level}` per directory or file | Yes |
 | `FileUnderstanding` | Replaces files the serving model's profile rejects with descriptions written by `fallback_subagent_model`, judged per attempt (each `ModelFallback` candidate by its own profile) | Yes |
 | `PrepareTools` | Filters or modifies tool definitions per step | No |
 | `PrefixTools` | Wraps a capability and prefixes its tool names | Yes |

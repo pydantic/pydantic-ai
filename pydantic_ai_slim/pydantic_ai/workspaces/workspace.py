@@ -428,7 +428,7 @@ class Workspace(WorkspaceBackend):
         """The [authority][pydantic_ai.messages.Authority] of this workspace's files, so capabilities know how to send their text.
 
         `'operator'` unless an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace] wrapper lowers it;
-        with several, the lowest wins. Tools work the same either way. A wrapper's `path_authority` can set
+        with several, the lowest wins. Tools work the same either way. A wrapper's `authority` mapping can set
         other levels for some paths: ask [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of] for a
         given file's.
 
@@ -470,9 +470,9 @@ class Workspace(WorkspaceBackend):
         """The [authority][pydantic_ai.messages.Authority] of the file at `path`, so a capability knows how to send its text.
 
         A file in the working directory has [`authority`][pydantic_ai.workspaces.Workspace.authority], unless a
-        wrapper's `path_authority` sets another level for a directory or file containing it: the longest matching
-        path wins, and with several wrappers, the lowest of their levels. A path outside the working directory that no
-        wrapper's `path_authority` contains is outside the workspace, so its level is `'none'`.
+        wrapper's `authority` mapping sets another level for a directory or file containing it: the most specific path
+        wins, and with several wrappers, the lowest of their levels. A path outside the working directory that no
+        wrapper's mapping contains is outside the workspace, so its level is `'none'`.
 
         The path is resolved like file methods resolve it, and the level is the lower of where it's written and
         where it leads: a symlink in the workspace takes the lower of its own level and its target's, so a link
@@ -1094,11 +1094,11 @@ async def lowest_authority_under(workspace: Workspace, directory: str) -> Author
     For a capability that hands a directory to something that reads it with one level, such as a delegate rooted
     there or a check that decides whether to trust the files under it: every file it reads there gets no more than
     `workspace` gives it. It's [`authority_of(directory)`][pydantic_ai.workspaces.Workspace.authority_of], lowered by
-    every wrapper's `path_authority` entry at or under `directory`, both where the entry is written and where it
+    every wrapper's `authority` mapping entry at or under `directory`, both where the entry is written and where it
     leads, at the level `authority_of` caps a link's target at. Entries match ignoring case, as `authority_of` does,
     keeping the lower level.
 
-    A directory outside the working directory that no `path_authority` entry contains is outside the workspace, at
+    A directory outside the working directory that no mapping entry contains is outside the workspace, at
     `'none'`, as `authority_of` puts it. Symlinks under `directory` that no entry names aren't followed: the answer
     comes from the workspace's levels, not from listing the files.
     """

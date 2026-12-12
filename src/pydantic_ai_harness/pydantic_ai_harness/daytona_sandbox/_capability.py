@@ -13,13 +13,13 @@ from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, stacklevel_past_positional_shim
-from pydantic_ai_harness._workspace import innermost_backend, with_authority
+from pydantic_ai_harness._workspace import authority_workspace, innermost_backend
 from pydantic_ai_harness._workspace_provider import (
     check_integer,
-    check_path_authority,
     check_provider,
     check_working_dir,
     reject_defer_loading,
+    workspace_authority,
 )
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
 from pydantic_ai_harness.daytona_sandbox._backend import DaytonaSandboxBackend, destroy_sandbox, secrets_error
@@ -83,15 +83,18 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
     """Environment variables every command gets, also on an attached sandbox; a command's `env` is
     layered on top. Nothing is read from the host."""
 
-    authority: Authority = 'operator'
+    authority: Authority | Mapping[str, Authority] = 'operator'  # pyright: ignore[reportIncompatibleVariableOverride]
     """The [authority][pydantic_ai.messages.Authority] of the sandbox's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
-    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace]."""
+    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
+
+    It can also map paths to levels, such as `{'vendor': 'none'}`: `'.'` is the working directory (`'operator'`
+    when left out), and the most specific path wins, so a file beats its directory. Paths are sandbox paths: relative
+    ones resolve against the working directory, and `~` isn't expanded. See
+    [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
 
     path_authority: Mapping[str, Authority] | None = None
-    """Levels for some directories and files, overriding `authority` for the paths under them; the longest matching
-    path wins. Paths are sandbox paths: relative ones resolve against the working directory, and `~` isn't expanded.
-    See [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
+    """Deprecated: put these paths in the `authority` mapping instead."""
     secrets: Mapping[str, str] | None = None
     """Daytona's `secrets` for a new sandbox, passed to `AsyncDaytona.create` unchanged: environment
     variable name to Secret name. The variable holds a placeholder, and Daytona swaps in the real value
@@ -110,7 +113,8 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
         reject_defer_loading('DaytonaSandbox', self.defer_loading)
         # Checked here rather than at the first workspace operation, so a bad value fails where it is written.
         check_working_dir(self.working_dir)
-        check_path_authority(self.path_authority)
+        self.authority = workspace_authority('DaytonaSandbox', self.authority, self.path_authority)
+        self.path_authority = None
         if self.auto_stop_interval is not None:
             if self.idle_timeout is not None:
                 raise TypeError('Pass `idle_timeout` only: `auto_stop_interval` is its deprecated form, in minutes.')
@@ -141,7 +145,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
         allow_internet_access: bool = True,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
-        authority: Authority = 'operator',
+        authority: Authority | Mapping[str, Authority] = 'operator',
         path_authority: Mapping[str, Authority] | None = None,
         secrets: Mapping[str, str] | None = None,
         desktop: bool | tuple[int, int] = False,
@@ -184,8 +188,8 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
         await destroy_sandbox(self.client, ref.id)
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        """The backend for this run, in an `AuthorityWorkspace` when `authority` or `path_authority` asks for one."""
-        return with_authority(self._run_backend(ctx, ref=ref), self.authority, self.path_authority)
+        """The backend for this run, in an `AuthorityWorkspace` when `authority` asks for one."""
+        return authority_workspace(self._run_backend(ctx, ref=ref), self.authority)
 
     def _run_backend(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Build the backend for this run. No I/O here: it attaches or creates on first use."""

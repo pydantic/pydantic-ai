@@ -17,6 +17,7 @@ from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
+from pydantic_ai.workspaces._authority_paths import with_path_authority
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
 try:
@@ -273,17 +274,27 @@ def check_working_dir(value: str | None) -> None:
         raise UserError(f'working_dir must be an absolute POSIX path or None, got {value!r}.')
 
 
-def check_path_authority(path_authority: Mapping[str, Authority] | None) -> None:
-    """Raise `UserError` for a `path_authority` key starting with `~`, which a sandbox or remote host doesn't expand.
+def workspace_authority(
+    owner: str,
+    authority: Authority | Mapping[str, Authority],
+    path_authority: Mapping[str, Authority] | None,
+    *,
+    stacklevel: int = 3,
+) -> Authority | dict[str, Authority]:
+    """A workspace capability's `authority`, with its deprecated `path_authority` merged in, warning if it's passed.
 
-    `AuthorityWorkspace` refuses it too, but only when the run builds the workspace; this fails where it's written.
+    Raises `UserError` for a path starting with `~`, which a sandbox or remote host doesn't expand. `AuthorityWorkspace`
+    refuses it too, but only when the run builds the workspace; this fails where it's written. `stacklevel` counts from
+    the caller, by default a dataclass's `__post_init__`.
     """
-    for path in path_authority or ():
+    authority = with_path_authority(authority, path_authority, owner=owner, stacklevel=stacklevel + 1)
+    for path in () if isinstance(authority, str) else authority:
         if path.startswith('~'):
             raise UserError(
-                f'`path_authority` paths are paths on the sandbox or host, so `~` is not expanded: got {path!r}. '
+                f'`authority` paths are paths on the sandbox or host, so `~` is not expanded: got {path!r}. '
                 'Pass an absolute path, or one relative to the working directory.'
             )
+    return authority
 
 
 def check_integer(name: str, value: int | None, *, minimum: int = 1, optional: bool = False) -> None:

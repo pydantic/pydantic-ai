@@ -284,7 +284,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     The callback validates paths and decides which delegates and backends may change directory.
     Parent and delegate read-only restrictions still apply, and the child's workspace gets the lowest
     authority the parent gives anything in or above its directory: `'none'` for a directory outside the parent's
-    working directory, unless one of the parent's `path_authority` entries contains it. Tools that bypass the
+    working directory, unless one of the parent's `authority` mapping entries contains it. Tools that bypass the
     workspace API need their own restrictions. Remote and durable delegations cannot request another directory.
     Resuming a task keeps its saved directory; the resolver is called again for that directory.
     This does not change where `agent_folders` are discovered (see `workspace`)."""

@@ -1,4 +1,4 @@
-"""Every workspace-supplying harness capability takes `authority` and `path_authority`, in Python and in specs.
+"""Every workspace-supplying harness capability takes an `authority` mapping, in Python and in specs.
 
 Not a VCR test: it asserts constructor and `from_spec` signatures, and the workspace `get_workspace` builds
 without I/O, which no provider request exercises.
@@ -13,6 +13,7 @@ import pytest
 import pydantic_ai_harness
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace
@@ -54,9 +55,19 @@ def test_constructor_and_spec_take_authority(name: str) -> None:
 
 @pytest.mark.parametrize('name', CAPABILITIES)
 def test_authority_wraps_the_runs_workspace(name: str) -> None:
-    capability = _capability(name).from_spec(
-        **CAPABILITIES[name], authority='none', path_authority={'/work/own': 'operator'}
-    )
+    capability = _capability(name).from_spec(**CAPABILITIES[name], authority={'.': 'none', '/work/own': 'operator'})
+    workspace = capability.get_workspace(RunContext(deps=None, model=TestModel(), usage=RunUsage()), ref=None)
+    assert isinstance(workspace, AuthorityWorkspace)
+    assert workspace.durable_policy() == ('none', {'/work/own': 'operator'})
+
+
+@pytest.mark.parametrize('name', CAPABILITIES)
+def test_path_authority_is_deprecated_and_merged_into_authority(name: str) -> None:
+    capability_type = _capability(name)
+    with pytest.warns(PydanticAIDeprecationWarning, match=rf'`{name}\(path_authority=\.\.\.\)` is deprecated'):
+        capability = capability_type.from_spec(
+            **CAPABILITIES[name], authority='none', path_authority={'/work/own': 'operator'}
+        )
     workspace = capability.get_workspace(RunContext(deps=None, model=TestModel(), usage=RunUsage()), ref=None)
     assert isinstance(workspace, AuthorityWorkspace)
     assert workspace.durable_policy() == ('none', {'/work/own': 'operator'})

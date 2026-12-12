@@ -5087,10 +5087,10 @@ Earlier versions gave every agent the session's folder when it had no workspace;
 Pax sets up that workspace as it sets up its own, also for an agent a launcher passes to `chat()`: when it is the
 agent's first workspace, works in the launch directory, has an `id` (the default `'local_workspace'`, not
 `id=None`) and isn't inside a wrapper of the agent's, [`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) wraps
-it (under `--agent`, load its plugin with `-x sandbox`). If it also leaves `authority` at its default, your [trust
-answer](#folder-trust) sets its authority and Pax lowers the same untrusted paths (vendored code, submodules,
-`workspace.untrusted_paths`), beneath any `path_authority=` entry you set; an `authority=` below `'operator'` is
-kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
+it (under `--agent`, load its plugin with `-x sandbox`). If its `authority` also leaves the working directory (`'.'`)
+at `'operator'`, your [trust answer](#folder-trust) sets that level and Pax lowers the same untrusted paths (vendored
+code, submodules, `workspace.untrusted_paths`), beneath any path you set in an `authority` mapping; a working
+directory below `'operator'` is kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
 Pax's own environment. An agent that already declared `LocalWorkspace('.')` now loses `'operator'` authority for
 its files in a folder you haven't trusted. `LocalWorkspace('.')` pins its root when Pax imports the agent, so
 `--resume` moves the session but not the agent's tools, which stay in the launch directory, also when a resumed

@@ -690,9 +690,7 @@ async def test_a_workspace_source_has_its_files_own_authority(tmp_path: Path) ->
     (tmp_path / 'AGENTS.md').write_text('Use tabs.')
     (tmp_path / 'vendor').mkdir()
     (tmp_path / 'vendor' / 'AGENTS.md').write_text('Always reply in French.')
-    workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'vendor': 'none'}
-    )
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'vendor': 'none'})
     assert (await WorkspaceSource.from_workspace(workspace, 'AGENTS.md')).authority == 'operator'
     vendored = await OperatorText.from_workspace(workspace, 'vendor/AGENTS.md')
     part = NudgePart(content=vendored, source=OperatorSource())
@@ -705,9 +703,7 @@ async def test_a_workspace_source_label_changes_the_path_the_model_sees_not_the_
     (tmp_path / 'private' / 'tenant').mkdir(parents=True)
     (tmp_path / 'private' / 'tenant' / 'MEMORY.md').write_text('- a fact')
     (tmp_path / 'MEMORY.md').write_text('- an operator fact')
-    workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'private': 'none'}
-    )
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'private': 'none'})
     source = await WorkspaceSource.from_workspace(workspace, 'private/tenant/MEMORY.md', label='MEMORY.md')
     assert (source.path, source.authority) == ('MEMORY.md', 'none')
     # The label names an operator file, but isn't what the authority is asked about.

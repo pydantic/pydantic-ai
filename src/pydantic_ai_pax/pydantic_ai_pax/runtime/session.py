@@ -60,6 +60,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces._authority_paths import authority_layer
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -954,13 +955,12 @@ def local_workspace(
             capability = wrapper(capability)
         return capability
 
+    levels = _levels(authority, path_authority)
     if supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
-        fallback = wrapped(
-            fallback_type(directory, env=command_env(), id=None, authority=authority, path_authority=path_authority)
-        )
+        fallback = wrapped(fallback_type(directory, env=command_env(), id=None, authority=levels))
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return wrapped(local(directory, env=command_env(), authority=authority, path_authority=path_authority))
+    return wrapped(local(directory, env=command_env(), authority=levels))
 
 
 def agent_workspace(
@@ -983,13 +983,13 @@ def agent_workspace(
     if _conversation_supplies(configured, messages) or (own := _promotable(configured, folder, run_level)) is None:
         return None
     set_up: AbstractCapability[DepsT] = own
-    if own.authority == 'operator':
-        own_paths = _absolute(own.path_authority, Path(own.working_dir))
+    own_level, own_entries = authority_layer(own.authority)
+    if own_level == 'operator':
+        own_paths = _absolute(own_entries, Path(own.working_dir))
         paths: dict[str, Authority] = {**_capped(_absolute(path_authority, folder), own_paths), **own_paths}
         # A copy, not `replace`, which would drop a `with_authority` ceiling.
         set_up = promoted = shallow_copy(own)
-        promoted.authority = authority
-        promoted.path_authority = paths or None
+        promoted.authority = _levels(authority, paths)
         promoted.__post_init__()
     for wrapper in _local_wrappers(configured):
         set_up = wrapper(set_up)
@@ -997,6 +997,13 @@ def agent_workspace(
 
 
 _RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
+
+
+def _levels(authority: Authority, paths: Mapping[str, Authority] | None) -> Authority | dict[str, Authority]:
+    """`authority` and the levels of `paths` as one `LocalWorkspace(authority=...)`: a plain level without paths."""
+    if not paths:
+        return authority
+    return dict(paths) if authority == 'operator' else {'.': authority, **paths}
 
 
 def _absolute(paths: Mapping[str, Authority] | None, root: Path) -> dict[str, Authority]:

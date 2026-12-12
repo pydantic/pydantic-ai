@@ -130,9 +130,7 @@ async def test_an_agents_own_workspace_gets_them_beneath_its_own_entries(tmp_pat
     """An agent's `LocalWorkspace` at the folder lowers the same paths; a `path_authority` entry it sets wins."""
     folder, store = _folder(tmp_path, trusted=True)
     probe = AuthorityProbe()
-    shell = _agent_shell(
-        folder, store, LocalWorkspace[None](folder, path_authority={'vendor/x': 'user'}), plugins=(probe,)
-    )
+    shell = _agent_shell(folder, store, LocalWorkspace[None](folder, authority={'vendor/x': 'user'}), plugins=(probe,))
     shell.session.agent_folder = folder.resolve() if pax_agent else None
     try:
         await shell.session.prompt('one')
@@ -165,11 +163,11 @@ def test_pax_grants_stay_beneath_an_agents_directory_entries(tmp_path: Path) -> 
 
     A file Pax grants there keeps the agent's level, not the longer match.
     """
-    own = LocalWorkspace[None](tmp_path, path_authority={'x': 'none', 'y': 'user'})
+    own = LocalWorkspace[None](tmp_path, authority={'x': 'none', 'y': 'user'})
     grants: dict[str, Authority] = {'x/AGENTS.md': 'operator', 'y/AGENTS.md': 'none', 'z/AGENTS.md': 'operator'}
     set_up = agent_workspace([own], tmp_path, path_authority=grants)
     assert isinstance(set_up, LocalWorkspace)
-    assert set_up.path_authority == {
+    assert set_up.authority == {
         str(tmp_path / 'x'): 'none',
         str(tmp_path / 'y'): 'user',
         str(tmp_path / 'x/AGENTS.md'): 'none',
@@ -184,11 +182,11 @@ def test_pax_grants_stay_beneath_an_agents_directory_entries_through_a_symlinked
     (real / 'x').mkdir(parents=True)
     link = tmp_path / 'link'
     link.symlink_to(real)
-    own = LocalWorkspace[None](link, path_authority={'x': 'none'})
+    own = LocalWorkspace[None](link, authority={'x': 'none'})
     set_up = agent_workspace([own], link, path_authority={str(real / 'x/AGENTS.md'): 'operator'})
     assert isinstance(set_up, LocalWorkspace)
-    assert set_up.path_authority is not None
-    assert set_up.path_authority[str(real / 'x/AGENTS.md')] == 'none'
+    assert isinstance(set_up.authority, dict)
+    assert set_up.authority[str(real / 'x/AGENTS.md')] == 'none'
 
 
 def test_an_agents_workspace_at_its_own_authority_is_left_as_is(tmp_path: Path) -> None:
@@ -200,16 +198,16 @@ def test_an_agents_lowered_workspace_keeps_its_authority_ceiling(tmp_path: Path)
     """Unit-tested: a session's probe can't see the ceiling `with_authority` puts on what the workspace enqueues."""
     own = LocalWorkspace[None](tmp_path).with_authority('none')
     set_up = agent_workspace([own], tmp_path, path_authority={'AGENTS.md': 'operator'})
-    assert set_up == LocalWorkspace[None](
-        tmp_path, path_authority={str(tmp_path / 'AGENTS.md'): 'operator'}
-    ).with_authority('none')
+    assert set_up == LocalWorkspace[None](tmp_path, authority={str(tmp_path / 'AGENTS.md'): 'operator'}).with_authority(
+        'none'
+    )
 
 
 async def test_two_spellings_of_one_path_keep_the_lower_level(tmp_path: Path) -> None:
     folder, store = _folder(tmp_path, trusted=True)
     probe = AuthorityProbe()
     paths: dict[str, Authority] = {'extra': 'none', str(folder / 'extra'): 'operator'}
-    shell = _agent_shell(folder, store, LocalWorkspace[None](folder, path_authority=paths), plugins=(probe,))
+    shell = _agent_shell(folder, store, LocalWorkspace[None](folder, authority=paths), plugins=(probe,))
     try:
         await shell.session.prompt('one')
         assert probe.seen['extra/AGENTS.md'] == 'none'
@@ -268,7 +266,7 @@ class ReviewProbe(AbstractCapability[None]):
         request = DelegationWorkspaceRequest(agent_name='Review', directory=f'{root}/src')
         review = await review_workspace(ctx, request)
         # `RepoContext`'s walk-up view, which names the ancestors it reads at `'operator'`.
-        walk_up = AuthorityWorkspace(review, authority='operator', path_authority={root: 'operator'})
+        walk_up = AuthorityWorkspace(review, authority={root: 'operator'})
         self.seen = await walk_up.authority_of(f'{root}/AGENTS.md')
 
 

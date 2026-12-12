@@ -12,7 +12,7 @@ import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai.messages import Authority, ModelResponse, TextPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
@@ -289,14 +289,12 @@ async def test_local_workspace_path_authority(tmp_path: Path, monkeypatch: pytes
     home = root.parent / 'home'
     (home / '.config' / 'app').mkdir(parents=True)
     monkeypatch.setenv('HOME', str(home))
-    capability = LocalWorkspace(
-        root, authority='none', path_authority={'~/.config/app': 'operator', 'vendor/ours': 'user'}
-    )
-    assert capability.path_authority == {str(home / '.config' / 'app'): 'operator', 'vendor/ours': 'user'}
+    capability = LocalWorkspace(root, authority={'.': 'none', '~/.config/app': 'operator', 'vendor/ours': 'user'})
+    assert capability.authority == {'.': 'none', str(home / '.config' / 'app'): 'operator', 'vendor/ours': 'user'}
     # Two spellings of one path keep the lower level, whichever comes first.
-    assert LocalWorkspace(
-        root, path_authority={'~/vendor': 'none', str(home / 'vendor'): 'operator'}
-    ).path_authority == {str(home / 'vendor'): 'none'}
+    assert LocalWorkspace(root, authority={'~/vendor': 'none', str(home / 'vendor'): 'operator'}).authority == {
+        str(home / 'vendor'): 'none'
+    }
     agent = Agent(TestModel(call_tools=['probe']), capabilities=[capability])
 
     @agent.tool
@@ -312,10 +310,30 @@ async def test_local_workspace_path_authority(tmp_path: Path, monkeypatch: pytes
     assert workspace_layers(result.workspace) == [AuthorityWorkspace, LocalWorkspaceBackend]
 
 
+def test_local_workspace_path_authority_is_deprecated(tmp_path: Path) -> None:
+    root = tmp_path / 'repo'
+    root.mkdir()
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'`LocalWorkspace\(path_authority=\.\.\.\)` is deprecated'):
+        deprecated = LocalWorkspace(root, authority='none', path_authority={'trusted': 'operator'})
+
+    assert deprecated.authority == {'.': 'none', 'trusted': 'operator'}
+    assert deprecated.path_authority is None
+    with pytest.raises(UserError, match='not both an `authority` mapping'):
+        LocalWorkspace(root, authority={'.': 'none'}, path_authority={'trusted': 'operator'})
+
+
+def test_local_workspace_enqueues_at_its_working_directory_level(tmp_path: Path) -> None:
+    root = tmp_path / 'repo'
+    root.mkdir()
+    # What the capability says itself gets `'.'`'s level, not a path's.
+    assert LocalWorkspace(root, authority={'.': 'none', 'AGENTS.md': 'operator'})._effective_authority == 'none'  # pyright: ignore[reportPrivateUsage]
+    assert LocalWorkspace(root, authority={'vendor': 'none'})._effective_authority == 'operator'  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_local_workspace_path_authority_alone_adds_the_wrapper(tmp_path: Path) -> None:
     root = tmp_path / 'repo'
     root.mkdir()
-    agent = Agent(TestModel(), capabilities=[LocalWorkspace(root, path_authority={'vendor': 'none'})])
+    agent = Agent(TestModel(), capabilities=[LocalWorkspace(root, authority={'vendor': 'none'})])
 
     result = await agent.run('go')
 

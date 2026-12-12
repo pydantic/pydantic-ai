@@ -166,8 +166,7 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
             # instructions in Review.
             workspace = AuthorityWorkspace(
                 Workspace(LocalWorkspaceBackend(candidate)),
-                authority='operator',
-                path_authority={str(policy): 'operator'},
+                authority={str(policy): 'operator'},
             )
             result = await agent.run('PRIVATE_PARENT_PROMPT', workspace=workspace)
         (record,) = owner.records.values()
