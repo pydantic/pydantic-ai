@@ -215,10 +215,11 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     Applies only with `past_decisions`. Until the last `trust_after` denials on a tool that carry a `prediction` were all predicted
     (`'ask'`), reviews of that tool are shadow reviews: predictions only, every call goes to the
     person. A tool the person has never denied, or whose denials carry no `prediction`, is never
-    approved by the reviewer. A denial it predicted as `'approve'` restarts the count, which can only
-    happen while the tool is still in shadow: once trusted, a call it predicts `'approve'` never
-    reaches the person, so set `shadow=True` to measure a trusted tool again. `0` lets it approve
-    from the first review. Without `past_decisions` this has no effect.
+    approved by the reviewer. A denial it predicted as `'approve'` restarts the count. Once it is
+    trusted on a tool, a call it predicts `'approve'` runs without reaching the person (unless
+    `Permissions` holds it for one of its `protected_paths` or `protected_commands`), so its misses
+    there mostly go unrecorded: set `shadow=True` to measure a trusted tool again. `0` lets it
+    approve from the first review. Without `past_decisions` this has no effect.
     """
 
     _reviewer: Agent[None, JudgeAnswer] = field(init=False, repr=False, compare=False)

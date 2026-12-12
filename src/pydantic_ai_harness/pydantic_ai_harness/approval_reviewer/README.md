@@ -218,18 +218,12 @@ decisions: list[ApprovalDecision] = []
 predictions: dict[str, ApprovalReview] = {}
 
 
-def remember(review: ApprovalReview) -> None:
-    """Keep the reviewer's prediction for each call that goes to the person."""
-    if review.shadow or review.decision == 'ask':
-        predictions[review.tool_call_id] = review
-
-
 reviewer = ApprovalReviewer(
     'anthropic:claude-haiku-5-5',
     tools=['run_shell'],
     question='Would this person refuse to run this command?',
     past_decisions=decisions,
-    on_review=remember,
+    on_review=lambda review: predictions.update({review.tool_call_id: review}),
 )
 
 
@@ -250,7 +244,7 @@ def record(tool_name: str, call_id: str, args: dict[str, str], results: Deferred
     )
 ```
 
-It is measured on denials because most answers are approvals: a reviewer that always predicts `approve` agrees often. So a tool the person has never denied is never approved by the reviewer, and a denial it predicted as `approve` restarts the count. That can only happen while the tool is in shadow: once the reviewer is trusted on a tool, a call it predicts `approve` runs without reaching the person, so its misses there are no longer recorded. Set `shadow=True` to measure a trusted tool again. Leave tools whose calls can't be undone out of `tools` altogether. `trust_after=0` lets it act from the first review.
+It is measured on denials because most answers are approvals: a reviewer that always predicts `approve` agrees often. So a tool the person has never denied is never approved by the reviewer, and a denial it predicted as `approve` restarts the count. Once the reviewer is trusted on a tool, a call it predicts `approve` runs without reaching the person (unless `Permissions` holds it for one of its `protected_paths` or `protected_commands`), so its misses there mostly go unrecorded. Set `shadow=True` to measure a trusted tool again. `predictions` keeps every review, because a call the reviewer approved can still reach the person through `Permissions`; in a long-running app, drop the entries of calls that ran without the person. Leave tools whose calls can't be undone out of `tools` altogether. `trust_after=0` lets it act from the first review.
 
 Record only decisions the person made. A call the reviewer approved never reaches the person, so it is not one of their decisions, and feeding it back would teach the reviewer its own answers. Recorded decisions could later be loaded from where they are already traced, such as Logfire.
 
