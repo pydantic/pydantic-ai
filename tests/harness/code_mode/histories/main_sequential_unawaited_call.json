@@ -33,7 +33,7 @@
         "workflowRunTimeout": "30s",
         "workflowTaskTimeout": "10s",
         "originalExecutionRunId": "01a26855-d010-7383-8265-9bf6ce00378a",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "firstExecutionRunId": "01a26855-d010-7383-8265-9bf6ce00378a",
         "attempt": 1,
         "workflowExecutionExpirationTime": "2026-12-12T03:40:14.016Z",
@@ -63,7 +63,7 @@
       "taskId": "1048594",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "2",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "requestId": "d15a309c-c82a-4dfc-9810-685421057464",
         "historySizeBytes": "468",
         "workerVersion": {
@@ -79,7 +79,7 @@
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "2",
         "startedEventId": "3",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "workerVersion": {
           "buildId": "1e8dc2c7d6f382865e1a30b8209ff264"
         },
@@ -168,7 +168,7 @@
       "taskId": "1048604",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "5",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "requestId": "301fa79e-64eb-4ea9-a4b4-ebcd14751aaa",
         "attempt": 1,
         "workerVersion": {
@@ -194,7 +194,7 @@
         },
         "scheduledEventId": "5",
         "startedEventId": "6",
-        "identity": "1604479@helsinki"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -204,7 +204,7 @@
       "taskId": "1048606",
       "workflowTaskScheduledEventAttributes": {
         "taskQueue": {
-          "name": "1604479@helsinki-8873676c5002407aa11359d5960bd882",
+          "name": "record-durable-histories-sticky",
           "kind": "TASK_QUEUE_KIND_STICKY",
           "normalName": "pydantic-ai-harness-code-mode-queue"
         },
@@ -219,7 +219,7 @@
       "taskId": "1048610",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "8",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "requestId": "0a478f32-7cfc-4313-bf2c-d3e58b74ca16",
         "historySizeBytes": "9005",
         "workerVersion": {
@@ -235,7 +235,7 @@
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "8",
         "startedEventId": "9",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "workerVersion": {
           "buildId": "1e8dc2c7d6f382865e1a30b8209ff264"
         },
@@ -316,7 +316,7 @@
       "taskId": "1048619",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "11",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "requestId": "e0076b7d-ae23-4045-9784-b64cfbf189e7",
         "attempt": 1,
         "workerVersion": {
@@ -342,7 +342,7 @@
         },
         "scheduledEventId": "11",
         "startedEventId": "12",
-        "identity": "1604479@helsinki"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -352,7 +352,7 @@
       "taskId": "1048621",
       "workflowTaskScheduledEventAttributes": {
         "taskQueue": {
-          "name": "1604479@helsinki-8873676c5002407aa11359d5960bd882",
+          "name": "record-durable-histories-sticky",
           "kind": "TASK_QUEUE_KIND_STICKY",
           "normalName": "pydantic-ai-harness-code-mode-queue"
         },
@@ -367,7 +367,7 @@
       "taskId": "1048625",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "14",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "requestId": "cb502e07-1817-438c-98ea-9a6ab0ab017b",
         "historySizeBytes": "12067",
         "workerVersion": {
@@ -383,7 +383,7 @@
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "14",
         "startedEventId": "15",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "workerVersion": {
           "buildId": "1e8dc2c7d6f382865e1a30b8209ff264"
         },
@@ -464,7 +464,7 @@
       "taskId": "1048634",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "17",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "requestId": "fd29cbe6-53b3-48f4-bce2-2a38ee7797a5",
         "attempt": 1,
         "workerVersion": {
@@ -490,7 +490,7 @@
         },
         "scheduledEventId": "17",
         "startedEventId": "18",
-        "identity": "1604479@helsinki"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -500,7 +500,7 @@
       "taskId": "1048636",
       "workflowTaskScheduledEventAttributes": {
         "taskQueue": {
-          "name": "1604479@helsinki-8873676c5002407aa11359d5960bd882",
+          "name": "record-durable-histories-sticky",
           "kind": "TASK_QUEUE_KIND_STICKY",
           "normalName": "pydantic-ai-harness-code-mode-queue"
         },
@@ -515,7 +515,7 @@
       "taskId": "1048640",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "20",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "requestId": "8e07f135-9bb5-41d8-a2cf-98c55818923f",
         "historySizeBytes": "23049",
         "workerVersion": {
@@ -531,7 +531,7 @@
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "20",
         "startedEventId": "21",
-        "identity": "1604479@helsinki",
+        "identity": "record-durable-histories",
         "workerVersion": {
           "buildId": "1e8dc2c7d6f382865e1a30b8209ff264"
         },
