@@ -327,8 +327,9 @@ servers), from the folder up to the repository root. Only names are checked, nev
 - **No** (the default):
   the agent still reads, edits, and runs code there, as before. Pax gives the folder's files
   no authority (`authority='none'` on its `LocalWorkspace`), so capabilities that check it send
-  their text as the repository's data, not as yours, and prints a one-line notice. Use it to
-  look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
+  their text as the repository's data, not as yours. `SubAgents` doesn't load the folder's agent
+  definitions at all, and Pax prints a one-line notice.
+  Use it to look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
   <kbd>Ctrl</kbd>+<kbd>C</kbd> keeps the folder untrusted for this session without saving the
   answer, so Pax asks again next time.
 
