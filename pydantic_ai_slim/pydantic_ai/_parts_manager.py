@@ -303,7 +303,14 @@ class ModelResponsePartsManager:
         """
         # Text held back for another vendor ID came first, so it's released before this delta's text is added.
         yield from self.release_held_text(keep=(vendor_part_id,))
-        if thinking_tags is None:
+        # Once empty-start thinking has begun, a new vendor ID (e.g. after a tool call) resumes plain text.
+        empty_open_already_started = (
+            thinking_tags is not None
+            and not thinking_tags[0]
+            and vendor_part_id not in self._embedded_thinking
+            and any(not existing.scanner.awaiting_empty_open for existing in self._embedded_thinking.values())
+        )
+        if thinking_tags is None or empty_open_already_started:
             yield from self._handle_plain_text_delta(
                 vendor_part_id, content, id, provider_name, provider_details, citations, ignore_leading_whitespace
             )
@@ -315,7 +322,8 @@ class ModelResponsePartsManager:
                 TextTagScanner([TagSpec.literal(*thinking_tags, start_only=True)])
             )
         elif (
-            state.scanner.streaming_spec is None
+            thinking_tags[0]
+            and state.scanner.streaming_spec is None
             and not state.scanner.holding
             and self._existing_text_part(vendor_part_id) is None
         ):
@@ -331,7 +339,11 @@ class ModelResponsePartsManager:
             self._holding_thinking[vendor_part_id] = state
         else:
             self._holding_thinking.pop(vendor_part_id, None)
-        if not content and (state.scanner.streaming_spec is not None or not state.scanner.holding):
+        if (
+            not content
+            and not state.scanner.awaiting_empty_open
+            and (state.scanner.streaming_spec is not None or not state.scanner.holding)
+        ):
             # A delta without text still carries metadata, which goes to the part the text would have been part of.
             segments = [TagBody(spec, '') if (spec := state.scanner.streaming_spec) else Text('')]
         # The citations are for the text of this delta, wherever it ends up: released now or held back.
