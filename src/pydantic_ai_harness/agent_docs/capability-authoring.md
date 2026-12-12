@@ -458,7 +458,7 @@ Names:
   `compact_messages`) don't follow this; they stay, since dashboards filter on them.
 - Name attributes `pydantic_ai.<namespace>.*`, where `<namespace>` is the capability's `telemetry_namespace`,
   chosen once and not necessarily the package (`pydantic_ai.guardrail.action` for `guardrails`,
-  `pydantic_ai.artifact_scan.threats` for `artifact_scanning`). OpenTelemetry's naming guidance reserves
+  `pydantic_ai.spend.limit_usd` for `spend_limits`). OpenTelemetry's naming guidance reserves
   bare top-level namespaces for the conventions themselves, so a `telemetry_namespace` whose first segment
   is one of its registry's (`browser`, `db`, `rpc`, `user`, ...) raises a `UserError`.
   A capability adding an attribute to core's `execute_tool` span uses the same `pydantic_ai.<namespace>.*`
