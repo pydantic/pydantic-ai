@@ -230,7 +230,7 @@ class GroqModel(Model[AsyncGroq]):
     _relocates_tool_files = True
     _names_every_tool_file = True
 
-    unsupported_settings = frozenset({'top_k'})
+    unsupported_settings = frozenset({'citations', 'top_k'})
 
     _model_name: GroqModelName = field(repr=False)
     _provider: Provider[AsyncGroq] = field(repr=False)

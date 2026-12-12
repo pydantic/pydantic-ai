@@ -315,7 +315,7 @@ class MistralModel(Model[Mistral]):
     [API Documentation](https://docs.mistral.ai/)
     """
 
-    unsupported_settings = frozenset({'extra_body', 'logit_bias', 'service_tier', 'top_k'})
+    unsupported_settings = frozenset({'citations', 'extra_body', 'logit_bias', 'service_tier', 'top_k'})
 
     # Mistral's chat API reads PDFs and takes text files inlined into the prompt, and has no audio or video part.
     _unsupported_file_inputs = frozenset({'audio', 'video'})
