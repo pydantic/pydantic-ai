@@ -1753,10 +1753,10 @@ def _openai_capture_model(
 async def test_openrouter_cache_point_openai_e2e(
     allow_model_requests: None, openrouter_api_key: str, request_capture: RequestCapture
 ) -> None:
-    """A mid-message `CachePoint` becomes `cache_control` on an OpenAI GPT-5.6+ route and writes, then reads, the cache.
+    """A mid-message `CachePoint` becomes `cache_control` on an OpenAI GPT-5.6+ route, and the second request reads the cache.
 
-    Without a breakpoint OpenAI caches automatically and reports no cache writes, so the first request's
-    `cache_write_tokens` shows the breakpoint reached OpenAI.
+    `test_openrouter_openai_without_cache_point_reads_no_cache_e2e` records the same two requests without a
+    `CachePoint`: they read nothing, so the read here comes from the breakpoint.
     """
     agent = Agent(
         _openai_capture_model(openrouter_api_key, request_capture),
@@ -1764,7 +1764,7 @@ async def test_openrouter_cache_point_openai_e2e(
     )
     reference = 'Distributed databases trade consistency against availability and latency under partitions. ' * 200
 
-    first = await agent.run([reference, CachePoint(), 'Name one tradeoff in five words.'])
+    await agent.run([reference, CachePoint(), 'Name one tradeoff in five words.'])
     second = await agent.run([reference, CachePoint(), 'Name another tradeoff in five words.'])
 
     bodies = request_capture.bodies('/chat/completions')
@@ -1773,7 +1773,6 @@ async def test_openrouter_cache_point_openai_e2e(
         content = cast(list[Any], body['messages'])[0]['content']
         assert content[0]['cache_control'] == {'type': 'ephemeral'}
         assert 'cache_control' not in content[1]
-    assert first.usage.cache_write_tokens > 0
     assert second.usage.cache_read_tokens > 0
 
 
@@ -1911,3 +1910,28 @@ async def test_openrouter_cache_point_openai_keeps_instruction_breakpoint_within
         'Notes on transactions.',
         'Notes on sharding.',
     ]
+
+
+async def test_openrouter_openai_without_cache_point_reads_no_cache_e2e(
+    allow_model_requests: None, openrouter_api_key: str, request_capture: RequestCapture
+) -> None:
+    """Control for `test_openrouter_cache_point_openai_e2e`: the same two requests without a `CachePoint` read no cache.
+
+    Two requests share a prefix that ends mid-request, with a different question after it. Only the breakpoint makes
+    the second request read the prefix, which shows the `cache_control` reaches OpenAI and isn't just accepted.
+    """
+    agent = Agent(
+        _openai_capture_model(openrouter_api_key, request_capture),
+        model_settings=OpenRouterModelSettings(openrouter_provider={'only': ['openai']}),
+    )
+    reference = 'Distributed databases trade consistency against availability and latency under partitions. ' * 200
+
+    await agent.run([reference, 'Name one tradeoff in five words.'])
+    second = await agent.run([reference, 'Name another tradeoff in five words.'])
+
+    assert all(
+        'cache_control' not in part
+        for body in request_capture.bodies('/chat/completions')
+        for part in cast(list[Any], body['messages'])[0]['content']
+    )
+    assert second.usage.cache_read_tokens == 0
