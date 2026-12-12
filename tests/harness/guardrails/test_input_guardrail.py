@@ -6,9 +6,10 @@ import asyncio
 import dataclasses
 import functools
 import inspect
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Annotated, Any, ForwardRef, Optional
+from typing import Annotated, Any, ForwardRef, Literal, Optional
 
 import anyio
 import pytest
@@ -38,11 +39,13 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.run import AgentRunResultEvent
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import (
@@ -54,6 +57,7 @@ from pydantic_ai_harness import (
 )
 from pydantic_ai_harness._callable import is_run_context
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.guardrails._capability import (
     _find_prompt_part,  # pyright: ignore[reportPrivateUsage]
     _prompt_text,  # pyright: ignore[reportPrivateUsage]
@@ -1408,6 +1412,67 @@ class TestInputGuardrailParallel:
         await task
         assert scope.cancelled_caught
         assert unwound.is_set()
+
+
+class TestInputGuardrailParallelStreamTeardown:
+    """The model stream closes when the run stops mid-stream, as it does without the capability."""
+
+    @pytest.mark.parametrize('interrupt', ['cancelled run', 'failing event handler'])
+    @pytest.mark.parametrize('guard_case', ['slow allow', 'fast allow with DetectLoops'])
+    async def test_the_model_stream_is_closed_when_the_run_stops_mid_stream(
+        self, guard_case: Literal['slow allow', 'fast allow with DetectLoops'], interrupt: str
+    ):
+        open_streams = 0
+
+        class TrackedModel(WrapperModel):
+            @asynccontextmanager
+            async def request_stream(
+                self,
+                messages: list[ModelMessage],
+                model_settings: ModelSettings | None,
+                model_request_parameters: ModelRequestParameters,
+                run_context: RunContext[Any] | None = None,
+            ) -> AsyncGenerator[StreamedResponse]:
+                nonlocal open_streams
+                async with super().request_stream(
+                    messages, model_settings, model_request_parameters, run_context
+                ) as stream:
+                    open_streams += 1
+                    try:
+                        yield stream
+                    finally:
+                        open_streams -= 1
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'partial'
+
+        async def decide(prompt: str) -> bool:
+            if guard_case == 'slow allow':
+                await asyncio.Event().wait()
+            return True
+
+        capabilities: list[AbstractCapability[Any]] = [InputGuardrail(guard=decide, parallel=True)]
+        if guard_case == 'fast allow with DetectLoops':
+            capabilities.append(DetectLoops())
+        streaming = asyncio.Event()
+
+        async def handle_events(ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
+            await anext(aiter(events))
+            streaming.set()
+            if interrupt == 'failing event handler':
+                raise RuntimeError('consumer failed')
+            await asyncio.Event().wait()
+
+        agent = Agent(TrackedModel(FunctionModel(stream_function=stream)), capabilities=capabilities)
+        with no_leaked_tasks():
+            run = asyncio.create_task(agent.run('hi', event_stream_handler=handle_events))
+            await asyncio.wait_for(streaming.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            if interrupt == 'cancelled run':
+                run.cancel()
+            with pytest.raises(asyncio.CancelledError if interrupt == 'cancelled run' else RuntimeError):
+                await run
+
+        assert open_streams == 0
 
 
 class TestInputGuardrailTracing:

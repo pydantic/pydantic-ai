@@ -381,6 +381,25 @@ def _apply_context_changes(changes: Sequence[tuple[ContextVar[Any], Any]]) -> No
         var.set(value)
 
 
+def _wrapper_stopped_handler(stream_error: BaseException | None, stream_done: anyio.Event) -> bool:
+    """Whether `wrap_model_request` stopped the handler while the consumer still pulled from the stream.
+
+    A consumer that stopped the stream leaves `stream_done` unset until the handler's request is cancelled, so an
+    unset `stream_done` then isn't `wrap_model_request` stopping the handler.
+    """
+    return stream_error is None and not stream_done.is_set()
+
+
+def _signal_done_unless_stopped(stream_done: anyio.Event, stream_error: BaseException | None) -> None:
+    """Signal the handler that the consumer is done with the stream, unless it stopped the stream.
+
+    A stopped stream isn't done: its request is cancelled first, and `stream_done` is set after, to release a handler
+    that a `wrap_model_request` runs in a task it doesn't cancel.
+    """
+    if stream_error is None:
+        stream_done.set()
+
+
 def _interrupted_stream_response(
     stream_error: BaseException, partial: _messages.ModelResponse
 ) -> _messages.ModelResponse:
@@ -3666,7 +3685,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     try:
                         await stream_done.wait()
                     finally:
-                        if not stream_done.is_set():
+                        if _wrapper_stopped_handler(stream_error, stream_done):
                             # `wrap_model_request` stopped the handler while the stream is still being consumed,
                             # e.g. a parallel `InputGuardrail` blocking the prompt. Stop the consumer's pull before
                             # the stream closes; it continues with the response `wrap_model_request` returns instead.
@@ -3852,13 +3871,20 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             if isinstance(raw_stream, _ContinuationStreamedResponse):
                 # Close a primed segment the consumer never iterated here, in the task that opened it.
                 await raw_stream.release_primed_segment()
-            stream_done.set()
+            _signal_done_unless_stopped(stream_done, stream_error)
 
             try:
                 if stream_error is not None:
-                    # Graph teardown may already be under cancellation. Drain the wrapper task so its model
-                    # stream cleanup finishes before the event iterator is closed below.
-                    await cancel_and_drain(wrap.task)
+                    # A stream its consumer stopped isn't done: its request is cancelled. The handler is still parked
+                    # on `stream_done`, so the cancel reaches it there, through whichever task a `wrap_model_request`
+                    # runs it in, before it starts closing the model stream. Graph teardown may already be under
+                    # cancellation. Drain the wrapper task so its model stream cleanup finishes before the event
+                    # iterator is closed below.
+                    try:
+                        await cancel_and_drain(wrap.task)
+                    finally:
+                        # Release a handler that a `wrap_model_request` runs in a task it doesn't cancel.
+                        stream_done.set()
                     # Capture the partial response so `capture_run_messages` and `all_messages()`
                     # include what was streamed before the interruption.
                     # We append directly rather than via `_append_response` to skip the usage-limit
