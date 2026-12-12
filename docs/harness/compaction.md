@@ -940,7 +940,7 @@ pinned = pin('Durable task state the model must never lose across compaction.')
 scratchpad = pin('Port 8421 is taken; use 8422.', source='model')
 ```
 
-A pinned part is never summarized away or dropped; a strategy that would discard it re-injects it verbatim near the top of the surviving history. `is_pinned` checks for the marker, which lives in model-invisible `TextContent.metadata` so compaction can tell pins apart from user turns. A pin with the default `source='user'` reaches the model as ordinary user context. Pass `source='tool'` or `source='model'` for content the user didn't write: it reaches the model on the user channel as `<pinned source="tool">` or `<pinned source="model">` data, with any framing tags inside it escaped.
+A pinned part is never summarized away or dropped; a strategy that would discard it re-injects it verbatim near the top of the surviving history. `is_pinned` recognizes `PinnedPart` as well as `UserPromptPart` pins carrying the model-invisible `TextContent.metadata` marker. A pin with the default `source='user'` returns a `UserPromptPart` in the user's voice. Pass `source='tool'` or `source='model'` for content the user didn't write: `pin` returns a `PinnedPart` (`DataCapabilityPart`) with `ToolResultSource` or `ModelSource`, which renders on the user channel as `<pinned>` data behind a note in the application's voice naming its author rather than attributing it to the user.
 
 `Planning` does not need pinning: when compaction removes or clears the plan tools' results showing the latest plan, the next request records the plan from its store. Pinning is for durable task state and scratchpads that live *in* the history.
 
@@ -1026,6 +1026,8 @@ The recommended default is `TieredCompaction`; the other strategies below work s
 ::: pydantic_ai_harness.compaction.ContextUsage
 
 ::: pydantic_ai_harness.compaction.pin
+
+::: pydantic_ai_harness.compaction.PinnedPart
 
 ::: pydantic_ai_harness.compaction.PinSource
 

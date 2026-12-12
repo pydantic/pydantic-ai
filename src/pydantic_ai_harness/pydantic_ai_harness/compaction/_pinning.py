@@ -11,16 +11,20 @@ model wants guaranteed to ride along.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal
+from dataclasses import dataclass
+from typing import Literal, overload
 
-from pydantic_ai.framing import register_tag, wrap
+from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import (
     CompactionPart,
+    DataCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
+    ModelSource,
     SystemPromptPart,
     TextContent,
+    ToolResultSource,
     UserPromptPart,
     post_compaction_window,
 )
@@ -28,36 +32,53 @@ from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness.memory._capability import MemorySnapshotPart
 
 _PIN_METADATA = 'pydantic-ai-harness.compaction.pin.v1'
-"""Model-invisible metadata identifying a pinned item: the whole metadata of a user pin, the `origin` of any other."""
-
-_PINNED_TAG = register_tag('pinned')
+"""Model-invisible metadata identifying a user pin (or a legacy tool/model pin via `origin`)."""
 
 PinSource = Literal['user', 'tool', 'model']
 """Who wrote pinned content: the user, a tool, or the model."""
 
+_PINNED_TAG = register_tag('pinned')
+"""Kept registered so a `<pinned>` lookalike in another capability's body is escaped, as core does for every registered tag."""
 
-def pin(content: str, *, source: PinSource = 'user') -> UserPromptPart:
+
+@dataclass(kw_only=True)
+class PinnedPart(DataCapabilityPart[str], namespace='compaction', name='pinned', tag='pinned'):
+    """A tool- or model-sourced pin, preserved verbatim across compaction.
+
+    Reaches the model as `<pinned>` data on the user channel with a note in the application's
+    voice naming who wrote it (`ToolResultSource` or `ModelSource`), never attributed to the user.
+    Find pins in history with [`is_pinned`][pydantic_ai_harness.compaction.is_pinned] or this type.
+    """
+
+
+@overload
+def pin(content: str, *, source: Literal['user'] = 'user') -> UserPromptPart: ...
+@overload
+def pin(content: str, *, source: Literal['tool', 'model']) -> PinnedPart: ...
+@overload
+def pin(content: str, *, source: PinSource) -> UserPromptPart | PinnedPart: ...
+def pin(content: str, *, source: PinSource = 'user') -> UserPromptPart | PinnedPart:
     """Mark *content* so every shipped compaction strategy preserves it.
 
-    The returned `UserPromptPart` can be placed in a `ModelRequest` in the run's message
-    history (e.g. by a capability or by the user); compaction keeps it verbatim. A `'user'` pin
-    reaches the model as the user's own words. Any other *source* is framed as
-    `<pinned source="...">` data, so the model doesn't read a tool's or its own text as the user's.
+    Place the returned part in a `ModelRequest` in the run's message history (e.g. by a capability
+    or by the user); compaction keeps it verbatim. A `'user'` pin returns a `UserPromptPart` in
+    the user's voice. A `'tool'` or `'model'` pin returns a `PinnedPart` whose source matches who
+    wrote it, so its `<pinned>` framing and body are never attributed to the user.
     """
     if source == 'user':
         return UserPromptPart(content=[TextContent(content, metadata=_PIN_METADATA)])
-    text = wrap(_PINNED_TAG, content, source=source)
-    metadata = {'origin': _PIN_METADATA, 'source': source}
-    return UserPromptPart(content=[TextContent(text, metadata=metadata)])
+    # A pin doesn't know which tool wrote it, so `''` stands for an unnamed tool, which renders as "a tool".
+    part_source = ToolResultSource(tool_name='') if source == 'tool' else ModelSource('model')
+    return PinnedPart(content=content, source=part_source)
 
 
 def is_pinned(part: object) -> bool:
-    """Return True if *part* carries the pin metadata marker, or is a `Memory` snapshot.
+    """Return True if *part* is a `PinnedPart`, carries the pin metadata marker, or is a `Memory` snapshot.
 
     A snapshot is what the run's `Memory` reads its memory from, so the harness strategies keep it as they keep a pin.
     Interim: a provider's native compaction still drops it, until core lets a capability's parts survive compaction.
     """
-    if isinstance(part, MemorySnapshotPart):
+    if isinstance(part, PinnedPart | MemorySnapshotPart):
         return True
     return (
         isinstance(part, UserPromptPart)
