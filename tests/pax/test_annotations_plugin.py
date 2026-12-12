@@ -321,7 +321,7 @@ async def test_a_note_sent_mid_turn_survives_an_exit_before_the_turn_is_saved(
 
 async def test_runs_that_are_not_turns_leave_pending_notes_alone(tmp_path: Path) -> None:
     """A Monty cell or a task prompt runs under the conversation's id with an empty history: it neither sends nor cuts."""
-    plugin, conversation, store = loaded(tmp_path, messages=history(ANSWER))
+    plugin, _, store = loaded(tmp_path, messages=history(ANSWER))
     await store.add('c1', Annotation(id='q1', quote='Run the', reaction='thumbs_up'))
     for marker in ('clai2_monty_cell', 'clai2_task_prompt'):
         seen: list[list[ModelMessage]] = []
