@@ -116,7 +116,7 @@ class _RunUsageReport(BaseModel):
     """One entry of the `run_usage` that `include_usage` adds under the `pydantic_ai` key of `UIMessage.metadata`.
 
     The token counts the message's model calls from one run reported, summed, and the number of those calls.
-    `run_usage` keys each entry by a UUID derived from the run's id, so the id itself stays on the server. A zero
+    `run_usage` keys each entry by a UUID derived from the run's id, so the report adds no run id of its own. A zero
     count is left out, as it is on AG-UI's `RUN_FINISHED` usage. Adding a field here extends the wire format.
     """
 
