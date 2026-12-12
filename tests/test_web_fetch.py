@@ -502,6 +502,23 @@ class TestWebFetchLocalTool:
 
         assert isinstance(exc_info.value.__cause__, ValueError)
 
+    async def test_host_httpx2_rejects_raises_model_retry(self, monkeypatch: pytest.MonkeyPatch):
+        """A hostname httpx2 rejects raises ModelRetry, not `httpx2.InvalidURL`.
+
+        The SSRF check resolves the hostname before httpx2 parses it, and the resolver accepts it.
+        Resolution is stubbed with a public address, so the test reaches httpx2's rejection without
+        the runner's DNS, which can fail and raise first. A DEL character is not part of any IDNA
+        label, so it reaches httpx2 unchanged.
+        """
+        monkeypatch.setattr('pydantic_ai._ssrf.resolve_hostname', AsyncMock(return_value=['93.184.215.14']))
+        url = 'https://a\x7fb.example/'
+
+        tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
+        with pytest.raises(ModelRetry, match='Failed to fetch') as exc_info:
+            await tool(url)
+
+        assert isinstance(exc_info.value.__cause__, httpx2.InvalidURL)
+
     async def test_allowed_domains_permits(self):
         """Allowed domain passes validation and is forwarded to safe_download."""
         mock_response = _html_response('<html><body>ok</body></html>')
