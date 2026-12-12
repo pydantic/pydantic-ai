@@ -1,0 +1,240 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://openrouter.ai/api/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "489"
+      content-type:
+      - application/json
+      host:
+      - openrouter.ai
+    body:
+      type: json
+      content:
+        model: openai/gpt-5.6-sol
+        stream: false
+        messages:
+        - role: user
+          content:
+          - type: text
+            text: What is the capital of France? Use the tool and answer in one word.
+            cache_control:
+              type: ephemeral
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: get_capital
+            description: ""
+            parameters:
+              additionalProperties: false
+              properties:
+                country:
+                  type: string
+              required:
+              - country
+              type: object
+            strict: true
+        provider:
+          only:
+          - openai
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        WWW-Authenticate,PAYMENT-REQUIRED,Payment-Receipt,PAYMENT-RESPONSE,Location,X-Generation-Id,X-Audio-Media-Type,x-openrouter-error-origin,x-openrouter-error-tool,X-Provider-Name,request-id,x-openrouter-subscription-passthrough,anthropic-ratelimit-unified-status,Retry-After,cf-ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      permissions-policy:
+      - >-
+        payment=(self "https://checkout.stripe.com" "https://connect-js.stripe.com"
+        "https://js.stripe.com" "https://*.js.stripe.com" "https://hooks.stripe.com")
+      referrer-policy:
+      - no-referrer, strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=63072000; includeSubDomains
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: gen-1797042526-Xo1blOOpB5pdIonav6cK
+        object: chat.completion
+        created: 1797042526
+        model: openai/gpt-5.6-sol
+        provider: OpenAI
+        system_fingerprint: null
+        service_tier: default
+        choices:
+        - index: 0
+          logprobs: null
+          finish_reason: tool_calls
+          native_finish_reason: completed
+          message:
+            role: assistant
+            content: null
+            refusal: null
+            reasoning: null
+            tool_calls:
+            - type: function
+              index: 0
+              id: call_95c0b832d2694e39bc47463444f2b65f
+              function:
+                name: get_capital
+                arguments: "{\"country\":\"France\"}"
+        usage:
+          prompt_tokens: 52
+          completion_tokens: 19
+          total_tokens: 71
+          cost: 0.00083
+          is_byok: false
+          prompt_tokens_details:
+            cached_tokens: 0
+            cache_write_tokens: 0
+            audio_tokens: 0
+            video_tokens: 0
+          cost_details:
+            upstream_inference_cost: 0.00083
+            upstream_inference_prompt_cost: 0.00026
+            upstream_inference_completions_cost: 0.00057
+          completion_tokens_details:
+            reasoning_tokens: 0
+            image_tokens: 0
+            audio_tokens: 0
+  recorded_at: 2026-12-12T02:28:46.926521+00:00
+- request:
+    method: POST
+    uri: https://openrouter.ai/api/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "793"
+      content-type:
+      - application/json
+      host:
+      - openrouter.ai
+    body:
+      type: json
+      content:
+        model: openai/gpt-5.6-sol
+        stream: false
+        messages:
+        - role: user
+          content: What is the capital of France? Use the tool and answer in one word.
+        - role: assistant
+          content: null
+          tool_calls:
+          - id: call_95c0b832d2694e39bc47463444f2b65f
+            type: function
+            function:
+              name: get_capital
+              arguments: "{\"country\":\"France\"}"
+        - role: tool
+          tool_call_id: call_95c0b832d2694e39bc47463444f2b65f
+          content:
+          - type: text
+            text: The capital of France is Paris.
+            cache_control:
+              type: ephemeral
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: get_capital
+            description: ""
+            parameters:
+              additionalProperties: false
+              properties:
+                country:
+                  type: string
+              required:
+              - country
+              type: object
+            strict: true
+        provider:
+          only:
+          - openai
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        WWW-Authenticate,PAYMENT-REQUIRED,Payment-Receipt,PAYMENT-RESPONSE,Location,X-Generation-Id,X-Audio-Media-Type,x-openrouter-error-origin,x-openrouter-error-tool,X-Provider-Name,request-id,x-openrouter-subscription-passthrough,anthropic-ratelimit-unified-status,Retry-After,cf-ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      permissions-policy:
+      - >-
+        payment=(self "https://checkout.stripe.com" "https://connect-js.stripe.com"
+        "https://js.stripe.com" "https://*.js.stripe.com" "https://hooks.stripe.com")
+      referrer-policy:
+      - no-referrer, strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=63072000; includeSubDomains
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: gen-1797042527-hUxwS7vvgWXGyrXeECV1
+        object: chat.completion
+        created: 1797042527
+        model: openai/gpt-5.6-sol
+        provider: OpenAI
+        system_fingerprint: null
+        service_tier: default
+        choices:
+        - index: 0
+          logprobs: null
+          finish_reason: stop
+          native_finish_reason: completed
+          message:
+            role: assistant
+            content: Paris
+            refusal: null
+            reasoning: null
+        usage:
+          prompt_tokens: 90
+          completion_tokens: 5
+          total_tokens: 95
+          cost: 0.0006
+          is_byok: false
+          prompt_tokens_details:
+            cached_tokens: 0
+            cache_write_tokens: 0
+            audio_tokens: 0
+            video_tokens: 0
+          cost_details:
+            upstream_inference_cost: 0.0006
+            upstream_inference_prompt_cost: 0.00045
+            upstream_inference_completions_cost: 0.00015
+          completion_tokens_details:
+            reasoning_tokens: 0
+            image_tokens: 0
+            audio_tokens: 0
+  recorded_at: 2026-12-12T02:28:47.944135+00:00

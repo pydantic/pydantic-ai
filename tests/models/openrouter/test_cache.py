@@ -1801,3 +1801,39 @@ async def test_openrouter_cache_instructions_and_messages_openai_e2e(
         assert messages[0]['content'][-1]['cache_control'] == {'type': 'ephemeral'}
         assert messages[-1]['content'][-1]['cache_control'] == {'type': 'ephemeral'}
     assert result.usage.cache_read_tokens > 0
+
+
+async def test_openrouter_cache_point_with_nothing_before_it_raises_on_openai(allow_model_requests: None) -> None:
+    """A `CachePoint` with nothing before it raises `UserError` before any request on an OpenAI GPT-5.6+ route.
+
+    The route sent no `cache_control` before, so such a `CachePoint` used to be dropped silently.
+    """
+    model = OpenRouterModel('openai/gpt-5.6-sol', provider=OpenRouterProvider(api_key='test-key'))
+
+    with pytest.raises(UserError, match='CachePoint cannot be the first content in a user message'):
+        await Agent(model).run([CachePoint(), 'This should fail'])
+
+
+async def test_openrouter_cache_messages_openai_tool_result_e2e(
+    allow_model_requests: None, openrouter_model: OpenRouterModelFactory, vcr: Cassette
+) -> None:
+    """`openrouter_cache_messages` on an OpenAI GPT-5.6+ route is accepted when the last message is a tool result."""
+    model = openrouter_model('openai/gpt-5.6-sol')
+    agent = Agent(
+        model,
+        model_settings=OpenRouterModelSettings(
+            openrouter_cache_messages=True, openrouter_provider={'only': ['openai']}
+        ),
+    )
+
+    @agent.tool_plain
+    def get_capital(country: str) -> str:
+        return f'The capital of {country} is Paris.'
+
+    result = await agent.run('What is the capital of France? Use the tool and answer in one word.')
+
+    assert isinstance(result.output, str)
+    assert len(vcr.requests) == 2
+    last_message = request_json(vcr.requests[1])['messages'][-1]
+    assert last_message['role'] == 'tool'
+    assert last_message['content'][-1]['cache_control'] == {'type': 'ephemeral'}

@@ -167,7 +167,7 @@ Pydantic AI's OpenRouter cache settings control explicit `cache_control` breakpo
 
 ### OpenAI GPT-5.6 explicit caching
 
-On GPT-5.6 and later, [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] sends a [`CachePoint`][pydantic_ai.messages.CachePoint] (and `openrouter_cache_instructions` and `openrouter_cache_messages`) as an Anthropic-style `cache_control` on the preceding text block, and OpenRouter translates it into OpenAI's breakpoint. A `CachePoint` that opens a user message raises `UserError`, as on OpenAI and Anthropic routes. To set OpenAI's cache TTL or key, combine [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] (or [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel]) with [`OpenRouterProvider`][pydantic_ai.providers.openrouter.OpenRouterProvider]:
+On GPT-5.6 and later, [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] sends a [`CachePoint`][pydantic_ai.messages.CachePoint] (and `openrouter_cache_instructions` and `openrouter_cache_messages`) as an Anthropic-style `cache_control` on the preceding text block, and OpenRouter translates it into OpenAI's breakpoint. A `CachePoint` with nothing but system instructions before it, or alone in its message, raises `UserError`; [Fine-Grained Control with CachePoint](#fine-grained-control-with-cachepoint) has the other leading-`CachePoint` rules. To set OpenAI's cache TTL or key, combine [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] (or [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel]) with [`OpenRouterProvider`][pydantic_ai.providers.openrouter.OpenRouterProvider]:
 
 ```python
 from pydantic_ai import Agent, CachePoint
