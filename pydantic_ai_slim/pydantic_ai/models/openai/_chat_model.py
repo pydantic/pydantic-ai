@@ -510,6 +510,8 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         if thinking is False and 'openai_chat_thinking_false_body' in self.profile:
             # The profile's body fields stand in for `reasoning_effort`; see `_chat_extra_body`.
             return OMIT
+        if thinking is not False and 'openai_chat_thinking_on_body' in self.profile:
+            return OMIT
         effort = resolve_openai_thinking_effort(
             thinking,
             self.profile,
@@ -1735,15 +1737,18 @@ alias_deprecated_hooks(OpenAIChatModel, _DEPRECATED_HOOKS)  # TODO(v3): remove
 def _chat_extra_body(
     profile: OpenAIModelProfile, model_settings: OpenAIChatModelSettings, thinking: ThinkingLevel | None
 ) -> object:
-    """The request's `extra_body`, over the profile's body fields for `thinking=False` and `thinking_summary=False`.
+    """The request's `extra_body`, over the profile's body fields for `thinking` and `thinking_summary=False`.
 
-    Keys the request sets in `extra_body` win. The `thinking=False` fields are left out when `openai_reasoning_effort`
-    is set, since they stand in for it.
+    Keys the request sets in `extra_body` win. The `thinking` fields, `openai_chat_thinking_false_body` for
+    `thinking=False` and `openai_chat_thinking_on_body` for `True` or a level, are left out when
+    `openai_reasoning_effort` is set, since they stand in for it.
     """
     extra_body = model_settings.get('extra_body')
     defaults: dict[str, Any] = {}
     if thinking is False and not model_settings.get('openai_reasoning_effort'):
         defaults.update(profile.get('openai_chat_thinking_false_body') or {})
+    elif thinking and not model_settings.get('openai_reasoning_effort'):
+        defaults.update(profile.get('openai_chat_thinking_on_body') or {})
     if model_settings.get('thinking_summary') is False:
         defaults.update(profile.get('openai_chat_thinking_summary_false_body') or {})
     if not defaults:

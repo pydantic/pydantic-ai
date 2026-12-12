@@ -520,6 +520,17 @@ class OpenAIModelProfile(ModelProfile, total=False):
     which always reasons. The fields go out through `extra_body`, where keys the caller set in `extra_body` win,
     and nothing is added when `openai_reasoning_effort` is set explicitly."""
 
+    openai_chat_thinking_on_body: dict[str, Any]
+    """Request body fields that unified `thinking=True` or a thinking level sends on the Chat Completions API, in
+    place of `reasoning_effort`. Default: unset.
+
+    For providers whose on switch isn't `reasoning_effort`, the counterpart of `openai_chat_thinking_false_body`.
+    `AlibabaProvider` sets it to `{'enable_thinking': True}`. A level sends the same fields, so the level itself
+    isn't sent. The fields go out through `extra_body`, where keys the caller set in `extra_body` win, and nothing
+    is added when `openai_reasoning_effort` is set explicitly. Providers that leave it unset keep sending
+    `reasoning_effort`.
+    """
+
     openai_chat_thinking_summary_false_body: dict[str, Any]
     """Request body fields that unified `thinking_summary=False` sends on the Chat Completions API, to ask it not to
     return the model's thinking. Default: unset.

@@ -74,6 +74,9 @@ agent = Agent(model)
 !!! note "Document input is not supported"
     The DashScope compatible-mode Chat Completions API does not accept document content parts, so passing a [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] or document [`BinaryContent`][pydantic_ai.messages.BinaryContent] to an [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] backed by [`AlibabaProvider`][pydantic_ai.providers.alibaba.AlibabaProvider] raises a `UserError`.
 
+!!! note "Thinking"
+    For the hybrid Qwen models (`qwen3.5` to `qwen3.8` plus, flash and max, and `qwen-plus` and `qwen-flash` with their snapshots from `2025-04-28` and `2025-07-28` on), the [unified `thinking` setting](../capabilities/thinking.md) is sent as `enable_thinking` in the request body, which is how DashScope switches thinking. `thinking=True` or a level sends `enable_thinking: true`, without a budget, and `thinking=False` sends `enable_thinking: false`. Models that always think (`-thinking` models) take `thinking=True` or a level and ignore `thinking=False`. To set a budget, pass `thinking_budget` in `extra_body`. This follows [DashScope's documentation](https://www.alibabacloud.com/help/en/model-studio/deep-thinking) and hasn't been verified against the live API. Other Qwen models on DashScope don't have `thinking` mapped yet, so it's ignored.
+
 ## Fireworks AI
 
 Go to [Fireworks.AI](https://fireworks.ai/) and create an API key in your account settings.

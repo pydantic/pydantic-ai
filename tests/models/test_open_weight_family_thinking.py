@@ -3,7 +3,8 @@
 `test_open_weight_family_thinking_on_openrouter` is recorded against OpenRouter's OpenAI-compatible API. The other
 tests are not VCR tests: there are no recordings for the other gateways, and their claims are about the request the
 code builds, which cassette matching doesn't check. A `MockTransport` serves synthetic responses, and
-`request_capture` records the requests. See https://github.com/pydantic/pydantic-ai/issues/12096.
+`request_capture` records the requests. The DashScope (Alibaba) cases at the end send `enable_thinking`, whose wire
+shape comes from DashScope's docs and hasn't been run live. See https://github.com/pydantic/pydantic-ai/issues/12096.
 """
 
 from __future__ import annotations
@@ -23,7 +24,8 @@ from ..conftest import RequestCapture, try_import
 with try_import() as imports_successful:
     from openai.types.chat import ChatCompletionMessage
 
-    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
+    from pydantic_ai.providers.alibaba import AlibabaProvider
     from pydantic_ai.providers.litellm import LiteLLMProvider
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
     from pydantic_ai.providers.together import TogetherProvider
@@ -228,3 +230,74 @@ async def test_open_weight_family_thinking_on_openrouter(
     ]
     reasoned = result.usage.details.get('reasoning_tokens', 0) > 0 or bool(thinking_parts)
     assert {'reasoning_effort': body.get('reasoning_effort'), 'reasoned': reasoned} == case.expected
+
+
+@dataclass(frozen=True)
+class DashScopeCase:
+    id: str
+    model_name: str
+    model_settings: OpenAIChatModelSettings
+    expected: dict[str, JsonValue]
+
+
+_HYBRID = 'qwen3.7-flash'
+_ALWAYS_ON = 'qwen3-235b-a22b-thinking-2507'
+
+# DashScope switches thinking with `enable_thinking` in the body: https://www.alibabacloud.com/help/en/model-studio/deep-thinking
+DASHSCOPE_CASES = [
+    DashScopeCase('hybrid-true', _HYBRID, {'thinking': True}, snapshot({'enable_thinking': True})),
+    DashScopeCase('hybrid-false', _HYBRID, {'thinking': False}, snapshot({'enable_thinking': False})),
+    # A level sends the same body, since DashScope takes a separate `thinking_budget` rather than an effort.
+    DashScopeCase('hybrid-level', _HYBRID, {'thinking': 'high'}, snapshot({'enable_thinking': True})),
+    DashScopeCase('hybrid-dated', 'qwen3.8-plus-2026-01-01', {'thinking': True}, snapshot({'enable_thinking': True})),
+    DashScopeCase('qwen-plus-true', 'qwen-plus', {'thinking': True}, snapshot({'enable_thinking': True})),
+    DashScopeCase('qwen-plus-false', 'qwen-plus', {'thinking': False}, snapshot({'enable_thinking': False})),
+    DashScopeCase(
+        'qwen-plus-first-snapshot', 'qwen-plus-2025-04-28', {'thinking': True}, snapshot({'enable_thinking': True})
+    ),
+    DashScopeCase('qwen-flash-level', 'qwen-flash', {'thinking': 'low'}, snapshot({'enable_thinking': True})),
+    DashScopeCase('always-on-true', _ALWAYS_ON, {'thinking': True}, snapshot({'enable_thinking': True})),
+    DashScopeCase('always-on-level', _ALWAYS_ON, {'thinking': 'high'}, snapshot({'enable_thinking': True})),
+    # An always-on model has no off body, so `thinking=False` sends nothing.
+    DashScopeCase('always-on-false', _ALWAYS_ON, {'thinking': False}, snapshot({})),
+    DashScopeCase('unset', _HYBRID, {}, snapshot({})),
+    # Models DashScope says can't think, or that the profile doesn't map, keep dropping `thinking`.
+    DashScopeCase('other-model', 'qwen-max', {'thinking': True}, snapshot({})),
+    DashScopeCase('old-qwen-plus-snapshot', 'qwen-plus-2025-01-25', {'thinking': True}, snapshot({})),
+    DashScopeCase('old-qwen-flash-snapshot', 'qwen-flash-2025-07-27', {'thinking': True}, snapshot({})),
+    DashScopeCase('unlisted-qwen-plus-variant', 'qwen-plus-character', {'thinking': True}, snapshot({})),
+    # `thinking_budget` from the caller's `extra_body` reaches the request next to the body.
+    DashScopeCase(
+        'extra-body-budget',
+        _HYBRID,
+        {'thinking': True, 'extra_body': {'thinking_budget': 512}},
+        snapshot({'enable_thinking': True, 'thinking_budget': 512}),
+    ),
+    # A key the caller sets in `extra_body` wins over the profile's body.
+    DashScopeCase(
+        'extra-body-wins',
+        _HYBRID,
+        {'thinking': True, 'extra_body': {'enable_thinking': False}},
+        snapshot({'enable_thinking': False}),
+    ),
+    # An explicit `openai_reasoning_effort` wins over the profile's body.
+    DashScopeCase(
+        'reasoning-effort-wins',
+        _HYBRID,
+        {'thinking': True, 'openai_reasoning_effort': 'low'},
+        snapshot({'reasoning_effort': 'low'}),
+    ),
+]
+
+
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in DASHSCOPE_CASES])
+async def test_dashscope_thinking_wire_shape(
+    allow_model_requests: None, request_capture: RequestCapture, case: DashScopeCase
+):
+    async with gateway_client(request_capture) as client:
+        model = OpenAIChatModel(case.model_name, provider=AlibabaProvider(api_key='test', http_client=client))
+        await Agent(model).run('hello', model_settings=case.model_settings)
+
+    body = request_capture.body('/chat/completions')
+    keys = ('enable_thinking', 'thinking_budget', 'reasoning_effort')
+    assert {key: body[key] for key in keys if key in body} == case.expected

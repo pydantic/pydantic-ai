@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import os
+import re
 from typing import overload
 
 from pydantic import SecretStr
@@ -24,6 +25,26 @@ else:
         AsyncHTTPClient as _OpenAIHTTPClient,
         _OpenAISDKProvider,  # pyright: ignore[reportPrivateUsage]
     )
+
+
+# Hybrid models that think by default (https://www.alibabacloud.com/help/en/model-studio/deep-thinking).
+_THINKING_ON_BY_DEFAULT_RE = re.compile(r'qwen3\.[5-8]-(plus|flash|max)(-latest|-\d{4}-\d{2}-\d{2})?')
+# Hybrid models that think only when asked. The docs list `qwen-plus` from the `2025-04-28` snapshot on and
+# `qwen-flash` from `2025-07-28`; older snapshots can't think.
+_THINKING_OFF_BY_DEFAULT_RE = re.compile(r'qwen-(?P<family>plus|flash)(-latest|-(?P<date>\d{4}-\d{2}-\d{2}))?')
+_FIRST_THINKING_SNAPSHOT = {'plus': '2025-04-28', 'flash': '2025-07-28'}
+
+
+def _hybrid_thinking_default(model_name: str) -> bool | None:
+    """Whether a hybrid DashScope model thinks by default, or `None` if it isn't a hybrid model."""
+    if _THINKING_ON_BY_DEFAULT_RE.fullmatch(model_name):
+        return True
+    if (match := _THINKING_OFF_BY_DEFAULT_RE.fullmatch(model_name)) and (
+        # ISO dates compare in order as strings.
+        not (date := match['date']) or date >= _FIRST_THINKING_SNAPSHOT[match['family']]
+    ):
+        return False
+    return None
 
 
 class AlibabaProvider(_OpenAISDKProvider):
@@ -55,6 +76,31 @@ class AlibabaProvider(_OpenAISDKProvider):
             ),
             base_profile,
         )
+
+        # DashScope switches thinking with `enable_thinking` in the request body, not `reasoning_effort`.
+        # This is set here rather than in `qwen_model_profile`, which other gateways inherit.
+        # The wire shape comes from the DashScope docs and hasn't been verified live.
+        if '-thinking' in model_name:
+            # Always on, so there is no off body: `thinking=False` sends nothing.
+            openai_profile = merge_profile(
+                openai_profile,
+                OpenAIModelProfile(
+                    supports_thinking=True,
+                    thinking_always_enabled=True,
+                    thinking_enabled_by_default=True,
+                    openai_chat_thinking_on_body={'enable_thinking': True},
+                ),
+            )
+        elif (on_by_default := _hybrid_thinking_default(model_name)) is not None:
+            openai_profile = merge_profile(
+                openai_profile,
+                OpenAIModelProfile(
+                    supports_thinking=True,
+                    thinking_enabled_by_default=on_by_default,
+                    openai_chat_thinking_on_body={'enable_thinking': True},
+                    openai_chat_thinking_false_body={'enable_thinking': False},
+                ),
+            )
 
         # For Qwen Omni models, force URI audio input encoding
         if 'omni' in model_name.lower():
