@@ -7,14 +7,8 @@ import pytest
 
 
 @pytest.fixture(scope='session', autouse=True)
-def pixeltable_catalog() -> None:
-    """Start Pixeltable's embedded Postgres once, outside the per-test budget, which skips session-scoped setup.
-
-    Otherwise whichever test first touches the catalog on an xdist worker pays the several-second start-up.
-    """
-    import pixeltable as pxt
-
-    pxt.list_tables()
+def _start_pixeltable(pixeltable_catalog: None) -> None:
+    """Start Pixeltable once for every test in this directory, including those that never request `root`."""
 
 
 @pytest.fixture
