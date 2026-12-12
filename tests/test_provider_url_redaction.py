@@ -10,6 +10,7 @@ import httpx2
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai._utils import redact_url
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelResponse, TextPart
 
 from .conftest import try_import
@@ -109,8 +110,25 @@ def test_query_values_keep_endpoints_apart():
     assert not provider.shares_server_state_with('https://proxy.example/v1/?tenant=b')
 
 
-def test_configured_value_shaped_like_a_digest_is_digested():
-    """Only a URL read back from history keeps its digests; the provider's own value is never taken for one."""
+def test_configured_value_shaped_like_a_digest_accepts_its_own_response():
     provider = OpenAIProvider(base_url='https://proxy.example/v1?key=REDACTED-0123abcd', api_key='k')
-    assert 'REDACTED-0123abcd' not in repr(provider)
-    assert not provider.shares_server_state_with('https://proxy.example/v1/?key=REDACTED-0123abcd')
+    model = OpenAIChatModel('gpt-5', provider=provider)
+    response = ModelResponse(parts=[TextPart('hi')], provider_name='openai', provider_url=provider.base_url)
+    assert response.provider_url == provider.base_url == 'https://proxy.example/v1/?key=REDACTED-0123abcd'
+    assert model.accepts_server_state(response)
+    assert not provider.shares_server_state_with('https://proxy.example/v1/?key=REDACTED-4567cdef')
+
+
+def test_invalid_utf8_values_stay_apart():
+    provider = OpenAIProvider(base_url='https://proxy.example/v1?key=tok%fe', api_key='k')
+    assert provider.shares_server_state_with(redact_url('https://proxy.example/v1/?key=tok%fe'))
+    assert not provider.shares_server_state_with(redact_url('https://proxy.example/v1/?key=tok%ff'))
+    assert redact_url('https://h/?k=%41') == redact_url('https://h/?k=A')
+
+
+def test_lone_surrogate_in_query_does_not_raise():
+    url = 'https://proxy.example/v1?key=\ud800'
+    recorded = redact_url(url)
+    assert recorded.startswith('https://proxy.example/v1?key=REDACTED-')
+    assert ModelResponse(parts=[], provider_url=url).provider_url == recorded
+    assert redact_url(recorded, keep_digests=True) == recorded

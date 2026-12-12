@@ -1636,7 +1636,7 @@ def redact_url(url: str, *, keep_digests: bool = False) -> str:
     such as one read back from history: a value already in the `REDACTED-<8 hex>` form is then left as is, so
     history read back isn't digested twice.
 
-    A URL with neither user info nor a query is returned unchanged. One too malformed to split, which may have
+    A fragment is kept. A URL with neither user info nor a query is returned unchanged. One too malformed to split, which may have
     either, becomes `REDACTED`.
     """
     # This runs for every response, so most URLs are passed over without being parsed.
@@ -1654,7 +1654,11 @@ def redact_url(url: str, *, keep_digests: bool = False) -> str:
         if not separator:  # a parameter without `=` is all value
             key, value = '', param
         if param and not (keep_digests and _REDACTED_QUERY_VALUE.fullmatch(value)):
-            hashed = f'pydantic-ai provider_url v1\0{unquote_plus(key)}={unquote_plus(value)}'
-            value = f'REDACTED-{hashlib.sha256(hashed.encode()).hexdigest()[:8]}'
+            # Bytes that aren't valid UTF-8 stay apart rather than all becoming U+FFFD, and a lone surrogate
+            # doesn't make `encode` raise.
+            unquoted_key = unquote_plus(key, errors='surrogateescape')
+            unquoted_value = unquote_plus(value, errors='surrogateescape')
+            hashed = f'pydantic-ai provider_url v1\0{unquoted_key}={unquoted_value}'.encode(errors='surrogatepass')
+            value = f'REDACTED-{hashlib.sha256(hashed).hexdigest()[:8]}'
         params.append(f'{key}{separator}{value}')
     return urlunsplit(parts._replace(netloc=parts.netloc.rpartition('@')[2], query='&'.join(params)))
