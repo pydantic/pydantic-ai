@@ -598,7 +598,7 @@ class _RecordCompactions(AbstractCapability[None]):
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The chain is listed before `coder`, whose `ClearToolResults` answers past 70% of the window whenever it has old tool results to clear.
+    """The chain is listed before `coder`, whose `ClearToolResults` answers whenever it has old tool results to clear.
 
     The first handler to answer a compaction request wins, so with `coder` first the summarizer never ran in a tool loop.
     """

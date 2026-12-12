@@ -1358,7 +1358,7 @@ The coding tools are a plugin too, and so are asking you multiple-choice
 questions mid-run, reading the repository's instruction file, and keeping the
 conversation inside the context window. These plugins are marked
 `(built-in)`, and the ones below not marked off are enabled unless you say otherwise. Built-ins load first, in
-the order listed below; `compaction` adds no instructions, so `coder`'s guidance still leads the system prompt; saved,
+the order listed below; `compaction` adds no instructions by default (its opt-in `search_history`, which runs only while `coder`'s `session_recall` is off, adds one ahead of `coder`'s), so `coder`'s guidance leads the system prompt; saved,
 drop-in, and project plugins follow in name order. Registration order is also the
 order plugin instructions, renderers, and status segments are consulted in.
 `/plugins` and `/plugins list` stay alphabetical for scanning. Pax's plugin
@@ -1673,8 +1673,7 @@ Some plugins already include others. `coder` includes task delegation, so while
 `in coder`, `/plugins list` says `included in coder`, and enabling it says to
 disable `coder` first. Turning `coder` off loads any of them you had enabled.
 `coder` only clears old tool results, so `compaction` runs beside it, listed first: the first
-compaction handler to answer a request wins, and `coder`'s tool-result clearing answers past 70% of the
-window whenever it has old tool results to clear, which in a tool loop is almost every time. Were `coder`
+compaction handler to answer a request wins, and `coder`'s tool-result clearing answers whenever it has old tool results to clear, which in a tool loop is almost every time. Were `coder`
 to bind its own history compaction, `compaction` would be greyed out the same way,
 so two compaction chains never run together.
 
