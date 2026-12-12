@@ -918,7 +918,7 @@ class Instrumentation(AbstractCapability[Any]):
                     return await handler(args)
             finally:
                 if record_arguments:
-                    # The model's own JSON unless a `before_tool_execute` hook changed what the tool ran with.
+                    # The model's own JSON unless an execute hook changed what the tool ran with.
                     executed_args_json = serialize_args(executed_args)
                     span.set_attribute(
                         self._instrumentation_names.tool_arguments_attr,
