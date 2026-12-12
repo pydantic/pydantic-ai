@@ -275,7 +275,8 @@ main agent and its sub-agents. When a request misses an established prompt-cache
 within the provider's retention window (or on a provider with no published window), `coder`
 shows a muted fragment in the footer's `plugins` field (`cache miss 0/166k`,
 `cache drop 41k/166k`, or `sub-agent cache miss 0/166k`) until your next prompt and prints
-a muted single-line note in the transcript (`Prompt cache: request 2 reused 0 of ~166,000
+a single-line note in the theme's information color with a bold **Prompt cache** prefix
+in the transcript (`Prompt cache: request 2 reused 0 of ~166,000
 previously cached tokens ...`, naming the sub-agent when a delegated task missed). Cache
 expiries past the provider's retention window, provider-native compactions, and unreported
 usage stay silent.

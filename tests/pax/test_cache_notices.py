@@ -191,7 +191,28 @@ def test_cache_notice_formatting_and_sanitization() -> None:
     )
     row = cache_notice_row(dirty)
     assert '\x1b' not in row.plain and '\n' not in row.plain
-    assert row.style == theme.color(theme.MUTED)
+    assert row.style == theme.color(theme.INFO)
+
+
+@pytest.mark.parametrize('name,background', [('default', None), ('default', '#FFFFFF'), ('tokyo_night', None)])
+@pytest.mark.parametrize('sub_agent', [None, 'Explore [12345678]'])
+def test_cache_notice_style(name: str, background: str | None, sub_agent: str | None) -> None:
+    event = CacheBustDetectedEvent(
+        step=2,
+        reason='unexpected',
+        established_tokens=166_000,
+        cache_read_tokens=0,
+        missed_tokens=166_000,
+        earlier_run=False,
+        idle_seconds=10.0,
+    )
+    console = Console()
+    with theme.use(lambda: name, background=background):
+        row = cache_notice_row(event, sub_agent=sub_agent)
+        assert row.style == theme.color(theme.INFO)
+        assert row.get_style_at_offset(console, 0).bold is True
+        assert row.get_style_at_offset(console, len('Prompt cache') - 1).bold is True
+        assert row.get_style_at_offset(console, len('Prompt cache')).bold is not True
 
 
 def test_coder_plugin_enables_cache_monitor_by_default_and_menu_saves_setting() -> None:
