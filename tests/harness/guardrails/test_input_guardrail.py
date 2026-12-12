@@ -1420,7 +1420,9 @@ class TestInputGuardrailParallelStreamTeardown:
     @pytest.mark.parametrize('interrupt', ['cancelled run', 'failing event handler'])
     @pytest.mark.parametrize('guard_case', ['slow allow', 'fast allow with DetectLoops'])
     async def test_the_model_stream_is_closed_when_the_run_stops_mid_stream(
-        self, guard_case: Literal['slow allow', 'fast allow with DetectLoops'], interrupt: str
+        self,
+        guard_case: Literal['slow allow', 'fast allow with DetectLoops'],
+        interrupt: Literal['cancelled run', 'failing event handler'],
     ):
         open_streams = 0
 
@@ -1431,7 +1433,7 @@ class TestInputGuardrailParallelStreamTeardown:
                 messages: list[ModelMessage],
                 model_settings: ModelSettings | None,
                 model_request_parameters: ModelRequestParameters,
-                run_context: RunContext[Any] | None = None,
+                run_context: RunContext[object] | None = None,
             ) -> AsyncGenerator[StreamedResponse]:
                 nonlocal open_streams
                 async with super().request_stream(
@@ -1451,12 +1453,12 @@ class TestInputGuardrailParallelStreamTeardown:
                 await asyncio.Event().wait()
             return True
 
-        capabilities: list[AbstractCapability[Any]] = [InputGuardrail(guard=decide, parallel=True)]
+        capabilities: list[AbstractCapability[object]] = [InputGuardrail(guard=decide, parallel=True)]
         if guard_case == 'fast allow with DetectLoops':
             capabilities.append(DetectLoops())
         streaming = asyncio.Event()
 
-        async def handle_events(ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
             await anext(aiter(events))
             streaming.set()
             if interrupt == 'failing event handler':
