@@ -10,7 +10,7 @@ The token goes in a header for API calls and in the WebSocket's query, with the 
 the `Host` and `Origin`, as `app.Guard` requires. Nothing here prints or logs it.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Collection, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from types import TracebackType
@@ -311,15 +311,19 @@ class SessionView:
         await self.client.answer_dialog(dialog_id, value)
         self.dialogs.pop(dialog_id, None)
 
-    async def wait(self, *, timeout: float) -> WaitOutcome:
-        """Wait up to `timeout` seconds until no turn runs or is queued, or something is asked."""
+    async def wait(self, *, timeout: float, ignoring: Collection[str] = ()) -> WaitOutcome:
+        """Wait up to `timeout` seconds until no turn runs or is queued, or something is asked.
+
+        The question requests whose IDs are in `ignoring` do not count as asked, but while one is open the
+        outcome is not `'idle'`: something still waits for its answer.
+        """
         with anyio.move_on_after(timeout):
             while True:
                 if self.closed:
                     return 'closed'
-                if self.questions or self.dialogs:
+                if any(request not in ignoring for request in self.questions) or self.dialogs:
                     return 'asking'
-                if not self.running and not self._queued:
+                if not self.running and not self._queued and not any(request in ignoring for request in self.questions):
                     return 'idle'
                 await self._changed.wait()
         return 'timeout'

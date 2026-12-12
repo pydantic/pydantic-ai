@@ -92,19 +92,21 @@ with try_import() as imports_successful:
     from fastmcp.client.client import CallToolResult
     from fastmcp.client.transports import (
         ClientTransport,
+        FastMCPTransport,
         SSETransport,
         StdioTransport,
         StreamableHttpTransport,
     )
     from fastmcp.client.transports.config import MCPConfigTransport
     from fastmcp.exceptions import McpError, ToolError
-    from fastmcp.prompts import Message
+    from fastmcp.prompts import Message, Prompt as FastMCPPrompt
+    from fastmcp.resources import Resource as FastMCPResource
     from fastmcp.server.dependencies import get_http_request
     from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
     from fastmcp.tools import Tool as FastMCPTool
 
     # `mcp.types` serves either SDK generation: v2 keeps it as an exact re-export of `mcp_types`.
-    from mcp import types as mcp_types
+    from mcp import ClientSession, types as mcp_types
     from starlette.responses import Response
     from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -125,6 +127,12 @@ with try_import() as imports_successful:
 
     from pydantic_ai import _mcp_compat
     from pydantic_ai._mcp_compat import wire_name
+
+    # A server that registers no `logging/setLevel` handler: the SDK's own high-level server, whose name differs per generation.
+    if _mcp_compat.MCP_SDK_V2:
+        from mcp.server.mcpserver import MCPServer
+    else:  # pragma: lax no cover
+        from mcp.server.fastmcp import FastMCP as MCPServer  # pyright: ignore[reportAttributeAccessIssue, reportUnknownVariableType]
     from pydantic_ai.mcp import (
         _ENV_VAR_PATTERN,  # pyright: ignore[reportPrivateUsage]
         MCPError,
@@ -870,7 +878,9 @@ class TestMCPToolsetIntegration:
         """
         tasks_before = asyncio.all_tasks()
         toolset = MCPToolset(
-            StdioTransport(command='python', args=['-m', 'tests.mcp_server']), sampling_model=TestModel()
+            StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+            sampling_model=TestModel(),
+            init_timeout=READINESS_WAIT_TIMEOUT,
         )
         # A name skips the agent's name inference, which reads this frame's `f_locals`. Before Python 3.13, that
         # read leaves a snapshot of the locals on the frame, which would still hold `toolset` after the `del` below.
@@ -950,7 +960,7 @@ class TestMCPToolsetIntegration:
             seen.append(None if run_context is None else run_context.run_id)
 
         transport = make_transport()
-        toolset = MCPToolset(transport, log_handler=log_handler)
+        toolset = MCPToolset(transport, log_handler=log_handler, init_timeout=READINESS_WAIT_TIMEOUT)
         result = await Agent(TestModel(call_tools=[tool_name]), name='stdio_agent', toolsets=[toolset]).run('Hello')
         await transport.close()
         assert seen == [result.run_id if sees_the_run else None]
@@ -1256,7 +1266,7 @@ class TestMCPToolsetIntegration:
         """Connecting a kept-alive stdio transport without the run context gives the caller's back afterwards."""
         transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
         with set_current_run_context(run_context):
-            async with MCPToolset(transport):
+            async with MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT):
                 assert get_current_run_context() is run_context
         await transport.close()
 
@@ -1323,6 +1333,140 @@ class TestMCPToolsetIntegration:
             assert in_flight == [['add_tool']]
 
             assert [tool.name for tool in await toolset.list_tools()] == ['add_tool', 'added_tool']
+
+    async def test_prompts_list_changed_during_list_prompts_is_not_lost(self):
+        """A prompts `list_changed` notification that arrives while `prompts/list` is in flight isn't lost.
+
+        The response was produced before the change, so caching it would keep the old prompt list until
+        the next notification. The in-flight caller still gets that response, and the next `list_prompts()`
+        fetches the changed list.
+        """
+        server: FastMCP[None] = FastMCP('list_changed_prompts_server')
+        list_produced = anyio.Event()
+        release_list = anyio.Event()
+
+        class HoldListPrompts(Middleware):
+            async def on_list_prompts(
+                self,
+                context: MiddlewareContext[mcp_types.ListPromptsRequest],
+                call_next: CallNext[mcp_types.ListPromptsRequest, Sequence[FastMCPPrompt]],
+            ) -> Sequence[FastMCPPrompt]:
+                prompts = await call_next(context)
+                # Hold only the first listing: the server also lists its prompts to handle the tool call below.
+                if not list_produced.is_set():
+                    list_produced.set()
+                    await release_list.wait()
+                return prompts
+
+        server.add_middleware(HoldListPrompts())
+
+        @server.prompt
+        def initial_prompt() -> str:
+            return 'initial'
+
+        @server.tool()
+        async def add_prompt(ctx: Context) -> str:
+            @server.prompt
+            async def added_prompt() -> str:
+                """Added while the first listing is in flight."""
+                return 'added'
+
+            await ctx.send_notification(mcp_types.PromptListChangedNotification())
+            return 'done'
+
+        toolset = MCPToolset(server)
+        in_flight: list[list[str]] = []
+
+        async def list_prompts_in_flight() -> None:
+            in_flight.append([prompt.name for prompt in await toolset.list_prompts()])
+
+        async with toolset:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(list_prompts_in_flight)
+                try:
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        await list_produced.wait()
+                    assert await toolset.direct_call_tool('add_prompt', {}) == 'done'
+                finally:
+                    # Unblock the held listing even when the test fails, so the task group can drain.
+                    release_list.set()
+            assert in_flight == [['initial_prompt']]
+
+            # `prompts/list` only returns metadata, so render both prompts to run their callbacks.
+            added = await toolset.get_prompt('added_prompt')
+            assert added.messages == [PromptMessage(role='user', content=TextContent(content='added'))]
+            assert (await toolset.get_prompt('initial_prompt')).messages == [
+                PromptMessage(role='user', content=TextContent(content='initial'))
+            ]
+
+            assert [prompt.name for prompt in await toolset.list_prompts()] == ['initial_prompt', 'added_prompt']
+
+    async def test_resources_list_changed_during_list_resources_is_not_lost(self):
+        """A resources `list_changed` notification that arrives while `resources/list` is in flight isn't lost.
+
+        The response was produced before the change, so caching it would keep the old resource list until
+        the next notification. The in-flight caller still gets that response, and the next `list_resources()`
+        fetches the changed list.
+        """
+        server: FastMCP[None] = FastMCP('list_changed_resources_server')
+        list_produced = anyio.Event()
+        release_list = anyio.Event()
+
+        class HoldListResources(Middleware):
+            async def on_list_resources(
+                self,
+                context: MiddlewareContext[mcp_types.ListResourcesRequest],
+                call_next: CallNext[mcp_types.ListResourcesRequest, Sequence[FastMCPResource]],
+            ) -> Sequence[FastMCPResource]:
+                resources = await call_next(context)
+                # Hold only the first listing: the server also lists its resources to handle the tool call below.
+                if not list_produced.is_set():
+                    list_produced.set()
+                    await release_list.wait()
+                return resources
+
+        server.add_middleware(HoldListResources())
+
+        @server.resource('memory://initial_resource')
+        async def initial_resource() -> str:
+            return 'initial content'
+
+        @server.tool()
+        async def add_resource(ctx: Context) -> str:
+            @server.resource('memory://added_resource')
+            async def added_resource() -> str:
+                """Added while the first listing is in flight."""
+                return 'added content'
+
+            await ctx.send_notification(mcp_types.ResourceListChangedNotification())
+            return 'done'
+
+        toolset = MCPToolset(server)
+        in_flight: list[list[str]] = []
+
+        async def list_resources_in_flight() -> None:
+            in_flight.append([resource.name for resource in await toolset.list_resources()])
+
+        async with toolset:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(list_resources_in_flight)
+                try:
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        await list_produced.wait()
+                    assert await toolset.direct_call_tool('add_resource', {}) == 'done'
+                finally:
+                    # Unblock the held listing even when the test fails, so the task group can drain.
+                    release_list.set()
+            assert in_flight == [['initial_resource']]
+
+            # `resources/list` only returns metadata, so read both resources to run their callbacks.
+            assert await toolset.read_resource('memory://added_resource') == 'added content'
+            assert await toolset.read_resource('memory://initial_resource') == 'initial content'
+
+            assert [resource.name for resource in await toolset.list_resources()] == [
+                'initial_resource',
+                'added_resource',
+            ]
 
     async def test_get_tools_hides_app_only_tools(self, run_context: RunContext):
         """MCP Apps (SEP-1865) tools whose `_meta.ui.visibility` leaves out `"model"` are hidden from the model."""
@@ -2153,6 +2297,14 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert any(r.name == 'greeting' for r in resources)
         assert resources == cached
 
+    async def test_list_resources_caches_when_enabled(self, fastmcp_server: FastMCP[None]):
+        toolset = MCPToolset(fastmcp_server)
+        async with toolset:
+            first = await toolset.list_resources()
+            assert toolset._cached_resources is not None  # pyright: ignore[reportPrivateUsage]
+            second = await toolset.list_resources()
+        assert first == second
+
     async def test_list_resources_no_caching_when_disabled(self, fastmcp_server: FastMCP[None]):
         toolset = MCPToolset(fastmcp_server, cache_resources=False)
         async with toolset:
@@ -2579,11 +2731,45 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # `_map_mcp_tool_result` for ResourceLink returns the URI string.
         assert result == 'resource://greeting.txt'
 
-    async def test_log_level_is_set_after_aenter(self, fastmcp_server: FastMCP[None]):
+    async def test_log_level_is_set_after_aenter(self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch):
+        levels: list[mcp_types.LoggingLevel] = []
+        original_set_logging_level = ClientSession.set_logging_level  # pyright: ignore[reportDeprecated]
+
+        async def record_set_logging_level(
+            session: ClientSession, level: mcp_types.LoggingLevel
+        ) -> mcp_types.EmptyResult:
+            levels.append(level)
+            return await original_set_logging_level(session, level)
+
+        monkeypatch.setattr(ClientSession, 'set_logging_level', record_set_logging_level)
         client = make_legacy_client(fastmcp_server)
         toolset = MCPToolset(client, log_level='warning')
-        async with toolset:
-            assert toolset.is_running
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            async with toolset:
+                assert toolset.is_running
+        assert levels == ['warning']
+
+    async def test_log_level_warns_but_connects_when_server_has_no_set_level_handler(self):
+        """A server with no `logging/setLevel` handler answers `-32601`; that must not abort setup."""
+        transport = FastMCPTransport(MCPServer('bare'))  # pyright: ignore[reportUnknownArgumentType]
+        toolset = MCPToolset(make_legacy_client(transport), log_level='warning')
+        with pytest.warns(UserWarning, match='`log_level` was not applied'):
+            async with toolset:
+                assert toolset.is_running
+
+    async def test_log_level_error_other_than_method_not_found_raises(
+        self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch
+    ):
+        # Error injection: a server-side `logging/setLevel` handler is registered differently on each MCP SDK
+        # generation, so patching the client call is the one way to return a non-`-32601` error on both.
+        async def reject(session: ClientSession, level: mcp_types.LoggingLevel) -> mcp_types.EmptyResult:
+            raise make_mcp_error(mcp_types.INTERNAL_ERROR, 'boom')
+
+        monkeypatch.setattr(ClientSession, 'set_logging_level', reject)
+        toolset = MCPToolset(make_legacy_client(fastmcp_server), log_level='warning')
+        with pytest.raises(McpError, match='boom'):
+            await toolset.__aenter__()
 
     async def test_log_level_warns_but_connects_on_modern_session(
         self, fastmcp_server: FastMCP[None], as_modern_mcp_session: None

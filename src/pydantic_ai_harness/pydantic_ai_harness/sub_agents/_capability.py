@@ -163,6 +163,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'sub_agents'
+
     agents: Sequence[SubAgent[AgentDepsT]] = ()
     """The sub-agents to expose, each a `SubAgent` pairing an agent with its
     per-delegate run controls. See `SubAgent`. These take precedence over any

@@ -316,22 +316,38 @@ agent = Agent(
 
 For the child run's model streaming, pass an `event_stream_handler`. See [capability events](../capabilities/overview.md#capability-events) for how `@on_event` works.
 
-Plain delegation adds no OpenTelemetry spans: the child run's own spans nest under the parent's tool-call span.
+## Telemetry
+
+`SubAgents` opens no span for plain delegation: the child run is a core agent run, with its own spans under the parent's `execute_tool delegate_task` span. A timeout or a reached budget returns a successful steering message, so that span alone doesn't say the delegation went wrong. `SubAgents` records how it ended on the `execute_tool delegate_task` span, so "which sub-agents time out, and on which model" is one query whether or not the run records content:
+
+| Attribute | Value |
+| --- | --- |
+| `pydantic_ai.sub_agents.agent_name` | the delegate's name, for an agent the application configured: on `SubAgents`, or on a bound `DelegationTasks(agents=...)`. A created agent's name, which the model chose, is recorded only as content. |
+| `pydantic_ai.sub_agents.outcome` | the `DelegationOutcome` (see [Failure handling](#failure-handling)): `ok`, `timeout`, `budget`, `failed`, `contained`, `cancelled` or `error`; or `max_calls` when the delegate's `max_calls` budget refused the call before the child ran. |
+| `pydantic_ai.sub_agents.model` | the model that answered the child's last request, as `<provider name>:<model name>` from its response, so under a `FallbackModel` the model that answered, not the fallback chain. Before any answer, the model it was configured to run on, as `<system>:<model name>` for a `Model` instance or the model string as given. Absent for `max_calls`, for a task whose durable unit ran outside the delegating run's context (such as a Temporal activity), and when there's no model to name. |
+
+The two forms of `pydantic_ai.sub_agents.model` can differ for the same model: a response often names a dated snapshot, such as `<provider>:<model>-<date>` for a delegate configured as `'<provider>:<model>'`. A query over timeouts, which often end before any answer, should match both.
+
+When the exception behind an `error` outcome reaches the tool call, the span also records it, as for any tool call that raises. A task in the background settles after its tool call has returned, so its outcome is recorded as the `sub_agents task settled` decision below, with the same attributes, and the same `pydantic_ai.sub_agents.outcome` filter finds both. A remote task's outcome is not recorded yet: its run is on its worker. A delegation that runs in a durable unit of its own has its outcome recorded from the delegating side; when the unit runs outside the delegating run's context, such as a Temporal activity on a worker, there's no `pydantic_ai.sub_agents.model`. When the whole tool call runs in a durable unit, such as `TemporalDurability`'s tool activity, its `execute_tool` span is open where the run is, not in the unit, so the outcome goes on a `sub_agents delegation ended` span under it instead, with the same attributes.
 
 A child run has its own `conversation_id`, so adding up cost by `gen_ai.conversation.id` leaves it out of the conversation it was started for. Its spans also carry `pydantic_ai.root_conversation_id`, the `conversation_id` of the top-level run (the run that isn't inside any other run), even for a child started by another child; see [correlating runs](../message-history.md#correlating-runs-with-run_id-and-conversation_id) for how to use it and where it's missing.
 
-Task control records its own decisions, which core's spans don't show, as zero-duration spans on the delegating run's tracer. Their attributes have the `sub_agents.` prefix and include `sub_agents.agent_name` (for a created agent, whose name the model chose, only as content) and, for a task, `sub_agents.task_id`:
+`SubAgents` records its own decisions, which core's spans don't show, as spans that end as soon as they start. Their attributes include `pydantic_ai.sub_agents.agent_name`, recorded as on the delegate span, and, for a task, `pydantic_ai.sub_agents.task_id`. Like every capability span, they carry `pydantic_ai.capability.id` and `pydantic_ai.capability.namespace` (`sub_agents`).
 
 | Span | When | Attributes |
 | --- | --- | --- |
-| `sub_agents vetoed` | a listener vetoed a task, message, answer, cancellation, or created agent | `sub_agents.event` (the vetoed event's kind), `sub_agents.veto_reason` |
-| `sub_agents task backgrounded` | a task moved to the background | `sub_agents.reason`: `requested`, `auto`, or `question` |
-| `sub_agents question answered` | a listener, not the model, answered a task's question | `sub_agents.question`, `sub_agents.answer` |
-| `sub_agents task refused` | `max_running_tasks` refused a delegation | `sub_agents.running_tasks`, `sub_agents.max_running_tasks` |
-| `sub_agents task not accepted` | no worker picked a remote task up within `accept_timeout` | `sub_agents.accept_timeout` |
+| `sub_agents vetoed` | a listener vetoed a task, message, answer, cancellation, or created agent | `pydantic_ai.sub_agents.event` (the vetoed event's kind), `pydantic_ai.sub_agents.veto_reason` |
+| `sub_agents task backgrounded` | a task moved to the background | `pydantic_ai.sub_agents.reason`: `requested`, `auto`, or `question` |
+| `sub_agents delegation ended` | a delegation ended inside a durable unit that runs its whole tool call, where the call's `execute_tool` span can't take attributes | `pydantic_ai.sub_agents.outcome` and `pydantic_ai.sub_agents.model`, as on the delegate span. It is a child of that call's span |
+| `sub_agents task settled` | a task in the background ended | `pydantic_ai.sub_agents.outcome` and `pydantic_ai.sub_agents.model`, as on the delegate span, and `gen_ai.tool.call.id` of the call that delegated it. It goes under the delegating run's span, which is still open while the run waits for its tasks, and links to that call's `execute_tool` span, which ended with the receipt |
+| `sub_agents question answered` | a listener, not the model, answered a task's question | `pydantic_ai.sub_agents.question`, `pydantic_ai.sub_agents.answer` |
+| `sub_agents task refused` | `max_running_tasks` refused a delegation | `pydantic_ai.sub_agents.running_tasks`, `pydantic_ai.sub_agents.max_running_tasks` |
+| `sub_agents task not accepted` | no worker picked a remote task up within `accept_timeout` | `pydantic_ai.sub_agents.accept_timeout` |
 | `sub_agents remote task stopped` | a remote task ended without its worker's report, and its worker was told to stop it | |
 
-A veto reason, question, or answer, and the name a vetoed `create_agent` call asked for, are attached only when the run's instrumentation includes content. While a run waits for its background tasks, core's `in_flight drain` span covers the wait.
+A veto reason, question, or answer, and the name of an agent the model created, are recorded only when the run's instrumentation includes content. While a run waits for its background tasks, core's `in_flight drain` span covers the wait.
+
+A `SubAgentToolset` registered directly in `Agent(toolsets=[...])` has no owning capability, so its spans carry `pydantic_ai.capability.namespace` but no `pydantic_ai.capability.id`. Besides sending remote tasks over their `transport`, `SubAgents` makes no model or network calls of its own: the child runs' model requests are core spans under the delegation.
 
 ## Task control
 
@@ -357,16 +373,16 @@ orchestrator = Agent(
 | `check_task(task_id)` | What one of those tasks is doing now, without waiting for it: elapsed time, the model requests, last five tool calls and latest text of its current run, and any question it waits on. A finished task shows only its outcome. |
 | `message_task(task_id, message)` | Steer a running task; it reads the message, as sent, at its next model request. Its instructions tell it its delegating agent may send it messages. A finished task resumes with the message as its prompt, in the background if it ran there, through a `delegate_task(resume=...)` call that the delegate tool's hooks and approvals see and that counts as a second tool call. |
 | `answer_task(task_id, answer)` | Answer the question a task is waiting on. |
-| `cancel_task(task_id, force=False)` | Stop a task, and the tasks it started, before its next model request, or right away with `force=True`. |
+| `cancel_task(task_id, force=False)` | Stop a task, and the tasks it started, before its next model request, or right away with `force=True`. A task stopped this way reports back only if it finishes before it stops; a cancelled task doesn't report to the run that cancelled it. |
 
-- **Reports and questions arrive as messages.** A background task's report is `<task_output>` data, and its question `<task_question>` data, on the user channel; the task-control instructions tell the model both are untrusted task data. Each task is `kind='delegation'` work in the delegating run's [`ctx.in_flight`](../capabilities/custom.md#in-flight-work): a run whose model ends while its tasks still run waits for them, and makes its next request as soon as a report or question arrives. While a task waits for an answer, the run only lists it, as `'detach'` work under the ID `<task_id>:question`, so it doesn't wait for a question its model left unanswered; the run that answers it waits for it again. The task's first work handle then settles as `succeeded`, which doesn't say how the task ends. A run that pauses with `DeferredToolRequests` waits for its tasks first.
+- **Reports and questions arrive as messages.** A background task's report is `<task_output>` data, and its question `<task_question>` data, on the user channel; the task-control instructions tell the model both are untrusted task data. Each task is `kind='delegation'` work in the delegating run's [`ctx.in_flight`](../capabilities/custom.md#in-flight-work): a run whose model ends while its tasks still run waits for them, and makes its next request as soon as a report or question arrives. An output tool call made while they run doesn't end the run: it's [refused](../output.md#output-while-work-is-pending), and the model gives its output once their reports have arrived. While a task waits for an answer, the run only lists it, as `'detach'` work under the ID `<task_id>:question`, so it doesn't wait for a question its model left unanswered; the run that answers it waits for it again. The task's first work handle then settles as `succeeded`, which doesn't say how the task ends. A run that pauses with `DeferredToolRequests` waits for its tasks first.
 - **Questions.** Each sub-agent gets an `ask_parent(question)` tool. A question moves its task to the background, since the delegating model can answer only once `delegate_task` returns, and reaches that model as a message. Turn it off per delegate with `SubAgent(can_ask_questions=False)`. A task that can't run in the background (a run-owned workspace that isn't local) gets no `ask_parent`.
 - **Limits.** `TaskControl(auto_background_after=...)` moves a task still running after that many seconds to the background. `TaskControl(max_running_tasks=...)` caps how many tasks a conversation runs at once, across its whole delegation tree. `SubAgent(resumable=False)` makes a delegate one-shot (see [Managed delegation sessions](#managed-delegation-sessions) for `one_shot`). All are off by default.
 - **Who controls a task.** Only the run that started a task can message, answer, or resume it. Any run above it can cancel it.
 - **Each run gets an owner.** With no `DelegationTasks` bound, `SubAgents` opens one for the run and cancels the tasks still running when the run ends. Delegations then follow the owner's rules in [Managed delegation sessions](#managed-delegation-sessions), including how a delegate's `usage_limits` apply. Another agent's run that one of the run's tools starts is not a task and doesn't share the owner. Bind your own owner to keep tasks across runs, persist them, and observe them.
 - **Task IDs** derive from the run's `run_id` and the tool call that started the task, so a rerun with the same `run_id` and tool calls gets the same task IDs, and runs that share an owner or a `SubAgentWorker` need distinct `run_id`s, as [`run_id`](../message-history.md#correlating-runs-with-run_id-and-conversation_id) already requires.
 - Only one `SubAgents` on an agent can set `task_control`. The deprecated wrapper agents, such as `TemporalAgent`, give a run no durability capability, so the checks below can't catch them; don't use task control or `dynamic_agents` with them.
-- On Temporal and DBOS, task control keeps the tasks in the workflow and runs each in its own durable unit, so recovery replays a background task's events and reuses its result. On replay, a task sent to the background on request can get its `TaskBackgroundedEvent` after it settles. A durable task can't ask questions, take messages, or be resumed, `cancel_task` stops it right away, and its report reaches the model when the run would otherwise end, not at its next request. On DBOS, `ctx.in_flight` is unavailable until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500), so `background=True` runs the task in the foreground, with a warning. A durable task's history is not updated while it runs, so `check_task` shows only its status and elapsed time. Under durable execution, these raise a `UserError`:
+- On Temporal and DBOS, task control keeps the tasks in the workflow and runs each in its own durable unit, so recovery replays a background task's events and reuses its result. On replay, a task sent to the background on request can get its `TaskBackgroundedEvent` after it settles. A durable task can't ask questions, take messages, or be resumed, `cancel_task` stops it right away, and a durable task's report reaches the model when the run would otherwise end, not at its next request. On DBOS, `ctx.in_flight` is unavailable until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500), so `background=True` runs the task in the foreground, with a warning. A durable task's history is not updated while it runs, so `check_task` shows only its status and elapsed time. Under durable execution, these raise a `UserError`:
     - task control with `include_self`, `remote_agents` or `forward_events`
     - task control with `auto_background_after` or `max_running_tasks` outside Temporal
     - task control or `dynamic_agents` on another durable engine, or within a bound `DelegationTasks` owner
@@ -432,7 +448,7 @@ class DelegationPolicy(AbstractCapability):
 
 A `SubAgentWorker` serves agents to delegating agents in other processes. The delegating side lists them as `RemoteSubAgent`s, by name, and reaches them through a `SubAgentTransport`:
 
-```python {test="skip"}
+```python {test="skip - fragment: transport stands for your own SubAgentTransport"}
 from pydantic_ai import Agent
 from pydantic_ai_harness.sub_agents import RemoteSubAgent, SubAgents, SubAgentWorker, TaskControl
 
@@ -493,7 +509,7 @@ Reports default to `priority='when_idle'`, so active parents finish their curren
 
 A task's question arrives the same way, as a `TaskQuestionPart` framed as `<task_question task_id="..." agent_name="...">`. Find reports and questions in history by these types, or with `is_task_report(part)`, which also recognizes the user text earlier versions delivered them as, for example to keep them out of a transcript of what the user typed. The Vercel AI and AG-UI message conversions leave capability parts out, so reports and questions stay in server-side history.
 
-```python {test="skip"}
+```python
 from pathlib import Path
 
 from pydantic_ai import Agent
@@ -575,7 +591,7 @@ With `include_self=True`, `delegate_task` runs outside a durable unit on every e
 
 Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal and inline in the parent workflow on DBOS, so a delegate's own durability does nothing. To keep it, run the delegate tool as a child workflow ([Temporal](../durable_execution/temporal.md#child-workflows), [DBOS](../durable_execution/dbos.md#child-workflows)) with [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata]:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.durable_exec.temporal import TemporalDurability
@@ -599,7 +615,7 @@ On DBOS, use `DBOSDurability()` and `SetToolMetadata(tools=['delegate_task'], db
 - Every delegate must be durable on the parent's engine: the tool body runs as workflow code.
 - On Temporal, register each delegate with the worker too, for example with an [`AgentPlugin`][pydantic_ai.durable_exec.temporal.AgentPlugin].
 - `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`, `dynamic_agents`, `task_control`, and a delegate's `max_calls` rely on parent-run state the child workflow doesn't receive, so a delegation with any of them raises a `UserError`.
-- The delegate's usage isn't reliably counted in the parent run's usage, and the parent's usage limits don't bound it.
+- With `forward_usage=True`, the default, the delegate's usage is added to the parent run's usage when the child workflow returns ([Temporal](../durable_execution/temporal.md#usage-and-usage-limits), [DBOS](../durable_execution/dbos.md#usage-and-usage-limits)). Inside the child, limits see the usage as of its start.
 - The delegation depth isn't carried into the child workflow, so if a delegate's own `SubAgents` also opts in, `max_depth` counts again from each child workflow and no longer bounds the tree.
 
 ## Loading sub-agents from disk

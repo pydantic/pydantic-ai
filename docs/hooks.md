@@ -211,7 +211,7 @@ Three kinds of hook change the messages a model is sent. They differ in when the
 | **Stored history or only what's sent** | Both: once the attempt's response is accepted, the compacted history replaces the run's history, with the persistent originals of the messages it kept | Both: its result is what's sent and is written back to the run's history (`all_messages()`, later requests) | Only what's sent: assigning `request_context.messages` changes the current request. Changing stored history means mutating `ctx.messages` explicitly |
 | **`ModelFallback` and retries** | Per attempt, for the model serving it. A compaction for an attempt that then fails is discarded, and its usage counts like a failed attempt's. On a context overflow it compacts and sends to the same model once more. `NativeCompaction` doesn't compact for a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], since which of its models answers isn't known in advance | Per step, so every fallback candidate, and every retry of the step (`RetryModelRequest`), sees the same processed history. A later step (a tool round, an output retry) processes the history again, as it now stands | `before_model_request`: per step, every candidate sees its change. `prepare_model_request`: again for each attempt, with that attempt's model |
 | **Durable execution** | Runs in workflow code. A request through `request.conversation_request.model` is a durable model operation; other I/O belongs in a [`durable_operation`][pydantic_ai.capabilities.durable_operation]. `request_compaction()` raises inside a durable unit | Runs in workflow code, where `before_model_request` runs, so it's re-run on replay and has to be deterministic. For I/O (such as an LLM summarizer), decorate the hook itself with `durable_operation`, which makes it one durable unit per step, or call one from it; or do the summarizing in compaction instead | Runs in workflow code, with the same rule: deterministic, I/O in a `durable_operation` |
-| **Realtime sessions** | Doesn't run: sessions don't compact | Doesn't run yet. Opening a session warns about it | Doesn't run: sessions make no model requests. Opening a session warns about these hooks |
+| **Realtime sessions** | Doesn't run: sessions don't compact | Runs once over the session's starting history at connect, and again on a [WebRTC sideband](realtime/deployment.md#browser-webrtc-server-sideband) attach with the same history, so it must be deterministic. Not per turn or on reconnect. See [processing seeded history](realtime/capabilities.md#processing-seeded-history) | Doesn't run: sessions make no model requests. Opening a session warns about these hooks |
 
 Within one request step, the order is: `process_history`, then `before_model_request`, for each capability in turn; then, for each attempt, `prepare_model_request`, `compact_history` (if compaction was asked for), the model's own message preparation, and the request. So compaction always compacts the processed history, and a call to `request_compaction()` from a processor is served by the step's first attempt.
 
@@ -233,6 +233,8 @@ Validation hooks fire when the model's JSON arguments are parsed and validated. 
 
 To skip validation, raise [`SkipToolValidation(args)`][pydantic_ai.exceptions.SkipToolValidation] from `before_tool_validate` or `tool_validate` (wrap).
 
+The validation hooks get their own copy of the dicts, lists and tuples in the tool call's arguments, so an edit made in place reaches only validation and what comes after it. Values inside other objects, such as models and dataclasses, are not copied.
+
 A tool call can only be [deferred](deferred-tools.md) once its arguments have been validated, so a call with invalid arguments is retried instead of reaching whoever resolves the deferral. So [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] and [`CallDeferred`][pydantic_ai.exceptions.CallDeferred] can be raised from `after_tool_validate` (and from `tool_validate` after its `handler()` has returned), but raising them from `before_tool_validate`, from `tool_validate` before it calls `handler()`, or from `tool_validate_error` is a [`UserError`][pydantic_ai.exceptions.UserError]. A deferral from a tool's [`args_validator`](tools-advanced.md#args-validator) is held until `after_tool_validate` has checked the validated arguments; a deferral raised by `tool_validate` after its handler returns happens after that gate has already run.
 
 An [external tool](deferred-tools.md#external-tool-execution) is executed outside the run, which therefore can't approve its calls, so raising `ApprovalRequired` while validating one is a [`UserError`][pydantic_ai.exceptions.UserError]. Raise `CallDeferred` instead, with any `metadata` the code that executes the call needs to approve it.
@@ -249,6 +251,8 @@ Whoever resolves the deferral can see the arguments as these hooks rewrote them 
 | `tool_execute_error` | `tool_execute_error=` | `on_tool_execute_error` |
 
 Execution hooks fire when the tool function runs. `args` is always the validated `dict[str, Any]`.
+
+Execution gets its own copy of the dicts, lists and tuples in the validated arguments, so an edit made in place there reaches only the execution hooks and tool function that run after it. Values inside other objects, such as models and dataclasses, are not copied.
 
 To skip execution, raise [`SkipToolExecution(result)`][pydantic_ai.exceptions.SkipToolExecution] from `before_tool_execute` or `tool_execute` (wrap).
 
@@ -267,6 +271,8 @@ Output validation hooks fire when structured output is parsed against the output
 
 !!! note
     During streaming, output **validation** hooks fire on every partial validation attempt as well as the final result. Output **processing** hooks fire only when partial validation succeeds, and on the final result. Check `ctx.partial_output` in your hooks to distinguish partial from final results and avoid expensive work on partials.
+
+The output validation hooks get their own copy of the dicts, lists and tuples in an output tool call's arguments, so an edit made in place affects only output validation and what comes after it. Values inside other objects, such as models and dataclasses, are not copied.
 
 ### Output processing hooks
 

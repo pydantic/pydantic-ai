@@ -13,14 +13,6 @@ So a skipped fence carries its reason, either inline or in a comment immediately
     ```python {test="skip"}
 
 As in `tests/test_examples.py`, any `test` value starting with `skip` skips the example.
-
-The skips that predate this rule are allowed by `UNEXPLAINED`, per page, with a count. That list may
-only shrink: `test_allowlist_has_no_slack` fails if a page has fewer unexplained skips than its
-entry, so the number has to come down with the work rather than leaving slack for new ones.
-
-A page that arrives with skips while this is in review shows up as a failure here, because the list
-is a snapshot. Lower an entry when you add a reason, and add one only for a page that already had
-unexplained skips; never raise an entry to make a new skip pass.
 """
 
 from __future__ import annotations
@@ -53,46 +45,6 @@ invisible here.
 SKIP = re.compile(r'\btest="skip(?:[ \t]*-[ \t]*(?P<inline>[^"]*))?[^"]*"')
 """A `test` value the runner skips (any value starting with `skip`), with its `skip - <reason>`."""
 
-UNEXPLAINED: dict[str, int] = {
-    'models/anthropic.md': 16,
-    'harness/skills.md': 8,
-    'models/openai.md': 8,
-    'harness/keenable-search.md': 4,
-    'harness/code-mode.md': 3,
-    'harness/pixeltable.md': 3,
-    'harness/subagents.md': 3,
-    'harness/absurd.md': 2,
-    'harness/aws-lambda.md': 2,
-    'harness/bubblewrap-sandbox.md': 2,
-    'harness/cdp-browser.md': 2,
-    'harness/computer-use.md': 2,
-    'harness/opensandbox-sandbox.md': 2,
-    'harness/peers.md': 2,
-    'harness/pgtask.md': 2,
-    'harness/plan-mode.md': 2,
-    'harness/repo-context.md': 2,
-    'harness/smart-search.md': 2,
-    'harness/timers.md': 2,
-    'harness/acp.md': 1,
-    'harness/ask-user.md': 1,
-    'harness/boxd-sandbox.md': 1,
-    'harness/compaction.md': 1,
-    'harness/daytona-sandbox.md': 1,
-    'harness/detect-loops.md': 1,
-    'harness/dynamic-workflow.md': 1,
-    'harness/guardrails.md': 1,
-    'harness/index.md': 1,
-    'harness/modal-sandbox.md': 1,
-    'harness/permissions.md': 1,
-    'harness/playwright.md': 1,
-    'harness/ssh-workspace.md': 1,
-}
-"""Pages with `test="skip"` fences that predate the reason rule, with how many each still has.
-
-Only shrink these. A new skip on any page needs a reason instead: inline `skip - <reason>`, or a
-comment above the fence.
-"""
-
 
 def _unexplained_skips(path: Path) -> list[int]:
     """The 1-based line numbers of `test="skip"` fences on this page with no reason."""
@@ -111,13 +63,10 @@ DOC_PAGES = sorted(DOCS.rglob('*.md'))
 
 @pytest.mark.parametrize('page', DOC_PAGES, ids=lambda p: p.relative_to(DOCS).as_posix())
 def test_skips_say_why(page: Path) -> None:
-    # as_posix, not str: UNEXPLAINED's keys use `/`, and str() would give `\` on Windows and match nothing.
-    rel = page.relative_to(DOCS).as_posix()
-    allowed = UNEXPLAINED.get(rel, 0)
     found = _unexplained_skips(page)
-    assert len(found) <= allowed, (
-        f'{rel} has {len(found)} `test="skip"` fences with no reason, at line(s) '
-        f'{", ".join(str(line) for line in found)}, but only {allowed} are allowed.\n'
+    assert not found, (
+        f'{page.relative_to(DOCS).as_posix()} has `test="skip"` fences with no reason, at line(s) '
+        f'{", ".join(str(line) for line in found)}.\n'
         'Say why the example cannot run, inline or in a comment immediately above the fence, for example:\n'
         '    ```python {test="skip - needs a Temporal worker"}\n'
         '    <!-- test="skip": needs a Temporal worker, which the docs test job does not run -->\n'
@@ -125,26 +74,14 @@ def test_skips_say_why(page: Path) -> None:
     )
 
 
-@pytest.mark.parametrize('rel', sorted(UNEXPLAINED), ids=str)
-def test_allowlist_has_no_slack(rel: str) -> None:
-    """The allowance has to equal the real count, in both directions.
-
-    An allowance above the real count is room for a new unexplained skip to slip in, so it has to come
-    down. An allowance below it means the page gained one, which `test_skips_say_why` also catches;
-    this check fails too, and says to add a reason rather than to raise the number.
-    """
-    page = DOCS / rel
-    assert page.exists(), f'{rel} is in UNEXPLAINED but does not exist; remove the entry.'
-    found = len(_unexplained_skips(page))
-    allowed = UNEXPLAINED[rel]
-    # One assert, so the message branches without leaving a statement that a green run never reaches.
-    # The gained case must never advise raising the number: that is the edit this check exists to prevent.
-    assert found == allowed, (
-        f'{rel} has gained an unexplained `test="skip"`: {found} now, {allowed} allowed. Give the new one '
-        'a reason (inline `skip - <reason>` or a comment above the fence), or drop its `test="skip"`. '
-        'Do not raise the number in UNEXPLAINED, which is what this check is here to stop.'
-        if found > allowed
-        else f'{rel} is down to {found} unexplained `test="skip"` fences but UNEXPLAINED still says {allowed}. '
-        + ('Remove its entry.' if found == 0 else f'Lower it to {found}.')
-        + ' Leaving the higher number is room for a new skip to slip in.'
+def test_unexplained_skips(tmp_path: Path) -> None:
+    """No model call, so nothing to record; this pins the reasonless forms no real page has any more."""
+    fence = '```python {test="skip"}'
+    page = tmp_path / 'page.md'
+    page.write_text(
+        f'{fence}\n```\n```py {{test="skip - needs a worker"}}\n```\n'
+        f'<!-- test="skip": needs a worker -->\n{fence}\n```\n  ```{{.py test="skip - "}}\n```\n'
+        f'<!-- test="skip": -->\n{fence}\n```\n',
+        encoding='utf-8',
     )
+    assert _unexplained_skips(page) == [1, 8, 11]

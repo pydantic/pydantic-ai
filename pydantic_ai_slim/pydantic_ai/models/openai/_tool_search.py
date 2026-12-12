@@ -209,7 +209,8 @@ def build_tool_search_output_param(
 
     Looks up each discovered tool name in `function_tools` and emits a
     `FunctionToolParam` so OpenAI sees the same `Tool` definitions it originally
-    loaded in the prior turn. The shape is `ResponseToolSearchOutputItemParamParam`.
+    loaded in the prior turn, leaving out a name this request withholds, as `tools` does.
+    The shape is `ResponseToolSearchOutputItemParamParam`.
     Reads the typed
     [`ToolSearchReturnContent`][pydantic_ai.messages.ToolSearchReturnContent]
     off of `part.content`; the tool-return value is the contract. Uses the same
@@ -225,6 +226,7 @@ def build_tool_search_output_param(
         )
         for name in discovered
         if (tool_def := tool_defs_by_name.get(name)) is not None
+        and model_request_parameters.visibility_of(name) != 'withheld'
     ]
     return {
         'type': 'tool_search_output',

@@ -33,6 +33,7 @@ Return only one JSON object that matches the schema below. Write no other text.
 - `outcome`: `COMPLETE` when you reviewed every listed file. `INCOMPLETE` when you could not; `coverage` then names what you skipped and why.
 - `findings`: at most {max_findings}, one issue each. `path` is exactly as in `changed-files.txt`. `line` is an `NL:` number with `side` `RIGHT`, or an `OL:` number with `side` `LEFT`. `body` states the problem, where the code shows it, why it matters, and a concrete fix.
 - `coverage`: one sentence on what you reviewed.
+- `areas`: `[]`, unless this check's instructions say otherwise.
 - `private_report`: an empty string, or a vulnerability that already exists on the default branch, with file, line, trigger and impact.
 
 Schema: {schema}

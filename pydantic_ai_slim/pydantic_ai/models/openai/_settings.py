@@ -197,7 +197,7 @@ class OpenAIChatModelSettings(ModelSettings, total=False):
     adds no breakpoint. That includes
     `openai_previous_response_id='auto'` on the first request of a chain: a stored response keeps
     its input, so relocated instructions would be replayed alongside every later request's own.
-    On `gpt-6.2-sol` and `gpt-6.2-astra`, which put the top-level field after the input, the dynamic
+    On `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra`, which put the top-level field after the input, the dynamic
     instructions that rewrite the prefix stay there, and an `openai_previous_response_id='auto'` chain sends the
     others as leading input, with this breakpoint after the static ones, when it starts or resends the history (see
     [`openai_responses_stable_instructions_as_input`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_stable_instructions_as_input]).
@@ -256,7 +256,7 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     """
 
     openai_reasoning_mode: Literal['standard', 'pro']
-    """The reasoning mode to use, for models that support it (currently the GPT-5.6 family).
+    """The reasoning mode to use, for models that support it (the GPT-5.6 and GPT-6 families, except `gpt-6.3-astra`).
 
     `standard` is the default. `pro` performs more model work to improve reliability on difficult
     tasks, at the cost of higher latency and token usage. Reasoning mode is independent of

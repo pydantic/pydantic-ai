@@ -111,7 +111,7 @@ _(This example is complete, it can be run "as is")_
     The parent agent can still be started with `run_sync()`, as in the example above; only the delegating function has to be `async def`. If it also needs to do blocking work, keep it `async def` and push just that part into [`asyncio.to_thread()`][asyncio.to_thread].
 
 !!! note "Delegation inside a Temporal workflow"
-    A tool running in a [Temporal](durable_execution/temporal.md) activity receives a copy of the run context, so `usage=ctx.usage` does not carry the delegate's usage back to the parent run. See [Agent Run Context and Dependencies](durable_execution/temporal.md#agent-run-context-and-dependencies).
+    A tool running in a [Temporal](durable_execution/temporal.md) activity receives a copy of the run context, so `usage=ctx.usage` does not carry the delegate's usage back to the parent run. A tool running as a [Temporal child workflow](durable_execution/temporal.md#usage-and-usage-limits) does carry it back. See [Agent Run Context and Dependencies](durable_execution/temporal.md#agent-run-context-and-dependencies).
 
 The control flow for this example is pretty simple and can be summarised as follows:
 

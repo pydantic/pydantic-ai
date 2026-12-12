@@ -21,5 +21,6 @@
         - infer_model
         - sendable_request_parts
         - download_item
+        - safe_download
         - create_async_httpx2_client
         - override_allow_model_requests

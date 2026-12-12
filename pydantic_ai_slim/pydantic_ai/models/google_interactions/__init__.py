@@ -85,6 +85,7 @@ try:
 
     # Interactions uses separate compatibility errors that the public google.genai.errors does not export.
     from google.genai._gaos.lib.compat_errors import APIConnectionError, APIError, APIStatusError, APITimeoutError
+    from google.genai._gaos.models import CreateInteractionRequestParam
     from google.genai.errors import ContinuationInterruptedError
     from google.genai.types import MediaResolution
 except ImportError as _import_error:
@@ -248,8 +249,9 @@ class GoogleInteractionsModel(Model[Client]):
     def profile(self) -> GoogleModelProfile:
         """The model profile.
 
-        On the Gemini API, `gemini-3.1-flash-image` gets the thinking levels that API enforces for it, as on
-        `GoogleModel`, unless the provider or the `profile=` argument sets `google_thinking_levels`.
+        On the Gemini API, `gemini-3.1-flash-image` and `gemini-nano-banana-2.1` get the thinking levels that API
+        enforces for them, as on `GoogleModel`, unless the provider or the `profile=` argument sets
+        `google_thinking_levels`.
         `ImageGenerationTool` is only supported when `supports_image_output` is true.
         """
         profile = GoogleModelProfile(**super().profile)
@@ -349,7 +351,7 @@ class GoogleInteractionsModel(Model[Client]):
         with self._map_api_errors():
             await self._prepare_client()
             response = await self.client.aio.interactions.create(
-                request={'body': request}, **self._http_options(model_settings or {}, steps)
+                request=self._create_request(request), **self._http_options(model_settings or {}, steps)
             )
         if not isinstance(response, gi.Interaction):
             raise UnexpectedModelBehavior('Expected a non-streaming Google interaction.')
@@ -377,7 +379,7 @@ class GoogleInteractionsModel(Model[Client]):
         with self._map_api_errors():
             await self._prepare_client()
             response = await self.client.aio.interactions.create(
-                request={'body': request}, **self._http_options(model_settings or {}, steps)
+                request=self._create_request(request), **self._http_options(model_settings or {}, steps)
             )
             if isinstance(response, gi.Interaction):
                 raise UnexpectedModelBehavior('Expected a streaming Google interaction.')
@@ -448,6 +450,17 @@ class GoogleInteractionsModel(Model[Client]):
             body=body,
             headers=headers,
         )
+
+    def _create_request(self, body: gi.CreateModelInteractionParam) -> CreateInteractionRequestParam:
+        """The `request` for `interactions.create`, the one place it reads a per-request API version from.
+
+        A client the caller built on the SDK's default API version is sent to `v1beta`, as `GoogleModel` sends it, and
+        the SDK keeps the version on the requests that continue a long decode.
+        """
+        request: CreateInteractionRequestParam = {'body': body}
+        if (api_version := _google_common.caller_api_version(self.client)) is not None:
+            request['api_version'] = api_version
+        return request
 
     def _http_options(self, settings: ModelSettings, steps: list[dict[str, JsonValue]]) -> _HttpOptions:
         headers = dict(settings.get('extra_headers', {}))

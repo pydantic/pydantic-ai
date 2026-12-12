@@ -6478,6 +6478,38 @@ async def test_tool_choice_fallback(allow_model_requests: None) -> None:
     assert get_mock_chat_completion_kwargs(mock_client)[0]['tool_choice'] == 'auto'
 
 
+@pytest.mark.parametrize('model_name', ['muse-wonder-1.0', 'meta/muse-spark-open', 'muse-ember-1.0'])
+async def test_muse_tool_choice_falls_back_to_auto_on_openai_provider(allow_model_requests: None, model_name: str):
+    """Muse ids on an OpenAI-compatible route, such as the Gateway's, never force a tool.
+
+    Meta's API rejects a forced `tool_choice`, and Doubleword's vLLM answers one with the tool call written as text:
+    https://github.com/pydantic/pydantic-ai/issues/14996
+
+    Not a VCR test: OpenAI doesn't serve Muse ids, so there's no recording to make on this route, and the cassette
+    matchers don't compare request bodies, so a recording wouldn't catch a forced `tool_choice` coming back.
+    """
+    c = completion_message(
+        ChatCompletionMessage(
+            content=None,
+            role='assistant',
+            tool_calls=[
+                ChatCompletionMessageFunctionToolCall(
+                    id='1', function=Function(arguments='{"response": 42}', name='final_result'), type='function'
+                )
+            ],
+        )
+    )
+    mock_client = MockOpenAI.create_mock(c)
+    agent = Agent(
+        OpenAIChatModel(model_name, provider=OpenAIProvider(openai_client=mock_client)), output_type=ToolOutput(int)
+    )
+
+    result = await agent.run('What is the answer?')
+
+    assert result.output == 42
+    assert get_mock_chat_completion_kwargs(mock_client)[0]['tool_choice'] == 'auto'
+
+
 async def test_tool_choice_fallback_response_api(allow_model_requests: None) -> None:
     """Ensure tool_choice falls back to 'auto' for Responses API when 'required' unsupported."""
     profile = merge_profile(OpenAIModelProfile(supports_forced_tool_choice=False), openai_model_profile('stub'))

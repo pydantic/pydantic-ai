@@ -2533,7 +2533,7 @@ def test_capture_records_tool_hooks_sampling_exceptions_and_warnings(run: RunCap
 ValidationError: 1 validation error for add
 n
   Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='x', input_type=str]
-    For further information visit https://errors.pydantic.dev/2.14/v/int_parsing\
+    For further information visit https://errors.pydantic.dev/VERSION/v/int_parsing\
 """,
             ),
             (
@@ -2554,7 +2554,7 @@ n
 ValidationError: 1 validation error for add
 n
   Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='x', input_type=str]
-    For further information visit https://errors.pydantic.dev/2.14/v/int_parsing\
+    For further information visit https://errors.pydantic.dev/VERSION/v/int_parsing\
 """,
             ),
             ('Rewrites.before_tool_execute', 'direct', ['args', 'call', 'tool_def'], {'n': 0}, {'n': 1}, None),
@@ -2912,7 +2912,7 @@ def test_capture_records_run_event_streams_agent_stream_calls_and_spans(run: Run
 ValidationError: 1 validation error for Answer
 value
   Field required [type=missing, input_value={}, input_type=dict]
-    For further information visit https://errors.pydantic.dev/2.14/v/missing\
+    For further information visit https://errors.pydantic.dev/VERSION/v/missing\
 """,
             ),
             ('test_agent_stream_calls', 'validate_response_output', {'allow_partial': True}, None, {'value': 4}, None),
@@ -3121,7 +3121,7 @@ def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path
                 3,
                 1,
                 {
-                    'type': 'pydantic_ai.exceptions.UnexpectedModelBehavior',
+                    'type': 'pydantic_ai.exceptions.ToolRetriesExceeded',
                     'message': "Tool 'retry' exceeded max retries count of 0. Consider raising the retry limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries",
                     'cause': {'type': 'pydantic_ai.exceptions.ModelRetry', 'message': 'hello'},
                     'context': 'cause',

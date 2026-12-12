@@ -17,6 +17,7 @@ from pydantic_ai._http import (
 )
 from pydantic_ai._utils import secret_value
 from pydantic_ai.models import get_user_agent
+from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.google import google_model_profile, google_realtime_model_profile
 from pydantic_ai.providers import Provider, missing_api_key_error
 
@@ -79,7 +80,18 @@ class BaseGoogleProvider(Provider[Client], ABC):
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
-        return google_model_profile(model_name)
+        profile = google_model_profile(model_name)
+        if (
+            profile is None
+            or not model_name.startswith('gemini-3')
+            or (images := profile.get('supported_image_media_types')) is None
+        ):
+            return profile
+        # Gemini 3 reads TIFF on the Gemini API and on Vertex AI (`tests/models/test_file_format_support.py`), where Gemini
+        # 2.5 rejected it on the Gemini API and older models weren't probed. On this base class so `GoogleCloudProvider`
+        # gets it too: `GoogleInteractionsModel` doesn't apply `GoogleModel`'s Vertex AI media types. Not in
+        # `google_model_profile`, which gateways reuse without that recording.
+        return merge_profile(profile, ModelProfile(supported_image_media_types=images | {'image/tiff'}))
 
     @staticmethod
     def realtime_model_profile(model_name: str) -> RealtimeModelProfile:
@@ -91,6 +103,7 @@ class BaseGoogleProvider(Provider[Client], ABC):
         http_client: AsyncHTTPClient | None,
         base_url: str | None,
         retry_options: HttpRetryOptions | None = None,
+        api_version: str | None = None,
     ) -> HttpOptions:
         """Build `HttpOptions` and record ownership of the httpx client if we created it.
 
@@ -122,6 +135,7 @@ class BaseGoogleProvider(Provider[Client], ABC):
         timeout_ms = int(timeout_seconds * 1000)
         return HttpOptions(
             base_url=base_url,
+            api_version=api_version,
             headers={'user-agent': get_user_agent()},
             httpx_async_client=http_client,
             timeout=timeout_ms,
@@ -196,7 +210,14 @@ class GoogleProvider(BaseGoogleProvider):
                 ' to use the Gemini API.'
             )
         self._api_key = api_key
-        http_options = self._build_http_options(http_client=http_client, base_url=base_url, retry_options=retry_options)
+        http_options = self._build_http_options(
+            http_client=http_client,
+            base_url=base_url,
+            retry_options=retry_options,
+            # google-genai 3 defaults the Gemini API to `v1`, which serves neither context caching nor the Live API,
+            # where 2.x defaults to `v1beta`. `GOOGLE_GENAI_API_VERSION` still picks another version.
+            api_version=None if os.getenv('GOOGLE_GENAI_API_VERSION') else 'v1beta',
+        )
         self._client = Client(vertexai=False, api_key=api_key, http_options=http_options)
 
     def _client_for_api_version(self, api_version: str) -> Client:

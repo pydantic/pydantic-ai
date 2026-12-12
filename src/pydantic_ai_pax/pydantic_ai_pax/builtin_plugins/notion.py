@@ -107,6 +107,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
                 {**sign_in_subcommands(SIGN_IN), 'logout': self._logout, 'status': self._status},
                 default='status',
                 usage='Usage: /notion [login | logout | status] (settings and the key: /plugins configure notion)',
+                during_turn=True,
             ),
         )
 

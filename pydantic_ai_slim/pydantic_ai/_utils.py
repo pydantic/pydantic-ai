@@ -7,8 +7,10 @@ import functools
 import inspect
 import linecache
 import math
+import os
 import re
 import sys
+import tempfile
 import textwrap
 import time
 import uuid
@@ -33,6 +35,7 @@ from dataclasses import MISSING, dataclass, fields, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
+from pathlib import Path
 from types import FrameType, GenericAlias
 from typing import (
     TYPE_CHECKING,
@@ -45,7 +48,7 @@ from typing import (
     get_origin,
     overload,
 )
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import anyio
 from anyio.to_thread import run_sync
@@ -576,8 +579,13 @@ async def _cleanup_temporal_group(
         # interrupting the source's shielded cleanup. The drain discards the pull's outcome, so read it back to
         # keep propagating a source failure.
         await cancel_and_drain(task, msg='Cancelling group_by_temporal pending task')
-        with suppress(asyncio.CancelledError, StopAsyncIteration):
+        # Not `contextlib.suppress`: on Python 3.12+ it splits an exception group, turning a subclass such as
+        # `FallbackExceptionGroup` into a plain `ExceptionGroup`. This `except` never matches a group,
+        # so one propagates whole.
+        try:
             task.result()
+        except (asyncio.CancelledError, StopAsyncIteration):
+            pass
     aclose = getattr(aiterator, 'aclose', None)
     if aclose is not None:  # pragma: no branch
         await aclose()
@@ -1375,6 +1383,89 @@ def is_google_files_api_url(url: str) -> bool:
     return url.startswith('https://generativelanguage.googleapis.com/v1beta/files')
 
 
+_MAX_HOST_LENGTH = 253
+"""The longest a DNS name can be; `is_provider_file_url` matches a URL whose host is longer."""
+
+_PROVIDER_FILE_HOSTS = ('generativelanguage.googleapis.com', 'storage.googleapis.com')
+"""Hosts whose `http(s)` URLs name files that Google, rather than a public fetch, resolves with the application's
+credentials: the Gemini Files API and Cloud Storage."""
+
+
+def is_provider_file_url(url: str) -> bool:
+    """Whether some model may send `url` for its provider to resolve with the application's credentials.
+
+    `sanitize_messages` doesn't know which model will see a client-submitted file URL, so this is the union of the file
+    references every model passes on for its provider to resolve rather than downloading or having fetched publicly.
+    Keep it in step with those models:
+
+    - `GoogleModel` on the Gemini API sends the Files API URLs `is_google_files_api_url` matches as `file_uri`.
+    - `GoogleModel` on Google Cloud, and `GoogleInteractionsModel` on either transport, send every file URL without
+      `force_download` as `file_uri` or `uri`, so Google resolves any reference it owns: a Files API URL in any API
+      version or letter case, a bare `files/<id>` name, and a Cloud Storage object as `gs://` or
+      `https://storage.googleapis.com/`.
+    - `BedrockConverseModel` sends `s3://` URLs as an S3 location.
+
+    So this matches every URL whose scheme isn't `http` or `https`, every string without a scheme or host, and every
+    `http(s)` URL on a host in `_PROVIDER_FILE_HOSTS` or a subdomain of one, compared case-insensitively in its IDNA
+    form. A URL that can't be parsed, or whose host has no IDNA form or is longer than a DNS name can be, matches too.
+    """
+    host = _comparable_http_host(url)
+    return host is None or _on_any_host(host, _PROVIDER_FILE_HOSTS)
+
+
+_YOUTUBE_HOSTS = ('youtube.com', 'youtu.be')
+"""Hosts whose videos `GoogleModel` sends to Google as a `file_uri` for Google to fetch.
+
+Broader than `VideoUrl.is_youtube`, which matches four exact hosts: on Google Cloud every `FileUrl` without
+`force_download` is sent as a `file_uri`, so any subdomain or spelling of these hosts is matched here.
+"""
+
+
+def is_youtube_url(url: str) -> bool:
+    """Whether `url` is an `http(s)` URL on a YouTube host or a subdomain of one, compared as `is_provider_file_url` does.
+
+    `GoogleModel` sends a YouTube video to Google as a `file_uri`, and on Google Cloud, Google fetches it with the
+    application's credentials. So a client-submitted one is kept only when the application opts in, like a provider
+    file URL. A URL `is_provider_file_url` matches because its host can't be compared isn't matched here.
+    """
+    host = _comparable_http_host(url)
+    return host is not None and _on_any_host(host, _YOUTUBE_HOSTS)
+
+
+def _comparable_http_host(url: str) -> str | None:
+    """The host of an `http(s)` URL, lower-cased in its IDNA form without a trailing dot.
+
+    `None` when there is none to compare: a URL that can't be parsed, one whose scheme isn't `http` or `https` or that
+    has no host, or one whose host has no IDNA form or is longer than a DNS name can be.
+    """
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ('http', 'https') or not host or '\\' in parsed.netloc:
+        return None
+    # Each character of a DNS name takes at most 12 characters percent-encoded (4 UTF-8 bytes), so a longer host is
+    # rejected before decoding copies it.
+    if len(host) > 12 * _MAX_HOST_LENGTH:
+        return None
+    host = unquote(host)
+    if len(host) > _MAX_HOST_LENGTH:
+        # No longer than a DNS name can be, and the IDNA codec's time grows faster than the host's length.
+        return None
+    try:
+        # The IDNA form, so a host written with full-width letters or an ideographic full stop compares as the
+        # host it resolves to.
+        host = host.encode('idna').decode('ascii')
+    except UnicodeError:
+        return None
+    return host.rstrip('.').lower()
+
+
+def _on_any_host(host: str, known_hosts: tuple[str, ...]) -> bool:
+    return any(host == known or host.endswith(f'.{known}') for known in known_hosts)
+
+
 def host_derived_id(url: str) -> str | None:
     """An id taken from `url`'s hostname, or `None` when it has none.
 
@@ -1527,3 +1618,39 @@ def enum_member_docstrings(cls: type[Enum]) -> dict[str, str] | None:
         for name in [target.id for target in targets if isinstance(target, ast.Name) and target.id in cls.__members__]:
             docstrings[name] = inspect.cleandoc(node.value.value)
     return docstrings
+
+
+def user_cache_dir() -> Path:
+    """Where Pydantic AI keeps what it caches for the user: `pydantic-ai` under the platform's user cache directory.
+
+    `LOCALAPPDATA` on Windows, `XDG_CACHE_HOME` or `~/.cache` elsewhere. Shared by every cache, so the
+    places the docs describe as one location can't drift apart. Doesn't create the directory. An empty
+    variable counts as unset, as the XDG spec has it, rather than as the current working directory.
+    """
+    if os.name == 'nt':
+        base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+    else:
+        base = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+    return base / 'pydantic-ai'
+
+
+def atomic_write_bytes(path: Path, content: bytes) -> None:
+    """Write `content` to `path` atomically via a same-directory temporary file.
+
+    The temporary file lives in `path.parent` (on the same filesystem, so the rename is atomic)
+    and is unlinked on any failure — including a write failure or interruption — so a crashed
+    write can never leave the destination existing-but-incomplete or leak a temporary file.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}.', delete=False)
+    tmp_path = Path(tmp_file.name)
+    try:
+        # Close the handle before the rename: Windows refuses to replace a file that still has an
+        # open handle, which would break the atomic write there.
+        with tmp_file:
+            tmp_file.write(content)
+            tmp_file.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise

@@ -1,4 +1,4 @@
-"""A running subagent's own figures on the status row, and the main run's once it settles."""
+"""A running sub-agent's own figures on the status row, and the main run's once it settles."""
 
 import asyncio
 import io
