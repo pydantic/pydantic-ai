@@ -332,8 +332,9 @@ class TestRequireVerification:
             'PID: 7 (supervisor)\nOutput: /tmp/o\nStatus: /tmp/s\n{not json',
             'PID: 7 (supervisor)\nOutput: /tmp/o\nStatus: /tmp/s\n[1, 2]',
             "Started background command: 'pytest'\nID: 1",
-            # `max_output_chars` cut the head, and with it a failure trailer: no evidence either way.
+            # `max_output_chars` cut the head and kept too little to hold a failure trailer: no evidence either way.
             '[... output truncated, showing last 6 chars]\n: 1]\n',
+            '[... output truncated, showing last 150 chars]\n' + 'x' * 150,
             {'ok': True},
             ToolReturn({'ok': True}),
             ToolReturn(
@@ -375,6 +376,16 @@ class TestRequireVerification:
         ]
         assert started and started[0].startswith('[... output truncated')
         assert _attempts(result.new_messages()) == [1]
+
+    async def test_a_passing_check_whose_output_a_limit_cut_still_counts(self, tmp_path: Path) -> None:
+        # The cut keeps the tail, where a failure trailer would be, so a tail long enough for one shows a pass.
+        output = '[... output truncated, showing last 5000 chars]\n' + 'ok\n' * 1700
+        result = await _agent(tmp_path, _write(), _run('pytest -q'), 'Done.', outputs=lambda command: output).run(
+            'Fix the bug'
+        )
+
+        assert result.output == 'Done.'
+        assert _redirects(result.new_messages()) == []
 
     async def test_a_result_cut_with_no_marker_is_not_a_pass(self, tmp_path: Path) -> None:
         # A cap too small for the truncation marker leaves a bare tail, which reads as a command's own output.

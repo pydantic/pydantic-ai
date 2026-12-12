@@ -1122,7 +1122,7 @@ agent = Agent('test', capabilities=[FileSystem(), Shell(), RequireVerification()
   `verification_commands` match (`cd pkg; pytest` counts, `pytest; echo done` does not). `|`, `||`,
   background `&`, command substitution, and `exit`/`exec`/`return` disqualify it; `2>&1` and quoted
   text are ignored. Pass/fail is read from `Shell`'s `[exit code: N]`/timeout/file-limit trailer, the `shell`
-  tool's `exit_code`, or ACP's `[exited with code N]`/`[terminated by signal S]` (other formats pass, unless `max_output_chars` cut the start of the text and no trailer is left, or a cap too small for the marker left a bare tail: that is no evidence); a background or still-running command never counts and clears that
+  tool's `exit_code`, or ACP's `[exited with code N]`/`[terminated by signal S]` (other formats pass, unless `max_output_chars` cut the start of the text and kept under 200 characters, or a cap too small for the marker left a bare tail: that is no evidence); a background or still-running command never counts and clears that
   command's earlier result. A check that an edit in a parallel call of the same response overtook
   records nothing. Results are keyed by command text, not working directory; probes (`--version`, a lone `-V`, `--help`,
   `--collect-only`) and `--exit-zero` are not checks; results are read inside `ToolOutputLimits`. `edit_commands` match outside quotes (defaults include formatters, `--fix`, `sed -i`,

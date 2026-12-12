@@ -101,6 +101,9 @@ _FAILED = (
     '[terminated by signal',
 )
 """The last line of a failed command's result from `Shell`'s tools and ACP's `run_command`."""
+_CUT_TAIL = re.compile(re.escape(TRUNCATION_MARKER_START) + r', showing last (\d+) chars')
+_TRAILER_ROOM = 200
+"""Characters a failure trailer needs at the end of a result: a tail cut shorter than this may have lost one."""
 _FILE_EDIT_KINDS = (WRITE_FILE_KIND.id, EDIT_FILE_KIND.id)
 _SUPERVISOR = re.compile(r'PID: \d+ \(supervisor\b')
 """The handles header of the `shell` tool's result, before its output, log, and status lines."""
@@ -362,6 +365,12 @@ def _wrapped_up(messages: Sequence[ModelMessage]) -> bool:
     return any(isinstance(part, WrapUpPart) for message in messages[start:end] for part in message.parts)
 
 
+def _tail_too_short_for_a_trailer(result: str) -> bool:
+    """Whether `max_output_chars` cut the start of `result` and kept too little for a failure trailer to survive."""
+    cut = _CUT_TAIL.match(result)
+    return cut is not None and int(cut[1]) < _TRAILER_ROOM
+
+
 def _passed_from_text(result: str, *, cut: bool = False) -> bool | None:
     """Whether plain shell output reports a command that passed; `None` while it is still running."""
     # The last four lines, each one whole: the command's own output comes before the `shell` tool's handles.
@@ -378,7 +387,7 @@ def _passed_from_text(result: str, *, cut: bool = False) -> bool | None:
     if lines[-1].startswith(_FAILED):
         return False
     # A cut can take the failure trailer with it, so the rest is no evidence of a pass.
-    return None if cut or result.startswith(TRUNCATION_MARKER_START) else True
+    return None if cut or _tail_too_short_for_a_trailer(result) else True
 
 
 def _passed(result: object) -> bool | None:
