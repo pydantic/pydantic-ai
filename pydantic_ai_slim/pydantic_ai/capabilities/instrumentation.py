@@ -908,18 +908,15 @@ class Instrumentation(AbstractCapability[Any]):
                 args,
                 active=not arguments_at_start and self.settings.include_content and span.is_recording(),
             )
-            completed = False
             try:
                 # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
                 # `opentelemetry-api` versions leaves an enclosing run's span current.
                 with bind_tool_call_span(
                     span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id, record_executed_args=recorder.record
                 ):
-                    result = await handler(args)
-                completed = True
-                return result
+                    return await handler(args)
             finally:
-                recorder.finish(span, completed=completed)
+                recorder.finish(span)
 
         return await self._run_tool_span(
             span_name=self._instrumentation_names.get_tool_span_name(call.tool_name),
@@ -1024,21 +1021,21 @@ class _ExecutedArgsRecorder:
         self._call = call
         self._active = active
         self._args = args
-        # Serialized when the hooks hand the arguments over: a tool can mutate a list or dict it received.
         self._validated_json = serialize(args) if active else ''
-        self._executed_json = self._validated_json
+        self._handed_over_json: str | None = None
 
-    def record(self, final_args: dict[str, Any]) -> None:
+    def record(self, final_args: dict[str, Any], handed_over: bool) -> None:
         self._args = final_args
-        if self._active:
-            self._executed_json = self._serialize(final_args)
+        if handed_over and self._active:
+            # Serialized now: the tool can mutate a list or dict it received.
+            self._handed_over_json = self._serialize(final_args)
 
-    def finish(self, span: Span, *, completed: bool) -> None:
+    def finish(self, span: Span) -> None:
         if not self._active:
             return
-        # A hook that raised after editing the arguments in place left them in the object it was handed, and
-        # the tool never ran; a call that completed has the snapshot of what the tool got.
-        executed_json = self._executed_json if completed else self._serialize(self._args)
+        # Without a hand-over a hook raised, and the tool never ran: the last object a hook was handed holds
+        # what the hooks left, including an edit made in place before the raise.
+        executed_json = self._handed_over_json if self._handed_over_json is not None else self._serialize(self._args)
         # The model's own JSON unless an execute hook changed what the tool ran with.
         span.set_attribute(
             self._attribute,

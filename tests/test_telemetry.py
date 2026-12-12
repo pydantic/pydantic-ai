@@ -774,7 +774,10 @@ async def test_is_recording_tool_call_only_while_the_call_span_is_bound(instrume
 
 @pytest.mark.parametrize(
     'bind',
-    [bind_run_span, partial(bind_tool_call_span, tool_call_id='call', record_executed_args=lambda _: None)],
+    [
+        bind_run_span,
+        partial(bind_tool_call_span, tool_call_id='call', record_executed_args=lambda args, handed_over: None),
+    ],
     ids=['run', 'tool_call'],
 )
 def test_a_span_binding_can_end_in_another_context(bind: Callable[..., AbstractContextManager[None]]):

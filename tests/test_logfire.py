@@ -4723,6 +4723,63 @@ def test_tool_span_records_the_arguments_the_tool_received_not_what_it_left_behi
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('ending', ['model_retry', 'value_error', 'after_hook_raises'])
+def test_tool_span_records_the_arguments_the_tool_received_when_the_call_fails(
+    capfire: CaptureLogfire, ending: str
+) -> None:
+    """A tool that appends to a list it was given and then fails, or a failing `after_tool_execute`, leaves the span as is."""
+
+    class ReplaceItems(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {**args, 'items': ['a', 'b']}
+
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[Any],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            result: Any,
+        ) -> Any:
+            if ending == 'after_hook_raises':
+                raise ValueError('after hook failed')
+            return result
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('collect', {'items': ['x']}, tool_call_id='c1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(version=5, include_content=True)),
+            ReplaceItems(),
+        ],
+    )
+
+    @agent.tool_plain
+    def collect(items: list[str]) -> str:
+        items.append('LEFT BEHIND')
+        if ending == 'model_retry':
+            raise ModelRetry('try again')
+        if ending == 'value_error':
+            raise ValueError('tool failed')
+        return 'ok'
+
+    if ending == 'model_retry':
+        agent.run_sync('Hello')
+    else:
+        with pytest.raises(ValueError):
+            agent.run_sync('Hello')
+
+    assert _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments'] == {'items': ['a', 'b']}
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize('hook', ['before_tool_execute', 'wrap_tool_execute'])
 def test_a_value_an_execute_hook_adds_is_in_no_span_without_content(hook: str) -> None:
     """With content capture off, what a hook puts into the arguments reaches no span attribute or event."""
