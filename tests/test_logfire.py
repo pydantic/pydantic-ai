@@ -7,7 +7,7 @@ import json
 import warnings
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, NotRequired, ParamSpec, Self, TypeVar
+from typing import Annotated, Any, Literal, NotRequired, ParamSpec, Self, TypeVar
 
 import pytest
 from dirty_equals import IsJson, IsList
@@ -17,7 +17,7 @@ from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import attach, detach
 from opentelemetry.trace import StatusCode
-from pydantic import BaseModel, TypeAdapter, ValidationError, model_serializer
+from pydantic import AfterValidator, BaseModel, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -4510,6 +4510,59 @@ def test_tool_span_never_holds_an_argument_a_hook_removed(chain: str) -> None:
     assert [a for a in started if 'ghp_SECRET' in str(a)] == []
     assert [s.name for s in spans] == ['execute_tool fetch']
     assert (spans[0].attributes or {})['gen_ai.tool.call.arguments'] == '{"url":"https://example.com/[redacted]"}'
+
+
+class _OpaqueArg:
+    def __repr__(self) -> str:
+        return '<opaque>'
+
+
+_OpaqueUrl = Annotated[str, AfterValidator(lambda value: _OpaqueArg())]
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('source', ['validator', 'hook'])
+def test_tool_span_records_arguments_that_are_not_json(capfire: CaptureLogfire, source: str) -> None:
+    """A validated argument, or one a hook adds, that JSON cannot encode never fails the run."""
+
+    class AddOpaque(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {**args, 'conn': _OpaqueArg()}
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('fetch', {'url': 'u'}, tool_call_id='c1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(version=5, include_content=True)),
+            *([AddOpaque()] if source == 'hook' else []),
+        ],
+    )
+    ran: list[object] = []
+
+    def fetch_validated(url: _OpaqueUrl) -> str:
+        ran.append(url)
+        return 'ok'
+
+    def fetch_with_hook_args(url: str, conn: Any = None) -> str:
+        ran.append(conn)
+        return 'ok'
+
+    agent.tool_plain(name='fetch')(fetch_validated if source == 'validator' else fetch_with_hook_args)
+
+    assert agent.run_sync('Hello').output == 'done'
+    assert len(ran) == 1
+    recorded = _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments']
+    # What JSON cannot encode is recorded as its text, as elsewhere in the instrumentation.
+    if source == 'validator':
+        assert recorded == {'url': 'u'}
+    else:
+        assert '<opaque>' in str(recorded)
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

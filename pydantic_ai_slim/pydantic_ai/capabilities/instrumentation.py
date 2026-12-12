@@ -881,7 +881,7 @@ class Instrumentation(AbstractCapability[Any]):
             attributes['pydantic_ai.approval.answered_by'] = answered_by
 
         def serialize_args(tool_args: dict[str, Any]) -> str:
-            return safe_to_json(redact_binary_content(tool_args, self.settings)).decode()
+            return safe_to_json(serialize_any(redact_binary_content(tool_args, self.settings))).decode()
 
         async def call_with_bound_span(span: Span) -> Any:
             if ctx.tool_call_approved:

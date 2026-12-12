@@ -42,7 +42,14 @@ if TYPE_CHECKING:
     from ._run_context import RunContext
     from .capabilities.abstract import AbstractCapability
 
-__all__ = ('RunInstrumentation', 'SpanReference', 'bind_run_span', 'bind_tool_call_span', 'current_run_span')
+__all__ = (
+    'RunInstrumentation',
+    'SpanReference',
+    'bind_run_span',
+    'bind_tool_call_span',
+    'current_run_span',
+    'record_executed_tool_args',
+)
 
 # Raised to defer, skip, retry or replace a call, not because it failed.
 _CONTROL_FLOW = (
