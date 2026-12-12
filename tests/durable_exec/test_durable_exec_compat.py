@@ -30,6 +30,7 @@ from pydantic_ai import (
     durable_exec,
 )
 from pydantic_ai._agent_graph import GraphAgentState
+from pydantic_ai._run_context import durable_unit_scope
 from pydantic_ai._tool_execution import _ToolCallProcessor  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import get_union_args
 from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, WrapperCapability, durable_operation
@@ -1551,6 +1552,30 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         durability.name,
         durability.container_noun,
     ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger')
+
+
+async def test_run_durability_patched_asks_the_engine_only_in_its_container() -> None:
+    """`RunDurability._patched` is `True` where nothing replays the code, and the engine's answer in its container.
+
+    An engine with no way to tell a run recorded before a patch apart keeps the base answer, `True`. Not a VCR
+    test: it asks a stub engine, with no model request.
+    """
+
+    class RecordedBeforeThePatch(JournalDurability):
+        """Answers as an engine replaying a run recorded before every patch would."""
+
+        async def _patched(self, patch_id: str) -> bool:
+            self.recorded_names.append(patch_id)
+            return False
+
+    assert await RunDurability(None)._patched('tests:patch')  # pyright: ignore[reportPrivateUsage]
+    assert await RunDurability(JournalDurability())._patched('tests:patch')  # pyright: ignore[reportPrivateUsage]
+
+    replaying = RecordedBeforeThePatch()
+    assert not await RunDurability(replaying)._patched('tests:patch')  # pyright: ignore[reportPrivateUsage]
+    with durable_unit_scope():
+        assert await RunDurability(replaying)._patched('tests:in-unit')  # pyright: ignore[reportPrivateUsage]
+    assert replaying.recorded_names == ['tests:patch']
 
 
 _NON_USER_CONTENT_ITEMS = [
