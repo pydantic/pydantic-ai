@@ -51,6 +51,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    TextPart,
     UserContent,
     UserPromptPart,
 )
@@ -1363,6 +1364,27 @@ class Session(Generic[DepsT, OutputT]):
     def messages(self) -> list[ModelMessage]:
         """Return a snapshot of the conversation's message list."""
         return list(self._messages)
+
+    def locate_part(self, part: TextPart) -> tuple[ModelResponse, int] | None:
+        """The latest response holding `part`, with its index there; `None` when none does.
+
+        A running turn counts: its finished responses are searched too. The very `part` is tried first, since
+        two responses can hold equal text. The renderer sets the part its stream or the replayed history
+        carried, so identity matches while the history is the one the transcript was drawn from. After a copy
+        (persistence, compaction) an equal part matches instead, and when several responses hold equal parts
+        the latest is named.
+        """
+        context = self._run_context
+        messages = context.messages if context is not None else self._messages
+        parts = [
+            (response, index, other)
+            for response in reversed(messages)
+            if isinstance(response, ModelResponse)
+            for index, other in enumerate(response.parts)
+        ]
+        found = [(response, index) for response, index, other in parts if other is part]
+        found = found or [(response, index) for response, index, other in parts if other == part]
+        return found[0] if found else None
 
     @property
     def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
