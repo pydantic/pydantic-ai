@@ -167,10 +167,10 @@ line per issue the PR will close. Put related but non-closing issues in the expl
 
 A delta that states or implies a security rule is confirmed before it ships: list each such
 sentence in the body under a `Security claims` heading, and ask the author to confirm them or to
-have a verifier they choose confirm them. A
-non-interactive run has nobody to ask, so it lists them under that heading and says in its handback
-that they are unconfirmed, rather than skipping the list or stalling on a question. This holds for
-every PR, the prose-only documentation path included, which is where such sentences are usually
+have a verifier they choose, other than the run that wrote them, confirm them. A non-interactive
+run has nobody to ask, so it lists them under that heading and says in its handback that they are
+unconfirmed, rather than skipping the list or stalling on a question. This holds for every PR, the
+prose-only documentation path included, which is where such sentences are usually
 written. The heading and its list do not count toward the body limit below.
 
 Keep visible body content within 40 lines. Exclude template lines and collapsed `<details>`
