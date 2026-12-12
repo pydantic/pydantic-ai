@@ -235,6 +235,9 @@ FILE_SYSTEM_TOOL_KINDS: dict[str, ToolKind] = {
 }
 """The kind of each tool in `FILE_SYSTEM_TOOL_NAMES`, keyed by the name `FileSystem` registers it under."""
 
+WRITE_TOOL_KINDS: frozenset[str] = frozenset({WRITE_FILE_KIND.id, EDIT_FILE_KIND.id, CREATE_DIRECTORY_KIND.id})
+"""Tool kind IDs for `FileSystem` tools that create or modify workspace files or directories."""
+
 
 def step_aside_for_read_file(ctx: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition:
     """A tool `prepare` that has the tool step aside for `read_file` when `FileSystem` is on the agent.

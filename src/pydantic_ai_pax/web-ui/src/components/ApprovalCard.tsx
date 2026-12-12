@@ -11,14 +11,17 @@ interface Props {
   onError: (message: string) => void
 }
 
-/** A tool call the session's permission mode holds: approve it once or for the session, or deny it with a reason. */
+/** A tool call the session's permission mode holds: approve it once or for the session, or deny it with a reason.
+ * A change to Pax's own settings offers no approval for the session. */
 export function ApprovalCard({ request, approval, asker, answer, onError }: Props) {
   const [reason, setReason] = useState('')
   const [busy, setBusy] = useState(false)
   const question = request.questions[0]
   const header = question?.header ?? ''
-  // The server's question offers approve, approve for this session, and deny, in that order.
-  const [approve = '', approveSession = '', deny = ''] = (question?.options ?? []).map((option) => option.label)
+  const labels = (question?.options ?? []).map((option) => option.label)
+  const approve = labels.find((label) => label === 'Approve') ?? labels[0] ?? ''
+  const approveSession = labels.find((label) => label === 'Approve for this session') ?? ''
+  const deny = labels.find((label) => label === 'Deny') ?? labels[labels.length - 1] ?? ''
 
   const decide = async (label: string) => {
     setBusy(true)
@@ -32,7 +35,12 @@ export function ApprovalCard({ request, approval, asker, answer, onError }: Prop
     }
   }
 
-  const what = approval.action === 'command' ? 'run a command' : 'write a file'
+  const what =
+    approval.action === 'command'
+      ? 'run a command'
+      : approval.action === 'write'
+        ? 'write a file'
+        : 'call a tool'
   return (
     <div className="question-card approval-card" role="group" aria-label="Approval">
       <div className="question-title">
@@ -58,9 +66,11 @@ export function ApprovalCard({ request, approval, asker, answer, onError }: Prop
         <button className="ghost" onClick={() => void decide(deny)} disabled={busy}>
           {deny}
         </button>
-        <button className="ghost" onClick={() => void decide(approveSession)} disabled={busy}>
-          {approveSession}
-        </button>
+        {approveSession && (
+          <button className="ghost" onClick={() => void decide(approveSession)} disabled={busy}>
+            {approveSession}
+          </button>
+        )}
         <button className="primary" onClick={() => void decide(approve)} disabled={busy}>
           {approve}
         </button>

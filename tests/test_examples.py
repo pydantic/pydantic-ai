@@ -35,12 +35,14 @@ from pytest_mock import MockerFixture
 
 from pydantic_ai import (
     AbstractToolset,
+    Agent,
     BinaryImage,
     Citation,
     ContentCitationAnchor,
     DocumentCitationSource,
     DocumentUrl,
     FilePart,
+    FunctionToolset,
     ImageUrl,
     MarkerCitationAnchor,
     ModelHTTPError,
@@ -56,6 +58,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     ToolsetTool,
+    UserContent,
     UserPromptPart,
     WebCitationSource,
 )
@@ -64,7 +67,7 @@ from pydantic_ai._utils import group_by_temporal
 from pydantic_ai.capabilities import BatchModelRequests
 from pydantic_ai.embeddings import EmbeddingModel, infer_embedding_model
 from pydantic_ai.embeddings.test import TestEmbeddingModel
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.images import ImageGenerationModel, infer_image_generation_model
 from pydantic_ai.images.test import TestImageGenerationModel
 from pydantic_ai.models import KnownModelName, Model, ModelRequestParameters, infer_model
@@ -73,6 +76,7 @@ from pydantic_ai.models.decision import DecisionModel, UnfillableRoute, UnsureRo
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.realtime import RealtimeModel
 from pydantic_ai.realtime.codec import (
     AudioDelta,
@@ -156,17 +160,28 @@ class ExamplesConfig(BaseExamplesConfig):
 
 RUNNABLE_HARNESS_PAGES = frozenset(
     {
+        'adaptive-reasoning.md',
         'artifact-scanning.md',
         'aws-lambda.md',
         'azure-durable-task.md',
+        'bubblewrap-sandbox.md',
         'cdp-browser.md',
+        'compaction.md',
+        'computer-use.md',
         'deny-unanswered.md',
         'detect-loops.md',
+        'firecrawl-search.md',
+        'keenable-search.md',
         'memory.md',
         'pax.md',
+        'peers.md',
         'permissions.md',
+        'plan-mode.md',
         'report-remaining-budget.md',
         'report-tool-errors.md',
+        'skills.md',
+        'smart-search.md',
+        'timers.md',
         'tool-budgets.md',
         'wrap-up-at-limits.md',
     }
@@ -650,6 +665,7 @@ def test_docs_examples(
     _prepare_heavy_imports(request, mocker, example)
 
     env.set('OPENAI_API_KEY', 'testing')
+    env.set('OPENAI_PROXY_API_KEY', 'testing')
     env.set('GEMINI_API_KEY', 'testing')
     env.set('GOOGLE_API_KEY', 'testing')
     env.set('GROQ_API_KEY', 'testing')
@@ -695,6 +711,7 @@ def test_docs_examples(
     env.set('XAI_API_KEY', 'testing')
     env.set('ELEVENLABS_API_KEY', 'testing')
     env.set('TAVILY_API_KEY', 'testing')
+    env.set('EXA_API_KEY', 'testing')
     env.set('ZAI_API_KEY', 'testing')
     env.set('SNOWFLAKE_ACCOUNT', 'myorg-myaccount')
     env.set('SNOWFLAKE_TOKEN', 'testing')
@@ -742,8 +759,8 @@ def test_docs_examples(
                 raise KeyError(f'Example {req} not found, check the `requires` header of this example.')
 
     known_first_party = ['pydantic_ai', 'pydantic_evals', 'pydantic_graph']
-    if _is_harness_page(example.path):
-        # Harness pages group harness imports with Pydantic AI's, like their package READMEs.
+    if _is_harness_page(example.path) or example.path.name == 'build-coding-agent.md':
+        # Harness pages and the coding-agent guide group harness imports with Pydantic AI's, like their package READMEs.
         known_first_party.append('pydantic_ai_harness')
 
     ruff_ignore: list[str] = ['D', 'Q001']
@@ -794,11 +811,62 @@ def test_docs_examples(
         example.source = resolved = resolve_model_aliases(source)
         try:
             if eval_example.update_examples:  # pragma: lax no cover
-                eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
+                module_dict = eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
             else:
-                eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
+                module_dict = eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
+            _run_agent_setting(prefix_settings, module_dict)
         finally:
             example.source = restore_model_aliases(source, resolved, example.source)
+
+
+def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, Any]) -> list[ModelMessage] | None:
+    """Run the agent named by the fence's `run_agent` setting through `TestModel`.
+
+    This exercises what constructing the agent skips: capability and toolset assembly, tool-name
+    conflicts and model settings. `TestModel` calls no tools, since the arguments it would make up are
+    not ones the example's tools expect. The output is not compared with anything. `run_agent="skip - <reason>"`
+    opts out, and `run_prompt` overrides the default `'Hello'` prompt. Returns the run's messages, or `None`
+    when no agent was run.
+    """
+    name = prefix_settings.get('run_agent', '')
+    if not name or name.startswith('skip'):
+        return None
+    agent: Agent[Any, Any] | None = module_dict.get(name)
+    assert isinstance(agent, Agent), f'`run_agent="{name}"` must name a module-level `Agent`, got {agent!r}'
+    with agent.override(model=TestModel(call_tools=[])):
+        return agent.run_sync(prefix_settings.get('run_prompt', 'Hello')).all_messages()
+
+
+def test_run_agent_setting():
+    """Unit-test the `run_agent` fence helper directly.
+
+    No cassette is needed: the helper always runs the agent with `TestModel`, and its error branches (a missing or
+    non-`Agent` name, a tool-name conflict) are configuration errors that no provider request can reach.
+    """
+
+    def user_prompts(messages: list[ModelMessage] | None) -> list[str | Sequence[UserContent]]:
+        assert messages is not None
+        return [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+
+    agent = Agent()
+    assert _run_agent_setting({}, {}) is None
+    assert _run_agent_setting({'run_agent': 'skip - builds an agent to show configuration'}, {}) is None
+    assert user_prompts(_run_agent_setting({'run_agent': 'agent'}, {'agent': agent})) == ['Hello']
+    assert user_prompts(
+        _run_agent_setting({'run_agent': 'agent', 'run_prompt': 'Something else'}, {'agent': agent})
+    ) == ['Something else']
+    with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
+        _run_agent_setting({'run_agent': 'agent'}, {})
+    with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
+        _run_agent_setting({'run_agent': 'agent'}, {'agent': 'not an agent'})
+
+    def lookup(city: str) -> str:
+        return city  # pragma: no cover
+
+    # Constructing this agent succeeds; only running it assembles the toolsets and finds the conflict.
+    conflicting = Agent(tools=[lookup], toolsets=[FunctionToolset([lookup])])
+    with pytest.raises(UserError, match='lookup'):
+        _run_agent_setting({'run_agent': 'agent'}, {'agent': conflicting})
 
 
 def print_callback(s: str) -> str:
@@ -899,7 +967,13 @@ class MockMCPServer(AbstractToolset[Any]):
 
 
 text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
+    # docs/agent.md
+    'Find and fix the failing tests.': 'Fixed the two failing tests in `test_parser.py`.',
+    'Write to me at [email].': 'I will.',
     # docs/models/openai.md
+    'Where is order 1234?': 'Order 1234 shipped yesterday and arrives on Friday.',
+    'What did we discuss last time?': 'We planned the Q3 launch and agreed to ship the beta first.',
+    'Summarize the next step.': 'Ship the beta to the first ten customers.',
     'Triage the open tickets.': 'The open tickets are triaged.',
     'Draft the replies.': 'The replies are drafted.',
     # docs/capabilities/thinking.md
@@ -913,6 +987,10 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     ),
     'Check fizzbuzz.py for bugs.': ToolCallPart(
         tool_name='read_file', args={'path': 'fizzbuzz.py'}, tool_call_id='pyd_ai_tool_call_id'
+    ),
+    # docs/agent.md (run user ID)
+    'How many open tickets do I have?': ToolCallPart(
+        tool_name='open_ticket_count', args={}, tool_call_id='pyd_ai_tool_call_id'
     ),
     # docs/capabilities/caching.md
     'Can I expense a home office chair?': 'Yes, up to $300 with manager approval.',
@@ -1211,6 +1289,9 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'The blender arrived smashed. Just send me another one.': ToolCallPart(
         tool_name='final_result', args={'response': 'replace'}
     ),
+    'Our payment run fails in an hour and finance is waiting on a fix.': ToolCallPart(
+        tool_name='final_result', args={'response': 3}
+    ),
     '4111 1111 1111 1111': ToolCallPart(tool_name='final_result', args={'response': 'visa'}),
     'Which one covers cookies?': ToolCallPart(tool_name='final_result', args={'response': 'rfc-6265'}),
     'Sign in as the admin.': ToolCallPart(tool_name='final_result', args={'response': 'login'}),
@@ -1264,7 +1345,62 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'Refund order 1234, it arrived broken.': ToolCallPart(
         tool_name='issue_refund', args={'order_id': '1234', 'amount': 50}, tool_call_id='issue_refund_1234'
     ),
+    # docs/common-tools.md
+    'Can you list the top five highest-grossing animated films of 2025?': 'I looked into several sources on animated box‐office performance in 2025, and while detailed\nrankings can shift as more money is tallied, multiple independent reports have already\nhighlighted a couple of record‐breaking shows. For example:\n\n• Ne Zha 2 – News outlets (Variety, Wikipedia\'s "List of animated feature films of 2025", and others)\n    have reported that this Chinese title not only became the highest‑grossing animated film of 2025\n    but also broke records as the highest‑grossing non‑English animated film ever. One article noted\n    its run exceeded US$1.7 billion.\n• Inside Out 2 – According to data shared on Statista and in industry news, this Pixar sequel has been\n    on pace to set new records (with some sources even noting it as the highest‑grossing animated film\n    ever, as of January 2025).\n\nBeyond those two, some entertainment trade sites (for example, a Just Jared article titled\n"Top 10 Highest-Earning Animated Films at the Box Office Revealed") have begun listing a broader\ntop‑10. Although full consolidated figures can sometimes differ by source and are updated daily during\na box‑office run, many of the industry trackers have begun to single out five films as the biggest\nearners so far in 2025.\n\nUnfortunately, although multiple articles discuss the "top animated films" of 2025, there isn\'t yet a\nsingle, universally accepted list with final numbers that names the complete top five. (Box‑office\nrankings, especially mid‑year, can be fluid as films continue to add to their totals.)\n\nBased on what several sources note so far, the two undisputed leaders are:\n1. Ne Zha 2\n2. Inside Out 2\n\nThe remaining top spots (3–5) are reported by some outlets in their "Top‑10 Animated Films"\nlists for 2025 but the titles and order can vary depending on the source and the exact cut‑off\ndate of the data. For the most up‑to‑date and detailed ranking (including the 3rd, 4th, and 5th\nhighest‑grossing films), I recommend checking resources like:\n• Wikipedia\'s "List of animated feature films of 2025" page\n• Box‑office tracking sites (such as Box Office Mojo or The Numbers)\n• Trade articles like the one on Just Jared\n\nTo summarize with what is clear from the current reporting:\n1. Ne Zha 2\n2. Inside Out 2\n3–5. Other animated films (yet to be definitively finalized across all reporting outlets)\n\nIf you\'re looking for a final, consensus list of the top five, it may be best to wait until\nthe 2025 year‑end box‑office tallies are in or to consult a regularly updated entertainment industry source.\n\nWould you like help finding a current source or additional details on where to look for the complete updated list?',
+    'What is on https://ai.pydantic.dev?': 'Pydantic AI is a Python agent framework for building AI applications.',
+    'Tell me the top news in the GenAI world, give me links.': "Here are some of the top recent news articles related to GenAI:\n\n1. How CLEAR users can improve risk analysis with GenAI – Thomson Reuters\n   Read more: https://legal.thomsonreuters.com/blog/how-clear-users-can-improve-risk-analysis-with-genai/\n   (This article discusses how CLEAR's new GenAI-powered tool streamlines risk analysis by quickly summarizing key information from various public data sources.)\n\n2. TELUS Digital Survey Reveals Enterprise Employees Are Entering Sensitive Data Into AI Assistants More Than You Think – FT.com\n   Read more: https://markets.ft.com/data/announce/detail?dockey=600-202502260645BIZWIRE_USPRX____20250226_BW490609-1\n   (This news piece highlights findings from a TELUS Digital survey showing that many enterprise employees use public GenAI tools and sometimes even enter sensitive data.)\n\n3. The Essential Guide to Generative AI – Virtualization Review\n   Read more: https://virtualizationreview.com/Whitepapers/2025/02/SNOWFLAKE-The-Essential-Guide-to-Generative-AI.aspx\n   (This guide provides insights into how GenAI is revolutionizing enterprise strategies and productivity, with input from industry leaders.)\n\nFeel free to click on the links to dive deeper into each story!",
+    'What are the latest developments in quantum computing?': 'Recent work focuses on error-corrected logical qubits.',
+    # docs/input.md
+    'What company is this logo from?': (
+        'This is the logo for Pydantic, a data validation and settings management library in Python.'
+    ),
+    'What is the main content of this document?': (
+        "This document is the technical report introducing Gemini 1.5, Google's latest large language model..."
+    ),
+    'Summarize the key points from this text.': 'Pydantic AI is a Python agent framework that accepts multimodal input.',
+    'Why did the total jump?': 'The cart total is now $949.00 because product 42 was added.',
+    # docs/models/anthropic.md
+    'Your question': 'Here is the answer to your question.',
+    'Follow-up question': 'Here is more on that.',
+    'What is your return policy?': 'Alice, you can return any item within 30 days for a full refund.',
+    # docs/models/bedrock.md
+    'Search for Python best practices': 'Follow PEP 8, write tests and use type hints.',
+    'First question': 'The documentation answers it in its first section.',
+    'Question': 'The answer draws on the three most recent contexts.',
+    # docs/models/google.md
+    'Hello!': 'Hello! How can I help you today?',
+    'What is this video about?': 'It is the music video for "Never Gonna Give You Up" by Rick Astley.',
+    'Summarize the important moments with timestamps.': '0:00 intro, 0:43 first chorus, 1:50 second verse.',
+    'Write the complete specification.': 'The complete specification follows, section by section.',
+    # docs/models/huggingface.md
+    'Your prompt here': 'Here is my answer.',
+    # docs/models/deepseek.md
+    'Read https://example.com and summarize the page.': 'The page is the example domain, reserved for documentation.',
+    # docs/models/openrouter.md
+    'Answer using the reference material.': 'The reference material covers this in its overview.',
+    'rm -rf /var/lib/postgresql/data': ToolCallPart(tool_name='final_result', args={'irreversible': True}),
+    # docs/harness/keenable-search.md
+    'What changed in the EU AI Act this year? Cite your sources.': 'General-purpose AI obligations took effect in August (artificialintelligenceact.eu).',
+    # docs/harness/peers.md
+    'Use list_peers to find bob, then send_message with your findings about the migration.': 'Sent bob my findings.',
+    'Review the migration findings sent by alice.': 'The migration findings look sound.',
+    # docs/harness/smart-search.md
+    'Where do we retry failed webhook deliveries?': 'In the webhook delivery worker.',
+    # docs/harness/timers.md
+    'Check the deployment status in 5 minutes and report back.': 'The deployment finished and all health checks pass.',
+    # docs/native-tools.md
+    'Design a caching strategy for our API. Consult your advisor first.': 'Cache reads at the edge and invalidate on write.',
+    'What does the collection say about pydantic?': 'Based on the collection, Pydantic is ...',
 }
+
+
+def _text_response(response: str | ToolCallPart | Sequence[ToolCallPart]) -> ModelResponse:  # pragma: lax no cover
+    if isinstance(response, str):
+        return ModelResponse(parts=[TextPart(response)])
+    elif isinstance(response, Sequence):
+        return ModelResponse(parts=list(response))
+    return ModelResponse(parts=[response])
+
 
 model_routes: dict[str, str] = {
     'What does this repo do?': 'fast',
@@ -1272,6 +1408,8 @@ model_routes: dict[str, str] = {
 }
 
 tool_responses: dict[tuple[str, str], str] = {
+    # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran, in a streamed run
+    ('issue_refund', 'Refunded $50 for order 1234'): "I've refunded $50 for order 1234.",
     (
         'weather_forecast',
         'The forecast in Paris on 2030-01-01 is 24°C and sunny.',
@@ -1463,7 +1601,10 @@ async def model_logic(  # noqa: C901
                     )
                 ]
             )
-        assert isinstance(m.content, str)
+        if not isinstance(m.content, str):
+            # A multimodal prompt is looked up by its last text part, the question.
+            prompt = next(p for p in reversed(m.content) if isinstance(p, str))
+            return _text_response(text_responses[prompt])
         if m.content == 'Mark task 1 as done, then stop without saying anything.' and any(
             t.name == 'mark_task_done' for t in info.function_tools
         ):
@@ -1673,12 +1814,7 @@ async def model_logic(  # noqa: C901
             # docs/models/decision.md: the language model behind Jev takes the step Jev's route pick was unsure of
             return ModelResponse(parts=[_structured_output(info, 'Ticket', {'urgent': False})])
         elif response := text_responses.get(m.content):
-            if isinstance(response, str):
-                return ModelResponse(parts=[TextPart(response)])
-            elif isinstance(response, Sequence):
-                return ModelResponse(parts=list(response))
-            else:
-                return ModelResponse(parts=[response])
+            return _text_response(response)
         elif m.content == 'You have charged me twice and my account is now overdrawn. I need this reversed today.':
             # docs/models/decision.md: the prompt is the ticket, the questions are on the output type
             return ModelResponse(
@@ -2140,6 +2276,9 @@ async def model_logic(  # noqa: C901
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'issue_refund':
         # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran
         return ModelResponse(parts=[TextPart("I've refunded $50 for order 1234.")])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'open_ticket_count':
+        # docs/agent.md: the run user ID
+        return ModelResponse(parts=[TextPart('You have 3 open tickets.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'calculate_answer':
         return ModelResponse(
             parts=[TextPart('The answer to the ultimate question of life, the universe, and everything is 42.')]
@@ -2239,13 +2378,16 @@ def mock_infer_image_generation_model(model: ImageGenerationModel | str) -> Imag
     return TestImageGenerationModel(actual_model.model_name, provider_name=actual_model.system)
 
 
-def mock_infer_model(model: Model | KnownModelName | str) -> Model:
+def mock_infer_model(
+    model: Model | KnownModelName | str, provider_factory: Callable[[str], Provider[Any]] = infer_provider
+) -> Model:
     if model == 'test':
         return TestModel()
 
     if isinstance(model, str):
-        # Use the non-mocked model inference to ensure we get the same model name the user would
-        model = infer_model(model)
+        # Use the non-mocked model inference to ensure we get the same model name the user would. An agent spec's
+        # model with a configured provider passes its provider in `provider_factory`.
+        model = infer_model(model, provider_factory)
 
     if isinstance(model, FallbackModel):
         # When a fallback model is encountered, replace any OpenAIChatModel with a model that will raise a ModelHTTPError.

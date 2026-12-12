@@ -5,13 +5,14 @@ name: PR Review Gates
 # `.github/workflows/AGENTS.md` documents the rules and trust boundaries.
 
 on:
-  workflow_run: # zizmor: ignore[dangerous-triggers] -- no artifacts or upstream code are consumed; reevaluates live metadata
+  # A completed PR Review Checks run on a merge group reports its `.github` gate by judging each pull request the
+  # group commit carries; `merge-group-verify` merges them with git in a job that holds no secret. The douwebot and
+  # disposition requirements are judged live on the head of each carried pull request that is still open.
+  # The only artifact consumed is this run's own merge map, which `merge-group-verify` uploads and `review-statuses`
+  # downloads by id. It is parsed as JSON data, never executed, and used only for the revisions the publisher recomputes.
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- no upstream run's artifacts or code are consumed; reevaluates live metadata
     workflows: [PR Bots, PR Review Gates Events, PR Review Checks]
     types: [completed]
-  # Review requirements are admission-only; report success on the merge-group SHA. A completed
-  # PR Review Checks run on a merge group reports it too.
-  merge_group:
-    types: [checks_requested]
 
 permissions: {}
 
@@ -21,16 +22,16 @@ permissions: {}
 # A wake-up that `review-target` skips takes a group of its own, so it cannot cancel an evaluation.
 # So does a merge group's wake-up, whose `review-statuses` job queues per merge-group SHA instead.
 # Concurrency cancels a wake-up only for a newer run, which wakes this workflow too. A wake-up
-# cancelled by hand has no newer run, so its head waits for the next event. Merge groups are never cancelled.
+# cancelled by hand has no newer run, so its head waits for the next event. Nothing cancels a merge group's wake-up.
 concurrency:
   group: >-
-    pr-review-gates-${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' &&
+    pr-review-gates-${{ github.event.workflow_run.conclusion != 'cancelled' &&
     github.event.workflow_run.event != 'merge_group' &&
     (github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' ||
     github.event.workflow_run.conclusion != 'skipped') &&
     format('{0}-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) ||
     format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
+  cancel-in-progress: true
 
 jobs:
   review-target:
@@ -40,7 +41,7 @@ jobs:
     # depend on how the run ended, and no newer run follows. Except for merge groups, keep this condition equal to
     # the one that picks the head's concurrency group.
     if: >-
-      github.event_name != 'workflow_run' || github.event.workflow_run.event == 'merge_group' ||
+      github.event.workflow_run.event == 'merge_group' ||
       (github.event.workflow_run.conclusion != 'cancelled' &&
       (github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' ||
       github.event.workflow_run.conclusion != 'skipped'))
@@ -59,10 +60,6 @@ jobs:
         id: target
         with:
           script: |
-            if (context.eventName === 'merge_group') {
-              core.setOutput('group', context.payload.merge_group.head_sha);
-              return;
-            }
             let number, head, repository;
             if (context.eventName === 'workflow_run') {
               const {data: run} = await github.rest.actions.getWorkflowRun({
@@ -121,7 +118,8 @@ jobs:
                   pull.head.sha === head && pull.head.repo?.id === repository)
                   .map(pull => ({number: pull.number, repository}));
               }
-              if (matches.length !== 1) throw new Error('Requires one open PR at the observed workflow head');
+              if (!matches.length) throw new Error('Requires an open PR at the observed workflow head');
+              // Open PRs at one head share its commit statuses, so `review_gates.py` fails every gate there.
               ({number, repository} = matches[0]);
             } else {
               throw new Error('Unrecognized review gate event');
@@ -132,9 +130,57 @@ jobs:
             core.setOutput('head', head);
             core.setOutput('repository', repository);
 
+  merge-group-verify:
+    name: Merge queued pull requests
+    needs: review-target
+    if: needs.review-target.outputs.group != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Git parses contributor-controlled objects here, so this job has no environment, no secret and only read
+    # permissions. Its artifact is a map that `review-statuses` uses only for the revisions it recomputes.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Checkout trusted default-branch gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/pr_gates.py
+            .github/scripts/review_gates.py
+            .github/scripts/publish_douwebot_review.py
+            .github/scripts/publish_pr_review_checks.py
+            .github/scripts/review_areas.py
+            .github/scripts/check_api_compatibility.py
+            .github/scripts/requirements.txt
+          sparse-checkout-cone-mode: false
+      - name: Install pinned script dependencies
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+      - name: Merge the queued pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
+          MERGE_VERIFICATION: ${{ runner.temp }}/merge-verification.json
+        run: python3 .github/scripts/review_gates.py verify
+      # A file, because the map outgrows the 128 KB Linux allows one environment variable.
+      - name: Upload the merge verification
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: merge-verification-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/merge-verification.json
+          if-no-files-found: error
+          retention-days: 7
+
   review-statuses:
     name: Publish review gates
-    needs: review-target
+    needs: [review-target, merge-group-verify]
+    # A skipped verification job is fine outside merge groups; inside one, a missing result fails the gate closed.
+    if: ${{ !cancelled() && needs.review-target.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -147,24 +193,41 @@ jobs:
       # `Tracked in #N` reads the issue it names.
       issues: read
       pull-requests: read
-      statuses: write
+    # Holds the `pydantic-ai-review-gates` app key. It admits only `main`, where `workflow_run` runs.
+    environment:
+      name: review-gates
+      # The job needs the environment's secret, variable and branch policy, not a deployment record per run.
+      deployment: false
     steps:
+      # The app's token can write only commit statuses. Every `Gate:` status goes out as the app, and
+      # every read uses `GITHUB_TOKEN`. When this step fails, no step writes a status, so the head keeps
+      # its earlier `Gate:` statuses.
+      - name: Create the review gates status token
+        id: status-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.REVIEW_GATES_APP_CLIENT_ID }}
+          private-key: ${{ secrets.REVIEW_GATES_APP_PRIVATE_KEY }}
+          permission-statuses: write
       # Fail closed even if checkout or dependency installation fails after an earlier success.
       - name: Mark the review gates pending
         id: pending
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.review-target.outputs.number }}
           EXPECTED_HEAD_SHA: ${{ needs.review-target.outputs.head }}
           EXPECTED_HEAD_REPOSITORY_ID: ${{ needs.review-target.outputs.repository }}
           MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
         with:
+          github-token: ${{ steps.status-token.outputs.token }}
           script: |
             let head = process.env.MERGE_GROUP_SHA;
             if (!head) {
               const number = Number(process.env.PR_NUMBER);
               if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid PR number');
-              const {data: pull} = await github.rest.pulls.get({...context.repo, pull_number: number});
+              const reader = getOctokit(process.env.GH_TOKEN);
+              const {data: pull} = await reader.rest.pulls.get({...context.repo, pull_number: number});
               if (pull.state !== 'open' || pull.head.sha !== process.env.EXPECTED_HEAD_SHA ||
                   pull.head.repo?.id !== Number(process.env.EXPECTED_HEAD_REPOSITORY_ID)) {
                 core.notice('Observed PR head is no longer open/current; no statuses written.');
@@ -172,15 +235,19 @@ jobs:
               }
               head = pull.head.sha;
             }
-            for (const gate of ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer',
-                                'Gate: review findings dispositioned']) {
+            const gates = ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer',
+                           'Gate: review findings dispositioned'];
+            // Set before the first POST: a POST that fails partway must still let the cleanup step run.
+            core.setOutput('head', head);
+            core.setOutput('gates', JSON.stringify(gates));
+            core.setOutput('active', 'true');
+            for (const gate of gates) {
               await github.rest.repos.createCommitStatus({
                 ...context.repo, sha: head, context: gate,
                 state: 'pending', description: 'Reading current files, size and reviews.',
                 target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
               });
             }
-            core.setOutput('active', 'true');
       - name: Checkout trusted default-branch gate
         if: steps.pending.outputs.active == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -192,6 +259,7 @@ jobs:
             .github/scripts/review_gates.py
             .github/scripts/publish_douwebot_review.py
             .github/scripts/publish_pr_review_checks.py
+            .github/scripts/review_areas.py
             .github/scripts/pr_size.sh
             .github/scripts/check_api_compatibility.py
             .github/scripts/requirements.txt
@@ -199,33 +267,72 @@ jobs:
       - name: Install pinned script dependencies
         if: steps.pending.outputs.active == 'true'
         run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+      # Without the file the evaluation fails the gate, so a failed download must not stop the job before it.
+      # `none` is not an id, so that download fails; an empty id would download every artifact of the run.
+      - name: Download the merge verification
+        id: download
+        if: steps.pending.outputs.active == 'true' && needs.review-target.outputs.group != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.merge-group-verify.outputs.artifact-id || 'none' }}
+          # Extracts into `path` itself, never into a folder named after the artifact.
+          merge-multiple: true
+          path: ${{ runner.temp }}/merge-verification
+      # The artifact service can list a finished upload a few seconds late, and the download step lists only once
+      # (https://github.com/actions/download-artifact/issues/505).
+      - name: Wait for an artifact the list may have missed
+        if: steps.download.outcome == 'failure' && needs.merge-group-verify.result == 'success'
+        run: sleep 30
+      - name: Download the merge verification again
+        id: download-again
+        if: steps.download.outcome == 'failure' && needs.merge-group-verify.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.merge-group-verify.outputs.artifact-id || 'none' }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/merge-verification
       - name: Reevaluate live size and review requirements
         if: steps.pending.outputs.active == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          GATE_STATUS_TOKEN: ${{ steps.status-token.outputs.token }}
           PR_NUMBER: ${{ needs.review-target.outputs.number }}
           EXPECTED_HEAD_SHA: ${{ needs.review-target.outputs.head }}
           EXPECTED_HEAD_REPOSITORY_ID: ${{ needs.review-target.outputs.repository }}
           MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
+          MERGE_VERIFICATION: ${{ runner.temp }}/merge-verification/merge-verification.json
+          VERIFY_RESULT: ${{ needs.merge-group-verify.result }}
+          # A file can stay behind a failed download: the action checks the digest after it extracts.
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome == 'success' && 'success' || steps.download-again.outcome }}
         run: python3 .github/scripts/review_gates.py
-      # `Log the merge queue's entries` records what the merge queue reports for each group; the change that reads those
-      # entries here removes the step.
-      - name: Log the merge queue's entries
-        if: github.event_name == 'workflow_run' && needs.review-target.outputs.group != ''
-        continue-on-error: true
-        timeout-minutes: 1
+      # A run that dies after marking the gates pending would leave them pending for good, blocking every merge.
+      # A timeout counts as a cancellation, so this runs on `cancelled()` too; a newer run's statuses are left alone,
+      # since they carry its own URL.
+      - name: Mark the review gates this run left pending as error
+        if: (failure() || cancelled()) && steps.pending.outputs.active == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          HEAD_SHA: ${{ steps.pending.outputs.head }}
+          GATES: ${{ steps.pending.outputs.gates }}
         with:
+          github-token: ${{ steps.status-token.outputs.token }}
           script: |
-            const {repository: {mergeQueue: queue}} = await github.graphql(`
-              query($owner: String!, $name: String!) {
-                repository(owner: $owner, name: $name) {
-                  mergeQueue(branch: "main") {
-                    entries(first: 100) {
-                      nodes { position headCommit { oid } baseCommit { oid } pullRequest { number } }
-                    }
-                  }
-                }
-              }`, {owner: context.repo.owner, name: context.repo.repo});
-            if (!queue) throw new Error('No merge queue returned for main');
-            for (const entry of queue.entries.nodes) core.info(JSON.stringify(entry));
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const gates = JSON.parse(process.env.GATES);
+            const newest = new Map();
+            for await (const page of github.paginate.iterator(github.rest.repos.listCommitStatusesForRef,
+                                                              {...context.repo, ref: process.env.HEAD_SHA, per_page: 100})) {
+              for (const status of page.data) {
+                if (gates.includes(status.context) && !newest.has(status.context)) newest.set(status.context, status);
+              }
+            }
+            for (const [gate, status] of newest) {
+              if (status.state !== 'pending' || status.target_url !== url) continue;
+              await github.rest.repos.createCommitStatus({
+                ...context.repo, sha: process.env.HEAD_SHA, context: gate,
+                state: 'error', description: 'The gate run failed before its verdict; re-run PR Review Gates.',
+                target_url: url
+              });
+            }

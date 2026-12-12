@@ -58,6 +58,11 @@ By default, the [`HuggingFaceModel`][pydantic_ai.models.huggingface.HuggingFaceM
 the first of the inference providers (Cerebras, Together AI, Cohere..etc) available for the model, sorted by your
 preferred order in https://hf.co/settings/inference-providers.
 
+Because the Hugging Face router picks the provider for each request, a response on this default route, or with
+`provider_name='auto'`, reports the router, `https://router.huggingface.co`, as its
+[`provider_url`][pydantic_ai.messages.ModelResponse.provider_url], not the provider it picked. With a named provider,
+`provider_url` is `https://router.huggingface.co/<provider>`.
+
 ## Configure the provider
 
 If you want to pass parameters in code to the provider, you can programmatically instantiate the
@@ -105,7 +110,7 @@ agent = Agent(model)
 
 You can return logprobs from the model by setting `huggingface_logprobs` and `huggingface_top_logprobs` in the [`HuggingFaceModelSettings`][pydantic_ai.models.huggingface.HuggingFaceModelSettings]. They are returned under `provider_details['logprobs']`, for both streamed and non-streamed requests; a streamed response sets them once the stream has finished. Logprobs are not requested by default, so `provider_details` has no `logprobs` key unless `huggingface_logprobs` is set.
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.huggingface import HuggingFaceModel, HuggingFaceModelSettings
 

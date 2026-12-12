@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "Harness 0.x, additive: `AzureDurableTaskDurability.engine_spec` sets the new `DurabilityEngineSpec` fields `replays_orchestrator_code=True` and `thread_wakeable_loop=False`; nothing in this pull request reads the fields, and every other field keeps its value.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14975"
+}

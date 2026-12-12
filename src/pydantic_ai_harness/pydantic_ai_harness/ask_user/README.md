@@ -201,7 +201,16 @@ makes the wait durable on an engine that supports it:
   on it. Keep the capability's `id` stable, since the history records it. The tool runs in an activity, whose
   result can carry events back to the workflow but not one dispatched immediately, like `AskUserRequestedEvent`,
   so that isn't emitted; `AskUserAnsweredEvent` is.
-- On DBOS, Prefect and other durable engines without support for waiting, the engine refuses
+- On [DBOS](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a
+  recovered workflow doesn't ask again, and the workflow waits for an answer sent through a resume
+  token. The same rule applies: return quickly.
+- On [Absurd](https://pydantic.dev/docs/ai/harness/absurd/#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a replay doesn't ask again, and the task is suspended on an Absurd event while it waits for an answer sent through a resume token. The same rule applies: return quickly.
+- On [Prefect](https://pydantic.dev/docs/ai/capabilities/durable_execution/prefect/#waiting-for-approvals-and-answers), the answerer runs in a
+  cached task, so a retried flow run doesn't ask again, and the flow polls the Prefect API, in its own
+  process, for an answer sent through a resume token. The same rule applies: return quickly. The tool runs
+  in a task, which can't carry an event dispatched immediately, so `AskUserRequestedEvent` isn't emitted;
+  `AskUserAnsweredEvent` is.
+- On other durable engines without support for waiting, the engine refuses
   the wait with a `UserError`. A wait in process would not be recorded: a replay would ask the user
   again, could get a different answer than the one the run already acted on and diverge from the
   engine's history, and a restart would lose the wait.
@@ -211,7 +220,9 @@ resume token. It can answer right away as the other forms do, or hand the token 
 Slack message, and return `None`. The answer then arrives when your code resolves the token with the
 JSON form of an `AskUserResponse`: with `resolve_external_event` from `pydantic_ai.external_events` in
 process, or through the engine's API, such as `resolve_external_event(client, token, payload)` from
-`pydantic_ai.durable_exec.temporal` or AWS Lambda's `SendDurableExecutionCallbackSuccess`.
+`pydantic_ai.durable_exec.temporal`, `resolve_external_event(token, payload)` from
+`pydantic_ai.durable_exec.dbos` or `pydantic_ai.durable_exec.prefect`, or AWS Lambda's
+`SendDurableExecutionCallbackSuccess`.
 
 ```python
 from pydantic import TypeAdapter

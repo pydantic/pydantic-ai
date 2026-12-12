@@ -51,7 +51,7 @@ A coding agent's [`FileSystem`](filesystem.md) and [`Shell`](shell.md) tools run
 
 A call that asks raises [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired], so it uses the same [deferred approval flow](../deferred-tools.md#human-in-the-loop-tool-approval) as `requires_approval=True`. Without a handler the run ends with the call in its [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output. To ask a person inside the run instead, add a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) whose handler is `approval_ask` with an approver:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import HandleDeferredToolCalls, LocalWorkspace
 from pydantic_ai_harness.file_system import FileSystem
@@ -90,7 +90,8 @@ A `PermissionDecision` with `remember=True` lets later calls of the same tool on
 
 In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a resume token so the engine can record its answer:
 
-- **AWS Lambda** ([`AWSLambdaDurability`](aws-lambda.md#approvals)): the only engine that supports resume-token handlers so far. `approval_ask` runs in the step that records its answer, so the approver must return quickly; the callback created for the wait stays open until it expires, so set `HandleDeferredToolCalls(..., timeout=...)`. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls, but cannot remember approvals: only `ask_permissions` and `approval_ask` record `remember=True`.
+- **Temporal** ([`TemporalDurability`](../durable_execution/temporal.md)) and **Absurd** ([`AbsurdDurability`](absurd.md#waiting-for-approvals-and-answers)): `approval_ask` runs in the activity or step that records its answer, so the approver must return quickly.
+- **AWS Lambda** ([`AWSLambdaDurability`](aws-lambda.md#approvals)): `approval_ask` runs in the step that records its answer, so the approver must return quickly; the callback created for the wait stays open until it expires, so set `HandleDeferredToolCalls(..., timeout=...)`. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls, but cannot remember approvals: only `ask_permissions` and `approval_ask` record `remember=True`.
 - **Other durable engines**: refuse resume-token handlers with a `UserError` (see [Engines](../capabilities/handle-deferred-tool-calls.md#engines)). Pass the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_permissions(requests, approve))` instead.
 
 ## Which calls are checked
@@ -173,6 +174,63 @@ An allow rule trusts everything after its words, so allowing `find` also allows 
 
 In an agent spec, `rules` is a list of mappings of these fields (`PermissionRuleSpec`), with `tools` limited to the serializable forms.
 
+### Rules as strings
+
+`parse_permission_rules` builds rules from strings by verdict, in the style of Claude Code's permission rules, for settings files that people write by hand:
+
+```python
+from pydantic_ai_harness.permissions import Permissions, parse_permission_rules
+
+permissions = Permissions(
+    'read-only',
+    rules=parse_permission_rules(
+        {
+            'allow': ['Bash(git status:*)', 'write_file(docs/*)'],
+            'ask': ['Bash(git push)', 'deploy(env=prod*)'],
+            'deny': ['Bash(rm -rf)'],
+        }
+    ),
+)
+```
+
+- `Bash(git push:*)` (or `Shell(...)`) is `command='git push'`, and so is Claude Code's `Bash(git push *)`. `Bash` alone, or `Bash(*)`, matches every shell command. A `*` anywhere else in a command raises `UserError`, since a command rule matches words, not wildcards.
+- `Bash(git push)`, without `:*`, is the same rule in `'ask'` and `'deny'`. In `'allow'` it raises `UserError`: Claude Code reads it as that exact command, while a command rule allows every command starting with its words, so the string must say `:*`.
+- A command pattern that joins commands or redirects, such as `Bash(git add . && git push)` or `Bash(git push > out)`, raises `UserError`: a call is judged by each of its simple commands, without their redirections, so write one rule per command. So does Claude Code's `Bash(run_in_background:*)`, which no command matches here: name the tools that start background jobs, such as `start_command`.
+- `write_file` is every call to that tool, `write_file(docs/*)` globs its `path` argument, and `deploy(env=prod*)` globs a named one. A pattern without a name always globs `path`, so it matches nothing on a tool without a `path` argument: write `web_fetch(url=https://example.com/*)`, not `web_fetch(https://example.com/*)`. A `*` matches across `/` here, so `docs/*` and `docs/**` mean the same thing. Spaces around `=` are dropped, and a named argument's glob, such as `url=http://localhost:*`, matches the argument's text as written (case and all, so restrict where `web_fetch` goes with its `allowed_domains` or `blocked_domains`); a name with no glob, such as `deploy(env=)`, raises `UserError`. Anchor an `allow` to a directory, like `docs/**`: a bare `*.md` matches any `.md` path the tool can reach. A glob matches the path as given, not a symlink's target; to keep files unreadable, use `FileSystem.denied_patterns`, which checks the resolved path.
+- A leading `./` on a `path` glob is dropped, and so is a leading `**/` in `'ask'` and `'deny'`, which match the end of a longer path anyway: `**/.env` would otherwise miss the top-level `.env`. In `'ask'` and `'deny'`, a `path` glob of only `./`, such as `list_directory(./)`, is `**`; in `'allow'` it raises `UserError`, since `**` would allow every path, not only the working directory.
+- Any other `path` glob ending in `/` raises `UserError`: in Claude Code it names a directory and everything under it, which no one glob matches here without also matching a sibling such as `secrets-old`. Write `secrets/**` for what is under the directory, and add `secrets` to cover the directory itself. A `path` glob with a `\` raises `UserError`, since a Windows path is matched with `/` separators. A `path` glob starting with `/`, `~` or a drive such as `C:` raises `UserError`: Claude Code reads those against the project or home folder, while a relative glob here already matches the end of a longer path in `'ask'` and `'deny'`, and in `'allow'` matches only a call that passes a relative path.
+- A key other than `allow`, `ask` or `deny`, or anything but a list of strings under one, such as a single string, raises `UserError`.
+- A wildcard in a tool name, such as `mcp__github__*`, raises `UserError`, and so does Claude Code's rule for a whole MCP server, such as `mcp__github`: a rule names each tool in full, as the agent sees it.
+- Claude Code's own tool names (`Read`, `Edit`, `MultiEdit`, `Write`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `PowerShell`) raise `UserError` naming the tool to use instead, such as `edit_file` or `Shell`, since a rule naming them would match nothing.
+- A `path` pattern ending in `:*` on any name but `Bash` or `Shell`, such as `docs(x:*)`, raises `UserError` too: as a `path` glob it would match nothing. So does a `path` pattern on a shell tool's lowercase name, such as `bash(rm -rf)` or `run_command(rm -rf)`, whose calls have no `path`: write `Bash(rm -rf)`.
+
+`parse_permission_rule(rule, verdict)` parses one string.
+
+## Protected paths
+
+`protected_paths` names paths only a person may approve a change to, such as the agent's own settings, as globs. `protected_commands` names commands that change them, such as the agent's own settings command, as words like an ask rule's `command`. Outside `'full'`, a call that changes one always asks:
+
+```python
+from pydantic_ai_harness.permissions import Permissions
+
+permissions = Permissions(
+    'auto',
+    protected_paths=['/home/me/.config/my-agent', '.git/hooks'],
+    protected_commands=['my-agent config set'],
+)
+```
+
+- A **file write** to a matching path asks. The path is matched as resolved against the working directory and, where the workspace can follow symlinks, as where it leads. A hard link isn't followed, but making one names the protected file, so that asks. A relative glob also matches the end of a path, so `.git/hooks` covers every repository's hooks. A glob that matches a folder also covers everything in it, as in `.gitignore`. Case is ignored, as macOS and Windows file systems do by default.
+- A **command** asks when one of its words names a matching path or the folder that directly holds one, as `cp x .git/` may write `.git/config` (except the home folder, which too many commands name; a file a command copies there still counts), or when it matches one of `protected_commands`, by the same word matching as an ask rule's `command`. Words are split as the shell would, so quotes and, on POSIX, backslash escapes keep a space in a path, and on Windows backslashes are separators.
+    - **Every word counts**: redirection targets, `--option=value` values, a value attached to a short option, as in `-o.pax/x` or `-vt.git/hooks`, a PowerShell parameter's `-Path:value`, and the parts of an interpreter's one-liner, as in `python -c "open('.pax/x', 'w')"`. So do the words of a script a shell runs with `-c`, as in `sh -c '...'`, or one `eval` runs. `~` and environment variables are expanded as in this process, except `$PWD`, which is the working directory, so a variable the shell sets differently, as `Shell(env=...)` can, is not seen. A recursive `**/` may stand for any folders, none included, as in zsh or with bash's `globstar`.
+    - **Wildcards and braces**: a word with wildcards, such as `.git/hook?/pre-commit` or `.pa[x]/x`, asks when a path it could expand to matches, and on POSIX braces are expanded, as in `.pa{x,y}/x`. As in POSIX shells by default, a wildcard doesn't match a name's leading `.`, so `cp dist/* out/` runs while `cp dist/.* out/` asks, but a pattern's group, such as bash's `@(...)` or zsh's `*(D)`, may match one. On Windows, PowerShell's wildcards match a leading `.`, so any wildcard may.
+    - **A command that can't be checked asks**: one too long, one whose words expand to too much text, one nesting scripts too deep, one with a word holding too many short options or wildcards, or braces that expand to too many words, or with too many words holding a wildcard, one with a wildcard that could expand to `.` or `..`, such as `.*`, as it changes where the rest of the path leads, and one that mentions an option letting wildcards match a leading `.`, such as `dotglob`, `GLOBIGNORE` or zsh's `globdots`, as a persistent shell keeps it for the commands after. Inside a durable run, where a replay may run in a process with another environment, nothing is expanded, so a command with a word that would need it asks too.
+    - **Reading commands run**: a command made only of programs that read the files they name (`cat`, `grep`, `head`, `ls`, and a few more), run by name rather than by a path such as `./cat` and without redirection.
+    - **Not seen**: a program that walks into folders itself, as `find . -delete` or `rm -r` on a folder above one does, a path a command builds at run time, as with `cd .git && ...`, a relative path in a folder an earlier approved `cd` left a persistent shell (`Shell(persist_cwd=True)`) in, a `$(...)` substitution, a variable the command sets itself, or a script the agent wrote, and an option letting wildcards match a leading `.` that was set some other way, as by a shell's rc file or an earlier command a person approved.
+- A rule's allow does not let such a call run, and a rule's deny still refuses it. The call is held as soon as its arguments are valid, before a tool registered with `requires_approval=True` or another capability defers it. The held request's `PermissionRequest.person_only` is `True`, and an [`ApprovalReviewer`](approval-reviewer.md) never reviews it. A `PermissionDecision(remember=True)` doesn't cover later calls either, so a person approves each one.
+
+The check is best effort, by the command's text. It keeps an agent from changing these paths without a person noticing, and is not a sandbox: use [one](../workspace.md) when the agent must not reach a path.
+
 ## Changing the mode during a run
 
 `mode` can be a function of the run context. It is read on every call, so an application can switch modes while a run is going, and the run's next call follows the new mode:
@@ -191,7 +249,7 @@ permissions = Permissions(lambda ctx: current)
 | Attribute | Value |
 | --- | --- |
 | `permissions.decision` | `allow`, `ask`, or `deny` |
-| `permissions.source` | what decided: `rule`, `mode`, `approved` (a held call a person approved), or `remembered` (an approval given with `remember=True`) |
+| `permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved), or `remembered` (an approval given with `remember=True`) |
 | `permissions.mode` | the permission mode in effect |
 | `permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
 

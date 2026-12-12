@@ -9,6 +9,7 @@ from dirty_equals import IsInt
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import CompactionRequest, CompactionResult, CompactionThreshold
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -22,14 +23,16 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.compaction import (
+    CompactOnRequest,
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
     compact_now,
     estimate_token_count,
 )
+from tests.harness.compaction._compact import compacted
 
 try:
     from logfire.testing import CaptureLogfire
@@ -66,7 +69,7 @@ def _agent(
         sent.append(messages)
         return ModelResponse(parts=[TextPart('ok')])
 
-    agent = Agent(FunctionModel(answer), deps_type=type(None), capabilities=[compaction])
+    agent = Agent(FunctionModel(answer), deps_type=type(None), capabilities=[CompactionThreshold(tokens=1), compaction])
     agent.instrument = InstrumentationSettings()
     return agent
 
@@ -84,8 +87,9 @@ def _compaction_attributes(span: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _has_summary(messages: list[ModelMessage]) -> bool:
-    return any(isinstance(part, CompactionPart) for message in messages for part in message.parts)
+def _compaction_contents(messages: list[ModelMessage]) -> list[str | None]:
+    """What each compaction part in the history says: a summary, or a note of what was left out."""
+    return [part.content for message in messages for part in message.parts if isinstance(part, CompactionPart)]
 
 
 def _imitate_tool_call(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -102,8 +106,8 @@ def _unavailable(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse
 
 
 FAILING_SUMMARIZERS = {
-    'tool_call': (FunctionModel(_imitate_tool_call), 'UnexpectedModelBehavior'),
-    'empty_summary': (FunctionModel(_empty_summary), 'UnexpectedModelBehavior'),
+    'tool_call': (FunctionModel(_imitate_tool_call), 'ToolRetriesExceeded'),
+    'empty_summary': (FunctionModel(_empty_summary), 'OutputRetriesExceeded'),
     'api_error': (FunctionModel(_unavailable), 'ModelAPIError'),
     'fallback_model': (
         FallbackModel(FunctionModel(_unavailable), FunctionModel(_unavailable)),
@@ -121,7 +125,6 @@ class TestSummarizingCompaction:
         sent: list[list[ModelMessage]] = []
         compaction = SummarizingCompaction[None](
             model=_summarizer(VERBOSE_SUMMARY, calls),
-            max_messages=6,
             keep_messages=2,
             keep_tokens=keep_tokens,
             receipts=True,
@@ -133,12 +136,12 @@ class TestSummarizingCompaction:
         assert calls == [VERBOSE_SUMMARY]
         # The request goes out with the history as it was, and the run's history keeps it.
         assert sent[0][:-1] == history
-        assert not _has_summary(result.all_messages())
+        assert VERBOSE_SUMMARY not in _compaction_contents(result.all_messages())
         [span] = _compact_spans(capfire)
         attributes = _compaction_attributes(span)
         assert attributes == snapshot(
             {
-                'compaction.strategy': 'SummarizingCompaction',
+                'compaction.strategy': 'summarizing',
                 'compaction.skipped': 'not_smaller',
                 'compaction.messages_before': 13,
                 'compaction.messages_after': IsInt(),
@@ -149,18 +152,13 @@ class TestSummarizingCompaction:
         assert attributes['compaction.tokens_after'] > attributes['compaction.tokens_before']
 
     @pytest.mark.parametrize('failure', FAILING_SUMMARIZERS)
-    @pytest.mark.parametrize('preserve_first_user_message', [True, False])
-    async def test_a_failed_summary_leaves_the_history_unchanged(
-        self, failure: str, preserve_first_user_message: bool, capfire: CaptureLogfire
-    ) -> None:
+    async def test_a_failed_summary_leaves_the_history_unchanged(self, failure: str, capfire: CaptureLogfire) -> None:
         model, error_type = FAILING_SUMMARIZERS[failure]
         sent: list[list[ModelMessage]] = []
         compaction = SummarizingCompaction[None](
             model=model,
-            max_messages=6,
             keep_messages=2,
             receipts=True,
-            preserve_first_user_message=preserve_first_user_message,
         )
         history = _history()
 
@@ -168,11 +166,11 @@ class TestSummarizingCompaction:
 
         assert result.output == 'ok'
         assert sent[0][:-1] == history
-        assert not _has_summary(result.all_messages())
+        assert _compaction_contents(result.all_messages()) == []
         [span] = _compact_spans(capfire)
         assert span['attributes']['error.type'] == f'pydantic_ai.exceptions.{error_type}'
         assert _compaction_attributes(span) == {
-            'compaction.strategy': 'SummarizingCompaction',
+            'compaction.strategy': 'summarizing',
             'compaction.skipped': 'summary_failed',
             'compaction.messages_before': 13,
             'compaction.tokens_before': 62,
@@ -180,12 +178,13 @@ class TestSummarizingCompaction:
 
     async def test_a_usage_limit_hit_by_the_summary_still_stops_the_run(self) -> None:
         sent: list[list[ModelMessage]] = []
-        compaction = SummarizingCompaction[None](model=FunctionModel(_empty_summary), max_messages=6, keep_messages=2)
+        compaction = SummarizingCompaction[None](model=FunctionModel(_empty_summary), keep_messages=2, retries=2)
 
-        # One request is reserved for the parent, so the summary's retry exceeds the parent's own budget.
+        # The limit leaves a turn after the request, so the summary is written; one request is reserved for the
+        # parent, so the summary's retries exceed the parent's own budget.
         with pytest.raises(UsageLimitExceeded):
             await _agent(compaction, sent).run(
-                'Next?', message_history=_history(), usage_limits=UsageLimits(request_limit=2)
+                'Next?', message_history=_history(), usage_limits=UsageLimits(request_limit=3)
             )
         assert sent == []
 
@@ -194,7 +193,7 @@ class TestSummarizingCompaction:
             raise UserError('misconfigured summarizer')
 
         sent: list[list[ModelMessage]] = []
-        compaction = SummarizingCompaction[None](model=FunctionModel(broken), max_messages=6, keep_messages=2)
+        compaction = SummarizingCompaction[None](model=FunctionModel(broken), keep_messages=2)
 
         with pytest.raises(UserError, match='misconfigured summarizer'):
             await _agent(compaction, sent).run('Next?', message_history=_history())
@@ -203,29 +202,51 @@ class TestSummarizingCompaction:
     @pytest.mark.parametrize('entrypoint', ['compact', 'compact_now'])
     async def test_an_explicit_compaction_still_raises(self, entrypoint: str) -> None:
         compaction = SummarizingCompaction[None](
-            model=FunctionModel(_imitate_tool_call), max_messages=6, keep_messages=2
+            model=FunctionModel(_imitate_tool_call),
+            keep_messages=2,
         )
 
         with pytest.raises(UnexpectedModelBehavior, match="Tool 'lookup' exceeded max retries count of 1"):
             if entrypoint == 'compact_now':
                 await compact_now(compaction, _history(), model=FunctionModel(_imitate_tool_call))
             else:
-                await compaction.compact(
-                    _history(), RunContext(deps=None, model=FunctionModel(_imitate_tool_call), usage=RunUsage())
-                )
+                await compacted(compaction, _history())
+
+    async def test_a_failed_summary_the_model_asked_for_does_not_fail_the_run(self, capfire: CaptureLogfire) -> None:
+        """Only a `'manual'` compaction raises a failed summary: one the model asked for is skipped, as a threshold's is."""
+        calls = 0
+
+        def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(parts=[ToolCallPart('compact_context', {'focus': 'the plan'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        compaction = SummarizingCompaction[None](model=FunctionModel(_imitate_tool_call), keep_messages=2)
+        agent = Agent(FunctionModel(answer), deps_type=type(None), capabilities=[compaction, CompactOnRequest()])
+        agent.instrument = InstrumentationSettings()
+
+        result = await agent.run('Next?', message_history=_history())
+
+        assert result.output == 'done'
+        assert result.compactions == []
+        [span] = _compact_spans(capfire)
+        assert span['attributes']['compaction.skipped'] == 'summary_failed'
+        assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.ToolRetriesExceeded'
+        with pytest.raises(UnexpectedModelBehavior, match="Tool 'lookup' exceeded max retries count of 1"):
+            await compacted(compaction, _history(), reason='manual')
 
     async def test_a_failed_attempt_discards_its_receipts(self, capfire: CaptureLogfire) -> None:
         class FailsAfterWritingReceipt(SummarizingCompaction[None]):
-            async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-                await super().compact(messages, ctx)
+            async def _summarized(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+                await super()._summarized(ctx, request)
                 raise UnexpectedModelBehavior('failed after writing the receipt')
 
         def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[TextPart('Summary.')])
 
-        compaction = FailsAfterWritingReceipt(
-            model=FunctionModel(summarize), max_messages=6, keep_messages=2, receipts=True
-        )
+        compaction = FailsAfterWritingReceipt(model=FunctionModel(summarize), keep_messages=2, receipts=True)
         sent: list[list[ModelMessage]] = []
         history = _history()
 
@@ -244,12 +265,13 @@ class TestFallbackCompaction:
         calls: list[str] = []
         sent: list[list[ModelMessage]] = []
         compaction = FallbackCompaction[None](
-            max_tokens=40,
             fallback_chain=[
                 SummarizingCompaction(
-                    model=_summarizer(VERBOSE_SUMMARY, calls), max_messages=1, keep_messages=2, receipts=True
+                    model=_summarizer(VERBOSE_SUMMARY, calls),
+                    keep_messages=2,
+                    receipts=True,
                 ),
-                SlidingWindowCompaction(max_messages=1, keep_messages=2, receipts=True),
+                SlidingWindowCompaction(keep_messages=2, receipts=True),
             ],
         )
         history = _history()
@@ -257,54 +279,57 @@ class TestFallbackCompaction:
         await _agent(compaction, sent).run('Next?', message_history=history)
 
         assert calls == [VERBOSE_SUMMARY]
-        assert not _has_summary(sent[0])
+        assert VERBOSE_SUMMARY not in _compaction_contents(sent[0])
         assert estimate_token_count(sent[0]) < estimate_token_count(history)
         skipped, compacted = _compact_spans(capfire)
         assert _compaction_attributes(skipped) == snapshot(
             {
-                'compaction.strategy': 'SummarizingCompaction',
+                'compaction.strategy': 'summarizing',
                 'compaction.skipped': 'not_smaller',
                 'compaction.messages_before': 13,
-                'compaction.messages_after': 5,
+                'compaction.messages_after': 4,
                 'compaction.tokens_before': 62,
-                'compaction.tokens_after': 239,
+                'compaction.tokens_after': 232,
             }
         )
         assert _compaction_attributes(compacted) == snapshot(
             {
                 'gen_ai.conversation.compacted': True,
-                'compaction.strategy': 'FallbackCompaction',
+                'compaction.strategy': 'fallback',
+                'compaction.handler': 'sliding_window',
+                'compaction.reason': 'threshold',
                 'compaction.messages_before': 13,
-                'compaction.messages_after': 3,
+                'compaction.messages_after': 4,
                 'compaction.tokens_before': 62,
-                'compaction.tokens_after': 51,
+                'compaction.tokens_after': 54,
             }
         )
         # Only the strategy whose result was kept leaves a receipt.
         assert [event['attributes']['compaction.receipt.strategy'] for event in compacted['events']] == [
-            'SlidingWindowCompaction'
+            'sliding_window'
         ]
 
     async def test_a_summary_that_shrinks_the_history_is_kept(self, capfire: CaptureLogfire) -> None:
         calls: list[str] = []
         sent: list[list[ModelMessage]] = []
         compaction = FallbackCompaction[None](
-            max_tokens=40,
             fallback_chain=[
-                SummarizingCompaction(model=_summarizer('Short.', calls), max_messages=1, keep_messages=2),
-                SlidingWindowCompaction(max_messages=1, keep_messages=2),
+                SummarizingCompaction(model=_summarizer('Short.', calls), keep_messages=2),
+                SlidingWindowCompaction(keep_messages=2),
             ],
         )
 
         await _agent(compaction, sent).run('Next?', message_history=_history())
 
         assert calls == ['Short.']
-        assert _has_summary(sent[0])
+        assert 'Short.' in _compaction_contents(sent[0])
         [span] = _compact_spans(capfire)
         assert _compaction_attributes(span) == snapshot(
             {
                 'gen_ai.conversation.compacted': True,
-                'compaction.strategy': 'FallbackCompaction',
+                'compaction.strategy': 'fallback',
+                'compaction.handler': 'summarizing',
+                'compaction.reason': 'threshold',
                 'compaction.messages_before': 13,
                 'compaction.messages_after': IsInt(),
                 'compaction.tokens_before': 62,
@@ -316,10 +341,7 @@ class TestFallbackCompaction:
         calls: list[str] = []
         sent: list[list[ModelMessage]] = []
         compaction = FallbackCompaction[None](
-            max_tokens=40,
-            fallback_chain=[
-                SummarizingCompaction(model=_summarizer(VERBOSE_SUMMARY, calls), max_messages=1, keep_messages=2)
-            ],
+            fallback_chain=[SummarizingCompaction(model=_summarizer(VERBOSE_SUMMARY, calls), keep_messages=2)],
         )
         history = _history()
 
@@ -331,12 +353,12 @@ class TestFallbackCompaction:
         [span] = _compact_spans(capfire)
         assert _compaction_attributes(span) == snapshot(
             {
-                'compaction.strategy': 'SummarizingCompaction',
+                'compaction.strategy': 'summarizing',
                 'compaction.skipped': 'not_smaller',
                 'compaction.messages_before': 13,
-                'compaction.messages_after': 4,
+                'compaction.messages_after': 3,
                 'compaction.tokens_before': 62,
-                'compaction.tokens_after': 195,
+                'compaction.tokens_after': 188,
             }
         )
 
@@ -350,15 +372,14 @@ class TestFallbackCompaction:
         calls: list[str] = []
         sent: list[list[ModelMessage]] = []
         rejected = SummarizingCompaction[None](
-            model=_summarizer(VERBOSE_SUMMARY, calls), max_messages=1, keep_messages=2
+            model=_summarizer(VERBOSE_SUMMARY, calls),
+            keep_messages=2,
         )
-        failing = SummarizingCompaction[None](model=FunctionModel(fail), max_messages=1, keep_messages=2)
+        failing = SummarizingCompaction[None](model=FunctionModel(fail), keep_messages=2)
         chain = [rejected, failing] if rejected_first else [failing, rejected]
         history = _history()
 
-        await _agent(FallbackCompaction[None](max_tokens=40, fallback_chain=chain), sent).run(
-            'Next?', message_history=history
-        )
+        await _agent(FallbackCompaction[None](fallback_chain=chain), sent).run('Next?', message_history=history)
 
         assert calls == [VERBOSE_SUMMARY]
         assert sent[0][:-1] == history
@@ -366,14 +387,14 @@ class TestFallbackCompaction:
     async def test_a_failed_summary_falls_through_to_the_next_strategy_by_default(self) -> None:
         sent: list[list[ModelMessage]] = []
         compaction = FallbackCompaction[None](
-            max_tokens=40,
             fallback_chain=[
-                SummarizingCompaction(model=FunctionModel(_imitate_tool_call), max_messages=1, keep_messages=2),
-                SlidingWindowCompaction(max_messages=1, keep_messages=2, receipts=False),
+                SummarizingCompaction(model=FunctionModel(_imitate_tool_call), keep_messages=2),
+                SlidingWindowCompaction(keep_messages=2, receipts=False),
             ],
         )
 
         await _agent(compaction, sent).run('Next?', message_history=_history())
 
-        assert not _has_summary(sent[0])
+        [note] = _compaction_contents(sent[0])
+        assert note is not None and note.endswith('were left out.'), 'the sliding window note, not a summary'
         assert len(sent[0]) == snapshot(3)

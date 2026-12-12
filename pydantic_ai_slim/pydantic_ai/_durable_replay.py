@@ -23,7 +23,15 @@ from typing import Any
 
 from opentelemetry.trace import Span, Tracer, use_span
 
-__all__ = ('ReplaySnapshot', 'record_durable_unit', 'replay_scope', 'snapshot', 'start_as_current_span')
+__all__ = (
+    'ReplaySnapshot',
+    'in_replay_scope',
+    'record_durable_unit',
+    'replay_scope',
+    'replaying',
+    'snapshot',
+    'start_as_current_span',
+)
 
 
 @dataclass
@@ -81,6 +89,24 @@ def record_durable_unit(*, executed: bool) -> None:
     tally = _tally.get()
     if tally is not None:
         tally.credit(executed=executed)
+
+
+def in_replay_scope() -> bool:
+    """Whether the code runs inside a [`replay_scope()`][pydantic_ai.durable_exec.replay_scope], which engines like Temporal install around a durable agent run.
+
+    Not a general "is this a durable run" check: a DBOS or Prefect run, for one, has no replay scope.
+    """
+    return _scope.get() is not None
+
+
+def replaying() -> bool:
+    """Whether the engine reports it's replaying work that already ran, so its side effects already happened.
+
+    Only an engine that passes `is_replaying` to [`replay_scope()`][pydantic_ai.durable_exec.replay_scope], like
+    Temporal, can tell; under any other engine, and outside a durable run, this is `False`.
+    """
+    scope = _scope.get()
+    return scope is not None and scope.is_replaying is not None and scope.is_replaying()
 
 
 @dataclass(frozen=True)

@@ -42,7 +42,7 @@ The extra installs `hatchet-sdk` 2.0, which needs a Hatchet engine of v0.80.0 or
 
 Attach `HatchetDurability` to the agent, call the agent from a durable task, and pass the capability's [`workflows`][pydantic_ai.durable_exec.hatchet.HatchetDurability.workflows] to the worker alongside that task:
 
-```python {title="hatchet_agent.py" test="skip"}
+```python {title="hatchet_agent.py" test="skip - needs a Hatchet server and API token"}
 from hatchet_sdk import DurableContext, Hatchet
 from pydantic import BaseModel
 
@@ -103,9 +103,15 @@ A function tool's arguments reach its durable task as JSON. A `SecretStr`, `Secr
 
 A [`Model`][pydantic_ai.models.Model] instance can't be serialized into a task. Register the models a run may switch to with `models=` and refer to them by key; model name strings cross as written and are built on the worker.
 
+### Dynamic Toolsets
+
+A [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset]'s factory is re-resolved inside each child task that lists or calls its tools, with the run context of that task. If the tool it returns for a call has a different argument schema or [`kind`][pydantic_ai.tools.ToolDefinition.kind] than the one it listed, such as one that needs approval when the listed one didn't, the call raises a [`UserError`][pydantic_ai.exceptions.UserError] instead of running the tool. What a `prepare_tools` or other wrapper changes in the listed tool doesn't count.
+
 ### Running a Tool in the Durable Task
 
 `durable=False` on an async function tool runs it in the durable task itself instead of a child task; see [Running a tool outside the durable unit](./overview.md#running-a-tool-outside-the-durable-unit). A tool's `'hatchet'` metadata can also be `False` for the same effect.
+
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a [`UserError`][pydantic_ai.exceptions.UserError] in the durable task, including in such a tool or a capability hook, until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500) lands: Hatchet identifies each recorded child task by the order it starts in, so on a replay work running alongside the run could start its child tasks in a different order and read the recorded result of another one. See [Work that outlives a step](../capabilities/custom.md#in-flight-work).
 
 ### Parallel Tool Calls
 
@@ -127,7 +133,7 @@ A run's `timeout=` counts from the time the durable task first started the run, 
 
 To observe a run from outside the durable task, as it happens or afterwards, pass `event_stream=True` (or a [`HatchetEventStream`][pydantic_ai.durable_exec.hatchet.HatchetEventStream]) to publish its events to a Hatchet [durable stream](https://docs.hatchet.run/home/durable-streams) topic, one per durable task and agent by default. Durable streams must be enabled for the Hatchet tenant: publishing to one without them raises a [`UserError`][pydantic_ai.exceptions.UserError]. [`stream_agent_events()`][pydantic_ai.durable_exec.hatchet.HatchetDurability.stream_agent_events] subscribes to it with the durable task's workflow run ID and yields the events typed and in order, ending with the [`AgentRunResultEvent`][pydantic_ai.run.AgentRunResultEvent] that carries the result:
 
-```python {title="hatchet_event_stream.py" test="skip" lint="skip"}
+```python {title="hatchet_event_stream.py" test="skip - fragment: awaits at the top level; hatchet and answer_question come from the examples above" lint="skip"}
 durability = HatchetDurability(hatchet, event_stream=True)
 agent = Agent('{{ openai:medium }}', name='geography', capabilities=[durability])
 
@@ -145,7 +151,7 @@ Model events are published from the model request task that produces them, so to
 
 `task_config` is the base [`HatchetTaskConfig`][pydantic_ai.durable_exec.hatchet.HatchetTaskConfig] for every task, by default a 60-second `execution_timeout` and no retries. `model_task_config`, `event_stream_handler_task_config` and `toolset_task_config` (keyed by toolset ID) are merged on top of it:
 
-```python {title="hatchet_task_config.py" test="skip" lint="skip"}
+```python {title="hatchet_task_config.py" test="skip - fragment: hatchet is the client from the examples above" lint="skip"}
 from datetime import timedelta
 
 from hatchet_sdk import RateLimit
@@ -160,7 +166,7 @@ durability = HatchetDurability(
 
 Hatchet registers each task once, so registration options like `retries`, `execution_timeout` and `rate_limits` can only vary per toolset. A tool's `'hatchet'` metadata can override the run options, which apply each time its task is spawned: `priority`, `sticky`, `desired_worker_labels` and `additional_metadata`.
 
-```python {title="hatchet_tool_metadata.py" test="skip" lint="skip"}
+```python {title="hatchet_tool_metadata.py" test="skip - fragment: toolset is your own toolset" lint="skip"}
 from hatchet_sdk import DesiredWorkerLabel
 
 

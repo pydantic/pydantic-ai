@@ -1,0 +1,3 @@
+# `mistral-vibe` pins `opentelemetry-api==1.45.1` exactly, which is vulnerable to GHSA-mf5v-w3w3-f6cg (quadratic-time
+# `traceparent` parsing). 1.45.2 is the first fixed release. Drop this override once `mistral-vibe` pins a fixed version.
+opentelemetry-api==1.45.2

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import inspect
+import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -18,6 +20,7 @@ from typing import (
     TypeAlias,
     assert_never,
     cast,
+    get_args,
 )
 
 import anyio
@@ -52,16 +55,18 @@ from pydantic_ai.tools import (
     AgentDepsT,
     RunContext,
     ToolDefinition,
+    ToolDefinitionKind,
     _without_toolset_sequential_defer_loading,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.toolsets.function import FunctionToolsetTool
+from pydantic_ai.usage import RunUsage
 
+from ._engine_support import revalidate_function_args
 from ._operation import ToolsetCallToolParams
 
 if TYPE_CHECKING:
-    from pydantic_ai._function_schema import FunctionSchema
     from pydantic_ai.agent.abstract import AbstractAgent
     from pydantic_ai.mcp import MCPToolset
 
@@ -135,6 +140,24 @@ class DynamicToolInfo:
     max_retries: int
     has_args_validator: bool = False
     """Whether the tool's validator needs its own unit; false decodes older recorded payloads."""
+
+
+@dataclass(kw_only=True)
+class DiscoveredDynamicTool(ToolsetTool[AgentDepsT]):
+    """A dynamic toolset's tool as the run discovered it, carrying a fingerprint of the dynamic toolset's own definition.
+
+    The fingerprint rides on the tool rather than in state the run keeps by name, because the wrappers between the
+    run and the durable toolset (`prepare_tools`, prefixes, combined toolsets) hand it down with `replace()`, which
+    keeps it, while the definition they hand down may be one they changed.
+    """
+
+    discovered_fingerprint: str
+    """The `tool_def_fingerprint` of the discovered definition."""
+
+
+def discovered_fingerprint_of(tool: ToolsetTool[Any]) -> str | None:
+    """The fingerprint of the definition a dynamic toolset returned for `tool` at discovery, if the run kept one."""
+    return tool.discovered_fingerprint if isinstance(tool, DiscoveredDynamicTool) else None
 
 
 @dataclass(kw_only=True)
@@ -301,6 +324,7 @@ async def _dynamic_tool(
     name: str,
     tool_def: ToolDefinition | None,
     ctx: RunContext[AgentDepsT],
+    discovered_fingerprint: str | None,
 ) -> ToolsetTool[AgentDepsT]:
     """The tool to call, rebuilt from the definition the discovery unit recorded when there is one.
 
@@ -317,12 +341,69 @@ async def _dynamic_tool(
             f'Tool {name!r} not found in dynamic toolset {toolset.id!r}. '
             'The dynamic toolset function may have returned a different toolset than expected.'
         ) from e
+    if discovered_fingerprint is not None and tool.tool_def != tool_def:
+        # A toolset that builds the tool from the dispatched definition itself, like `MCPToolset`, rebuilt nothing.
+        _check_rebuilt_tool_def(toolset, tool.tool_def, discovered_fingerprint)
     if tool_def is None:
         return tool
     tool = replace(tool, tool_def=tool_def)
     if isinstance(tool, FunctionToolsetTool):
         tool = replace(tool, timeout=tool_def.timeout)
     return tool
+
+
+def tool_def_fingerprint(tool_def: ToolDefinition) -> str:
+    """A fingerprint of what a run decides a tool call on: whether it needs approval or is deferred, and its arguments.
+
+    `capability_id` is left out on purpose: wrappers outside the dynamic toolset stamp it, so it isn't part of what the
+    factory decides, and the raw definitions compared on both sides don't carry it.
+    """
+    return _fingerprint(tool_def.kind, tool_def.parameters_json_schema)
+
+
+def _fingerprint(kind: ToolDefinitionKind, parameters_json_schema: Mapping[str, Any]) -> str:
+    canonical = json.dumps(
+        to_jsonable_python({'kind': kind, 'parameters_json_schema': parameters_json_schema}),
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _check_rebuilt_tool_def(
+    toolset: AbstractToolset[Any], rebuilt: ToolDefinition, discovered_fingerprint: str
+) -> None:
+    """Refuse a tool the unit rebuilt differently from the one the dynamic toolset returned at discovery.
+
+    The factory reruns in the unit with the call's context, so it can return a different same-named tool than it did
+    at discovery: one that needs approval the run never asked for, or that takes other arguments. Both sides are the
+    dynamic toolset's own definitions, before any wrapper outside it (such as a `prepare_tools`) changed the one the
+    run dispatched, so a wrapper's change never refuses a call.
+    """
+    if tool_def_fingerprint(rebuilt) == discovered_fingerprint:
+        return
+    # Only a hash of the discovered definition crosses the boundary, but its `kind` is one of a few values: if one of
+    # them matches with the rebuilt schema, only the `kind` changed.
+    discovered_kind = next(
+        (
+            kind
+            for kind in get_args(ToolDefinitionKind)
+            if _fingerprint(kind, rebuilt.parameters_json_schema) == discovered_fingerprint
+        ),
+        None,
+    )
+    difference = (
+        '`parameters_json_schema` differs'
+        if discovered_kind is None
+        else f'`kind` is {rebuilt.kind!r} rather than {discovered_kind!r}'
+    )
+    raise UserError(
+        f'Tool {rebuilt.name!r} in dynamic toolset {toolset.id!r} was rebuilt inside the durable unit differently '
+        f'from the definition it was discovered with: {difference}. The dynamic toolset function returned a different '
+        'tool for the call than at discovery, so the call was refused rather than run under a definition it does not '
+        'match. Make the function return the same tool for a given name regardless of call-time context such as '
+        '`ctx.usage`, which differs between discovery and the call.'
+    )
 
 
 async def call_dynamic_tool(
@@ -332,6 +413,7 @@ async def call_dynamic_tool(
     ctx: RunContext[AgentDepsT],
     *,
     tool_def: ToolDefinition | None = None,
+    discovered_fingerprint: str | None = None,
 ) -> Any:
     """Resolve a dynamic toolset, re-validate the tool args, and call the tool.
 
@@ -339,7 +421,7 @@ async def call_dynamic_tool(
     isn't available; validation happens here against the resolved tool's own validator.
     """
     async with stepped_toolset_for_unit(toolset, ctx) as run_toolset:
-        tool = await _dynamic_tool(toolset, run_toolset, name, tool_def, ctx)
+        tool = await _dynamic_tool(toolset, run_toolset, name, tool_def, ctx, discovered_fingerprint)
         tool_ctx = without_tool_name_path(ctx)
         args = tool.args_validator.validate_python(tool_args, context=unit_validation_context(tool_ctx))
         return await run_toolset.call_tool(name, args, tool_ctx, tool)
@@ -352,10 +434,11 @@ async def validate_dynamic_tool_args(
     ctx: RunContext[AgentDepsT],
     *,
     tool_def: ToolDefinition | None = None,
+    discovered_fingerprint: str | None = None,
 ) -> None:
     """Resolve a dynamic toolset and validate arguments against its real tool."""
     async with stepped_toolset_for_unit(toolset, ctx) as run_toolset:
-        tool = await _dynamic_tool(toolset, run_toolset, name, tool_def, ctx)
+        tool = await _dynamic_tool(toolset, run_toolset, name, tool_def, ctx, discovered_fingerprint)
         await validate_tool_args(tool, tool_args, without_tool_name_path(ctx))
 
 
@@ -383,7 +466,16 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
 
 
 @dataclass(kw_only=True)
-class _CarriesSideEffects:
+class _CarriesUsage:
+    # Set only by a tool call's child workflow, and left out of the payload otherwise, so other results record as
+    # they did before it existed.
+    usage_delta: Annotated[RunUsage | None, Field(exclude_if=lambda usage: usage is None)] = field(
+        default=None, compare=False
+    )
+
+
+@dataclass(kw_only=True)
+class _CarriesSideEffects(_CarriesUsage):
     side_effects: RecordedSideEffects = field(default=None, compare=False)
 
 
@@ -518,7 +610,7 @@ class _ToolReturnWithRawContentResult(_RecordsContentFiles):
 
 
 @dataclass
-class _ToolReturnWithRawContent(_RecordsContentFiles):
+class _ToolReturnWithRawContent(_RecordsContentFiles, _CarriesSideEffects):
     # Emitted only for a `ToolReturn` whose `content` holds an item that isn't `UserContent`. Loading
     # `ToolReturn.content` validates each item as `UserContent`, which would turn a dict shaped like a file
     # part into that part; this keeps such items as the tool returned them, so the run sees the same
@@ -622,6 +714,25 @@ async def record_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
     return replace(result, side_effects=effects) if effects else result
 
 
+async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[CallToolResult]) -> CallToolResult:
+    """Run a tool call in its child workflow, carrying what it adds to `ctx.usage` in its recorded result."""
+    # A custom run context may not carry `usage` across the boundary, and reading it would then raise.
+    usage: RunUsage | None = ctx.__dict__.get('usage')
+    if usage is None:
+        return await coro
+    usage_before = copy.copy(usage)
+    result = await coro
+    usage_delta = usage - usage_before
+    if usage_delta.has_values() or usage_delta.unmeasured_requests:
+        return replace(result, usage_delta=usage_delta)
+    return result
+
+
+def tool_call_usage_delta(result: CallToolResult) -> RunUsage | None:
+    """What a tool call's child workflow added to its usage, or `None` for a result that carries none."""
+    return result.usage_delta if isinstance(result, _CarriesUsage) else None
+
+
 def tool_call_side_effects(result: CallToolResult) -> UnitSideEffects | None:
     """What a tool call's recorded result carries, or `None` for a raw result an engine recorded before results were wrapped."""
     return result.side_effects if isinstance(result, _CarriesSideEffects) else None
@@ -715,59 +826,6 @@ async def revalidate_function_call(
     return ToolsetCallToolParams(params.name, tool_args=args, ctx=params.ctx, tool=tool)
 
 
-def revalidate_function_args(
-    toolset: FunctionToolset[Any], tool: ToolsetTool[Any], tool_args: dict[str, Any], *, context: Any = None
-) -> dict[str, Any]:
-    """Validate a function tool's already-validated arguments again after they crossed a durable boundary as JSON."""
-    if (function_schema := _validating_function_schema(toolset, tool)) is not None:
-        return function_schema.revalidate(tool_args, context=context)
-    return tool.args_validator.validate_python(tool_args, context=context)
-
-
-def dump_json_function_args(
-    toolset: FunctionToolset[Any],
-    tool: ToolsetTool[Any],
-    tool_args: dict[str, Any],
-    *,
-    by_alias: bool | None,
-    round_trip: bool = False,
-) -> dict[str, Any]:
-    """Prepare a function tool's validated arguments to cross a durable boundary as JSON.
-
-    A validated `Json` value is the parsed value, which the tool's schema rejects when
-    `revalidate_function_args` validates it again. So each argument whose parameter takes a `Json`
-    value is dumped by that parameter's schema in JSON mode, with those values as JSON strings again.
-
-    A `SecretStr`, `SecretBytes` or `Secret[T]` dumps in JSON mode as `'**********'`, which the tool
-    would get as the secret. So each argument whose parameter takes one is dumped by its schema in
-    JSON mode, with each secret replaced by its value: the secret is sent to the durable unit and
-    lands in the engine's history, as the model response that requested the call already does,
-    including a secret a hook added or a validator built, which that response doesn't hold.
-
-    Pass the `by_alias` and `round_trip` the engine dumps the arguments with, so the rest of the
-    argument dumps as it did. Every other argument is returned as it is, so what the engine journals
-    for it doesn't change.
-    """
-    function_schema = _validating_function_schema(toolset, tool)
-    return (
-        tool_args
-        if function_schema is None
-        else function_schema.dump_json_parameters(tool_args, by_alias=by_alias, round_trip=round_trip)
-    )
-
-
-def _validating_function_schema(toolset: FunctionToolset[Any], tool: ToolsetTool[Any]) -> FunctionSchema | None:
-    """The function schema whose validator produced `tool`'s arguments, if `tool` is one of `toolset`'s functions."""
-    if (
-        isinstance(tool, FunctionToolsetTool)
-        and (source := toolset.tools.get(tool.original_name or tool.tool_def.name)) is not None
-        # Only the source's own validator produced arguments in the shape `revalidate` expects.
-        and tool.args_validator is source.function_schema.validator
-    ):
-        return source.function_schema
-    return None
-
-
 @dataclass
 class DispatchSnapshots:
     """The dispatch-time snapshots a reconstructed durable run context carries outside `RunContext`'s fields.
@@ -778,13 +836,15 @@ class DispatchSnapshots:
     `__dataclass_fields__` alone, so those contexts add these fields to that set whenever the
     payload carried them. Otherwise each copy made inside a durable unit, such as a tool's
     `prepare` context, would lose them. The fields are `repr=False` because `RunContext.__repr__`
-    walks the same instance fields: without it, every reconstructed context would print all four snapshots.
+    walks the same instance fields: without it, every reconstructed context would print all the snapshots.
     """
 
     available_tool_names: set[str] = field(repr=False)
     active_capability_ids: set[str] = field(repr=False)
     _deferred_capability_ids: set[str] = field(repr=False)
     _tool_names_by_kind: dict[str, str] = field(repr=False)
+    _model_call_args: dict[str, Any] = field(repr=False)
+    _tool_capability_id: str | None = field(repr=False)
 
 
 class CompactionRequestGuard(CompactionRequests):
@@ -1203,12 +1263,13 @@ class DurableDynamicToolset(DurableToolsetBase[AgentDepsT]):
         return with_tool_name_path(unit_ctx, self._run_tool_name_path)
 
     def _tool_for_info(self, name: str, info: DynamicToolInfo) -> ToolsetTool[AgentDepsT]:
-        tool = ToolsetTool[AgentDepsT](
+        tool = DiscoveredDynamicTool[AgentDepsT](
             toolset=self,
             tool_def=info.tool_def,
             max_retries=info.max_retries,
             # Only parse here; the real tool validates again inside the durable unit.
             args_validator=TOOL_SCHEMA_VALIDATOR,
+            discovered_fingerprint=tool_def_fingerprint(info.tool_def),
         )
         if not info.has_args_validator:
             return tool
@@ -1217,7 +1278,12 @@ class DurableDynamicToolset(DurableToolsetBase[AgentDepsT]):
 
             async def args_validator_func(ctx: RunContext[AgentDepsT], **args: Any) -> None:
                 await validate_dynamic_tool_args(
-                    self.wrapped, name, args, self._ctx_for_unit(ctx), tool_def=tool.tool_def
+                    self.wrapped,
+                    name,
+                    args,
+                    self._ctx_for_unit(ctx),
+                    tool_def=tool.tool_def,
+                    discovered_fingerprint=tool.discovered_fingerprint,
                 )
 
             return replace(tool, args_validator_func=args_validator_func)
@@ -1249,7 +1315,12 @@ class DurableDynamicToolset(DurableToolsetBase[AgentDepsT]):
             # explicitly inline call resolves one in flow code — reusing the run's resolved
             # toolset when there is one, like the durable units do.
             return await call_dynamic_tool(
-                self.wrapped, name, tool_args, self._ctx_for_unit(ctx), tool_def=tool.tool_def
+                self.wrapped,
+                name,
+                tool_args,
+                self._ctx_for_unit(ctx),
+                tool_def=tool.tool_def,
+                discovered_fingerprint=discovered_fingerprint_of(tool),
             )
         return await self._call_tool_operation(name, tool_args, ctx=self._ctx_for_unit(ctx), tool=tool, config=config)
 

@@ -13,8 +13,8 @@ home folder, or the filesystem root, it holds for the session only, so Pax asks 
 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
 reach the model as the repository's, not in the instructions. TODO(#11839): disk sub-agents don't read it yet, so an
-untrusted folder's agents still load as before. TODO: a `/sandbox` conversation's workspace comes from the sandbox
-plugin, which doesn't take this decision yet.
+untrusted folder's agents still load as before. A `/workspace` conversation's workspace takes the same decision, never
+higher than any earlier run of that conversation had, so the copy of the folder is never more trusted than the folder it came from.
 """
 
 import contextlib
@@ -22,24 +22,142 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self
+from typing import Self, TypeVar
 
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai_pax.config import TrustLevel
-from pydantic_ai_pax.config.project_settings import PROJECT_FILE, repository_directories
+from pydantic_ai_pax.config.project_settings import PROJECT_FILES, repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PAX_MCP_FILES
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 _INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
 """What `repo_context` loads from each folder: the first of these it finds there."""
 _SKILL_FOLDERS = (Path('.agents') / 'skills', Path('.claude') / 'skills')
 _AGENT_FOLDERS = (Path('.agents') / 'agents', Path('.claude') / 'agents', Path('.codex') / 'agents')
-_APPROVED_SEPARATELY = (
-    (PROJECT_FILE, '/project approve, /plugins enable', PROJECT_FILE.as_posix()),
-    (Path('.clai') / 'mcp_servers.json', '/mcp trust', 'MCP servers'),
-    (Path('.mcp.json'), '/mcp trust', 'MCP servers'),
+_APPROVED_SEPARATELY: tuple[tuple[tuple[Path, ...], str, str | None], ...] = (
+    (PROJECT_FILES, '/project approve, /plugins enable', None),
+    (PAX_MCP_FILES, '/mcp trust', 'MCP servers'),
+    ((CLAUDE_MCP_FILE,), '/mcp trust', 'MCP servers'),
 )
-"""Repository files that wait for their own approval, trusted or not: `(path, command, prompt label)`."""
+"""Repository files that wait for their own approval, trusted or not: `(candidates, command, prompt label)`.
+
+When `prompt label` is `None`, the matched candidate's POSIX path is shown.
+"""
+_PROJECT_FILE_LABELS = frozenset(path.as_posix() for path in PROJECT_FILES)
+
+DepsT = TypeVar('DepsT')
+
+
+def folder_pax_picked(session_folder: Path, *, agent_folder: Path | None) -> Path:
+    """The folder a `LocalWorkspace` must have for Pax to have picked it: where `--agent` was imported, else the session's.
+
+    `LocalWorkspace('.')` pins its root when the agent is imported, before `--resume` moves Pax to
+    another folder, so the session's folder is the wrong one to compare it with. `agent_folder` is where the launch
+    imported the agent, `None` for the stock agent or a launcher that passes its own to `chat`.
+    """
+    return session_folder if agent_folder is None else agent_folder
+
+
+def registered_capabilities(capabilities: Sequence[AgentCapability[DepsT]]) -> list[AbstractCapability[DepsT]]:
+    """What a run with `capabilities` keeps: the leaves `apply` visits, in order; capability functions add none.
+
+    A leaf whose `id` a later one shares is dropped, as core keeps the last in its place.
+    """
+    registered: list[AbstractCapability[DepsT]] = []
+    for capability in capabilities:
+        if isinstance(capability, AbstractCapability):
+            capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
+    last = {leaf.id: index for index, leaf in enumerate(registered) if leaf.id is not None}
+    return [leaf for index, leaf in enumerate(registered) if leaf.id is None or last[leaf.id] == index]
+
+
+def registered_local_workspaces(
+    capabilities: Sequence[AgentCapability[DepsT]],
+) -> list[tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]]:
+    """Each `LocalWorkspace` a run with `capabilities` keeps, with what is registered for it: itself or a wrapper.
+
+    Read through plain wrappers: the last one per `id`, as in core.
+    """
+    found: dict[object, tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]] = {}
+    for outer in registered_capabilities(capabilities):
+        inner = outer
+        while isinstance(inner, WrapperCapability):
+            inner = inner.wrapped
+        if isinstance(inner, LocalWorkspace) and not inner.defer_loading:
+            # Keyed by the registered capability's `id`, which a wrapper may set apart from its workspace's.
+            found[id(outer) if outer.id is None else outer.id] = (outer, inner)
+    return list(found.values())
+
+
+def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
+    return [workspace for _, workspace in registered_local_workspaces(capabilities)]
+
+
+def local_workspace_roots(capabilities: Sequence[AgentCapability[DepsT]]) -> set[str]:
+    """The `working_dir` of each `LocalWorkspace` a run with `capabilities` keeps."""
+    return {str(workspace.working_dir) for workspace in _local_workspaces(capabilities)}
+
+
+def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bool:
+    """Whether `workspace`, at the default `'operator'` authority, works in the launch directory."""
+    return workspace.authority == 'operator' and works_in(workspace, launch_directory)
+
+
+def works_in(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bool:
+    """Whether `workspace`'s root is the launch directory, or reached through a link into it.
+
+    A root through a link into the checkout is looked at where it leads now, so retargeting the link to a folder in
+    the checkout doesn't skip the question, nor does a link in the checkout that leads out of it. Links wholly
+    outside it, such as a symlinked ancestor of the checkout, don't count. A root named directly, other than the
+    launch directory, is the agent code's choice.
+    """
+    root = Path(os.path.normpath(workspace.working_dir))
+    if root == launch_directory:
+        return True
+    launch, target = launch_directory.resolve(), root.resolve()
+    if target == launch:
+        return True
+    return target.is_relative_to(launch) and any(
+        folder.is_symlink()
+        and (folder.resolve().is_relative_to(launch) or folder.parent.resolve().is_relative_to(launch))
+        for folder in (root, *root.parents)
+    )
+
+
+def needs_folder_trust(
+    capabilities: Sequence[AgentCapability[DepsT]], launch_directory: Path, *, workspaceless: bool = False
+) -> bool:
+    """Whether a run with these agent `capabilities` gets the "Trust this folder?" question for `launch_directory`.
+
+    Authority follows whoever chose the path. Pax asks only when it picked the folder: a `LocalWorkspace` whose
+    root is the launch directory (`'.'`, or a link into it) and that leaves its `authority` at `'operator'`, or no
+    `LocalWorkspace` at all, as with the stock agent (today's question, also when another capability supplies the
+    workspace), unless the run has no workspace at all (`workspaceless`: an `--agent` agent with none, which Pax adds
+    none to). A `LocalWorkspace` with any other root, or one whose `authority` is lower than `'operator'`, is the agent
+    code's choice, so it keeps the authority it declares, with no question and no banner. For V1, a root other than
+    the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be told from the
+    default. With several `LocalWorkspace`s Pax asks if any of them needs it.
+    """
+    local = _local_workspaces(capabilities)
+    if not local:
+        return not workspaceless
+    return any(_is_pax_pick(workspace, launch_directory) for workspace in local)
+
+
+def trust_folder(
+    capabilities: Sequence[AgentCapability[DepsT]], session_folder: Path, *, agent_folder: Path | None
+) -> Path:
+    """The folder the trust decision is about: the one Pax picked for the agent's workspace, else the session's.
+
+    `LocalWorkspace('.')` stays where `--agent` was imported when `--resume` moves the session, so the
+    question is about the folder it works in.
+    """
+    picked = folder_pax_picked(session_folder, agent_folder=agent_folder)
+    if any(_is_pax_pick(workspace, picked) for workspace in _local_workspaces(capabilities)):
+        return picked
+    return session_folder
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -312,10 +430,9 @@ def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str,
         found_agents = _folders(folder, _AGENT_FOLDERS, start)
         trusted += [*skills, *found_agents]
         agents += found_agents
-        for sub, how, label in _APPROVED_SEPARATELY:
-            if os.path.isfile(folder / sub):
-                approved.append((_label(folder / sub, start), how))
-                prompt_separate.append(label)
+        for entry, prompt_label in _approved_in_folder(folder, start):
+            approved.append(entry)
+            prompt_separate.append(prompt_label)
     return (
         RepositoryFiles(trusted=tuple(trusted), approved_separately=tuple(approved), agent_folders=bool(agents)),
         tuple(dict.fromkeys(prompt_found)),
@@ -329,6 +446,15 @@ def repository_files(directory: Path) -> RepositoryFiles:
     Only names are checked, never contents.
     """
     return _scan_repository_files(directory)[0]
+
+
+def _approved_in_folder(folder: Path, start: Path) -> list[tuple[tuple[str, str], str]]:
+    found: list[tuple[tuple[str, str], str]] = []
+    for candidates, how, label in _APPROVED_SEPARATELY:
+        match = next((sub for sub in candidates if os.path.isfile(folder / sub)), None)
+        if match is not None:
+            found.append(((_label(folder / match, start), how), match.as_posix() if label is None else label))
+    return found
 
 
 def _folders(folder: Path, names: tuple[Path, ...], start: Path) -> list[str]:
@@ -358,7 +484,7 @@ def prompt_detail(trust: WorkspaceTrust, directory: Path) -> str:
     _, found, separately = _scan_repository_files(directory)
     parts = [f'No keeps its {_join_list(found)} untrusted' if found else 'No keeps this folder untrusted']
     if separately:
-        verb = 'needs' if separately == (PROJECT_FILE.as_posix(),) else 'need'
+        verb = 'needs' if len(separately) == 1 and separately[0] in _PROJECT_FILE_LABELS else 'need'
         parts.append(f'{_join_list(separately)} still {verb} approval')
     if not trust.scope.remembered:
         parts.append('asked again next session')

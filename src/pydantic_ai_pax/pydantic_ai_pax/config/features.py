@@ -2,8 +2,9 @@
 
 Every Pax on a machine shares one settings database, whatever code it runs: other worktrees,
 branches, and installs. A plugin setting whose valid values or meaning depend on code another
-build may lack is tagged with a feature name when it is saved (see `PLUGINS.md`). A build that
-does not list that name here ignores the setting and uses the default instead.
+build may lack is tagged with a feature name when it is saved (see "Settings that need a feature"
+in `docs/writing-plugins.md`). A build that does not list that name here ignores the setting and
+uses the default instead.
 
 Names are descriptive, stable, lowercase words joined by hyphens, such as
 `stock-bound-delegation`. Never reuse or rename one: other builds compare them as plain strings.
@@ -22,12 +23,18 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'coder-review-agent',
         'coder-require-verification',
         'coder-session-recall',
+        'coder-cache-notices',
+        'coder-report-stale-files',
         'logfire-variables-key',
         'compaction-background',
         'compaction-threshold-tokens',
+        'compaction-search-history',
+        'compaction-reset',
         'mcp-defer-loading',
         'aoe-titles',
+        'sandbox-bubblewrap',
         'repo-context-global-files',
+        'terminal-status-osc',
     }
 )
 """Feature names this build implements. Add a name in the change that adds the code behind it."""
@@ -35,7 +42,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
 CAPABILITY_REQUIREMENTS: dict[str, dict[str, frozenset[str]]] = {}
 """Requirement tags for capability classes declared as `module:Class`, keyed by that factory.
 
-A capability class has no `Plugin` subclass to call `host.settings(Model, requires=...)` from, so the
+A capability class has no `Plugin` subclass to declare `requires` on, so the
 build that ships a declaration for one lists its tagged settings here, for example
 `{'pydantic_ai_harness.coder:Coder': {'sub_agents': frozenset({'stock-bound-delegation'})}}`.
 """

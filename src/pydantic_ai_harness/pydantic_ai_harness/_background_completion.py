@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from pydantic_ai.messages import DataCapabilityPart, TextContent, ToolResultSource, UserContent
 from pydantic_ai_harness._provenance import tagged_text
@@ -41,11 +42,17 @@ class BackgroundToolResultPart(
 
 
 def make_background_result(
-    tool_name: str, tool_call_id: str, content: str | Sequence[UserContent], *, failed: bool = False
+    tool_name: str,
+    tool_call_id: str,
+    content: str | Sequence[UserContent],
+    *,
+    failed: bool = False,
+    metadata: dict[str, Any] | None = None,
 ) -> BackgroundToolResultPart:
-    """A background call's result, written by the tool."""
+    """A background call's result, written by the tool, with its `ToolReturn.metadata`, which isn't sent to the model."""
     return BackgroundToolResultPart(
         content=content,
+        metadata=metadata,
         source=ToolResultSource(tool_name=tool_name, tool_call_id=tool_call_id),
         tool_name=tool_name,
         tool_call_id=tool_call_id,

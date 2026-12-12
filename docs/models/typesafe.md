@@ -123,7 +123,7 @@ Jev answers the questions in one request in parallel, so asking several costs li
 What one request can carry is limited, and `TypeSafeModel` keeps to the first two before a request is sent:
 
 - **255 options in one pick-one question.** A pick-one field counts its own options, and the [route question](decision.md#routes-which-thing-to-do) counts every tool plus every output type, so 255 tools is already one too many once the output type is counted beside them. A 256th option is a 400 from the API, so a question over it is refused with a [`UserError`][pydantic_ai.exceptions.UserError] instead.
-- **10 levels in one rubric.** An 11th is a 400 from the API, so eleven or more whole numbers from 0 are not a rubric, and are [asked as a pick-one](decision.md#what-each-field-type-does) instead.
+- **10 levels in one rubric.** An 11th is a 400 from the API, so a [rubric](decision.md#what-each-field-type-does) of eleven or more levels is a `UserError` before any request is sent.
 - **32k tokens** for the state plus the longest question on `jev-1.13`, and 64k for the state and every question together. The state is counted once per request, so the 32k is the limit a long conversation reaches; the 64k only binds when the questions themselves are very large. Past it the request fails with a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] (`max_tokens_exceeded`), which a `FallbackModel` hands to the model behind Jev like any API error. See [keeping a conversation under the limit](#compaction).
 
 ### Keeping a conversation under the limit {#compaction}

@@ -32,7 +32,7 @@ history (after the latest compaction boundary). History stays append-only: earli
 a later one for the same memory supersedes them, and a
 change made during a run (including `write_memory`) reaches the model with the next user prompt,
 not after tool results (the exception: re-enqueuing the run's own snapshot when compaction drops
-it mid tool loop). It is only added before the model's first response in a run, so a deferred `Memory`
+it mid tool loop; harness strategies keep it as pinned content, provider-native compaction drops it). It is only added before the model's first response in a run, so a deferred `Memory`
 loaded mid-run waits for the next prompt. Snapshots are `MemorySnapshotPart`s (a `DataCapabilityPart` from
 `pydantic_ai_harness.memory`, `<memory>` frame, `scope_hash` and `memory_id` fields); find them by type. List
 compaction before `Memory`.
@@ -89,6 +89,10 @@ Gotchas:
   on the host while the agent works in a sandbox, pass
   `FileMemoryStore('.', workspace=LocalWorkspaceBackend('/var/lib/app/memory'))` (a backend, not the
   `LocalWorkspace` capability). With a read-only run workspace, write/delete tools are hidden.
+- Put a rule that changes between runs of a conversation in its own `@agent.instructions` function, not in
+  `instructions=`, so its current version comes after `Memory`'s guidance; ahead of it, some models keep
+  following the earlier version. Give it `on_change='append'`, the recommended mode for operator state that
+  changes partway through a conversation.
 - Writes use optimistic compare-and-swap plus an idempotency id derived from run and tool call;
   a stale write returns a conflict to the model instead of overwriting. Custom stores must
   implement `MemoryStore` mutations atomically.
@@ -214,6 +218,7 @@ on the same store instance via `SnapshotHistorySource`.
 
 ```python
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 
 from pydantic_ai_harness import (
     ConversationSearch,
@@ -229,14 +234,23 @@ agent = Agent(
     capabilities=[
         StepPersistence(store=store),
         ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-        SlidingWindowCompaction(max_messages=80, keep_messages=40),
+        CompactionThreshold(fraction=0.8),
+        SlidingWindowCompaction(keep_messages=40),
     ],
 )
 ```
 
-Key parameters: `source` (required; a `HistorySource`), `scope` (`'conversation'` or `'all'`),
+Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'` or `'all'`),
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
 `tool_id='conversation-search'`, `max_scanned_messages=2000` (keyword-only).
+
+To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
+`search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
+own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
+(FTS5, same database file); it raises `UserError` for a store subclass, `connection=`, an external
+`media_store`, or SQLite without FTS5. A source you write must enforce `conversation_id` and `run_id` itself, and
+a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
+scanning, ranking and tokenizing apply to a `HistorySource`.
 
 Gotchas:
 - Always set `scope` explicitly. Unset resolves to `'conversation'` and emits a
@@ -256,8 +270,11 @@ Gotchas:
   retained (`max_snapshots_per_run` can prune them). The corpus is rebuilt on every call, so cost
   grows with in-scope history.
 - One search scores only the newest `max_scanned_messages` in-scope messages and says so in its
-  result when it skipped older ones; a `run_id` search reaches an older run. Queries over 1,000
-  characters or 32 unique terms raise `ModelRetry`.
+  result when it skipped older ones; a `run_id` search reaches an older run. It also raises one
+  `UserWarning` per `ConversationSearch` when the scan limit cuts the corpus, naming the limit.
+  That warning means a long session is losing search coverage: use `SqliteIndexedHistorySource`,
+  which ranks its own index and has no scan limit. Queries over 1,000 characters or 32 unique
+  terms raise `ModelRetry`.
 - History a run inherits through `message_history` is indexed under the run that first
   persisted it; a request a later run adds an instruction change to is indexed again with that
   change, so its other parts can match twice. Excerpts are clipped to 500 characters; when the matched term lies past the cutoff,

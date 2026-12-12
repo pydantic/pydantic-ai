@@ -229,6 +229,11 @@ boxd = "2026-11-23T10:00:00Z"
 # semver 3.1.3 fixes GHSA-3qgw-g8j9-rcg4. This cutoff admits it and leaves out 3.2.0.
 # TODO(dsfaccini): Remove after 2026-12-03 10:00 UTC, then run `uv lock`.
 semver = "2026-11-26T10:00:00Z"
+# google-genai 3.7.0 adds `Client.is_default_api_version`, which sends a client the caller built without an API version
+# to `v1beta`. This cutoff admits it and leaves out 3.8.0.
+# TODO(dsfaccini): Remove after 2026-12-10 00:00 UTC, then run `uv lock` and
+# `uv lock --script .github/scripts/pydantic-ai-runner`.
+google-genai = "2026-12-03T00:00:00Z"
 
 [dependency-groups]
 dev = [
@@ -251,7 +256,7 @@ dev = [
     "pytest-examples>=0.0.18",
     "pytest-mock>=3.14.0",
     "pytest-pretty>=1.3.0",
-    "boto3-stubs[bedrock-runtime]>=1.42.63",
+    "boto3-stubs[bedrock-agentcore,bedrock-runtime]>=1.42.63",
     "pytest-xdist>=3.6.1",
     "pytest-split>=0.11.0",
     # Needed for PyCharm users
@@ -356,7 +361,9 @@ include = [
     "scripts/check_test_waits.py",
     "scripts/test_check_test_waits.py",
     "scripts/durable_exec_contract.py",
+    "scripts/durable_exec_support.py",
     "scripts/update_openrouter_input_modalities.py",
+    "scripts/generate_spec_providers.py",
     ".github/scripts/ci_duration.py",
     ".github/scripts/check_api_compatibility.py",
     ".github/scripts/test_ci_duration.py",
@@ -376,6 +383,8 @@ include = [
     ".github/scripts/test_triage_telemetry.py",
     ".github/scripts/feature_digest.py",
     ".github/scripts/test_feature_digest.py",
+    ".github/scripts/run_triage_chain.py",
+    ".github/scripts/test_triage_chain.py",
     ".github/scripts/agentic_workflow_guard.py",
     ".github/scripts/test_agentic_workflow_guard.py",
     ".github/scripts/weekly_ce_audit.py",
@@ -384,13 +393,14 @@ include = [
     ".github/scripts/test_agent_spend_report.py",
     ".github/scripts/test_docs_navigation_workflow.py",
     ".github/scripts/test_protect_github_dir.py",
+    ".github/scripts/test_pr_readiness.py",
     ".github/scripts/test_pr_guard.py",
     ".github/scripts/test_lint_exemptions.py",
     ".github/scripts/test_ci_content_classifier.py",
     ".github/scripts/test_ci_matrix.py",
     ".github/scripts/test_harness_integration_paths.py",
     ".github/scripts/test_gh_aw_engine_pin_bump.py",
-    ".github/scripts/test_clai2_web_bundle.py",
+    ".github/scripts/test_pax_web_bundle.py",
     ".github/scripts/douwebot_usage_limit.py",
     ".github/scripts/test_douwebot_usage_limit.py",
     ".github/scripts/douwebot_opencode_run.py",
@@ -488,6 +498,7 @@ quote-style = "single"
 ".github/scripts/ci_duration.py" = ["D"]
 ".github/scripts/shard_durations.py" = ["D"]
 ".github/scripts/test_shard_durations.py" = ["D"]
+".github/scripts/test_pyright_trend.py" = ["D"]
 ".github/scripts/check_api_compatibility.py" = ["D"]
 ".github/scripts/test_ci_duration.py" = ["D"]
 ".github/scripts/test_check_api_compatibility.py" = ["D"]
@@ -501,16 +512,18 @@ quote-style = "single"
 ".github/scripts/test_agent_spend_report.py" = ["D"]
 ".github/scripts/test_docs_navigation_workflow.py" = ["D"]
 ".github/scripts/test_protect_github_dir.py" = ["D"]
+".github/scripts/test_pr_readiness.py" = ["D"]
 ".github/scripts/test_pr_guard.py" = ["D"]
 ".github/scripts/test_lint_exemptions.py" = ["D"]
 ".github/scripts/test_ci_content_classifier.py" = ["D"]
 ".github/scripts/test_ci_matrix.py" = ["D"]
 ".github/scripts/test_gh_aw_engine_pin_bump.py" = ["D"]
 ".github/scripts/test_latest_versions_canary_report.py" = ["D"]
-".github/scripts/test_clai2_web_bundle.py" = ["D"]
+".github/scripts/test_pax_web_bundle.py" = ["D"]
 ".github/scripts/test_douwebot_usage_limit.py" = ["D"]
 ".github/scripts/test_douwebot_opencode_run.py" = ["D"]
 ".github/scripts/test_douwebot_opencode_result.py" = ["D"]
+".github/scripts/test_triage_chain.py" = ["D"]
 "scripts/test_typecheck_changed.py" = ["D"]
 "scripts/test_check_complexity.py" = ["D"]
 "scripts/test_check_test_waits.py" = ["D"]
@@ -565,6 +578,7 @@ include = [
     "scripts/test_check_test_waits.py",
     "scripts/durable_exec_contract.py",
     "scripts/update_openrouter_input_modalities.py",
+    "scripts/generate_spec_providers.py",
 ]
 # Pyright always skips paths under a dot directory, even ones named here or on its command line, so
 # `.github/scripts` is its own project: `.github/scripts/pyrightconfig.json` extends this one, and
@@ -574,12 +588,15 @@ venv = ".venv"
 # see https://github.com/microsoft/pyright/issues/7771 - we don't want to error on decorated functions in tests
 # which are not otherwise used
 executionEnvironments = [
-    # These two import `scripts/durable_exec_contract.py` by name. Pyright applies the first entry whose
+    # These three import `scripts/durable_exec_contract.py` by name. Pyright applies the first entry whose
     # root contains a file, so they precede `tests`.
     { root = "tests/durable_exec/test_durable_exec_contract_manifest.py", extraPaths = ["scripts", "examples"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     { root = "tests/durable_exec/test_durable_exec_contract_touched.py", extraPaths = ["scripts", "examples"], reportUnusedFunction = false, reportPrivateImportUsage = false },
+    { root = "tests/durable_exec/test_durable_tool_result_decoding.py", extraPaths = ["scripts", "examples"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     # Imports `scripts/update_openrouter_input_modalities.py` by name.
     { root = "tests/models/openrouter/test_update_input_modalities.py", extraPaths = ["scripts"], reportUnusedFunction = false, reportPrivateImportUsage = false },
+    # Imports `scripts/generate_spec_providers.py` by name.
+    { root = "tests/test_spec_providers.py", extraPaths = ["scripts"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     { root = "tests", extraPaths = ["examples"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     # `scripts/typecheck_changed.py` reads `tomllib`, which is 3.11+. These two are
     # developer tooling rather than shipped code, and the script falls back to the full
@@ -616,6 +633,7 @@ markers = [
     "sprites_live: runs against a real Sprites control plane; needs credentials",
     "daytona_live: runs against a real Daytona control plane; needs credentials",
     "boxd_live: runs against a real boxd control plane; needs credentials",
+    "bedrock_agentcore_live: runs against a real AgentCore Code Interpreter session; needs AWS credentials",
     "opensandbox_live: runs against a real OpenSandbox server; needs one running",
     "smol_live: boots real smolvm VMs; needs a host that can run them",
     "boxlite_live: boots real BoxLite VMs; needs a host that can run them",
@@ -695,6 +713,7 @@ include = [
     "pydantic_evals/**/*.py",
     "pydantic_graph/**/*.py",
     "src/pydantic_ai_harness/pydantic_ai_harness/**/*.py",
+    "src/pydantic_ai_pax/pydantic_ai_pax/**/*.py",
     "tests/**/*.py",
     "scripts/durable_exec_contract.py",
 ]
@@ -702,6 +721,7 @@ omit = [
     "tests/example_modules/*.py",
     "pydantic_ai_slim/pydantic_ai/common_tools/exa.py",  # exa-py integration with external API calls
     "tests/models/xai_proto_cassettes.py", # dev-only helpers for recording/replaying xAI gRPC protobuf cassettes
+    "tests/harness/record_durable_histories.py",  # records the durable history corpus once per release, on a dev server; the tests only replay it
     "tests/_inline_snapshot.py",  # test utility wrapper; branches depend on CLI flags
     "tests/mcp_server.py",  # MCP test server; mostly run over stdio, where coverage doesn't follow, and each test calls only some of its tools
     "tests/mcp_task_server.py",  # MCP task test server; its tools run only over stdio, where coverage doesn't follow
@@ -709,6 +729,8 @@ omit = [
     "tests/providers/test_gateway_catalog.py",  # live gateway catalog smoke test; execution depends on opt-in flag and credentials
     "tests/harness/**/*_live.py",  # live sandbox tiers; run only with provider credentials
     "tests/ui_roundtrip/*.py",  # need Node and the JS UI clients; run only in `ui-roundtrip.yml`
+    "tests/harness/playwright/test_playwright_chromium.py",  # needs an installed Chromium, which the test jobs lack
+    "src/pydantic_ai_pax/pydantic_ai_pax/runtime/reloading.py",  # runs only in `tests/pax/test_reload.py`'s subprocesses, on a copy of the package
 ]
 branch = true
 # Disable include-ignored warnings as --source is enabled automatically causing a self conflict as per:
@@ -763,6 +785,10 @@ ignore_no_config = true
 
 [tool.inline-snapshot]
 format-command = "ruff format --stdin-filename {filename}"
+# The session report searches these directories for `external()` calls while no
+# `.inline-snapshot/files_using_external.txt` lists them. Nothing here uses `external()`, so the list is never written
+# and every local run would parse the tests again. Remove this key in the change that first calls `external()`.
+test-dir = []
 
 [tool.inline-snapshot.shortcuts]
 snap-fix = ["create", "fix"]
@@ -770,7 +796,7 @@ snap = ["create"]
 
 [tool.codespell]
 # Ref: https://github.com/codespell-project/codespell#using-a-config-file
-skip = '.git*,*.svg,*.lock,*.css,*.yaml,tests/harness/absurd/fixtures/absurd.sql'
+skip = '.git*,*.svg,*.lock,*.css,*.yaml,tests/harness/absurd/fixtures/absurd.sql,tests/harness/durable_histories'
 check-hidden = true
 # Ignore "formatting" like **L**anguage
 ignore-regex = '\*\*[A-Z]\*\*[a-z]+\b'

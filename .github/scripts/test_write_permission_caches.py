@@ -48,7 +48,7 @@ def test_jobs_with_write_permissions_call_only_local_workflows():
 def test_jobs_with_write_permissions_are_found():
     jobs = {job_id for job_id, _ in _jobs_with_write_permissions()}
     assert {
-        ('at-claude.yml', 'at-claude'),  # `contents: write`
+        ('at-claude.yml', 'at-claude'),  # `id-token`, issues and pull requests
         ('benchmark.yml', 'benchmarks'),  # `id-token: write`
         ('pr-guard.yml', 'guard'),  # issues and pull requests
         ('pydantic-ai-weekly-ce-audit.lock.yml', 'safe_outputs'),
@@ -89,7 +89,7 @@ def test_has_write(permissions: dict[str, str] | str | None, has_write: bool):
         pytest.param(Step(uses='actions/cache@sha'), id='cache'),
         pytest.param(Step(uses='actions/cache/restore@sha'), id='cache restore'),
         pytest.param(Step(uses='CodSpeedHQ/action@sha'), id='instruments default'),
-        pytest.param(Step(uses='./.github/actions/build-clai2-web-ui'), id='local action default'),
+        pytest.param(Step(uses='./.github/actions/build-pax-web-ui'), id='local action default'),
         pytest.param(Step(uses='./.github/actions/setup-douwebot-tools'), id='local action with a cache step'),
         pytest.param(
             Step.model_validate({'uses': './.github/actions/setup-uv', 'with': {'enable-cache': 'false'}}),

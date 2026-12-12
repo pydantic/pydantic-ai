@@ -2,22 +2,35 @@
 
 A held call is put to the user as an `ask_user` question with three choices, so the terminal picker and
 the browser's question card both answer it; a typed answer denies the call with that reason. Whichever
-plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` whose handler is
-harness `approval_ask`. A call no handler answered, as in a session no one can be asked in, is denied by
+plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` that asks it through
+harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
-`full` by `KeepDelegatesChecked`.
+`full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings always asks: see `protected_paths`.
 """
 
+import copy
 import difflib
+import glob
+import inspect
 import unicodedata
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Awaitable, Callable, Generator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, WrapperCapability
-from pydantic_ai.exceptions import SkipToolExecution
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CapabilityOrdering,
+    DynamicCapability,
+    HandleDeferredToolCalls,
+    ValidatedToolArgs,
+    WrapperCapability,
+)
+from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, SkipToolExecution
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -29,25 +42,35 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
-from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
+from pydantic_ai_harness._capability_tree import capabilities_of_type
+from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import (
+    DEFAULT_ASK_COMMANDS,
     Approver,
     PermissionDecision,
     PermissionMode,
     PermissionRequest,
     Permissions,
-    approval_ask,
+    ask_permissions,
     permission_requests,
 )
+from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
+from pydantic_ai_pax.config.project_settings import PROJECT_FILES
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
+from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
-    'auto': 'Auto: file edits and commands run; commands that delete, push, install, or reach the network ask first.',
+    'auto': (
+        'Auto: file edits and commands run; commands that delete, push, install, or reach the network ask first, '
+        "changes to Pax's own settings always ask, and run_code gets the workspace read-only."
+    ),
     'read-only': 'Read only: every file write and command asks first.',
 }
 
@@ -56,6 +79,45 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
+PROTECTED = "This may change Pax's own settings, which only you can approve."
+"""The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
+
+_PROGRAMS = ('pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2', 'pydantic_ai_pax', 'pydantic_clai2')
+"""The names `pax` runs under: its commands, the deprecated ones, and their modules for `python -m`."""
+
+PROTECTED_COMMANDS = (
+    *(
+        f'{program} {change}'
+        for program in _PROGRAMS
+        for change in (
+            '--login',
+            'config set',
+            'config reset',
+            'plugins add',
+            'plugins enable',
+            'plugins disable',
+            'plugins remove',
+        )
+    ),
+    # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
+    'git config',
+    # They set config, such as an alias that runs `git config`, from an argument or the environment.
+    'git --config-env',
+    'GIT_CONFIG_COUNT',
+    # With `--template`, it copies hooks into an existing repository's `.git/hooks` without naming it.
+    'git init',
+    # They change where a later push goes, in `.git/config`, without naming it.
+    'git remote add',
+    'git remote set-url',
+    # It writes where the patch says, `.git/hooks/` included.
+    'git apply --unsafe-paths',
+)
+"""The `pax` subcommands that change its settings, and the `git` commands that change hooks or remotes without naming
+`.git/config`, which ask outside `full` like a write to them."""
+TOOL_UNANSWERED = (
+    'No one could be asked to approve it here; it runs without asking under /permissions full with plan mode off.'
+)
+PLAN_UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
 
@@ -71,15 +133,64 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
     return f'Permissions: {MODES[context.settings.permissions]}\n{choices}'
 
 
+ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
+"""The harness's `'auto'` asks, plus the Chromium installer the `browser` plugin suggests."""
+
+
+def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
+    """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
+
+    The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
+    name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
+    project's `.pax/` and `.clai/` folders, the user's Git config files, and every repository's `.git/hooks/` and
+    Git config files, including a submodule's, each as written and resolved.
+    """
+    # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
+    folder = config_dir()
+    directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
+    if store is not None:
+        directories.append(store.plugins_dir)
+    # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
+    directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
+    patterns = [form for directory in directories for form in _spellings(directory)]
+    if store is not None:
+        # The database's `-wal`, `-shm`, and `-journal` files too.
+        patterns += [f'{form}*' for form in _spellings(store.path)]
+    patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
+    # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
+    # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
+    patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree']
+    # A submodule's Git directory, `.git/modules/<name>/`, has its own config and hooks, as does one nested in it
+    # and one a linked worktree keeps for itself, in `.git/worktrees/<name>/modules/<name>/`.
+    patterns += [
+        f'.git/{base}modules/*/{leaf}'
+        for base in ('', 'worktrees/*/')
+        for leaf in ('config', 'config.worktree', 'hooks')
+    ]
+    return tuple(dict.fromkeys(patterns))
+
+
+def _spellings(path: Path) -> list[str]:
+    """`path` as written and with its links resolved, escaped for a glob."""
+    return list(dict.fromkeys(glob.escape(str(form)) for form in (path.absolute(), path.resolve())))
+
+
 def session_permissions(
-    mode: Callable[[], PermissionMode],
+    mode: Callable[[], PermissionMode], *, store: SettingsStore | None = None
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reading `mode` on each call, and its two backstops.
 
-    The runtime keeps them for the session, so approvals remembered for its conversations end with it. It binds the
-    `DenyUnanswered` backstop only to runs no one can be asked in: see `unattended_only`.
+    Outside `full`, `Permissions` asks before every change to `protected_paths(store)` and every
+    `PROTECTED_COMMANDS` command. The runtime keeps them for the session, so approvals remembered for its
+    conversations end with it. It binds the `DenyUnanswered` backstop only to runs no one can be asked in: see
+    `unattended_only`.
     """
-    permissions = Permissions[AgentDepsT](lambda ctx: mode())
+    permissions = Permissions[AgentDepsT](
+        lambda ctx: mode(),
+        ask_commands=ASK_COMMANDS,
+        protected_paths=protected_paths(store),
+        protected_commands=PROTECTED_COMMANDS,
+    )
     return (
         permissions,
         DenyUnansweredInSession[AgentDepsT](),
@@ -101,6 +212,10 @@ class DenyUnansweredInSession(DenyUnanswered[AgentDepsT]):
         if results is not None:
             for held in permission_requests(requests):
                 results.approvals[held.call.tool_call_id] = ToolDenied(UNANSWERED)
+            for tool_call in _tool_call_requests(requests):
+                results.approvals[tool_call.call.tool_call_id] = ToolDenied(TOOL_UNANSWERED)
+            for plan in plan_approval_requests(requests):
+                results.approvals[plan.call.tool_call_id] = ToolDenied(PLAN_UNANSWERED)
         return results
 
 
@@ -142,9 +257,181 @@ class ApprovalHandler(HandleDeferredToolCalls[AgentDepsT]):
     """Answers the calls `Permissions` holds by asking someone; a session that binds one is attended."""
 
 
-def approval_handler(approve: Approver) -> ApprovalHandler[AgentDepsT]:
-    """Answer the calls `Permissions` holds with `approve`, leaving other deferred calls to later handlers."""
-    return ApprovalHandler[AgentDepsT](approval_ask(approve))
+TOOL_APPROVAL_WAIT = 'a tool approval'
+PLAN_APPROVAL_WAIT = 'a plan approval'
+
+
+@contextmanager
+def wait_for_approval(reason: str, /) -> Generator[None]:
+    """Report an approval user wait on the handled live session until the block exits."""
+    session = handled_session()
+    if session is None:
+        yield
+        return
+    finished = session.wait_for_user(reason)
+    try:
+        yield
+    finally:
+        finished()
+
+
+_TOOL_APPROVAL_KEY = 'pax_tool_approval'
+
+
+class _ToolApprovalMetadata(BaseModel):
+    reason: str
+
+
+class _ToolCallRequest(PermissionRequest):
+    """A Pax plugin tool call held via `require_tool_approval` and answered through `approval_handler`."""
+
+
+def require_tool_approval(reason: str) -> ApprovalRequired:
+    """Hold a non-shell/non-write tool call for Pax's approval handler. Internal to built-ins, not plugin API."""
+    return ApprovalRequired(metadata={_TOOL_APPROVAL_KEY: _ToolApprovalMetadata(reason=reason).model_dump()})
+
+
+def host_permission_mode(read_setting: Callable[[str], object]) -> str:
+    """Read `run.permissions` from a plugin host's `setting` callback, failing closed to `'read-only'` when absent."""
+    try:
+        return str(read_setting(SETTING))
+    except KeyError:
+        return 'read-only'
+
+
+@dataclass
+class ToolHoldGuard(AbstractCapability[AgentDepsT]):
+    """Hold a capability's tools for approval outside `full` or while planning, optionally checking availability when it loads.
+
+    A call uploading a file from outside the workspace is held in every mode.
+
+    Internal to built-ins (`cdp_browser`, `browser`, `macroscope`).
+    """
+
+    capability_id: str
+    permission_mode: Callable[[], str]
+    reason: str
+    """Why a held call needs approval, shown on the approval card."""
+    check_available: Callable[[], Awaitable[str | None]] | None = None
+    """Availability check run on capability load; `None` skips the check."""
+    outside_uploads: Callable[[ValidatedToolArgs], Awaitable[Sequence[str]]] | None = None
+    """The files a call uploads from outside the workspace, which are held for approval in every mode."""
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+    ) -> ValidatedToolArgs:
+        if tool_def.tool_kind == 'capability-load' and args.get('id') == self.capability_id:
+            if self.check_available is not None and (error := await self.check_available()) is not None:
+                raise ModelRetry(error)
+        elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
+            if self.outside_uploads is not None and (outside := await self.outside_uploads(args)):
+                raise require_tool_approval(
+                    'Uploads files from outside the workspace, which the page can send to any site it may reach: '
+                    + ', '.join(outside)
+                )
+            if self._holds(ctx):
+                raise require_tool_approval(self.reason)
+        return args
+
+    def _holds(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a tool asks first: while plan mode is on, or when any run `Permissions` mode isn't `full`.
+
+        The run's `Permissions` modes win over `permission_mode`, so a mode the session narrows for a turn (such as
+        read-only after plan mode is switched on mid-turn) applies here too.
+        """
+        bound = list(ctx.capabilities.values())
+        if any(guard.is_active(ctx) for guard in plan_mode_guards(bound)):
+            return True
+        modes = [capability.mode_for(ctx) for capability in capabilities_of_type(bound, Permissions)]
+        return any(mode != 'full' for mode in modes or [self.permission_mode()])
+
+
+def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:
+    """The action label for the web UI approval card: `'tool'` for built-in tool-call holds, else `request.action`.
+
+    Internal to built-ins, not part of the `pydantic_ai_pax.plugins` contract.
+    """
+    return 'tool' if isinstance(request, _ToolCallRequest) else request.action
+
+
+def _tool_call_requests(requests: DeferredToolRequests) -> list[_ToolCallRequest]:
+    found: list[_ToolCallRequest] = []
+    for call in requests.approvals:
+        meta = requests.metadata.get(call.tool_call_id)
+        if not isinstance(meta, dict) or _TOOL_APPROVAL_KEY not in meta:
+            continue
+        try:
+            parsed = _ToolApprovalMetadata.model_validate(meta[_TOOL_APPROVAL_KEY])
+        except ValidationError:  # pragma: no cover -- only `require_tool_approval` writes this key.
+            continue
+        found.append(
+            _ToolCallRequest(
+                call=call,
+                action='command',
+                subject=f'{call.tool_name}({call.args_as_json_str()})',
+                reason=parsed.reason,
+            )
+        )
+    return found
+
+
+def _tool_call_denial(reason: str | None) -> str:
+    message = 'The user denied this tool call, so it did not run.'
+    return f'{message} Their reason: {reason}' if reason else message
+
+
+async def _ask_tool_calls(requests: DeferredToolRequests, approve: Approver) -> DeferredToolResults | None:
+    """Put each call held with `require_tool_approval` to `approve`, one at a time; `None` when there is none."""
+    held = _tool_call_requests(requests)
+    if not held:
+        return None
+    approvals: dict[str, bool | DeferredToolApprovalResult] = {}
+    for request in held:
+        chosen = await approve(request)
+        approvals[request.call.tool_call_id] = (
+            ToolApproved() if chosen.approved else ToolDenied(_tool_call_denial(chosen.reason))
+        )
+    return DeferredToolResults(approvals=approvals)
+
+
+def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = None) -> ApprovalHandler[AgentDepsT]:
+    """Answer the calls `Permissions`, `require_tool_approval` and, when given, `PlanMode` hold.
+
+    Other deferred calls are left to later handlers.
+    """
+
+    async def ask(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+        del ctx, token
+        answered = [await ask_permissions(requests, approve), await _ask_tool_calls(requests, approve)]
+        if approve_plan is not None:
+            answered.append(await ask_plan_approval(requests, approve_plan))
+        results = [result for result in answered if result is not None]
+        if not results:
+            # Empty results, not `None`, which would make the run wait for a token no one will resolve.
+            return requests.build_results()
+        approvals: dict[str, bool | DeferredToolApprovalResult] = {}
+        metadata: dict[str, dict[str, Any]] = {}
+        for result in results:
+            approvals.update(result.approvals)
+            metadata.update(result.metadata)
+        return DeferredToolResults(approvals=approvals, metadata=metadata)
+
+    return ApprovalHandler[AgentDepsT](ask)
+
+
+def is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[AbstractCapability[AgentDepsT]]:
+    """Whether `capability` is an `AbstractCapability` rather than a dynamic capability callable."""
+    return isinstance(capability, AbstractCapability)
+
+
+def has_approval_handler(supplied: Sequence[AgentCapability[AgentDepsT]]) -> bool:
+    """Whether `supplied` binds an `ApprovalHandler`, directly or inside a `WrapperCapability`."""
+    return any(_unwraps_to(capability, ApprovalHandler) for capability in supplied if is_capability(capability))
 
 
 def unattended_only(
@@ -156,39 +443,128 @@ def unattended_only(
     capability, counts too. An attended session leaves calls nobody handles, and questions, as they were,
     instead of denying them.
     """
-    capabilities: list[AbstractCapability[AgentDepsT]] = [
-        capability for capability in supplied if isinstance(capability, AbstractCapability)
-    ]
-    if not any(_is_approval_handler(capability) for capability in capabilities):
+    if not has_approval_handler(supplied):
         return tuple(permissions)
     return tuple(capability for capability in permissions if not isinstance(capability, DenyUnansweredInSession))
 
 
-def _is_approval_handler(capability: AbstractCapability[AgentDepsT]) -> bool:
-    if isinstance(capability, ApprovalHandler):
+def _unwraps_to(
+    capability: AbstractCapability[AgentDepsT],
+    kind: type[AbstractCapability[Any]] | tuple[type[AbstractCapability[Any]], ...],
+) -> bool:
+    if isinstance(capability, kind):
         return True
-    return isinstance(capability, WrapperCapability) and _is_approval_handler(capability.wrapped)
+    return isinstance(capability, WrapperCapability) and _unwraps_to(capability.wrapped, kind)
+
+
+@dataclass
+class _ExternalCallsOnly(WrapperCapability[AgentDepsT]):
+    """Wrap a deferred-tool handler so it sees only external `calls`, never `approvals`."""
+
+    def get_ordering(self) -> CapabilityOrdering | None:
+        return self.wrapped.get_ordering()
+
+    async def handle_deferred_tool_calls(
+        self, ctx: RunContext[AgentDepsT], *, requests: DeferredToolRequests
+    ) -> DeferredToolResults | None:
+        if not requests.calls:
+            return None
+        call_ids = {call.tool_call_id for call in requests.calls}
+        # `replace` (not a rebuild) keeps the private `_kinds` map, so a tool that deferred with
+        # `CallDeferred(kind='question')` still reports `kind(...) == 'question'` to the wrapped handler.
+        calls_only = replace(
+            requests,
+            approvals=[],
+            metadata={k: v for k, v in requests.metadata.items() if k in call_ids},
+            validated_args={k: v for k, v in requests.validated_args.items() if k in call_ids},
+        )
+        result = await super().handle_deferred_tool_calls(ctx, requests=calls_only)
+        if result is None or not result.calls:
+            return None
+        return DeferredToolResults(
+            calls={k: v for k, v in result.calls.items() if k in call_ids},
+            metadata={k: v for k, v in result.metadata.items() if k in call_ids},
+            answered_by={k: v for k, v in result.answered_by.items() if k in call_ids},
+        )
+
+
+def _strip_interactive(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+    def visit(cap: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        if _unwraps_to(cap, (ApprovalHandler, AskUser)):
+            return None
+        if _unwraps_to(cap, HandleDeferredToolCalls) and not isinstance(cap, _ExternalCallsOnly):
+            return _ExternalCallsOnly(cap)
+        if isinstance(cap, DynamicCapability):
+            # Copy, then rebuild the toolset from the filtered factory: the original's `DynamicToolset` is
+            # bound to the original instance, so sharing it would strip approvals from the wrong agent.
+            # `__post_init__` is currently the only place that toolset is built, with no other side effects.
+            rebuilt = copy.copy(cap)
+            rebuilt.capability_func = _filter_callable_capability(cap.capability_func)
+            rebuilt.__post_init__()
+            return rebuilt
+        return cap
+
+    return capability.visit_and_replace(visit)
+
+
+def _filter_callable_capability(
+    factory: Callable[
+        [RunContext[AgentDepsT]],
+        AbstractCapability[AgentDepsT] | None | Awaitable[AbstractCapability[AgentDepsT] | None],
+    ],
+) -> Callable[[RunContext[AgentDepsT]], Awaitable[AbstractCapability[AgentDepsT] | None]]:
+    async def wrapped(ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        produced = factory(ctx)
+        if inspect.isawaitable(produced):
+            produced = await produced
+        return _strip_interactive(produced) if produced is not None else None
+
+    return wrapped
+
+
+def without_interactive_handlers(
+    capabilities: Sequence[AgentCapability[AgentDepsT]],
+) -> list[AgentCapability[AgentDepsT]]:
+    """Drop `ApprovalHandler` and `AskUser`, and restrict other `HandleDeferredToolCalls` to external `calls`.
+
+    Walks wrappers, combinations, and per-run callables. Used by hosts without a terminal or browser answerer
+    (such as `pax acp`) so held approvals always reach the host's permission boundary and `ask_user_question`
+    cannot hang, while plugin `CallDeferred` handlers still resolve external tool calls.
+    """
+    result: list[AgentCapability[AgentDepsT]] = []
+    for capability in capabilities:
+        if callable(capability):
+            result.append(_filter_callable_capability(capability))
+        elif (filtered := _strip_interactive(capability)) is not None:
+            result.append(filtered)
+    return result
 
 
 def approval_question(request: PermissionRequest) -> AskUserRequest:
-    """`request` as a question: approve once, approve for the session, or deny; a typed answer denies with it."""
+    """`request` as a question: approve once, approve for the session, or deny; a typed answer denies with it.
+
+    A change to Pax's own settings (`request.person_only`) is approved one call at a time, so it offers no
+    approval for the session.
+    """
     text = _question_text(request)
     if len(text) > _QUESTION_LENGTH:
         text = text[: _QUESTION_LENGTH - 1] + '…'
     noun = 'command' if request.action == 'command' else 'file'
+    options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
+    if not isinstance(request, _ToolCallRequest) and not request.person_only:
+        options.append(
+            QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
+        )
+    options.append(
+        QuestionOption(label=DENY, description='Do not run it. Type a reason instead to send it to the model.')
+    )
     return AskUserRequest(
         id=request.call.tool_call_id,
         questions=(
             Question(
                 header=HEADER,
                 question=text,
-                options=(
-                    QuestionOption(label=APPROVE, description='Run it this once.'),
-                    QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.'),
-                    QuestionOption(
-                        label=DENY, description='Do not run it. Type a reason instead to send it to the model.'
-                    ),
-                ),
+                options=tuple(options),
             ),
         ),
     )
@@ -196,7 +572,7 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
 
 def call_approval_question(call: ToolCallPart) -> AskUserRequest:
     """A held call `Permissions` does not hold, as a question: approve it once, or deny it; a typed answer denies."""
-    text = _printable(f'Run {call.tool_name}({call.args_as_json_str()})?')
+    text = printable(f'Run {call.tool_name}({call.args_as_json_str()})?')
     if len(text) > _QUESTION_LENGTH:
         text = text[: _QUESTION_LENGTH - 2] + '…?'
     return AskUserRequest(
@@ -224,7 +600,14 @@ async def ask_call_approvals(
     Those are calls such as a `requires_approval=True` tool's; the ones `Permissions` holds are left to its handler.
     `None` when there is none.
     """
-    held = {request.call.tool_call_id for request in permission_requests(requests)}
+    held = {
+        request.call.tool_call_id
+        for request in (
+            *permission_requests(requests),
+            *_tool_call_requests(requests),
+            *plan_approval_requests(requests),
+        )
+    }
     calls = [call for call in requests.approvals if call.tool_call_id not in held]
     if not calls:
         return None
@@ -246,10 +629,18 @@ def shown_in_full(request: PermissionRequest) -> bool:
     return len(_question_text(request)) <= _QUESTION_LENGTH
 
 
+def approval_reason(request: PermissionRequest) -> str:
+    """Why `request` asks, as the terminal and the web UI show it: `PROTECTED` for a change to Pax's own settings."""
+    return PROTECTED if request.person_only else request.reason
+
+
 def _question_text(request: PermissionRequest) -> str:
+    if isinstance(request, _ToolCallRequest):
+        return printable(f'{request.reason} Allow this tool call?\n{request.subject}')
+    reason = approval_reason(request)
     if request.action == 'command':
-        return _printable(f'{request.reason} Run this command?\n{request.subject}')
-    return _printable(f'{request.reason} Write {request.subject}?')
+        return printable(f'{reason} Run this command?\n{request.subject}')
+    return printable(f'{reason} Write {request.subject}?')
 
 
 def decision(response: AskUserResponse) -> PermissionDecision:
@@ -300,7 +691,7 @@ def proposed_diff(request: PermissionRequest) -> str | None:
     return diff or None
 
 
-def _printable(text: str) -> str:
+def printable(text: str) -> str:
     """`text` with only what a question accepts: printable characters, spaces, and line breaks; tabs become spaces."""
     text = text.replace('\t', '    ')
     return ''.join(char for char in text if char == '\n' or char.isprintable() or unicodedata.category(char) == 'Zs')

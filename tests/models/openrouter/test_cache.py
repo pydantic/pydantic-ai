@@ -1621,8 +1621,9 @@ async def test_openrouter_cache_earlier_breakpoint_raised_to_later_longer_ttl_e2
     assert [system_message['content'][-1]['cache_control'], user_message['content'][0]['cache_control']] == snapshot(
         [{'type': 'ephemeral', 'ttl': '1h'}, {'type': 'ephemeral', 'ttl': '1h'}]
     )
-    # OpenRouter doesn't split cache writes by TTL, so `cost` prices them all as five-minute writes. The recorded
-    # response's own `cost` (0.024188) is the one-hour write price: 6026 tokens at $4/MTok, plus input and output.
+    # OpenRouter doesn't split cache writes by TTL, so a `genai-prices` estimate would price them all as five-minute
+    # writes (0.015149). `cost` is OpenRouter's reported cost instead, the one-hour write price: 6026 tokens at $4/MTok,
+    # plus input and output.
     assert result.usage == snapshot(
         RunUsage(
             details={'audio_tokens': 0, 'reasoning_tokens': 0, 'image_tokens': 0},
@@ -1630,7 +1631,7 @@ async def test_openrouter_cache_earlier_breakpoint_raised_to_later_longer_ttl_e2
             cache_write_tokens=6026,
             output_reasoning_tokens=0,
             output_tokens=5,
-            cost=Decimal('0.015149'),
+            cost=Decimal('0.024188'),
             requests=1,
         )
     )

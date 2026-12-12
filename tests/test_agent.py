@@ -50,6 +50,7 @@ from pydantic_ai import (
     ModelSelectionContext,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OutputRetriesExceeded,
     OutputTokenLimitExceeded,
     PrefixedToolset,
     RequestUsage,
@@ -63,6 +64,7 @@ from pydantic_ai import (
     ThinkingPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolRetriesExceeded,
     ToolReturn,
     ToolReturnPart,
     UnexpectedModelBehavior,
@@ -92,7 +94,7 @@ from pydantic_ai.capabilities import (
     WrapRunHandler,
 )
 from pydantic_ai.durable_exec._base import construction_toolsets
-from pydantic_ai.exceptions import ContentFilterError
+from pydantic_ai.exceptions import ContentFilterError, ToolRetryError
 from pydantic_ai.messages import AgentStreamEvent, FunctionToolResultEvent, ModelResponseStreamEvent
 from pydantic_ai.models import KnownModelName, Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, BuiltinToolCallsReturns, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -3766,7 +3768,7 @@ def test_output_type_structured_dict_does_not_convert_values():
     )
     agent = Agent(TestModel(custom_output_args={'count': '42'}), output_type=Count, retries=0)
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)'):
         agent.run_sync('Count')
 
 
@@ -3808,7 +3810,7 @@ def test_output_type_structured_dict_validates_ref_siblings():
     )
     agent = Agent(TestModel(custom_output_args={'amount': 50}), output_type=Payment, retries=0)
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)'):
         agent.run_sync('Pay')
 
 
@@ -3929,7 +3931,7 @@ def test_output_type_structured_dict_checks_patterns_with_unevaluated_properties
     )
     agent = Agent(TestModel(custom_output_args={'code': 'abc'}), output_type=Code, retries=0)
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)'):
         agent.run_sync('Code')
 
 
@@ -3997,6 +3999,33 @@ def test_structured_dict_validate_allows_property_names_that_look_like_keywords(
     It checks configurations that must not raise, before any request, so this is a unit test.
     """
     StructuredDict(schema, validate=True)
+
+
+def test_output_type_structured_dict_checks_patterns_in_linear_time_through_a_root_reference():
+    """A `$ref` to the schema's root keeps the linear-time `pattern` engine, even with a top-level `$schema`.
+
+    `jsonschema` used to switch to its stock validator, which uses Python's backtracking `re`, on following such a
+    reference. The engines differ on `$`: Python's also matches before a trailing newline, the linear-time engine's
+    doesn't, so `'a\\n'` against `^a$` shows which one checked a value. It validates directly, as a model request can't
+    carry a schema that references its own root, so this is a unit test.
+    """
+    adapter = TypeAdapter(
+        StructuredDict(
+            {
+                '$schema': 'https://json-schema.org/draft/2020-12/schema',
+                'type': 'object',
+                'properties': {'child': {'$ref': '#'}, 'value': {'type': 'string', 'pattern': '^a$'}},
+            },
+            validate=True,
+        )
+    )
+
+    assert adapter.validate_python({'child': {'value': 'a'}}) == {'child': {'value': 'a'}}
+    with pytest.raises(ValidationError, match='does not match'):
+        adapter.validate_python({'value': 'a\n'})
+    # Through the reference, the same engine checks it.
+    with pytest.raises(ValidationError, match='does not match'):
+        adapter.validate_python({'child': {'value': 'a\n'}})
 
 
 def test_output_type_structured_dict_explains_any_of_mismatches():
@@ -6321,6 +6350,166 @@ def test_unknown_tool_per_tool_retries_exceeded():
         agent.run_sync('Hello')
 
 
+@pytest.mark.parametrize(
+    ('call', 'max_retries', 'last_cause'),
+    [
+        pytest.param(ToolCallPart('flaky', {'x': 1}), 2, 'model_retry', id='model_retry'),
+        pytest.param(ToolCallPart('flaky', {'x': 'one'}), 2, 'validation_error', id='validation_error'),
+        pytest.param(ToolCallPart('made_up', {}), 1, 'unknown_tool', id='unknown_tool'),
+    ],
+)
+def test_tool_retries_exceeded(call: ToolCallPart, max_retries: int, last_cause: str):
+    """A tool that runs out of retries raises `ToolRetriesExceeded`, naming the tool, the limit and the last cause.
+
+    A scripted `FunctionModel` repeats the same call until the limit, which no recorded provider can be made to do on
+    demand, so this is a unit test, not a VCR test.
+    """
+
+    def call_tool(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[call])
+
+    agent = Agent(FunctionModel(call_tool))
+
+    @agent.tool_plain(retries=2)
+    def flaky(x: int) -> str:
+        raise ModelRetry('try again')
+
+    with pytest.raises(ToolRetriesExceeded) as exc_info:
+        agent.run_sync('Hello')
+
+    error = exc_info.value
+    assert isinstance(error, UnexpectedModelBehavior)
+    assert error.message == (
+        f'Tool {call.tool_name!r} exceeded max retries count of {max_retries}. Consider raising the retry limit, '
+        'or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries'
+    )
+    assert (error.tool_name, error.max_retries, error.last_cause) == (call.tool_name, max_retries, last_cause)
+
+
+def _reject_output(value: str) -> str:
+    raise ModelRetry('try again')
+
+
+@pytest.mark.parametrize(
+    ('output_type', 'part', 'tool_name', 'last_cause'),
+    [
+        pytest.param(
+            Foo,
+            ToolCallPart('final_result', {'a': 'x'}),
+            'final_result',
+            'validation_error',
+            id='tool-validation_error',
+        ),
+        pytest.param(
+            _reject_output,
+            ToolCallPart('final_result', {'value': 'x'}),
+            'final_result',
+            'model_retry',
+            id='tool-model_retry',
+        ),
+        pytest.param(NativeOutput(Foo), TextPart('not json'), None, 'validation_error', id='text-validation_error'),
+        pytest.param(TextOutput(_reject_output), TextPart('x'), None, 'model_retry', id='text-model_retry'),
+        pytest.param(str, TextPart('x'), None, 'model_retry', id='text-output_validator'),
+        pytest.param(Foo, ThinkingPart('hmm'), None, 'no_output', id='no_output'),
+    ],
+)
+def test_output_retries_exceeded(
+    output_type: OutputSpec[Foo | str], part: ModelResponsePart, tool_name: str | None, last_cause: str
+):
+    """Output that runs out of retries raises `OutputRetriesExceeded`, for an output tool call and for text alike.
+
+    A scripted `FunctionModel` sends the same rejected output until the limit, which no recorded provider can be made
+    to do on demand, so this is a unit test, not a VCR test.
+    """
+
+    def respond(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[part])
+
+    if output_type is str:
+        text_agent = Agent(FunctionModel(respond), output_type=str)
+
+        @text_agent.output_validator
+        def reject_text(value: str) -> str:
+            raise ModelRetry('try again')
+
+        run = text_agent.run_sync
+    else:
+        run = Agent(FunctionModel(respond), output_type=output_type).run_sync
+
+    with pytest.raises(OutputRetriesExceeded) as exc_info:
+        run('Hello')
+
+    error = exc_info.value
+    assert isinstance(error, UnexpectedModelBehavior)
+    assert not isinstance(error, ToolRetriesExceeded)
+    assert error.message == 'Exceeded maximum output retries (1)'
+    assert (error.tool_name, error.max_retries, error.last_cause) == (tool_name, 1, last_cause)
+
+
+def test_output_retries_exceeded_reports_the_output_tools_own_limit():
+    """An output tool with its own `max_retries` is what `OutputRetriesExceeded` reports, not the agent's budget.
+
+    A scripted `FunctionModel` sends the same invalid output until the limit, which no recorded provider can be made
+    to do on demand, so this is a unit test, not a VCR test.
+    """
+
+    def respond(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('final_result', {'a': 'x'})])
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(Foo, max_retries=3), retries={'output': 1})
+
+    with pytest.raises(OutputRetriesExceeded) as exc_info:
+        agent.run_sync('Hello')
+
+    assert exc_info.value.max_retries == 3
+    assert exc_info.value.message == 'Exceeded maximum output retries (3)'
+
+
+def _output_tool_agent_raising_from_hook(error: Exception) -> Agent[None, Foo]:
+    def respond(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('final_result', {'a': 1, 'b': 'x'})])
+
+    class RaisingCapability(AbstractCapability[Any]):
+        async def before_output_process(
+            self, ctx: RunContext[Any], *, output_context: OutputContext, output: Any
+        ) -> Any:
+            raise error
+
+    return Agent(FunctionModel(respond), output_type=Foo, capabilities=[RaisingCapability()])
+
+
+def test_output_retries_exceeded_cause_from_hook_retry():
+    """A retry an output hook raises ready-made has no underlying error, so its own part says why it was needed.
+
+    The retry only comes from a hook raising it, not from anything a provider sends, so this is a unit test, not a VCR
+    test.
+    """
+    retry = ToolReturnPart(
+        tool_name='final_result', content='no', outcome='retried', retry=RetryInfo(cause='validation_error')
+    )
+    agent = _output_tool_agent_raising_from_hook(ToolRetryError(retry))
+
+    with pytest.raises(OutputRetriesExceeded) as exc_info:
+        agent.run_sync('Hello')
+
+    error = exc_info.value
+    assert (error.tool_name, error.max_retries, error.last_cause) == ('final_result', 1, 'validation_error')
+
+
+def test_output_hook_unexpected_model_behavior_is_not_retries_exceeded():
+    """An `UnexpectedModelBehavior` an output hook raises isn't a retry limit, so it doesn't become `OutputRetriesExceeded`.
+
+    The error only comes from a hook raising it, not from anything a provider sends, so this is a unit test, not a VCR
+    test.
+    """
+    agent = _output_tool_agent_raising_from_hook(UnexpectedModelBehavior('boom'))
+
+    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)') as exc_info:
+        agent.run_sync('Hello')
+
+    assert type(exc_info.value) is UnexpectedModelBehavior
+
+
 @pytest.mark.parametrize('external', [pytest.param(True, id='external'), pytest.param(False, id='requires_approval')])
 def test_deferred_tool_cutoff_raises_incomplete_tool_call(external: bool):
     """A deferred tool call cut off by the token limit raises `IncompleteToolCall`, as a function tool call does.
@@ -6369,8 +6558,8 @@ def test_deferred_tool_cutoff_raises_incomplete_tool_call(external: bool):
         'resulting in incomplete arguments. Increase the `max_tokens` model setting, or simplify the prompt '
         'to result in a shorter response that will fit within the limit.'
     )
-    # An external tool gets no retries; an approval-required tool gets the default one retry first.
-    assert requests == (1 if external else 2)
+    # Neither is retried: re-prompting the model with the same token limit would only cut the arguments off again.
+    assert requests == 1
 
 
 def test_tool_exceeds_token_limit_error():
@@ -6387,6 +6576,7 @@ def test_tool_exceeds_token_limit_error():
     ) as exc_info:
         agent.run_sync('Hello', model_settings=ModelSettings(max_tokens=10))
     assert isinstance(exc_info.value, OutputTokenLimitExceeded)
+    assert not isinstance(exc_info.value, (ToolRetriesExceeded, OutputRetriesExceeded))
 
     with pytest.raises(
         IncompleteToolCall,
@@ -6419,8 +6609,8 @@ def test_tool_exceeds_token_limit_with_empty_args():
         match=r'Model token limit \(provider default\) exceeded while generating a tool call, resulting in incomplete arguments\.',
     ):
         agent.run_sync('Hello')
-    # A function tool call keeps its retry, as for arguments that don't parse.
-    assert requests == 2
+    # Re-prompting with the same token limit would only cut the call off again, as for arguments that don't parse.
+    assert requests == 1
 
 
 def test_tool_exceeds_token_limit_but_complete_args():
@@ -6456,6 +6646,242 @@ def test_tool_exceeds_token_limit_but_complete_non_object_args():
     with pytest.raises(UnexpectedModelBehavior, match=r"Tool 'dummy_tool' exceeded max retries count of 1") as exc_info:
         agent.run_sync('Hello')
     assert not isinstance(exc_info.value, IncompleteToolCall)
+
+
+def test_function_tool_args_that_parse_but_are_rejected_with_finish_reason_length_are_retried():
+    """Only arguments cut off before they're complete are blamed on the token limit: arguments that parse are retried.
+
+    Not a VCR test: no provider can be reliably recorded returning complete but schema-invalid JSON with a `'length'`
+    finish reason; `test_openai_responses_function_tool_call_cut_off_by_max_tokens` records the cut-off case.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('get_weather', '{"town": "Paris"}')], finish_reason='length')
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('get_weather', '{"city": "Paris"}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return 'sunny'
+
+    result = agent.run_sync('Hello')
+    assert result.output == 'done'
+    assert [part.outcome for part in result.all_messages()[2].parts if isinstance(part, ToolReturnPart)] == snapshot(
+        ['retried']
+    )
+
+
+def test_cut_off_function_tool_call_that_is_not_the_last_part_is_retried():
+    """Only the response's last part can have been cut off by the token limit, so an earlier invalid call is retried.
+
+    Not a VCR test: no provider reliably truncates the first of two tool calls while the last part is complete;
+    `test_openai_responses_function_tool_call_cut_off_by_max_tokens` records the last-part case.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('get_weather', '{"city": "Par', tool_call_id='invalid'),
+                    ToolCallPart('get_weather', '{"city": "Lyon"}', tool_call_id='valid'),
+                ],
+                finish_reason='length',
+            )
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('get_weather', '{"city": "Paris"}', tool_call_id='retried')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return f'sunny in {city}'
+
+    result = agent.run_sync('Hello')
+    assert result.output == 'done'
+    assert [
+        (part.tool_call_id, part.outcome) for part in result.all_messages()[2].parts if isinstance(part, ToolReturnPart)
+    ] == snapshot([('invalid', 'retried'), ('valid', 'success')])
+
+
+async def test_streamed_output_is_kept_when_a_later_function_tool_call_is_cut_off():
+    """Once `run_stream()` has the output, a function tool call after it that the token limit cut off is only retried.
+
+    The caller already has the output, so there's no re-prompt to save by raising `IncompleteToolCall`.
+
+    Not a VCR test: no provider reliably ends a response at `max_tokens` inside a function tool call that follows a
+    complete output tool call, so the stream is scripted; `test_openai_responses_function_tool_call_cut_off_by_max_tokens`
+    records a cut-off function tool call on its own.
+    """
+
+    async def stream(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"name": "Paris", "population": 3}')}
+        yield {1: DeltaToolCall(name='get_weather', json_args='{"city": "Par')}
+
+    agent = Agent(_LengthFunctionModel(stream_function=stream), output_type=ToolOutput(_City))
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return 'sunny'  # pragma: no cover
+
+    async with agent.run_stream('Hello') as result:
+        assert await result.get_output() == _City(name='Paris', population=3)
+    assert [
+        (part.tool_name, part.outcome) for part in result.all_messages()[-1].parts if isinstance(part, ToolReturnPart)
+    ] == snapshot([('final_result', 'success'), ('get_weather', 'retried')])
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+def test_cut_off_function_tool_call_after_a_valid_output_tool_call_is_retried_in_run(
+    end_strategy: Literal['graceful', 'exhaustive'],
+):
+    """In `run()`, a cut-off function tool call after a valid output tool call is retried instead of raising.
+
+    The response has a valid output, so the run doesn't fail on it: the function tool call's retry sets the output aside
+    and the model is re-prompted, as for any other invalid arguments. `'exhaustive'` validates function tool calls before
+    it runs any output tool, so it only checks the output tool call's arguments then: the output function still runs
+    once per response.
+
+    Not a VCR test: no provider reliably ends a response at `max_tokens` inside a function tool call that follows a
+    complete output tool call; `test_openai_responses_function_tool_call_cut_off_by_max_tokens` records a cut-off function
+    tool call on its own.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "population": 3}'),
+                    ToolCallPart('get_weather', '{"city": "Par'),
+                ],
+                finish_reason='length',
+            )
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, '{"name": "Lyon", "population": 2}')])
+
+    output_calls: list[str] = []
+
+    def city(name: str, population: int) -> _City:
+        output_calls.append(name)
+        return _City(name=name, population=population)
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(city), end_strategy=end_strategy)
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return 'sunny'  # pragma: no cover
+
+    result = agent.run_sync('Hello')
+    assert result.output == _City(name='Lyon', population=2)
+    assert output_calls == ['Paris', 'Lyon']
+    assert [
+        (part.tool_name, part.content, part.outcome)
+        for part in result.all_messages()[2].parts
+        if isinstance(part, ToolReturnPart)
+    ] == snapshot(
+        [
+            (
+                'final_result',
+                'Output not used as the final result - addressing tool retries from this round first.',
+                'success',
+            ),
+            (
+                'get_weather',
+                [
+                    {
+                        'type': 'json_invalid',
+                        'loc': [],
+                        'msg': 'Invalid JSON: EOF while parsing a string at line 1 column 13',
+                        'input': '{"city": "Par',
+                    }
+                ],
+                'retried',
+            ),
+        ]
+    )
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+def test_cut_off_function_tool_call_after_an_invalid_output_tool_call_raises(
+    end_strategy: Literal['graceful', 'exhaustive'],
+):
+    """A cut-off function tool call after an output tool call whose arguments don't validate raises right away.
+
+    With no valid output in the response, re-prompting with the same token limit would only cut the call off again.
+
+    Not a VCR test: no provider reliably ends a response at `max_tokens` inside a function tool call that follows an
+    output tool call with invalid arguments; `test_openai_responses_function_tool_call_cut_off_by_max_tokens` records a
+    cut-off function tool call on its own.
+    """
+    requests = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(info.output_tools[0].name, {'name': 'Paris'}),
+                ToolCallPart('get_weather', '{"city": "Par'),
+            ],
+            finish_reason='length',
+        )
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(_City), end_strategy=end_strategy)
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return 'sunny'  # pragma: no cover
+
+    with pytest.raises(IncompleteToolCall):
+        agent.run_sync('Hello')
+    assert requests == 1
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+def test_invalid_function_tool_args_not_cut_off_validate_the_output_as_often_as_before(
+    end_strategy: Literal['graceful', 'exhaustive'],
+):
+    """A function tool call with invalid arguments that the token limit didn't cut off validates the output only as before.
+
+    The cut-off check looks for a valid output tool call only once the call is known to be cut off, so the common
+    "wrong schema" retry doesn't run the output type's validators an extra time.
+
+    Not a VCR test: counting validator runs needs a validator with a side effect, which a recorded response can't add.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(info.output_tools[0].name, {'name': 'Paris'}),
+                    ToolCallPart('get_weather', {'town': 'Paris'}),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'name': 'Lyon'})])
+
+    validated: list[str] = []
+
+    class City(BaseModel):
+        name: str
+
+        @field_validator('name')
+        @classmethod
+        def record(cls, name: str) -> str:
+            validated.append(name)
+            return name
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(City), end_strategy=end_strategy)
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return 'sunny'  # pragma: no cover
+
+    output = agent.run_sync('Hello').output
+    assert validated == ['Paris', 'Lyon']
+    assert output.name == 'Lyon'
 
 
 def test_empty_response_with_finish_reason_length():
@@ -7154,18 +7580,21 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='another_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='deferred_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -7568,6 +7997,7 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                             tool_kind='output',
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -7636,6 +8066,7 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                             tool_kind='output',
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -7735,24 +8166,28 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsDatetime(),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='another_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             content='Tool not executed - a final result was already processed.',
                             tool_name='unknown_tool',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='deferred_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -7856,12 +8291,14 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='external_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8215,6 +8652,7 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                             tool_kind='output',
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8283,6 +8721,7 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                             tool_kind='output',
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8407,6 +8846,7 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -8536,6 +8976,7 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=UTC),
@@ -10854,6 +11295,7 @@ def test_binary_content_serializable():
                 'provider_details': None,
                 'provider_response_id': None,
                 'provider_url': None,
+                'pricing_provider': None,
                 'canonical_system': None,
                 'timestamp': IsStr(),
                 'kind': 'response',
@@ -10940,6 +11382,7 @@ def test_image_url_serializable_missing_media_type():
                 'provider_name': 'test',
                 'provider_details': None,
                 'provider_url': None,
+                'pricing_provider': None,
                 'canonical_system': None,
                 'provider_response_id': None,
                 'kind': 'response',
@@ -11032,6 +11475,7 @@ def test_image_url_serializable():
                 'provider_name': 'test',
                 'provider_details': None,
                 'provider_url': None,
+                'pricing_provider': None,
                 'canonical_system': None,
                 'provider_response_id': None,
                 'kind': 'response',
@@ -11860,6 +12304,7 @@ def test_tool_call_with_validation_value_error_serializable():
                     'timestamp': IsStr(),
                     'outcome': 'retried',
                     'retry': {'cause': 'validation_error', 'attempt': 1, 'max_retries': 1},
+                    'answered_by': None,
                     'part_kind': 'tool-return',
                     'content_file_digests': [],
                 }
@@ -12711,8 +13156,8 @@ async def test_explicit_context_manager():
         pytest.skip('mcp is not installed')
 
     transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport)
-    server2 = MCPToolset(transport)
+    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -12735,8 +13180,8 @@ async def test_implicit_context_manager():
         pytest.skip('mcp is not installed')
 
     transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport)
-    server2 = MCPToolset(transport)
+    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -12765,7 +13210,9 @@ def test_parallel_mcp_calls():
         else:
             return ModelResponse(parts=[TextPart('finished')])
 
-    server = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']))
+    server = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), init_timeout=READINESS_WAIT_TIMEOUT
+    )
     agent = Agent(FunctionModel(call_tools_parallel), toolsets=[server])
     result = agent.run_sync('call tools in parallel')
     assert result.output == snapshot('finished')
@@ -16617,7 +17064,7 @@ def test_output_validator_exceeds_output_retries():
         retries_log.append(ctx.retry)
         raise ModelRetry(f'Retry {ctx.retry}')
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries \\(2\\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(2\)'):
         agent.run_sync('Hello')
 
     assert retries_log == [0, 1, 2]
@@ -16892,7 +17339,7 @@ def test_output_retry_budget_resolution(case: OutputRetryBudgetCase):
     override_ctx = agent.override(**case.override) if case.override is not None else nullcontext()
 
     with override_ctx:
-        with pytest.raises(UnexpectedModelBehavior, match=expected_msg):
+        with pytest.raises(OutputRetriesExceeded, match=expected_msg):
             agent.run_sync('Hello', **case.run)
 
     assert retries_log == list(range(case.expected_budget + 1))
@@ -16945,7 +17392,7 @@ def test_run_level_output_retry_override_without_validators():
     assert shared_toolset is not None
     assert shared_toolset.max_retries == 10
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(2\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(2\)'):
         agent.run_sync('Hello', retries={'output': 2})
 
     # 3 attempts: initial + 2 retries, capped by the run override at 2 (not the agent default 10)
@@ -16969,7 +17416,7 @@ def test_from_spec_preserves_zero_retry_budgets():
         output_type=ToolOutput(Foo),
     )
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(0\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)'):
         output_agent.run_sync('Hello')
 
     assert output_call_count == 1
@@ -17245,7 +17692,7 @@ def test_wrapper_override_forwards_retries():
     wrapped = WrapperAgent(agent)
 
     with wrapped.override(retries=0):
-        with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(0\)'):
+        with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)'):
             wrapped.run_sync('Hello')
 
     assert call_count == 1

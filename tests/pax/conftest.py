@@ -22,9 +22,12 @@ from tests.pax.cli_runner import CliRunner
 collect_ignore: list[str] = ['browser'] if os.environ.get('CLAI2_BROWSER_TESTS') != '1' else []
 
 
-@pytest.fixture
+@pytest.fixture(scope='session')
 def anyio_backend() -> str:
-    """Pax's terminal and cancellation primitives require asyncio."""
+    """Pax's terminal and cancellation primitives require asyncio.
+
+    Session-scoped like the root override so module-scoped async fixtures can depend on it.
+    """
     return 'asyncio'
 
 
@@ -67,6 +70,12 @@ def fake_gh(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monkey
 
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.OPEN_BROWSER', open_browser)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def no_version_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn the version check off: announcing it writes the developer's own cache and marks the worker as announced."""
+    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
 
 
 @pytest.fixture(autouse=True)
@@ -129,6 +138,7 @@ def isolated_environment(
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
     # Away from this repository's own files, such as the Agent Skills the `coder` plugin would load.
     monkeypatch.chdir(tmp_path_factory.mktemp('work'))
+    monkeypatch.delenv('PAX_MODEL', raising=False)
     monkeypatch.delenv('CLAI_MODEL', raising=False)
     # Claude Code and Codex sessions are read from the isolated home, never the developer's own.
     monkeypatch.delenv('CLAUDE_CONFIG_DIR', raising=False)

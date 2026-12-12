@@ -171,6 +171,7 @@ def test_modified_alt_backspace_tokens_and_literal_paste(sequence: str) -> None:
         (105, 5, 'tab'),
         (106, 5, 'ctrl-j'),
         (109, 5, 'enter'),
+        (110, 5, 'ctrl-n'),
         (114, 5, 'ctrl-r'),
         (120, 5, 'ctrl-x'),
         (115, 5, 'ctrl-s'),

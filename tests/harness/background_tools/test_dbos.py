@@ -2,92 +2,42 @@
 
 from __future__ import annotations
 
-import asyncio
-import uuid
 from collections.abc import Generator
 from pathlib import Path
 
+import anyio
 import pytest
 
 try:
-    from dbos import DBOS, DBOSConfig, SetWorkflowID, error as dbos_error
+    from dbos import DBOS, DBOSConfig, WorkflowHandleAsync
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai_harness import BackgroundTools
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 # DBOS launches once per process, like the other harness DBOS tests in this group.
 pytestmark = pytest.mark.xdist_group(name='harness-dbos')
 
-
-class _ProcessCrash(BaseException):
-    """Stands in for the process dying: DBOS leaves the workflow `PENDING` for recovery."""
-
-
-class _Gates:
-    """Orders the first run's steps, so the background tool's second step starts while the run waits."""
-
-    def __init__(self) -> None:
-        self.may_sleep = asyncio.Event()
-        """Set once `search` is under way: its body started (first run), or it returned its recorded result (replay)."""
-        self.may_finish_search = asyncio.Event()
-        """Set as the foreground tool starts its durable sleep."""
-        self.summarized = asyncio.Event()
-
-
-_gates = _Gates()
-
-
-@DBOS.step()
-async def search() -> str:
-    _gates.may_sleep.set()
-    await _gates.may_finish_search.wait()  # a slow step: it finishes only once the run is waiting
-    return 'found'
-
-
-@DBOS.step()
-async def summarize() -> str:
-    return 'summary'
+_instructions: list[str | None] = []
 
 
 async def research() -> str:
     """Research the topic."""
-    await search()
-    # On replay `search` returns its recorded result without running its body, so this lets the foreground tool sleep,
-    # and `summarize` reserves its step number before that tool resumes: the race the replay loses, made deterministic.
-    _gates.may_sleep.set()
-    summary = await summarize()
-    _gates.summarized.set()
-    return summary
-
-
-@DBOS.step()
-async def prepare() -> str:
-    return 'prepared'
-
-
-async def pause() -> str:
-    """Wait a while in workflow code."""
-    await prepare()
-    await _gates.may_sleep.wait()
-    # `DBOS.sleep_async` reserves its step number before it first yields, so `search` finishes after that.
-    _gates.may_finish_search.set()
-    await DBOS.sleep_async(0.01)  # real-wait: DBOS has no clock to inject; the sleep is only the wait's step
-    await _gates.summarized.wait()
-    raise _ProcessCrash
+    return 'found'
 
 
 def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Calls both tools in one response; the run dies before it asks again."""
-    return ModelResponse(
-        parts=[ToolCallPart('research', {}, tool_call_id='research'), ToolCallPart('pause', {}, tool_call_id='pause')]
-    )
+    _instructions.append(info.instructions)
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart(content='done')])
+    return ModelResponse(parts=[ToolCallPart('research', {}, tool_call_id='research')])
 
 
 # Module scope builds the agent and registers its DBOS workflow, which DBOS requires before launch.
@@ -95,17 +45,29 @@ _AGENT = Agent(
     FunctionModel(_model),
     name='background_tools_dbos',
     deps_type=type(None),
-    toolsets=[
-        FunctionToolset[None](tools=[research], id='background', metadata={'background': True}),
-        FunctionToolset[None](tools=[pause], id='pause'),
-    ],
+    toolsets=[FunctionToolset[None](tools=[research], id='background', metadata={'background': True})],
     capabilities=[BackgroundTools[None](), DBOSDurability[None]()],
 )
 
 
 @DBOS.workflow(name='background_tools_dbos_workflow')
-async def _workflow() -> str:
-    return (await _AGENT.run('go')).output
+async def _workflow() -> list[str]:
+    result = await _AGENT.run('go')
+    return [
+        result.output,
+        *(
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ),
+    ]
+
+
+async def _result(handle: WorkflowHandleAsync[list[str]]) -> list[str]:
+    """The workflow's result, failing instead of hanging if it never finishes."""
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        return await handle.get_result(polling_interval_sec=0.01)
 
 
 @pytest.fixture
@@ -122,33 +84,25 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
         DBOS.destroy()
 
 
-async def test_recovery_during_a_wait_in_workflow_code(dbos: DBOS) -> None:
-    """A background tool's step that starts while the run waits in workflow code is renumbered on replay.
+async def test_a_background_tool_runs_in_the_foreground_in_a_workflow(dbos: DBOS) -> None:
+    """DBOS identifies each recorded step by the order it starts in, so `ctx.in_flight`, and with it background calls, is unavailable.
 
-    DBOS numbers steps in the order they start. The first run records `prepare`, `search`, the durable sleep, then
-    `summarize`, which starts once `search` finishes during the sleep. On replay `search` returns its recorded result
-    at once, so `summarize` starts before the sleep and takes its step number.
+    The run keeps the tool in the foreground, warns once, and doesn't tell the model about background calls.
     """
-    global _gates
-    _gates = _Gates()
-    workflow_id = str(uuid.uuid4())
-    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
-        await _workflow()
-    steps = await dbos.list_workflow_steps_async(workflow_id)
-    assert [(step['function_id'], step['function_name']) for step in steps[1:]] == [
-        (2, 'prepare'),
-        (3, 'search'),
-        (4, 'DBOS.sleep'),
-        (5, 'summarize'),
+    _instructions.clear()
+    with pytest.warns(
+        UserWarning,
+        match=r"runs 'research' in the foreground, and does not tell the model about background calls, because "
+        r'`ctx.in_flight` is unavailable in this run\. `ctx.in_flight` is not supported in DBOS runs yet',
+    ) as warned:
+        handle = await DBOS.start_workflow_async(_workflow)
+        assert await _result(handle) == ['done', 'found']
+    assert len(warned) == 1
+    assert 'https://github.com/pydantic/pydantic-ai/issues/14500' in str(warned[0].message)
+    assert _instructions == [None, None]
+    # The tool body runs in the workflow itself, not as a step.
+    steps = await dbos.list_workflow_steps_async(handle.workflow_id)
+    assert [step['function_name'] for step in steps] == [
+        'background_tools_dbos__model.request',
+        'background_tools_dbos__model.request',
     ]
-
-    _gates = _Gates()
-    # Resuming the pending workflow re-executes it under the same ID, the way recovery does.
-    handle = await DBOS.resume_workflow_async(workflow_id)
-    # This pins today's failure, https://github.com/pydantic/pydantic-ai/issues/14500: once it's fixed, flip this to
-    # expect a clean recovery. `summarize` and the sleep swap step numbers 4 and 5, and either one can notice first.
-    with pytest.raises(
-        dbos_error.DBOSUnexpectedStepError,
-        match=r'step [45], function (summarize|DBOS\.sleep) was recorded when (DBOS\.sleep|summarize) was expected',
-    ):
-        await handle.get_result(polling_interval_sec=0.01)

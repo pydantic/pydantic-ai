@@ -876,6 +876,7 @@ def test_update_keeps_the_launch_snapshot(
 
     That holds even when the saved keep choices cannot be read, which only stops removal once pushed.
     """
+    monkeypatch.delenv('PAX_RELAUNCH_WORKTREE', raising=False)
     monkeypatch.delenv('CLAI_RELAUNCH_WORKTREE', raising=False)
     if not readable:
 
@@ -888,9 +889,11 @@ def test_update_keeps_the_launch_snapshot(
     assert run_cli(monkeypatch, '-w', 'task', repo=repo, relaunch=True) == []
     assert Path.cwd() == workspace
     head = git(workspace, 'rev-parse', 'HEAD')
+    assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
     assert os.environ['CLAI_RELAUNCH_WORKTREE'] == f'{head} new-branch'
 
     def work() -> None:
+        assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
         assert 'CLAI_RELAUNCH_WORKTREE' not in os.environ
         if commit:
             git(workspace, 'commit', '--allow-empty', '-m', 'Work')
@@ -907,6 +910,7 @@ def test_reopened_worktree_is_removed_only_once_pushed(
     repo: Path, origin: Path, monkeypatch: pytest.MonkeyPatch, update: bool, push: bool
 ) -> None:
     """`--worktree` marks a checkout it reopens, and `/update` hands the mark and launch commit to the relaunched build."""
+    monkeypatch.delenv('PAX_RELAUNCH_WORKTREE', raising=False)
     monkeypatch.delenv('CLAI_RELAUNCH_WORKTREE', raising=False)
     workspace = repo / '.worktrees/task'
 
@@ -922,6 +926,7 @@ def test_reopened_worktree_is_removed_only_once_pushed(
     monkeypatch.chdir(repo)
     if update:
         assert run_cli(monkeypatch, '-w', 'task', repo=repo, relaunch=True) == []
+        assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
         assert os.environ['CLAI_RELAUNCH_WORKTREE'] == f'reopened {git(workspace, "rev-parse", "HEAD")}'
         assert run_cli(monkeypatch, repo=repo, session=session) == []
     else:
@@ -954,6 +959,7 @@ def test_saved_keep_choice_unmarks_a_reopened_worktree(
     monkeypatch.setattr(cli, '_enter_worktree', spy)
     assert run_cli(monkeypatch, '-w', 'task', repo=repo, relaunch=True) == []
     assert entered[0].notice.endswith('Kept unless removal is confirmed on exit.')
+    assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
     assert 'CLAI_RELAUNCH_WORKTREE' not in os.environ
     assert workspace.exists()
 
@@ -961,8 +967,10 @@ def test_saved_keep_choice_unmarks_a_reopened_worktree(
 def test_relaunch_from_a_kept_checkout_hands_nothing_over(
     repo: Path, checkout: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv('PAX_RELAUNCH_WORKTREE', raising=False)
     monkeypatch.delenv('CLAI_RELAUNCH_WORKTREE', raising=False)
     assert run_cli(monkeypatch, repo=repo, relaunch=True) == []
+    assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
     assert 'CLAI_RELAUNCH_WORKTREE' not in os.environ
 
 
