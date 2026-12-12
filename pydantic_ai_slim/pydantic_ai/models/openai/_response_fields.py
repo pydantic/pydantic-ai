@@ -2,6 +2,7 @@
 
 from __future__ import annotations as _annotations
 
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from openai.types import chat, responses
@@ -113,6 +114,17 @@ def map_compaction_item(
         provider_name=system,
         provider_details=provider_details,
     )
+
+
+def usage_provider_details(
+    response_usage: CompletionUsage | responses.ResponseUsage | None, fields: Sequence[str]
+) -> dict[str, Any]:
+    """The fields of `usage` that a profile's `openai_usage_provider_details` names, as the API sent them.
+
+    They aren't part of OpenAI's `usage` type, so the SDK keeps them in `model_extra`.
+    """
+    extra = (response_usage.model_extra if response_usage is not None else None) or {}
+    return {field: extra[field] for field in fields if field in extra}
 
 
 def billed_web_searches(

@@ -232,6 +232,7 @@ from ._response_fields import (
     report_input_transformations,
     response_refusal,
     response_status_to_state,
+    usage_provider_details,
 )
 from ._responses_streaming import OpenAIResponsesStreamedResponse
 from ._settings import (
@@ -1246,6 +1247,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         provider_details: dict[str, Any] = dict(self._process_provider_details(response) or {})
         if (store := echoed_store(response, model_settings)) is not None:
             provider_details['store'] = store
+        provider_details.update(
+            usage_provider_details(response.usage, self.profile.get('openai_usage_provider_details', ()))
+        )
         raw_finish_reason = details.reason if (details := response.incomplete_details) else response.status
         if raw_finish_reason:
             provider_details['finish_reason'] = raw_finish_reason
@@ -1535,6 +1539,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             _tool_call_ids_are_response_scoped=tool_call_ids_are_response_scoped,
             _process_provider_details=self._process_provider_details,
             _citation_content_offsets=self.profile.get('openai_responses_url_citation_content_offsets', False),
+            _usage_provider_details=self.profile.get('openai_usage_provider_details', ()),
         )
         streamed_response.canonical_system = self._canonical_system_stamp
         streamed_response.pricing_provider = self._pricing_provider_stamp

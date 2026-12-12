@@ -70,7 +70,11 @@ class StavProvider(_OpenAISDKProvider):
 
         # `OpenAIJsonSchemaTransformer` is the fallback for the OpenAI-compatible API; a family's own transformer wins.
         return merge_profile(
-            OpenAIModelProfile(json_schema_transformer=OpenAIJsonSchemaTransformer),
+            # Stav reports what it billed for a request on its `usage`, in the workspace's currency.
+            OpenAIModelProfile(
+                json_schema_transformer=OpenAIJsonSchemaTransformer,
+                openai_usage_provider_details=('cost', 'cost_currency'),
+            ),
             profile,
             special_token_route_profile('stav', model_name),
         )

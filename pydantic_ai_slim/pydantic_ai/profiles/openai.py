@@ -398,6 +398,16 @@ class OpenAIModelProfile(ModelProfile, total=False):
     through a custom `base_url`. A server that serves these names and counts anything else in that gap would have its
     output tokens over-reported, so turn this off in the model's profile."""
 
+    openai_usage_provider_details: Sequence[str]
+    """Fields the API adds to `usage` that are kept in `ModelResponse.provider_details` under the same names. Default: none.
+
+    OpenAI's `usage` has token counts only, and an OpenAI-compatible API can report more there, such as what the
+    request cost. A field named here is copied as the API sent it, from a Chat Completions or Responses answer and
+    from the usage at the end of a stream, and is left out when the API doesn't send it.
+
+    [`StavProvider`][pydantic_ai.providers.stav.StavProvider] names `cost` and `cost_currency`: the amount Stav
+    billed the workspace and its currency."""
+
     openai_chat_supports_web_search: bool
     """Whether the model supports web search in Chat Completions API. Default: `False`."""
 

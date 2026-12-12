@@ -139,7 +139,11 @@ from ._reasoning import (
     resolve_openai_thinking_effort,
     supports_reasoning_effort_none,
 )
-from ._response_fields import add_reasoning_tokens_omitted_from_completion_tokens, map_usage
+from ._response_fields import (
+    add_reasoning_tokens_omitted_from_completion_tokens,
+    map_usage,
+    usage_provider_details,
+)
 from ._settings import (
     OpenAIChatModelSettings,
     drop_unsupported_params,
@@ -787,6 +791,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             provider_details['moderation'] = response.moderation.model_dump()
         if response.service_tier:
             provider_details['service_tier'] = response.service_tier
+        provider_details.update(
+            usage_provider_details(response.usage, self.profile.get('openai_usage_provider_details', ()))
+        )
         provider_details.update(
             self._unmapped_provider_details(response, content_parts, include=include_unmapped_response_data)
         )
