@@ -831,8 +831,21 @@ req = [f'k{i}' for i in range(65)]
 await sub(task='x', output_schema={'type': 'object', 'properties': {'rows': {'type': 'array', 'items': {'type': 'object', 'required': req}}}})""",
             'output_schema is not usable: array item schemas have more than 64 properties and required entries',
         ),
+        (
+            """\
+req = [f'k{i}' for i in range(65)]
+await sub(task='x', output_schema={'type': 'object', 'additionalProperties': {'type': 'object', 'required': req}})""",
+            'output_schema is not usable: array item schemas have more than 64 properties and required entries',
+        ),
     ],
-    ids=['combinators', 'enum', 'enum-across-allof', 'item-properties', 'item-required'],
+    ids=[
+        'combinators',
+        'enum',
+        'enum-across-allof',
+        'item-properties',
+        'item-required',
+        'additional-properties-required',
+    ],
 )
 @requires_jsonschema
 async def test_output_schema_with_too_many_options_is_rejected(code: str, match: str) -> None:
