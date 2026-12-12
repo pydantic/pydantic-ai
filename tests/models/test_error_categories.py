@@ -2682,6 +2682,13 @@ CASES.extend(
             attrs={'phase': 'connect'},
         ),
         Case(
+            id='google-interactions-echoed-header-value-redacted',
+            model=_google_interactions,
+            handler=_reject_header,
+            categories={ModelConnectionError},
+            attrs={'message': "Illegal header value '[redacted]'"},
+        ),
+        Case(
             id='google-interactions-timeout',
             model=_google_interactions,
             handler=_raise('timeout'),
