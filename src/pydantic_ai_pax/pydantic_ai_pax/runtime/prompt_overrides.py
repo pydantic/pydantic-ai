@@ -11,7 +11,7 @@ from pydantic import JsonValue, ValidationError
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, infer_model
-from pydantic_ai_pax._markdown_code import mask_code_spans
+from pydantic_ai_pax.markdown_code import mask_code_spans
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.runtime.session import ModelNameResolver, resolve_model_name
 

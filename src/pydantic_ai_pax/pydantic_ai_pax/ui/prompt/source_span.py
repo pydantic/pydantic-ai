@@ -3,7 +3,7 @@
 import re
 
 from pydantic_ai.messages import TextPart
-from pydantic_ai_pax._markdown_code import mask_code_spans
+from pydantic_ai_pax.markdown_code import mask_code_spans
 
 SelectedSpan = tuple[TextPart, int, int]
 """An assistant text part and the range of its Markdown source that the user selected."""
