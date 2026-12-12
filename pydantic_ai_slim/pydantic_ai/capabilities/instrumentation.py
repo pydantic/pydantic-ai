@@ -901,29 +901,25 @@ class Instrumentation(AbstractCapability[Any]):
                 # event on that span. (A denied call never reaches this hook; its decision
                 # is recorded by the tool-execution path when the batch's results are applied.)
                 record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
-            executed_args = args
-            record_arguments = not arguments_at_start and self.settings.include_content and span.is_recording()
-            validated_args_json = serialize_args(args) if record_arguments else ''
-
-            def record_executed_args(final_args: dict[str, Any]) -> None:
-                nonlocal executed_args
-                executed_args = final_args
-
+            recorder = _ExecutedArgsRecorder(
+                serialize_args,
+                self._instrumentation_names.tool_arguments_attr,
+                call,
+                args,
+                active=not arguments_at_start and self.settings.include_content and span.is_recording(),
+            )
+            completed = False
             try:
                 # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
                 # `opentelemetry-api` versions leaves an enclosing run's span current.
                 with bind_tool_call_span(
-                    span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id, record_executed_args=record_executed_args
+                    span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id, record_executed_args=recorder.record
                 ):
-                    return await handler(args)
+                    result = await handler(args)
+                completed = True
+                return result
             finally:
-                if record_arguments:
-                    # The model's own JSON unless an execute hook changed what the tool ran with.
-                    executed_args_json = serialize_args(executed_args)
-                    span.set_attribute(
-                        self._instrumentation_names.tool_arguments_attr,
-                        call.args_as_json_str() if executed_args_json == validated_args_json else executed_args_json,
-                    )
+                recorder.finish(span, completed=completed)
 
         return await self._run_tool_span(
             span_name=self._instrumentation_names.get_tool_span_name(call.tool_name),
@@ -1005,6 +1001,48 @@ class Instrumentation(AbstractCapability[Any]):
                 serialize_any(tool_result_otel_value(value, self.settings))
             ).decode(),
             run_context=ctx,
+        )
+
+
+class _ExecutedArgsRecorder:
+    """Records the arguments a tool call ran with on its `execute_tool` span, once the call ends.
+
+    Inactive when the arguments already went on the span at start, or when the span records no content.
+    """
+
+    def __init__(
+        self,
+        serialize: Callable[[dict[str, Any]], str],
+        attribute: str,
+        call: ToolCallPart,
+        args: dict[str, Any],
+        *,
+        active: bool,
+    ) -> None:
+        self._serialize = serialize
+        self._attribute = attribute
+        self._call = call
+        self._active = active
+        self._args = args
+        # Serialized when the hooks hand the arguments over: a tool can mutate a list or dict it received.
+        self._validated_json = serialize(args) if active else ''
+        self._executed_json = self._validated_json
+
+    def record(self, final_args: dict[str, Any]) -> None:
+        self._args = final_args
+        if self._active:
+            self._executed_json = self._serialize(final_args)
+
+    def finish(self, span: Span, *, completed: bool) -> None:
+        if not self._active:
+            return
+        # A hook that raised after editing the arguments in place left them in the object it was handed, and
+        # the tool never ran; a call that completed has the snapshot of what the tool got.
+        executed_json = self._executed_json if completed else self._serialize(self._args)
+        # The model's own JSON unless an execute hook changed what the tool ran with.
+        span.set_attribute(
+            self._attribute,
+            self._call.args_as_json_str() if executed_json == self._validated_json else executed_json,
         )
 
 

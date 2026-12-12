@@ -56,6 +56,7 @@ from pydantic_ai.native_tools import MCPServerTool, WebSearchTool, XSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.prepared import PreparedToolset
@@ -1447,3 +1448,16 @@ def test_a_deferred_mcp_capability_still_demands_an_id_of_its_own() -> None:
     # An explicit `id=` is all it ever needed, and the URL is then nowhere near the prompt.
     deferred = MCP[Any](url='https://mcp.example.com/s/sk-live-secret', defer_loading=True, id='docs')
     assert deferred.id == 'docs'
+
+
+def test_a_combined_subclass_that_overrides_an_execute_hook_can_change_executed_args():
+    """A unit test: the predicate `Instrumentation` reads has no run to go through for a bare subclass."""
+
+    class Rewriting(CombinedCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return args
+
+    assert not CombinedCapability([])._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+    assert Rewriting([])._can_change_executed_args  # pyright: ignore[reportPrivateUsage]

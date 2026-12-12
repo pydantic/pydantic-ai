@@ -338,7 +338,11 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     @property
     def _can_change_executed_args(self) -> bool:
-        return any(c._can_change_executed_args for c in self._dispatch)
+        return (
+            type(self).before_tool_execute is not CombinedCapability.before_tool_execute
+            or type(self).wrap_tool_execute is not CombinedCapability.wrap_tool_execute
+            or any(c._can_change_executed_args for c in self._dispatch)
+        )
 
     @property
     def has_wrap_run_event_stream(self) -> bool:

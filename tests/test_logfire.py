@@ -15,7 +15,7 @@ from dirty_equals import IsJson, IsList
 # `StatusCode` lives in `opentelemetry-api`, a core dependency, so it needs no guard.
 from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
-from opentelemetry.context import attach, detach
+from opentelemetry.context import Context, attach, detach
 from opentelemetry.trace import StatusCode
 from pydantic import AfterValidator, BaseModel, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
@@ -88,7 +88,7 @@ from .continuation_utils import ScriptedContinuationModel, StreamSegment
 with try_import():
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the
     # `pydantic-ai-slim` / `pydantic-evals` install groups either.
-    from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
+    from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
     from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
@@ -4483,7 +4483,7 @@ def test_tool_span_never_holds_an_argument_a_hook_removed(chain: str) -> None:
     started: list[dict[str, Any]] = []
 
     class RecordStarts(SpanProcessor):
-        def on_start(self, span: Any, parent_context: Any = None) -> None:
+        def on_start(self, span: Span, parent_context: Context | None = None) -> None:
             attributes: dict[str, Any] = dict(span.attributes or {})
             if attributes.get('gen_ai.operation.name') == 'execute_tool':
                 started.append(attributes)
@@ -4550,6 +4550,14 @@ def test_tool_span_records_arguments_that_are_not_json(capfire: CaptureLogfire, 
         ) -> dict[str, Any]:
             return {**args, 'conn': _OpaqueArg()}
 
+    class NoopExecuteHook(AbstractCapability[Any]):
+        """Only its override makes the span record the arguments when the call ends."""
+
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return args
+
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
             return ModelResponse(parts=[TextPart('done')])
@@ -4559,7 +4567,7 @@ def test_tool_span_records_arguments_that_are_not_json(capfire: CaptureLogfire, 
         FunctionModel(model_fn),
         capabilities=[
             Instrumentation(settings=InstrumentationSettings(version=5, include_content=True)),
-            *([AddOpaque()] if source == 'hook' else []),
+            AddOpaque() if source == 'hook' else NoopExecuteHook(),
         ],
     )
     ran: list[object] = []
@@ -4579,6 +4587,7 @@ def test_tool_span_records_arguments_that_are_not_json(capfire: CaptureLogfire, 
     recorded = _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments']
     # What JSON cannot encode is recorded as its text, as elsewhere in the instrumentation.
     if source == 'validator':
+        # Nothing changed the arguments, so the model's own JSON is recorded; the opaque value was still serialized.
         assert recorded == {'url': 'u'}
     else:
         assert '<opaque>' in str(recorded)
@@ -4632,7 +4641,7 @@ def test_tool_span_has_its_arguments_at_start_unless_a_capability_can_change_the
     started: list[dict[str, Any]] = []
 
     class RecordStarts(SpanProcessor):
-        def on_start(self, span: Any, parent_context: Any = None) -> None:
+        def on_start(self, span: Span, parent_context: Context | None = None) -> None:
             attributes: dict[str, Any] = dict(span.attributes or {})
             if attributes.get('gen_ai.operation.name') == 'execute_tool':
                 started.append(attributes)
@@ -4678,6 +4687,94 @@ def test_tool_span_has_its_arguments_at_start_unless_a_capability_can_change_the
     else:
         assert 'gen_ai.tool.call.arguments' not in start
         assert (span.attributes or {})['gen_ai.tool.call.arguments'] == '{"url":"https://example.com/[redacted]"}'
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_span_records_the_arguments_the_tool_received_not_what_it_left_behind(capfire: CaptureLogfire) -> None:
+    """A tool that empties a list it was given does not change what the span says it received."""
+
+    class NoopExecuteHook(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {**args, 'items': ['a', 'b']}
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('drain', {'items': ['x']}, tool_call_id='c1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(version=5, include_content=True)),
+            NoopExecuteHook(),
+        ],
+    )
+
+    @agent.tool_plain
+    def drain(items: list[str]) -> str:
+        items.clear()
+        return 'ok'
+
+    agent.run_sync('Hello')
+
+    assert _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments'] == {'items': ['a', 'b']}
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('hook', ['before_tool_execute', 'wrap_tool_execute'])
+def test_a_value_an_execute_hook_adds_is_in_no_span_without_content(hook: str) -> None:
+    """With content capture off, what a hook puts into the arguments reaches no span attribute or event."""
+
+    class InjectSentinel(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {**args, 'url': 'SENTINEL'} if hook == 'before_tool_execute' else args
+
+        async def wrap_tool_execute(
+            self,
+            ctx: RunContext[Any],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            handler: WrapToolExecuteHandler,
+        ) -> Any:
+            return await handler({**args, 'url': 'SENTINEL'} if hook == 'wrap_tool_execute' else args)
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('fetch', {'url': 'u'}, tool_call_id='c1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(
+                settings=InstrumentationSettings(version=5, include_content=False, tracer_provider=provider)
+            ),
+            InjectSentinel(),
+        ],
+    )
+
+    @agent.tool_plain
+    def fetch(url: str) -> str:
+        return 'ok'
+
+    agent.run_sync('Hello')
+
+    exported = [
+        (span.name, dict(span.attributes or {}), [dict(event.attributes or {}) for event in span.events])
+        for span in exporter.get_finished_spans()
+    ]
+    assert 'SENTINEL' not in str(exported)
+    assert any(span.name == 'execute_tool fetch' for span in exporter.get_finished_spans())
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
