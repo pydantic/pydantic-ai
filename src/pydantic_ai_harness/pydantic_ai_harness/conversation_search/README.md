@@ -204,7 +204,7 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |
 | `bm25_b` | `0.75` | `HistorySource` only. BM25 length normalization (Lucene default). |
-| `add_instructions` | `True` | Emit a short note telling the model the recall tool exists. |
+| `add_instructions` | `True` | Emit a short note telling the model the recall tool exists. With `scope='all'` and a [searchable source](#indexed-search), the note also says not to copy events, decisions or one-off details into memory, because search can find them. |
 | `max_scanned_messages` | `2000` | `HistorySource` only. How many of the newest in-scope messages one search scores. Raise it to search further back; each search then holds the event loop longer. |
 | `tool_id` | `conversation-search` | Toolset id for the search tool. |
 

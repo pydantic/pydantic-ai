@@ -869,6 +869,21 @@ class TestConversationSearch:
         assert 'same store' in store_wide
         assert 'same conversation' not in store_wide
 
+    def test_instructions_keep_events_out_of_memory_only_when_search_covers_everything(self, tmp_path: Path) -> None:
+        """Past conversations only replace saved events when a search can reach all of them."""
+        indexed = SqliteIndexedHistorySource(SqliteStepStore(database=tmp_path / 'steps.db'))
+        scanned = SnapshotHistorySource(InMemoryStepStore())
+
+        def instructions(source: HistorySource | SearchableHistorySource, scope: SearchScope) -> str:
+            text = ConversationSearch(source, scope=scope).get_instructions()
+            assert isinstance(text, str)
+            return text
+
+        assert 'no need to save events' in instructions(indexed, 'all')
+        assert 'to memory' not in instructions(indexed, 'conversation')
+        # A scan skips messages beyond `max_scanned_messages`, so an old event may be out of reach.
+        assert 'to memory' not in instructions(scanned, 'all')
+
 
 class TestSearchTool:
     async def test_results_carry_run_provenance(self) -> None:
