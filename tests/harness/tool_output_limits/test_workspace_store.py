@@ -366,6 +366,17 @@ class TestOwnerOnlySpills:
         assert isinstance(part.content, str) and 'truncated' in part.content
         assert [p for p in (tmp_path / '.pydantic-ai-harness' / 'tool-output').rglob('*') if p.is_file()] == []
 
+    async def test_reading_from_a_directory_another_user_owns_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        store = WorkspaceOverflowStore()
+        handle = await store.write(workspace, 'run/call.0', b'secret')
+        other_uid = tmp_path.stat().st_uid + 1
+        monkeypatch.setattr(os, 'geteuid', lambda: other_uid)
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            await store.read(workspace, handle)
+
     async def test_a_file_swapped_for_a_symlink_after_the_write_is_never_changed(self, tmp_path: Path):
         outside = tmp_path / 'outside'
         outside.write_bytes(b'unrelated')

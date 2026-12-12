@@ -98,7 +98,8 @@ class WorkspaceOverflowStore:
 
     With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and each file created `0600`
     (a file already at the key keeps its mode); a directory owned by another user is refused, with `PermissionError`
-    or, when `tool-output` or `.gitignore` cannot be created in it, `WorkspaceError`.
+    or, when `tool-output` or `.gitignore` cannot be created in it, `WorkspaceError`. The store also refuses it when
+    reading.
 
     Files are not pruned: they go away with the sandbox, or when the directory is deleted for a
     local workspace. Set `workspace` to keep them in a workspace other than the run's.
@@ -147,7 +148,9 @@ class WorkspaceOverflowStore:
         path = posixpath.normpath(posixpath.join(directory, handle))
         if not path.startswith(directory.rstrip('/') + '/'):
             raise PermissionError(f'Handle {handle!r} is outside the store directory.')
-        return await workspace.read_bytes(await _confine(workspace, path, handle))
+        target = await _confine(workspace, path, handle)
+        await restrict_metadata_dir(workspace)
+        return await workspace.read_bytes(target)
 
 
 @dataclass

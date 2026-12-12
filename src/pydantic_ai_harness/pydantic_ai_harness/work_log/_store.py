@@ -293,7 +293,7 @@ class WorkspaceWorkLogStore:
     holds a `.gitignore` so they stay out of version control. The agent's own file and shell tools
     can read them there too. With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and
     each entry file is created `0600`, and a `.pydantic-ai-harness` owned by another user is refused, with
-    `PermissionError` or, when `work-log` or `.gitignore` cannot be created in it, `WorkspaceError`. The `Workspace` protocol has no
+    `PermissionError` or, when `work-log` or `.gitignore` cannot be created in it, `WorkspaceError`. The store also refuses it when reading. The `Workspace` protocol has no
     append, so each entry is its own file, named after its `seq` and its key's digest: idempotency is checked from
     file names alone.
 
