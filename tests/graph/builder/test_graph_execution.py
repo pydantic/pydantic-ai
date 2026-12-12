@@ -116,22 +116,27 @@ async def test_map_to_end_node_cancels_pending(cancel_outer: bool):
 async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
     """Sending an `EndMarker` in place of a join's output ends the run and cancels the task an earlier join started.
 
-    Both joins finalize in the same pass, so that task is only scheduled, not yet running, when the end arrives: it has
-    to cancel itself once it starts. The caller's code inside `graph.iter()` keeps running after the end.
+    Both joins finalize in the same pass. The caller's code inside `graph.iter()` keeps running after the end.
     """
     g = GraphBuilder(output_type=str)
     release = Event()
     cancelled: list[list[int]] = []
 
     @g.step
-    async def items(ctx: StepContext[None, None, None]) -> list[int]:
-        return [1]
+    async def items(ctx: StepContext[None, None, None]) -> int:
+        return 1
 
-    # Each join's parent fork is its own map, so neither join's last item can finalize the other: both finalize
-    # together once the run is idle. The farthest parent fork, the default, is the start node for both, which would
-    # finalize the first join without yielding its output.
-    left = g.join(reduce_list_append, initial_factory=list[int], node_id='left', preferred_parent_fork='closest')
-    right = g.join(reduce_list_append, initial_factory=list[int], node_id='right', preferred_parent_fork='closest')
+    @g.step
+    async def left_branch(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    @g.step
+    async def right_branch(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    # Both joins synchronize the same fork run, so the last branch to finish completes it for both.
+    left = g.join(reduce_list_append, initial_factory=list[int], node_id='left', parent_fork_id='branches')
+    right = g.join(reduce_list_append, initial_factory=list[int], node_id='right', parent_fork_id='branches')
 
     @g.step
     async def tail(ctx: StepContext[None, None, list[int]]) -> str:
@@ -144,8 +149,9 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
 
     g.add(
         g.edge_from(g.start_node).to(items),
-        g.edge_from(items).map().to(left),
-        g.edge_from(items).map().to(right),
+        g.edge_from(items).to(left_branch, right_branch, fork_id='branches'),
+        g.edge_from(left_branch).to(left),
+        g.edge_from(right_branch).to(right),
         g.edge_from(left, right).to(tail),
         g.edge_from(tail).to(g.end_node),
     )
@@ -155,11 +161,12 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
     with fail_after(READINESS_WAIT_TIMEOUT):
         async with g.build().iter() as run:
             async for batch in run:
-                if isinstance(batch, EndMarker) or not any(task.node_id == tail.id for task in batch):
-                    continue
-                join_outputs += 1
-                if join_outputs == 2:
-                    run.override_next(EndMarker('ended'))
+                # The run ends on the `EndMarker` sent below, which `graph.iter()` doesn't yield back.
+                assert not isinstance(batch, EndMarker)
+                if any(task.node_id == tail.id for task in batch):
+                    join_outputs += 1
+                    if join_outputs == 2:
+                        run.override_next(EndMarker('ended'))
             # A `tail` the end left running would finish once released, failing the asserts below.
             release.set()
             await anyio.lowlevel.checkpoint()
@@ -168,6 +175,41 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
     assert run.output == 'ended'
     assert resumed_after_end
     assert cancelled == [[1]]
+
+
+async def test_task_started_after_the_run_ended_cancels_itself():
+    """A task still scheduled when the run ends cancels itself once it starts, at its first checkpoint.
+
+    Whether a task is scheduled or already running when the end arrives depends on scheduling, so this drives
+    `_run_tracked_task` directly, as `test_tracked_task_send_after_sender_closed_is_swallowed` does.
+    """
+    g = GraphBuilder(output_type=int)
+    ran = False
+
+    @g.step
+    async def produce(ctx: StepContext[None, None, None]) -> int:
+        nonlocal ran
+        await anyio.lowlevel.checkpoint()
+        ran = True  # pragma: no cover
+        return 42  # pragma: no cover
+
+    g.add(g.edge_from(g.start_node).to(produce), g.edge_from(produce).to(g.end_node))
+    graph = g.build()
+
+    def next_task_id() -> TaskID:
+        return TaskID('task:1')
+
+    def next_node_run_id() -> NodeRunID:  # pragma: no cover
+        return NodeRunID('node-run:0')
+
+    async with create_task_group() as task_group:
+        iterator = _GraphIterator(graph, None, None, task_group, next_node_run_id, next_task_id)
+        iterator.ended = True
+        task_group.start_soon(iterator._run_tracked_task, GraphTask(produce.id, None, (), next_task_id()))  # pyright: ignore[reportPrivateUsage]
+        iterator.iter_stream_sender.close()
+        iterator.iter_stream_receiver.close()
+
+    assert not ran
 
 
 async def test_map_non_iterable_raises_error():
@@ -596,6 +638,634 @@ async def test_join_with_fanned_producer(
     assert result is not None
     assert sorted(result) == expected
     assert execution_order == (['downstream'] if skip_fan_result else ['fan_result', 'downstream'])
+
+
+@pytest.mark.parametrize('skip_step_3', [False, True])
+async def test_join_dispatched_mid_run_feeds_downstream_join(skip_step_3: bool):
+    """A join finalized while other steps are running hands its tasks to the caller before a downstream join is checked.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/9629.
+    """
+    g = GraphBuilder(output_type=list[str])
+    step_4_reduced = Event()
+    step_5_started = Event()
+    step_5_inputs: list[list[str]] = []
+
+    def reduce_and_signal(current: list[str], inputs: str) -> list[str]:
+        step_4_reduced.set()
+        return reduce_list_append(current, inputs)
+
+    @g.step
+    async def step_1(ctx: StepContext[None, None, None]) -> str:
+        await step_4_reduced.wait()
+        return 'step_1'
+
+    @g.step
+    async def step_2(ctx: StepContext[None, None, None]) -> str:
+        await step_4_reduced.wait()
+        return 'step_2'
+
+    @g.step
+    async def step_4(ctx: StepContext[None, None, None]) -> str:
+        return 'step_4'
+
+    @g.step
+    async def slow_unrelated_step(ctx: StepContext[None, None, None]) -> str:
+        # Only finishes once `step_5` has started, so joins can't wait for this to complete.
+        await step_5_started.wait()
+        return 'slow_unrelated_step'
+
+    @g.step
+    async def step_3(ctx: StepContext[None, None, list[str]]) -> str:
+        return 'step_3'
+
+    @g.step
+    async def step_5(ctx: StepContext[None, None, list[str]]) -> str:
+        step_5_inputs.append(sorted(ctx.inputs))
+        step_5_started.set()
+        return 'step_5'
+
+    join_1_2 = g.join(reduce_list_append, initial_factory=list[str])
+    join_3_4 = g.join(reduce_and_signal, initial_factory=list[str])
+    join_all = g.join(reduce_list_append, initial_factory=list[str])
+
+    g.add(
+        g.edge_from(g.start_node).to(step_1, step_2, step_4, slow_unrelated_step),
+        g.edge_from(step_1, step_2).to(join_1_2),
+        g.edge_from(join_1_2).to(step_3),
+        g.edge_from(step_3, step_4).to(join_3_4),
+        g.edge_from(join_3_4).to(step_5),
+        g.edge_from(step_5, slow_unrelated_step).to(join_all),
+        g.edge_from(join_all).to(g.end_node),
+    )
+
+    saw_step_3 = False
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            async for batch in run:
+                if isinstance(batch, EndMarker):
+                    break
+                if any(task.node_id == step_3.id for task in batch):
+                    saw_step_3 = True
+                    if skip_step_3:
+                        run.override_next([task for task in batch if task.node_id != step_3.id])
+
+    assert saw_step_3
+    assert step_5_inputs == ([['step_4']] if skip_step_3 else [['step_3', 'step_4']])
+    assert run.output is not None
+    assert sorted(run.output) == ['slow_unrelated_step', 'step_5']
+
+
+@pytest.mark.parametrize('with_running_step', [False, True])
+async def test_end_run_from_join_batch(with_running_step: bool):
+    """The caller can end the run instead of executing the tasks of a join finalized mid-run."""
+    g = GraphBuilder(output_type=list[str])
+    never = Event()
+
+    @g.step
+    async def step_1(ctx: StepContext[None, None, None]) -> str:
+        return 'step_1'
+
+    @g.step
+    async def step_2(ctx: StepContext[None, None, None]) -> str:
+        return 'step_2'
+
+    @g.step
+    async def after_join(ctx: StepContext[None, None, list[str]]) -> str:
+        raise AssertionError('should not run')  # pragma: no cover
+
+    join = g.join(reduce_list_append, initial_factory=list[str])
+    final_join = g.join(reduce_list_append, initial_factory=list[str])
+    g.add(
+        g.edge_from(step_1, step_2).to(join),
+        g.edge_from(join).to(after_join),
+    )
+    if with_running_step:
+
+        @g.step
+        async def still_running(ctx: StepContext[None, None, None]) -> str:
+            await never.wait()
+            raise AssertionError('should be cancelled')  # pragma: no cover
+
+        g.add(
+            g.edge_from(g.start_node).to(step_1, step_2, still_running),
+            g.edge_from(after_join, still_running).to(final_join),
+        )
+    else:
+        g.add(
+            g.edge_from(g.start_node).to(step_1, step_2),
+            g.edge_from(after_join).to(final_join),
+        )
+    g.add(g.edge_from(final_join).to(g.end_node))
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            async for batch in run:
+                if not isinstance(batch, EndMarker) and any(task.node_id == after_join.id for task in batch):
+                    run.override_next(EndMarker(['ended']))
+
+    assert run.output == ['ended']
+
+
+async def test_reduce_first_value_discards_cancelled_siblings_intermediate_joins():
+    """When a join cancels its siblings, their partially reduced intermediate joins aren't finalized into it."""
+    g = GraphBuilder(output_type=list[int])
+    never = Event()
+
+    @g.step
+    async def outer(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2]
+
+    @g.step
+    async def inner(ctx: StepContext[None, None, int]) -> list[int]:
+        return [ctx.inputs * 10, ctx.inputs * 10 + 1]
+
+    @g.step
+    async def proc(ctx: StepContext[None, None, int]) -> int:
+        if ctx.inputs == 21:
+            await never.wait()
+        return ctx.inputs
+
+    inner_join = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='inner_map')
+    first = g.join(ReduceFirstValue[list[int]](), initial_factory=list[int], parent_fork_id='outer_map')
+    g.add(
+        g.edge_from(g.start_node).to(outer),
+        g.edge_from(outer).map(fork_id='outer_map').to(inner),
+        g.edge_from(inner).map(fork_id='inner_map').to(proc),
+        g.edge_from(proc).to(inner_join),
+        g.edge_from(inner_join).to(first),
+        g.edge_from(first).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert sorted(result) == [10, 11]
+
+
+async def test_join_waits_for_async_iterable_map_to_finish_streaming():
+    """A join whose parent fork is a map over an async iterable waits for every item, not just those streamed so far."""
+    g = GraphBuilder(output_type=list[int])
+    first_reduced = Event()
+
+    def reduce_and_signal(current: list[int], inputs: int) -> list[int]:
+        first_reduced.set()
+        return reduce_list_append(current, inputs)
+
+    @g.step
+    async def generate(ctx: StepContext[None, None, None]) -> AsyncIterator[int]:
+        async def items() -> AsyncIterator[int]:
+            yield 1
+            await first_reduced.wait()
+            yield 2
+
+        return items()
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    collect = g.join(reduce_and_signal, initial_factory=list[int], parent_fork_id='items')
+    g.add(
+        g.edge_from(g.start_node).to(generate),
+        g.edge_from(generate).map(fork_id='items').to(process),
+        g.edge_from(process).to(collect),
+        g.edge_from(collect).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert result == [1, 2]
+
+
+@pytest.mark.parametrize('empty', [False, True])
+async def test_join_finalizes_when_async_iterable_map_finishes_streaming(empty: bool):
+    """A map's join fires as soon as its async iterable finishes streaming, even while an unrelated step is running."""
+    g = GraphBuilder(output_type=list[str])
+    reduced = Event()
+    collected = Event()
+
+    def reduce_and_signal(current: list[int], inputs: int) -> list[int]:
+        reduced.set()
+        return reduce_list_append(current, inputs)
+
+    @g.step
+    async def generate(ctx: StepContext[None, None, None]) -> AsyncIterator[int]:
+        async def items() -> AsyncIterator[int]:
+            if empty:
+                return
+            yield 1
+            # Only finish streaming once the item has reached the join.
+            await reduced.wait()
+
+        return items()
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    @g.step
+    async def after_collect(ctx: StepContext[None, None, list[int]]) -> str:
+        collected.set()
+        return f'collected {ctx.inputs}'
+
+    @g.step
+    async def unrelated(ctx: StepContext[None, None, None]) -> str:
+        # Only finishes once the join has fired, so the join can't wait for this to complete.
+        await collected.wait()
+        return 'unrelated'
+
+    collect = g.join(reduce_and_signal, initial_factory=list[int], parent_fork_id='items')
+    final = g.join(reduce_list_append, initial_factory=list[str])
+    g.add(
+        g.edge_from(g.start_node).to(generate, unrelated),
+        g.edge_from(generate).map(fork_id='items', downstream_join_id=collect.id).to(process),
+        g.edge_from(process).to(collect),
+        g.edge_from(collect).to(after_collect),
+        g.edge_from(after_collect, unrelated).to(final),
+        g.edge_from(final).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert sorted(result) == ['collected []' if empty else 'collected [1]', 'unrelated']
+
+
+@pytest.mark.parametrize('explicit_parent_fork', [False, True])
+async def test_join_finalizes_when_map_over_empty_list_finishes(explicit_parent_fork: bool):
+    """The join of a map over an empty list fires right away, even while an unrelated step is running."""
+    g = GraphBuilder(output_type=list[str])
+    collected = Event()
+
+    @g.step
+    async def generate(ctx: StepContext[None, None, None]) -> list[int]:
+        return []
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        raise AssertionError('an empty map dispatches no items')  # pragma: no cover
+
+    @g.step
+    async def after_collect(ctx: StepContext[None, None, list[int]]) -> str:
+        collected.set()
+        return f'collected {ctx.inputs}'
+
+    @g.step
+    async def unrelated(ctx: StepContext[None, None, None]) -> str:
+        # Only finishes once the join has fired, so the join can't wait for this to complete.
+        await collected.wait()
+        return 'unrelated'
+
+    collect = g.join(
+        reduce_list_append, initial_factory=list[int], parent_fork_id='items' if explicit_parent_fork else None
+    )
+    final = g.join(reduce_list_append, initial_factory=list[str])
+    g.add(
+        g.edge_from(g.start_node).to(generate, unrelated),
+        g.edge_from(generate).map(fork_id='items', downstream_join_id=collect.id).to(process),
+        g.edge_from(process).to(collect),
+        g.edge_from(collect).to(after_collect),
+        g.edge_from(after_collect, unrelated).to(final),
+        g.edge_from(final).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert sorted(result) == ['collected []', 'unrelated']
+
+
+async def test_reduce_first_value_cancels_empty_map_before_its_join_fires():
+    """A map over an empty list in a branch that `ReduceFirstValue` cancels doesn't fire its join mid-run."""
+    g = GraphBuilder(output_type=str)
+
+    @g.step
+    async def first_branch(ctx: StepContext[None, None, None]) -> str:
+        return 'first'
+
+    @g.step
+    async def generate(ctx: StepContext[None, None, None]) -> list[int]:
+        return []
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        raise AssertionError('an empty map dispatches no items')  # pragma: no cover
+
+    @g.step
+    async def after_collect(ctx: StepContext[None, None, list[int]]) -> str:
+        raise AssertionError('the cancelled branch must not reach its join')  # pragma: no cover
+
+    first = g.join(ReduceFirstValue[str](), initial='', parent_fork_id='branches')
+    collect = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='items')
+    g.add(
+        g.edge_from(g.start_node).to(first_branch, generate, fork_id='branches'),
+        g.edge_from(first_branch).to(first),
+        g.edge_from(first).to(g.end_node),
+        g.edge_from(generate).map(fork_id='items', downstream_join_id=collect.id).to(process),
+        g.edge_from(process).to(collect),
+        g.edge_from(collect).to(after_collect),
+        g.edge_from(after_collect).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert result == 'first'
+
+
+async def test_reduce_first_value_stops_async_iterable_map():
+    """A join that cancels its siblings also stops the async-iterable map still streaming into its fork run."""
+    g = GraphBuilder(output_type=int)
+    never = Event()
+
+    @g.step
+    async def generate(ctx: StepContext[None, None, None]) -> AsyncIterator[int]:
+        async def items() -> AsyncIterator[int]:
+            yield 1
+            await never.wait()
+            raise AssertionError('should be cancelled')  # pragma: no cover
+
+        return items()
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    first = g.join(ReduceFirstValue[int](), initial=0, parent_fork_id='items')
+    g.add(
+        g.edge_from(g.start_node).to(generate),
+        g.edge_from(generate).map(fork_id='items').to(process),
+        g.edge_from(process).to(first),
+        g.edge_from(first).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert result == 1
+
+
+async def test_join_does_not_wait_for_other_async_iterable_map_runs():
+    """A nested async-iterable map's join finalizes once its own run finishes streaming, not when sibling runs do."""
+    g = GraphBuilder(output_type=list[list[int]])
+    first_run_joined = Event()
+
+    @g.step
+    async def outer(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2]
+
+    @g.step
+    async def generate(ctx: StepContext[None, None, int]) -> AsyncIterator[int]:
+        n = ctx.inputs
+
+        async def items() -> AsyncIterator[int]:
+            yield n * 10
+            if n == 2:
+                # Keeps this run streaming until the other run's join has fired.
+                await first_run_joined.wait()
+            yield n * 10 + 1
+
+        return items()
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    @g.step
+    async def after_inner_join(ctx: StepContext[None, None, list[int]]) -> list[int]:
+        if 10 in ctx.inputs:
+            first_run_joined.set()
+        return sorted(ctx.inputs)
+
+    inner_join = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='inner_map')
+    outer_join = g.join(reduce_list_append, initial_factory=list[list[int]], parent_fork_id='outer_map')
+    g.add(
+        g.edge_from(g.start_node).to(outer),
+        g.edge_from(outer).map(fork_id='outer_map').to(generate),
+        g.edge_from(generate).map(fork_id='inner_map').to(process),
+        g.edge_from(process).to(inner_join),
+        g.edge_from(inner_join).to(after_inner_join),
+        g.edge_from(after_inner_join).to(outer_join),
+        g.edge_from(outer_join).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert sorted(result) == [[10, 11], [20, 21]]
+
+
+async def test_nested_empty_map_join_feeds_outer_join():
+    """The eagerly created join of an empty nested map still contributes its initial value to the outer join."""
+    g = GraphBuilder(output_type=list[list[int]])
+
+    @g.step
+    async def outer(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2]
+
+    @g.step
+    async def inner(ctx: StepContext[None, None, int]) -> list[int]:
+        return [] if ctx.inputs == 2 else [ctx.inputs]
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    inner_join = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='inner_map')
+    outer_join = g.join(reduce_list_append, initial_factory=list[list[int]], parent_fork_id='outer_map')
+    g.add(
+        g.edge_from(g.start_node).to(outer),
+        g.edge_from(outer).map(fork_id='outer_map').to(inner),
+        g.edge_from(inner).map(fork_id='inner_map', downstream_join_id=inner_join.id).to(process),
+        g.edge_from(process).to(inner_join),
+        g.edge_from(inner_join).to(outer_join),
+        g.edge_from(outer_join).to(g.end_node),
+    )
+
+    result = await g.build().run()
+
+    assert sorted(result) == [[], [1]]
+
+
+async def test_cancelled_child_fork_keeps_enclosing_run_intermediate_join():
+    """A child fork cancelled by its join discards only the join states that fork run owns.
+
+    `mid_join` is owned by the run of `outer_map`, so it also holds the results of the other items' child forks.
+    """
+    g = GraphBuilder(output_type=list[str])
+    observed_mid: list[list[str]] = []
+    left_reduced = {key: Event() for key in 'abc'}
+    left_may_run = {key: Event() for key in 'abc'}
+    left_may_run['a'].set()
+
+    @g.step
+    async def items(ctx: StepContext[None, None, None]) -> list[str]:
+        return ['a', 'b', 'c']
+
+    @g.step
+    async def left(ctx: StepContext[None, None, str]) -> str:
+        await left_may_run[ctx.inputs].wait()
+        return f'left:{ctx.inputs}'
+
+    @g.step
+    async def right(ctx: StepContext[None, None, str]) -> str:
+        await left_reduced[ctx.inputs].wait()
+        if ctx.inputs != 'c':
+            left_may_run[chr(ord(ctx.inputs) + 1)].set()
+        return ('right:' if ctx.inputs == 'a' else 'skip:') + ctx.inputs
+
+    def reduce_mid(current: list[str], inputs: str) -> list[str]:
+        left_reduced[inputs[-1]].set()
+        return [*current, inputs]
+
+    @g.step
+    async def mid(ctx: StepContext[None, None, list[str]]) -> str:
+        observed_mid.append(sorted(ctx.inputs))
+        return f'mid:{sorted(ctx.inputs)}'
+
+    mid_join = g.join(reduce_mid, initial_factory=list[str], parent_fork_id='outer_map')
+    first = g.join(ReduceFirstValue[str](), initial='', parent_fork_id='inner_bcast')
+    final = g.join(reduce_list_append, initial_factory=list[str], parent_fork_id='outer_map')
+    g.add(
+        g.edge_from(g.start_node).to(items),
+        g.edge_from(items).map(fork_id='outer_map').to(left, right, fork_id='inner_bcast'),
+        g.edge_from(left).to(mid_join),
+        g.edge_from(mid_join).to(mid),
+        g.edge_from(mid, right).to(first),
+        g.edge_from(first).to(final),
+        g.edge_from(final).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert observed_mid == [['left:a', 'left:b', 'left:c']]
+    assert sorted(result) == ["mid:['left:a', 'left:b', 'left:c']", 'right:a', 'skip:b', 'skip:c']
+
+
+@pytest.mark.parametrize('second_map', [False, True])
+async def test_join_finalizes_when_override_next_drops_every_map_item(second_map: bool):
+    """Dropping every item task of a map completes its fork run, so its join finalizes with its initial value."""
+    g = GraphBuilder(output_type=list[str])
+    collected = Event()
+
+    @g.step
+    async def gen(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1]
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs  # pragma: no cover
+
+    @g.step
+    async def after_collect(ctx: StepContext[None, None, list[int]]) -> str:
+        collected.set()
+        return f'collected {ctx.inputs}'
+
+    collect = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='items')
+    final = g.join(reduce_list_append, initial_factory=list[str])
+    g.add(
+        g.edge_from(g.start_node).to(gen),
+        g.edge_from(gen).map(fork_id='items', downstream_join_id=collect.id).to(process),
+        g.edge_from(process).to(collect),
+        g.edge_from(collect).to(after_collect),
+        g.edge_from(final).to(g.end_node),
+    )
+    if second_map:
+
+        @g.step
+        async def gen2(ctx: StepContext[None, None, None]) -> list[int]:
+            return [7]
+
+        @g.step
+        async def process2(ctx: StepContext[None, None, int]) -> int:
+            return ctx.inputs
+
+        @g.step
+        async def after_collect2(ctx: StepContext[None, None, list[int]]) -> str:
+            await collected.wait()
+            return f'collected2 {ctx.inputs}'
+
+        collect2 = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='items2')
+        g.add(
+            g.edge_from(g.start_node).to(gen2),
+            g.edge_from(gen2).map(fork_id='items2', downstream_join_id=collect2.id).to(process2),
+            g.edge_from(process2).to(collect2),
+            g.edge_from(collect2).to(after_collect2),
+            g.edge_from(after_collect, after_collect2).to(final),
+        )
+        expected = ['collected []', 'collected2 [7]']
+    else:
+
+        @g.step
+        async def waits_for_collect(ctx: StepContext[None, None, None]) -> str:
+            await collected.wait()
+            return 'done waiting'
+
+        g.add(
+            g.edge_from(g.start_node).to(waits_for_collect),
+            g.edge_from(after_collect, waits_for_collect).to(final),
+        )
+        expected = ['collected []', 'done waiting']
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            async for batch in run:
+                if isinstance(batch, list) and any(task.node_id == 'process' for task in batch):
+                    run.override_next([task for task in batch if task.node_id != 'process'])
+
+    assert sorted(run.output or []) == expected
+
+
+async def test_reduce_first_value_cancelled_map_does_not_fire_its_join():
+    """A map cancelled by a sibling's `ReduceFirstValue` join discards its join instead of finalizing it."""
+    g = GraphBuilder(output_type=list[str])
+    never = Event()
+    map_started = Event()
+
+    @g.step
+    async def a(ctx: StepContext[None, None, None]) -> str:
+        await map_started.wait()
+        return 'a'
+
+    @g.step
+    async def gen(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2]
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        map_started.set()
+        await never.wait()
+        return ctx.inputs  # pragma: no cover
+
+    @g.step
+    async def after_first(ctx: StepContext[None, None, str]) -> str:
+        return f'first={ctx.inputs}'
+
+    @g.step
+    async def after_collect(ctx: StepContext[None, None, list[int]]) -> str:
+        return f'collect={ctx.inputs}'  # pragma: no cover
+
+    first = g.join(ReduceFirstValue[str](), initial='', parent_fork_id='race')
+    collect = g.join(reduce_list_append, initial_factory=list[int], parent_fork_id='items')
+    final = g.join(reduce_list_append, initial_factory=list[str])
+    g.add(
+        g.edge_from(g.start_node).to(a, gen, fork_id='race'),
+        g.edge_from(a).to(first),
+        g.edge_from(first).to(after_first),
+        g.edge_from(gen).map(fork_id='items', downstream_join_id=collect.id).to(process),
+        g.edge_from(process).to(collect),
+        g.edge_from(collect).to(after_collect),
+        g.edge_from(after_first, after_collect).to(final),
+        g.edge_from(final).to(g.end_node),
+    )
+
+    with fail_after(READINESS_WAIT_TIMEOUT):
+        result = await g.build().run()
+
+    assert result == ['first=a']
 
 
 async def test_independent_joins_finalize_while_other_tails_are_running():
