@@ -821,9 +821,9 @@ class MontyExecutor:
     async def _settle_now(
         self, snapshot: FunctionSnapshot, start: Callable[[], Coroutine[Any, Any, object]], *, inline: bool
     ) -> Snapshot:
-        """Run a call to completion at its snapshot: a sync module function, or a sequential tool.
+        """Run a call to completion at its snapshot: an inline call or a sequential tool.
 
-        A sync module function resumes the sandbox with its result. A sequential tool resumes it with a
+        An inline call (a sync module function, or a name in `inline_names`) resumes the sandbox with its result. A sequential tool resumes it with a
         future that is already settled, so the sandbox awaits it like any other tool. Pending parallel
         tasks are awaited first (barrier) for ordering. The dispatch coroutine is created only after the
         barrier: it is not in `_pending`, so if it existed while the barrier awaits and we were cancelled
