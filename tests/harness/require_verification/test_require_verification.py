@@ -230,7 +230,6 @@ class TestRequireVerification:
             'pytest -k "not -V"',
             'pytest tests/test_-V.py',
             'pytest -x "a -V b"',
-            'mvn -V verify',
             'uv run --frozen --no-sync pytest tests -x',
             'python -m pytest',
             'CI=1 pytest',

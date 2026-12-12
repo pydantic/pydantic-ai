@@ -619,9 +619,9 @@ class UnreadableHandle(LocalWorkspaceBackend):
         return await super().read_bytes(path)
 
 
-class TestFailedStream:
-    @pytest.mark.parametrize('failures', [1, None], ids=['cleanup_finds_no_job', 'cleanup_fails_too'])
-    async def test_a_failure_reading_the_output_ends_the_call_with_it(
+class TestUnreadableHandle:
+    @pytest.mark.parametrize('failures', [1, None], ids=['fails_once', 'fails_every_read'])
+    async def test_a_failure_reading_the_handle_ends_the_call_with_it(
         self, tmp_path: Path, failures: int | None
     ) -> None:
         output = await call_tool(

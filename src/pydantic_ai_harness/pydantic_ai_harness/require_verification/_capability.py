@@ -86,8 +86,8 @@ _ASSIGNMENTS = re.compile(r'^(?:env\s+)?(?:\w+=\S*\s+)*')
 _MASKING = re.compile(r'[|&]')
 _STATEMENT_SEPARATOR = re.compile(r'[;\n]')
 _PROBE = re.compile(r'(?<!\S)(?:--version|--help|-h|--collect-only|--co|--exit-zero)(?!\S)')
-_RUNNER = re.compile(r'(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run(?:\s+-\S+)*\s+)?(?:npx\s+|(?:\S*/)?python3?\s+-m\s+)?')
-_VERSION_FLAG_ONLY = re.compile(r'\S+(?:\s+-[A-Za-z]+)*\s+-V(?:\s+-[A-Za-z]+)*')
+_RUN_TOOLS = frozenset({'uv', 'poetry', 'pipenv', 'hatch', 'pdm'})
+_PYTHON_PROGRAM = re.compile(r'(?:\S*/)?python3?')
 _PYTEST_PROGRAM = re.compile(r'(?:\S*/)?(?:pytest|py\.test)')
 _SHORT_FLAGS = re.compile(r'-[A-Za-z]+')
 _SHORT_CIRCUIT = re.compile(r'(?<![\w/.-])(?:exit|exec|return)\b')
@@ -359,6 +359,19 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         )
 
 
+def _after_runner(words: Sequence[str]) -> Sequence[str]:
+    """`words` without a leading `<tool> run [options]`, then `npx` or `python -m`."""
+    if len(words) > 1 and words[0] in _RUN_TOOLS and words[1] == 'run':
+        words = words[2:]
+        while words and words[0].startswith('-'):
+            words = words[1:]
+    if words[:1] == ['npx']:
+        return words[1:]
+    if len(words) > 1 and _PYTHON_PROGRAM.fullmatch(words[0]) and words[1] == '-m':
+        return words[2:]
+    return words
+
+
 def _version_only(step: str) -> bool:
     """Whether `step` only asks a program for its version, so it runs nothing: `pytest -V`, not `mvn -V verify`.
 
@@ -366,10 +379,12 @@ def _version_only(step: str) -> bool:
     the `V`s in its short flags (`-qVV`) plus its `--version` arguments number two or more. `pytest -qV tests` runs the
     tests. This is a heuristic nudge: a probe that is quoted, escaped or set through the environment is not recognized.
     """
-    rest = _RUNNER.sub('', step, count=1)
-    if _VERSION_FLAG_ONLY.fullmatch(rest):
+    words = _after_runner(step.split())
+    if not words:
+        return False
+    program, args = words[0], words[1:]
+    if '-V' in args and all(_SHORT_FLAGS.fullmatch(arg) for arg in args):
         return True
-    program, *args = rest.split() or ['']
     if not _PYTEST_PROGRAM.fullmatch(program):
         return False
     flags = [arg for arg in args if arg in ('-V', '--version')]
