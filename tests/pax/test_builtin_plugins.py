@@ -52,6 +52,7 @@ CURATED = {
     'persistence',
     'timers',
     'diffs',
+    'annotations',
     'observability',
     'notifications',
     'terminal_status',
@@ -78,6 +79,7 @@ CURATED = {
     'workspaces',
 }
 OPT_IN = {
+    'annotations',
     'aoe',
     'browser',
     'cdp_browser',
@@ -131,6 +133,20 @@ def test_menu_offers_no_uncurated_harness_capabilities(tmp_path: Path) -> None:
     menu = PluginMenu(_loader(SettingsStore(tmp_path / 'settings.db'), DEFAULT_PLUGINS), apply=_apply)
     *rows, _save_and_close = menu.items()
     assert {item.value for item in rows} == CURATED | OPT_IN
+
+
+async def test_annotations_loads_only_once_enabled(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    annotations = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'annotations')
+    plugins = _loader(store, (annotations,))
+    try:
+        await plugins.load_all()
+        assert [entry.state for entry in plugins.entries()] == ['disabled']
+        assert not plugins.capabilities()
+        await plugins.enable('annotations')
+        assert [entry.state for entry in plugins.entries()] == ['enabled, loaded']
+    finally:
+        await plugins.close('exit')
 
 
 async def test_coder_keeps_the_plugins_it_includes_off(tmp_path: Path) -> None:

@@ -743,3 +743,22 @@ Use `warn_on_cache_busts.WarnOnCacheBusts` (not `cache_stability` / `CacheStabil
 - https://pydantic.dev/docs/ai/harness/convert-files/
 - https://pydantic.dev/docs/ai/harness/media/
 - https://pydantic.dev/docs/ai/capabilities/compaction/
+
+## Annotations
+
+Use `Annotations` when a person can react or reply to a span of an earlier assistant message. Pass
+`pending=`, an async function of `RunContext` that reads `Annotation(id=..., quote=..., reaction=...)` or
+`reply=...` records from your store. The capability delivers them in the next model request, skipping any
+quote that isn't verbatim assistant text. Drop a record once your saved history holds a `QuotePart` with
+its `id`. Not supported with durable execution. To deliver some other way, use
+`build_annotation_parts(..., history=...)` from `pydantic_ai_harness.annotations`.
+
+```python
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import Annotations
+
+agent = Agent('test', capabilities=[Annotations()])
+```
+
+- https://pydantic.dev/docs/ai/harness/annotations/

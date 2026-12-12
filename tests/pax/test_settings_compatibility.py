@@ -873,6 +873,49 @@ def test_plugin_factories_keep_the_former_package_name_on_disk(tmp_path: Path) -
     assert web.factory == 'pydantic_ai_pax.builtin_plugins.web'
 
 
+async def test_the_annotations_plugin_stays_off_in_a_database_from_before_it_existed(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    diffs = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'diffs').model_copy(update={'enabled': False})
+    store.save_plugin(diffs)
+    saved = store.plugins()
+    annotations = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'annotations')
+    plugins = _loader_for(store, (diffs, annotations))
+    try:
+        await plugins.load_all()
+        assert {entry.name: entry.state for entry in plugins.entries()} == {
+            'diffs': 'disabled',
+            'annotations': 'disabled',
+        }
+        assert not plugins.capabilities()
+        assert store.plugins() == saved
+    finally:
+        await plugins.close('exit')
+
+
+async def test_a_build_without_the_annotations_plugin_keeps_its_saved_row(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    annotations = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'annotations')
+    store.save_plugin(annotations.model_copy(update={'enabled': True}))
+    saved = store.plugins()
+    older = tuple(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'diffs')
+    plugins = _loader_for(store, older)
+    try:
+        await plugins.load_all()
+        assert store.plugins() == saved
+    finally:
+        await plugins.close('exit')
+
+
+def _loader_for(store: SettingsStore, builtin: tuple[PluginSettings, ...]) -> PluginLoader[None]:
+    return PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=builtin,
+    )
+
+
 def test_incompatible_schema_is_not_modified(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', 'test')
