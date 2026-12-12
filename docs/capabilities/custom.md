@@ -34,6 +34,8 @@ The default merge sees dataclass fields only, so a plain class with a fixed defa
 
 State you *derive* from those fields is the exception, and `cached_property` is how you say so. Merging discards the cached value, so the next read recomputes it against the merged fields — which is the answer `__post_init__` cannot give, since merging deliberately does not re-run it. State that has to be a field instead is recomputed in your own `combine`.
 
+Whatever your `combine` returns, the result never has more [authority](#where-the-content-came-from) than the least trusted capability it merged: if one was lowered with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority], the combined capability is lowered to match.
+
 **A capability supplied for a run** overrides its agent-level namesake outright — `agent.run(capabilities=[Thinking(effort='high')])` replaces the agent's `Thinking` rather than merging with it. A run states what *this* run does, so merging would let an agent-level setting the run meant to replace survive, and let an agent-level allow-list widen a restriction the run was passed to impose. `combine` is not consulted across layers.
 **Capabilities that load at different times** can't share an `id` within one layer: one that's always on beside one inside a deferred capability ([`defer_loading=True`](on-demand.md)), or one in each of two deferred capabilities. The combined capability is built with the agent, before either deferred capability loads, so it couldn't take one's configuration only once it loads, and `Agent(...)` raises a [`UserError`][pydantic_ai.exceptions.UserError] instead. Give one of them its own `id`, or keep both on the same side of the deferred boundary.
 Unrelated capability classes cannot share an `id` across layers. A transparent wrapper that retains its wrapped capability's `id`, such as `prefix_tools()`, can replace that capability across layers; this does not allow different wrapper classes to merge within one layer.
@@ -1219,7 +1221,7 @@ Capabilities can filter or modify which tool definitions the model sees on each 
 Both hooks operate at the toolset level — the result flows into both the model's request parameters and `ToolManager.tools`, so filtering also blocks tool execution.
 
 !!! note "On a deferred capability"
-    `prepare_tools` runs only once the capability is [loaded](on-demand.md), and then receives every function tool, just as it would for an always-on capability. Before that there is nothing for it to govern: an unloaded capability's tools are neither advertised to the model nor callable.
+    Once the capability is [loaded](on-demand.md), `prepare_tools` receives every function tool, just as it would for an always-on capability. Before the load it receives only the capability's own tools, with `ctx.capability_active` set to `False`: they aren't callable yet, but they can be offered to the model with `defer_loading`, so what it hides or rewrites is shaped there too and the definitions don't change when the capability loads.
 
 ```python {title="prepare_tools_example.py"}
 from dataclasses import dataclass
@@ -1472,7 +1474,7 @@ With the [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] capabilit
 
 Name a tool with the OpenTelemetry attributes `gen_ai.tool.name` and `gen_ai.tool.call.id`, and put your own attributes in your capability's `telemetry_namespace`, such as `acme.no_deletes.*`: every span carries it as `pydantic_ai.capability.namespace`, and a key outside it and the standard OpenTelemetry namespaces (`gen_ai.`, `error.`, `exception.`, `http.`, `url.`, `server.`, `file.`, `process.`) raises a `UserError`, as does any non-standard key when no `telemetry_namespace` is set. A `telemetry_namespace` can't start with `pydantic_ai` or a namespace of the [OpenTelemetry attribute registry](https://opentelemetry.io/docs/specs/semconv/registry/attributes/), such as `db`, `browser` or `user`, even one whose keys a capability can't record. Capabilities that ship in `pydantic_ai` or `pydantic_ai_harness` use `pydantic_ai.<namespace>.*`.
 
-For work that outlives the call that started it, such as a background task, pass `links=` with a link to that call's span instead of leaving it as the span's parent.
+For work that outlives the call that started it, such as a background task, open its span with `parent='run'` and `link_tool_call=True`: the span goes under the run's span, even after the call has returned and the call's span isn't current anymore, and links to the call's `execute_tool` span with its `gen_ai.tool.call.id`. Work that outlives the run itself can open a new trace with `parent=None` and link back the same way; a new trace doesn't carry the run's baggage, such as the agent name and run id that Logfire copies onto spans. [`ctx.instrumentation.run_span`][pydantic_ai.tools.RunInstrumentation.run_span] and [`tool_call_span`][pydantic_ai.tools.RunInstrumentation.tool_call_span] return those spans as a [`SpanReference`][pydantic_ai.tools.SpanReference]: plain data that can be passed as `parent`, turned into one of your own `links` with [`link()`][pydantic_ai.tools.SpanReference.link], and that travels with the run context into a [durable](../durable_execution/overview.md) unit on another worker.
 
 In `before_tool_execute`, `after_tool_execute`, a `wrap_tool_execute` ordered inside `Instrumentation` (the default, as `Instrumentation` is outermost), a tool or a toolset's `call_tool`, [`ctx.instrumentation.annotate_tool_call(attributes)`][pydantic_ai.tools.RunInstrumentation.annotate_tool_call] adds attributes to the tool call's `execute_tool` span instead of opening a new one, and does nothing anywhere else. Pass an attribute that can quote content as `content=`, as with the other methods.
 
@@ -1563,7 +1565,7 @@ class Summaries(AbstractCapability):
 agent = Agent(TestModel(), capabilities=[Summaries()])
 ```
 
-Mark each operation method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names and must remain stable, while the Python method can be freely renamed. When a durability capability is bound, calling the method during a run dispatches it through that engine. Without durability, the same call awaits the original method directly. Only the capabilities the run holds dispatch: one that another capability keeps in a field, like a compaction strategy, runs its operations directly, even when it shares its `id` with a capability the run holds.
+Mark each operation method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names and must remain stable, while the Python method can be freely renamed. When a durability capability is bound, calling the method during a run dispatches it through that engine. Without durability, the same call awaits the original method directly. Only the capabilities the run holds dispatch: one that another capability keeps in a field, like a compaction strategy, runs its operations directly, even when it shares its `id` with a capability the run holds. A [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] that keeps the `id` of the capability it wraps, as it does by default, stands in for it: the wrapped capability's operations dispatch as the wrapper, with the wrapper's authority, so a wrapper lowered with `with_authority('none')` stays lowered inside the durable unit. A wrapper given an `id` of its own, or one that declares durable operations of its own, runs the wrapped capability's operations directly; dispatching them in the second case is tracked in [#17048](https://github.com/pydantic/pydantic-ai/issues/17048).
 
 A [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] override may return a fresh instance — the operation dispatches on whichever instance the run is using, from `before_run` and from per-request hooks alike. The replacement has to keep the capability's `id`, since that is what dispatch and worker-side recovery resolve it by; Pydantic AI raises a `UserError` at the start of the run if a bound capability's ID is no longer present. Dispatch is established once `for_run()` has returned, so an operation called from inside `for_run()` itself runs directly rather than durably.
 
@@ -1757,7 +1759,7 @@ Never mutate `self` inside `for_run` — return a new instance instead. When `fo
 
 Capabilities can be built dynamically ahead of each agent run using a function that takes the agent [`RunContext`][pydantic_ai.tools.RunContext] and returns a capability or `None`. This is useful when the capability — its instructions, model settings, hooks, or contributed toolset — depends on information specific to a run, like its [dependencies](../dependencies.md).
 
-To register a dynamic capability, pass a function that takes [`RunContext`][pydantic_ai.tools.RunContext] to the `capabilities` argument of the [`Agent`][pydantic_ai.Agent] constructor or `agent.run()`. Sync and async functions are both supported. The function is called once per run and the returned capability replaces it for the rest of the run, so its instructions, model settings, toolsets, native tools, and hooks all flow through normally. When nothing else supplies the run's [workspace](../workspace-custom.md#supplying-a-workspace-from-a-capability), the function is called before any capability's [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run], so a workspace capability it returns is attached by the time `for_run` runs and every `for_run`, including that of the capability it returned, can read `ctx.workspace`.
+To register a dynamic capability, pass a function that takes [`RunContext`][pydantic_ai.tools.RunContext] to the `capabilities` argument of the [`Agent`][pydantic_ai.Agent] constructor or `agent.run()`. Sync and async functions are both supported. The function is called once per run and the returned capability replaces it for the rest of the run, so its instructions, model settings, toolsets, native tools, and hooks all flow through normally. When nothing else supplies the run's [workspace](../workspace-custom.md#supplying-a-workspace-from-a-capability), the function is called before any capability's [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run], so a workspace capability it returns is attached by the time `for_run` runs and every `for_run`, including that of the capability it returned, can read `ctx.workspace`. To call it again ahead of each step of the run instead, wrap it in [`DynamicCapability(..., per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability.per_run_step]; it can then return [on-demand capabilities that change during a run](on-demand.md#per-step).
 
 ```python {title="dynamic_capability.py"}
 from dataclasses import dataclass
@@ -1807,7 +1809,7 @@ To return more than one capability from a single factory, wrap them in a [`Combi
 
     Dynamic capabilities, including their contributed toolsets, work with durable execution. Set a stable `id` on [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] with all three engines so their activities, steps, or tasks can be registered consistently. Since a bare [`CapabilityFunc`][pydantic_ai.capabilities.CapabilityFunc] passed directly to `capabilities=` cannot carry an `id`, wrap it explicitly: `DynamicCapability(my_func, id='...')`.
 
-    DBOS runs dynamic tool discovery and calls in steps, checkpointing any MCP I/O, while Prefect runs dynamic tool calls in tasks and resolves tools in flow code. Both reuse the capability already resolved for the run inside their steps or tasks. Temporal re-runs the factory inside activities because the activity boundary cannot carry the run's resolved capability. On all three engines the factory itself executes in workflow or flow code, which re-runs on replay, recovery, or flow retry — so keep it deterministic given the run's dependencies and leave I/O to the toolset it returns.
+    DBOS runs dynamic tool discovery and calls in steps, checkpointing any MCP I/O, while Prefect runs dynamic tool calls in tasks and resolves tools in flow code. Both reuse the capability already resolved for the run inside their steps or tasks. Temporal re-runs the factory inside activities because the activity boundary cannot carry the run's resolved capability. On all three engines the factory itself executes in workflow or flow code, ahead of each step too with `per_run_step=True`, which re-runs on replay, recovery, or flow retry — so keep it deterministic given the run's dependencies and leave I/O to the toolset it returns.
 
 ## Composition and middleware semantics
 
@@ -1899,6 +1901,50 @@ In `run_stream()`, values set by an async `before_model_request` hook are availa
 ### Testing custom capabilities
 
 Test custom capabilities the same way you [test agents](../testing.md) — using [`TestModel`][pydantic_ai.models.test.TestModel] or [`FunctionModel`][pydantic_ai.models.function.FunctionModel]. Create an agent with your capability and assert on the run result, messages, or any observable side effects of your hooks.
+
+To unit-test a hook by calling it directly, build a `RunContext` and pass it through [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] first. During a run, each hook receives a context that acts as its capability's own. A bare `RunContext` acts as application code, so [`ctx.instrumentation`](#tracing) raises a `UserError` on it:
+
+```python {title="test_capability_hook.py"}
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic_ai import RunContext, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
+
+
+@dataclass
+class RecordToolCalls(AbstractCapability[Any]):
+    telemetry_namespace = 'acme.record_tool_calls'
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+    ) -> ValidatedToolArgs:
+        ctx.instrumentation.record_decision(
+            'record_tool_calls saw call', attributes={'acme.record_tool_calls.tool': tool_def.name}
+        )
+        return args
+
+
+async def main():
+    capability = RecordToolCalls()
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).attributed_to(capability)
+    args = await capability.before_tool_execute(
+        ctx,
+        call=ToolCallPart('lookup', {'query': 'q'}),
+        tool_def=ToolDefinition(name='lookup'),
+        args={'query': 'q'},
+    )
+    print(args)
+    #> {'query': 'q'}
+```
 
 ## Examples
 

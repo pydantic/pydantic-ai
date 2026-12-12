@@ -38,7 +38,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 from pydantic_ai import Agent
 from pydantic_ai._instrumentation import provider_attributes
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.capabilities import HandleDeferredToolCalls, Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -90,7 +90,7 @@ from pydantic_ai.realtime.codec import (
     ToolCall,
 )
 from pydantic_ai.realtime.lifecycle import RealtimeFrame, ResponseEnded, ResponseStarted
-from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ..conftest import try_import
@@ -2206,3 +2206,59 @@ async def test_stalled_utterances_get_a_chat_span_each() -> None:
 
     chat_spans = [s for s in exporter.get_finished_spans() if s.name.startswith('chat ')]
     assert [(s.attributes or {}).get('gen_ai.usage.input_tokens') for s in chat_spans] == [60, 70]
+
+
+@pytest.mark.parametrize(
+    ('approved', 'expected_events'),
+    [
+        (
+            True,
+            [
+                (
+                    'execute_tool transfer_funds',
+                    {
+                        'gen_ai.tool.call.id': 'c1',
+                        'gen_ai.tool.name': 'transfer_funds',
+                        'pydantic_ai.approval.approved': True,
+                    },
+                )
+            ],
+        ),
+        (False, []),
+    ],
+)
+async def test_session_records_approval_decisions_for_approvals_only(
+    approved: bool, expected_events: list[tuple[str, dict[str, str | bool]]]
+) -> None:
+    """A session doesn't attach the run baggage the denial recorder checks, so only an approval is recorded.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    settings, exporter = _settings()
+    agent = Agent()
+    executed: list[bool] = []
+
+    @agent.tool_plain(requires_approval=True)
+    def transfer_funds() -> str:
+        executed.append(True)
+        return 'transferred'
+
+    def decide(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={call.tool_call_id: approved for call in requests.approvals})
+
+    conn = _Connection([ToolCall(tool_call_id='c1', tool_name='transfer_funds', args='{}'), ResponseDone()])
+    realtime = agent.realtime(
+        FakeRealtimeModel(conn),
+        capabilities=[Instrumentation(settings=settings), HandleDeferredToolCalls(handler=decide)],
+    )
+    async with realtime.session() as session:
+        async for _ in session:
+            pass
+
+    assert executed == ([True] if approved else [])
+    assert [
+        (span.name, dict(event.attributes or {}))
+        for span in exporter.get_finished_spans()
+        for event in span.events
+        if event.name == 'pydantic_ai.approval.decision'
+    ] == expected_events

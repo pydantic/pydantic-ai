@@ -1,71 +1,71 @@
 ---
-# Shared public Pax engine with repository workflow policy and Z.ai routing.
+# Shared public Pax engine with repository workflow policy and Refuseless routing.
 # Each workflow declares only engine.model. Keep identity and credentials here:
 # gh-aw validates root engine.env before registering imported engines.
 #
-# ANTHROPIC_BASE_URL MUST be a compile-time literal (not a ${{ vars.* }}
+# OPENAI_BASE_URL MUST be a compile-time literal (not a ${{ vars.* }}
 # expression): gh-aw derives the api-proxy target host AND the
-# `--anthropic-api-base-path` from its parsed URL path at compile time. With a
-# vars expression the path can't be parsed, so the proxy drops the `/api/anthropic`
-# prefix and the upstream returns 404. The AWF api-proxy injects `ZAI_API_KEY` as
-# `ANTHROPIC_API_KEY`, which AWF excludes from the agent container.
-# Z.AI Coding Plan exposes an Anthropic-compatible API at https://api.z.ai/api/anthropic.
+# `--openai-api-base-path` from its parsed URL path at compile time. With a
+# vars expression the path can't be parsed, so the proxy drops the `/v1`
+# prefix and the upstream returns 404. The AWF api-proxy injects `REFUSELESS_API_KEY` as
+# `OPENAI_API_KEY`, which AWF excludes from the agent container.
+# Refuseless exposes an OpenAI Chat Completions compatible API at https://api.refuseless.com/v1.
 #
 # The imported definition installs its runtime from the `requirements.txt` it names, which pins every package the
 # repository policy needs. `engine.version` below equals that revision's `lock_version`, so the definition takes its
 # hash-locked install. The repository policy is staged outside the checkout and selected through the public PAI_AGENT
 # seam.
 #
-# Required repo variable:
-#   GH_AW_ZAI_MODEL — unchanged model ID, prefixed with anthropic/ by each workflow.
-# `.github/workflows/AGENTS.md` says why GH_AW_MODEL stays set.
+# Optional repo variable:
+#   GH_AW_REFUSELESS_MODEL — model ID override (default `deepseek-v4.1-flash-fast`), prefixed with `openai/` by each workflow.
 # Required secret:
-#   ZAI_API_KEY — Coding Plan API key injected by the AWF api-proxy.
+#   REFUSELESS_API_KEY — Refuseless API key injected by the AWF api-proxy.
 #
 # Usage:
 #   imports:
-#     - shared/engine-zai.md
+#     - shared/engine-refuseless.md
 imports:
   - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic.md@e2a2da21618b51f292955c0e2e4d4014f0b78177
 runtimes:
   uv: {}
+network:
+  allowed:
+    - api.refuseless.com
 # Keep existing configurable budgets. AWF also has a fixed 10,000-credit cap.
-# Pricing here measures API-equivalent usage, not Coding Plan quota or charges.
 max-ai-credits: -1
 models:
-  # USD per million tokens. Z.ai published no GLM-5.4 API price as of 2026-11-23 (https://docs.z.ai/guides/llm/glm-5.4),
-  # so these are GLM-5.3's: https://docs.z.ai/guides/overview/pricing (2026-11-23). GLM-5.4 succeeds GLM-5.3,
-  # and the Coding Plan's credit multipliers rate it below GLM-5.3: https://docs.z.ai/devpack/overview.
-  # GLM-5.3-Flash, the overload fallback, has its own price on that page (2026-11-24).
+  # USD per million tokens. Verified 2026-12-10 against models.dev
+  # (https://github.com/anomalyco/models.dev/blob/dev/providers/refuseless/models/deepseek-v4.1-flash-fast.toml
+  # and https://models.dev/api.json `refuseless.models["deepseek-v4.1-flash-fast"]`, sourced from
+  # https://refuseless.com/models/deepseek-v4.1-flash-fast and https://refuseless.com/pricing).
+  # Refuseless's promotional rates really are $0.01 input / $0.002 cache read / $0.08 output per 1M tokens.
   default-ai-credits-pricing:
-    input: 1.4
-    cache_read: 0.26
-    output: 4.4
+    input: 0.01
+    cache_read: 0.002
+    output: 0.08
   providers:
-    anthropic:
+    openai:
       models:
-        glm-5.4:
-          # Provider overlays use USD per token for actual AWF credit accounting.
+        deepseek-v4.1-flash-fast:
+          # Provider overlays use USD per token (= per-1M rate / 1e6) for actual AWF credit accounting:
+          # 0.01 / 1e6 = 0.00000001, 0.002 / 1e6 = 0.000000002, 0.08 / 1e6 = 0.00000008.
           cost:
-            input: 0.0000014
-            cache_read: 0.00000026
-            output: 0.0000044
-        glm-5.3-flash:
-          cost:
-            input: 0.00000015
-            cache_read: 0.00000003
-            output: 0.0000005
+            input: 0.00000001
+            cache_read: 0.000000002
+            output: 0.00000008
 engine:
   id: pydantic-ai
   version: '0.79.0'
   env:
-    ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic
-    ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
+    OPENAI_BASE_URL: https://api.refuseless.com/v1
+    OPENAI_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
+    # `pydantic.md` uses `secret-strategy: universal-llm-consumer`, which otherwise injects
+    # `CODEX_API_KEY: ${{ secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY }}` for `openai/` models.
+    # Pin it empty so repository OpenAI/Codex secrets are never exposed to this job or sent to Refuseless.
+    CODEX_API_KEY: ""
     PAI_AGENT: pydantic_ai_gh_aw_shim.agent:agent
     PAI_RESULT_METADATA: pydantic_ai_gh_aw_shim.agent:result_metadata
     PAI_OTEL_EXPORT_PATH: /tmp/gh-aw/pydantic-ai-private-otel.jsonl
-    # A request Z.ai refuses as overloaded (HTTP 529, code 1305) goes to this model instead. Price it under `models:`.
-    PYDANTIC_AI_OVERLOAD_FALLBACK_MODEL: glm-5.3-flash
     # Digest of the staged policy sources, from the `Install repository workflow policy` step.
     LOGFIRE_SERVICE_VERSION: ${{ steps.workflow-policy.outputs.service-version }}
     PYTHONPATH: /tmp/gh-aw/workflow-python
@@ -77,7 +77,7 @@ engine:
     PYDANTIC_AI_TASK_ID: ${{ github.workflow }}:${{ github.event_name }}:${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_branch || github.ref_name }}:${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}:${{ github.event.comment.id || github.event.issue.id || (github.event_name == 'workflow_dispatch' && github.run_id) || '' }}
     # An outer retry repeats the task and can duplicate investigation or output.
     GH_AW_HARNESS_MAX_RETRIES: "0"
-  # One agent run at a time per workflow, on the shared Z.AI account. gh-aw applies this
+  # One agent run at a time per workflow. gh-aw applies this
   # group by default, but drops it for a workflow with `pull_request*` triggers.
   concurrency:
     group: "gh-aw-pydantic-ai-${{ github.workflow }}"
@@ -176,8 +176,7 @@ safe-outputs:
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           OPENCODE_API_KEY_2: ${{ secrets.OPENCODE_API_KEY_2 }}
-          # Serve detection on the Coding Plan when the chain falls back to it.
-          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+          REFUSELESS_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
           MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
           MISTRAL_API_KEY_2: ${{ secrets.MISTRAL_API_KEY_2 }}
           PR_REVIEW_MODEL_CHAIN: ${{ vars.PR_REVIEW_MODEL_CHAIN }}
