@@ -120,7 +120,7 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 ### Matching Union Types
 
-For more complex type expressions like unions, you need to use [`TypeExpression`][pydantic_graph.util.TypeExpression] because Python's type system doesn't allow union types to be used directly as runtime values:
+For complex type expressions like unions, use [`TypeExpression`][pydantic_graph.util.TypeExpression] to satisfy the static type signature of `g.match()`. Union expressions such as `int | float` are valid runtime values, but type checkers do not accept them where this API expects a `type[T]`:
 
 ```python {title="union_type_matching.py"}
 from dataclasses import dataclass
@@ -169,9 +169,9 @@ async def main():
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 !!! note
-    [`TypeExpression`][pydantic_graph.util.TypeExpression] is only necessary for complex type expressions like unions (`int | str`), `Literal`, and other type forms that aren't valid as runtime `type` objects. For simple types like `int`, `str`, or custom classes, you can pass them directly to `g.match()`.
+    [`TypeExpression`][pydantic_graph.util.TypeExpression] preserves type inference for complex type expressions like unions (`int | str`), `Literal`, and other type forms that don't satisfy `type[T]`. For simple types like `int`, `str`, or custom classes, you can pass them directly to `g.match()`.
 
-    The `TypeForm` class introduced in [PEP 747](https://peps.python.org/pep-0747/) should eventually eliminate the need for this workaround.
+    The `TypeForm` special form specified in [PEP 747](https://peps.python.org/pep-0747/) could eventually eliminate the need for this workaround once adopted by this API.
 
 
 ## Custom Matchers
