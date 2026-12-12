@@ -6960,7 +6960,11 @@ async def test_google_failed_tool_return_uses_error_response(google_provider: Go
 
 
 async def test_google_splits_contents_at_every_function_response_boundary(google_provider: GoogleProvider):
-    """Each run of function responses gets its own `Content`, and other parts sit in their own `Content` on either side."""
+    """Each run of function responses gets its own `Content`, and other parts sit in their own `Content` on either side.
+
+    Unit test (not VCR): the change is how the outbound request body groups parts into `Content`s, and cassette
+    matching ignores the request body, so only the mapped contents show the grouping.
+    """
     m = GoogleModel('gemini-2.5-flash', provider=google_provider)
 
     messages: list[ModelMessage] = [
