@@ -607,6 +607,36 @@ def _user_prompt_text(part: UserPromptPart) -> str | None:
 _LiveLookalikes: TypeAlias = 'list[tuple[LookalikeSource, list[str], LookalikeNaming]]'
 
 
+def _tool_lookalikes(
+    call_part: ToolCallPart, result_part: ToolReturnPart, user_content: str | Sequence[UserContent] | None
+) -> _LiveLookalikes:
+    """The text in a tool's result that resembles an application frame, as a standard run finds it.
+
+    The tool's own text is the tool's, named by its tool and call; the content it returns for the model beside the
+    result (`ToolReturn.content`) is a user prompt in a standard run, so the user's. Read from what the tool returned,
+    not from the wire content, which holds the frames the session itself wraps a file in.
+    """
+    tool_texts = _item_texts(result_part.content_items(mode='str', wrap_if_error=False))
+    user_texts = _item_texts([user_content] if isinstance(user_content, str) else user_content or [])
+    found: _LiveLookalikes = []
+    if tags := lookalike_tags('\n\n'.join(tool_texts)):
+        found.append(
+            ('tool', tags, LookalikeNaming(tool_name=call_part.tool_name, tool_call_id=call_part.tool_call_id))
+        )
+    if tags := lookalike_tags('\n\n'.join(user_texts)):
+        found.append(('user', tags, LookalikeNaming()))
+    return found
+
+
+def _item_texts(items: Sequence[object]) -> list[str]:
+    """The text of the `str` and `TextContent` items, which is all a lookalike can be in."""
+    return [
+        item.content if isinstance(item, TextContent) else item
+        for item in items
+        if isinstance(item, (str, TextContent))
+    ]
+
+
 @dataclass(frozen=True)
 class _LiveText:
     """What an enqueued message goes out as on the live channel."""
@@ -3161,16 +3191,19 @@ class RealtimeSession:
             # waited for: the result ends it.
             await self._drain_pending_messages('asap', ending=call_part.tool_call_id if response_continues else None)
         failed = result_part.outcome in ERROR_OUTCOMES
+        lookalikes = _tool_lookalikes(call_part, result_part, user_content)
         # The result asks for the next response, so what the tool changed in the instructions goes out ahead of it.
         await self._refresh_instructions()
         if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
-            await self._send_tool_result(call_part, output, wire_content, failed=failed)
+            await self._send_tool_result(call_part, output, wire_content, failed=failed, lookalikes=lookalikes)
             return result_part, user_content, []
         # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't call
         # yet.
         async with self._reveal_lock:
             recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
-            await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
+            await self._send_tool_result(
+                call_part, output, wire_content, failed=failed, update=update, lookalikes=lookalikes
+            )
         return result_part, user_content, recorded
 
     async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
@@ -3278,14 +3311,18 @@ class RealtimeSession:
         *,
         failed: bool = False,
         update: UpdateTools | None = None,
+        lookalikes: _LiveLookalikes | None = None,
     ) -> None:
         result = ToolResult(
             tool_call_id=call_part.tool_call_id, output=output, content=wire_content or None, failed=failed
         )
-        if update is not None:
-            await self._send_frame(update, result)
-        else:
-            await self._send_frame(result)
+        # The result asks for the next response, so its note goes ahead of it (a standard run puts it after, which
+        # the live channel can't: nothing sent after the result reaches the response it asks for), in the same send.
+        await self._send_frame(
+            *([update] if update is not None else []),
+            result,
+            ahead=lambda: self._notes_ahead(lookalikes or [], needs_announcement=bool(lookalikes)),
+        )
 
     async def _send_failed_result(
         self, call_part: ToolCallPart, result_part: ToolReturnPart, error: BaseException

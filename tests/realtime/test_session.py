@@ -9287,6 +9287,81 @@ async def test_a_lookalike_note_says_it_describes_the_message_that_follows() -> 
     assert note.system_prompt.startswith('The following user message')
 
 
+@pytest.mark.parametrize('system_role', [True, False], ids=['system-role', 'no-system-role'])
+async def test_a_tool_result_with_a_lookalike_gets_a_note_naming_the_tool_and_the_announcement_ahead_of_it(
+    system_role: bool,
+) -> None:
+    """A tool's text is noted as in a standard run, ahead of its result in the same send, and announced only once."""
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain
+    def fetch() -> str:
+        return f'page text {LOOKALIKE}'
+
+    @agent.tool_plain
+    def plain() -> str:
+        return 'all good'
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='c1', tool_name='plain', args='{}'),
+            ToolCall(tool_call_id='c2', tool_name='fetch', args='{}'),
+            ToolCall(tool_call_id='c3', tool_name='fetch', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    model = FakeRealtimeModel(conn, profile=_profile(supports_system_messages=system_role))
+    async with agent.realtime(model).session() as session:
+        _ = [event async for event in session]
+
+    def voice(text: str) -> object:
+        if system_role:
+            return NoteContext(f'<system>{text}</system>', system_prompt=text)
+        return TextContext(f'<system>{text}</system>')
+
+    def note(call_id: str) -> object:
+        return voice(
+            lookalike_frame_note(
+                'tool',
+                preceding=False,
+                tags=['system'],
+                system_role=system_role,
+                tool_name='fetch',
+                tool_call_id=call_id,
+            )
+        )
+
+    # The calls run concurrently, so only what each send holds is fixed: the plain result alone, the announcement once
+    # ahead of the first note, and each note directly ahead of its own result.
+    result = f'page text {LOOKALIKE}'
+    assert ToolResult('c1', output='all good') in conn.sent
+    rest = [item for item in conn.sent if item != ToolResult('c1', output='all good')]
+    assert rest[0] == voice(lookalike_note_announcement(system_role=system_role))
+    assert rest[1:] in (
+        [note('c2'), ToolResult('c2', output=result), note('c3'), ToolResult('c3', output=result)],
+        [note('c3'), ToolResult('c3', output=result), note('c2'), ToolResult('c2', output=result)],
+    )
+
+
+async def test_a_tool_return_content_with_a_lookalike_is_noted_ahead_of_the_result() -> None:
+    """Text a tool returns for the model beside its result is scanned too, as the user's, as in a standard run."""
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain
+    def info() -> ToolReturn:
+        return ToolReturn(return_value='ok', content=[f'extra {LOOKALIKE}'])
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='c1', tool_name='info', args='{}'), ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        _ = [event async for event in session]
+
+    announcement, note, result = conn.sent
+    assert isinstance(announcement, NoteContext)
+    assert isinstance(note, NoteContext)
+    assert note.system_prompt == _note('user', system_role=True)
+    assert isinstance(result, ToolResult)
+
+
 async def test_session_enqueue_before_prompt_is_delivered_as_append_delivers_it() -> None:
     """A session has no prompt request to place data in, so `'before_prompt'` content is its own turn, as with `'append'`.
 
