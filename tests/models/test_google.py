@@ -6964,13 +6964,6 @@ async def test_google_splits_contents_at_every_function_response_boundary(google
     m = GoogleModel('gemini-2.5-flash', provider=google_provider)
 
     messages: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart(content='hi')]),
-        ModelResponse(
-            parts=[
-                ToolCallPart(tool_name='a', args={}, tool_call_id='c1'),
-                ToolCallPart(tool_name='b', args={}, tool_call_id='c2'),
-            ]
-        ),
         ModelRequest(
             parts=[
                 UserPromptPart(content='before'),
@@ -6983,8 +6976,18 @@ async def test_google_splits_contents_at_every_function_response_boundary(google
 
     _, contents = await m._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
 
-    assert [[list(part) for part in content['parts']] for content in contents if content['role'] == 'user'] == snapshot(
-        [[['text']], [['text']], [['function_response'], ['function_response']], [['text']]]
+    assert contents == snapshot(
+        [
+            {'role': 'user', 'parts': [{'text': 'before'}]},
+            {
+                'role': 'user',
+                'parts': [
+                    {'function_response': {'name': 'a', 'response': {'return_value': 'ok'}, 'id': 'c1'}},
+                    {'function_response': {'name': 'b', 'response': {'return_value': 'fine'}, 'id': 'c2'}},
+                ],
+            },
+            {'role': 'user', 'parts': [{'text': 'after'}]},
+        ]
     )
 
 
