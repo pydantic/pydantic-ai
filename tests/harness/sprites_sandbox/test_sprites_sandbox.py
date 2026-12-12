@@ -963,12 +963,34 @@ class TestSpritesSandbox:
         # Three attempts for the command; with no socket opened there is no stderr capture to read back.
         assert (transport.connects, transport.execs) == (3, [])
 
-    async def test_the_command_timeout_starts_once_the_exec_socket_is_open(self, transport: SpriteTransport) -> None:
+    async def test_the_command_timeout_starts_once_the_exec_socket_is_open(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        connect = transport.connect
+        wait = WSCommand.wait
+        connected_at: list[float] = []
+        deadlines: list[float] = []
+
+        async def observed_connect(url: str, **kwargs: object) -> FakeExecSocket:
+            socket = await connect(url, **kwargs)
+            connected_at.append(anyio.current_time())
+            return socket
+
+        async def observed_wait(command: WSCommand) -> int:
+            deadlines.append(anyio.current_effective_deadline())
+            return await wait(command)
+
         backend = SpritesSandboxBackend()
         await backend.get_sandbox()
-        # The handshake alone outlasts the timeout; the command itself is fast.
+        monkeypatch.setattr('sprites.websocket.connect', observed_connect)
+        monkeypatch.setattr(WSCommand, 'wait', observed_wait)
         transport.exec_latency = 0.5
-        assert (await backend.run(['echo', 'ok'], timeout=0.3)).stdout == 'ok\n'
+
+        # The deadline is compared rather than raced: a short `timeout` would also bound the fake exec socket's
+        # local subprocess.
+        assert (await backend.run(['echo', 'ok'], timeout=60)).stdout == 'ok\n'
+        # The 60 s count from when the socket opened, so the handshake used none of them.
+        assert connected_at[0] + 60 <= deadlines[0] <= anyio.current_time() + 60
 
     async def test_a_stalled_handshake_fails_after_its_retries(
         self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
@@ -1046,6 +1068,20 @@ class TestSpritesSandbox:
             env={'LAYERED': 'command'},
         )
         assert (result.exit_code, result.stdout, result.stderr) == (124, '/bin/sh base command', 'error')
+
+    @pytest.mark.parametrize('env', [{}, {'A': '1'}], ids=['no-env', 'env'])
+    async def test_argv_named_like_a_shell_builtin_runs_the_program(
+        self, transport: SpriteTransport, env: dict[str, str]
+    ) -> None:
+        """The wrapper's `sh` must not resolve `argv[0]` as a builtin; only a real `sh` shows that, not a recording."""
+        backend = SpritesSandboxBackend()
+        # `/bin/echo` prints the backslash as is; dash's builtin `echo` would turn `\n` into a newline.
+        assert (await backend.run(['echo', 'a\\nb'], env=env)).stdout == 'a\\nb\n'
+        # No `cd` or `exit` program is on `PATH`, so both exit 127, and `exit` leaves the wrapper to report stderr.
+        assert (await backend.run(['cd', '/'], env=env)).exit_code == 127
+        result = await backend.run(['exit', '3'], env=env)
+        assert result.exit_code == 127
+        assert 'exit' in result.stderr
 
     async def test_env_is_added_to_the_sprite_environment(
         self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch

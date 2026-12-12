@@ -1,14 +1,16 @@
 """A recording stand-in for `DurableContext`.
 
 The real `DurableContext` talks to the durable-execution service, so tests drive a fake that
-reproduces the two behaviours this capability depends on:
+reproduces the behaviours this capability depends on:
 
 - a step result is checkpointed through the SDK's serializer, so a value that cannot be
   serialized fails here exactly as it would in production;
 - a resumed execution serves a completed step from its checkpoint without running the body
   again, and a step whose body raised is recorded as failed;
 - a callback's result suspends the execution until a test resolves the callback, and a resumed
-  execution reads the resolution from the journal.
+  execution reads the resolution from the journal;
+- a wait suspends the execution until a test elapses it, and a resumed execution then passes it
+  straight away.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ import pytest
 
 pytest.importorskip('aws_durable_execution_sdk_python')
 
-from aws_durable_execution_sdk_python.config import CallbackConfig, StepConfig
+from aws_durable_execution_sdk_python.config import CallbackConfig, Duration, StepConfig
 from aws_durable_execution_sdk_python.exceptions import CallbackError, NonDeterministicExecutionError, SuspendExecution
 from aws_durable_execution_sdk_python.serdes import deserialize as _deserialize, serialize as _serialize
 
@@ -45,6 +47,7 @@ class Operation:
     thread_id: int = 0
     callback_id: str | None = None
     callback_config: CallbackConfig | None = None
+    wait_seconds: int | None = None
 
 
 @dataclass
@@ -54,8 +57,11 @@ class ExecutionState:
     durable_execution_arn: str = _ARN
 
 
+@dataclass
 class StepContext:
     """Stand-in for the `StepContext` the SDK passes to a step body."""
+
+    attempt: int = 1
 
 
 class FakeCallback:
@@ -86,6 +92,8 @@ class FakeDurableContext:
         self.journal: list[Operation] = journal or []
         self.operations: list[Operation] = []
         self.invoked: list[str | None] = []
+        self.step_attempt: int | None = 1
+        """The attempt the next step body is told it's on, or `None` for an SDK whose step context has no attempt."""
         self._cursor = 0
 
     def step(
@@ -102,7 +110,7 @@ class FakeDurableContext:
 
         self.invoked.append(name)
         try:
-            value = func(StepContext())
+            value = func(StepContext(self.step_attempt) if self.step_attempt is not None else object())
             payload = self._dump(value)
         except BaseException as exc:
             self.operations.append(Operation(name=name, status='failed', error=exc, config=config))
@@ -128,6 +136,20 @@ class FakeDurableContext:
         )
         self.operations.append(operation)
         return FakeCallback(operation)
+
+    def wait(self, duration: Duration, name: str | None = None) -> None:
+        recorded = self._replay(name)
+        if recorded is None:
+            self.operations.append(Operation(name=name, status='started', wait_seconds=duration.seconds))
+            raise SuspendExecution(f'Wait for {duration.seconds} seconds')
+        # Lambda only invokes the function again once the wait is over.
+        assert recorded.status == 'succeeded', f'wait {name!r} replayed before it elapsed'
+
+    def elapse_waits(self) -> None:
+        """End every started wait, as Lambda does once its time has passed."""
+        for operation in self.operations:
+            if operation.wait_seconds is not None:
+                operation.status = 'succeeded'
 
     def _replay(self, name: str | None) -> Operation | None:
         """The journaled operation at the cursor, if this context is replaying one, after checking it is the same operation."""

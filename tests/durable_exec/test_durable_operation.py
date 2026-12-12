@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import sys
-from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, fields, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, assert_never, cast
 from unittest.mock import AsyncMock
 
@@ -17,20 +20,30 @@ from pydantic_ai import (
     AgentRunResult,
     AgentStreamEvent,
     FinalResultEvent,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
     FunctionToolset,
     ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
     RunContext,
     TextPart,
+    TextPartDelta,
     Tool,
     ToolsetTool,
 )
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools
+from pydantic_ai._model_request_attempts import AttemptTiming
+from pydantic_ai._utils import aclose_if_supported
+from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, ProcessEventStream
 from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
     JournalCallableOperationBackend,
     RoleBasedOperationConfig,
 )
-from pydantic_ai.durable_exec._base import BaseDurabilityCapability
+from pydantic_ai.durable_exec._base import (
+    BaseDurabilityCapability,
+    _await_pending_event_dispatch,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.durable_exec._codec import JSON_CODEC
 from pydantic_ai.durable_exec._operation import (
     CacheIdentity,
@@ -38,6 +51,7 @@ from pydantic_ai.durable_exec._operation import (
     DurableOperation,
     DurableOperationId,
     EventStreamHandlerId,
+    EventStreamHandlerParams,
     IdentityParameterTransport,
     ModelCancelSuspendedResponseId,
     ModelCancelSuspendedResponseParams,
@@ -87,21 +101,21 @@ from pydantic_ai.durable_exec._toolset import (
 from pydantic_ai.durable_exec._utils import (
     CountTokensResult,
     DurableModel,
+    ResolvedOutputModeResult,
     StreamedActivityResult,
     StreamedModelRequestResult,
+    TimedStreamResult,
 )
-from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import ModelRetry, RunCancelled, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    CapabilityEvent,
     DocumentUrl,
     FileUrl,
     ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponseStreamEvent,
-    PartDeltaEvent,
     PartEndEvent,
-    PartStartEvent,
-    TextPartDelta,
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
@@ -110,6 +124,7 @@ from pydantic_ai.messages import (
     _file_digest,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
@@ -119,7 +134,10 @@ from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
+from ..conftest import no_leaked_tasks
+from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..workspace_fakes import FakeWorkspace
 
 JOURNAL_OPERATION_NAMES = {
@@ -238,6 +256,587 @@ class JournalDurability(BaseDurabilityCapability[Any]):
         return _JournalBackend(self)
 
 
+def _tool_events(count: int) -> list[AgentStreamEvent]:
+    events: list[AgentStreamEvent] = []
+    for index in range(count):
+        tool_call_id = str(index)
+        events.append(FunctionToolCallEvent(ToolCallPart('tool', {}, tool_call_id)))
+        events.append(FunctionToolResultEvent(ToolReturnPart('tool', index, tool_call_id)))
+    return events
+
+
+def _call_events(count: int, *, args_size: int = 0) -> list[AgentStreamEvent]:
+    return [
+        FunctionToolCallEvent(ToolCallPart('tool', {'data': 'x' * args_size}, str(index))) for index in range(count)
+    ]
+
+
+def _result_events(count: int, *, size: int = 0) -> list[AgentStreamEvent]:
+    return [FunctionToolResultEvent(ToolReturnPart('tool', 'x' * size, str(index))) for index in range(count)]
+
+
+class BatchingJournalDurability(JournalDurability):
+    """A journal engine that opts into burst dispatch, as Temporal does."""
+
+    @property
+    def _batch_event_stream_dispatch(self) -> bool:
+        return True
+
+
+async def test_event_stream_dispatch_defaults_to_one_unit_per_event() -> None:
+    """Without the opt-in, an engine dispatches each event in its own unit, in stream order, as before batching.
+
+    Cassettes record model requests, not how workflow-side events group into durable units, so a journal checks it.
+    """
+    handled: list[AgentStreamEvent] = []
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        handled.extend([event async for event in stream])
+
+    durability = JournalDurability(event_stream_handler=handler)
+    agent = Agent(TestModel(), name='per-event-events', capabilities=[durability])
+    bound = JournalDurability.from_agent(agent)
+    assert bound is not None
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), agent=agent)
+    events = _tool_events(2)
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        for event in events:
+            yield event
+
+    actual = [event async for event in bound.wrap_run_event_stream(ctx, stream=stream())]
+
+    assert actual == handled == events
+    event_calls = [call for call in bound.calls if call[0].endswith('__event_stream_handler')]
+    assert [call[1] for call in event_calls] == [(event,) for event in events]
+
+
+def test_event_stream_handler_params_keeps_its_single_event_field() -> None:
+    """Custom backends read `params.event`, as before batching: the public params carry one event.
+
+    This is the shape of a public type, which no recorded request exercises.
+    """
+    assert [field.name for field in fields(EventStreamHandlerParams)] == ['event', 'run_context']
+
+
+async def test_a_backend_that_dispatches_per_event_receives_the_public_single_event_params() -> None:
+    """Batching is Temporal's alone, so another engine's event-handler operation gets one public params per event.
+
+    What a backend receives per durable unit is internal, so a journal backend checks it; no cassette records it.
+    """
+    received: list[EventStreamHandlerParams] = []
+
+    class RecordingBackend(_JournalBackend):
+        def bind(self, operation: DurableOperation[Any, Any, Any]) -> Any:
+            if isinstance(operation.operation_id, EventStreamHandlerId):
+                handler = operation.handler
+
+                async def recording(params: Any) -> Any:
+                    received.append(params)
+                    return await handler(params)
+
+                operation = replace(operation, handler=recording)
+            return super().bind(operation)
+
+    class RecordingJournalDurability(JournalDurability):
+        def get_durable_operation_backend(self) -> DurableOperationBackend[Any]:
+            return RecordingBackend(self)
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in stream:
+            pass
+
+    durability = RecordingJournalDurability(event_stream_handler=handler)
+    agent = Agent(TestModel(), name='per-event-public-params', capabilities=[durability])
+    bound = RecordingJournalDurability.from_agent(agent)
+    assert bound is not None
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), agent=agent)
+    events = _tool_events(2)
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        for event in events:
+            yield event
+
+    assert [event async for event in bound.wrap_run_event_stream(ctx, stream=stream())] == events
+    assert [type(params) for params in received] == [EventStreamHandlerParams] * len(events)
+    assert [params.event for params in received] == events
+
+
+async def test_event_stream_dispatch_batches_ready_burst_and_preserves_handler_calls() -> None:
+    """How events group into durable units is internal and recorded by no cassette, so a journal backend checks it."""
+    handled: list[AgentStreamEvent] = []
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        handled.extend([event async for event in stream])
+
+    durability = BatchingJournalDurability(event_stream_handler=handler)
+    agent = Agent(TestModel(), name='batched-events', capabilities=[durability])
+    bound = BatchingJournalDurability.from_agent(agent)
+    assert bound is not None
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), agent=agent)
+    calls, results = _call_events(3), _result_events(3)
+    events = [*calls, *results]
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        for event in events:
+            yield event
+
+    actual = [event async for event in bound.wrap_run_event_stream(ctx, stream=stream())]
+
+    assert actual == handled == events
+    event_calls = [call for call in bound.calls if call[0].endswith('__event_stream_handler')]
+    # The ready calls share one unit; each result goes in its own, as before batching.
+    assert [call[1] for call in event_calls] == [(calls,), *((result,) for result in results)]
+
+
+async def test_event_stream_dispatch_accumulates_while_dispatch_is_in_flight() -> None:
+    """Call events yielded while a unit is in flight join the next one; only a blocked dispatch can show that."""
+    first_dispatch_started = asyncio.Event()
+    finish_first_dispatch = asyncio.Event()
+    batches: list[list[AgentStreamEvent]] = []
+
+    class BlockingJournalDurability(BatchingJournalDurability):
+        async def _dispatch_event_stream_events(self, ctx: RunContext[Any], events: list[AgentStreamEvent]) -> None:
+            batches.append(events)
+            if len(batches) == 1:
+                first_dispatch_started.set()
+                await finish_first_dispatch.wait()
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass
+
+    durability = BlockingJournalDurability(event_stream_handler=handler)
+    events = _call_events(4)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        yield events[0]
+        await first_dispatch_started.wait()
+        yield events[1]
+        yield events[2]
+        finish_first_dispatch.set()
+        yield events[3]
+
+    assert [event async for event in durability.wrap_run_event_stream(ctx, stream=stream())] == events
+    assert batches == [[events[0]], events[1:]]
+
+
+async def test_event_stream_dispatch_propagates_handler_failure_and_closes_stream() -> None:
+    """A handler failure reaches the caller and closes the node stream without leaking the dispatcher task.
+
+    A failing handler and the dispatcher task it runs in are local, so no cassette can produce or observe them.
+    """
+    stream_closed = False
+    handler_error = RuntimeError('handler failed')
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        raise handler_error
+
+    durability = BatchingJournalDurability(event_stream_handler=handler)
+    events = _tool_events(2)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        nonlocal stream_closed
+        try:
+            for event in events:
+                yield event
+        finally:
+            stream_closed = True
+
+    with no_leaked_tasks(), pytest.raises(RuntimeError, match='handler failed') as exc_info:
+        async for _ in durability.wrap_run_event_stream(ctx, stream=stream()):
+            pass
+
+    assert exc_info.value is handler_error
+    assert stream_closed
+
+
+async def test_event_stream_dispatch_propagates_producer_failure_and_closes_stream() -> None:
+    """A node stream failure reaches the caller after the events before it, with the stream closed.
+
+    A node stream that raises mid-way is constructed here, since no recorded model response fails that way.
+    """
+    stream_closed = False
+    producer_error = RuntimeError('producer failed')
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in stream:
+            pass
+
+    durability = BatchingJournalDurability(event_stream_handler=handler)
+    event = _tool_events(1)[0]
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        nonlocal stream_closed
+        try:
+            yield event
+            raise producer_error
+        finally:
+            stream_closed = True
+
+    received: list[AgentStreamEvent] = []
+    with pytest.raises(RuntimeError, match='producer failed') as exc_info:
+        async for item in durability.wrap_run_event_stream(ctx, stream=stream()):
+            received.append(item)
+
+    assert exc_info.value is producer_error
+    assert received == [event]
+    assert stream_closed
+
+
+async def test_event_stream_dispatch_tears_the_stream_down_where_it_ran_when_the_caller_stops_early() -> None:
+    """A caller stopping right after a model response event closes the node stream in the task and context it ran in.
+
+    Where a stream's teardown runs is task scheduling, which no cassette records, so the test breaks out directly.
+    """
+    current: ContextVar[str] = ContextVar('current', default='outside')
+    seen_in_teardown: list[str] = []
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass  # pragma: no cover
+
+    durability = BatchingJournalDurability(event_stream_handler=handler)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    start = PartStartEvent(index=0, part=TextPart('hello'))
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        token = current.set('stream')
+        try:
+            yield start
+        finally:
+            seen_in_teardown.append(current.get())
+            # Raises `ValueError` when run in a different context from the `set`.
+            current.reset(token)
+
+    seen: list[AgentStreamEvent] = []
+    with no_leaked_tasks():
+        # How the agent graph stops a node's stream early: break out, then close it with `aclose_if_supported`.
+        events = durability.wrap_run_event_stream(ctx, stream=stream())
+        try:
+            async for event in events:  # pragma: no branch
+                seen.append(event)
+                break
+        finally:
+            await aclose_if_supported(events)
+
+    assert seen == [start]
+
+    assert seen_in_teardown == ['stream']
+
+
+async def test_event_stream_batching_preserves_model_delta_backpressure() -> None:
+    """The producer must not run ahead of the consumer on model deltas; that is task scheduling no cassette records."""
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass
+
+    durability = BatchingJournalDurability(event_stream_handler=handler)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    part = TextPart('hello ')
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        yield PartStartEvent(index=0, part=part)
+        for delta in ('world', '!'):
+            yield PartDeltaEvent(index=0, delta=TextPartDelta(delta))
+            part.content += delta
+            if delta == 'world':
+                yield _tool_events(1)[0]
+
+    observed_deltas: list[str] = []
+
+    async def observe(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        # Yielding to the scheduler after each event gives a producer without backpressure the chance to run ahead.
+        async for event in stream:  # real-wait: the scheduler yield is what this test proves backpressure against
+            await asyncio.sleep(0)
+            if isinstance(event, PartDeltaEvent):
+                assert isinstance(event.delta, TextPartDelta)
+                observed_deltas.append(event.delta.content_delta)
+
+    batched_stream = durability.wrap_run_event_stream(ctx, stream=stream())
+    observed_stream = ProcessEventStream(observe).wrap_run_event_stream(ctx, stream=batched_stream)
+    chunks: list[str] = []
+    deltas: list[str] = []
+    async for event in observed_stream:
+        if isinstance(event, PartStartEvent):
+            assert isinstance(event.part, TextPart)
+            chunks.append(event.part.content)
+        elif isinstance(event, PartDeltaEvent):
+            assert isinstance(event.delta, TextPartDelta)
+            deltas.append(event.delta.content_delta)
+            chunks.append(chunks[-1] + event.delta.content_delta)
+
+    assert observed_deltas == deltas == ['world', '!']
+    assert chunks == ['hello ', 'hello world', 'hello world!']
+
+
+async def test_event_stream_dispatch_does_not_block_embedded_tool_execution() -> None:
+    """Tools run while a call event is being dispatched; the interleaving is only observable with a blocked dispatch."""
+    dispatch_started = asyncio.Event()
+    finish_dispatch = asyncio.Event()
+    ordering: list[str] = []
+
+    class BlockingJournalDurability(BatchingJournalDurability):
+        async def _dispatch_event_stream_events(self, ctx: RunContext[Any], events: list[AgentStreamEvent]) -> None:
+            ordering.append('dispatch started')
+            dispatch_started.set()
+            await finish_dispatch.wait()
+            ordering.append('dispatch finished')
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass
+
+    durability = BlockingJournalDurability(event_stream_handler=handler)
+    call, result = _tool_events(1)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        yield call
+        await dispatch_started.wait()
+        ordering.append('tool started')
+        finish_dispatch.set()
+        yield result
+
+    assert [event async for event in durability.wrap_run_event_stream(ctx, stream=stream())] == [call, result]
+    assert ordering == [
+        'dispatch started',
+        'tool started',
+        'dispatch finished',
+        'dispatch started',
+        'dispatch finished',
+    ]
+
+
+async def test_model_request_waits_for_events_pulled_before_it() -> None:
+    """A model request starts only once the events its node pulled before it reached the handler.
+
+    The ordering is between local tasks, which no cassette records, so a journal engine slows the dispatch down.
+    """
+    ordering: list[str] = []
+
+    @dataclass
+    class Announced(CapabilityEvent, namespace='test_durable_operation.announced'):
+        pass
+
+    class Announce(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            await ctx.emit(Announced())
+            return request_context
+
+    class SlowJournalDurability(BatchingJournalDurability):
+        async def _dispatch_event_stream_events(self, ctx: RunContext[Any], events: list[AgentStreamEvent]) -> None:
+            ordering.append('dispatch started')
+            for _ in range(10):  # real-wait: yields that let a request which skips the wait start first
+                await asyncio.sleep(0)
+            ordering.append('dispatch finished')
+
+    async def model_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        ordering.append('model request started')
+        yield 'Hi!'
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass
+
+    agent = Agent(
+        FunctionModel(stream_function=model_function),
+        name='waits-for-dispatch',
+        capabilities=[SlowJournalDurability(event_stream_handler=handler), Announce()],
+    )
+
+    assert (await agent.run('Hello')).output == 'Hi!'
+    assert ordering == ['dispatch started', 'dispatch finished', 'model request started']
+
+
+async def test_a_delegated_run_does_not_wait_for_the_delegating_run_s_dispatch() -> None:
+    """A tool the stream starts inherits the dispatch, but a model request of the agent it delegates to starts at once.
+
+    The wait is a local task dependency between runs, which no cassette records, so the test drives it directly.
+    """
+    dispatch_started = asyncio.Event()
+    finish_dispatch = asyncio.Event()
+    ordering: list[str] = []
+
+    class BlockingJournalDurability(BatchingJournalDurability):
+        async def _dispatch_event_stream_events(self, ctx: RunContext[Any], events: list[AgentStreamEvent]) -> None:
+            dispatch_started.set()
+            await finish_dispatch.wait()
+            ordering.append('delegating run dispatch finished')
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass  # pragma: no cover
+
+    durability = BlockingJournalDurability(event_stream_handler=handler)
+    event = _tool_events(1)[0]
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='delegating')
+
+    async def delegated_model_request() -> None:
+        await _await_pending_event_dispatch('delegate')
+        ordering.append('delegate model request started')
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        yield event
+        await dispatch_started.wait()
+        # Like a tool task the stream starts, the delegate's task inherits the dispatch through its context.
+        await asyncio.create_task(delegated_model_request())
+        finish_dispatch.set()
+
+    assert [item async for item in durability.wrap_run_event_stream(ctx, stream=stream())] == [event]
+    assert ordering == ['delegate model request started', 'delegating run dispatch finished']
+
+
+@pytest.mark.parametrize('payload_size', [10, 1_000_000], ids=['small', 'large'])
+async def test_how_events_split_into_units_does_not_depend_on_their_size(payload_size: int) -> None:
+    """Units split by event type only, so a change in how events serialize can't change an in-flight run's units.
+
+    Unit boundaries are internal and need payloads of chosen sizes, which a recording can't vary.
+    """
+    batches: list[list[AgentStreamEvent]] = []
+
+    class RecordingJournalDurability(BatchingJournalDurability):
+        async def _dispatch_event_stream_events(self, ctx: RunContext[Any], events: list[AgentStreamEvent]) -> None:
+            batches.append(events)
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass  # pragma: no cover
+
+    durability = RecordingJournalDurability(event_stream_handler=handler)
+    events = [*_call_events(3, args_size=payload_size), *_result_events(3, size=payload_size)]
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        for event in events:
+            yield event
+
+    assert [event async for event in durability.wrap_run_event_stream(ctx, stream=stream())] == events
+    # Results of tools run in parallel could add up past a payload limit, so each goes alone; the calls come from
+    # one model response, which already fit in a payload.
+    assert [len(batch) for batch in batches] == [3, 1, 1, 1]
+
+
+@pytest.mark.parametrize('count', [1, 2], ids=['failed-event', 'event-after-the-failed-one'])
+async def test_model_request_after_a_failed_dispatch_does_not_start(count: int) -> None:
+    """A model request waiting on a failed burst raises a plain error chained from the handler's, and doesn't start.
+
+    A failed dispatch is a local handler failure, which no cassette can produce, so the test raises it directly.
+    """
+    handler_error = RuntimeError('handler failed')
+    dispatch_started = asyncio.Event()
+    waiting = asyncio.Event()
+    waiters: list[asyncio.Task[None]] = []
+
+    class FailingJournalDurability(BatchingJournalDurability):
+        async def _dispatch_event_stream_events(self, ctx: RunContext[Any], events: list[AgentStreamEvent]) -> None:
+            dispatch_started.set()
+            await waiting.wait()
+            raise handler_error
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass  # pragma: no cover
+
+    durability = FailingJournalDurability(event_stream_handler=handler)
+    events = [FunctionToolCallEvent(ToolCallPart('tool', {}, str(index))) for index in range(count)]
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    async def wait_like_a_model_request() -> None:
+        waiting.set()
+        await _await_pending_event_dispatch(ctx.run_id)
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        yield events[0]
+        if count == 2:
+            # Only once the first unit is in flight, so the second call is a later unit rather than part of it.
+            await dispatch_started.wait()
+            yield events[1]
+        # A task started here shares the pulling task's context, as a model request run inside a tool would.
+        waiters.append(asyncio.create_task(wait_like_a_model_request()))
+        await asyncio.Event().wait()
+
+    with pytest.raises(RuntimeError, match='handler failed'):
+        async for _ in durability.wrap_run_event_stream(ctx, stream=stream()):
+            pass  # pragma: no cover
+    (waiter,) = waiters
+    with pytest.raises(
+        RuntimeError, match='failed for an earlier event, so this model request was not started'
+    ) as raised:
+        await waiter
+    assert raised.value.__cause__ is handler_error
+
+
+async def test_model_request_wait_propagates_its_own_cancellation() -> None:
+    """Cancelling a model request that waits on a stuck dispatch cancels it rather than letting it resume.
+
+    Cancellation of a local wait is task scheduling, which no cassette records, so the test drives it directly.
+    """
+    dispatch_started = asyncio.Event()
+    waiting = asyncio.Event()
+    resumed = False
+
+    class StuckJournalDurability(BatchingJournalDurability):
+        async def _dispatch_event_stream_events(self, ctx: RunContext[Any], events: list[AgentStreamEvent]) -> None:
+            dispatch_started.set()
+            await asyncio.Event().wait()
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass  # pragma: no cover
+
+    durability = StuckJournalDurability(event_stream_handler=handler)
+    event = _tool_events(1)[0]
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        nonlocal resumed
+        yield event
+        await dispatch_started.wait()
+        waiting.set()
+        await _await_pending_event_dispatch(ctx.run_id)
+        resumed = True  # pragma: no cover
+
+    async def consume() -> None:
+        async for _ in durability.wrap_run_event_stream(ctx, stream=stream()):
+            pass  # pragma: no cover
+
+    consumer = asyncio.create_task(consume())
+    await waiting.wait()
+    await asyncio.sleep(0)
+    consumer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await consumer
+    assert not resumed
+
+
+async def test_event_stream_handler_operation_preserves_one_handler_call_per_event() -> None:
+    """A burst is one durable unit, but the handler is still called once per event; the unit count is internal."""
+    handled: list[AgentStreamEvent] = []
+    handler_calls = 0
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        nonlocal handler_calls
+        handler_calls += 1
+        handled.extend([event async for event in stream])
+
+    durability = BatchingJournalDurability(event_stream_handler=handler)
+    agent = Agent(TestModel(), name='burst-handler-calls', capabilities=[durability])
+    bound = BatchingJournalDurability.from_agent(agent)
+    assert bound is not None
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), agent=agent)
+    events = _call_events(2)
+
+    async def stream() -> AsyncIterator[AgentStreamEvent]:
+        for event in events:
+            yield event
+
+    assert [event async for event in bound.wrap_run_event_stream(ctx, stream=stream())] == events
+
+    # The burst is one durable unit, but the handler still sees each event in its own call, as without batching.
+    event_calls = [call for call in bound.calls if call[0].endswith('__event_stream_handler')]
+    assert [call[1] for call in event_calls] == [(events,)]
+    assert handled == events
+    assert handler_calls == len(events)
+
+
 async def test_durability_forces_sequential_tools_inside_durable_context() -> None:
     class SequentialJournalDurability(JournalDurability):
         engine_spec = replace(JournalDurability.engine_spec, sequential_tools_in_durable_context=True)
@@ -253,6 +852,213 @@ async def test_durability_forces_sequential_tools_inside_durable_context() -> No
         return cast(AgentRunResult[Any], object())
 
     await bound.wrap_run(ctx, handler=handler)
+
+
+async def test_cancelled_model_stream_unit_fails_unless_the_engine_returns_its_output() -> None:
+    """A model stream unit cancelled after it produced output still fails by default, rather than returning it.
+
+    Only an engine that waits for the unit's result on a cancellation, like Temporal, returns the output.
+    """
+    streamed = asyncio.Event()
+
+    async def stream_then_block(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'partial'
+        streamed.set()
+        await asyncio.Event().wait()
+
+    async def drain(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in stream:
+            pass
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_then_block),
+        name='cancelled_stream',
+        # The durability's handler has the run stream its model request through the unit.
+        capabilities=[JournalDurability(event_stream_handler=drain)],
+    )
+    # Cancelled from outside, as the engine cancels a durable container: a `CancellationToken` can't be used inside one.
+    run = asyncio.create_task(agent.run('Hello'))
+    # Also stop waiting if the run ends first, so a run that never streams fails below rather than hanging here.
+    streaming = asyncio.create_task(streamed.wait())
+    await asyncio.wait({run, streaming}, return_when=asyncio.FIRST_COMPLETED)
+    streaming.cancel()
+    run.cancel()
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await run
+    run_cancelled = RunCancelled.from_cancellation(exc_info.value)
+    assert run_cancelled is not None
+    # The unit failed, so the run didn't get what it streamed: only a Temporal model activity hands that over.
+    response = run_cancelled.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.state == 'interrupted'
+    assert response.parts == []
+
+
+class _Suspended(Exception):
+    """Stands in for the error an engine's durable sleep ends the container's attempt with until its timer fires."""
+
+
+class _DelayedContinuationModel(ScriptedContinuationModel):
+    def continuation_delay(self, response: ModelResponse) -> float | None:
+        return 0.01
+
+
+def _delayed_continuation_model() -> _DelayedContinuationModel:
+    return _DelayedContinuationModel(
+        responses=[
+            scripted_response(
+                texts=['The answer '], state='suspended', provider_response_id='cont1', input_tokens=5, output_tokens=2
+            ),
+            scripted_response(texts=['is 42.'], provider_response_id='cont2', input_tokens=3, output_tokens=4),
+        ],
+        segments=[
+            StreamSegment(
+                texts=['The answer '], state='suspended', provider_response_id='cont1', input_tokens=5, output_tokens=2
+            ),
+            StreamSegment(
+                texts=['is 42.'], state='complete', provider_response_id='cont2', input_tokens=3, output_tokens=4
+            ),
+        ],
+    )
+
+
+class SleepingJournalDurability(JournalDurability):
+    engine_spec = replace(JournalDurability.engine_spec, control_flow_error_types=(_Suspended,))
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        super().__init__()
+        self.sleeps: list[float] = []
+        self._error = error
+
+    async def durable_sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        if self._error is not None:
+            raise self._error
+
+
+async def _ignore_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in stream:
+        pass
+
+
+def _sleeping_agent(
+    model: _DelayedContinuationModel, durability: SleepingJournalDurability, *, stream: bool
+) -> Agent[None, str]:
+    """An agent whose model requests stream when `stream` is set, as an event stream handler makes them."""
+    capabilities: list[AbstractCapability[None]] = [ProcessEventStream(_ignore_events)] if stream else []
+    capabilities.append(durability)
+    return Agent(model, name='sleeping', deps_type=type(None), capabilities=capabilities)
+
+
+_RESUMED_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart(content='go')]),
+    scripted_response(
+        texts=['The answer '], state='suspended', provider_response_id='cont1', input_tokens=5, output_tokens=2
+    ),
+]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_durable_sleep_waits_between_polls(stream: bool) -> None:
+    """In the durable context, the wait before polling a suspended response again is the capability's `durable_sleep`."""
+    durability = SleepingJournalDurability()
+    agent = _sleeping_agent(_delayed_continuation_model(), durability, stream=stream)
+
+    assert (await agent.run('go')).output == 'The answer is 42.'
+    assert durability.sleeps == [0.01]
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+@pytest.mark.parametrize('stream', [False, True])
+async def test_durable_sleep_suspension_leaves_job_running(stream: bool, resumed: bool) -> None:
+    """A suspension error from `durable_sleep` ends the run but leaves the job for the replayed run to continue.
+
+    An engine like AWS Lambda waits by ending the attempt and running the container again once its timer fires, so
+    cancelling the job would leave the replayed run nothing to continue. That holds for the wait before continuing a
+    suspended response the run was resumed with, too.
+    """
+    model = _delayed_continuation_model()
+    durability = SleepingJournalDurability(error=_Suspended())
+    agent = _sleeping_agent(model, durability, stream=stream)
+
+    with pytest.raises(_Suspended):
+        if resumed:
+            await agent.run(message_history=_RESUMED_HISTORY)
+        else:
+            await agent.run('go')
+    assert durability.sleeps == [0.01]
+    assert model.cancelled == []
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_durable_sleep_failure_cancels_job(stream: bool) -> None:
+    """Any other error from `durable_sleep` gives up on the job, so it's cancelled rather than left running."""
+    model = _delayed_continuation_model()
+    durability = SleepingJournalDurability(error=RuntimeError('timer failed'))
+    agent = _sleeping_agent(model, durability, stream=stream)
+
+    with pytest.raises(RuntimeError, match='timer failed'):
+        await agent.run('go')
+    assert [response.provider_response_id for response in model.cancelled] == ['cont1']
+
+
+async def test_engine_without_durable_timer_keeps_registered_sleep() -> None:
+    """An engine that doesn't override `durable_sleep` leaves the waits as they are, so `Agent.using_sleep` still applies."""
+    delays: list[float] = []
+
+    async def record(seconds: float) -> None:
+        delays.append(seconds)
+
+    agent = Agent(_delayed_continuation_model(), name='plain', capabilities=[JournalDurability()])
+    with Agent.using_sleep(record):
+        assert (await agent.run('go')).output == 'The answer is 42.'
+    assert delays == [0.01]
+
+    # The default an override can fall back on is a plain sleep.
+    await JournalDurability().durable_sleep(0)
+
+
+class _UnrecordedToolsDurability(SleepingJournalDurability):
+    engine_spec = replace(SleepingJournalDurability.engine_spec, wrapped_toolset_kinds=frozenset())
+
+
+@pytest.mark.parametrize('recorded', [True, False])
+async def test_nested_run_in_tool_waits_with_plain_sleep(recorded: bool) -> None:
+    """A nested run in a tool waits with a plain sleep rather than a timer that suspends the container.
+
+    Inside the tool's durable unit, the unit is what's recorded. A tool that runs in the container without one, like
+    a tool opted out of its unit, isn't recorded either, and neither are the nested run's requests: a container woken
+    from the suspension would make them again.
+    """
+    durability = SleepingJournalDurability() if recorded else _UnrecordedToolsDurability()
+    outer = Agent(TestModel(call_tools=['delegate']), name='sleeping_outer', capabilities=[durability])
+
+    @outer.tool_plain
+    async def delegate() -> str:
+        return (await Agent(_delayed_continuation_model()).run('go')).output
+
+    assert (await outer.run('go')).output == snapshot('{"delegate":"The answer is 42."}')
+    assert durability.sleeps == []
+
+
+async def test_nested_run_with_own_durability_uses_its_own_sleep() -> None:
+    """A nested run with a durability capability of its own waits with that capability's `durable_sleep`.
+
+    Its own registration shadows the one it inherited from the outer run, whose sleep isn't used.
+    """
+    outer_durability = _UnrecordedToolsDurability()
+    inner_durability = SleepingJournalDurability()
+    outer = Agent(TestModel(call_tools=['delegate']), name='sleeping_outer', capabilities=[outer_durability])
+    inner = Agent(_delayed_continuation_model(), name='sleeping_inner', capabilities=[inner_durability])
+
+    @outer.tool_plain
+    async def delegate() -> str:
+        return (await inner.run('go')).output
+
+    assert (await outer.run('go')).output == snapshot('{"delegate":"The answer is 42."}')
+    assert outer_durability.sleeps == []
+    assert inner_durability.sleeps == [0.01]
 
 
 def test_prepare_run_context_without_agent() -> None:
@@ -551,7 +1357,9 @@ async def test_mcp_tool_config_dispatches_durable_and_inline_calls(monkeypatch: 
 
     from pydantic_ai.mcp import MCPToolset
 
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp')
+    mcp_toolset = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp', init_timeout=READINESS_WAIT_TIMEOUT
+    )
     tool = ToolsetTool(
         toolset=mcp_toolset,
         tool_def=ToolDefinition(name='configured'),
@@ -1287,6 +2095,72 @@ async def test_durable_model_replays_streamed_segment_results() -> None:
             (recorded.events, response),
         ]
     )
+
+
+def test_streamed_model_request_results_round_trip_through_the_json_codec() -> None:
+    """Each shape a streamed model request's unit returns decodes as itself, a `TimedStreamResult` included.
+
+    A `TimedStreamResult` with an output mode also validates as a `ResolvedOutputModeResult`, which would drop its
+    timing; the union picks the shape that sets the most fields.
+    """
+    response = ModelResponse(parts=[TextPart('Hello world')])
+    timing = AttemptTiming(datetime(2026, 1, 1, tzinfo=UTC), timedelta(seconds=1.5))
+    results: list[StreamedModelRequestResult] = [
+        response,
+        ResolvedOutputModeResult(response=response, output_mode='tool'),
+        TimedStreamResult(response=response, timing=timing),
+        TimedStreamResult(response=response, timing=timing, output_mode='native'),
+    ]
+    for result in results:
+        assert (
+            JSON_CODEC.load(StreamedModelRequestResult, JSON_CODEC.dump(StreamedModelRequestResult, result)) == result
+        )
+
+
+async def test_durable_model_replays_a_resolved_output_mode_as_the_answering_model_sent_it() -> None:
+    """A recorded `ResolvedOutputModeResult` replays against parameters prepared with its mode.
+
+    A `FallbackModel` prepares them as they are, so the replay applies what its candidate's `prepare_request` did on
+    resolving `'auto'`: Tool Output doesn't allow text, and Native and Prompted Output don't offer the output tools.
+    """
+    response = ModelResponse(parts=[TextPart('{"response": "Paris"}')])
+    results: list[StreamedModelRequestResult] = [
+        ResolvedOutputModeResult(response=response, output_mode='tool'),
+        ResolvedOutputModeResult(response=response, output_mode='prompted'),
+    ]
+
+    async def stream_segment(request: ModelRequestContext) -> StreamedModelRequestResult:
+        return results.pop(0)
+
+    async def unused_request(request: ModelRequestContext) -> ModelResponse: ...  # pragma: no branch
+
+    async def unused_compact(  # pragma: no branch
+        request: ModelRequestContext, instructions: str | None
+    ) -> ModelResponse: ...
+
+    async def unused_cancel(response: ModelResponse) -> None: ...  # pragma: no branch
+
+    async def unused_count(request: ModelRequestContext) -> RequestUsage: ...  # pragma: no branch
+
+    model = DurableModel(
+        FallbackModel(TestModel()),
+        request_segment=unused_request,
+        request_stream_segment=stream_segment,
+        compact_messages_segment=unused_compact,
+        cancel_suspended_response_segment=unused_cancel,
+        count_tokens_segment=unused_count,
+    )
+    parameters = ModelRequestParameters(
+        output_mode='auto', output_tools=[ToolDefinition(name='final_result', kind='output')], allow_text_output=True
+    )
+
+    replayed: list[tuple[str, bool, list[str]]] = []
+    for _ in range(2):
+        async with model.request_stream([], None, parameters) as stream:
+            prepared = stream.model_request_parameters
+            replayed.append((prepared.output_mode, prepared.allow_text_output, [t.name for t in prepared.output_tools]))
+
+    assert replayed == snapshot([('tool', False, ['final_result']), ('prompted', True, [])])
 
 
 async def test_base_durable_model_compact_messages_dispatches_bound_operation() -> None:
@@ -2440,18 +3314,53 @@ def test_tool_call_result_nested_return_cannot_widen_the_record(nested_record: s
         assert type(loaded.result.return_value[0]) is dict
 
 
-def test_journal_written_before_records_loads_completely():
-    """A journal entry an earlier worker wrote has no record, and still decodes with every file it held.
+@pytest.mark.parametrize('shape', ['top-level', 'list', 'nested'])
+def test_journal_written_before_records_loads_like_any_other_history(shape: str):
+    """A journal entry an earlier worker wrote has no record, and decodes as history saved before records does.
 
-    The application's own worker wrote it, so a run in flight across an upgrade keeps its tool results.
+    Only an HTTP(S) URL is rebuilt as a file, with `force_download` reset. A provider file URL or an
+    uploaded file comes back as the mapping it was journaled as.
     """
+    local = ImageUrl('https://example.com/chart.png', force_download='allow-local', media_type='image/png')
+    others: list[FileUrl | UploadedFile] = [
+        DocumentUrl('s3://bucket/report.pdf'),
+        DocumentUrl('gs://bucket/report.pdf'),
+        UploadedFile('file-1', 'openai'),
+    ]
+    content = {
+        'top-level': local,
+        'list': [local, *others],
+        'nested': {'outer': {'files': [local, *others]}},
+    }[shape]
+    journaled = _CALL_TOOL_RESULT_ADAPTER.dump_python(_ToolReturn(result=content), mode='json')
+    assert journaled['content_file_digests']
+    del journaled['content_file_digests']
+
+    loaded = JSON_CODEC.load(CallToolResult, journaled).result
+
+    expected_local = ImageUrl('https://example.com/chart.png', media_type='image/png', identifier=local.identifier)
+    if shape == 'top-level':
+        assert loaded == expected_local
+        assert loaded.force_download is False
+        return
+    files = loaded if shape == 'list' else loaded['outer']['files']
+    assert files == [expected_local, *(_dumped_file(item) for item in others)]
+    assert files[0].force_download is False
+    assert [type(item) for item in files[1:]] == [dict, dict, dict]
+
+
+def test_journal_with_a_record_keeps_its_files():
+    """A journal entry written with its record decodes every file it held, and its file-shaped data as data."""
     files: list[FileUrl | UploadedFile] = [
         UploadedFile('file-1', 'openai'),
         DocumentUrl('s3://bucket/report.pdf'),
-        ImageUrl('https://example.com/chart.png', force_download=True),
+        ImageUrl('https://example.com/chart.png', force_download='allow-local'),
     ]
-    result = _ToolReturn(result=files)
-    journaled = _CALL_TOOL_RESULT_ADAPTER.dump_python(result, mode='json')
-    del journaled['content_file_digests']
+    lookalike = _dumped_file(UploadedFile('file-2', 'openai'))
+    result = _ToolReturn(result={'files': files, 'rows': [lookalike]})
 
-    assert JSON_CODEC.load(CallToolResult, journaled) == result
+    loaded = JSON_CODEC.load(CallToolResult, JSON_CODEC.dump(CallToolResult, result))
+
+    assert loaded == result
+    assert loaded.result['files'][2].force_download == 'allow-local'
+    assert type(loaded.result['rows'][0]) is dict

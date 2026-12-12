@@ -1,6 +1,7 @@
 """Show a restored conversation the way its turns streamed, without running any tool again."""
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 
 from rich.console import Console
 
@@ -9,6 +10,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     RetryFeedbackPart,
     TextPart,
     ThinkingPart,
@@ -17,6 +20,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
+from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
 
@@ -53,26 +57,32 @@ async def render_history(
 
     Tool output that only streamed (shell previews, diffs) is not saved, so a tool shows its call header.
     """
-    starts = turn_starts(messages)
-    hidden = max(len(starts) - turns, 0)
-    if hidden:
-        messages = messages[starts[hidden] :]
-        console.print(
-            f'{hidden} earlier turn{"s" if hidden > 1 else ""} not shown; the model still has them.',
-            style=theme.color(theme.MUTED),
-        )
-        console.print()
-    seen_runs: set[str] = set()
-    for message in messages:
-        # A prompt in a run already shown was a steer, which the transcript never echoed.
-        steered = message.run_id in seen_runs
-        if message.run_id is not None:
-            seen_runs.add(message.run_id)
-        if isinstance(message, ModelRequest):
-            await _render_request(message, steered=steered, console=console, renderer=renderer)
-            continue
-        await _render_response(message, renderer=renderer)
-    await renderer.finish()
+    surface = console.file if isinstance(console.file, PromptSurface) else None
+    # Hold a live PromptSurface until finish() ends each MarkdownBlock; otherwise a released compact
+    # surface prints and marks a block printed on PartStartEvent before PartEndEvent flushes its text.
+    with surface.held(leave_screen=False) if surface is not None else nullcontext():
+        starts = turn_starts(messages)
+        hidden = max(len(starts) - turns, 0)
+        if hidden:
+            messages = messages[starts[hidden] :]
+            console.print(
+                f'{hidden} earlier turn{"s" if hidden > 1 else ""} not shown; the model still has them.',
+                style=theme.color(theme.MUTED),
+            )
+            console.print()
+        seen_runs: set[str] = set()
+        for message in messages:
+            # A prompt in a run already shown was a steer, which the transcript never echoed.
+            steered = message.run_id in seen_runs
+            if message.run_id is not None:
+                seen_runs.add(message.run_id)
+            if isinstance(message, ModelRequest):
+                await _render_request(message, steered=steered, console=console, renderer=renderer)
+                continue
+            await _render_response(message, renderer=renderer)
+        await renderer.finish()
+    if surface is not None:
+        surface.refresh()
 
 
 async def _render_request(request: ModelRequest, *, steered: bool, console: Console, renderer: StreamRenderer) -> None:
@@ -89,10 +99,10 @@ async def _render_request(request: ModelRequest, *, steered: bool, console: Cons
 
 
 async def _render_response(response: ModelResponse, *, renderer: StreamRenderer) -> None:
-    """Show `response`'s text, thinking, and tool calls as their parts streamed."""
+    """Show `response`'s text, thinking, and tool calls, native ones included, as their parts streamed."""
     for index, part in enumerate(response.parts):
         match part:
-            case TextPart() | ThinkingPart():
+            case TextPart() | ThinkingPart() | NativeToolCallPart() | NativeToolReturnPart():
                 await renderer.on_stream_event(PartStartEvent(index=index, part=part))
                 await renderer.on_stream_event(PartEndEvent(index=index, part=part))
             case ToolCallPart():

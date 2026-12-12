@@ -1,6 +1,6 @@
 ---
 title: Pydantic AI Harness
-description: "Pydantic AI Harness is the official capability library for Pydantic AI: a coding agent, file and shell tools, memory, subagents, and context management."
+description: "Pydantic AI Harness is the official capability SDK and harness for Pydantic AI: a coding agent, file and shell tools, memory, subagents, and context management."
 ---
 
 # Pydantic AI Harness
@@ -9,9 +9,9 @@ description: "Pydantic AI Harness is the official capability library for Pydanti
 
 [![Join Slack](https://img.shields.io/badge/Slack-Join%20Slack-4A154B?logo=slack)](https://logfire.pydantic.dev/docs/join-slack/)
 
-**Pydantic AI Harness** is the official [capability](../capabilities/overview.md) and harness library for [Pydantic AI](../index.md). Every Pydantic AI agent already has a light harness: the typed agent loop, [any model](../models/overview.md), your own tools, structured output. For simple agents that's enough. But set an agent loose on complex, long-running work (fix a codebase, research a question, run for hours unattended) and what it needs around the model grows: a [workspace](filesystem.md) to act in, a [plan](planning.md) it keeps current, [memory](memory.md) that carries across sessions, [sub-agents](subagents.md) to hand work to, [context management](compaction.md) for long runs, and [durable execution](../durable_execution/overview.md) that survives a restart. **Pydantic AI Harness** ships that harness.
+**Pydantic AI Harness** is the official [capability](../capabilities/overview.md) SDK and harness for [Pydantic AI](../index.md). Every Pydantic AI agent already has a light harness: the typed agent loop, [any model](../models/overview.md), your own tools, structured output. For simple agents that's enough. But set an agent loose on complex, long-running work (fix a codebase, research a question, run for hours unattended) and what it needs around the model grows: a [workspace](filesystem.md) to act in, a [plan](planning.md) it keeps current, [memory](memory.md) that carries across sessions, [sub-agents](subagents.md) to hand work to, [context management](compaction.md) for long runs, and [durable execution](../durable_execution/overview.md) that survives a restart. **Pydantic AI Harness** ships that harness.
 
-Everything here is one primitive: a [capability](../capabilities/overview.md), a self-contained unit of agent behavior you add to `capabilities=[...]` on any agent. There are [100+ of them](#capabilities), and complete agents like [Coder](coder.md) and [Researcher](researcher.md) are themselves combinations of capabilities. Use a single capability, compose your own set, or start from the whole coding agent and swap parts out.
+Everything here is one primitive: a [capability](../capabilities/overview.md), a self-contained unit of agent behavior you add to `capabilities=[...]` on any agent. There are [100+ of them](#capabilities), and complete agents like [Coder](coder.md) and [Researcher](researcher.md) are themselves combinations of capabilities. Use a single capability, compose your own set, or start from the whole coding agent and swap parts out. [Build your own coding agent in Python](../build-coding-agent.md) walks through all three.
 
 ## Pydantic AI, the harness SDK, `Coder`, and Pax
 
@@ -47,7 +47,7 @@ result = agent.run_sync('Find out why tests/test_parser.py fails and fix the bug
 print(result.output)
 ```
 
-`LocalWorkspace('.')` is where the agent works: its file tools and commands run on your machine, in this directory. It is not a sandbox, so commands can reach anything you can. To run the same agent in an isolated cloud machine, swap it for a sandbox capability (Modal, E2B, Render, Sprites, Daytona, or boxd); see [Workspaces](#workspaces).
+`LocalWorkspace('.')` is where the agent works: its file tools and commands run on your machine, in this directory. It is not a sandbox, so commands can reach anything you can. To run the same agent in an isolated cloud machine, swap it for a sandbox capability (Modal, E2B, Render, Sprites, Daytona, boxd, or AgentCore); see [Workspaces](#workspaces).
 
 With [Modal](modal-sandbox.md), for example:
 
@@ -97,6 +97,57 @@ agent = Agent(
 
 On a remote sandbox, `Coder` names the working directory and loads repo instructions at run start, so it creates the sandbox before the model's first request.
 
+Compose your own when `Coder`'s own settings cannot give you the agent you want. A code reader that greps and reads but never writes or runs anything nearly works with `Coder`: a read-only workspace (`LocalWorkspace('.', read_only=True)`) refuses every write and every command, and narrows the file tools to the read-only set. What no `Coder` setting does is take the shell away. It always adds [`Shell`](shell.md)'s `shell` tool, so the model is offered a shell, calls it, and gets the workspace's read-only refusal back as a failed tool result, instead of never having had the tool. Composing the same agent from capabilities leaves the tool out of the toolset:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold, LocalWorkspace
+from pydantic_ai_harness import FileSystem, RepoContext
+from pydantic_ai_harness.compaction import ClearToolResults
+from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
+
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[
+        LocalWorkspace('.'),
+        FileSystem(tools=['read_file', 'list_files', 'grep']),  # no write or edit tool
+        RepoContext(),  # your AGENTS.md and CLAUDE.md
+        CompactionThreshold(fraction=0.8),  # compacts long runs to stay inside the window
+        ClearToolResults(keep_pairs=3),
+        ToolOutputLimits(),  # one large file cannot flood the context
+    ],
+    instructions='Answer from the code. Quote the file and line you got each claim from.',
+)
+```
+
+There is no `Shell` and no write tool in that list, so the agent has no way to run a command or change a file: the capabilities an agent does not have are the clearest statement of what it cannot do. The run itself still writes: [`ToolOutputLimits`](tool-output-limits.md) spills an oversized result to `.pydantic-ai-harness/` in the workspace's working directory.
+
+That is the whole pattern: pick the capabilities you want, configure them, and leave out the ones you do not. Each one is documented on its own page.
+
+### Containing what an agent may do
+
+Leaving a capability out bounds an agent, but it is not containment: an agent that *has* `Shell` can run anything the user running it can. `allowed_commands` and `allowed_patterns` are guardrails against accidents, not a security boundary. The allowlist matches only a command's first token, and an allowlisted `git` or `python` can spawn whatever it likes; see the warning on [Shell](shell.md#command-controls).
+
+The workspace is the layer that bounds where commands run, and how far it bounds them depends on which one you pick. Wrapping one puts `Coder` unchanged inside it:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness import BubblewrappedWorkspace, Coder
+
+agent = Agent(
+    '{{ anthropic:large }}',
+    capabilities=[
+        BubblewrappedWorkspace(LocalWorkspace('/srv/app')),
+        Coder(),
+    ],
+)
+```
+
+That keeps a trusted agent from accidentally writing outside its working directory: the file tools and commands can write only there, the rest of the host is mounted read-only, `/tmp` is private, and there is no network unless you pass `network=True`.
+
+It is not a security boundary, and not a sandbox for untrusted code or an untrusted agent, which is how [`BubblewrappedWorkspace`](bubblewrap-sandbox.md) puts it itself. Commands share the host kernel and can read every file the host user can, SSH keys and cloud credentials included, and show them to the model; they can signal the user's other processes, and background jobs outlive the run. An agent you do not trust belongs on a machine that is not yours: [E2B](e2b-sandbox.md), [Modal](modal-sandbox.md) and [Smol](smol-sandbox.md) run commands in an isolated cloud sandbox, and the [workspace list](#workspaces) has the rest.
+
 ## Workspaces
 
 A [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/) is where the agent's files and commands live: your machine with `LocalWorkspace`, or an isolated sandbox. Harness capabilities never pick one for you. Attach one, or the run fails at its start and tells you what to attach.
@@ -138,6 +189,9 @@ Look up a capability by the problem it solves. The Capabilities section below li
 | The model repeats the same tool call without making progress | [`DetectLoops`](detect-loops.md) | The default `action='nudge'` adds a system prompt asking the model to change approach; `action='error'` stops the run with `LoopDetectedError`. |
 | A tool raises an exception and the whole run ends | [`ReportToolErrors`](report-tool-errors.md) | Sends the exception to the model as a failed tool result naming the tool and the exception type, so the model can try another way. `format_error=` replaces the text, for example to include the exception's message. `ModelRetry`, `ToolFailed` and approvals keep their meaning, and `UsageLimits.request_limit` stops a model that keeps calling a failing tool. |
 | The model sends malformed JSON in a tool call | [`RepairToolArguments`](repair-tool-arguments.md) | Runs `json-repair` on the arguments before validation, fixing trailing commas, single-quoted keys and truncated JSON; valid arguments pass through unchanged. Import it from `pydantic_ai_harness.repair_tool_arguments` and install the `repair-tool-arguments` extra. `Coder` includes `RepairToolArguments`, so its `coder` extra installs `json-repair` too. |
+| A delegated task should keep running in the background, be steered or cancelled, or report progress while it runs | [`TaskControl`](subagents.md#task-control) | `SubAgents(..., task_control=TaskControl())` turns delegations into tasks the model manages: they can run in the background, ask questions, be steered or cancelled, and be resumed. `auto_background_after=` moves a long task off the critical path, `max_running_tasks=` caps the tree, and `forward_events=True` surfaces each task's own events. |
+| A delegate must run in another process or on another machine | [`SubAgentWorker` and `RemoteSubAgent`](subagents.md#remote-sub-agents) | The serving side runs `SubAgentWorker`; the delegating side lists each remote agent as a `RemoteSubAgent` by name and reaches it through a `SubAgentTransport`. Runs that share a worker need distinct `run_id`s, because task IDs derive from the run and the tool call. |
+| A delegate's risky tool calls need approval, like the parent's | [delegate approvals](subagents.md#approving-a-delegates-tool-calls) | `SubAgents(forward_deferred_calls=True)` makes a delegate's approval surface on the parent: the delegate call raises `ApprovalRequired`, the parent run ends with `DeferredToolRequests`, and `delegated_requests()` lists the sub-agent's calls for its caller to answer, so one approval flow covers the tree. It is off by default, and is not supported with `task_control` or under durable execution: either combination raises. |
 
 ## Capabilities
 
@@ -172,6 +226,7 @@ Where the agent runs commands and keeps files: this machine, a container, or a s
 | [Render Sandbox](render-sandbox.md) | Harness | Commands and files in an isolated [Render](https://render.com/docs/sandboxes) sandbox |
 | [Sprites Sandbox](sprites-sandbox.md) | Harness | Commands and files in a persistent [Fly.io Sprite](https://sprites.dev) |
 | [boxd Sandbox](boxd-sandbox.md) | Harness | Commands and files in an isolated [boxd](https://boxd.sh) cloud machine |
+| [Bedrock AgentCore Sandbox](bedrock-agentcore-sandbox.md) | Harness | Commands and files in an [Amazon Bedrock AgentCore](https://aws.amazon.com/bedrock/agentcore/) Code Interpreter session in your AWS account |
 | [SSH Workspace](ssh-workspace.md) | Harness | Commands and files on a remote host over your `ssh` client, as your SSH user; not sandboxed there |
 | [Bubblewrapped Workspace](bubblewrap-sandbox.md) | Harness | Wraps another workspace capability so its commands run in a Linux [bubblewrap](https://github.com/containers/bubblewrap) wrapper on that workspace's host (best-effort convenience, not a security boundary) |
 
@@ -194,6 +249,7 @@ Abilities the provider executes natively, and connections to any MCP server.
 |---|---|---|
 | [MCP](../capabilities/mcp.md) | Core | Connect any MCP server's tools; local by default, provider-native connectors opt-in |
 | [Image Generation](../capabilities/image-generation.md) | Core | Generate and edit images; provider-native where supported, sub-agent fallback elsewhere |
+| [Convert Files](convert-files.md) | Harness | Convert images in a format the model rejects, such as HEIC, AVIF, or BMP, into JPEG or PNG for each request |
 
 ### Integrations
 
@@ -229,6 +285,7 @@ Finding and reading things on the open web.
 | [Exa Agent](exa-search.md) | Harness | Delegate open-ended research to the Exa Agent API |
 | [You.com Search](youdotcom.md) | Harness | Web search and page reads via [You.com](https://you.com): query-relevant excerpts or full-page markdown |
 | [You.com Research](youdotcom.md) | Harness | Cited answers and multi-step research via the You.com Answer, Research, and Finance Research APIs |
+| [Firecrawl Search](firecrawl-search.md) | Harness | Web research via [Firecrawl](https://www.firecrawl.dev): search with query-relevant highlights or full-page markdown, and page scraping |
 | [Keenable Search](keenable-search.md) | Harness | Web research via [Keenable](https://keenable.ai): excerpted search and full-page reads, keyless and with no extra to install |
 | [Browser Use](browser-use.md) | Harness | Hand web tasks to an autonomous [browser-use](https://github.com/browser-use/browser-use) agent driving a real browser |
 | [CDP Browser](cdp-browser.md) | Harness | Drive a throwaway Chrome tab with raw DevTools Protocol commands, best from Code Mode |
@@ -242,12 +299,15 @@ How the agent thinks and divides the work.
 | Capability | Package | What it does |
 |---|---|---|
 | [Thinking](../capabilities/thinking.md) | Core | Provider-adaptive extended thinking at configurable effort |
+| [Adaptive Reasoning](adaptive-reasoning.md) | Harness | Raise or lower thinking effort per model request, from what the request answers |
 | [Planning](planning.md) | Harness | Model-owned task plans with a cache-safe live reminder |
-| [Subagents](subagents.md) | Harness | Delegate self-contained tasks to named child agents |
+| [Plan Mode](plan-mode.md) | Harness | Read-only planning mode with bundled `Planning` and in-run plan approval |
+| [Subagents](subagents.md) | Harness | Delegate self-contained tasks to named child agents, in this process or [another](subagents.md#remote-sub-agents), optionally as [tasks the model steers and cancels](subagents.md#task-control) |
 | [Peers](peers.md) | Harness | Discover and message other agent sessions without controlling their runs |
 | [Dynamic Workflow](dynamic-workflow.md) | Harness | The model orchestrates sub-agents from one Python script: fan-out, chain, vote in a single tool call, with hard `max_agent_calls` budgets |
 | [Advisor](advisor.md) | Harness | Let an executor consult a stronger model mid-run |
 | [Background Tools](background-tools.md) | Harness | Run selected tools concurrently; results arrive as follow-up messages |
+| [Timers](timers.md) | Harness | Schedule one-shot or recurring wake-up timers instead of polling or sleeping |
 
 ### Context management
 
@@ -273,13 +333,13 @@ What the agent knows and remembers, loaded when relevant instead of carried in e
 |---|---|---|
 | [Memory](memory.md) | Harness | A persistent, namespaced notebook: bounded prompt injection, on-demand search; in-memory/file/Postgres stores |
 | [Pixeltable](pixeltable.md) | Harness | Read-only, allowlisted tools over Pixeltable tables and embedding indexes, plus a Pixeltable `MemoryStore` |
-| [Conversation Search](conversation-search.md) | Harness | BM25 search over stored history, including turns compaction dropped |
+| [Conversation Search](conversation-search.md) | Harness | Search over stored history, including turns compaction dropped: BM25, or your own index |
 | [Work Log](work-log.md) | Harness | Every tool call with its full result, including calls inside Code Mode, in a log the model searches and reads back |
 | [Skills](skills.md) | Harness | Load [Agent Skill](../capabilities/on-demand.md) (`SKILL.md`) instructions on demand |
 | [Repo Context](repo-context.md) | Harness | Start runs oriented: `AGENTS.md`/`CLAUDE.md` + repository structure |
 | [Report Stale Files](report-stale-files.md) | Harness | Tell the model when a file it read or wrote has since changed or been deleted in the workspace |
 | [Pydantic AI Docs](pydantic-ai-docs.md) | Harness | On-demand Pydantic AI documentation lookup |
-| [Current Time](current-time.md) | Harness | Today's date, or the current hour, in a time zone you pick, without breaking the prompt cache |
+| [Announce Current Time](announce-current-time.md) | Harness | Today's date, or the current hour, in a time zone you pick, without breaking the prompt cache |
 
 ### Control & safety
 
@@ -299,7 +359,7 @@ Bounding what the agent may do, and keeping it on-instructions.
 | [Tool Call Judge](tool-call-judge.md) | Harness | A second model answers one risk question per tool call and blocks the call before the tool function runs |
 | [Approval Reviewer](approval-reviewer.md) | Harness | A second model answers one risk question per call waiting for approval, approves the low-risk ones, and leaves the rest to a person |
 | [Permissions](permissions.md) | Harness | Ask a person before file writes and commands, by permission mode: full access, auto (asks before risky commands), or read-only; allow, ask about, or deny tool calls and shell commands by rule |
-| [Handle Deferred Tool Calls](../capabilities/handle-deferred-tool-calls.md) | Core | Resolve approvals, answers and external results on deferred tool calls inside the run, in place or by waiting for them, durably on Temporal and AWS Lambda |
+| [Handle Deferred Tool Calls](../capabilities/handle-deferred-tool-calls.md) | Core | Resolve approvals, answers and external results on deferred tool calls inside the run, in place or by waiting for them, durably on Temporal, DBOS, AWS Lambda and Absurd |
 | [System Reminders](system-reminders.md) | Harness | Cache-safe re-injection of guidance mid-run to counter instruction fade |
 | [Detect Loops](detect-loops.md) | Harness | Notice repeated tool calls, results, alternations, or responses, or a response repeating itself as it streams, and nudge the model, stop the run, or call your handler |
 | [Report Tool Errors](report-tool-errors.md) | Harness | Send an exception a tool raises to the model as a failed tool result, so the run continues |
@@ -315,6 +375,7 @@ Bounding what the agent may do, and keeping it on-instructions.
 | Capability | Package | What it does |
 |---|---|---|
 | [Capability Creation](capability-creation.md) | Harness | The agent writes, validates, and persists *new capabilities* during a run; the host loads them into a later run via `load_active(workspace)` and `capabilities=` |
+| [Dynamic Output](dynamic-output.md) | Harness | The agent authors, versions, and immediately activates its own Pydantic output model during a run |
 
 ### Execution runtime
 
@@ -322,7 +383,7 @@ Outside the loop: how runs persist, survive failures, and get observed and confi
 
 | Capability | Package | What it does |
 |---|---|---|
-| [Durable execution](../durable_execution/overview.md) | Core | Runs that survive restarts and failures, on nine engines: [Temporal](../durable_execution/temporal.md), [DBOS](../durable_execution/dbos.md), [Prefect](../durable_execution/prefect.md), [Restate](../durable_execution/restate.md), [Airflow](../durable_execution/airflow.md), and the Harness engines AWS Lambda, Absurd, pgtask, and Azure Durable Task below. See the [workspace guide](../workspace.md#durable-execution) for Coder, Shell, and FileSystem |
+| [Durable execution](../durable_execution/overview.md) | Core | Runs that survive restarts and failures, on ten engines: [Temporal](../durable_execution/temporal.md), [DBOS](../durable_execution/dbos.md), [Prefect](../durable_execution/prefect.md), [Restate](../durable_execution/restate.md), [Airflow](../durable_execution/airflow.md), [Hatchet](../durable_execution/hatchet.md), and the Harness engines AWS Lambda, Absurd, pgtask, and Azure Durable Task below. See the [workspace guide](../workspace.md#durable-execution) for Coder, Shell, and FileSystem |
 | [AWS Lambda durability](aws-lambda.md) | Harness | Checkpoint model requests and tool calls into AWS Lambda durable function steps |
 | [Absurd durability](absurd.md) | Harness | Checkpoint model requests, MCP calls, and tool calls into Absurd steps on PostgreSQL |
 | [pgtask durability](pgtask.md) | Harness | Checkpoint model requests, MCP calls, and tool calls into pgtask steps on PostgreSQL |

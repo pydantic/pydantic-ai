@@ -6,6 +6,7 @@ import signal
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from typing import Generic, TypeVar
 
@@ -18,23 +19,31 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.utils import Event
 from rich.console import Console
 from rich.text import Text
+from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.step_persistence import conversations as conversations_store
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, HostEvent, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.forks import USAGE, Forks, parse_fork_args
+from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.ui.menus.fork import fork_conversation
+from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS, DEFAULT_SPINNER
+from tests.pax.menu_script import Script as MenuScript, pick
+from tests.pax.test_sessions import saved_session
 
 PromptT = TypeVar('PromptT')
 
@@ -171,7 +180,13 @@ async def test_cancel_status_and_failures(tmp_path: Path) -> None:
     execute = shell.commands.execute_async
 
     assert await execute('/forks') == 'No forks yet. Start one with /fork [@model] PROMPT.'
-    assert await execute('/fork') == USAGE
+    assert await execute('/fork') == (
+        'Nothing to fork yet. Send a prompt first, or use /fork [@model] PROMPT to run in the background.'
+    )
+    assert (
+        await Forks(console=Console(file=io.StringIO()), history=lambda: [], spawn=shell.fork_session).fork_command([])
+        == USAGE
+    )
     with pytest.raises(ValueError, match='Fork what'):
         await execute('/fork @test')
 
@@ -585,3 +600,179 @@ async def test_exit_cancels_running_forks(tmp_path: Path, monkeypatch: pytest.Mo
         store=SettingsStore(tmp_path / 'config.db'),
     )
     assert 'fork #1 cancelled after' in output.getvalue()
+
+
+async def test_fork_retries_a_locked_end_of_turn_save(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `/fork` whose end-of-turn save is locked out retries it before finishing, saving the full turn."""
+    monkeypatch.setattr(conversations_store, '_BUSY_TIMEOUT_SECONDS', 0.01)
+    output = io.StringIO()
+    other: sqlite3.Connection | None = None
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        assert other is not None
+        # Hold the database lock as the fork's turn ends; release it once that save fails so the retry saves.
+        await anyio.to_thread.run_sync(other.execute, 'BEGIN IMMEDIATE')
+        yield 'forked answer'
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=respond)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    conversations = shell.session.conversations
+    assert conversations is not None
+    other = sqlite3.connect(conversations.database, isolation_level=None, check_same_thread=False)
+    real_save = conversations.save
+    locked_once = False
+
+    async def save_then_unlock(
+        *, summary: ConversationSummary, messages: Sequence[ModelMessage]
+    ) -> ConversationSummary:
+        nonlocal locked_once
+        try:
+            return await real_save(summary=summary, messages=messages)
+        except sqlite3.OperationalError:
+            locked_once = True
+            await anyio.to_thread.run_sync(other.execute, 'COMMIT')
+            raise
+
+    monkeypatch.setattr(conversations, 'save', save_then_unlock)
+    try:
+        await shell.commands.execute_async('/fork check this')
+        (record,) = shell.forks.records
+        await record.task
+    finally:
+        other.close()
+        await shell.close('exit')
+
+    assert locked_once
+    assert record.status == 'done'
+    assert record.session_id is not None
+    saved = await conversations.get(conversation_id=record.session_id)
+    assert saved.summary.outcome == 'completed'
+    assert len(saved.messages) == 2
+    assert 'forked answer' in output.getvalue()
+
+
+@pytest.mark.parametrize('result', [MenuResult(cancelled=True), MenuResult(), pick(None)])
+async def test_fork_conversation_cancel_leaves_session_unchanged(tmp_path: Path, result: MenuResult) -> None:
+    session = saved_session(tmp_path)
+    await session.prompt('first')
+    before_id, before_messages = session.conversation_id, session.messages
+    script = MenuScript(lists=[result], choices=[], texts=[])
+    assert await fork_conversation(session, runners=script.runners) == 'No changes.'
+    assert session.conversation_id == before_id
+    assert session.messages == before_messages
+
+
+async def test_fork_conversation_notices_and_edge_cases(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match='Session persistence is not configured'):
+        await fork_conversation(Session(Agent(TestModel()), deps=None))
+
+    unsaved = saved_session(tmp_path)
+    unsaved.replace_messages([ModelRequest(parts=[UserPromptPart('seed')])])
+    seed_point = ForkPoint(turn=1, message_count=1, prompt='seed', response='', current=True)
+    notice = await fork_conversation(
+        unsaved, runners=MenuScript(lists=[pick(seed_point)], choices=[], texts=[]).runners
+    )
+    assert f'Forked into {unsaved.conversation_id} (1 message).' == notice
+    assert 'Return to the original' not in notice
+
+    compacted_session = saved_session(tmp_path)
+    compacted_session.replace_messages(
+        [
+            ModelRequest(parts=[CompactionPart(content='summary')]),
+            ModelResponse(parts=[TextPart('old')]),
+            ModelRequest(parts=[UserPromptPart('after')], run_id='r2'),
+            ModelResponse(parts=[TextPart('new')], run_id='r2'),
+        ]
+    )
+    await compacted_session.commit_messages(compacted_session.messages)
+    original_id = compacted_session.conversation_id
+    compacted_point = ForkPoint(turn=0, message_count=2, prompt='', response='old', current=False)
+    notice = await fork_conversation(
+        compacted_session, runners=MenuScript(lists=[pick(compacted_point)], choices=[], texts=[]).runners
+    )
+    assert notice == (
+        f'Forked into {compacted_session.conversation_id} (2 of 4 messages). '
+        f'Return to the original with /resume {original_id}. '
+        'Files and tool side effects were not undone.'
+    )
+
+    full_point = ForkPoint(turn=0, message_count=2, prompt='', response='old', current=True)
+    parent_id = compacted_session.conversation_id
+    full_notice = await fork_conversation(
+        compacted_session, runners=MenuScript(lists=[pick(full_point)], choices=[], texts=[]).runners
+    )
+    assert full_notice == (
+        f'Forked into {compacted_session.conversation_id} (2 messages). '
+        f'Return to the original with /resume {parent_id}.'
+    )
+
+
+async def test_slash_fork_command_end_to_end_and_without_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = io.StringIO()
+    shell = create_shell(
+        Agent(TestModel(custom_output_text='reply')),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=160),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        headless=True,
+    )
+    try:
+        await shell.session.prompt('first question')
+        await shell.session.prompt('second question')
+        original_id = shell.session.conversation_id
+        original_messages = shell.session.messages
+        assert len(original_messages) == 4
+
+        with without_terminal('/fork'):
+            with pytest.raises(ValueError, match='/fork opens a terminal menu or prompt'):
+                await shell.commands.execute_async('/fork')
+        assert shell.session.conversation_id == original_id
+
+        turn_1 = fork_points(original_messages)[0]
+        script = MenuScript(lists=[pick(turn_1)], choices=[], texts=[])
+        monkeypatch.setattr(
+            'pydantic_ai_pax.runtime.session_runtime.fork_conversation',
+            partial(fork_conversation, runners=script.runners),
+        )
+
+        notice = await shell.commands.execute_async('/fork')
+        forked_id = shell.session.conversation_id
+        assert forked_id != original_id
+        assert shell.session.messages == original_messages[:2]
+        assert notice == (
+            f'Forked into {forked_id} after turn 1 (2 of 4 messages). '
+            f'Return to the original with /resume {original_id}. '
+            'Files and tool side effects were not undone.'
+        )
+        assert 'first question' in output.getvalue()
+
+        await shell.session.prompt('forked follow-up')
+        assert len(shell.session.messages) == 4
+        assert 'Resumed' in await shell.commands.execute_async(f'/resume {original_id}')
+        assert shell.session.conversation_id == original_id
+        assert shell.session.messages == original_messages
+
+        assert 'Resumed' in await shell.commands.execute_async(f'/resume {forked_id}')
+        assert shell.session.conversation_id == forked_id
+        assert len(shell.session.messages) == 4
+        assert shell.session.messages[:2] == original_messages[:2]
+    finally:
+        await shell.close('exit')

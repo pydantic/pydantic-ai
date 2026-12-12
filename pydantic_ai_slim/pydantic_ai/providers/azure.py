@@ -4,20 +4,29 @@ import os
 from typing import TYPE_CHECKING, Self, overload
 from urllib.parse import urlparse
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._json_schema import (
     JsonSchema,
     JsonSchemaTransformerWithOutputOverride,
 )
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer, merge_profile
+from pydantic_ai.profiles._family import vendor_family_model_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
 from pydantic_ai.profiles.cohere import cohere_model_profile
 from pydantic_ai.profiles.deepseek import deepseek_model_profile
 from pydantic_ai.profiles.grok import grok_model_profile
 from pydantic_ai.profiles.meta import meta_model_profile
 from pydantic_ai.profiles.mistral import mistral_model_profile
-from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile, openai_model_profile
+from pydantic_ai.profiles.openai import (
+    _GPT_6_2_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    OpenAIJsonSchemaTransformer,
+    OpenAIModelProfile,
+    openai_model_profile,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.realtime import RealtimeModelProfile
@@ -46,8 +55,27 @@ except ImportError:  # pragma: no cover
     _api_key_sentinel = None
 
 
+_FOUNDRY_FAMILY_VENDORS = {
+    'kimi': 'moonshotai',
+    'gpt-oss': 'openai',
+    'qwen': 'qwen',
+    'glm': 'zai',
+}
+"""Azure AI Foundry model-name prefixes, as Foundry spells them without a vendor, to the vendor in the shared
+family map whose profile describes them."""
+
 _DEFAULT_VOICE_LIVE_API_VERSION = '2026-07-15'
 """Default Azure AI Voice Live API version when neither `AZURE_VOICELIVE_API_VERSION` nor an argument is set."""
+
+
+def _foundry_family_model_profile(model_name: str) -> ModelProfile | None:
+    """The shared family profile for an Azure AI Foundry model name, on the profile OpenAI-compatible endpoints share."""
+    for prefix, vendor in _FOUNDRY_FAMILY_VENDORS.items():
+        if model_name.startswith(prefix):
+            family = vendor_family_model_profile(f'{vendor}/{model_name}')
+            if family is not None:
+                return merge_profile(OpenAIModelProfile(json_schema_transformer=OpenAIJsonSchemaTransformer), family)
+    return None
 
 
 class AzureProvider(_OpenAISDKProvider):
@@ -148,6 +176,9 @@ class AzureProvider(_OpenAISDKProvider):
                 is_mistral = profile_func is mistral_model_profile
                 break
         if base is None:
+            base = _foundry_family_model_profile(model_name)
+        if base is None:
+            # Any other name, as deployment names are user-chosen (`prod-chat`), keeps the OpenAI fallback.
             # OpenAI models are unprefixed, and inherit their unset `default_cache_retention`: Azure
             # retention likewise ranges from in-memory caching (typically 5-10 minutes, always within an
             # hour) to 24-hour extended retention, which newer models use by default, so there is no
@@ -161,6 +192,13 @@ class AzureProvider(_OpenAISDKProvider):
                 ModelProfile(
                     supports_compaction_on_demand=True,
                     compaction_instructions='system_prompt',
+                ),
+                # `gpt-6.2-sol` and `gpt-6.2-astra` read the top-level `instructions` after the conversation and
+                # never cache them on Azure OpenAI either, while leading input messages are cached (measured on
+                # `gpt-6.2-sol`: https://github.com/pydantic/pydantic-ai/issues/13923). Like OpenAI, this matches
+                # the deployment name, so a deployment named differently from its model opts in with `profile=`.
+                OpenAIModelProfile(
+                    openai_responses_stable_instructions_as_input=model_name.startswith(_GPT_6_2_MODEL_PREFIXES)
                 ),
             )
 
@@ -265,9 +303,9 @@ class AzureProvider(_OpenAISDKProvider):
         *,
         azure_endpoint: str | None = None,
         api_version: str | None = None,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         voice_live_endpoint: str | None = None,
-        voice_live_api_key: str | None = None,
+        voice_live_api_key: str | SecretStr | None = None,
         voice_live_api_version: str | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None: ...
@@ -277,9 +315,9 @@ class AzureProvider(_OpenAISDKProvider):
         *,
         azure_endpoint: str | None = None,
         api_version: str | None = None,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         voice_live_endpoint: str | None = None,
-        voice_live_api_key: str | None = None,
+        voice_live_api_key: str | SecretStr | None = None,
         voice_live_api_version: str | None = None,
         openai_client: AsyncAzureOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
@@ -311,6 +349,8 @@ class AzureProvider(_OpenAISDKProvider):
                 client to use. If provided, `base_url`, `api_key`, and `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
+        api_key = secret_value(api_key)
+        voice_live_api_key = secret_value(voice_live_api_key)
         if openai_client is not None:
             assert azure_endpoint is None, 'Cannot provide both `openai_client` and `azure_endpoint`'
             assert http_client is None, 'Cannot provide both `openai_client` and `http_client`'

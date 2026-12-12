@@ -2,17 +2,16 @@
 
 import asyncio
 import copy
-import ctypes
 import logging
-import sys
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import anyio
-from rich.console import Console
+from pydantic import ValidationError
+from rich.console import Console, RenderableType
 from rich.text import Text
 
 from pydantic_ai import (
@@ -29,7 +28,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import FunctionToolCallEvent, ModelMessage, ModelResponse, ToolReturnPart
+from pydantic_ai.messages import FunctionToolCallEvent, ModelMessage, ModelResponse
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -52,8 +51,10 @@ from pydantic_ai_harness.sub_agents import (
     SubAgent,
     TaskQuestionAskedEvent,
 )
-from pydantic_ai_pax.plugins import TaskInfo, TaskProgress
+from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
+from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
+from pydantic_ai_pax.runtime.session import folder_lowered_paths
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 from pydantic_ai_pax.ui.rendering import theme
@@ -94,7 +95,8 @@ async def review_workspace(ctx: RunContext[object], request: DelegationWorkspace
     Its workspace carries the parent's authority, never more: the model picks the directory, so its
     instruction files are no more the operator's than the parent's own are. `SubAgents` puts a directory
     outside the parent's working directory at `'none'`, so another checkout's instruction files reach
-    Review as data.
+    Review as data. What the session's folder lowers stays lowered, such as `workspace.untrusted_paths` naming a
+    root `AGENTS.md` that `RepoContext` walks up to from a subfolder.
     """
     if request.agent_name != REVIEW_AGENT_NAME:
         raise ModelRetry('Only Review accepts `working_directory`; omit it for other delegates.')
@@ -116,7 +118,10 @@ async def review_workspace(ctx: RunContext[object], request: DelegationWorkspace
     except (OSError, WorkspaceError) as exc:
         raise ModelRetry(f'Cannot use Review directory {directory!r}: {exc}') from exc
     authority = ctx.workspace.authority
-    return workspace if authority == 'operator' else AuthorityWorkspace(workspace, authority=authority)
+    lowered = folder_lowered_paths()
+    if authority == 'operator' and not lowered:
+        return workspace
+    return AuthorityWorkspace(workspace, authority=authority, path_authority=lowered)
 
 
 def task_tree(records: Sequence[DelegationTask]) -> list[tuple[int, DelegationTask]]:
@@ -224,12 +229,10 @@ class TaskRouter:
         async with self._lock:
             if not self._users:
                 await self._stack.enter_async_context(self.owner.opened())
-                # Loading the saved tasks parsed each one's full history and then dropped it, and glibc keeps
-                # that freed memory for reuse instead of returning it: hundreds of megabytes for a large task
-                # directory. Other C libraries either return it themselves or have no `malloc_trim`.
-                if sys.platform == 'linux':
-                    with suppress(AttributeError):
-                        ctypes.CDLL(None).malloc_trim(0)
+                # Loading the saved tasks parses the full history of each task the directory's index doesn't cover
+                # (all of them on the first open) and then drops it, and glibc keeps that freed memory for reuse
+                # instead of returning it: hundreds of megabytes for a large task directory.
+                release_freed_memory()
             self._users += 1
         try:
             yield self.owner
@@ -315,6 +318,7 @@ class Tasks:
         send_input: Callable[[str], None] | None = None,
         prompt_task: PromptTask | None = None,
         show_task_models: Callable[[], bool] = lambda: True,
+        task_renderers: Callable[[], Sequence[TaskRenderer]] = lambda: (),
     ) -> None:
         """`fire` tells plugins about the current conversation's tasks, while `listening` says one handles them.
 
@@ -331,6 +335,7 @@ class Tasks:
         self.send_input = send_input
         self.prompt_task = prompt_task
         self.show_task_models = show_task_models
+        self.task_renderers = task_renderers
         self._pending_rows: dict[str, DelegationStartedEvent] = {}
         """Start rows held until their child names its model, by task ID."""
         self._row_models: dict[str, str | None] = {}
@@ -342,7 +347,10 @@ class Tasks:
         """How many times `stop_prompts` ran, so a prompt that was awaiting `allow_resume` meanwhile can tell."""
         self._settled_usage: dict[tuple[str, int], RunUsage] = {}
         """Each settled task's usage by ID and generation, counted once from the history its owner keeps on disk."""
+        self._usage_reads: dict[tuple[str, int], asyncio.Task[None]] = {}
+        """In-flight reads of a saved history for usage, so a task's is read once."""
         self.sink: Callable[[AgentStreamEvent], Awaitable[None]] | None = None
+        self.render_sink: Callable[[RenderableType], Awaitable[None]] | None = None
         self.wake: Callable[[], None] | None = None
 
     def join(self) -> None:
@@ -394,29 +402,60 @@ class Tasks:
         record, event = update.task, update.event
         if record.status == 'running' and (starting := self._starting.pop(record.id, None)) is not None:
             starting.set()
+        fire = self.fire if self.listening() else None
+        # Child output deltas never become transcript rows; skip task renderers so deltas build no `TaskInfo`.
+        renderers = (
+            ()
+            if event is None or isinstance(event, (PartStartEvent, PartDeltaEvent, PartEndEvent))
+            else self.task_renderers()
+        )
         # It runs for every event of the child's stream, so build nothing that no plugin reads.
-        if self.fire is not None and self.listening():
-            await self.fire(TaskProgress(task=self.info(record), event=event))
+        progress = TaskProgress(task=self.info(record), event=event) if fire is not None or renderers else None
+        if fire is not None:
+            assert progress is not None
+            await fire(progress)
         if record.parent_id is None and self.wake is not None and self._for_main_run(record):
             self.wake()
         if isinstance(event, TaskQuestionAskedEvent) and event.task_id != record.id:
             # The copy in a parent task's stream: it shows once, as the asking task's own event.
             return
+        await self._deliver_row(update, progress if renderers else None, renderers)
+
+    async def _deliver_row(
+        self,
+        update: DelegationTaskEvent,
+        progress: TaskProgress | None,
+        renderers: Sequence[TaskRenderer],
+    ) -> None:
+        record, event = update.task, update.event
+        rendered = _first_rendered(renderers, progress) if progress is not None else None
         if isinstance(event, DelegationStartedEvent) and self.show_task_models():
             # Held until the child's own stream names its model; a child that ends or asks first gets its row without one.
             self._pending_rows[record.id] = event
+            if rendered is not None:
+                await self._show_renderable(rendered)
             return
         held = self._pending_rows.get(record.id)
         if held is not None and (
-            update.model_name is not None or isinstance(event, (DelegationFinishedEvent, TaskQuestionAskedEvent))
+            update.model_name is not None
+            or rendered is not None
+            or isinstance(event, (DelegationFinishedEvent, TaskQuestionAskedEvent))
         ):
             del self._pending_rows[record.id]
             self._row_models[record.id] = update.model_name
             await self._show_row(held)
         if isinstance(event, (DelegationStartedEvent, DelegationFinishedEvent, TaskQuestionAskedEvent)):
             await self._show_row(event)
+        if rendered is not None:
+            await self._show_renderable(rendered)
         if isinstance(event, DelegationFinishedEvent):
             self._row_models.pop(record.id, None)
+
+    async def _show_renderable(self, renderable: RenderableType) -> None:
+        if self.render_sink is not None:
+            await self.render_sink(renderable)
+        else:
+            self.console.print(renderable)
 
     async def _show_row(self, event: DelegationStartedEvent | DelegationFinishedEvent | TaskQuestionAskedEvent) -> None:
         if self.sink is not None:
@@ -454,7 +493,7 @@ class Tasks:
         return any(asking is record for asking in self.owner.questions(conversation_id=record.conversation_id))
 
     def focused(self) -> Status | None:
-        """The newest subagent the main run is waiting on, whose figures the status row shows until it settles.
+        """The newest sub-agent the main run is waiting on, whose figures the status row shows until it settles.
 
         A background task, or one below a background ancestor, leaves the row to the main run.
         """
@@ -548,9 +587,13 @@ class Tasks:
         return False
 
     def snapshots(self) -> tuple[DelegationTask, ...]:
-        """Display-only copies include uncommitted streamed text without altering replay history."""
-        records = copy.deepcopy(self.records())
+        """Display-only copies include uncommitted streamed text without altering replay history.
+
+        Each copy has its own message list but shares the messages, so a refresh never copies a whole history.
+        """
+        records = tuple(map(copy.copy, self.records()))
         for record in records:
+            record.messages = list(record.messages)
             if text := self.partial.get(record.id):
                 if record.id in self.partial_truncated:
                     text = '[Live preview tail; full text is available when this response settles.]\n' + text
@@ -585,20 +628,48 @@ class Tasks:
         )
 
     def _usage(self, record: DelegationTask) -> RunUsage:
-        """What `record`'s runs used, from the history it holds, or for a settled one, the history its owner saved.
+        """What `record`'s runs used, never parsing a saved history on the event loop.
 
-        A settled task's usage is kept from when it was told it settled, still holding its history, so it isn't read
-        back from the saved file; only a task saved by an earlier process is.
+        A task saved by this version carries its usage, and one still holding its history counts it inline.
+        Only a settled task saved by an earlier version, whose history is on disk only, reads empty until a
+        worker thread has parsed its saved file, once, and then the next call returns it.
         """
         key = (record.id, record.generation)
-        if record.messages or record.status == 'running':
-            usage = _usage(record.messages)
-            if record.status == 'finished':
-                self._settled_usage[key] = usage
+        if (usage := self._settled_usage.get(key)) is not None:
             return usage
-        if (usage := self._settled_usage.get(key)) is None:
-            usage = self._settled_usage[key] = _usage(self.owner.history(record.id))
+        stored = self.owner.records.get(record.id)
+        if record.status == 'running':
+            return self.owner.usage(record.id) if stored is not None and stored.messages else RunUsage()
+        if stored is not None and stored.messages:
+            usage = self.owner.usage(record.id)
+        elif record.usage is not None:
+            usage = copy.deepcopy(record.usage)
+        elif self.owner.directory is None or stored is None:
+            usage = RunUsage()
+        else:
+            if key not in self._usage_reads:
+                self._usage_reads[key] = asyncio.create_task(self._read_usage(key), name=f'pax-task-usage-{record.id}')
+            return RunUsage()
+        self._settled_usage[key] = usage
         return usage
+
+    async def _read_usage(self, key: tuple[str, int]) -> None:
+        try:
+            self._settled_usage[key] = await anyio.to_thread.run_sync(self.owner.usage, key[0])
+        except ValidationError as exc:
+            reasons = '; '.join(
+                dict.fromkeys(
+                    ': '.join((*map(str, error['loc'][:1]), error['type']))
+                    for error in exc.errors(include_url=False, include_context=False, include_input=False)
+                )
+            )
+            logging.getLogger(__name__).warning('Reading task %s usage failed: %s', key[0], reasons)
+            self._settled_usage[key] = RunUsage()
+        except Exception:
+            logging.getLogger(__name__).exception('Reading task %s usage failed', key[0])
+            self._settled_usage[key] = RunUsage()
+        finally:
+            self._usage_reads.pop(key, None)
 
     def listing(self) -> list[TaskInfo]:
         return [self.info(record) for _, record in task_tree(self.records())]
@@ -738,19 +809,11 @@ class Tasks:
         return matches[0]
 
 
-def _usage(messages: Sequence[ModelMessage]) -> RunUsage:
-    """The usage `messages` record, counting tool calls as a run counts them."""
-    usage = RunUsage()
-    for message in messages:
-        if isinstance(message, ModelResponse):
-            usage.incr(message.usage)
-            usage.requests += 1
-        else:
-            # As a run counts them: the calls that returned, not those retried or still waiting.
-            usage.tool_calls += sum(
-                isinstance(part, ToolReturnPart) and part.outcome != 'retried' for part in message.parts
-            )
-    return usage
+def _first_rendered(renderers: Sequence[TaskRenderer], progress: TaskProgress) -> RenderableType | None:
+    for renderer in renderers:
+        if (rendered := renderer(progress)) is not None:
+            return rendered
+    return None
 
 
 def _display_name(agent_name: str) -> str:

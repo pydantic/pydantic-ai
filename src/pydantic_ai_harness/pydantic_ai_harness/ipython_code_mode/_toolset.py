@@ -26,6 +26,7 @@ from pydantic_ai_harness._code_tools import (
     schema_arg_names,
     signatures_and_conflicts,
 )
+from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
 
 RUN_CODE_TOOL_NAME = 'run_code'
@@ -217,11 +218,13 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         """Return a fresh toolset instance for this agent run, so concurrent runs don't share an owned kernel.
 
         Refuses durable execution here, before any code runs: an engine replays a workflow's code on
-        recovery, and a kernel's state can't be rebuilt that way.
+        recovery, and a kernel's state can't be rebuilt that way. `IPythonCodeMode` is refused earlier,
+        when its agent is built or its run starts; this covers the toolset used without the capability.
         """
-        if ctx.in_durable_context:
+        if (durability := ctx.durability).active:
             raise UserError(
-                "`IPythonCodeMode` is not supported under durable execution: a kernel's state cannot be replayed."
+                f"`IPythonCodeModeToolset` does not support durable execution with {durability.name}: a kernel's "
+                f'state cannot be replayed. Use it on an agent that runs outside the {durability.container_noun}.'
             )
         return replace(self, wrapped=await self.wrapped.for_run(ctx))
 
@@ -291,6 +294,7 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 metadata={'code_arg_name': 'code', 'code_arg_language': 'python'},
                 sequential=True,
                 capability_id=capability_id,
+                tool_kind=IPYTHON_RUN_CODE_KIND.id,
             ),
             max_retries=self.max_retries,
             args_validator=_RUN_CODE_ARGS_VALIDATOR,

@@ -15,7 +15,7 @@ Tell the model, on every model request, how much of the run's usage limits and t
 pip/uv-add pydantic-ai-harness
 ```
 
-```python
+```python {run_agent="skip - TestModel responses are unpriced, which SpendLimits warns about"}
 from decimal import Decimal
 
 from pydantic_ai import Agent
@@ -29,6 +29,23 @@ agent = Agent('{{ anthropic:large }}', capabilities=[spend, ReportRemainingBudge
 Without `spend_limits`, only the run's limits are reported. The run's figures come from the `UsageLimits` the run enforces, such as `agent.run(..., usage_limits=UsageLimits(request_limit=20, total_tokens_limit=200_000))` ([`RunContext.usage_limits`][pydantic_ai.tools.RunContext.usage_limits]), so they are not configured twice.
 
 ## What the model sees
+
+```mermaid
+flowchart LR
+    accTitle: Report Remaining Budget: tell the model what is left before each request
+    accDescr: Before each model request, ReportRemainingBudget reads the run's UsageLimits and, when spend_limits is passed, the SpendLimits budgets, and adds a status listing what is left to the request the model receives. UsageLimits and SpendLimits still enforce the limits.
+    limits["run's UsageLimits"]
+    spend["SpendLimits budgets"]
+    rrb["ReportRemainingBudget()<br/>builds the status"]:::capability
+    req["model request with<br/>Budget remaining status"]
+    model["model"]:::external
+    limits --> rrb
+    spend -.->|"with spend_limits="| rrb
+    rrb --> req --> model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
 
 Each model request carries a status like this:
 

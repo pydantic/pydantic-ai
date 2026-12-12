@@ -5,3 +5,26 @@
 ::: pydantic_ai.durable_exec.dbos
 
 ::: pydantic_ai.durable_exec.prefect
+
+::: pydantic_ai.durable_exec.hatchet
+
+# `pydantic_ai.durable_exec.conformance`
+
+::: pydantic_ai.durable_exec.conformance
+    options:
+        members:
+            - DurableEngineSuite
+            - DurableEngine
+            - EngineRun
+            - Support
+            - SupportLevel
+            - Recovery
+            - RecoveryMode
+
+# `pydantic_ai_harness.conformance`
+
+::: pydantic_ai_harness.conformance
+    options:
+        members:
+            - HarnessDurableEngineSuite
+            - CALLS

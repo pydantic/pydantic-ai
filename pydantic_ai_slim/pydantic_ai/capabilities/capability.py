@@ -36,6 +36,7 @@ from pydantic_ai.tools import (
     KindedToolDecorator,
     KindedToolPlainDecorator,
     Tool,
+    ToolAnnotations,
     ToolFuncContext,
     ToolFuncEither,
     ToolFuncPlain,
@@ -169,6 +170,16 @@ class Capability(AbstractCapability[AgentDepsT]):
             return materialized[0]
         return CombinedToolset[AgentDepsT](materialized)
 
+    def _empty_own_toolset(self) -> AbstractToolset[AgentDepsT] | None:
+        """The function toolset `get_toolset` hands over when it is the only one and holds no tools yet.
+
+        `None` once this capability has other toolsets or its own function toolset has tools. A toolset returned here
+        contributes nothing right now, so it is told apart from any other toolset, which may add tools later.
+        """
+        if self.toolsets or self._function_toolset.tools:
+            return None
+        return self._function_toolset
+
     def _toolset_id(self, index: int) -> str | None:
         """The `id` for the leaf toolset this capability builds around the callable at `index`.
 
@@ -205,6 +216,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -230,6 +242,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -255,6 +268,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -280,6 +294,7 @@ class Capability(AbstractCapability[AgentDepsT]):
             requires_approval=requires_approval,
             metadata=metadata,
             tool_kind=_tool_kind_id(tool_kind),
+            annotations=annotations,
             timeout=timeout,
             durable=durable,
             ui_visibility=ui_visibility,
@@ -309,6 +324,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -334,6 +350,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -359,6 +376,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -384,6 +402,7 @@ class Capability(AbstractCapability[AgentDepsT]):
             requires_approval=requires_approval,
             metadata=metadata,
             tool_kind=_tool_kind_id(tool_kind),
+            annotations=annotations,
             timeout=timeout,
             durable=durable,
             ui_visibility=ui_visibility,

@@ -35,7 +35,7 @@ from pydantic_ai_pax.config.credential_store import (
     save_codex_credentials,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import github_copilot, key_profiles, openrouter, vllm
+from pydantic_ai_pax.models import SignInCancelled, github_copilot, key_profiles, openrouter, vllm
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.model_catalog import check_installed
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
@@ -181,6 +181,7 @@ async def test_a_core_provider_profile_saves_a_key(
     assert labels == ['openai API key for openai@work: ']
     if answer == 'cancel':
         assert message == 'Sign-in cancelled.'
+        assert isinstance(message, SignInCancelled)
         assert load_codex_credentials(account='openai@work') is None
         return
     assert message == 'openai@work connected, saved in the OS credential store. Use openai@work:MODEL.'
@@ -263,6 +264,7 @@ async def test_connection_profiles_reuse_the_connection_prompt(
     message = await login_command([f'{provider}@lab'], codex=CodexAuth(shell))
     if cancel:
         assert message == 'Sign-in cancelled.'
+        assert isinstance(message, SignInCancelled)
         return
     assert message.startswith(f'{provider}@lab connected')
     assert load_codex_credentials(account=provider) is None
@@ -502,9 +504,9 @@ async def test_resolver_reports_profile_problems(tmp_path: Path, monkeypatch: py
 def test_chains_and_profiles_take_their_model_settings(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     store.save_chain(name='pool', models=['openai-codex@work:gpt-6-astra', 'anthropic:claude-sonnet-4-5'])
-    assert settings_model(store, 'chain:pool') == 'openai-codex@work:gpt-6-astra'
-    assert settings_model(store, 'chain:missing') == 'chain:missing'
-    assert settings_model(store, 'openai:gpt-5') == 'openai:gpt-5'
+    assert settings_model(store.chains(), 'chain:pool') == 'openai-codex@work:gpt-6-astra'
+    assert settings_model(store.chains(), 'chain:missing') == 'chain:missing'
+    assert settings_model(store.chains(), 'openai:gpt-5') == 'openai:gpt-5'
     # A profile offers the same controls as its provider's default account.
     assert model_options(model='openai-codex@work:gpt-6-astra') == model_options(model='openai-codex:gpt-6-astra')
     assert 'anthropic_thinking_mode' in model_options(model='anthropic@work:claude-sonnet-4-5')
@@ -519,7 +521,7 @@ def test_chains_and_profiles_take_their_model_settings(tmp_path: Path) -> None:
         settings=Settings(model='chain:pool'),
         store=store,
         apply_setting=lambda key, settings: None,
-        settings_model=lambda model: settings_model(store, model),
+        settings_model=lambda model: settings_model(store.chains(), model),
     )
     # The chain runs with its first model's family defaults, under its own saved overrides.
     assert (context.model_settings('chain:pool') or {}).get('openai_reasoning_effort') == 'medium'

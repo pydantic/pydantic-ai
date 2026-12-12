@@ -343,9 +343,10 @@ def test_every_clai_user_doc_is_cataloged() -> None:
 
 
 def test_every_harness_capability_clai_imports_has_its_readme_listed() -> None:
-    """A capability Pax starts using gets its README into `_HARNESS_DOCS`; one it stops using leaves it."""
+    """A capability Pax starts using, itself or through `Coder`, gets its README into `_HARNESS_DOCS`; one it stops using leaves it."""
     imported: set[str] = set()
-    for module in (PROJECT / 'pydantic_ai_pax').rglob('*.py'):
+    modules = [*(PROJECT / 'pydantic_ai_pax').rglob('*.py'), *(HARNESS_PACKAGE / 'coder').glob('*.py')]
+    for module in modules:
         for node in ast.walk(ast.parse(module.read_text(encoding='utf-8'))):
             names = [node.module or ''] if isinstance(node, ast.ImportFrom) else []
             if isinstance(node, ast.Import):

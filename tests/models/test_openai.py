@@ -8,7 +8,8 @@ import subprocess
 import sys
 import textwrap
 import warnings
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -432,6 +433,7 @@ async def test_request_structured_response(allow_model_requests: None):
                         tool_name='final_result',
                         args='{"response": [1, 2, 123]}',
                         tool_call_id='123',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(unmeasured_requests=1),
@@ -456,6 +458,7 @@ async def test_request_structured_response(allow_model_requests: None):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='123',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -1520,10 +1523,10 @@ async def test_document_url_input_force_download_response_api(
 
 
 async def test_image_url_force_download_chat() -> None:
-    """Test that force_download=True calls download_item for ImageUrl in OpenAIChatModel."""
+    """Test that force_download=True calls _download_item for ImageUrl in OpenAIChatModel."""
     m = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.openai._chat_model.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openai._chat_model._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
             'content_type': 'image/png',
@@ -1553,10 +1556,10 @@ async def test_image_url_force_download_chat() -> None:
 
 
 async def test_image_url_no_force_download_chat() -> None:
-    """Test that force_download=False does not call download_item for ImageUrl in OpenAIChatModel."""
+    """Test that force_download=False does not call _download_item for ImageUrl in OpenAIChatModel."""
     m = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.openai._chat_model.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openai._chat_model._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -1580,10 +1583,10 @@ async def test_image_url_no_force_download_chat() -> None:
 
 
 async def test_document_url_force_download_responses() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl in OpenAIResponsesModel."""
+    """Test that force_download=True calls _download_item for DocumentUrl in OpenAIResponsesModel."""
     m = OpenAIResponsesModel('gpt-4.5-nano', provider=OpenAIProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.openai._responses_model.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:application/pdf;base64,JVBERi0xLjQK',
             'data_type': 'pdf',
@@ -1613,10 +1616,10 @@ async def test_document_url_force_download_responses() -> None:
 
 
 async def test_document_url_no_force_download_responses() -> None:
-    """Test that force_download=False does not call download_item for DocumentUrl in OpenAIResponsesModel."""
+    """Test that force_download=False does not call _download_item for DocumentUrl in OpenAIResponsesModel."""
     m = OpenAIResponsesModel('gpt-4.5-nano', provider=OpenAIProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.openai._responses_model.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -1640,10 +1643,10 @@ async def test_document_url_no_force_download_responses() -> None:
 
 
 async def test_audio_url_force_download_responses() -> None:
-    """Test that force_download=True calls download_item for AudioUrl in OpenAIResponsesModel."""
+    """Test that force_download=True calls _download_item for AudioUrl in OpenAIResponsesModel."""
     m = OpenAIResponsesModel('gpt-4.5-nano', provider=OpenAIProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.openai._responses_model.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2',
             'data_type': 'mp3',
@@ -5240,6 +5243,59 @@ async def test_compatible_api_with_tool_calls_without_id(allow_model_requests: N
     assert response.output == snapshot('The current time is Noon.')
 
 
+@asynccontextmanager
+async def _model_returning_tool_call(tool_call: object) -> AsyncGenerator[OpenAIChatModel]:
+    """An `OpenAIChatModel` whose API answers with a completion holding `tool_call`.
+
+    No provider leaves out a tool call's `type` on demand, so a mock transport stands in for a cassette. It sends the
+    body through the SDK's unvalidated parse, as a real response is.
+    """
+    message = {'role': 'assistant', 'content': None, 'tool_calls': [tool_call]}
+    body = {
+        'id': 'c1',
+        'object': 'chat.completion',
+        'created': 1,
+        'model': 'local-model',
+        'choices': [{'index': 0, 'finish_reason': 'tool_calls', 'message': message}],
+    }
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json=body))) as client:
+        yield OpenAIChatModel(
+            'local-model', provider=OpenAIProvider(base_url='http://localhost/v1', api_key='test', http_client=client)
+        )
+
+
+async def test_compatible_api_with_tool_calls_without_type(allow_model_requests: None):
+    """A tool call that carries a `function` but leaves out its required `type` is read as a function call.
+
+    From https://github.com/pydantic/pydantic-ai/issues/15028. See `_model_returning_tool_call` for why it's not
+    recorded.
+    """
+    tool_call = {'id': 't1', 'function': {'name': 'final_result', 'arguments': '{"response": 42}'}}
+    async with _model_returning_tool_call(tool_call) as model:
+        result = await Agent(model, output_type=int).run('Hello')
+    assert result.output == 42
+
+
+async def test_compatible_api_custom_tool_call_without_type_is_not_read_as_a_function_call(allow_model_requests: None):
+    """A tool call without `type` and without a `function` isn't given `type: 'function'`, so it still fails validation.
+
+    The SDK's dump keeps a `function: None` key on such a call, so it's the value, not the key, that decides. The error
+    still reports the missing `type`, which a call given `type: 'function'` wouldn't. See `_model_returning_tool_call`
+    for why it's not recorded.
+    """
+    tool_call = {'id': 't1', 'custom': {'name': 'grammar_tool', 'input': 'x'}}
+    async with _model_returning_tool_call(tool_call) as model:
+        with pytest.raises(ModelInvalidResponseError, match=r'ChatCompletionMessageFunctionToolCall\.type'):
+            await Agent(model, output_type=int).run('Hello')
+
+
+async def test_compatible_api_tool_call_that_is_not_an_object_still_fails_validation(allow_model_requests: None):
+    """A tool call that isn't a JSON object is left as it is, for validation to reject. See `_model_returning_tool_call`."""
+    async with _model_returning_tool_call('not a tool call') as model:
+        with pytest.raises(ModelInvalidResponseError, match=r'tool_calls\.0'):
+            await Agent(model, output_type=int).run('Hello')
+
+
 @pytest.mark.parametrize('stream', [False, True])
 async def test_compatible_api_gemini_3_tool_call_thought_signature(
     allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture, stream: bool
@@ -5445,6 +5501,7 @@ async def test_openai_tool_output(allow_model_requests: None, openai_api_key: st
                         tool_name='final_result',
                         args='{"city": "Mexico City", "country": "Mexico"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -5481,6 +5538,7 @@ async def test_openai_tool_output(allow_model_requests: None, openai_api_key: st
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -6398,7 +6456,7 @@ async def test_metadata_non_string_value(
     agent = Agent(m)
     result = await agent.run('Hello')
     assert result.output == 'hello'
-    assert m._validate_completion(c).metadata == metadata  # pyright: ignore[reportPrivateUsage]
+    assert m.validate_completion(c).metadata == metadata
 
 
 async def test_tool_choice_fallback(allow_model_requests: None) -> None:
@@ -6416,6 +6474,38 @@ async def test_tool_choice_fallback(allow_model_requests: None) -> None:
         model_request_parameters=params,
     )
 
+    assert get_mock_chat_completion_kwargs(mock_client)[0]['tool_choice'] == 'auto'
+
+
+@pytest.mark.parametrize('model_name', ['muse-wonder-1.0', 'meta/muse-spark-open', 'muse-ember-1.0'])
+async def test_muse_tool_choice_falls_back_to_auto_on_openai_provider(allow_model_requests: None, model_name: str):
+    """Muse ids on an OpenAI-compatible route, such as the Gateway's, never force a tool.
+
+    Meta's API rejects a forced `tool_choice`, and Doubleword's vLLM answers one with the tool call written as text:
+    https://github.com/pydantic/pydantic-ai/issues/14996
+
+    Not a VCR test: OpenAI doesn't serve Muse ids, so there's no recording to make on this route, and the cassette
+    matchers don't compare request bodies, so a recording wouldn't catch a forced `tool_choice` coming back.
+    """
+    c = completion_message(
+        ChatCompletionMessage(
+            content=None,
+            role='assistant',
+            tool_calls=[
+                ChatCompletionMessageFunctionToolCall(
+                    id='1', function=Function(arguments='{"response": 42}', name='final_result'), type='function'
+                )
+            ],
+        )
+    )
+    mock_client = MockOpenAI.create_mock(c)
+    agent = Agent(
+        OpenAIChatModel(model_name, provider=OpenAIProvider(openai_client=mock_client)), output_type=ToolOutput(int)
+    )
+
+    result = await agent.run('What is the answer?')
+
+    assert result.output == 42
     assert get_mock_chat_completion_kwargs(mock_client)[0]['tool_choice'] == 'auto'
 
 
@@ -7447,9 +7537,12 @@ def test_azure_prompt_filter_error(allow_model_requests: None) -> None:
                 'model_name': 'gpt-5-mini',
                 'model_id': 'azure:gpt-5-mini',
                 'timestamp': IsStr(),
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'kind': 'response',
                 'provider_name': 'azure',
                 'provider_url': None,
+                'pricing_provider': None,
                 'canonical_system': None,
                 'provider_details': {
                     'finish_reason': 'content_filter',
@@ -8006,10 +8099,10 @@ async def test_openai_chat_audio_url_default_base64(allow_model_requests: None):
 
     audio_url = AudioUrl('https://example.com/audio.mp3')
 
-    # Mock download_item to return base64 data
+    # Mock _download_item to return base64 data
     fake_base64_data = base64.b64encode(b'fake_downloaded_audio').decode('utf-8')
 
-    with patch('pydantic_ai.models.openai._chat_model.download_item') as mock_download:
+    with patch('pydantic_ai.models.openai._chat_model._download_item') as mock_download:
         mock_download.return_value = {'data': fake_base64_data, 'data_type': 'mp3'}
 
         await agent.run(['Process this audio url', audio_url])
@@ -8021,7 +8114,7 @@ async def test_openai_chat_audio_url_default_base64(allow_model_requests: None):
     # Find the input_audio part
     audio_part = next(part for part in user_message['content'] if part['type'] == 'input_audio')
 
-    # Expect raw base64 (which is what download_item returns in this mock)
+    # Expect raw base64 (which is what _download_item returns in this mock)
     assert audio_part['input_audio']['data'] == fake_base64_data
     assert audio_part['input_audio']['format'] == 'mp3'
 
@@ -8037,11 +8130,11 @@ async def test_openai_chat_audio_url_uri_encoding(allow_model_requests: None):
 
     audio_url = AudioUrl('https://example.com/audio.mp3')
 
-    # Mock download_item to return Data URI (since we're calling with data_format='base64_uri')
+    # Mock _download_item to return Data URI (since we're calling with data_format='base64_uri')
     fake_base64_data = base64.b64encode(b'fake_downloaded_audio').decode('utf-8')
     data_uri = f'data:audio/mpeg;base64,{fake_base64_data}'
 
-    with patch('pydantic_ai.models.openai._chat_model.download_item') as mock_download:
+    with patch('pydantic_ai.models.openai._chat_model._download_item') as mock_download:
         mock_download.return_value = {'data': data_uri, 'data_type': 'mp3'}
 
         await agent.run(['Process this audio url', audio_url])
@@ -8264,14 +8357,15 @@ def chunk_with_usage(
 
 @pytest.mark.parametrize('omit_final_usage', [False, True])
 async def test_stream_with_continuous_usage_stats(allow_model_requests: None, omit_final_usage: bool):
-    """Continuous usage replaces earlier counts and survives a usage-less terminal chunk.
+    """Continuous usage replaces earlier cumulative counts and survives missing-usage chunks.
 
-    Each reported chunk contains cumulative usage, so the final usage follows the most recent
-    measurement. Omitting usage from the terminal chunk must preserve that preceding measurement.
+    The usage-less intermediate and optional terminal chunks must preserve the most recent cumulative usage.
     """
     final_chunk = chunk_with_usage([], finish_reason='stop', completion_tokens=15, prompt_tokens=10, total_tokens=25)
     if omit_final_usage:
         final_chunk.usage = None
+    intermediate_chunk = chunk([ChoiceDelta(content=' more')])
+    intermediate_chunk.usage = None
     stream: list[chat.ChatCompletionChunk] = [
         chunk_with_usage(
             [ChoiceDelta(content='hello ', role='assistant')],
@@ -8281,6 +8375,7 @@ async def test_stream_with_continuous_usage_stats(allow_model_requests: None, om
         ),
         chunk_with_usage([ChoiceDelta(content='world')], completion_tokens=10, prompt_tokens=10, total_tokens=20),
         chunk_with_usage([ChoiceDelta(content='!')], completion_tokens=15, prompt_tokens=10, total_tokens=25),
+        intermediate_chunk,
         final_chunk,
     ]
     mock_client = MockOpenAI.create_mock_stream(stream)
@@ -8294,12 +8389,12 @@ async def test_stream_with_continuous_usage_stats(allow_model_requests: None, om
         async for response in result.stream_response(debounce_by=None):
             usage_at_each_step.append(response.usage)
 
-        # Each step should have the cumulative usage from that chunk (not accumulated)
-        # The stream emits responses for each content chunk plus final
+        # Usage-bearing chunks replace earlier cumulative counts; usage-less chunks preserve the latest count.
         assert usage_at_each_step == snapshot(
             [
                 RequestUsage(input_tokens=10, output_tokens=5),
                 RequestUsage(input_tokens=10, output_tokens=10),
+                RequestUsage(input_tokens=10, output_tokens=15),
                 RequestUsage(input_tokens=10, output_tokens=15),
                 RequestUsage(input_tokens=10, output_tokens=15),
                 RequestUsage(input_tokens=10, output_tokens=15),

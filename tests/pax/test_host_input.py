@@ -246,7 +246,7 @@ async def test_complete_offers_what_tab_does(tmp_path: Path) -> None:
     [cost] = [completion for completion in await host.complete('/cos') if completion.text == 'cost']
     assert (cost.display, cost.display_meta, cost.start_position) == (
         '/cost',
-        'Show retained history cost and tokens',
+        'Show retained history and auxiliary cost and tokens',
         -3,
     )
     assert await host.complete('plain prompt') == []

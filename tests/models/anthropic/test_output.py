@@ -11,33 +11,52 @@ Test organization:
 
 from __future__ import annotations as _annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
+import httpx2
 import pytest
 from pydantic import BaseModel, Field, JsonValue
 
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.exceptions import UserError
+from pydantic_ai import Agent, DeferredToolRequests, ExternalToolset, RunContext, ToolDefinition
+from pydantic_ai._json_schema import JsonSchema
+from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelResponse, ThinkingPart
-from pydantic_ai.output import NativeOutput
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.output import NativeOutput, ToolOutput
+from pydantic_ai.profiles import ModelProfile, ModelProfileSpec, merge_profile
+from pydantic_ai.providers import Provider
 from pydantic_ai.settings import ModelSettings
 
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
 from ..test_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
+from .conftest import reject_request
 
 with try_import() as imports_successful:
-    from anthropic import AsyncAnthropic, omit as OMIT
+    from anthropic import (
+        AsyncAnthropic,
+        AsyncAnthropicBedrock,
+        AsyncAnthropicBedrockMantle,
+        AsyncAnthropicFoundry,
+        AsyncAnthropicVertex,
+        omit as OMIT,
+    )
     from anthropic.types.beta import BetaMessage, BetaTextBlock, BetaUsage
 
-    from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.providers.anthropic import AnthropicProvider
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+    from pydantic_ai.providers.anthropic import (
+        AnthropicJsonSchemaTransformer,
+        AnthropicProvider,
+        AsyncAnthropicClient,
+    )
+    from pydantic_ai.providers.gateway import gateway_provider
 
 if TYPE_CHECKING:
-    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
 
     ANTHROPIC_MODEL_FIXTURE = Callable[..., AnthropicModel]
 
@@ -168,6 +187,399 @@ def test_strict_tools_incompatible_schema_not_auto_enabled(allow_model_requests:
     # because the schema wasn't transformed, it keeps the pydantic constraint
     assert tools[0]['input_schema']['properties']['username']['minLength'] == 3
     assert betas is OMIT
+
+
+async def test_strict_tool_draft07_definitions(
+    allow_model_requests: None, anthropic_model: ANTHROPIC_MODEL_FIXTURE, request_capture: RequestCapture
+):
+    """A strict tool's draft-07 `definitions` go out under `$defs`, where its `$ref`s resolve.
+
+    `transform_schema()` keeps only `$defs`, and Anthropic rejects a `$ref` into `definitions` it moved into the
+    description with a 400. `pydantic.v1` and zod v4, through the MCP TypeScript SDK, write `definitions`.
+    """
+    address: JsonSchema = {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
+    tool = ToolDefinition(
+        name='save_addresses',
+        description='Save the home and work addresses.',
+        parameters_json_schema={
+            'type': 'object',
+            'properties': {'home': {'$ref': '#/definitions/Address'}, 'work': {'$ref': '#/definitions/Address'}},
+            'required': ['home', 'work'],
+            'definitions': {'Address': address},
+        },
+        strict=True,
+    )
+    agent = Agent(
+        anthropic_model('claude-haiku-4-5', capture=True),
+        toolsets=[ExternalToolset([tool])],
+        output_type=[str, DeferredToolRequests],
+    )
+
+    result = await agent.run('Save my addresses: I live in Paris and work in Berlin.')
+
+    assert request_capture.body('/v1/messages')['tools'] == snapshot(
+        [
+            {
+                'name': 'save_addresses',
+                'description': 'Save the home and work addresses.',
+                'input_schema': {
+                    '$defs': {
+                        'Address': {
+                            'type': 'object',
+                            'properties': {'city': {'type': 'string'}},
+                            'additionalProperties': False,
+                            'required': ['city'],
+                        }
+                    },
+                    'type': 'object',
+                    'properties': {'home': {'$ref': '#/$defs/Address'}, 'work': {'$ref': '#/$defs/Address'}},
+                    'additionalProperties': False,
+                    'required': ['home', 'work'],
+                },
+                'strict': True,
+            }
+        ]
+    )
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [(call.tool_name, call.args_as_dict()) for call in result.output.calls] == snapshot(
+        [('save_addresses', {'home': {'city': 'Paris'}, 'work': {'city': 'Berlin'}})]
+    )
+
+
+_MOVED_ADDRESS_SCHEMA: JsonSchema = {
+    '$defs': {
+        'Address': {
+            'type': 'object',
+            'properties': {'city': {'type': 'string'}},
+            'additionalProperties': False,
+            'required': ['city'],
+        }
+    },
+    'type': 'object',
+    'properties': {'home': {'$ref': '#/$defs/Address'}},
+    'additionalProperties': False,
+    'required': ['home'],
+}
+_FOLDED_ADDRESS_SCHEMA: JsonSchema = {
+    'type': 'object',
+    'properties': {'home': {'$ref': '#/definitions/Address'}},
+    'additionalProperties': False,
+    'required': ['home'],
+    'description': (
+        "{definitions: {'Address': {'type': 'object', 'properties': {'city': {'type': 'string'}}, "
+        "'required': ['city']}}}"
+    ),
+}
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+@pytest.mark.parametrize(
+    ('client_id', 'input_schema'),
+    [
+        pytest.param('api', _MOVED_ADDRESS_SCHEMA, id='api'),
+        pytest.param('proxy', _MOVED_ADDRESS_SCHEMA, id='proxy'),
+        pytest.param('gateway', _MOVED_ADDRESS_SCHEMA, id='gateway'),
+        pytest.param('bedrock', _FOLDED_ADDRESS_SCHEMA, id='bedrock'),
+        pytest.param('mantle', _FOLDED_ADDRESS_SCHEMA, id='mantle'),
+        pytest.param('vertex', _FOLDED_ADDRESS_SCHEMA, id='vertex'),
+        pytest.param('foundry', _FOLDED_ADDRESS_SCHEMA, id='foundry'),
+    ],
+)
+async def test_strict_tool_draft07_definitions_by_client(
+    allow_model_requests: None, client_id: str, input_schema: JsonSchema
+):
+    """Only a plain `AsyncAnthropic` client, a proxy's or the gateway's included, moves `definitions` under `$defs`.
+
+    The others send the schema `transform_schema()` makes of it, where `definitions` folds into the description and the
+    `$ref` dangles. A mock transport: what the request carries is the claim, and the other clients' platforms need
+    credentials to record. It answers with an error, which every client reads alike, streamed request or not.
+    """
+    bodies: list[dict[str, JsonValue]] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            400, json={'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'Mocked'}}
+        )
+
+    tool = ToolDefinition(
+        name='save_addresses',
+        description='Save the home and work addresses.',
+        parameters_json_schema={
+            'type': 'object',
+            'properties': {'home': {'$ref': '#/definitions/Address'}},
+            'required': ['home'],
+            'definitions': {
+                'Address': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
+            },
+        },
+        strict=True,
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
+        providers: dict[str, Callable[[], tuple[str, Provider[AsyncAnthropicClient]]]] = {
+            'api': lambda: (
+                'claude-haiku-4-5',
+                AnthropicProvider(anthropic_client=AsyncAnthropic(api_key='x', http_client=http_client)),
+            ),
+            'proxy': lambda: (
+                'claude-haiku-4-5',
+                AnthropicProvider(
+                    anthropic_client=AsyncAnthropic(
+                        api_key='x', base_url='https://proxy.example', http_client=http_client
+                    )
+                ),
+            ),
+            'bedrock': lambda: (
+                'us.anthropic.claude-haiku-4-5-20251001-v1:0',
+                AnthropicProvider(
+                    anthropic_client=AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1', http_client=http_client)
+                ),
+            ),
+            'mantle': lambda: (
+                'anthropic.claude-haiku-4-5',
+                AnthropicProvider(
+                    anthropic_client=AsyncAnthropicBedrockMantle(
+                        api_key='x', aws_region='us-east-1', http_client=http_client
+                    )
+                ),
+            ),
+            'vertex': lambda: (
+                'claude-haiku-4-5@20251001',
+                AnthropicProvider(
+                    anthropic_client=AsyncAnthropicVertex(
+                        project_id='p', region='us-east5', access_token='x', http_client=http_client
+                    )
+                ),
+            ),
+            'foundry': lambda: (
+                'claude-haiku-4-5',
+                AnthropicProvider(
+                    anthropic_client=AsyncAnthropicFoundry(
+                        api_key='x', base_url='https://example.com/anthropic', http_client=http_client
+                    )
+                ),
+            ),
+            'gateway': lambda: (
+                'claude-haiku-4-5',
+                gateway_provider('anthropic', api_key='x', base_url='https://gateway.example', http_client=http_client),
+            ),
+        }
+        model_name, provider = providers[client_id]()
+        agent = Agent(
+            AnthropicModel(model_name, provider=provider),
+            toolsets=[ExternalToolset([tool])],
+            output_type=[str, DeferredToolRequests],
+        )
+        with pytest.raises(ModelHTTPError, match='Mocked'):
+            await agent.run('Save my address.')
+
+    [body] = bodies
+    assert body['tools'] == [
+        {
+            'name': 'save_addresses',
+            'description': 'Save the home and work addresses.',
+            'input_schema': input_schema,
+            'strict': True,
+        }
+    ]
+
+
+_WRITTEN_LABELS_SCHEMA: JsonSchema = {
+    'type': 'object',
+    'properties': {'labels': {'$ref': '#/definitions/Labels'}},
+    'required': ['labels'],
+    'definitions': {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
+}
+_FOLDED_LABELS_SCHEMA: JsonSchema = {
+    'type': 'object',
+    'properties': {'labels': {'$ref': '#/definitions/Labels'}},
+    'additionalProperties': False,
+    'required': ['labels'],
+    'description': "{definitions: {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}}}",
+}
+
+
+def _without_structured_output(default: ModelProfile) -> ModelProfile:
+    return merge_profile(default, ModelProfile(supports_json_schema_output=False))
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'profile'),
+    [
+        pytest.param('claude-sonnet-4-0', None, id='model'),
+        pytest.param('claude-haiku-4-5', ModelProfile(supports_json_schema_output=False), id='profile'),
+        pytest.param('claude-haiku-4-5', _without_structured_output, id='profile-callable'),
+    ],
+)
+def test_draft07_definitions_kept_in_tool_sent_without_strict(model_name: str, profile: ModelProfileSpec | None):
+    """A tool the model gets without `strict` keeps its `definitions`, as text, where a `dict` entry stays open.
+
+    Under `$defs`, `transform_schema()` would close the entry to `{}`. A unit test: what's under test is the schema the
+    request is prepared with.
+    """
+    model = AnthropicModel(model_name, provider=AnthropicProvider(api_key='x'), profile=profile)
+    tool = ToolDefinition(name='save_labels', parameters_json_schema=_WRITTEN_LABELS_SCHEMA, strict=True)
+
+    _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
+
+    [prepared_tool] = prepared.function_tools
+    assert prepared_tool.parameters_json_schema == _FOLDED_LABELS_SCHEMA
+
+
+@pytest.mark.parametrize(
+    ('strict', 'profile', 'input_schema'),
+    [
+        pytest.param(None, None, _WRITTEN_LABELS_SCHEMA, id='unset'),
+        pytest.param(False, None, _WRITTEN_LABELS_SCHEMA, id='false'),
+        pytest.param(
+            True,
+            ModelProfile(supports_json_schema_output=False),
+            _FOLDED_LABELS_SCHEMA,
+            id='structured-output-off',
+        ),
+    ],
+)
+async def test_tool_draft07_definitions_without_strict(
+    allow_model_requests: None,
+    anthropic_model: ANTHROPIC_MODEL_FIXTURE,
+    request_capture: RequestCapture,
+    strict: bool | None,
+    profile: ModelProfile | None,
+    input_schema: JsonSchema,
+):
+    """A tool that goes out without `strict` keeps its `definitions`, and Anthropic accepts it.
+
+    `definitions` goes out as written, or as text where structured output is off and the tool asks for `strict`.
+    """
+    tool = ToolDefinition(
+        name='save_labels',
+        description='Save the labels, a map of label name to value.',
+        parameters_json_schema=_WRITTEN_LABELS_SCHEMA,
+        strict=strict,
+    )
+    client = anthropic_model('claude-haiku-4-5', capture=True).client
+    model = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=client), profile=profile)
+    agent = Agent(model, toolsets=[ExternalToolset([tool])], output_type=[str, DeferredToolRequests])
+
+    result = await agent.run('Save the labels: color is red, size is large.')
+
+    assert request_capture.body('/v1/messages')['tools'] == [
+        {
+            'name': 'save_labels',
+            'description': 'Save the labels, a map of label name to value.',
+            'input_schema': input_schema,
+        }
+    ]
+    assert isinstance(result.output, DeferredToolRequests)
+
+
+def test_draft07_definitions_moved_in_tool_sent_with_strict_by_profile():
+    """A user's `supports_json_schema_output=True` sends the tool with `strict`, so its `definitions` move.
+
+    A unit test: what's under test is the schema the request is prepared with.
+    """
+    model = AnthropicModel(
+        'claude-sonnet-4-0',
+        provider=AnthropicProvider(api_key='x'),
+        profile=ModelProfile(supports_json_schema_output=True),
+    )
+    tool = ToolDefinition(
+        name='save_address',
+        parameters_json_schema={
+            'type': 'object',
+            'properties': {'home': {'$ref': '#/definitions/Address'}},
+            'required': ['home'],
+            'definitions': {
+                'Address': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}
+            },
+        },
+        strict=True,
+    )
+
+    _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
+
+    [prepared_tool] = prepared.function_tools
+    assert prepared_tool.parameters_json_schema == snapshot(
+        {
+            '$defs': {
+                'Address': {
+                    'type': 'object',
+                    'properties': {'city': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['city'],
+                }
+            },
+            'type': 'object',
+            'properties': {'home': {'$ref': '#/$defs/Address'}},
+            'additionalProperties': False,
+            'required': ['home'],
+        }
+    )
+
+
+def test_draft07_definitions_kept_by_another_transformer():
+    """A profile that sets its own `json_schema_transformer` keeps it, from the provider's profile and the user's.
+
+    The user's wins even when it's the base class, which the moving transformer would otherwise replace. A unit test, as
+    it checks profile resolution, which sends no request.
+    """
+
+    class CustomTransformer(AnthropicJsonSchemaTransformer):
+        pass
+
+    class CustomProvider(AnthropicProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return merge_profile(
+                AnthropicProvider.model_profile(model_name), ModelProfile(json_schema_transformer=CustomTransformer)
+            )
+
+    from_provider = AnthropicModel('claude-haiku-4-5', provider=CustomProvider(api_key='x'))
+    assert from_provider.profile.get('json_schema_transformer') is CustomTransformer
+
+    for transformer in (CustomTransformer, AnthropicJsonSchemaTransformer):
+        user_profile = ModelProfile(json_schema_transformer=transformer)
+        specs: list[ModelProfileSpec] = [user_profile, lambda default, user=user_profile: merge_profile(default, user)]
+        for spec in specs:
+            from_user = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(api_key='x'), profile=spec)
+            assert from_user.profile.get('json_schema_transformer') is transformer
+
+
+@pytest.mark.parametrize(
+    'client',
+    [
+        pytest.param(lambda: AsyncAnthropic(api_key='x'), id='api'),
+        pytest.param(
+            lambda: AsyncAnthropicFoundry(api_key='x', base_url='https://example.com/anthropic'), id='foundry'
+        ),
+    ],
+)
+def test_draft07_definitions_another_transformer_decides_schema(client: Callable[[], AsyncAnthropicClient]):
+    """The schema a request is prepared with comes from a provider's own transformer, whatever the client class.
+
+    A unit test: what's under test is the schema the request is prepared with.
+    """
+
+    class MarkingTransformer(AnthropicJsonSchemaTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            schema = super().transform(schema)
+            schema['description'] = 'marked'
+            return schema
+
+    class MarkingProvider(AnthropicProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return merge_profile(
+                AnthropicProvider.model_profile(model_name), ModelProfile(json_schema_transformer=MarkingTransformer)
+            )
+
+    model = AnthropicModel('claude-haiku-4-5', provider=MarkingProvider(anthropic_client=client()))
+    tool = ToolDefinition(name='save_labels', parameters_json_schema=_WRITTEN_LABELS_SCHEMA, strict=True)
+
+    _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
+
+    [prepared_tool] = prepared.function_tools
+    assert prepared_tool.parameters_json_schema == MarkingTransformer(_WRITTEN_LABELS_SCHEMA, strict=True).walk()
 
 
 # =============================================================================
@@ -727,6 +1139,51 @@ def test_structured_output_mode_follows_whether_the_request_thinks(
     response = result.all_messages()[1]
     assert isinstance(response, ModelResponse)
     assert any(isinstance(part, ThinkingPart) for part in response.parts) is case.thinks
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+async def test_structured_output_mode_on_the_wire_when_the_request_thinks(
+    allow_model_requests: None, request_capture: RequestCapture
+) -> None:
+    """The ways of thinking that the recorded cases above don't reach, and an explicit `ToolOutput`.
+
+    Not a VCR test: cassettes match on method and URI only, so this asserts on the request itself and answers it with
+    an error.
+    """
+
+    client = request_capture.http_client(transport=httpx2.MockTransport(reject_request))
+    provider = AnthropicProvider(api_key='key', http_client=client)
+    budget: AnthropicModelSettings = {'anthropic_thinking': {'type': 'enabled', 'budget_tokens': 1024}}
+    cases: dict[str, tuple[str, AnthropicModelSettings, type[CityInfo] | ToolOutput[CityInfo]]] = {
+        'unified budget': ('claude-sonnet-4-5', {'thinking': 'high'}, CityInfo),
+        'explicit adaptive': ('claude-opus-4-6', {'anthropic_thinking': {'type': 'adaptive'}}, CityInfo),
+        'explicit budget': ('claude-sonnet-4-5', budget, CityInfo),
+        'cannot force a tool': ('claude-fable-5-1', {'thinking': 'high'}, CityInfo),
+        'explicit tool output, cannot force': ('claude-fable-5-1', {'thinking': 'high'}, ToolOutput(CityInfo)),
+        'explicit tool output, budget': ('claude-sonnet-4-5', budget, ToolOutput(CityInfo)),
+    }
+    sent: dict[str, dict[str, JsonValue]] = {}
+    for name, (model_name, settings, output_type) in cases.items():
+        agent = Agent(AnthropicModel(model_name, provider=provider), output_type=output_type)
+        with pytest.raises(ModelHTTPError):
+            await agent.run('Hello', model_settings=settings)
+        body = request_capture.body('/v1/messages', index=-1)
+        output_config = body.get('output_config')
+        sent[name] = {
+            'tool_choice': body.get('tool_choice'),
+            'output_format': isinstance(output_config, dict) and 'format' in output_config,
+        }
+
+    assert sent == snapshot(
+        {
+            'unified budget': {'tool_choice': None, 'output_format': True},
+            'explicit adaptive': {'tool_choice': None, 'output_format': True},
+            'explicit budget': {'tool_choice': None, 'output_format': True},
+            'cannot force a tool': {'tool_choice': None, 'output_format': True},
+            'explicit tool output, cannot force': {'tool_choice': {'type': 'auto'}, 'output_format': False},
+            'explicit tool output, budget': {'tool_choice': {'type': 'auto'}, 'output_format': False},
+        }
+    )
 
 
 def test_default_output_mode_stays_put_when_thinking_toggles_per_step(

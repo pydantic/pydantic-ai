@@ -16,7 +16,7 @@ import sys
 import tempfile
 import warnings
 import weakref
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -166,6 +166,7 @@ import random
 import threading
 import time
 import uuid
+import warnings
 from contextlib import suppress
 
 import httpx
@@ -217,13 +218,15 @@ async def send_with_beta():
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda request: httpx2.Response(400))) as client:
         # Keep the captured target stable across SDK versions that add or omit this query parameter.
         sdk_client = AsyncAnthropic(api_key='secret', http_client=client, default_query=dict(beta='true'))
-        model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=sdk_client))
+        # A model ID no SDK version lists as deprecated, so the one warning is the test's own.
+        model = AnthropicModel('claude-made-up', provider=AnthropicProvider(anthropic_client=sdk_client))
         with override_allow_model_requests(True), suppress(ModelHTTPError):
             await Agent(model).run('hi', model_settings=dict(anthropic_betas=[{text!r}]))
 
 
 def test_anthropic_beta():
     asyncio.run(send_with_beta())
+    warnings.warn('a warning of the test', DeprecationWarning)
 
 
 def test_function_model():
@@ -244,6 +247,199 @@ def test_test_model():
     agent = Agent(TestModel())
     agent.tool_plain(values_that_change_between_runs)
     agent.run_sync('hi')
+"""
+
+RUN_RESULTS = """
+import asyncio
+
+import pytest
+from pydantic import BaseModel
+
+from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
+from pydantic_ai.messages import ModelRequest, ModelResponse, PartStartEvent, TextPart, ToolCallPart
+from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
+
+
+class Answer(BaseModel):
+    text: str
+
+
+def answer(messages, info):
+    return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, dict(text={text!r}), tool_call_id='out')])
+
+
+def say(messages, info):
+    return ModelResponse(parts=[TextPart({text!r})])
+
+
+def call(name):
+    return FunctionModel(lambda messages, info: ModelResponse(parts=[ToolCallPart(name, tool_call_id=name)]))
+
+
+def test_message_after_the_last_request():
+    history = [ModelRequest.user_text_prompt('before'), ModelResponse(parts=[TextPart('reply')])]
+    Agent(FunctionModel(answer), output_type=Answer).run_sync('hi', message_history=history)
+
+
+async def stream_answer_and_retry(messages, info):
+    yield {{0: DeltaToolCall(info.output_tools[0].name, '{{"text": "streamed"}}', tool_call_id='out')}}
+    yield {{1: DeltaToolCall('retry', '{{}}', tool_call_id='retry')}}
+
+
+def test_run_stream():
+    agent = Agent(FunctionModel(stream_function=stream_answer_and_retry), output_type=Answer, end_strategy='graceful')
+
+    @agent.tool_plain
+    def retry() -> str:
+        raise ModelRetry('again')
+
+    async def run():
+        async with agent.run_stream('hi') as result:
+            await result.get_output()
+
+    asyncio.run(run())
+
+
+def test_error():
+    agent = Agent(call('retry'), retries=0)
+
+    @agent.tool_plain
+    def retry() -> str:
+        raise ModelRetry({text!r})
+
+    with pytest.raises(UnexpectedModelBehavior):
+        agent.run_sync('hi')
+
+
+def test_cancelled():
+    agent = Agent(call('cancel'))
+
+    @agent.tool_plain
+    async def cancel() -> str:
+        raise asyncio.CancelledError({text!r})
+
+    async def run():
+        with pytest.raises(asyncio.CancelledError):
+            await agent.run('hi')
+
+    asyncio.run(run())
+
+
+def test_error_before_the_run_starts():
+    async def run():
+        with pytest.raises(UserError):
+            async with Agent(FunctionModel(say)).run_stream('hi', run_id=''):
+                pass
+
+    asyncio.run(run())
+
+
+class LoggingAgent(Agent):
+    def iter(self, *args, **kwargs):
+        return super().iter(*args, **kwargs)
+
+
+def test_overridden_iter():
+    async def run():
+        inferred = LoggingAgent(FunctionModel(say))
+        async with inferred.iter('hi') as agent_run:
+            async for _ in agent_run:
+                pass
+        assert inferred.name == 'inferred'
+
+    asyncio.run(run())
+
+
+def test_shared_usage():
+    inner = Agent(FunctionModel(say))
+
+    def call_then_say(messages, info):
+        return call('delegate').function(messages, info) if len(messages) == 1 else say(messages, info)
+
+    outer = Agent(FunctionModel(call_then_say))
+
+    @outer.tool
+    async def delegate(ctx: RunContext) -> str:
+        return (await inner.run('inner', usage=ctx.usage)).output
+
+    outer.run_sync('outer')
+
+
+async def stream_text(messages, info):
+    yield {text!r}
+
+
+def test_shared_usage_of_a_stream():
+    agent = Agent(FunctionModel(stream_function=stream_text))
+
+    async def run():
+        async with agent.run_stream('hi', usage=RunUsage()) as result:
+            await result.get_output()
+
+    asyncio.run(run())
+
+
+def test_unwritable_output():
+    def cycle(text: str) -> list[object]:
+        items: list[object] = []
+        items.append(items)
+        return items
+
+    Agent(TestModel(), output_type=cycle).run_sync('hi')
+
+
+class ClosingStream:
+    def __init__(self, closed):
+        self.closed = closed
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return PartStartEvent(index=0, part=TextPart({text!r}))
+
+    async def aclose(self):
+        self.closed.append(True)
+        raise RuntimeError('close failed')
+
+
+class StreamSource:
+    def __init__(self, closed):
+        self.closed = closed
+
+    def __aiter__(self):
+        return ClosingStream(self.closed)
+
+
+class Replacing(AbstractCapability[None]):
+    def __init__(self, stream):
+        self.stream = stream
+
+    def wrap_run_event_stream(self, ctx, *, stream):
+        return self.stream
+
+
+@pytest.mark.parametrize('stream_class', [ClosingStream, StreamSource])
+def test_close(stream_class):
+    closed = []
+
+    async def run():
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        source = stream_class(closed)
+        stream = Replacing(source).wrap_run_event_stream(ctx, stream=source)
+        assert hasattr(stream, 'aclose') == (stream_class is ClosingStream)
+        iterator = aiter(stream)
+        await anext(iterator)
+        assert closed == []
+        with pytest.raises(RuntimeError, match='close failed'):
+            await iterator.aclose()
+        assert closed == [True]
+
+    asyncio.run(run())
 """
 
 # The sessions run on this process's main thread, where `run_sync` installs an event loop and leaves it open for the
@@ -1283,6 +1479,7 @@ def run(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> RunCaptur
         session: bool = False,
         tool_plumbing: bool = False,
         agent_runs: bool = False,
+        run_results: bool = False,
         durable: bool = False,
     ) -> pytest.RunResult:
         pytester.makeconftest(CONFTEST)
@@ -1298,6 +1495,8 @@ def run(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> RunCaptur
             pytester.makepyfile(test_tool_plumbing=TOOL_PLUMBING.format(text=text))
         elif agent_runs:
             pytester.makepyfile(test_agent_runs=AGENT_RUNS.format(text=text))
+        elif run_results:
+            pytester.makepyfile(test_run_results=RUN_RESULTS.format(text=text))
         else:
             pytester.makepyfile(test_streams=STREAMS.format(text=text), test_requests=REQUESTS.format(text=text))
         return pytester.runpytest_inprocess(
@@ -2334,7 +2533,7 @@ def test_capture_records_tool_hooks_sampling_exceptions_and_warnings(run: RunCap
 ValidationError: 1 validation error for add
 n
   Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='x', input_type=str]
-    For further information visit https://errors.pydantic.dev/2.14/v/int_parsing\
+    For further information visit https://errors.pydantic.dev/VERSION/v/int_parsing\
 """,
             ),
             (
@@ -2355,7 +2554,7 @@ n
 ValidationError: 1 validation error for add
 n
   Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='x', input_type=str]
-    For further information visit https://errors.pydantic.dev/2.14/v/int_parsing\
+    For further information visit https://errors.pydantic.dev/VERSION/v/int_parsing\
 """,
             ),
             ('Rewrites.before_tool_execute', 'direct', ['args', 'call', 'tool_def'], {'n': 0}, {'n': 1}, None),
@@ -2437,9 +2636,12 @@ n
                     'model_name': 'sampler',
                     'model_id': None,
                     'timestamp': 'NOW',
+                    'request_timestamp': 'NOW',
+                    'duration': 'DURATION',
                     'kind': 'response',
                     'provider_name': None,
                     'provider_url': None,
+                    'pricing_provider': None,
                     'canonical_system': None,
                     'provider_details': None,
                     'provider_response_id': None,
@@ -2505,9 +2707,12 @@ n
                     'model_name': 'scripted',
                     'model_id': None,
                     'timestamp': 'NOW',
+                    'request_timestamp': 'NOW',
+                    'duration': 'DURATION',
                     'kind': 'response',
                     'provider_name': None,
                     'provider_url': None,
+                    'pricing_provider': None,
                     'canonical_system': None,
                     'provider_details': None,
                     'provider_response_id': None,
@@ -2707,7 +2912,7 @@ def test_capture_records_run_event_streams_agent_stream_calls_and_spans(run: Run
 ValidationError: 1 validation error for Answer
 value
   Field required [type=missing, input_value={}, input_type=dict]
-    For further information visit https://errors.pydantic.dev/2.14/v/missing\
+    For further information visit https://errors.pydantic.dev/VERSION/v/missing\
 """,
             ),
             ('test_agent_stream_calls', 'validate_response_output', {'allow_partial': True}, None, {'value': 4}, None),
@@ -2839,6 +3044,227 @@ value
     assert next(record['attributes'] for record in spans if record['name'] == 'inner') == snapshot({'answer': 42})
 
 
+def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    """What each agent run holds once `Agent.iter` exits, and each result `run_stream` yields once that exits.
+
+    The messages a run adds after its last request, like an output tool's return, show, whether the run returns, raises
+    or is cancelled. `run_stream`'s result has its own copy of them, which the run's own doesn't hold. A run that raises
+    before it starts holds only the error. A run through a subclass's `iter` that calls `super()` is recorded once, with
+    the agent's name inferred as it is without the capture. A run handed a usage to count into holds no usage. An output
+    `json` can't write is `unrecorded`.
+    """
+    run(tmp_path, run_results=True).assert_outcomes(passed=11)
+
+    records = [json.loads(line) for line in (tmp_path / 'main.jsonl').read_text().splitlines()]
+    assert [
+        (
+            record['node'].split('::')[1],
+            record['target'].rsplit('.', 1)[1],
+            record.get('output'),
+            [
+                (part['part_kind'], part.get('content', part.get('args')))
+                for message in record.get('messages', [])
+                for part in message['parts']
+            ],
+            record.get('new_messages'),
+            record['usage']['requests'] if 'usage' in record else None,
+            record.get('error'),
+        )
+        for record in records
+        if record['kind'] == 'run_result'
+    ] == snapshot(
+        [
+            (
+                'test_message_after_the_last_request',
+                'iter',
+                {'type': 'Answer', 'value': {'text': 'hello'}},
+                [
+                    ('user-prompt', 'before'),
+                    ('text', 'reply'),
+                    ('user-prompt', 'hi'),
+                    ('tool-call', {'text': 'hello'}),
+                    ('tool-return', 'Final result processed.'),
+                ],
+                3,
+                1,
+                None,
+            ),
+            (
+                'test_run_stream',
+                'run_stream',
+                None,
+                [
+                    ('user-prompt', 'hi'),
+                    ('tool-call', '{"text": "streamed"}'),
+                    ('tool-call', '{}'),
+                    ('tool-return', 'Final result processed.'),
+                    ('tool-return', 'again'),
+                ],
+                3,
+                1,
+                None,
+            ),
+            (
+                'test_run_stream',
+                'iter',
+                {'type': 'Answer', 'value': {'text': 'streamed'}},
+                [('user-prompt', 'hi'), ('tool-call', '{"text": "streamed"}'), ('tool-call', '{}')],
+                2,
+                1,
+                None,
+            ),
+            (
+                'test_error',
+                'iter',
+                None,
+                [('user-prompt', 'hi'), ('tool-call', None)],
+                3,
+                1,
+                {
+                    'type': 'pydantic_ai.exceptions.ToolRetriesExceeded',
+                    'message': "Tool 'retry' exceeded max retries count of 0. Consider raising the retry limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries",
+                    'cause': {'type': 'pydantic_ai.exceptions.ModelRetry', 'message': 'hello'},
+                    'context': 'cause',
+                    'suppress_context': True,
+                },
+            ),
+            (
+                'test_cancelled',
+                'iter',
+                None,
+                [('user-prompt', 'hi'), ('tool-call', None)],
+                3,
+                1,
+                {'type': 'asyncio.exceptions.CancelledError', 'message': 'hello'},
+            ),
+            (
+                'test_error_before_the_run_starts',
+                'run_stream',
+                None,
+                [],
+                None,
+                None,
+                {
+                    'type': 'pydantic_ai.exceptions.UserError',
+                    'message': '`run_id` must be a non-empty string when provided. Empty `run_id` breaks `new_messages()` boundary detection.',
+                },
+            ),
+            (
+                'test_error_before_the_run_starts',
+                'iter',
+                None,
+                [],
+                None,
+                None,
+                {
+                    'type': 'pydantic_ai.exceptions.UserError',
+                    'message': '`run_id` must be a non-empty string when provided. Empty `run_id` breaks `new_messages()` boundary detection.',
+                },
+            ),
+            (
+                'test_overridden_iter',
+                'iter',
+                {'type': 'str', 'value': 'hello'},
+                [('user-prompt', 'hi'), ('text', 'hello')],
+                2,
+                1,
+                None,
+            ),
+            (
+                'test_shared_usage',
+                'iter',
+                {'type': 'str', 'value': 'hello'},
+                [('user-prompt', 'outer'), ('tool-call', None), ('tool-return', 'hello'), ('text', 'hello')],
+                4,
+                3,
+                None,
+            ),
+            (
+                'test_shared_usage',
+                'iter',
+                {'type': 'str', 'value': 'hello'},
+                [('user-prompt', 'inner'), ('text', 'hello')],
+                2,
+                None,
+                None,
+            ),
+            (
+                'test_shared_usage_of_a_stream',
+                'run_stream',
+                None,
+                [('user-prompt', 'hi'), ('text', 'hello')],
+                2,
+                None,
+                None,
+            ),
+            (
+                'test_shared_usage_of_a_stream',
+                'iter',
+                {'type': 'str', 'value': 'hello'},
+                [('user-prompt', 'hi'), ('text', 'hello')],
+                2,
+                None,
+                None,
+            ),
+            (
+                'test_unwritable_output',
+                'iter',
+                {
+                    'unrecorded': 'PydanticSerializationError: Error serializing to JSON: ValueError: Circular reference detected (id repeated)'
+                },
+                [('user-prompt', 'hi'), ('tool-call', {'text': 'a'}), ('tool-return', 'Final result processed.')],
+                3,
+                1,
+                None,
+            ),
+        ]
+    )
+
+    head = tmp_path / 'head'
+    run(head, run_results=True, text='goodbye').assert_outcomes(passed=11)
+    (head / SOURCE_FILE).write_text(json.dumps({'pydantic_ai': f'{head}/pydantic_ai/__init__.py'}))
+    capsys.readouterr()
+    assert compare(tmp_path, head) == 1
+    out = capsys.readouterr().out
+    assert [line for line in out.splitlines() if 'run result' in line or 'Agent.' in line] == snapshot(
+        [
+            'run result records: head 13',
+            'nodes per run result target, head:',
+            '  pydantic_ai.agent.Agent.iter: 9',
+            '  pydantic_ai.agent.abstract.AbstractAgent.run_stream: 3',
+        ]
+    )
+    assert [line for line in out.splitlines() if 'differing' in line] == snapshot(
+        [
+            'only in base: 0, only in head: 0, differing: 8',
+            '  differing: test_run_results.py::test_cancelled',
+            '  differing: test_run_results.py::test_close[ClosingStream]',
+            '  differing: test_run_results.py::test_close[StreamSource]',
+            '  differing: test_run_results.py::test_error',
+            '  differing: test_run_results.py::test_message_after_the_last_request',
+            '  differing: test_run_results.py::test_overridden_iter',
+            '  differing: test_run_results.py::test_shared_usage',
+            '  differing: test_run_results.py::test_shared_usage_of_a_stream',
+        ]
+    )
+
+
+def test_capture_leaves_a_run_event_stream_to_close_as_it_would(run: RunCapture, tmp_path: Path):
+    """A recorded run event stream closes, or can't be closed, as the stream it wraps would, with the error that raises.
+
+    `ClosingStream` isn't a generator, and its `aclose` raises; `StreamSource` has no `aclose`, and the iterator
+    `__aiter__` returns does. The recorded stream's consumer sees each, and the events are recorded.
+    """
+    run(tmp_path, '-k', 'test_close', run_results=True).assert_outcomes(passed=2, deselected=9)
+
+    records = [json.loads(line) for line in (tmp_path / 'main.jsonl').read_text().splitlines()]
+    assert [
+        (record['node'].split('::')[1], [event['part']['content'] for event in record['events']])
+        for record in records
+        if record['kind'] == 'run_event_stream'
+    ] == snapshot([('test_close[ClosingStream]', ['hello']), ('test_close[StreamSource]', ['hello'])])
+
+
 def test_capture_records_an_unreadable_error_message_as_unrecorded(run: RunCapture, tmp_path: Path):
     """An exception whose `__str__` raises, which a run event stream raises and a `pytest.raises` block catches, has its
     message recorded as `unrecorded`, with the class of the error `__str__` raised, instead of the capture raising that
@@ -2968,12 +3394,24 @@ def test_capture_records_only_the_tool_metadata_json_can_write(run: RunCapture, 
     )
 
 
+@pytest.fixture(scope='module')
+def prefect_imported() -> None:
+    """Import the Prefect integration before `pytester` snapshots `sys.modules`, so its teardown keeps the Prefect modules.
+
+    Prefect registers metrics in `prometheus_client`'s process-wide registry when it is imported. That registry
+    outlives the teardown whenever `prometheus_client` was imported before the snapshot, as collecting another test
+    module can do, so importing Prefect again in the same process would raise `Duplicated timeseries`.
+    """
+    importlib.import_module('pydantic_ai.durable_exec.prefect')
+
+
 @pytest.mark.skipif(
     any(importlib.util.find_spec(name) is None for name in ('temporalio', 'dbos', 'prefect')),
     reason='`temporalio`, `dbos` or `prefect` not installed',
 )
 # `DBOS` is one instance per process, which the DBOS test modules launch once per module on their worker.
 @pytest.mark.xdist_group(name='dbos')
+@pytest.mark.usefixtures('prefect_imported')
 def test_capture_records_durable_names_workflows_and_cache_keys(
     run: RunCapture, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
@@ -2995,7 +3433,6 @@ def test_capture_records_durable_names_workflows_and_cache_keys(
     Compared with a capture of the Temporal and cache key tests carrying other text, the summary counts each durable
     kind and its targets, and lists the tests whose durable records changed.
     """
-    importlib.import_module('pydantic_ai.durable_exec.prefect')
     run(tmp_path, durable=True).assert_outcomes(passed=4)
 
     records = [json.loads(line) for line in (tmp_path / 'main.jsonl').read_text().splitlines()]
@@ -3218,6 +3655,7 @@ session records: head 0
 hook records: head 0
 run event stream records: head 0
 agent stream records: head 0
+run result records: head 0
 span records: head 0
 exception records: head 1
 warning records: head 0
@@ -3233,6 +3671,7 @@ nodes per session target, head:
 nodes per hook target, head:
 nodes per run event kind, head:
 nodes per agent stream target, head:
+nodes per run result target, head:
 nodes per span name, head:
 nodes per temporal workflow run target, head:
   First: 1
@@ -3497,8 +3936,8 @@ def test_capture_needs_the_plugin_and_its_directory(pytester: pytest.Pytester, m
 
 
 def test_capture_stops_the_run_when_it_misses_the_canary_stream(tmp_path: Path):
-    """A canary stream, run event stream, `AgentStream` call or span the capture doesn't see fails the run instead of
-    the capture recording nothing.
+    """A canary stream, run event stream, `AgentStream` call, run result or span the capture doesn't see fails the run
+    instead of the capture recording nothing.
 
     The capture's wrappers aren't installed, standing in for streams iterated, and spans ended, some way they don't
     reach.
@@ -3507,7 +3946,7 @@ def test_capture_stops_the_run_when_it_misses_the_canary_stream(tmp_path: Path):
     with pytest.raises(pytest.UsageError) as exc_info:
         RefactorCapture(tmp_path).check_stream_hook()
     assert str(exc_info.value) == snapshot(
-        'The stream events and run event stream and `AgentStream` calls and spans of a canary agent run were not recorded, so the capture would miss them. Update `tests/refactor_capture.py` to the way they are made now.'
+        'The stream events and run event stream and `AgentStream` calls and `Agent.iter` result and `run_stream` result and spans of a canary agent run were not recorded, so the capture would miss them. Update `tests/refactor_capture.py` to the way they are made now.'
     )
     assert StreamedResponse.__aiter__ is unwrapped
 
@@ -3527,6 +3966,25 @@ def test_capture_stops_the_run_when_it_misses_a_canary_request(tmp_path: Path):
         RefactorCapture(tmp_path).check_request_hook()
 
 
+def test_capture_stops_the_run_when_it_records_a_canary_run_but_not_its_request(tmp_path: Path):
+    """A canary agent run's result doesn't stand in for the request the run sent.
+
+    The capture's wrappers are installed, and record no request.
+    """
+
+    class RecordsNoRequest(RefactorCapture):
+        def _record_request(self, target: str, headers: Iterable[tuple[str, str]], text: str) -> None:
+            pass
+
+    capture = RecordsNoRequest(tmp_path)
+    capture.install()
+    try:
+        with pytest.raises(pytest.UsageError, match='was not recorded'):
+            capture.check_request_hook()
+    finally:
+        capture.pytest_unconfigure()
+
+
 async def test_capture_records_a_request_botocore_sends(tmp_path: Path):
     """A request a botocore client sends is recorded unsigned, with the extra headers the model adds."""
     capture = RefactorCapture(tmp_path)
@@ -3537,7 +3995,7 @@ async def test_capture_records_a_request_botocore_sends(tmp_path: Path):
     finally:
         capture.pytest_unconfigure()
 
-    assert capture.records == snapshot(
+    assert [record for record in capture.records if record['kind'] == 'request'] == snapshot(
         [
             {
                 'kind': 'request',
@@ -3580,7 +4038,7 @@ async def test_capture_leaves_out_a_sigv4_session_token(tmp_path: Path):
         capture.pytest_unconfigure()
 
     assert [request.headers['x-amz-security-token'] for request in sent] == ['canary-session-token']
-    assert len(capture.records) == 1
+    assert [record['kind'] for record in capture.records] == ['run_result', 'request']
     assert 'canary-session-token' not in json.dumps(capture.records)
 
 
@@ -3712,7 +4170,8 @@ async def test_capture_normalizes_the_custom_id_of_an_in_memory_batch_request(tm
         capture.pytest_unconfigure()
 
     # The second request carries the first response, which the batch answered.
-    assert re.findall(r'"(?:custom_id|provider_response_id)": "[^"]*"', json.dumps(capture.records)) == snapshot(
+    requests = [record for record in capture.records if record['kind'] == 'request']
+    assert re.findall(r'"(?:custom_id|provider_response_id)": "[^"]*"', json.dumps(requests)) == snapshot(
         ['"custom_id": "CUSTOM_ID"', '"provider_response_id": "batch:batch_UUID:CUSTOM_ID"']
     )
 
@@ -3792,7 +4251,7 @@ def test_compare_flags_a_changed_event_or_request(run: RunCapture, tmp_path: Pat
     assert compare(base, changed) == 1
     assert capsys.readouterr().out == snapshot("""\
 nodes: base 10, head 10
-records: base 26, head 26
+records: base 30, head 30
 stream events: head 11
 requests: head 10
 ui records: head 0
@@ -3801,6 +4260,7 @@ session records: head 0
 hook records: head 6
 run event stream records: head 4
 agent stream records: head 0
+run result records: head 4
 span records: head 0
 exception records: head 1
 warning records: head 1
@@ -3832,6 +4292,8 @@ nodes per run event kind, head:
   function_tool_call: 1
   function_tool_result: 1
 nodes per agent stream target, head:
+nodes per run result target, head:
+  pydantic_ai.agent.Agent.iter: 4
 nodes per span name, head:
 nodes per temporal workflow run target, head:
 nodes per dbos workflow target, head:
@@ -3842,7 +4304,7 @@ nodes that recorded no request, realtime or session record, head: 2
   test_streams.py::test_subclass_defined_after_the_capture_started
 only in base: 0, only in head: 0, differing: 0
 nodes: base 10, head 9
-records: base 26, head 23
+records: base 30, head 27
 stream events: head 9
 requests: head 9
 ui records: head 0
@@ -3851,6 +4313,7 @@ session records: head 0
 hook records: head 6
 run event stream records: head 4
 agent stream records: head 0
+run result records: head 4
 span records: head 0
 exception records: head 0
 warning records: head 1
@@ -3882,6 +4345,8 @@ nodes per run event kind, head:
   function_tool_call: 1
   function_tool_result: 1
 nodes per agent stream target, head:
+nodes per run result target, head:
+  pydantic_ai.agent.Agent.iter: 4
 nodes per span name, head:
 nodes per temporal workflow run target, head:
 nodes per dbos workflow target, head:
@@ -4042,6 +4507,7 @@ session records: head 0
 hook records: head 0
 run event stream records: head 0
 agent stream records: head 0
+run result records: head 0
 span records: head 0
 exception records: head 0
 warning records: head 0
@@ -4058,6 +4524,7 @@ nodes per session target, head:
 nodes per hook target, head:
 nodes per run event kind, head:
 nodes per agent stream target, head:
+nodes per run result target, head:
 nodes per span name, head:
 nodes per temporal workflow run target, head:
 nodes per dbos workflow target, head:
@@ -4177,7 +4644,10 @@ def test_normalized_replaces_values_that_change_between_runs():
             'other_hex': '0123456789abcdef0123456789abcdef',
             'capability_key': '<thinking:0a1b2c>',
             'latency_ms': 12.5,
+            # `TestModel`'s output holds a tool's return as JSON text.
+            'latency_ms_in_text': '{"latency_ms":12.5}',
             'gen_ai.client.operation.time_to_first_chunk': 0.000741666997782886,
+            'gen_ai.response.time_to_first_chunk': 0.000741666997782886,
             'plan': 'Current plan:\n1. [ ] [0a1b2c3d] a\n2. [x] [4e5f6a7b] b',
             'added_step': "Added step 'a' with id: 0a1b2c3d",
             'echoed_step_id': {'task_id': '0a1b2c3d'},
@@ -4273,7 +4743,9 @@ def test_normalized_replaces_values_that_change_between_runs():
             'other_hex': '0123456789abcdef0123456789abcdef',
             'capability_key': '<thinking:ID>',
             'latency_ms': 'LATENCY',
+            'latency_ms_in_text': '{"latency_ms":"LATENCY"}',
             'gen_ai.client.operation.time_to_first_chunk': 'DURATION',
+            'gen_ai.response.time_to_first_chunk': 'DURATION',
             'plan': 'Current plan:\n1. [ ] [STEP_ID] a\n2. [x] [STEP_ID] b',
             'added_step': "Added step 'a' with id: STEP_ID",
             'echoed_step_id': {'task_id': '0a1b2c3d'},

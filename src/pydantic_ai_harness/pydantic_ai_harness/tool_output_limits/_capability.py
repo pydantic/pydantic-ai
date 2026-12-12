@@ -37,6 +37,7 @@ from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, Read
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
 from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness._workspace import METADATA_DIR, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
@@ -136,6 +137,17 @@ class _Unit:
     suffix: str
 
 
+@positional_args_deprecated(
+    'bands',
+    'per_tool',
+    'tool_filter',
+    'over_tokens',
+    'tokenizer',
+    'store',
+    'strip_ansi',
+    'summary_prompt',
+    'serializer',
+)
 @dataclass
 class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Reduce oversized tool returns when they are produced, persisting the reduction.
@@ -189,6 +201,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     bands: Sequence[Band] = field(default_factory=_default_bands)
     """Ordered size bands. The first band whose `over` threshold is met wins."""
 
@@ -227,7 +240,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     serialized text is only model-visible once a band triggers."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'tool_output_limits'
 
     _store: OverflowStore | WorkspaceOverflowStore = field(init=False, repr=False)
@@ -401,15 +413,18 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             return original
 
         metadata: object
+        tools: list[str] | None
         if isinstance(result, ToolReturn):
             return_value: ToolReturnContent = result.return_value
             content = result.content
             metadata = result.metadata
+            tools = result.tools
             wrapped = True
         else:
             return_value = result
             content = None
             metadata = None
+            tools = None
             wrapped = False
 
         if isinstance(return_value, BaseException):
@@ -433,6 +448,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             return_value=return_value,
             content=content,
             metadata=metadata,
+            tools=tools,
             new_value=new_value,
             value_handle=value_handle,
             value_bytes=value_bytes,
@@ -472,6 +488,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         return_value: ToolReturnContent,
         content: str | Sequence[UserContent] | None,
         metadata: object,
+        tools: list[str] | None,
         new_value: object | None,
         value_handle: str | None,
         value_bytes: int,
@@ -487,6 +504,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 return_value=new_value if new_value is not None else return_value,
                 content=content_text if content_text is not None else content,
                 metadata=new_metadata,
+                # The deferred tools this call revealed: dropping them would hide those tools from the model.
+                tools=tools,
             )
             return wrapped_out
 
@@ -854,11 +873,11 @@ def _with_handles(
 
 def _is_ui_event(value: object) -> bool:
     """Whether `value` is a single AG-UI event or Vercel AI data chunk the UI adapters pass through."""
-    try:
+    # No value is an AG-UI event before something imports `ag_ui`. Importing it here would be a late
+    # import inside a Temporal workflow, which its sandbox warns about.
+    if 'ag_ui.core' in sys.modules:
         from ag_ui.core import BaseEvent
-    except ImportError:
-        pass
-    else:
+
         if isinstance(value, BaseEvent):
             return True
     try:

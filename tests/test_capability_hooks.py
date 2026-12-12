@@ -29,7 +29,14 @@ from pydantic_ai.capabilities import (
     ToolSearch,
     UseThreadExecutor,
 )
-from pydantic_ai.capabilities.abstract import AbstractCapability, AgentNode, NodeResult, WrapNodeRunHandler
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    AgentNode,
+    NodeResult,
+    WrapNodeRunHandler,
+    WrapToolExecuteHandler,
+    WrapToolValidateHandler,
+)
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -418,6 +425,69 @@ class TestModelRequestHooks:
         result = await agent.run('hello')
         assert result.output == 'modified by after hook'
 
+    async def test_after_model_request_sees_the_settings_before_model_request_set(self):
+        """`ctx.model_settings` in `after_model_request` is what a `before_model_request` hook set, as the model got."""
+        seen: list[tuple[str, object]] = []
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(('model', info.model_settings))
+            return make_text_response('done')
+
+        @dataclass
+        class SetTemperature(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return replace(request_context, model_settings={'temperature': 0.5})
+
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                seen.append(('after_model_request', ctx.model_settings))
+                return response
+
+        agent = Agent(
+            FunctionModel(model_function),
+            deps_type=type(None),
+            model_settings={'temperature': 0.1},
+            capabilities=[SetTemperature()],
+        )
+        await agent.run('hello')
+        assert seen == [('model', {'temperature': 0.5}), ('after_model_request', {'temperature': 0.5})]
+
+    async def test_request_hooks_after_the_before_chain_see_no_settings_when_none_are_configured(self):
+        """With no settings configured, `prepare_model_request` and `after_model_request` get `None`, as the model does."""
+        seen: list[tuple[str, object]] = []
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(('model', info.model_settings))
+            return make_text_response('done')
+
+        @dataclass
+        class RecordSettings(AbstractCapability[None]):
+            async def prepare_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                seen.append(('prepare_model_request', request_context.model_settings))
+                return request_context
+
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                seen.append(('after_model_request', ctx.model_settings))
+                return response
+
+        await Agent(FunctionModel(model_function), deps_type=type(None), capabilities=[RecordSettings()]).run('hello')
+        assert seen == [('prepare_model_request', None), ('model', None), ('after_model_request', None)]
+
     async def test_wrapper_recovery_keeps_provider_usage(self):
         class RecoverAfterRejection(AbstractCapability[Any]):
             async def wrap_model_request(self, ctx: RunContext[Any], *, request_context: Any, handler: Any) -> Any:
@@ -736,6 +806,34 @@ class TestModelRequestHooks:
         assert result.output == 'from swap model'
         assert call_log == ['swap_model']
 
+    async def test_before_model_request_returning_a_copy_with_another_model(self):
+        """A hook returning a copy with another model and its `model_id` sends the request to that model.
+
+        The response is recorded under that `model_id`, the string the hook selected the model by.
+        """
+        call_log: list[str] = []
+
+        def swap_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            call_log.append('swap_model')
+            return make_text_response('from swap model')
+
+        swap_target = FunctionModel(swap_model_fn)
+
+        @dataclass
+        class SwapModelCap(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return replace(request_context, model=swap_target, model_id='swap-alias')
+
+        agent = Agent(FunctionModel(simple_model_function), deps_type=type(None), capabilities=[SwapModelCap()])
+        result = await agent.run('hello')
+        assert result.output == 'from swap model'
+        assert call_log == ['swap_model']
+        assert [message.model_id for message in result.all_messages() if isinstance(message, ModelResponse)] == [
+            'swap-alias'
+        ]
+
     async def test_wrap_model_request_swaps_model(self):
         call_log: list[str] = []
 
@@ -858,6 +956,40 @@ class TestModelRequestHooks:
         result = await agent.run('hello')
         assert result.output == 'from swap model'
         assert after_models[0] is swap_target
+
+    async def test_hooks_registers_process_history_functions_in_order(self):
+        """Constructor kwarg, bare decorator and parameterized decorator, sync and async, run in registration order."""
+        log: list[str] = []
+
+        def first(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('kwarg')
+            return messages
+
+        hooks = Hooks(process_history=first)
+
+        @hooks.on.process_history
+        async def second(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('decorator')
+            return messages
+
+        @hooks.on.process_history(timeout=5)
+        async def third(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('decorator with timeout')
+            return messages[-1:]
+
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('first')]),
+            ModelResponse(parts=[TextPart('a')]),
+        ]
+        result = await Agent(FunctionModel(simple_model_function), capabilities=[hooks]).run(
+            'hi', message_history=history
+        )
+
+        assert log == ['kwarg', 'decorator', 'decorator with timeout']
+        first_message = result.all_messages()[0]
+        assert isinstance(first_message, ModelRequest)
+        assert [part.content for part in first_message.parts if isinstance(part, UserPromptPart)] == ['hi']
+        assert repr(hooks) == "Hooks({'process_history': 3})"
 
 
 class TestToolValidateHooks:
@@ -2717,6 +2849,63 @@ class TestModelRequestErrorHooks:
         agent = Agent(FunctionModel(failing_model), capabilities=[RecoverModelCap()])
         result = await agent.run('hello')
         assert result.output == 'recovered response'
+
+    @pytest.mark.parametrize(
+        ('returned', 'expected'),
+        [
+            pytest.param(
+                None,
+                'An `on_model_request_error` hook returned None instead of a `ModelResponse`. '
+                'Return a `ModelResponse` to recover from the error, or raise to let it propagate.',
+                id='none',
+            ),
+            pytest.param(
+                'not a response',
+                "An `on_model_request_error` hook returned 'not a response' instead of a `ModelResponse`. "
+                'Return a `ModelResponse` to recover from the error, or raise to let it propagate.',
+                id='str',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_on_model_request_error_returning_a_non_response_raises_user_error(
+        self, returned: str | None, expected: str, streaming: bool
+    ):
+        """A hook that returns anything but a `ModelResponse` fails the run with an error naming the hook and the value.
+
+        Not a VCR test: the defect is in the hook's return value, which any failed model call reaches, so a
+        `FunctionModel` failure stands in for a provider's.
+        """
+
+        @dataclass
+        class ReturnsNonResponseCap(AbstractCapability[None]):
+            async def on_model_request_error(
+                self, ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+            ) -> ModelResponse:
+                return returned  # pyright: ignore[reportReturnType]
+
+        def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('model exploded')
+
+        async def failing_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            raise RuntimeError('model exploded')
+            yield  # pragma: no cover
+
+        agent = Agent(
+            FunctionModel(failing_model, stream_function=failing_stream),
+            deps_type=NoneType,
+            capabilities=[ReturnsNonResponseCap()],
+        )
+        with pytest.raises(UserError) as exc_info:
+            if streaming:
+                async with agent.run_stream('hello') as stream:
+                    await stream.get_output()  # pragma: lax no cover
+            else:
+                await agent.run('hello')
+
+        assert str(exc_info.value) == expected
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
+        assert str(exc_info.value.__cause__) == 'model exploded'
 
     async def test_recovered_response_rejected_with_model_retry_counts_its_usage(self):
         """A recovered response `after_model_request` rejects stays in history for context, and its usage counts."""
@@ -5662,3 +5851,143 @@ async def test_retry_failed_tool_node_preserves_original_error(retry_hook: Liter
     assert tool_calls == 1
     assert len(seen_errors) == (1 if retry_hook == 'wrapper' else 2)
     assert all(error is original_error for error in seen_errors)
+
+
+@dataclass
+class EditingCap(AbstractCapability[Any]):
+    """Edit the arguments in place in the hook named by `where`."""
+
+    where: str
+
+    def edit(self, where: str, args: str | dict[str, Any]) -> None:
+        if where == self.where:
+            assert isinstance(args, dict)
+            args['o']['items'].append('edited')
+
+    async def before_tool_validate(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, Any]
+    ) -> str | dict[str, Any]:
+        self.edit('before_tool_validate', args)
+        return args
+
+    async def wrap_tool_validate(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: str | dict[str, Any],
+        handler: WrapToolValidateHandler,
+    ) -> dict[str, Any]:
+        self.edit('wrap_tool_validate', args)
+        return await handler(args)
+
+    async def after_tool_validate(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.edit('after_tool_validate', args)
+        return args
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.edit('before_tool_execute', args)
+        return args
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        self.edit('wrap_tool_execute', args)
+        return await handler(args)
+
+
+@pytest.mark.parametrize('defer', [False, True])
+@pytest.mark.parametrize(
+    'where',
+    [
+        'before_tool_validate',
+        'wrap_tool_validate',
+        'after_tool_validate',
+        'before_tool_execute',
+        'wrap_tool_execute',
+        'tool',
+    ],
+)
+async def test_tool_stages_work_on_own_copy_of_args(where: str, defer: bool):
+    """Each tool stage works on its own copy of the call arguments, whether or not the call is then deferred.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+
+    def call_args() -> dict[str, Any]:
+        items: list[Any] = [('a', 1)]
+        return {'o': {'items': items}, 'p': items}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', call_args(), tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), capabilities=[EditingCap(where)], output_type=[str, DeferredToolRequests])
+    seen: list[Any] = []
+
+    @agent.tool_plain
+    def my_tool(o: Any, p: Any) -> str:
+        if where == 'tool':
+            o['items'].append('edited')
+        seen.append(list(o['items']))
+        assert p is o['items']
+        if defer:
+            raise ApprovalRequired()
+        return 'ok'
+
+    result = await agent.run('hi')
+
+    # The edit applies to the arguments the tool runs with.
+    assert seen == [[('a', 1), 'edited']]
+    call = next(part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart))
+    assert call.args == call_args()
+    if defer:
+        assert isinstance(result.output, DeferredToolRequests)
+        # An edit made during validation is part of the validated arguments.
+        items = [['a', 1], 'edited'] if where.endswith('validate') else [['a', 1]]
+        assert result.output.validated_args['call-1']['o'] == {'items': items}
+
+
+async def test_tool_stages_copy_containers_inside_tuples():
+    """Not a VCR test: argument copying is in-memory framework behavior."""
+
+    def call_args() -> dict[str, Any]:
+        return {'o': ({'n': []},)}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', call_args())])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def edit(
+        ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, Any]
+    ) -> str | dict[str, Any]:
+        assert isinstance(args, dict)
+        args['o'][0]['n'].append('edited')
+        return args
+
+    agent = Agent(FunctionModel(model), capabilities=[Hooks(before_tool_validate=edit)])
+    seen: list[Any] = []
+
+    @agent.tool_plain
+    def my_tool(o: Any) -> str:
+        seen.append(o)
+        return 'ok'
+
+    result = await agent.run('hi')
+
+    assert seen == [({'n': ['edited']},)]
+    call = next(part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart))
+    assert call.args == call_args()

@@ -5,8 +5,9 @@ blocks until the step body returns. An agent run is async. The bridge connects t
 threads and a queue:
 
 - the handler thread runs `run_durable`, which drains a queue of step requests and calls
-  `context.step(...)` for each one (or creates a callback and waits for it), so every durable
-  operation is created on the handler's thread in one continuous sequence;
+  `context.step(...)` for each one (or creates a callback and waits for it, or waits with
+  `context.wait(...)`), so every durable operation is created on the handler's thread in one
+  continuous sequence;
 - a background thread runs a persistent event loop that hosts the agent run and the actual
   model and tool calls.
 
@@ -49,7 +50,7 @@ from pydantic_ai.durable_exec import record_durable_unit, replay_scope
 from pydantic_ai.exceptions import UserError
 
 if TYPE_CHECKING:
-    from aws_durable_execution_sdk_python.config import CallbackConfig, ParallelConfig, StepConfig
+    from aws_durable_execution_sdk_python.config import CallbackConfig, Duration, ParallelConfig, StepConfig
 
 T = TypeVar('T')
 
@@ -122,6 +123,9 @@ class DurableStepContext(Protocol):
         name: str | None = None,
         config: CallbackConfig | None = None,
     ) -> DurableCallback: ...
+
+    # Structural declaration, never executed.
+    def wait(self, duration: Duration, name: str | None = None) -> None: ...  # pragma: no cover
 
 
 class _DurableParallelContext(DurableStepContext, Protocol):
@@ -271,6 +275,17 @@ async def _wait_within_budget(awaitable: Awaitable[object], loop: asyncio.Abstra
 
 _agent_loop = _AgentLoop()
 
+_step_attempt: contextvars.ContextVar[int] = contextvars.ContextVar(
+    'pydantic_ai_harness.aws_lambda.step_attempt', default=1
+)
+"""The SDK's attempt number of the step whose operation runs under this context, starting at `1`."""
+
+
+def current_step_attempt() -> int:
+    """The attempt of the durable step now running, `1` outside a step or on an SDK that doesn't report it."""
+    return _step_attempt.get()
+
+
 _in_step_body: contextvars.ContextVar[bool] = contextvars.ContextVar(
     'pydantic_ai_harness.aws_lambda.in_step_body', default=False
 )
@@ -303,6 +318,14 @@ class _CallbackRequest:
 
 
 @dataclass
+class _WaitRequest:
+    name: str
+    duration: Duration
+    reply: Callable[[bool, Any], None]
+    context: contextvars.Context
+
+
+@dataclass
 class _ParallelRequest:
     name: str
     branches: list[Callable[[Any], Any]]
@@ -311,7 +334,7 @@ class _ParallelRequest:
     context: contextvars.Context
 
 
-_Request = _StepRequest | _CallbackRequest | _ParallelRequest
+_Request = _StepRequest | _CallbackRequest | _WaitRequest | _ParallelRequest
 
 
 @dataclass
@@ -323,7 +346,8 @@ class _Finished(Generic[T]):
 def _record(item: _Request, *, executed: bool) -> None:
     """Report a completed step in the requesting task's context, so it counts for the spans it ran under.
 
-    A callback wait runs no work of its own, and a `parallel` operation's branches report their own steps.
+    A callback wait or a timed wait runs no work of its own, and a `parallel` operation's branches report their own
+    steps.
     """
     if isinstance(item, _StepRequest):
         item.context.run(record_durable_unit, executed=executed)
@@ -416,6 +440,17 @@ class StepBridge:
             )
         )
 
+    async def wait(self, name: str, duration: Duration) -> None:
+        """Wait `duration` with a durable Lambda wait. Runs on the agent loop.
+
+        A wait that isn't over raises `SuspendExecution`, which ends the invocation like a step retry
+        does, and no compute is billed until Lambda invokes the function again once it's over. The
+        replayed wait then returns straight away.
+        """
+        await self._submit(
+            lambda reply: _WaitRequest(name=name, duration=duration, reply=reply, context=contextvars.copy_context())
+        )
+
     async def _submit(self, request: Callable[[Callable[[bool, Any], None]], _Request]) -> Any:
         """Queue a request for the handler thread and wait for its reply."""
         if _in_step_body.get():
@@ -492,6 +527,8 @@ class StepBridge:
     def _run(self, item: _Request, body: Callable[[Any], Any]) -> Any:
         if isinstance(item, _CallbackRequest):
             return item.context.run(self._wait_for_callback, item)
+        if isinstance(item, _WaitRequest):
+            return item.context.run(self._context.wait, item.duration, name=item.name)
         if isinstance(item, _ParallelRequest):
             # The real `DurableContext` has `parallel`. `DurableStepContext` declares only what every
             # stand-in implements.
@@ -558,13 +595,16 @@ def _schedule(loop: asyncio.AbstractEventLoop, what: str, callback: Callable[[],
 
 
 def _run_step_body(
-    loop: asyncio.AbstractEventLoop, name: str, operation: Callable[[], Awaitable[T]], _step_context: object
+    loop: asyncio.AbstractEventLoop, name: str, operation: Callable[[], Awaitable[T]], sdk_step_context: object
 ) -> T:
     # Runs on the handler thread, inside `context.step(...)`. Hand the real work back to
     # the agent loop and block until it finishes.
     result: Future[T] = Future()
     step_context = contextvars.copy_context()
     step_context.run(_in_step_body.set, True)
+    # `StepContext.attempt` was added after the oldest supported SDK, which doesn't report an attempt.
+    attempt = getattr(sdk_step_context, 'attempt', 1)
+    step_context.run(_step_attempt.set, attempt if isinstance(attempt, int) else 1)
 
     _schedule(
         loop,
@@ -583,6 +623,10 @@ def _run_step_body(
             # out. What it must not do is block forever on a loop that is no longer there
             # to deliver the result: the loop is what runs the done-callback, so if it has
             # stopped, nothing will ever resolve `result`.
+            if result.done() and not result.cancelled() and isinstance(result.exception(), FutureTimeoutError):
+                # The operation itself raised a `TimeoutError`, like a workspace command's `WorkspaceTimeoutError`,
+                # which `result.result()` raises on every poll.
+                return result.result()
             if loop.is_running() or result.done():
                 continue
             raise AgentLoopGone(

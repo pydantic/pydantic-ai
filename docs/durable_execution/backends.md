@@ -111,10 +111,31 @@ The public [`DurabilityEngineSpec`][pydantic_ai.durable_exec.DurabilityEngineSpe
 declarative engine surface in one immutable object. Its required fields name the engine, durable
 unit, and durable container. Its optional fields select the codec, wrapped toolset kinds, lifecycle
 policy, upgrade compatibility, durable discovery, sequential tool execution, unsupported runtime
-toolsets, per-tool configuration key, the errors the engine fails a diverged replay with, and whether a run inside the container may take a
+toolsets, per-tool configuration key, the errors a [durable sleep](#durable-sleeps) suspends with, the errors the engine fails a diverged replay with, and whether a run inside the container may take a
 [`CancellationToken`][pydantic_ai.CancellationToken] (only safe on a container loop that rejects
 delivery from other threads; see the field's docs). The default lifecycle policy enters function and MCP
 toolsets for every run and never enters dynamic toolsets.
+
+Two fields tell capabilities that run their own code in the durable container, such as a code
+sandbox, how that code must behave there:
+
+- [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code]: whether the engine replays container code and each replay must take
+  the recorded path. Such code can't use an elapsed-time limit, because a limit that fires on one
+  execution but not the other would make them diverge. It's `True` by default, the safe assumption;
+  set it to `False` when the engine runs container code once. Temporal, Azure Durable Task,
+  DBOS, Hatchet, AWS Lambda, Absurd, and pgtask replay: each re-runs container code on recovery and
+  matches its durable units to the recorded ones by position, or for Absurd by name and occurrence
+  count.
+  Prefect sets it to `False` because it caches task results by input rather than by position, and
+  Render because a retried run starts over with no recorded progress.
+- [`thread_wakeable_loop`][pydantic_ai.durable_exec.DurabilityEngineSpec.thread_wakeable_loop]: set it to `False` when the container's event loop doesn't run callbacks
+  scheduled from other threads with `call_soon_threadsafe()`. Work that completes on a thread of its
+  own must then be called through a blocking portal, with the container's thread waiting for each
+  call. Temporal and Azure Durable Task set it to `False`.
+
+Leave `thread_wakeable_loop` at its default when container code runs on an ordinary asyncio loop,
+and set `replays_orchestrator_code=False` when the engine runs container code once instead of
+replaying it.
 
 Define every field whose engine behavior differs from the defaults. The spec validates non-empty
 nouns and requires a lifecycle for every wrapped toolset kind when it is constructed, so an invalid
@@ -199,7 +220,10 @@ With the default dynamic toolset transports, a unit gets the run's own `RunConte
 once per run and held for the units, as a non-durable run holds it. An engine whose
 [`dynamic_get_tools`][pydantic_ai.durable_exec.ParameterTransports.dynamic_get_tools] or
 [`dynamic_call`][pydantic_ai.durable_exec.ParameterTransports.dynamic_call] returns a transport of its
-own resolves the toolset again in each unit.
+own resolves the toolset again in each unit. Such a transport should carry
+[`DynamicToolsetCallToolParams.discovered_fingerprint`][pydantic_ai.durable_exec.DynamicToolsetCallToolParams.discovered_fingerprint]
+to the unit, which refuses a call whose rebuilt tool doesn't match the one the run discovered; without it, the unit
+runs the rebuilt tool unchecked.
 
 Every parameter type carries the run's `RunContext` (as `run_context`, or `ctx` on the toolset
 parameters; it is `None` when a suspended response is cancelled outside a run), and that context
@@ -213,6 +237,14 @@ Function tool arguments arrive as JSON-decoded values, not the Python values the
 produces. Override `ParameterTransports.prepare_function_call` to return
 [`revalidate_function_call`][pydantic_ai.durable_exec.revalidate_function_call]'s result, which
 looks the tool up again when it wasn't transported and validates the arguments worker-side.
+When you override it, Pydantic AI prepares the arguments of a function tool whose parameters take a
+`Json` value or a secret before your `function_call` transport dumps them: each `Json` value is a JSON
+string again, and each `SecretStr`, `SecretBytes` or `Secret[T]` is its value rather than the
+`'**********'` Pydantic writes in JSON mode, so the tool gets what it would outside a durable engine.
+Your engine then stores those secrets as it stores the arguments; see
+[Secrets in tool arguments](overview.md#secrets-in-tool-arguments). Only revalidation turns these
+values back into the ones the tool takes, so override `prepare_function_call` only to revalidate:
+return `revalidate_function_call`'s result, or call it first.
 Reading a field that wasn't carried raises a `UserError` instead of returning a default that could
 be mistaken for run state. Override `unavailable_field_message` to word that error for your engine.
 Your users can subclass your context and override `serialize_run_context` to carry more fields.
@@ -342,18 +374,59 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 Engines that hand out tokens map onto this directly: AWS Lambda callbacks, Restate awakeables,
 Trigger.dev waitpoint tokens, Vercel Workflow hooks. Engines that address external events by name
 instead (Temporal signals, Azure Durable Task external events, DBOS messages) can encode the
-execution's ID and an event key in the token, and have whoever resolves it send the named event. Two
+execution's ID and an event key in the token, and have whoever resolves it send the named event. These
 implementations are references: the AWS Lambda one in Pydantic AI Harness's
 [`aws_lambda` package](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda)
 hands out Lambda callback IDs, and the
 [Temporal one](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py)
-encodes the workflow ID and an event key, calls `ask` in a local activity, and waits for a signal that
-[`resolve_external_event`][pydantic_ai.durable_exec.temporal.resolve_external_event] sends.
+encodes the workflow ID and an event key, calls `ask` in a local activity, or, when `ask` is a capability's durable operation, runs that operation's activity on the worker's capability, and waits for a signal that
+[`resolve_external_event`][pydantic_ai.durable_exec.temporal.resolve_external_event] sends. The
+[DBOS one](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py)
+does the same with steps and a DBOS message.
 
 Code inside a durable unit, such as a tool, can't wait: the wait has to be recorded in the run
 itself. `wait_for_external_event` rejects a call made inside
 [`durable_unit_scope`][pydantic_ai.durable_exec.durable_unit_scope] before it reaches your waiter, so
 run each unit's body in that scope.
+
+## Durable sleeps
+
+A run waits between polls of a model's server-side job, such as an
+[OpenAI background response](../models/openai.md#background-mode) or a [batch](../batch.md), which
+can take hours. In the durable context, `BaseDurabilityCapability.wrap_run` routes these waits to
+[`durable_sleep`][pydantic_ai.durable_exec.BaseDurabilityCapability.durable_sleep]. Override it with
+the engine's durable timer, so a wait holds no process and a recovered run doesn't wait again through
+time that already passed. It's only called in container code: in a durable unit's body, the wait
+stays a plain sleep.
+
+Some engines wait by ending the container's current attempt with an error, and run it again once
+the timer fires, replaying the journal up to the wait. List those errors in
+`DurabilityEngineSpec.control_flow_error_types`: when one of them ends a wait, the job the run is
+waiting on is left running for the replayed run to continue, instead of being cancelled as on other
+errors. On such an engine, a nested agent run without a durability capability of its own, such as one
+in a tool, waits with a plain sleep too: its model requests aren't recorded, so a container woken
+from the suspension would make them again.
+
+```python {title="durable_sleep.py" test="skip - fragment: my_engine stands for your durable execution engine" lint="skip"}
+class MyEngineDurability(BaseDurabilityCapability):
+    engine_spec = DurabilityEngineSpec(
+        engine_name='My engine',
+        durable_unit_noun='step',
+        durable_container_noun='task',
+        control_flow_error_types=(my_engine.Suspend,),  # (1)!
+    )
+
+    async def durable_sleep(self, seconds: float) -> None:
+        await my_engine.current_task().sleep(f'{self.name}__sleep', seconds)
+```
+
+1. The error `my_engine`'s sleep raises to end the attempt until its timer fires.
+
+An engine without a durable timer doesn't override `durable_sleep`, and its waits stay plain sleeps in
+the container's process: the process has to stay up for the wait, and a recovered run waits again. Say
+so in the engine's documentation. An engine whose container runs on an event loop of its own may not
+need an override: [Azure Durable Task](../harness/azure-durable-task.md)'s orchestration loop turns
+every `asyncio` timer, plain sleeps included, into a durable timer.
 
 ## Waiting a provider's `Retry-After`
 
@@ -368,6 +441,20 @@ so the configured backoff applies. Temporal sets the result as the failed activi
 `next_retry_delay`. An engine with no way to set the delay of one retry, or no durable timer to wait
 it with, should say in its documentation that it doesn't wait `retry_after`, rather than sleep in the
 process that runs the unit.
+
+## Errors a retry can't fix
+
+Some errors fail a durable unit the same way on every attempt: a misconfiguration (`UserError`), a
+usage limit checked against the usage the unit started with (`UsageLimitExceeded`), an expired
+suspended response, a workspace timeout.
+[`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS] lists them, and
+[`is_non_retryable(error)`][pydantic_ai.durable_exec.is_non_retryable] says whether the exception a
+unit failed with is one of them or a subclass of one, an `UnsupportedSettingWarning` a model raised
+for a `fallback_on` that names it, or a `FallbackExceptionGroup` whose every error is one of these.
+Check it where your engine decides whether to retry a failed unit, such as a step's retry predicate,
+and fail the unit once when it returns `True`. If the engine's retry policy can't be told to skip an
+error, have the unit return the failure as its result and raise it again outside the unit, so the
+engine records the unit as finished rather than retrying it.
 
 ## Replays and telemetry
 
@@ -385,3 +472,126 @@ spans around it, so live work never loses its parent.
 An engine that knows instead whether it is replaying at a given moment passes
 `replay_scope(is_replaying=...)`, as Temporal does with `workflow.unsafe.is_replaying_history_events()`:
 a span or model request that ends while it returns `True` is not reported.
+
+## Checking an engine
+
+Subclass [`DurableEngineSuite`][pydantic_ai.durable_exec.conformance.DurableEngineSuite] in your pytest suite
+and provide its `engine` fixture. Each test runs one cell under your engine: a capability's tool calls, or a
+scenario such as an event emitted from a tool. It runs the agent, recovers the run from what your engine recorded,
+and checks the recovered run repeats no completed work and observes the same events and messages. The built-in
+engines run the same suite, and the [compatibility tables](compatibility.md) show their results.
+
+```python {test="skip - fragment: MyEngine's methods and MyDurability stand for your engine's code" lint="skip"}
+import pytest
+from pydantic_ai.durable_exec.conformance import DurableEngineSuite, EngineRun, Support
+
+
+class MyEngine:
+    name = 'my-engine'
+
+    def durability(self) -> MyDurability:
+        return MyDurability()
+
+    async def run(self, agent, prompt: str) -> EngineRun:
+        ...  # run `agent` as a workflow of your engine, in process, and read back its record
+
+    async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
+        ...  # recover `run` from its record, keeping only its first `after` units when given
+
+
+class TestMyEngine(DurableEngineSuite):
+    support = {
+        'RunContext.emit_from_tool': Support(
+            'refused', 'tools run in a unit, which refuses an emitted event', match='not supported inside'
+        ),
+    }
+
+    @pytest.fixture(scope='class')
+    @classmethod
+    def engine(cls) -> MyEngine:
+        return MyEngine()
+```
+
+- The `engine` fixture returns a [`DurableEngine`][pydantic_ai.durable_exec.conformance.DurableEngine]:
+    - `durability()` returns a new instance of your durability capability, which the suite puts last on each agent.
+    - `run(agent, prompt)` runs the agent the way your engine runs a workflow, and returns an
+      [`EngineRun`][pydantic_ai.durable_exec.conformance.EngineRun] with the output, or the error the run raised,
+      and the units your engine recorded, in order. Unwrap a refusal your engine wraps back into the
+      [`UserError`][pydantic_ai.exceptions.UserError] it was.
+    - `recover(run, after=None)` recovers the run from its record, as your engine does after a crash. With
+      `after=k`, it keeps only the first `k` units, as if the run had stopped there.
+- Start the engine once per class, with a class-scoped fixture, and use no real waits: inject retry delays and poll
+  intervals. The suite needs the anyio pytest plugin.
+- Declare each cell that isn't supported in `support`, keyed by the case's capability class name or the
+  scenario's name, as a [`Support`][pydantic_ai.durable_exec.conformance.Support]:
+    - `'limited'`: the cell works with a limit, which its `check` asserts on the run, its `reason` documents, and
+      its `issue` tracks.
+    - `'refused'`: your engine raises a `UserError` matching `match` before the refused operation records a result.
+      It may still record the operation's inputs and the failure; see
+      [Secrets in tool arguments](overview.md#secrets-in-tool-arguments).
+    - `'broken'`: your engine runs it and gets it wrong; `match` names the symptom, and `issue` the bug tracking it.
+- If your engine runs tool calls one at a time, it runs a `BackgroundTools` call in the foreground: the result
+  comes back inline, with no follow-up request, which fails the `BackgroundTools` case. There's no public way yet to
+  declare that limit as `'limited'` ([#17432](https://github.com/pydantic/pydantic-ai/issues/17432)), so declare the
+  cell `'broken'`, with the symptom the suite reports as `match` and that issue as `issue`.
+- A cell you don't list must be supported. Set `unlisted = 'pending'` to report a failing unlisted cell as an
+  expected failure instead, so a case a new release adds doesn't fail your CI until you declare its support.
+- Set `recovery` to a [`Recovery('restart', ...)`][pydantic_ai.durable_exec.conformance.Recovery] if your engine retries a run by running it again from the start, rather
+  than replaying its record.
+- Return `False` from the `can_fork_mid_run` fixture if your engine can't recover a run from part of its record,
+  and document that limit for your users.
+- The suite counts the requests a recovery must not make again: a capability's own model requests, and, under
+  `HarnessDurableEngineSuite`, the writes and reads of the stores the Harness cases use. They're counted in the test's
+  process. A case you add whose stand-ins make requests of their own overrides `count_requests` to count them too,
+  which keeps the suite's own counts.
+- Override `expected_units` and `model_request_unit` to pin the names your engine records, which a run recorded by
+  an earlier release recovers by.
+
+[`HarnessDurableEngineSuite`][pydantic_ai_harness.conformance.HarnessDurableEngineSuite],
+from `pydantic_ai_harness.conformance`, is the same suite with the [Pydantic AI Harness](../harness/index.md)
+capabilities' cases added. Subclass it instead to check your engine against both.
+
+A case whose capability needs an optional dependency that isn't installed is skipped, naming the missing module, so
+run pytest with `-rs` to see what went unchecked. Set the `PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS` environment
+variable to `1` (or `true`) to fail those cases instead, in a CI job that installs every extra; `0`, `false` or unset
+keeps them skipped, and any other value is an error. A module missing from `pydantic_ai` or `pydantic_ai_harness`
+themselves always fails. The cases that need one are:
+
+| Case | Needs |
+|---|---|
+| `MCP` | the `fastmcp` package, whose server `pydantic-ai-slim[mcp]` doesn't include |
+| `CodeMode` | `pydantic-ai-harness[code-mode]` |
+| `Coder` | `pydantic-ai-harness[coder]` |
+| `ConvertFiles` | `pydantic-ai-harness[convert-files]` |
+| `DynamicOutput` | `pydantic-ai-harness[dynamic-output]` |
+| `IPythonCodeMode` | `pydantic-ai-harness[ipython]`; it starts a real IPython kernel, on the profile `IPYTHONDIR` names |
+| `PromptInjectionDefender` | `pydantic-ai-harness[prompt-injection-defender]` |
+| `RepairToolArguments` | `pydantic-ai-harness[repair-tool-arguments]`, or `[coder]` |
+| `Skills` | `pydantic-ai-harness[skills]` |
+
+The `Macroscope` case runs a stand-in `#!/bin/sh` script, so it needs a POSIX platform.
+
+Only a module that isn't installed skips a case. Any other `ImportError`, such as a name a mismatched version lacks,
+or one your engine's own code raises, fails it.
+
+The cases are the [`Calls`][pydantic_ai.capabilities.conformance.Calls] in
+[`pydantic_ai.capabilities.conformance.CALLS`][pydantic_ai.capabilities.conformance.CALLS] and
+[`pydantic_ai_harness.conformance.CALLS`][pydantic_ai_harness.conformance.CALLS], and the scenarios are
+[`SCENARIO_RUNS`][pydantic_ai.capabilities.conformance.SCENARIO_RUNS]. To also check a capability of your own, add
+its calls to `cases`:
+
+```python {test="skip - fragment: MyCapability and my_tool stand for your own capability" lint="skip"}
+from pydantic_ai.capabilities.conformance import Calls
+from pydantic_ai_harness.conformance import HarnessDurableEngineSuite
+
+
+class TestMyEngine(HarnessDurableEngineSuite):
+    cases = {
+        **HarnessDurableEngineSuite.cases,
+        'MyCapability': Calls((('my_tool', {'query': 'q'}),), build=lambda directory: [MyCapability()]),
+    }
+```
+
+The suite's class, fixtures, `DurableEngine`, `EngineRun`, `Support`, `Recovery`, the level names, `Calls` and
+the case and scenario names are stable in 2.x. Minor releases can add cases, scenarios and checks, or tighten them,
+so pin `pydantic-ai` or set `unlisted = 'pending'` if a new cell failing your CI is a problem.

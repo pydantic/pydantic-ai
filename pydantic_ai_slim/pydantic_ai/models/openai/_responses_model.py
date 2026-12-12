@@ -6,7 +6,7 @@ import asyncio
 import functools
 import importlib
 import warnings
-from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -56,10 +56,11 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
+from ..._file_input import NamedToolFiles
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
-from ..._output import DEFAULT_OUTPUT_TOOL_NAME
 from ..._run_context import RunContext
+from ..._special_tokens import break_special_tokens
 from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
     guard_tool_call_id as _guard_tool_call_id,
@@ -94,6 +95,7 @@ from ...messages import (
     ModelResponse,
     ModelResponsePart,
     ModelSettingsDeltaPart,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     NativeToolSearchReturnPart,
@@ -124,7 +126,7 @@ from ...native_tools import (
     WebSearchTool,
 )
 from ...native_tools._tool_search import ToolSearchTool
-from ...output import OutputObjectDefinition
+from ...output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.openai import OpenAIModelProfile, OpenAISystemPromptRole
 from ...providers import Provider, infer_provider
@@ -141,6 +143,7 @@ from .. import (
     OpenAIResponsesCompatibleProvider,
     StreamedResponse,
     ToolVisibility,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -150,7 +153,6 @@ from .. import (
     _with_default_user_agent,  # pyright: ignore[reportPrivateUsage]
     _without_model_settings_deltas,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from .._decode_errors import check_json_response, map_decode_errors
@@ -181,6 +183,7 @@ from ._citations import (
 from ._computer import (
     block_computer_calls,
     computer_calls_by_id,
+    extra_result_images,
     map_computer_call,
     map_computer_result,
     stored_computer_call,
@@ -212,6 +215,7 @@ from ._native_tools import (
     map_web_search_call_for_replay,
     map_web_search_tool_call,
     map_web_search_tool_param,
+    web_search_results_for_replay,
 )
 from ._reasoning import (
     drop_sampling_params_for_reasoning,
@@ -375,8 +379,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     # surface, and the Responses API bills replayed pre-boundary items, so the trim is what makes
     # compaction actually compact here.
     #
-    # The compaction item is an opaque blob the API decrypts; without it there is nothing to send in
-    # place of the history the boundary would hide.
+    # Deprecated and no longer read; kept so its value doesn't change before v3.
     compaction_requires_encrypted_content = True
     # `SystemPromptPart`s render as `system` input items *inside* the compacted window, and the item
     # keeps serving them: a latent directive that never fired before the boundary still governs
@@ -407,8 +410,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> bool | None:
-        await self._websocket.exit()
-        return await super().__aexit__(exc_type, exc_val, exc_tb)
+        try:
+            await self._websocket.exit()
+        finally:
+            # A cancellation can cut closing a socket on another loop, and the provider is released all the same.
+            suppress = await super().__aexit__(exc_type, exc_val, exc_tb)
+        return suppress
 
     def _run_scope(self) -> AbstractAsyncContextManager[None]:
         return self._websocket.lease()
@@ -664,7 +671,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         _, timeout = self._build_request_options(settings)
         stream_id_lanes = self.profile.get('openai_responses_supports_websocket_stream_id')
         if stream_id_lanes is None:
-            # This is the one host-based exception `models/AGENTS.md` names: lanes on an endpoint that doesn't route
+            # This is one of the host-based exceptions `models/AGENTS.md` names: lanes on an endpoint that doesn't route
             # events by `stream_id` hand one conversation another's answer, while lanes off only send concurrent
             # requests over HTTP. OpenAI runs named lanes; Azure OpenAI and xAI document one response in flight per
             # connection, and xAI accepts a `stream_id` without echoing it on its events. The socket's host is
@@ -757,7 +764,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Turn off defaults that haven't been checked live on this provider.
 
         Azure clients and the gateway lose the Batch API and Responses WebSockets, and the gateway loses on-demand
-        compaction. Azure clients and every provider
+        compaction. Azure clients lose the text form of a cut-off reasoning item. Azure clients and every provider
         class except `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. The check is on the
         provider class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
 
@@ -780,6 +787,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # Responses WebSockets aren't verified on the Azure client, and the gateway's handshake fails with a 503
             # while HTTP succeeds (live, 2026-10-22).
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_supports_websocket=False))
+        if is_azure_client:
+            # Whether Azure rejects an unfinished reasoning item is unverified.
+            profile = merge_profile(profile, OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False))
         if is_azure_client or not isinstance(self._provider, OpenAIProvider | BedrockMantleProvider):
             # Checked live only on OpenAI's API and Bedrock Mantle. Other providers get `ComputerUse`'s function
             # tool, even when the model's profile lists `ComputerTool` for its own provider's API (Claude's does).
@@ -874,6 +884,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             provider_name=self._provider.name,
             provider_url=self._provider.base_url,
             canonical_system=self._canonical_system_stamp,
+            pricing_provider=self._pricing_provider_stamp,
         )
 
     async def _responses_compact(
@@ -1281,6 +1292,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             provider_name=self._provider.name,
             provider_url=self._provider.base_url,
             canonical_system=self._canonical_system_stamp,
+            pricing_provider=self._pricing_provider_stamp,
             finish_reason=finish_reason,
             state=state,
             provider_details=provider_details or None,
@@ -1530,6 +1542,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             _citation_content_offsets=self.profile.get('openai_responses_url_citation_content_offsets', False),
         )
         streamed_response.canonical_system = self._canonical_system_stamp
+        streamed_response.pricing_provider = self._pricing_provider_stamp
         if tool_call_ids_are_response_scoped:
             # Response-scoped tool-call IDs are qualified with the response ID as chunks arrive, so the
             # ID must be known before iteration. This is only needed (and only set eagerly) for the
@@ -1646,6 +1659,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
         if server_computer_calls is None:
             previous_response_id, new_messages, server_computer_calls = None, messages, {}
+        server_tool_search_call_ids = (
+            self._server_stored_tool_search_call_ids(messages, new_messages)
+            if previous_response_id or conversation_id
+            else set[str]()
+        )
         messages = new_messages
         if not sends_effort_changes:
             messages = _without_model_settings_deltas(messages)
@@ -1656,6 +1674,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             wire_request_parameters,
             previous_response_id=previous_response_id,
             server_computer_calls=server_computer_calls,
+            server_tool_search_call_ids=server_tool_search_call_ids,
         )
         reasoning = self._translate_thinking(model_settings, effort_request_parameters)
 
@@ -2294,6 +2313,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             include.append('code_interpreter_call.outputs')
         if model_settings.get('openai_include_web_search_sources'):
             include.append('web_search_call.action.sources')
+        if model_settings.get('openai_include_web_search_results'):
+            include.append('web_search_call.results')
         if model_settings.get('openai_include_file_search_results'):
             include.append('file_search_call.results')
         if model_settings.get('openai_logprobs'):
@@ -2679,18 +2700,27 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return None
         return response_id if response_id and response_id.startswith('resp_') else None
 
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        settings = cast(OpenAIResponsesModelSettings, merge_model_settings(self.settings, model_settings) or {})
+        # Continuing a stored response or a conversation is resolved from, and recorded with a digest of, the whole
+        # history; a WebSocket request records it too.
+        if (
+            settings.get('openai_previous_response_id') is not None
+            or settings.get('openai_conversation_id') is not None
+            or settings.get('openai_transport') == 'websocket'
+        ):
+            return messages
+        return self._trim_plain_history_before_compaction(messages)
+
     def _is_compaction_boundary(self, response: ModelResponse) -> bool:
         """Keep accepted inline server state chainable; otherwise use the portable compaction boundary."""
         if self.accepts_server_state(response):
             return bool(response.provider_details and response.provider_details.get('compaction'))
         return any(
             isinstance(part, CompactionPart)
-            and _compaction_part_is_wire_boundary(
-                response,
-                part,
-                self.accepts_stateless_artifacts,
-                requires_encrypted_content=self.compaction_requires_encrypted_content,
-            )
+            and _compaction_part_is_wire_boundary(response, part, self.accepts_stateless_artifacts)
             for part in response.parts
         )
 
@@ -2770,6 +2800,28 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if not self._is_response_id_reachable(response, store, websocket_mode=websocket_mode):
             return False
         return None
+
+    def _server_stored_tool_search_call_ids(
+        self, messages: list[ModelMessage], new_messages: list[ModelMessage]
+    ) -> set[str]:
+        """The `tool_search_call` IDs the server holds from before `new_messages`.
+
+        A chained request trims those calls from its input, so a result that answers one can't find it among the
+        replayed calls. Only a response this model [`accepts_server_state`][pydantic_ai.models.Model.accepts_server_state]
+        from is held, and a call a model without native tool search made is skipped: its `fc_*` item ID says the
+        server stored a `function_call`, whose result is a `function_call_output`.
+        """
+        restored = self._restore_response_scoped_tool_call_ids(messages)
+        held: set[str] = set()
+        for message in restored[: len(restored) - len(new_messages)]:
+            if not (isinstance(message, ModelResponse) and self.accepts_server_state(message)):
+                continue
+            for part in message.parts:
+                if isinstance(part, ToolSearchCallPart):
+                    call_id, item_id = split_combined_tool_call_id(part.tool_call_id)
+                    if not (item_id or part.id or '').startswith('fc_'):
+                        held.add(call_id)
+        return held
 
     def _server_stored_computer_calls(
         self,
@@ -2897,6 +2949,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         return conversation_id, messages
 
+    @staticmethod
+    def _stream_cut_off(response: ModelResponse) -> bool:
+        """Whether the stream of `response` dropped, was cancelled, or ended before its terminal event."""
+        # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's still
+        # pending records its status as one.
+        ended_early = response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
+        # An interrupted response with a finish reason arrived complete: the run stopped before acting on it.
+        return (response.state == 'interrupted' or ended_early) and response.finish_reason is None
+
     async def _conversation_holds(
         self, conversation_id: str, response: ModelResponse, model_settings: OpenAIResponsesModelSettings
     ) -> bool:
@@ -2915,12 +2976,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         Either guess fails the next request when it's wrong: OpenAI rejects the duplicate items of a response sent
         again, and a tool result whose call the conversation lacks.
         """
-        # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's still
-        # pending records its status as one.
-        ended_early = response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
-        cut_off = response.state == 'interrupted' or ended_early
-        if not cut_off or response.finish_reason is not None:
+        if not self._stream_cut_off(response):
             return True
+        ended_early = response.state == 'incomplete'
         item_ids = {
             part.id
             for part in response.parts
@@ -2944,6 +3002,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         standing_prompt_retained: bool = True,
         previous_response_id: str | None = None,
         server_computer_calls: dict[str, ToolCallPart] | None = None,
+        server_tool_search_call_ids: Set[str] = frozenset(),
     ) -> tuple[str | Omit, list[responses.ResponseInputItemParam]]:
         """Maps a `pydantic_ai.Message` to a `openai.types.responses.ResponseInputParam` i.e. the OpenAI Responses API input format.
 
@@ -2977,6 +3036,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # `search_tools` belongs in the native replay flow whenever tool search is active.
             client_tool_search_active=has_tool_search(model_request_parameters),
             computer_calls_by_id=server_computer_calls or {},
+            held_tool_search_call_ids=server_tool_search_call_ids,
             sends_native_computer=self._native_computer_name(model_request_parameters) is not None,
         )
         for message_index, message in enumerate(messages):
@@ -3059,6 +3119,24 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if additional_tools['tools']:
             context.openai_messages.append(additional_tools)
 
+    def _named_tool_files(
+        self, messages: Sequence[ModelMessage], model_request_parameters: ModelRequestParameters | None
+    ) -> NamedToolFiles:
+        """Only the message after a `computer_call_output` names files, where the request sends the computer tool."""
+        if (
+            model_request_parameters is None
+            or ComputerTool not in self.profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS)
+            or self._native_computer_name(model_request_parameters) is None
+        ):
+            return self._tool_files_named_by_identifier
+        return functools.partial(self._computer_result_files, computer_calls=computer_calls_by_id(messages))
+
+    def _computer_result_files(
+        self, part: ToolReturnPart, *, computer_calls: dict[str, ToolCallPart]
+    ) -> Sequence[MultiModalContent]:
+        call = computer_calls.get(part.tool_call_id)
+        return () if call is None or call.provider_name != self.system else extra_result_images(part)
+
     async def _map_tool_return_part(self, part: ToolReturnPart, context: _ResponsesMapMessagesContext) -> None:
         call_id = _guard_tool_call_id(t=part)
         call_id, _ = split_combined_tool_call_id(call_id)
@@ -3069,7 +3147,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             context.openai_messages.extend(
                 map_computer_result(part, call_id, computer_call, changed_after_storing=changed)
             )
-        elif call_id in context.client_replay_call_ids and isinstance(part, ToolSearchReturnPart):
+        elif (
+            context.client_tool_search_active
+            and (call_id in context.client_replay_call_ids or call_id in context.held_tool_search_call_ids)
+            and isinstance(part, ToolSearchReturnPart)
+        ):
             # Replay the local `search_tools` result as a
             # `tool_search_output` so the provider rehydrates the
             # discovered-tool state tied to the `tool_search_call`.
@@ -3107,13 +3189,30 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _map_model_response(
         self, message_index: int, message: ModelResponse, context: _ResponsesMapMessagesContext
     ) -> None:
-        # Server-side state is only sent back to the endpoint that created it. A part from this provider in a
-        # response from another (or none) has no endpoint of its own, so it's judged by name as before.
-        same_endpoint = message.provider_name != self.system or self.accepts_server_state(message)
+        provider_details = message.provider_details or {}
+        unresolvable_reasoning_ids: set[str] = set()
+        if (
+            self._stream_cut_off(message)
+            and self.profile.get('openai_responses_rejects_cut_off_reasoning', False)
+            and not context.store_disabled
+            # What the response recorded about how it was created, not the transport this request uses.
+            and not provider_details.get('background')
+            and provider_details.get('transport') != 'websocket'
+        ):
+            # OpenAI looks a reasoning item sent without encrypted content up by its ID, and answers 404 if the
+            # response it's from was never stored, as when its stream was cut off before the item was done.
+            # A reasoning item's parts share its ID, and only one of them holds its encrypted or raw content.
+            thinking_parts = [part for part in message.parts if isinstance(part, ThinkingPart)]
+            unresolvable_reasoning_ids = {part.id for part in thinking_parts if part.id} - {
+                part.id
+                for part in thinking_parts
+                if part.id and (part.signature or (part.provider_details or {}).get('raw_content'))
+            }
         response_context = _ResponsesMapModelResponseContext(
             message=message,
-            same_endpoint=same_endpoint,
+            same_endpoint=self._same_endpoint(message),
             response_start=len(context.openai_messages),
+            unresolvable_reasoning_ids=unresolvable_reasoning_ids,
         )
         response_parts: Sequence[ModelResponsePart] = message.parts
         if not self.profile.get('openai_responses_supports_interleaved_function_calls', True):
@@ -3133,15 +3232,61 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 responses.EasyInputMessageParam(role='user', content='\n\n'.join(response_context.carried_thinkings)),
             )
 
+    def _same_endpoint(self, message: ModelResponse) -> bool:
+        """Whether `message`'s server-side state may be sent back to this model's endpoint."""
+        # Server-side state is only sent back to the endpoint that created it. A part from this provider in a
+        # response from another (or none) has no endpoint of its own, so it's judged by name as before.
+        return message.provider_name != self.system or self.accepts_server_state(message)
+
+    def _from_same_provider(self, message: ModelResponse, part: ModelResponsePart, *, same_endpoint: bool) -> bool:
+        """Whether `part` of `message` came from this provider, at an endpoint that shares its state (`same_endpoint`)."""
+        return same_endpoint and (
+            part.provider_name == self.system or (part.provider_name is None and message.provider_name == self.system)
+        )
+
+    def _native_results_as_tool_output(self, response: ModelResponse) -> list[tuple[NativeToolCallPart, str]]:
+        same_endpoint = self._same_endpoint(response)
+        return [
+            (part, text)
+            for part in response.parts
+            if isinstance(part, NativeToolCallPart)
+            and (
+                text := self._web_search_results_sent_back(
+                    part,
+                    response,
+                    from_same_provider=self._from_same_provider(response, part, same_endpoint=same_endpoint),
+                )
+            )
+        ]
+
+    def _web_search_results_sent_back(
+        self, item: NativeToolCallPart, message: ModelResponse, *, from_same_provider: bool
+    ) -> str | None:
+        """The results text `item` is sent back with, as a function call and its output, or `None` if it isn't.
+
+        One condition for both the pair (`_map_response_native_tool_call_part`) and its lookalike note
+        (`_native_results_as_tool_output`). Chaining isn't part of it: a request that continues from a stored response
+        sends the note without the pair.
+        """
+        if self._map_native_tool_call_replay(item, message) is not None:
+            return None
+        if not (from_same_provider or self.accepts_stateless_artifacts(message, item)):
+            return None
+        text = web_search_results_for_replay(item, message)
+        if text is not None and self.profile.get('may_tokenize_special_tokens_in_content', False):
+            # `prepare_messages` broke the tokens in the results as stored, but taking a ref out can join a new one, as
+            # `<` and `|start|>` around a citation marker do.
+            return break_special_tokens(text)
+        return text
+
     def _map_response_part(
         self,
         item: ModelResponsePart,
         response_context: _ResponsesMapModelResponseContext,
         context: _ResponsesMapMessagesContext,
     ) -> None:
-        message = response_context.message
-        from_same_provider = response_context.same_endpoint and (
-            item.provider_name == self.system or (item.provider_name is None and message.provider_name == self.system)
+        from_same_provider = self._from_same_provider(
+            response_context.message, item, same_endpoint=response_context.same_endpoint
         )
         # Two distinct gates. For native tool items whose state lives server-side
         # (web search, code interpreter, image generation, MCP), the item ID *is*
@@ -3184,7 +3329,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 pass
             case ThinkingPart():
                 self._map_response_thinking_part(
-                    item, response_context, context, should_send_item_id=should_send_item_id
+                    item,
+                    response_context,
+                    context,
+                    from_same_provider=from_same_provider,
+                    should_send_item_id=should_send_item_id,
                 )
             case CompactionPart():
                 self._map_response_compaction_part(item, response_context, context)
@@ -3370,13 +3519,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # Text after the call starts a new message item.
             response_context.message_item = None
             return
-        # Hosted tool-search items carry their state inline, so they replay to any provider
-        # that accepts this one's stateless data; their IDs stay with the same provider.
-        if (
-            (from_same_provider or self.accepts_stateless_artifacts(response_context.message, item))
-            and item.tool_name == ToolSearchTool.kind
-            and item.tool_call_id
-        ):
+        # Hosted tool-search items and web search results carry their state inline, so they replay to any
+        # provider that accepts this one's stateless data; their IDs stay with the same provider.
+        replays_inline_state = from_same_provider or self.accepts_stateless_artifacts(response_context.message, item)
+        if replays_inline_state and item.tool_name == ToolSearchTool.kind and item.tool_call_id:
             call_id, status, _ = tool_search_replay_details(item)
             tool_search_call = responses.response_input_item_param.ToolSearchCall(
                 call_id=call_id,
@@ -3388,8 +3534,33 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if should_send_item_id and item.id:
                 tool_search_call['id'] = item.id
             context.openai_messages.append(tool_search_call)
+        elif results := self._web_search_results_sent_back(
+            item, response_context.message, from_same_provider=from_same_provider
+        ):
+            self._map_web_search_with_results(item, results, response_context, context)
         elif should_send_item_id:  # pragma: no branch
             self._map_stateful_native_tool_call(item, response_context, context)
+
+    def _map_web_search_with_results(
+        self,
+        item: NativeToolCallPart,
+        results: str,
+        response_context: _ResponsesMapModelResponseContext,
+        context: _ResponsesMapMessagesContext,
+    ) -> None:
+        """Replay a web search call and its results as a function call and its output.
+
+        The API ignores results on a replayed `web_search_call` item, and doesn't restore them from its ID,
+        not even for a stored response.
+        """
+        call = ToolCallPart(tool_name=item.tool_name, args=item.args, tool_call_id=item.tool_call_id)
+        call_id = item.tool_call_id
+        context.openai_messages += [
+            self._map_function_call(call, call_id, None, context, should_send_item_id=False),
+            FunctionCallOutput(type='function_call_output', call_id=call_id, output=results),
+        ]
+        # The return part's status doesn't belong to an earlier call replayed by its ID.
+        response_context.web_search_item = None
 
     def _map_stateful_native_tool_call(
         self,
@@ -3523,6 +3694,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         response_context: _ResponsesMapModelResponseContext,
         context: _ResponsesMapMessagesContext,
         *,
+        from_same_provider: bool,
         should_send_item_id: bool,
     ) -> None:
         profile = self.profile
@@ -3537,7 +3709,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         synthetic_chat_reasoning = item.id in ('content', 'reasoning', 'reasoning_content')
         native_reasoning = not synthetic_chat_reasoning or bool(item.signature or raw_content)
         # Encrypted reasoning carries its state inline, so it's also sent back to a provider
-        # that accepts this one's encrypted data, with the item ID it was issued under.
+        # that accepts this one's encrypted data. The item ID it was issued under is only sent back when the part is
+        # from this provider at an endpoint that shares its state: another endpoint of the API has the item recorded
+        # under that ID on the first request and rejects a later one that sends it again with an `item_conflict`.
         signature: str | None = None
         if (
             item.signature
@@ -3548,9 +3722,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if (
             item.id
             and native_reasoning
+            and item.id not in response_context.unresolvable_reasoning_ids
             and (should_send_item_id or raw_content or (context.send_item_ids and signature))
         ):
-            self._map_thinking_to_reasoning_item(item, item.id, signature, raw_content, response_context, context)
+            self._map_thinking_to_reasoning_item(
+                item, item.id, signature, raw_content, response_context, context, send_id=from_same_provider
+            )
         else:
             thinking_text, carry_in_user_turn = render_replayed_thinking(item.content, profile)
             if not carry_in_user_turn and item.content:
@@ -3567,18 +3744,24 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         raw_content: list[str] | None,
         response_context: _ResponsesMapModelResponseContext,
         context: _ResponsesMapMessagesContext,
+        *,
+        send_id: bool,
     ) -> None:
         reasoning_item = response_context.reasoning_item
-        if (reasoning_item is None or reasoning_item['id'] != item_id) and (
+        if (reasoning_item is None or response_context.reasoning_item_id != item_id) and (
             signature or item.content or raw_content
         ):  # pragma: no branch
-            reasoning_item = responses.ResponseReasoningItemParam(
-                id=item_id,
+            # The SDK types `id` as required, but the API accepts a reasoning item without one: it's left out below
+            # for a part from another provider or endpoint.
+            reasoning_item = responses.ResponseReasoningItemParam(  # pyright: ignore[reportCallIssue]
                 summary=[],
                 encrypted_content=signature,
                 type='reasoning',
             )
+            if send_id:
+                reasoning_item['id'] = item_id
             response_context.reasoning_item = reasoning_item
+            response_context.reasoning_item_id = item_id
             context.openai_messages.append(reasoning_item)
 
         if item.content:
@@ -3601,18 +3784,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         context: _ResponsesMapMessagesContext,
     ) -> None:
         # The same predicate `_trim_before_compaction` drops history before a compaction part by.
-        if (
-            self.accepts_stateless_artifacts(response_context.message, item)
-            and item.provider_details
-            and 'encrypted_content' in item.provider_details
-        ):
-            context.openai_messages.append(
-                ResponseCompactionItemParamParam(
-                    id=item.id,
-                    encrypted_content=item.provider_details['encrypted_content'],
-                    type='compaction',
-                )
+        if not _compaction_part_is_wire_boundary(response_context.message, item, self.accepts_stateless_artifacts):
+            return
+        if not item.encrypted_content:
+            # The trim cut the history at this part, so skipping it would send nothing in place of that history.
+            raise UserError(
+                'A `CompactionPart` has a summary but no `encrypted_content`, '
+                'which is all the OpenAI Responses API can take in place of the history it compacted.'
             )
+        context.openai_messages.append(
+            ResponseCompactionItemParamParam(id=item.id, encrypted_content=item.encrypted_content, type='compaction')
+        )
 
     def _map_additional_tools(
         self, tool_names: list[str], model_request_parameters: ModelRequestParameters, *, rendered: set[str]
@@ -3719,7 +3901,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if metadata := item.vendor_metadata:
                 detail = metadata.get('detail', 'auto')
             if item.force_download:
-                downloaded = await download_item(item, data_format='base64_uri', type_format='extension')
+                downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
                 image_url = downloaded['data']
             return ResponseInputImageContentParam(
                 image_url=image_url,
@@ -3728,7 +3910,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
         elif isinstance(item, (AudioUrl, DocumentUrl)):
             if item.force_download:
-                downloaded = await download_item(item, data_format='base64_uri', type_format='extension')
+                downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
                 return ResponseInputFileContentParam(
                     type='input_file',
                     file_data=downloaded['data'],
@@ -3776,6 +3958,8 @@ class _ResponsesMapMessagesContext:
     store_disabled: bool
     client_tool_search_active: bool
     client_replay_call_ids: set[str] = field(default_factory=set[str])
+    held_tool_search_call_ids: Set[str] = frozenset()
+    """Client `tool_search_call` IDs the server holds from the responses this request continues, by `previous_response_id` or conversation, which it doesn't replay."""
     computer_calls_by_id: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
     """The `computer_call`s stored by the server or sent in this request, by tool call ID."""
     sends_native_computer: bool = False
@@ -3795,8 +3979,12 @@ class _ResponsesMapModelResponseContext:
     message: ModelResponse
     same_endpoint: bool
     response_start: int
+    unresolvable_reasoning_ids: set[str]
+    """IDs of reasoning items OpenAI can't look up, which are sent as text instead."""
     message_item: responses.ResponseOutputMessageParam | None = None
     reasoning_item: responses.ResponseReasoningItemParam | None = None
+    reasoning_item_id: str | None = None
+    """The ID `reasoning_item` was issued under, which it only carries when its endpoint accepts it."""
     web_search_item: responses.ResponseFunctionWebSearchParam | None = None
     file_search_item: responses.ResponseFileSearchToolCallParam | None = None
     code_interpreter_item: responses.ResponseCodeInterpreterToolCallParam | None = None

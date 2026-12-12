@@ -22,12 +22,13 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail
-from pydantic_ai_pax import app, open_stock_agent
+from pydantic_ai_pax import open_stock_agent
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins.loader import PluginSettingsError
+from pydantic_ai_pax.runtime import stock_agent
 
 
 def _answered(messages: list[ModelMessage]) -> str | None:
@@ -281,7 +282,7 @@ async def test_plugins_get_their_settings_and_close_on_exit(
     stock = PluginSettings(
         id='compaction', factory='lifecycle_probe', path=str(plugin), settings={'greeting': 'stock', 'target': 'stock'}
     )
-    monkeypatch.setattr(app, 'STOCK_PLUGINS', (stock,))
+    monkeypatch.setattr(stock_agent, 'STOCK_PLUGINS', (stock,))
     with pytest.raises(RuntimeError, match='host failed') if fail else nullcontext():
         async with open_stock_agent(workspace=tmp_path, plugin_settings={'compaction': {'target': 'host'}}):
             assert log.read_text() == 'stock host'
@@ -336,3 +337,119 @@ async def test_approval_gated_host_configuration(tmp_path: Path, monkeypatch: py
     assert isinstance(result.output, str)
     assert 'HOST_VARIABLE=forwarded' in result.output
     assert 'gateway-secret' not in result.output
+
+
+async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_path: Path) -> None:
+    """`open_stock_agent` defaults host user-global files off; opting in loads them on the agent and `self` once."""
+    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude.parent.mkdir(parents=True, exist_ok=True)
+    claude.write_text('Global rule: skip heavy local runs.\n')
+
+    workspace = tmp_path / 'project'
+    workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('Repo rule: use uv.\n')
+
+    # By default, `open_stock_agent` does not read host user-global instruction files.
+    default_model = TestModel(call_tools=[], custom_output_text='done')
+    async with open_stock_agent(workspace=workspace, model=default_model) as agent:
+        await agent.run('hello')
+    assert default_model.last_model_request_parameters is not None
+    default_text = '\n'.join(
+        part.content for part in default_model.last_model_request_parameters.instruction_parts or ()
+    )
+    assert 'Global rule: skip heavy local runs.' not in default_text
+    assert 'Repo rule: use uv.' in default_text
+
+    # Opting in loads user-global files before repository instructions on both the agent and its `self` delegate.
+    seen_parent: list[str] = []
+    seen_self: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        instructions = info.instructions or ''
+        prompts = [
+            part.content
+            for msg in messages
+            for part in msg.parts
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        ]
+        if prompts == ['self work']:
+            seen_self.append(instructions)
+            yield 'self ok'
+            return
+        if _answered(messages) is not None:
+            yield 'all done'
+            return
+        seen_parent.append(instructions)
+        yield {
+            0: DeltaToolCall(
+                name='delegate_task', json_args='{"agent_name": "self", "task": "self work"}', tool_call_id='d1'
+            ),
+        }
+
+    async with open_stock_agent(
+        workspace=workspace,
+        model=FunctionModel(stream_function=stream),
+        plugin_settings={'repo_context': {'global_files': True}},
+    ) as agent:
+        await agent.run('start')
+
+    assert seen_parent[0].index('Global rule: skip heavy local runs.') < seen_parent[0].index('Repo rule: use uv.')
+    assert 'path="~/.claude/CLAUDE.md"' in seen_parent[0]
+    assert seen_self[0].count('Global rule: skip heavy local runs.') == 1
+    assert seen_self[0].index('Global rule: skip heavy local runs.') < seen_self[0].index('Repo rule: use uv.')
+
+
+_FILES_SENTENCE = "Instruction files (AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
+_NESTED_SENTENCE = (
+    "A subdirectory's instruction files are added to your context "
+    'the first time you read, list, write or edit something in it.'
+)
+
+
+async def _stock_instructions(tmp_path: Path, plugin_settings: dict[str, dict[str, JsonValue]] | None = None) -> str:
+    (tmp_path / 'AGENTS.md').write_text('Project rules.')
+    seen: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(info.instructions or '')
+        yield 'ok'
+
+    async with open_stock_agent(
+        workspace=tmp_path, model=FunctionModel(stream_function=stream), plugin_settings=plugin_settings
+    ) as agent:
+        await agent.run('hi')
+    return seen[0]
+
+
+async def test_instructions_say_where_the_project_is_and_that_its_instruction_files_are_loaded(
+    tmp_path: Path,
+) -> None:
+    """`coder` sets `repo_context: false`, so the `repo_context` plugin says what `Coder` would have said."""
+    instructions = await _stock_instructions(tmp_path)
+    assert 'Project rules.' in instructions
+    assert instructions.count(_FILES_SENTENCE) == 1
+    assert instructions.count(_NESTED_SENTENCE) == 1
+    assert instructions.count(f'The working directory is `{tmp_path}`.') == 1
+
+
+async def test_instruction_file_sentences_follow_the_repo_context_plugin(tmp_path: Path) -> None:
+    pointer = await _stock_instructions(tmp_path, {'repo_context': {'nested_inject': 'pointer'}})
+    assert pointer.count(_FILES_SENTENCE) == 1
+    assert _NESTED_SENTENCE not in pointer
+    untraversed = await _stock_instructions(tmp_path, {'repo_context': {'nested_traversal': False}})
+    assert untraversed.count(_FILES_SENTENCE) == 1
+    assert _NESTED_SENTENCE not in untraversed
+
+
+async def test_no_instruction_file_sentences_without_the_repo_context_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        stock_agent,
+        'STOCK_PLUGINS',
+        tuple(plugin for plugin in stock_agent.STOCK_PLUGINS if plugin.id != 'repo_context'),
+    )
+    instructions = await _stock_instructions(tmp_path)
+    assert 'Project rules.' not in instructions
+    assert _FILES_SENTENCE not in instructions
+    assert _NESTED_SENTENCE not in instructions

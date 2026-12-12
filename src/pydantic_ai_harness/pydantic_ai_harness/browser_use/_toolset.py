@@ -602,8 +602,9 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         session_scope: Literal['call', 'agent'],
         cdp_url: str | None,
         browser_use_telemetry: bool = False,
+        id: str | None = None,
     ) -> None:
-        super().__init__()
+        super().__init__(id=id)
         self._browser_agent = browser_agent
         self._llm = llm
         self._browser_use_telemetry = browser_use_telemetry
@@ -640,7 +641,9 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         self._call_condition = asyncio.Condition()  # noqa: TID251  (not converted to anyio yet)
         self._cleanup_lock = anyio.Lock(fast_acquire=True)
         self._session_lock = anyio.Lock(fast_acquire=True)
-        self.add_function(self.browse_web, name=_TOOL_NAME)
+        # Shared `'agent'`-scoped sessions serialize on `_session_lock`; marking the
+        # tool sequential preserves model emission order across calls in one response.
+        self.add_function(self.browse_web, name=_TOOL_NAME, sequential=session_scope == 'agent')
 
     def _build_session(self) -> BrowserSession:
         """A fresh session, merging the profile with the capability's overrides.

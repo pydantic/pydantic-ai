@@ -48,6 +48,9 @@ environment](workspace.md#continuing-in-the-same-workspace) taken from `workspac
   operation instead.
 - A capability that supplies a workspace can't use `defer_loading=True`, because the workspace is chosen
   when the run starts.
+- A [capability function](capabilities/custom.md#dynamically-building-a-capability) can return a
+  workspace capability, say to choose a sandbox from `deps`. When no other capability supplies the
+  workspace, the run calls the function before `for_run`, so `for_run` can use the workspace it supplies.
 
 A capability that needs a workspace can fail at run start, naming what to attach, instead of on the first
 tool call. [`ctx.workspace.attached`][pydantic_ai.workspaces.Workspace.attached] is `False` when nothing
@@ -68,7 +71,7 @@ class ProjectNotes(AbstractCapability):
 ## Wrapping a workspace {#wrapping-a-workspace}
 
 Subclass [`WrapperWorkspace`][pydantic_ai.workspaces.WrapperWorkspace], override the operations you want to
-change, and call `self.wrapped` for the rest. This one refuses writes outside the working directory,
+change, and call `self.wrapped` for the rest. This one refuses changes outside the working directory,
 following symlinks, and refuses commands:
 
 ```python
@@ -78,12 +81,23 @@ from pydantic_ai.workspaces import WorkspaceReadOnlyError, WrapperWorkspace
 
 
 class RootedWrites(WrapperWorkspace):
-    async def write_bytes(self, path: str, data: bytes) -> None:
+    async def _check(self, path: str) -> None:
         root = await self.wrapped.realpath(await self.working_dir())
         target = await self.wrapped.realpath(await self.resolve(path))
         if posixpath.commonpath((root, target)) != root:
             raise WorkspaceReadOnlyError('outside the allowed root')
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        await self._check(path)
         await self.wrapped.write_bytes(path, data)
+
+    async def make_dir(self, path: str) -> None:
+        await self._check(path)
+        await self.wrapped.make_dir(path)
+
+    async def remove(self, path: str) -> None:
+        await self._check(path)
+        await self.wrapped.remove(path)
 
     async def run(self, command, **kwargs):
         raise WorkspaceReadOnlyError('commands bypass file policy')
@@ -91,6 +105,13 @@ class RootedWrites(WrapperWorkspace):
 
 - `run()` bypasses file-method policies, and so do shell and grep tools built on it, unless the wrapper
   refuses or rewrites commands too. A `run()` override takes and forwards `cwd`.
+- A wrapper that overrides `read_bytes`, `write_bytes`, `make_dir`, `remove` or `resolve` gets
+  [`move`][pydantic_ai.workspaces.Workspace.move] and [`copy`][pydantic_ai.workspaces.Workspace.copy] built
+  from its own file methods, so `RootedWrites` also checks every path a move or copy writes, creates or
+  removes. A symlink at `dst` then raises `FileExistsError` rather than being removed before a write that
+  might be refused. Override `move` and `copy` too to keep the backend's own, which can be atomic. If a
+  wrapper inside it puts its policy only in its own `move` or `copy`, the outer `move` or `copy` raises
+  `UserError` instead of bypassing that policy.
 - The check and the write are separate calls, so a symlink swapped in between is not caught. Use a sandbox
   for untrusted commands, not path checks.
 - `ctx.workspace.backend` reaches the provider's own API and bypasses every wrapper, `read_only` included.
@@ -196,7 +217,7 @@ and `working_dir`, plus [`SupportsCommands`][pydantic_ai.workspaces.SupportsComm
 
 A backend for a cloud sandbox has this shape (`sandbox_sdk` stands in for the provider's SDK):
 
-```python {title="my_sandbox.py" test="skip" lint="skip"}
+```python {title="my_sandbox.py" test="skip - fragment: sandbox_sdk stands for your sandbox provider SDK" lint="skip"}
 from collections.abc import Mapping
 
 import anyio
@@ -270,6 +291,11 @@ Supply it from a capability's [`get_workspace`](#supplying-a-workspace-from-a-ca
 A backend whose shell and paths aren't POSIX says so with
 [`SupportsPlatform`][pydantic_ai.workspaces.SupportsPlatform].
 
+A backend whose provider can move or copy files itself can also implement
+[`SupportsMove`][pydantic_ai.workspaces.SupportsMove] and [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy].
+Both are optional: without them, `Workspace.move` and `Workspace.copy` read, write and remove files through the
+backend's file methods. `Workspace` checks the paths before calling either, so a backend only moves or copies.
+
 ### Resolving symlinks
 
 A path check, such as "only under `/app`", needs to know where a path really leads: with a link
@@ -289,7 +315,7 @@ A path check, such as "only under `/app`", needs to know where a path really lea
 Subclass [`WorkspaceBackendSuite`][pydantic_ai.workspaces.conformance.WorkspaceBackendSuite] in your pytest
 suite and provide its `backend` fixture. Each test checks one rule of the contract above:
 
-```python {test="skip" lint="skip"}
+```python {lint="skip"}
 import pytest
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite

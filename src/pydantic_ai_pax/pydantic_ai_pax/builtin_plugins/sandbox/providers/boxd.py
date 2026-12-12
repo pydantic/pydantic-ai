@@ -1,4 +1,4 @@
-"""`/sandbox boxd`: boxd's proxy swaps a stand-in in the machine's `GH_TOKEN` for the user's GitHub token.
+"""`/workspace boxd`: boxd's proxy swaps a stand-in in the machine's `GH_TOKEN` for the user's GitHub token.
 
 boxd's proxy reads only secrets, so each machine gets one of its own, made just before it and deleted after
 it: the user's (`private-unattached`, which no other org member can see or use), bound to `GITHUB_HOSTS` and
@@ -23,6 +23,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     saved_key,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
+from pydantic_ai_pax.cli.install import install_hint
 
 if TYPE_CHECKING:
     import boxd
@@ -55,7 +56,7 @@ class BoxdProvider:
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
         if find_spec('boxd') is None:
-            return "boxd support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[boxd]'."
+            return f'boxd support is not installed. Install Pax with it: {install_hint("boxd")}.'
         if saved_key(KEY_NAME) is None:
             return f'Add your boxd API key in /keys as {KEY_NAME}. Make one with boxd api-keys create.'
         return None
@@ -139,7 +140,7 @@ class BoxdProvider:
             await BoxdSandbox[None](client=client).destroy(ref)
             # A secret outlives its machine and only the machine named it, so every GitHub secret of Pax's that
             # no machine names goes: this machine's, and any whose machine boxd deleted itself, such as on an idle
-            # timer. Another `/sandbox boxd` caught between making its secret and its machine fails, as boxd
+            # timer. Another `/workspace boxd` caught between making its secret and its machine fails, as boxd
             # refuses a machine naming a missing secret.
             for secret in await client.secrets.list():
                 if secret.name.startswith(SECRET_PREFIX) and secret.scope == _SCOPE and secret.bound_machines == 0:

@@ -21,6 +21,7 @@ from dataclasses import dataclass, replace
 import acp
 from acp import schema
 
+from pydantic_ai._utils import is_list, is_str_dict
 from pydantic_ai.messages import ToolCallPart
 
 # The tool-call content variants ACP accepts on a `session/update` (inline content, a file
@@ -63,25 +64,68 @@ def _any_str(args: Mapping[str, object], key: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _location(path: str) -> schema.ToolCallLocation:
-    return schema.ToolCallLocation(path=path)
+def _positive_int(args: Mapping[str, object], key: str) -> int | None:
+    """Return `args[key]` when it is a positive `int` (excluding `bool`), else `None`."""
+    value = args.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _location(path: str, *, line: int | None = None) -> schema.ToolCallLocation:
+    return schema.ToolCallLocation(path=path, line=line)
 
 
 def _present_read(args: Mapping[str, object]) -> ToolCallPresentation | None:
     path = _nonempty_str(args, 'path')
     if path is None:
         return None
-    return ToolCallPresentation(kind='read', locations=(_location(path),))
+    offset = _positive_int(args, 'offset')
+    limit = _positive_int(args, 'limit')
+    if limit is not None:
+        start = offset or 1
+        title = f'Read {path} ({start}-{start + limit - 1})'
+    elif offset is not None and offset > 1:
+        title = f'Read {path} (from line {offset})'
+    else:
+        title = f'Read {path}'
+    return ToolCallPresentation(kind='read', title=title, locations=(_location(path, line=offset),))
+
+
+def _present_file_info(args: Mapping[str, object]) -> ToolCallPresentation | None:
+    path = _nonempty_str(args, 'path')
+    if path is None:
+        return None
+    return ToolCallPresentation(kind='read', title=f'File info {path}', locations=(_location(path),))
+
+
+def _edit_diffs(path: str, args: Mapping[str, object]) -> tuple[schema.FileEditToolCallContent, ...] | None:
+    replacements = args.get('replacements')
+    if replacements is None:
+        old_text = _nonempty_str(args, 'old_text')
+        new_text = _any_str(args, 'new_text')
+        if old_text is None or new_text is None:
+            return None
+        return (acp.tool_diff_content(path=path, new_text=new_text, old_text=old_text),)
+    if args.get('old_text') is not None or args.get('new_text') is not None:
+        return None
+    if not is_list(replacements) or not replacements:
+        return None
+    diffs: list[schema.FileEditToolCallContent] = []
+    for entry in replacements:
+        if not is_str_dict(entry):
+            return None
+        old_text = _nonempty_str(entry, 'old_text')
+        new_text = _any_str(entry, 'new_text')
+        if old_text is None or new_text is None:
+            return None
+        diffs.append(acp.tool_diff_content(path=path, new_text=new_text, old_text=old_text))
+    return tuple(diffs)
 
 
 def _present_edit(args: Mapping[str, object]) -> ToolCallPresentation | None:
     path = _nonempty_str(args, 'path')
-    old_text = _nonempty_str(args, 'old_text')
-    new_text = _any_str(args, 'new_text')
-    if path is None or old_text is None or new_text is None:
+    if path is None or (diffs := _edit_diffs(path, args)) is None:
         return None
-    diff = acp.tool_diff_content(path=path, new_text=new_text, old_text=old_text)
-    return ToolCallPresentation(kind='edit', locations=(_location(path),), content=(diff,))
+    return ToolCallPresentation(kind='edit', title=f'Edit {path}', locations=(_location(path),), content=diffs)
 
 
 def _present_write(args: Mapping[str, object]) -> ToolCallPresentation | None:
@@ -94,59 +138,97 @@ def _present_write(args: Mapping[str, object]) -> ToolCallPresentation | None:
     # the diff understates what is replaced -- an accepted limitation until reads route through
     # the client.
     diff = acp.tool_diff_content(path=path, new_text=content)
-    return ToolCallPresentation(kind='edit', locations=(_location(path),), content=(diff,))
+    return ToolCallPresentation(kind='edit', title=f'Write {path}', locations=(_location(path),), content=(diff,))
 
 
 def _present_create_directory(args: Mapping[str, object]) -> ToolCallPresentation | None:
     path = _nonempty_str(args, 'path')
     if path is None:
         return None
-    return ToolCallPresentation(kind='other', locations=(_location(path),))
+    return ToolCallPresentation(kind='other', title=f'Create directory {path}', locations=(_location(path),))
 
 
-def _present_list(args: Mapping[str, object]) -> ToolCallPresentation | None:
-    # `list_directory` takes only an optional `path`, so it has no required argument to validate
-    # against -- it is matched by name alone (a same-named custom tool would also render here).
+def _present_list_directory(args: Mapping[str, object]) -> ToolCallPresentation | None:
+    # `list_directory` takes only an optional `path`, so it is matched by name alone.
     path = _nonempty_str(args, 'path')
     locations = (_location(path),) if path is not None else ()
-    return ToolCallPresentation(kind='search', locations=locations)
+    title = f'List {path}' if path is not None else 'List directory'
+    return ToolCallPresentation(kind='search', title=title, locations=locations)
+
+
+def _present_list_files(args: Mapping[str, object]) -> ToolCallPresentation | None:
+    # `list_files` takes only optional `path` and `glob`, so it is matched by name alone.
+    path = _nonempty_str(args, 'path')
+    glob = _nonempty_str(args, 'glob')
+    locations = (_location(path),) if path is not None else ()
+    if glob is not None:
+        title = f'Find {glob} in {path}' if path is not None else f'Find {glob}'
+    else:
+        title = f'List {path}' if path is not None else 'List files'
+    return ToolCallPresentation(kind='search', title=title, locations=locations)
+
+
+def _present_search(args: Mapping[str, object], *, verb: str) -> ToolCallPresentation | None:
+    pattern = _nonempty_str(args, 'pattern')
+    if pattern is None:
+        return None
+    path = _nonempty_str(args, 'path')
+    locations = (_location(path),) if path is not None else ()
+    title = f"{verb} '{pattern}' in {path}" if path is not None else f"{verb} '{pattern}'"
+    return ToolCallPresentation(kind='search', title=title, locations=locations)
 
 
 def _present_grep(args: Mapping[str, object]) -> ToolCallPresentation | None:
-    if _nonempty_str(args, 'pattern') is None:
-        return None
-    path = _nonempty_str(args, 'path')
-    locations = (_location(path),) if path is not None else ()
-    return ToolCallPresentation(kind='search', locations=locations)
+    return _present_search(args, verb='Search')
+
+
+def _present_find(args: Mapping[str, object]) -> ToolCallPresentation | None:
+    return _present_search(args, verb='Find')
 
 
 def _present_run(args: Mapping[str, object]) -> ToolCallPresentation | None:
-    if _nonempty_str(args, 'command') is None:
+    command = _nonempty_str(args, 'command')
+    if command is None:
         return None
-    return ToolCallPresentation(kind='execute')
+    # ACP clients such as Zed render an `execute` call's `title` directly as the command preview
+    # and hide `raw_input`, so putting the command text in `title` makes it visible at start and
+    # during approval prompts.
+    return ToolCallPresentation(kind='execute', title=command)
 
 
-def _present_command_ref(args: Mapping[str, object]) -> ToolCallPresentation | None:
-    if _nonempty_str(args, 'command_id') is None:
+def _present_command_ref(args: Mapping[str, object], *, verb: str) -> ToolCallPresentation | None:
+    command_id = _nonempty_str(args, 'command_id')
+    if command_id is None:
         return None
-    return ToolCallPresentation(kind='execute')
+    return ToolCallPresentation(kind='execute', title=f'{verb} command {command_id}')
+
+
+def _present_check_command(args: Mapping[str, object]) -> ToolCallPresentation | None:
+    return _present_command_ref(args, verb='Check')
+
+
+def _present_stop_command(args: Mapping[str, object]) -> ToolCallPresentation | None:
+    return _present_command_ref(args, verb='Stop')
 
 
 # Recognized `FileSystem`/`Shell` tool names mapped to their presenters. Coupling is by tool
 # name (a renamed tool falls back to generic rendering).
 _HANDLERS: dict[str, Callable[[Mapping[str, object]], ToolCallPresentation | None]] = {
     'read_file': _present_read,
-    'file_info': _present_read,
+    'file_info': _present_file_info,
     'edit_file': _present_edit,
     'write_file': _present_write,
     'create_directory': _present_create_directory,
-    'list_directory': _present_list,
+    'list_directory': _present_list_directory,
+    'list_files': _present_list_files,
     'search_files': _present_grep,
-    'find_files': _present_grep,
+    'find_files': _present_find,
+    'grep': _present_grep,
     'run_command': _present_run,
     'start_command': _present_run,
-    'check_command': _present_command_ref,
-    'stop_command': _present_command_ref,
+    'shell': _present_run,
+    'check_command': _present_check_command,
+    'stop_command': _present_stop_command,
 }
 
 
@@ -154,8 +236,8 @@ def default_coding_presenter(call: ToolCallPart) -> ToolCallPresentation | None:
     """Present a recognized `FileSystem`/`Shell` tool call, else `None`.
 
     Matches the tool by name and validates its argument shape; a mismatch returns `None` so the
-    call falls back to generic rendering. The exception is `list_directory`, whose only argument
-    is optional, so it is matched by name alone.
+    call falls back to generic rendering. The exceptions are `list_directory` and `list_files`,
+    whose arguments are all optional, so they are matched by name alone.
     """
     handler = _HANDLERS.get(call.tool_name)
     if handler is None:

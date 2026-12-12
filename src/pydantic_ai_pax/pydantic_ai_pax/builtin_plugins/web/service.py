@@ -119,6 +119,7 @@ class WebService:
             terminal=terminal,
             session=self._asking,
             terminal_approval=None if terminal is None else terminal.ask_approval,
+            terminal_plan_approval=None if terminal is None else terminal.ask_plan_approval,
         )
         """Asks the model's questions in the browsers watching the session asking."""
         self.dialogs = BrowserDialogs(publish=self.hub.publish)
@@ -327,7 +328,7 @@ class WebService:
             if directory != default.session.workspace:
                 if not self.catalog.follows_workspace:
                     raise ValueError(f'This Pax works in {default.session.workspace}. Start Pax in {directory}.')
-                default.session.send_input(f'/workspace {directory}')
+                default.session.send_input(f'/cd {directory}')
             else:
                 default.session.send_input('/new')
             return default.id

@@ -35,6 +35,23 @@ Without `spend_limits`, only the run's limits are reported. The run's figures co
 
 ## What the model sees
 
+```mermaid
+flowchart LR
+    accTitle: Report Remaining Budget: tell the model what is left before each request
+    accDescr: Before each model request, ReportRemainingBudget reads the run's UsageLimits and, when spend_limits is passed, the SpendLimits budgets, and adds a status listing what is left to the request the model receives. UsageLimits and SpendLimits still enforce the limits.
+    limits["run's UsageLimits"]
+    spend["SpendLimits budgets"]
+    rrb["ReportRemainingBudget()<br/>builds the status"]:::capability
+    req["model request with<br/>Budget remaining status"]
+    model["model"]:::external
+    limits --> rrb
+    spend -.->|"with spend_limits="| rrb
+    rrb --> req --> model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 Each model request carries a status like this:
 
 ```text

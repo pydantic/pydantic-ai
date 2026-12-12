@@ -121,9 +121,9 @@ making it ideal for queries that require up-to-date data.
 
 | Provider | Supported | Notes |
 |----------|-----------|-------|
-| OpenAI Responses | ✅ | Full feature support. To include search results on the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] that's available via [`ModelResponse.native_tool_calls`][pydantic_ai.messages.ModelResponse.native_tool_calls], enable the [`OpenAIResponsesModelSettings.openai_include_web_search_sources`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_include_web_search_sources] [model setting](agent.md#model-run-settings). |
+| OpenAI Responses | ✅ | Full feature support. To include the sources of each search on the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] that's available via [`ModelResponse.native_tool_calls`][pydantic_ai.messages.ModelResponse.native_tool_calls], enable the [`OpenAIResponsesModelSettings.openai_include_web_search_sources`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_include_web_search_sources] [model setting](agent.md#model-run-settings). To include the text the model read and send it back on later requests, which otherwise can't see it, enable [`OpenAIResponsesModelSettings.openai_include_web_search_results`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_include_web_search_results]: one search and one opened page add about 24,000 characters to the input of each later request. |
 | Anthropic | ✅ | Full feature support |
-| DeepSeek | ✅ | With [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] and `deepseek-flash`. No parameter support, so a [restricting parameter](#restricting-parameters) makes the tool unsupported. See [DeepSeek native web tools](models/deepseek.md#native-web-tools). |
+| DeepSeek | ✅ | With [`DeepSeekChatModel`][pydantic_ai.models.deepseek.DeepSeekChatModel] or [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] and `deepseek-flash`. No parameter support, so a [restricting parameter](#restricting-parameters) makes the tool unsupported. See [DeepSeek native web tools](models/deepseek.md#native-web-tools). |
 | Google GenerateContent | ✅ | No parameter support, so a [restricting parameter](#restricting-parameters) makes the tool unsupported. The search sources are the [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]'s content, except on Gemini 3 with the Gemini API, where they're under the `sources` key of the last web search return's content, as Gemini doesn't say which search found which source. Gemini 2.5 and Google Cloud report their searches after the text they ground, so the call and return come after the text. See [Google tool combinations](#google-tool-combinations). |
 | Google Interactions | ✅ | No parameter support, so a [restricting parameter](#restricting-parameters) makes the tool unsupported. Each search is its own call and return, in the order the model ran it: the call's `args` hold its `queries`, the return's content holds Google's `search_suggestions`, and the sources are [citations](citations.md) on the text. |
 | xAI | ✅ | Supports `blocked_domains`, `allowed_domains`, and `user_location` parameters. |
@@ -154,7 +154,7 @@ With Anthropic, the number of searches is reported as `web_search_requests` in [
 
 With DeepSeek, `RequestUsage.details` holds the non-zero `tool_search`, `tool_fetch` and `tool_image_search` counts. DeepSeek doesn't bill these calls, so `web_searches` stays unset.
 
-With Google GenerateContent, the number of Google Search grounding queries is reported as `web_search_requests` in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details], and the billed count as `web_searches` on [`RequestUsage`][pydantic_ai.usage.RequestUsage]: one per unique query on Gemini 3, and one per grounded request that returned a web source on Gemini 2.5 and older. The billed count is included in [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost], without deducting Google's free grounding allowance.
+With Google GenerateContent, the number of Google Search grounding queries is reported as `web_search_requests` in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details], and the billed count as `web_searches` on [`RequestUsage`][pydantic_ai.usage.RequestUsage]: one per unique query on Gemini 3, and one per grounded request that returned a web source on Gemini 2.5 and older. On Gemini 3, a response with no grounding metadata, such as one that searches and then calls a tool, takes its queries from its `web_search` tool calls. Google [bills searches the response can omit](https://aistudio.google.com/docs/google-search?generate-content=true#counting-billed-search-queries), so on Gemini 3 treat this count as a lower bound. The billed count is included in [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost], without deducting Google's free grounding allowance.
 
 With Google Interactions, Google's grounding tool counts are reported in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] as `<tool>_count`, such as `google_search_count`, and the billed count as `web_searches` on [`RequestUsage`][pydantic_ai.usage.RequestUsage]: the `google_search_count` on Gemini 3, and one per grounded request on Gemini 2.5 and older, whether or not a web source came back. The billed count is included in [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost].
 
@@ -411,7 +411,7 @@ Files whose [`UploadedFile.provider_name`][pydantic_ai.messages.UploadedFile.pro
 
 #### Anthropic
 
-```py {title="code_execution_with_files_anthropic.py" test="skip" line_length="120"}
+```py {title="code_execution_with_files_anthropic.py" test="skip - uploads a local data.csv to the Anthropic Files API" line_length="120"}
 import asyncio
 
 import anthropic
@@ -444,7 +444,7 @@ For details on file management, persistence, and container behavior, see the [An
 
 #### OpenAI
 
-```py {title="code_execution_with_files_openai.py" test="skip" line_length="120"}
+```py {title="code_execution_with_files_openai.py" test="skip - uploads a local data.csv to the OpenAI Files API" line_length="120"}
 import asyncio
 
 from openai import AsyncOpenAI
@@ -657,7 +657,7 @@ For more details, check the [API documentation][pydantic_ai.native_tools.ImageGe
 | `output_format` | ✅ | ✅ (Google Cloud only) | ✅ (png (default), jpeg) |
 | `provider_settings.openai.partial_images` | ✅ | ❌ | ❌ |
 | `provider_settings.openai.quality` | ✅ (`gpt-image-2` and earlier models reject `xhigh` and `max`) | ❌ | ❌ |
-| `size` | ✅ (auto (default), 1024x1024, 1024x1536, 1536x1024) | ✅ (512, 1K (default), 2K, 4K) | ✅ (512, 1K, 2K, 4K) |
+| `size` | ✅ (auto (default), 1024x1024, 1024x1536, 1536x1024) | ✅ (512, 1K (default), 2K, 4K, 8K on Nano Banana 3) | ✅ (512, 1K, 2K, 4K, 8K on Nano Banana 3) |
 | `aspect_ratio` | ✅ (1:1, 2:3, 3:2) | ✅ (1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9) | ✅ (1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9) |
 
 !!! note "Notes"
@@ -677,7 +677,7 @@ allowing it to pull up-to-date information from the web.
 | Provider | Supported | Notes |
 |----------|-----------|-------|
 | Anthropic | ✅ | Full feature support. Uses Anthropic's [Web Fetch Tool](https://docs.claude.com/en/docs/agents-and-tools/tool-use/web-fetch-tool) internally to retrieve URL contents. |
-| DeepSeek | ✅ | With [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] and `deepseek-flash`. No parameter support. Reads only the links in the last user message. See [DeepSeek native web tools](models/deepseek.md#native-web-tools). |
+| DeepSeek | ✅ | With [`DeepSeekChatModel`][pydantic_ai.models.deepseek.DeepSeekChatModel] or [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] and `deepseek-flash`. No parameter support. Reads only the links in the last user message. See [DeepSeek native web tools](models/deepseek.md#native-web-tools). |
 | Google GenerateContent | ✅ | No parameter support. The limits are fixed at 20 URLs per request with a maximum of 34MB per URL. See [Google tool combinations](#google-tool-combinations). |
 | Google Interactions | ✅ | No parameter support. The call's `args` hold the `urls`, and the return's content lists each URL with its fetch `status`. |
 | xAI | ❌ | Web browsing is implemented as part of [`WebSearchTool`](#web-search-tool) with xAI. |
@@ -905,7 +905,7 @@ The [`AdvisorTool`][pydantic_ai.native_tools.AdvisorTool] lets an executor model
 
 ### Usage
 
-```py {title="advisor_anthropic.py" test="skip"}
+```py {title="advisor_anthropic.py"}
 from pydantic_ai import AdvisorTool, Agent
 from pydantic_ai.capabilities import NativeTool
 
@@ -916,11 +916,12 @@ agent = Agent(
 
 result = agent.run_sync('Design a caching strategy for our API. Consult your advisor first.')
 print(result.output)
+#> Cache reads at the edge and invalidate on write.
 ```
 
 For OpenRouter, use any `openrouter:` executor and pass an OpenRouter model slug to `model`, for example `anthropic/claude-opus-4.8`. By default, the advisor sees only the prompt from the tool call; use the [OpenRouter advisor settings](models/openrouter.md#advisor) to forward the full conversation. `max_uses` and the Anthropic caching setting are ignored. Pydantic AI surfaces aggregate consultation counts under [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details] `['server_tool_use']`.
 
-With Anthropic, Pydantic AI preserves plaintext and encrypted advisor results in message history, and strips advisor blocks when the tool is no longer enabled. Streaming pauses while the advisor runs. Advisor usage is reported under `advisor_*` keys in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] and excluded from the executor's top-level token totals.
+With Anthropic, Pydantic AI preserves plaintext and encrypted advisor results in message history, and strips advisor blocks when the tool is no longer enabled. Thinking blocks that this would leave directly after another thinking block are left out too, since Anthropic rejects them. Streaming pauses while the advisor runs. Advisor usage is reported under `advisor_*` keys in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] and excluded from the executor's top-level token totals.
 
 ### Configuration Options
 
@@ -1121,7 +1122,7 @@ Set [`max_num_results`][pydantic_ai.native_tools.FileSearchTool.max_num_results]
 
 With OpenAI, you need to first [upload files to a vector store](https://developers.openai.com/api/docs/guides/tools-file-search), then reference the vector store IDs when using the `FileSearchTool`.
 
-```py {title="file_search_openai_upload.py" test="skip"}
+```py {title="file_search_openai_upload.py" test="skip - uploads a local file to an OpenAI vector store"}
 import asyncio
 
 from pydantic_ai import Agent, FileSearchTool
@@ -1157,7 +1158,7 @@ asyncio.run(main())
 
 With Gemini, you need to first [create a file search store via the Files API](https://ai.google.dev/gemini-api/docs/files), then reference the file search store names.
 
-```py {title="file_search_google_upload.py" test="skip" gateway_toggle="skip"}
+```py {title="file_search_google_upload.py" test="skip - uploads a file to a Gemini file search store" gateway_toggle="skip"}
 import asyncio
 
 from pydantic_ai import Agent, FileSearchTool
@@ -1196,9 +1197,7 @@ asyncio.run(main())
 
 With xAI, `FileSearchTool` maps to the [collections search](https://docs.x.ai/developers/tools/collections-search) tool. Pass collection IDs as `file_store_ids`.
 
-```py {title="file_search_xai.py" test="skip"}
-import asyncio
-
+```py {title="file_search_xai.py"}
 from pydantic_ai import Agent, FileSearchTool
 from pydantic_ai.capabilities import NativeTool
 
@@ -1212,15 +1211,13 @@ async def main():
     result = await agent.run('What does the collection say about pydantic?')
     print(result.output)
     #> Based on the collection, Pydantic is ...
-
-asyncio.run(main())
 ```
+
+_(This example is complete, it can be run "as is" — you'll need to add `asyncio.run(main())` to run `main`.)_
 
 xAI's collections search also accepts options to control result count, ranking guidance, and retrieval strategy. Result count is configured with `max_num_results`; the xAI-specific `instructions` and `retrieval_mode` options belong under `provider_settings.xai`. When omitted, the server applies its own defaults (10 results, hybrid retrieval).
 
-```py {title="file_search_xai_options.py" test="skip"}
-import asyncio
-
+```py {title="file_search_xai_options.py"}
 from pydantic_ai import Agent, FileSearchTool
 from pydantic_ai.capabilities import NativeTool
 
@@ -1247,10 +1244,9 @@ async def main():
     result = await agent.run('What does the collection say about pydantic?')
     print(result.output)
     #> Based on the collection, Pydantic is ...
-
-
-asyncio.run(main())
 ```
+
+_(This example is complete, it can be run "as is" — you'll need to add `asyncio.run(main())` to run `main`.)_
 
 ## Citations
 

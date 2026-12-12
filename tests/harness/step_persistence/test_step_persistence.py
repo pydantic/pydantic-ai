@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+import sqlite3
+from collections.abc import Callable, Sequence
+from contextlib import closing
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn, ParamSpec, cast
 from uuid import UUID
 
 import anyio
@@ -21,7 +24,7 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, ModelRetry, RunContext, ToolFailed
 from pydantic_ai._agent_graph import GraphAgentState
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
 from pydantic_ai.messages import (
     DocumentUrl,
@@ -48,6 +51,7 @@ from pydantic_ai_harness.step_persistence import (
     FileStepStore,
     InMemoryStepStore,
     RunRecord,
+    SnapshotSavedEvent,
     SqliteStepStore,
     StepEvent,
     StepPersistence,
@@ -61,7 +65,12 @@ from pydantic_ai_harness.step_persistence import (
 from pydantic_ai_harness.step_persistence._context import current_run_id
 from pydantic_ai_harness.step_persistence._store import _validate_id  # pyright: ignore[reportPrivateUsage]
 from tests.conftest import IsStr, legacy_retry_prompt_part
-from tests.harness.step_persistence._histories import lookup_twice
+from tests.harness.step_persistence._histories import (
+    assert_record_less_tool_files_loaded,
+    lookup_twice,
+    record_less_json,
+    tool_files_history,
+)
 
 
 def build_run_context(
@@ -412,6 +421,50 @@ def _without_file_records(node: Any) -> Any:
     return node
 
 
+_P = ParamSpec('_P')
+
+
+def _counting(calls: list[None], function: Callable[_P, None]) -> Callable[_P, None]:
+    """`function`, appending to `calls` each time it is called."""
+
+    def counted(*args: _P.args, **kwargs: _P.kwargs) -> None:
+        calls.append(None)
+        function(*args, **kwargs)
+
+    return counted
+
+
+@pytest.mark.parametrize('store_kind', ['file', 'sqlite'])
+async def test_snapshot_saved_before_file_records_loads_like_any_other_history(tmp_path: Path, store_kind: str) -> None:
+    """A snapshot saved without file records loads like any other history saved before records.
+
+    Only an HTTP(S) URL is rebuilt as a file, with `force_download` reset; a provider file URL or an
+    uploaded file comes back as the mapping it was saved as, at the top level, in a list or nested.
+    Both `latest_snapshot` and `list_snapshots` load it this way.
+    """
+    snapshot = ContinuableSnapshot(run_id='run', step_index=0, messages=tool_files_history(), state='complete')
+    store: FileStepStore | SqliteStepStore
+    if store_kind == 'file':
+        store = FileStepStore(tmp_path / 'runs')
+        await store.save_snapshot(snapshot)
+        [path] = (tmp_path / 'runs' / 'run' / 'snapshots').glob('*.json')
+        path.write_text(json.dumps(_without_file_records(json.loads(path.read_text()))))
+    else:
+        store = SqliteStepStore(database=tmp_path / 'runs.db')
+        await store.save_snapshot(snapshot)
+        # A row written before messages were stored once holds the history's JSON list itself.
+        with closing(sqlite3.connect(tmp_path / 'runs.db')) as conn, conn:
+            conn.execute(
+                'UPDATE snapshots SET messages = ? WHERE run_id = ?', (record_less_json(snapshot.messages), 'run')
+            )
+
+    latest = await store.latest_snapshot(run_id='run')
+    assert latest is not None
+    assert_record_less_tool_files_loaded(latest.messages)
+    [listed] = await store.list_snapshots(run_id='run')
+    assert_record_less_tool_files_loaded(listed.messages)
+
+
 class TestFileStepStore:
     async def test_keyed_writes_are_idempotent_after_snapshot_pruning(self, tmp_path: Path) -> None:
         store = FileStepStore(tmp_path, max_snapshots_per_run=1)
@@ -440,6 +493,139 @@ class TestFileStepStore:
         await store.save_snapshot(snapshot)
 
         assert await store.list_snapshots(run_id='r1') == [snapshot]
+
+    async def test_snapshot_record_suppresses_retry_if_an_older_key_ledger_write_was_interrupted(
+        self, tmp_path: Path
+    ) -> None:
+        # Nothing orders the saves of a run, so a save that crashed between its snapshot file and its key-log
+        # line can be followed by a later save: the snapshot missing from the key log is then not the newest.
+        older = ContinuableSnapshot(run_id='r1', step_index=1, messages=[], idempotency_key='0:1:complete')
+        newer = ContinuableSnapshot(run_id='r1', step_index=2, messages=[], idempotency_key='1:2:complete')
+        await FileStepStore(tmp_path).save_snapshot(older)
+        (tmp_path / 'r1' / 'snapshot-keys.jsonl').unlink()
+        await FileStepStore(tmp_path).save_snapshot(newer)
+
+        store = FileStepStore(tmp_path)
+        await store.save_snapshot(older)
+
+        assert await store.list_snapshots(run_id='r1') == [older, newer]
+
+    async def test_keyed_snapshot_save_reads_only_snapshot_files_the_store_has_not_seen(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Counting reads is the only way to see the cost: the saved snapshots are the same either way.
+        reads: list[str] = []
+        read_text = Path.read_text
+
+        def counting_read_text(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            reads.append(f'{path.parent.name}/{path.name}')
+            return read_text(path, encoding, errors)
+
+        monkeypatch.setattr(Path, 'read_text', counting_read_text)
+
+        async def save(store: FileStepStore, index: int) -> list[str]:
+            reads.clear()
+            await store.save_snapshot(
+                ContinuableSnapshot(run_id='r1', step_index=index, messages=[], idempotency_key=f'{index}:complete')
+            )
+            return sorted(reads)
+
+        writer = FileStepStore(tmp_path)
+        assert [await save(writer, index) for index in range(4)] == [[], [], [], []]
+        # A second store over the same directory reads each existing snapshot once, then only those another
+        # store wrote since.
+        other = FileStepStore(tmp_path)
+        assert await save(other, 4) == ['snapshots/0.json', 'snapshots/1.json', 'snapshots/2.json', 'snapshots/3.json']
+        assert await save(other, 5) == []
+        assert await save(writer, 6) == ['snapshots/4.json', 'snapshots/5.json']
+        assert await save(other, 7) == ['snapshots/6.json']
+
+    async def test_keyed_event_append_parses_only_lines_appended_since_the_last_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Counting parsed events is the only way to see the cost: the appended events are the same either way.
+        store = FileStepStore(tmp_path)
+        events = [
+            StepEvent(run_id='r1', kind='run_started', step_index=index, idempotency_key=f'event:{index}')
+            for index in range(4)
+        ]
+        parsed: list[None] = []
+        monkeypatch.setattr(StepEvent, '__init__', _counting(parsed, StepEvent.__init__))
+        counts: list[int] = []
+        for event in [*events, events[0]]:
+            parsed.clear()
+            await store.append_event(event)
+            counts.append(len(parsed))
+        monkeypatch.undo()
+
+        assert counts == [0, 1, 1, 1, 1]
+        assert await store.list_events(run_id='r1') == events
+
+    async def test_keyed_snapshot_save_rereads_a_snapshot_file_replaced_under_the_same_name(
+        self, tmp_path: Path
+    ) -> None:
+        # Another writer replaces `0.json` with a snapshot whose key-log line it never wrote.
+        store = FileStepStore(tmp_path / 'store')
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=[], idempotency_key='0:0'))
+        replacement = ContinuableSnapshot(run_id='r1', step_index=1, messages=[], idempotency_key='1:1')
+        await FileStepStore(tmp_path / 'other').save_snapshot(replacement)
+        (tmp_path / 'other' / 'r1' / 'snapshots' / '0.json').replace(tmp_path / 'store' / 'r1' / 'snapshots' / '0.json')
+
+        await store.save_snapshot(replacement)
+
+        assert await store.list_snapshots(run_id='r1') == [replacement]
+
+    async def test_keyed_event_append_parses_a_line_without_its_newline_on_every_call(self, tmp_path: Path) -> None:
+        first = StepEvent(run_id='r1', kind='run_started', step_index=0, idempotency_key='event:0')
+        second = StepEvent(run_id='r1', kind='run_started', step_index=1, idempotency_key='event:1')
+        await FileStepStore(tmp_path / 'other').append_event(second)
+        second_line = (tmp_path / 'other' / 'r1' / 'events.jsonl').read_text(encoding='utf-8').rstrip('\n')
+        store = FileStepStore(tmp_path / 'store')
+        await store.append_event(first)
+        log = tmp_path / 'store' / 'r1' / 'events.jsonl'
+        complete = log.read_text(encoding='utf-8')
+
+        # A corrupt line a crash cut short raises on every keyed append, as a full read does.
+        log.write_text(complete + '{', encoding='utf-8')
+        for _ in range(2):
+            with pytest.raises(ValueError):
+                await store.append_event(second)
+        # A line a writer is still appending already counts.
+        log.write_text(complete + second_line, encoding='utf-8')
+        await store.append_event(second)
+
+        assert await store.list_events(run_id='r1') == [first, second]
+
+    async def test_keyed_event_append_rereads_a_log_rewritten_since_the_last_one(self, tmp_path: Path) -> None:
+        store = FileStepStore(tmp_path)
+        first = StepEvent(run_id='r1', kind='run_started', step_index=0, idempotency_key='event:0')
+        second = StepEvent(run_id='r1', kind='run_started', step_index=1, idempotency_key='event:1')
+        await store.append_event(first)
+        await store.append_event(second)
+        log = tmp_path / 'r1' / 'events.jsonl'
+        log.write_text(log.read_text(encoding='utf-8').splitlines(keepends=True)[1], encoding='utf-8')
+
+        await store.append_event(first)
+
+        assert await store.list_events(run_id='r1') == [second, first]
+
+    async def test_keyed_writes_stay_idempotent_across_more_runs_than_the_store_indexes(self, tmp_path: Path) -> None:
+        store = FileStepStore(tmp_path)
+        run_ids = [f'r{index}' for index in range(100)]
+        for run_id in run_ids:
+            await store.append_event(StepEvent(run_id=run_id, kind='run_started', step_index=0, idempotency_key='e'))
+            await store.save_snapshot(
+                ContinuableSnapshot(run_id=run_id, step_index=0, messages=[], idempotency_key='s')
+            )
+
+        for run_id in run_ids:
+            await store.append_event(StepEvent(run_id=run_id, kind='run_started', step_index=0, idempotency_key='e'))
+            await store.save_snapshot(
+                ContinuableSnapshot(run_id=run_id, step_index=0, messages=[], idempotency_key='s')
+            )
+
+        assert [len(await store.list_events(run_id=run_id)) for run_id in run_ids] == [1] * 100
+        assert [len(await store.list_snapshots(run_id=run_id)) for run_id in run_ids] == [1] * 100
 
     async def test_snapshot_scan_skips_a_partially_written_snapshot_file(self, tmp_path: Path) -> None:
         # The corrupt file is the only one in the directory on purpose: the key scan returns as soon as
@@ -555,7 +741,7 @@ class TestFileStepStore:
         assert snap.agent_name == 'a'
         assert len(snap.messages) == 2
 
-    async def test_snapshot_saved_before_file_records_keeps_its_tool_files(self, tmp_path: Path) -> None:
+    async def test_snapshot_with_file_records_keeps_its_tool_files(self, tmp_path: Path) -> None:
         files = [UploadedFile('file-1', 'openai'), DocumentUrl('s3://bucket/report.pdf')]
         messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart(content='read it')]),
@@ -564,8 +750,6 @@ class TestFileStepStore:
         ]
         store = FileStepStore(tmp_path / 'runs')
         await store.save_snapshot(ContinuableSnapshot(run_id='run', step_index=0, messages=messages, state='complete'))
-        for path in (tmp_path / 'runs' / 'run' / 'snapshots').glob('*.json'):
-            path.write_text(json.dumps(_without_file_records(json.loads(path.read_text()))))
 
         snapshot = await store.latest_snapshot(run_id='run')
 
@@ -1514,7 +1698,9 @@ class TestOnRunErrorSnapshot:
     These run-level tests assert the resume point a failed run ends up with,
     not which hook wrote it. Since `after_node_run` folds the pending request
     into its `CallToolsNode` snapshot (#373), a resolved tool cycle is already
-    durable before any error path runs.
+    durable before any error path runs. The dedup tests additionally pin that
+    an unchanged history is written and announced once per save site by
+    counting snapshots, `SnapshotSavedEvent`s, and idempotency keys.
     """
 
     async def test_rescues_provider_valid_history_when_next_model_request_raises(self) -> None:
@@ -1723,6 +1909,116 @@ class TestOnRunErrorSnapshot:
 
         assert await store.latest_snapshot(run_id='r1') is None
         assert [e.kind for e in await store.list_events(run_id='r1')] == ['run_failed']
+
+    async def test_on_run_error_skips_identical_snapshot_default(self) -> None:
+        # With capture_frontier=False, an error after a settled save with unchanged history must not repeat it.
+        store = InMemoryStepStore()
+        fail_hooks = Hooks()
+
+        @fail_hooks.on.after_node_run
+        async def fail_after_tools(
+            ctx: RunContext[None], *, node: AgentNode[None], result: NodeResult[None]
+        ) -> NodeResult[None]:
+            if isinstance(node, CallToolsNode):
+                assert len(await store.list_snapshots(run_id='err-default', include_interrupted=True)) == 1
+                raise RuntimeError('post-boundary failed')
+            return result
+
+        agent_default = Agent(
+            TestModel(custom_output_text='ok'),
+            capabilities=[fail_hooks, StepPersistence(store=store)],
+        )
+        default_buffer: Sequence[object] = ()
+        with pytest.raises(RuntimeError, match='post-boundary failed'):
+            async with agent_default.iter('prompt', run_id='err-default') as default_run:
+                default_buffer = default_run.ctx.state.event_stream_buffer
+                async for _ in default_run:
+                    pass
+        assert len(await store.list_snapshots(run_id='err-default', include_interrupted=True)) == 1
+        assert sum(isinstance(e, SnapshotSavedEvent) for e in default_buffer) == 1
+        assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-default'))
+
+    async def test_on_run_error_saves_changed_history(self) -> None:
+        store = InMemoryStepStore()
+
+        def redact_tool_returns(messages: list[ModelMessage]) -> list[ModelMessage]:
+            return [
+                replace(
+                    m,
+                    parts=[replace(p, content='[redacted]') if isinstance(p, ToolReturnPart) else p for p in m.parts],
+                )
+                if isinstance(m, ModelRequest)
+                else m
+                for m in messages
+            ]
+
+        async def fail_on_second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(isinstance(m, ModelResponse) for m in messages):
+                return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='fetch-1')])
+            raise RuntimeError('second request failed')
+
+        agent = Agent(
+            FunctionModel(fail_on_second),
+            capabilities=[ProcessHistory(redact_tool_returns), StepPersistence(store=store)],
+        )
+
+        @agent.tool_plain
+        def fetch() -> str:
+            return 'raw-secret'
+
+        event_buffer: Sequence[object] = ()
+        with pytest.raises(RuntimeError, match='second request failed'):
+            async with agent.iter('go', run_id='err-changed') as run:
+                event_buffer = run.ctx.state.event_stream_buffer
+                async for _ in run:
+                    pass
+        snapshots = await store.list_snapshots(run_id='err-changed', include_interrupted=True)
+        assert len(snapshots) == 2
+        assert sum(isinstance(e, SnapshotSavedEvent) for e in event_buffer) == 2
+        last_request = snapshots[-1].messages[-1]
+        assert isinstance(last_request, ModelRequest)
+        last_part = last_request.parts[-1]
+        assert isinstance(last_part, ToolReturnPart)
+        assert last_part.content == '[redacted]'
+        assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-changed'))
+
+    async def test_on_run_error_saves_trimmed_prefix_history(self) -> None:
+        store = InMemoryStepStore()
+        prior: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content='old')]),
+            ModelResponse(parts=[TextPart(content='old reply')]),
+        ]
+
+        def trim_to_prefix(messages: list[ModelMessage]) -> list[ModelMessage]:
+            return messages[:3] if len(messages) > 3 else messages
+
+        calls = 0
+
+        async def fail_on_second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='fetch-1')])
+            raise RuntimeError('second request failed')
+
+        agent = Agent(
+            FunctionModel(fail_on_second),
+            capabilities=[ProcessHistory(trim_to_prefix), StepPersistence(store=store)],
+        )
+
+        @agent.tool_plain
+        def fetch() -> str:
+            return 'ok'
+
+        with pytest.raises(RuntimeError, match='second request failed'):
+            await agent.run('go', message_history=prior, run_id='err-trimmed')
+
+        snapshots = await store.list_snapshots(run_id='err-trimmed', include_interrupted=True)
+        assert [(s.idempotency_key, len(s.messages)) for s in snapshots] == [
+            ('0:1:complete', 5),
+            ('1:1:complete', 3),
+        ]
+        assert snapshots[-1].messages == snapshots[0].messages[:3]
 
     async def test_failure_writes_survive_anyio_cancel(self, tmp_path: Path) -> None:
         """An `anyio` scope cancelling the run does not cut the error-path writes short.

@@ -8,13 +8,15 @@ import re
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
+from importlib import import_module
 from importlib.metadata import metadata
 
 from genai_prices.data_snapshot import get_snapshot
 
 from pydantic_ai.models import known_model_names
 from pydantic_ai.providers import infer_provider_class
-from pydantic_ai_pax.models import github_copilot
+from pydantic_ai_pax.cli.install import install_hint
+from pydantic_ai_pax.models import github_copilot, hosted
 from pydantic_ai_pax.models.profiles import provider_of
 
 CODEX_MODELS = tuple(
@@ -33,8 +35,8 @@ CODEX_MODELS = tuple(
 )
 """Subscription models offered in the catalog and setting completions."""
 
-EXTRA_PROVIDERS = frozenset({'github-copilot', 'openai-codex'})
-"""Provider prefixes core can run but does not list in `known_model_names()`."""
+EXTRA_PROVIDERS = frozenset({'github-copilot', 'openai-codex', *hosted.ENDPOINTS})
+"""Provider prefixes Pax or core can run that core does not list in `known_model_names()`."""
 
 _SLIM_EXTRA = re.compile(r'pydantic-ai-slim\[([\w-]+)\]')
 """The extra core's missing-SDK `ImportError` names."""
@@ -52,7 +54,7 @@ class CatalogModel:
 
 
 def runnable_providers() -> frozenset[str]:
-    """Provider prefixes that `infer_model` accepts."""
+    """Provider prefixes Pax can run: core's, plus the ones only its resolver accepts."""
     return frozenset(name.partition(':')[0] for name in known_model_names()) | EXTRA_PROVIDERS
 
 
@@ -63,7 +65,10 @@ def check_installed(name: str) -> None:
     """
     provider = provider_of(name)
     try:
-        infer_provider_class(provider)
+        infer_provider_class('openai-chat' if provider in hosted.ENDPOINTS else provider)
+        if provider == 'cloudflare':
+            # Core imports the chat model's OpenAI SDK only when it builds the model; `cloudflare-decisions:` needs none.
+            import_module('pydantic_ai.models.cloudflare')
     except ValueError:
         return  # Not a core provider, like Pax's own `vllm:`; the turn resolves or reports it.
     except ImportError as exc:
@@ -75,7 +80,7 @@ def check_installed(name: str) -> None:
         extra = named[1]
         raise ValueError(
             f'Cannot use {name}: the `{extra}` extra is not installed in {where}. '
-            f"Install Pax with it: `uv tool install 'pydantic-ai-pax[{extra}]'`, "
+            f'Install Pax with it: `{install_hint(extra)}`, '
             f'or install it there with `pip install "pydantic-ai-slim[{extra}]"`, '
             f'or from a pydantic-ai checkout run `uv run --package pydantic-ai-pax --extra {extra} pax`.'
         ) from exc
@@ -84,6 +89,7 @@ def check_installed(name: str) -> None:
 def genai_prices_models() -> list[CatalogModel]:
     """Current (not deprecated) models from genai-prices, for providers core can run."""
     providers = runnable_providers()
+    known_names = frozenset(known_model_names())
     found: list[CatalogModel] = []
     for provider in get_snapshot().providers:
         if provider.id not in providers:
@@ -91,16 +97,30 @@ def genai_prices_models() -> list[CatalogModel]:
         for model in provider.models:
             if model.deprecated or ':' in model.id:
                 continue
+            if (name := _catalog_name(provider.id, model.id, known_names)) is None:
+                continue
             found.append(
                 CatalogModel(
-                    name=f'{provider.id}:{model.id}',
-                    provider=provider.id,
+                    name=name,
+                    provider=provider_of(name),
                     label=model.name or model.id,
                     context_window=model.context_window,
                     prices=str(model.prices),
                 )
             )
     return found
+
+
+def _catalog_name(provider_id: str, model_id: str, known_names: frozenset[str]) -> str | None:
+    """The name to offer a genai-prices row under, or `None` to leave it out.
+
+    Cloudflare's pricing rows do not identify tasks, so only verified Agent model IDs are offered, Clef under its own
+    `cloudflare-decisions:` prefix.
+    """
+    name = f'{provider_id}:{model_id}'
+    if provider_id != 'cloudflare':
+        return name
+    return next((ref for ref in (f'cloudflare-decisions:{model_id}', name) if ref in known_names), None)
 
 
 async def github_copilot_models() -> list[CatalogModel]:
@@ -117,6 +137,7 @@ def catalog(*, include: Iterable[str] = (), discovered: Iterable[CatalogModel] =
     for name in (
         *known_model_names(),
         *CODEX_MODELS,
+        *hosted.MODELS,
         *include,
     ):
         if name and name not in models:

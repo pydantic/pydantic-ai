@@ -26,6 +26,8 @@ from packaging.version import Version
 from pydantic import BaseModel, Field
 
 from pydantic_ai import BoolCriteria, Choices, UseEnumMemberDocstrings
+from pydantic_ai._json_schema import JsonSchema
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import GenerateToolJsonSchema
 
 from .._inline_snapshot import Is, snapshot
@@ -43,7 +45,11 @@ with try_import() as imports_successful:
     )
     from pydantic_ai.native_tools._tool_search import ToolSearchTool
     from pydantic_ai.profiles.anthropic import anthropic_model_profile
-    from pydantic_ai.providers.anthropic import AnthropicJsonSchemaTransformer, AnthropicProvider
+    from pydantic_ai.providers.anthropic import (
+        AnthropicJsonSchemaTransformer,
+        AnthropicProvider,
+        _ClaudeAPIJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
+    )
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
@@ -375,6 +381,324 @@ def test_strict_none_simple_schema():
 
 
 # =============================================================================
+# Transformer Tests - draft-07 `definitions`
+# =============================================================================
+
+
+def _tree_schema(definitions_key: Literal['$defs', 'definitions']) -> JsonSchema:
+    """A schema with a recursive subschema and a `const`, both kept under `definitions_key`.
+
+    zod v4, through the MCP TypeScript SDK, keeps recursive subschemas under draft-07 `definitions`.
+    """
+    ref = f'#/{definitions_key}/'
+    return {
+        'type': 'object',
+        'properties': {'root': {'$ref': f'{ref}Node'}, 'kind': {'$ref': f'{ref}Kind'}},
+        'required': ['root', 'kind'],
+        definitions_key: {
+            'Node': {
+                'type': 'object',
+                'title': 'Node',
+                'properties': {
+                    'name': {'type': 'string'},
+                    'children': {'type': 'array', 'items': {'$ref': f'{ref}Node'}},
+                },
+                'required': ['name', 'children'],
+            },
+            'Kind': {'type': 'string', 'const': 'tree'},
+        },
+    }
+
+
+def test_strict_true_draft07_definitions():
+    """With strict=True, a root draft-07 `definitions` is transformed like `$defs`, so every `$ref` still resolves.
+
+    Anthropic's `transform_schema()` keeps `$defs`, but moves `definitions`, like any keyword it doesn't support,
+    into the description. A unit test: the loss happens in `walk()`, before any request is built.
+    """
+    transformed = _ClaudeAPIJsonSchemaTransformer(_tree_schema('definitions'), strict=True).walk()
+
+    assert transformed == AnthropicJsonSchemaTransformer(_tree_schema('$defs'), strict=True).walk()
+    assert transformed == snapshot(
+        {
+            '$defs': {
+                'Node': {
+                    'type': 'object',
+                    'properties': {
+                        'name': {'type': 'string'},
+                        'children': {'type': 'array', 'items': {'$ref': '#/$defs/Node'}},
+                    },
+                    'additionalProperties': False,
+                    'required': ['name', 'children'],
+                },
+                'Kind': Is(_enum_schema('string', 'tree')),
+            },
+            'type': 'object',
+            'properties': {'root': {'$ref': '#/$defs/Node'}, 'kind': {'$ref': '#/$defs/Kind'}},
+            'additionalProperties': False,
+            'required': ['root', 'kind'],
+        }
+    )
+
+
+def test_strict_true_draft07_definitions_name_collision():
+    """With strict=True, a `definitions` entry named like a `$defs` entry gets a fresh name, and its `$ref`s follow.
+
+    Anthropic rejects a strict schema that has both `$defs` and `definitions`, so they can't stay apart. The fresh
+    name skips names `definitions` itself uses, and a JSON pointer `$ref` into an entry keeps its path. Every entry
+    moves, `Spare`, which nothing points into, included. A `$ref` to a name `definitions` doesn't have is left as
+    written, rather than bound to the `$defs` entry of that name.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'count': {'$ref': '#/$defs/W'},
+            'point': {'$ref': '#/definitions/W'},
+            'label': {'$ref': '#/definitions/W/properties/x'},
+            'flag': {'$ref': '#/definitions/W_1'},
+            'gone': {'$ref': '#/definitions/V'},
+        },
+        'required': ['count', 'point', 'label', 'flag', 'gone'],
+        '$defs': {'W': {'type': 'integer'}, 'V': {'type': 'number'}},
+        'definitions': {
+            'W': {'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']},
+            'W_1': {'type': 'boolean'},
+            'Spare': {'type': 'null'},
+        },
+    }
+
+    transformed = _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk()
+
+    assert transformed == snapshot(
+        {
+            '$defs': {
+                'W': {'type': 'integer'},
+                'W_2': {
+                    'type': 'object',
+                    'properties': {'x': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['x'],
+                },
+                'W_1': {'type': 'boolean'},
+                'Spare': {'type': 'null'},
+                'V': {'type': 'number'},
+            },
+            'type': 'object',
+            'properties': {
+                'count': {'$ref': '#/$defs/W'},
+                'point': {'$ref': '#/$defs/W_2'},
+                'label': {'$ref': '#/$defs/W_2/properties/x'},
+                'flag': {'$ref': '#/$defs/W_1'},
+                'gone': {'$ref': '#/definitions/V'},
+            },
+            'additionalProperties': False,
+            'required': ['count', 'point', 'label', 'flag', 'gone'],
+        }
+    )
+
+
+def test_strict_true_draft07_definitions_escaped_name():
+    """A moved `definitions` entry whose name contains `/` and `~` keeps them escaped in its `$ref`s' JSON pointers.
+
+    A unit test: the `$ref`s are repointed in `walk()`, before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'item': {'$ref': '#/definitions/a~1b~0c'},
+            'label': {'$ref': '#/definitions/a~1b~0c/properties/x'},
+        },
+        'required': ['item', 'label'],
+        'definitions': {'a/b~c': {'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']}},
+    }
+
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
+        {
+            '$defs': {
+                'a/b~c': {
+                    'type': 'object',
+                    'properties': {'x': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['x'],
+                }
+            },
+            'type': 'object',
+            'properties': {
+                'item': {'$ref': '#/$defs/a~1b~0c'},
+                'label': {'$ref': '#/$defs/a~1b~0c/properties/x'},
+            },
+            'additionalProperties': False,
+            'required': ['item', 'label'],
+        }
+    )
+
+
+def test_strict_true_unreferenced_draft07_definitions():
+    """With strict=True, a root `definitions` that no `$ref` outside it points into is left to `transform_schema()`.
+
+    It moves into the description, which Anthropic accepts. Under `$defs`, its untyped entry would make
+    `transform_schema()` raise.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'name': {'type': 'string'}},
+        'required': ['name'],
+        'definitions': {'Anything': {}, 'Alias': {'$ref': '#/definitions/Anything'}},
+    }
+
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
+        {
+            'type': 'object',
+            'properties': {'name': {'type': 'string'}},
+            'additionalProperties': False,
+            'required': ['name'],
+            'description': "{definitions: {'Anything': {}, 'Alias': {'$ref': '#/definitions/Anything'}}}",
+        }
+    )
+
+
+def test_strict_true_referenced_untyped_draft07_definition():
+    """With strict=True, a referenced `definitions` entry `transform_schema()` can't type keeps the schema as written.
+
+    Under `$defs`, `transform_schema()` rejects `{}`. Left in place, `definitions` folds into the description and its
+    `$ref` dangles, which Anthropic accepts in a tool the model gets without `strict`, and rejects with a 400 in a tool
+    sent with it. A unit test: the fallback happens in `walk()`, and the models whose requests go out without `strict`
+    can't be recorded here.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'value': {'$ref': '#/definitions/Anything'}},
+        'required': ['value'],
+        'definitions': {'Anything': {}},
+    }
+
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
+        {
+            'type': 'object',
+            'properties': {'value': {'$ref': '#/definitions/Anything'}},
+            'additionalProperties': False,
+            'required': ['value'],
+            'description': "{definitions: {'Anything': {}}}",
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ('entry', 'description'),
+    [
+        pytest.param('x', "{definitions: {'Bad': 'x'}}", id='str'),
+        pytest.param({'type': 5}, "{definitions: {'Bad': {'type': 5}}}", id='int-type'),
+        pytest.param([1], "{definitions: {'Bad': [1]}}", id='list'),
+        pytest.param(None, "{definitions: {'Bad': None}}", id='none'),
+        pytest.param(3, "{definitions: {'Bad': 3}}", id='int'),
+    ],
+)
+def test_strict_true_referenced_malformed_draft07_definition(entry: object, description: str):
+    """With strict=True, a referenced `definitions` entry that isn't a schema keeps the schema as written.
+
+    Under `$defs`, the walk rejects such an entry with `UserError`. Left in place, `definitions` folds into the
+    description and its `$ref` dangles. A unit test: the fallback happens in `walk()`, and the models whose requests go
+    out without `strict` can't be recorded here.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': {'$ref': '#/definitions/Bad'}},
+        'required': ['a'],
+        'definitions': {'Bad': entry},
+    }
+
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == {
+        'type': 'object',
+        'properties': {'a': {'$ref': '#/definitions/Bad'}},
+        'additionalProperties': False,
+        'required': ['a'],
+        'description': description,
+    }
+
+
+def test_strict_true_draft07_definitions_fallback_raises_as_written_error():
+    """When the schema as written also fails `transform_schema()`, the fallback raises that error.
+
+    A unit test: the error is raised in `walk()`, before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'value': {'$ref': '#/definitions/Anything'}, 'extra': {}},
+        'required': ['value', 'extra'],
+        'definitions': {'Anything': {}},
+    }
+
+    with pytest.raises(ValueError, match="Schema must have a 'type', 'anyOf', 'oneOf', or 'allOf' field"):
+        _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk()
+
+
+@pytest.mark.parametrize('strict', [False, None])
+def test_draft07_definitions_kept_without_strict(strict: bool | None):
+    """Without strict=True, a root draft-07 `definitions` is left as written."""
+    transformed = _ClaudeAPIJsonSchemaTransformer(_tree_schema('definitions'), strict=strict).walk()
+
+    assert transformed == _tree_schema('definitions')
+
+
+@pytest.mark.parametrize('strict', [None, False, True])
+@pytest.mark.parametrize('root', [[1, 2], 'x', None], ids=['list', 'str', 'none'])
+def test_malformed_root_raises_user_error(root: object, strict: bool | None):
+    """A root that isn't an object or a boolean raises `JsonSchemaTransformer`'s `UserError`, whatever `strict` is.
+
+    Such a root can arrive from a plain-dict tool schema. A unit test: the error is raised in the constructor, before
+    any request is built.
+    """
+    with pytest.raises(UserError, match='Invalid JSON Schema at `<root>`: a schema must be an object or a boolean'):
+        _ClaudeAPIJsonSchemaTransformer(root, strict=strict)  # pyright: ignore[reportArgumentType]
+
+
+def test_strict_true_draft07_definitions_subclass_overrides():
+    """A subclass's `transform` and `_handle_object` overrides apply to moved `definitions` as they do to `$defs`.
+
+    A unit test: the overrides run in `walk()`, before any request is built.
+    """
+
+    class Marking(_ClaudeAPIJsonSchemaTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            schema = super().transform(schema)
+            if schema.get('type') == 'string':
+                schema['description'] = 'marked by transform'
+            return schema
+
+        def _handle_object(self, schema: JsonSchema) -> JsonSchema:
+            schema = super()._handle_object(schema)
+            schema['description'] = 'marked by _handle_object'
+            return schema
+
+    transformed = Marking(_tree_schema('definitions'), strict=True).walk()
+
+    assert transformed == Marking(_tree_schema('$defs'), strict=True).walk()
+    node = transformed['$defs']['Node']
+    assert (transformed['description'], node['description'], node['properties']['name']['description']) == snapshot(
+        ('marked by _handle_object', 'marked by _handle_object', 'marked by transform')
+    )
+
+
+def test_strict_true_draft07_definitions_subclass_constructor():
+    """A subclass whose constructor takes other arguments keeps the schema as written.
+
+    A unit test: the moved schema's transformer is built in `walk()`, before any request is built.
+    """
+
+    class NeedsMarker(_ClaudeAPIJsonSchemaTransformer):
+        def __init__(self, schema: JsonSchema, *, marker: str, strict: bool | None = None):
+            super().__init__(schema, strict=strict)
+            self.marker = marker
+
+    schema = _tree_schema('definitions')
+
+    assert (
+        NeedsMarker(schema, marker='x', strict=True).walk()
+        == AnthropicJsonSchemaTransformer(schema, strict=True).walk()
+    )
+
+
+# =============================================================================
 # Transformer Tests - dict field warnings
 # =============================================================================
 
@@ -431,6 +755,58 @@ def test_strict_true_warns_on_basemodel_with_any_dict_field():
     schema = ModelWithAnyDict.model_json_schema()
     with pytest.warns(UserWarning, match='`dict` fields are not supported by Anthropic in strict mode'):
         AnthropicJsonSchemaTransformer(schema, strict=True).walk()
+
+
+def _dict_field_warnings(transformer: AnthropicJsonSchemaTransformer) -> list[str]:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        transformer.walk()
+    return [str(warning.message) for warning in caught]
+
+
+@pytest.mark.parametrize(
+    ('properties', 'definitions', 'warned'),
+    [
+        pytest.param({}, {'A': {'type': 'object', 'additionalProperties': True}, 'B': {}}, 0, id='dict-in-entry'),
+        pytest.param({'m': {'type': 'object', 'additionalProperties': True}}, {'B': {}}, 1, id='dict-outside'),
+    ],
+)
+def test_strict_true_unmoved_draft07_definitions_dict_field_warnings(
+    properties: JsonSchema, definitions: JsonSchema, warned: int
+):
+    """`definitions` that can't move leave the warnings to the schema as written, whose `definitions` aren't walked.
+
+    A unit test: the warnings are emitted in `walk()`, before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {**properties, **{name: {'$ref': f'#/definitions/{name}'} for name in definitions}},
+        'definitions': definitions,
+    }
+
+    emitted = _dict_field_warnings(_ClaudeAPIJsonSchemaTransformer(schema, strict=True))
+
+    assert emitted == _dict_field_warnings(AnthropicJsonSchemaTransformer(schema, strict=True))
+    assert len(emitted) == warned
+
+
+def test_strict_true_moved_draft07_definitions_dict_field_warning():
+    """A `dict` field in a moved `definitions` entry emits one warning, as it does under `$defs`.
+
+    A unit test: the warning is emitted in `walk()`, before any request is built.
+    """
+    entry: JsonSchema = {'type': 'object', 'additionalProperties': True}
+    moved: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': {'$ref': '#/definitions/A'}},
+        'definitions': {'A': entry},
+    }
+    written: JsonSchema = {'type': 'object', 'properties': {'a': {'$ref': '#/$defs/A'}}, '$defs': {'A': entry}}
+
+    emitted = _dict_field_warnings(_ClaudeAPIJsonSchemaTransformer(moved, strict=True))
+
+    assert emitted == _dict_field_warnings(AnthropicJsonSchemaTransformer(written, strict=True))
+    assert len(emitted) == 1
 
 
 # =============================================================================

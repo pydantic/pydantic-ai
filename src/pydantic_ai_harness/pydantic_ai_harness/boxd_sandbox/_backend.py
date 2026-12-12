@@ -576,13 +576,17 @@ class BoxdSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
             self._panel_start_pending = False
         return client.machines.computer, machine_id
 
-    async def _start_display(self, size: tuple[int, int]) -> None:
-        """Fix the screen at `size`, which starts boxd's desktop if it isn't running."""
+    async def _start_display(self, size: tuple[int, int]) -> bool:
+        """Fix the screen at `size`, which starts boxd's desktop if it isn't running.
+
+        boxd doesn't say whether this started the desktop, so it never reports a restart.
+        """
         assert self._client is not None and self._ref is not None
         # Fixing the size makes boxd's console scale the screen instead of resizing it.
         await self._client.machines.computer.set_screen_size(self._ref.id, *size)
         # Not started here, where a shell command would wait for its install too, but before the next screen call.
         self._panel_start_pending = True
+        return False
 
     async def get_sandbox(self) -> Machine:
         """Return the machine's current `boxd.Machine` record, creating or attaching to it on first use.

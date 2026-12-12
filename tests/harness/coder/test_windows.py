@@ -14,7 +14,6 @@ import pytest
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import WindowsWorkspace
-from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import Workspace
@@ -22,6 +21,7 @@ from pydantic_ai.workspaces.windows import WindowsWorkspaceBackend
 from pydantic_ai_harness import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.shell import Shell, ShellToolset
+from pydantic_ai_harness.shell._jobs import JobClaimedError
 
 from .._tool_calls import call_tool, call_tools
 
@@ -65,8 +65,17 @@ class TestShellOnWindows:
         )
         assert 'héllo' in results[0] and 'oops' in results[0] and '"exit_code": 3}' in results[0]
         assert "stop.ps1'` to stop" in results[1] and '"exit_code": null}' in results[1]
-        assert results[2] == 'app.py:1:def main():'
+        assert results[2] == '[1 matching line in 1 file]\napp.py:1:def main():'
         assert results[3].startswith('[app.py | 2 lines]')
+
+    async def test_working_dir_brings_a_windows_workspace(self, project: Path) -> None:
+        (project / 'app.py').write_bytes(b'x = 1\n')
+        results = await call_tools(
+            [Coder[None](working_dir=project, repo_context=False, sub_agents=False)],
+            [('shell', {'command': 'Get-Content app.py'}), ('read_file', {'path': 'app.py'})],
+        )
+        assert 'x = 1' in results[0]
+        assert results[1].startswith('[app.py |') and 'x = 1' in results[1]
 
     async def test_file_limits_need_posix(self, project: Path) -> None:
         shell = Shell[None](tools=['start_command'], max_file_bytes=1000)
@@ -88,8 +97,11 @@ class TestShellOnWindows:
         result = await call_tool([Shell[None](tools=['shell']), workspace], 'shell', {'command': script})
         assert 'True 1' in result
 
-    async def test_a_retried_launch_without_a_handle_is_pending(self, project: Path) -> None:
-        """A claimed job directory is reported as a pending launch, and the command is not started again."""
+    async def test_a_retried_launch_without_a_handle_fails_the_call(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A claimed job directory without a handle fails the call, and the command is not started again."""
+        monkeypatch.setattr('pydantic_ai_harness.shell._jobs._CLAIM_READS', 1)
         toolset = ShellToolset[None](
             allowed_commands=[],
             denied_commands=[],
@@ -114,9 +126,7 @@ class TestShellOnWindows:
         directory = project / '.pydantic-ai-harness' / 'shell' / started.rsplit('ID: ', 1)[1].strip()
         # Without a handle, the claimed directory is a launch still in flight, or one whose reply was lost.
         (directory / 'handle').unlink()
-        with pytest.raises(
-            ModelRetry, match=r'^Background command launch is pending; retry with the same tool call ID\.$'
-        ):
+        with pytest.raises(JobClaimedError, match='is claimed by an earlier launch of this tool call that recorded no'):
             await toolset.start_command(ctx, 'Write-Output hi')
 
     async def test_the_wrapper_reads_its_script_from_the_job_directory(self, project: Path) -> None:

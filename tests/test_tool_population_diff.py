@@ -32,10 +32,10 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool, WebSearchTool, XSearchTool
 from pydantic_ai.profiles import ModelProfile, ToolAdditionMode, ToolDeferralMode
 from pydantic_ai.settings import ModelSettings, merge_model_settings
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import ToolDefinition, ToolPrepareFunc
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage, UsageLimits
-from tests.function_model_prefix import HOOK_REWRITES_REQUEST
+from tests.function_model_prefix import HOOK_REWRITES_REQUEST, TOOLS_CHANGE_MID_RUN
 
 from .conftest import IsDatetime, IsStr, RequestCapture, try_import
 
@@ -557,6 +557,55 @@ async def test_hook_filtered_tool_is_diffed_as_sent():
 
     assert _deltas(result.all_messages()) == [['later']]
     assert seen[1].tool_visibility == {'unlock': 'visible', 'later': 'via_history'}
+
+
+def _unlock_then_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('unlock', {}, tool_call_id='c1')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def _deferred_from_second_step(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition | None:
+    return replace(tool_def, defer_loading=True) if ctx.run_step > 1 else None
+
+
+async def _deferred_on_first_step_only(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition | None:
+    return replace(tool_def, defer_loading=ctx.run_step == 1)
+
+
+@pytest.mark.parametrize(
+    ('prepare', 'expected_deltas', 'expected_introduced'),
+    [
+        pytest.param(
+            _deferred_from_second_step,
+            snapshot([['search_tools']]),
+            snapshot([set(), {'search_tools'}]),
+            id='deferred-newcomer-left-to-tool-search',
+        ),
+        pytest.param(
+            _deferred_on_first_step_only,
+            snapshot([['later']]),
+            snapshot([set(), {'later'}]),
+            id='deferred-tool-made-immediate',
+        ),
+    ],
+)
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_deferred_status_decides_what_is_a_newcomer(
+    prepare: ToolPrepareFunc[object],
+    expected_deltas: list[list[str]],
+    expected_introduced: list[set[str]],
+):
+    """Only immediately available tools count: a deferred tool appearing mid-run is left to tool search, and a deferred tool that becomes immediate is a newcomer."""
+    seen: list[ModelRequestParameters] = []
+    agent = Agent(FunctionModel(_recording(_unlock_then_done, seen)))
+    agent.tool_plain(name='unlock')(lambda: 'unlocked')
+    agent.tool_plain(name='later', prepare=prepare)(_later)
+
+    result = await agent.run('go')
+
+    assert _deltas(result.all_messages()) == expected_deltas
+    assert [params.introduced_tool_names for params in seen] == expected_introduced
 
 
 async def test_continuation_establishes_fresh_tools_and_keeps_announced_ones_on_their_channel():

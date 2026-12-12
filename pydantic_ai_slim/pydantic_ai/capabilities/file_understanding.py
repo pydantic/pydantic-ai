@@ -31,6 +31,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
 
+from ._internal_agent import parent_instrumentation
 from .abstract import AbstractCapability
 from .durable_operation import durable_operation
 
@@ -215,7 +216,7 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
         try:
             # A total of its own: the model request this hook prepares opens another for the files it downloads.
             with _open_request_download_budget():
-                results = await gather(*(self._describe(item) for item in pending.values()))
+                results = await gather(*(self._describe(ctx, item) for item in pending.values()))
         finally:
             _text_download_lock.reset(token)
         for identity, (description, usage) in zip(pending, results):
@@ -224,7 +225,7 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
             descriptions[identity] = description
 
     @durable_operation(name='describe')
-    async def _describe(self, item: SendableFile) -> tuple[str, RunUsage]:
+    async def _describe(self, ctx: RunContext[AgentDepsT], item: SendableFile) -> tuple[str, RunUsage]:
         """The file as text, with the usage it cost.
 
         A text-like document is its own content, at no cost; anything else is described by `fallback_subagent_model`. The
@@ -243,7 +244,7 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
         agent: Agent[None, str] = Agent(
             self.fallback_subagent_model, output_type=str, instructions=self.instructions or _DEFAULT_INSTRUCTIONS
         )
-        result = await agent.run([item])
+        result = await agent.run([item], capabilities=parent_instrumentation(ctx))
         return result.output, result.usage
 
 
@@ -316,7 +317,7 @@ def _substitute(message: ModelMessage, profile: ModelProfile, descriptions: dict
             part = replace(part, content=[_text_for(item, profile, descriptions) for item in part.content])
         elif isinstance(part, ToolReturnPart) and part.files:
             items = [_text_for(item, profile, descriptions) for item in part.content_items()]
-            part = replace(part, content=items if isinstance(part.content, list) else items[0])
+            part = replace(part, content=items if isinstance(part.content, (list, tuple)) else items[0])
         parts.append(part)
     return replace(message, parts=parts) if parts != original_parts else message
 

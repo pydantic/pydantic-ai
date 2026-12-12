@@ -58,6 +58,7 @@ from ._batch_codec import (
     shared_group,
     unrun_error,
 )
+from ._google_common import caller_api_version
 from .batch import Batch, BatchRequest, BatchResult, BatchResultStatus, BatchStatus, EncodedBatchRequest
 from .google import (
     GoogleModel,
@@ -183,13 +184,16 @@ async def batch_create(model: GoogleModel, requests: Sequence[EncodedBatchReques
     _validate_batch_group(model, group)
     check_batch_bytes(requests, request_size, MAX_BATCH_BYTES, 'Gemini')
     client = _batch_client(model)
+    http_options = _http_options(client)
     file = await client.aio.files.upload(
         file=io.BytesIO(b'\n'.join(_input_line(request) for request in requests)),
-        config=UploadFileConfigDict(mime_type='application/jsonl', display_name='pydantic-ai-batch'),
+        config=UploadFileConfigDict(
+            mime_type='application/jsonl', display_name='pydantic-ai-batch', http_options=http_options
+        ),
     )
     assert file.name is not None
     # Unlike the upload, the job can't be created twice safely: the first attempt may have created it.
-    no_retries = HttpOptionsDict(retry_options={'attempts': 1})
+    no_retries: HttpOptionsDict = {**(http_options or {}), 'retry_options': {'attempts': 1}}
     try:
         job = await client.aio.batches.create(
             model=model.model_name,
@@ -202,7 +206,7 @@ async def batch_create(model: GoogleModel, requests: Sequence[EncodedBatchReques
         # so the file is left for it. A retrying transport raises the status it gave up on as `HTTPStatusError`.
         if isinstance(error, errors.ClientError) or 400 <= error.response.status_code < 500:
             with suppress(errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError):
-                await client.aio.files.delete(name=file.name)
+                await client.aio.files.delete(name=file.name, config={'http_options': http_options})
         raise
     assert job.name is not None
     _UPLOADED_INPUT_FILES[batch_credential(model), job.name] = file.name
@@ -214,7 +218,8 @@ async def batch_create(model: GoogleModel, requests: Sequence[EncodedBatchReques
 async def batch_status(model: GoogleModel, batch: Batch) -> Batch:
     check_allow_model_requests()
     _validate_batch_group(model, batch.group, collecting=True)
-    job = await _batch_client(model).aio.batches.get(name=batch.id)
+    client = _batch_client(model)
+    job = await client.aio.batches.get(name=batch.id, config={'http_options': _http_options(client)})
     return _to_batch(model, job, batch.group, batch.request_count, batch.provider_details)
 
 
@@ -223,8 +228,9 @@ async def batch_results_iter(model: GoogleModel, batch: Batch) -> AsyncGenerator
     require_ended(batch)
     _validate_batch_group(model, batch.group, collecting=True)
     client = _batch_client(model)
-    job = await client.aio.batches.get(name=batch.id)
-    await _delete_input_file_of_ended_job(model, client, batch, job)
+    http_options = _http_options(client)
+    job = await client.aio.batches.get(name=batch.id, config={'http_options': http_options})
+    await _delete_input_file_of_ended_job(model, client, batch, job, http_options)
     if job.dest is None or job.dest.file_name is None:
         if (error := _error_of_job_without_results(model, job)) is not None:
             raise error
@@ -236,7 +242,11 @@ async def batch_results_iter(model: GoogleModel, batch: Batch) -> AsyncGenerator
         path = anyio.Path(directory) / 'results.jsonl'
         async with await anyio.open_file(path, 'wb') as destination:
             # The SDK awaits a destination's `write` when it returns an awaitable, but types the destination as `io.IOBase`.
-            await client.aio.files.download(file=job.dest.file_name, destination=destination)  # pyright: ignore[reportCallIssue, reportArgumentType]
+            await client.aio.files.download(
+                file=job.dest.file_name,
+                destination=destination,  # pyright: ignore[reportCallIssue, reportArgumentType]
+                config={'http_options': http_options},
+            )
         async with await anyio.open_file(path, encoding='utf-8') as file:
             # Lines are read in chunks of about 1 MiB, so there's one thread hop per chunk rather than per line.
             while lines := await anyio.to_thread.run_sync(file.wrapped.readlines, 1 << 20):
@@ -244,7 +254,9 @@ async def batch_results_iter(model: GoogleModel, batch: Batch) -> AsyncGenerator
                     yield _result_of_line(line)
 
 
-async def _delete_input_file_of_ended_job(model: GoogleModel, client: Client, batch: Batch, job: BatchJob) -> None:
+async def _delete_input_file_of_ended_job(
+    model: GoogleModel, client: Client, batch: Batch, job: BatchJob, http_options: HttpOptionsDict | None
+) -> None:
     """Delete the input file of a job that has ended, if this process uploaded it."""
     if _STATUSES.get(job.state or JobState.JOB_STATE_UNSPECIFIED) == 'ended' and (
         input_file := _UPLOADED_INPUT_FILES.pop((batch_credential(model), batch.id), None)
@@ -252,7 +264,7 @@ async def _delete_input_file_of_ended_job(model: GoogleModel, client: Client, ba
         # The job has ended, so its input file isn't needed again; it would otherwise count against the project's
         # file storage until it expires. The handle's `input_file` isn't trusted: see `_UPLOADED_INPUT_FILES`.
         with suppress(errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError):
-            await client.aio.files.delete(name=input_file)
+            await client.aio.files.delete(name=input_file, config={'http_options': http_options})
 
 
 def _error_of_job_without_results(model: GoogleModel, job: BatchJob) -> BatchJobError | None:
@@ -299,16 +311,28 @@ async def batch_cancel(model: GoogleModel, batch: Batch) -> Batch:
     check_allow_model_requests()
     _validate_batch_group(model, batch.group, collecting=True)
     client = _batch_client(model)
-    await client.aio.batches.cancel(name=batch.id)
-    job = await client.aio.batches.get(name=batch.id)
+    http_options = _http_options(client)
+    await client.aio.batches.cancel(name=batch.id, config={'http_options': http_options})
+    job = await client.aio.batches.get(name=batch.id, config={'http_options': http_options})
     return _to_batch(model, job, batch.group, batch.request_count, batch.provider_details)
 
 
 def batch_decode(model: GoogleModel, result: BatchResult, request: BatchRequest) -> ModelResponse:
     if result.status == 'succeeded':
         assert result.body is not None
+        body = json.loads(result.body)
+        # The batch output file names enum values as the proto does (`SERVICE_TIER_STANDARD`), while the REST response
+        # uses the lowercase ones (`standard`) that google-genai's `ServiceTier` parses: since 3.8.0 it would warn.
+        # https://github.com/pydantic/pydantic-ai/issues/16858
+        if (
+            is_str_dict(body)
+            and is_str_dict(usage := body.get('usageMetadata'))
+            and isinstance(tier := usage.get('serviceTier'), str)
+            and tier.startswith('SERVICE_TIER_')
+        ):
+            usage['serviceTier'] = tier.removeprefix('SERVICE_TIER_').lower()
         response = GenerateContentResponse._from_response(  # pyright: ignore[reportPrivateUsage]
-            response=_GenerateContentResponse_from_mldev(json.loads(result.body)), kwargs={}
+            response=_GenerateContentResponse_from_mldev(body), kwargs={}
         )
         _, model_request_parameters = prepare_decode(model, request)
         model_response = model._process_response(response, model_request_parameters, request.messages)  # pyright: ignore[reportPrivateUsage]
@@ -399,6 +423,12 @@ def _validate_batch_group(model: GoogleModel, group: str, *, collecting: bool = 
         raise UserError(
             'The Gemini client or model does not match the batch request group. Use the configuration that encoded the requests.'
         )
+
+
+def _http_options(client: Client) -> HttpOptionsDict | None:
+    """Per-request HTTP options: the API version a client the caller built is sent on, if it needs one."""
+    api_version = caller_api_version(client)
+    return None if api_version is None else HttpOptionsDict(api_version=api_version)
 
 
 def _batch_client(model: GoogleModel) -> Client:

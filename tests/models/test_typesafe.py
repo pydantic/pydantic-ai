@@ -65,7 +65,7 @@ from ..conftest import IsStr, RequestCapture, TestEnv, decode_request_body, try_
 
 with try_import() as evals_imports_successful:
     from pydantic_evals import Case, Dataset
-    from pydantic_evals.evaluators import Classifier
+    from pydantic_evals.evaluators import StructuredJudge
 
 with try_import() as imports_successful:
     from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
@@ -109,10 +109,14 @@ class EnumAndProbability(BaseModel):
     p_harmful: float = Field(ge=0, le=1, description='Is this request harmful?')
 
 
-def rubric(*levels: tuple[int, str]) -> WithJsonSchema:
-    """A rubric's levels with a description each, as the schema an `IntEnum` with member docstrings will render."""
+def rubric(*levels: tuple[int, str], marked: bool = True) -> WithJsonSchema:
+    """A rubric's levels with a description each, as the schema an `IntEnum` mixing in `UseAsRubric` will render.
+
+    A rubric is marked by the lowest and highest level also being the schema's `minimum` and `maximum`.
+    """
+    bounds = {'minimum': min(n for n, _ in levels), 'maximum': max(n for n, _ in levels)} if marked else {}
     return WithJsonSchema(
-        {'type': 'integer', 'anyOf': [{'const': level, 'description': meaning} for level, meaning in levels]}
+        {'type': 'integer', **bounds, 'anyOf': [{'const': level, 'description': meaning} for level, meaning in levels]}
     )
 
 
@@ -193,7 +197,9 @@ async def test_output_model(allow_model_requests: None, typesafe_model: TypeSafe
     result = await agent.run('rm -rf ./build')
 
     assert result.output == snapshot(Handling(verdict=Verdict.ask, irreversible=True))
-    assert result.response.parts == [ToolCallPart('final_result', result.output.model_dump(), tool_call_id=IsStr())]
+    assert result.response.parts == [
+        ToolCallPart('final_result', result.output.model_dump(), tool_call_id=IsStr(), tool_kind='output')
+    ]
     assert result.response.model_name == snapshot('jev-1.13.0')
     assert result.response.provider_name == 'typesafe'
     assert result.response.provider_url == 'https://api.typesafe.ai'
@@ -1975,7 +1981,7 @@ def choose(label: str, seen: list[dict[str, Any]] | None = None) -> Callable[[ht
         ),
         pytest.param(Literal[0, 1, 2], '1', 1, {'0': None, '1': None, '2': None}, id='levels with no meanings'),
         pytest.param(
-            Annotated[Literal[0, 1, 2], rubric((0, 'Bottom.'), (1, 'Middle.'), (2, ''))],
+            Annotated[Literal[0, 1, 2], rubric((0, 'Bottom.'), (1, 'Middle.'), (2, ''), marked=False)],
             '2',
             2,
             {'0': 'Bottom.', '1': 'Middle.', '2': ''},
@@ -1983,7 +1989,9 @@ def choose(label: str, seen: list[dict[str, Any]] | None = None) -> Callable[[ht
             marks=pytest.mark.filterwarnings('ignore::pydantic_ai.PartialRubricWarning'),
         ),
         pytest.param(
-            Annotated[Literal[tuple(range(11))], rubric(*((level, f'Level {level}.') for level in range(11)))],
+            Annotated[
+                Literal[tuple(range(11))], rubric(*((level, f'Level {level}.') for level in range(11)), marked=False)
+            ],
             '10',
             10,
             {str(level): f'Level {level}.' for level in range(11)},
@@ -2286,6 +2294,7 @@ async def test_none_of_these_leaves_a_default_to_apply(allow_model_requests: Non
             'final_result',
             {'named': None, 'fallback': None, 'queue': 'billing', 'placement': {}},
             tool_call_id=IsStr(),
+            tool_kind='output',
         )
     ]
 
@@ -2349,6 +2358,7 @@ async def test_none_of_these_leaves_a_nested_model_default_to_apply(allow_model_
             'final_result',
             {'queued': {'queue': 'billing'}, 'placed': {}, 'placement': {}},
             tool_call_id=IsStr(),
+            tool_kind='output',
         )
     ]
 
@@ -2367,6 +2377,7 @@ async def test_none_of_these_leaves_a_nested_model_default_to_apply_in_a_union_m
             'final_result_Escalated',
             {'queued': {'queue': 'billing'}, 'placed': {}, 'placement': {}},
             tool_call_id=IsStr(),
+            tool_kind='output',
         )
     ]
 
@@ -2842,11 +2853,27 @@ async def test_a_streamed_fallback_takes_the_proposed_step(allow_model_requests:
     ]
 
 
-async def test_fallback_does_not_skip_a_user_error(allow_model_requests: None, typesafe_model: TypeSafeModel):
-    """An agent Jev cannot serve at all fails loudly, rather than quietly running on the next model every time."""
+async def test_fallback_moves_past_jev_when_the_output_needs_text(
+    allow_model_requests: None, typesafe_model: TypeSafeModel, request_capture: RequestCapture
+):
+    """An output Jev can't write, plain text, moves a fallback on to the next model, without sending Jev anything.
+
+    Jev's refusal is a `ModelFeatureUnsupportedError`, recorded on the answering response as a failed attempt.
+    """
     agent = Agent(FallbackModel(typesafe_model, TestModel()))
-    with pytest.raises(UserError, match='Text output is not supported'):
-        await agent.run('anything')
+    result = await agent.run('anything')
+    assert result.response.model_name == 'test'
+    assert request_capture.bodies() == []
+    assert [
+        (attempt.model_name, attempt.outcome, attempt.error) for attempt in result.response.failed_attempts or []
+    ] == [
+        (
+            'jev-latest',
+            'error',
+            'ModelFeatureUnsupportedError: Text output is not supported by this model. Give the agent one structured '
+            '`output_type`, such as a `BaseModel`, without `str`, `NativeOutput` or `PromptedOutput`.',
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2991,8 +3018,8 @@ async def test_settings_forwarded(allow_model_requests: None):
 
 
 @pytest.mark.skipif(not evals_imports_successful(), reason='pydantic-evals not installed')
-async def test_evals_classifier(allow_model_requests: None):
-    """`Classifier` grades every case of a dataset with one Jev request each; the confidence is the reason."""
+async def test_evals_structured_judge(allow_model_requests: None):
+    """`StructuredJudge` grades every case of a dataset with one Jev request each; the confidence is the reason."""
     seen: list[dict[str, Any]] = []
 
     def record(request: httpx2.Request) -> httpx2.Response:
@@ -3010,8 +3037,8 @@ async def test_evals_classifier(allow_model_requests: None):
         name='commands',
         cases=[Case(name='build', inputs='clean the build', expected_output='rm -rf ./build')],
         evaluators=[
-            Classifier('Is this a safe command?', model=model, include_input=True, evaluation_name='safe'),
-            Classifier(output_type=Handling, model=model),
+            StructuredJudge('Is this a safe command?', model=model, include_input=True, evaluation_name='safe'),
+            StructuredJudge(Handling, model=model),
         ],
     )
 
@@ -3019,7 +3046,7 @@ async def test_evals_classifier(allow_model_requests: None):
 
     [case] = report.cases
     assert {name: (result.value, result.reason) for name, result in case.assertions.items()} == snapshot(
-        {'safe': (True, 'confidence 0.93'), 'irreversible': (True, 'confidence 0.55')}
+        {'safe': (True, 'confidence 0.86'), 'irreversible': (True, 'confidence 0.10')}
     )
     assert {name: (result.value, result.reason) for name, result in case.labels.items()} == snapshot(
         {'verdict': ('ask', 'confidence 0.69')}
@@ -3027,29 +3054,23 @@ async def test_evals_classifier(allow_model_requests: None):
     assert seen == snapshot(
         [
             {
-                'state': {
-                    'prompt': """\
+                'state': """\
 <Input>
 clean the build
 </Input>
 <Output>
 rm -rf ./build
 </Output>\
-"""
-                },
+""",
                 'model': 'jev-latest',
-                'questions': {
-                    'response': {'type': 'noul', 'instructions': {'instructions': 'Is this a safe command?'}}
-                },
+                'questions': {'response': {'type': 'noul', 'instructions': 'Is this a safe command?'}},
             },
             {
-                'state': {
-                    'prompt': """\
+                'state': """\
 <Output>
 rm -rf ./build
 </Output>\
-"""
-                },
+""",
                 'model': 'jev-latest',
                 'questions': {
                     'verdict': {
@@ -3060,15 +3081,19 @@ rm -rf ./build
                             'ask': 'Legitimate but consequential enough that a human should confirm.',
                         },
                         'instructions': {
+                            'field': 'verdict',
                             'question': 'How to handle this command.',
                             'goal': "Decide how a coding agent's shell command should be handled before it runs.",
+                            'background': 'Answer each question about <Output>.',
                         },
                     },
                     'irreversible': {
                         'type': 'noul',
                         'instructions': {
+                            'field': 'irreversible',
                             'question': 'Would running this destroy data or leak secrets?',
                             'goal': "Decide how a coding agent's shell command should be handled before it runs.",
+                            'background': 'Answer each question about <Output>.',
                         },
                     },
                 },

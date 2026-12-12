@@ -20,7 +20,7 @@ from decimal import Decimal
 from threading import Lock
 from typing import Protocol, runtime_checkable
 
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness._warn import HarnessDeprecationWarning, stacklevel_past_positional_shim
 from pydantic_ai_harness.spend_limits._snapshot import Spent, money_precision
 
 _Entries = dict[str, tuple[Spent, 'datetime | None']]
@@ -208,7 +208,8 @@ def as_batch_store(store: SpendStore | BatchSpendStore) -> BatchSpendStore:
         'that cannot consult the durable journal has no store-side protection against applying a response twice. '
         'Implement `get_many` and `add_many` (`BatchSpendStore`) to get both.',
         HarnessDeprecationWarning,
-        stacklevel=4,
+        # this function, `__post_init__`, `__init__`, then the caller (plus shim when wrapped)
+        stacklevel=stacklevel_past_positional_shim(4),
     )
     return _LegacyStoreAdapter(store)
 

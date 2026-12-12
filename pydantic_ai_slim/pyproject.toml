@@ -61,8 +61,9 @@ dependencies = [
     "anyio>=4.7.0",
     "griffelib>=2.0",
     "httpx2>=2.7",
-    # `httpx2` verifies TLS with `truststore` by default; 0.10.5 locks `SSLContext.wrap_bio`, which anyio runs in
-    # worker threads, so concurrent first requests no longer configure the shared context at once and crash (#12530).
+    # `httpx2` verifies TLS with `truststore` on macOS and Windows, and on Linux before 2.15.1 or when passed a
+    # `truststore` context; 0.10.5 locks `SSLContext.wrap_bio`, which anyio runs in worker threads, so concurrent
+    # first requests no longer configure the shared context at once and crash (#12530).
     "truststore>=0.10.5; sys_platform != 'emscripten'",
     "pydantic>=2.12",
     "pydantic-graph=={{ version }}",
@@ -70,7 +71,8 @@ dependencies = [
     "typing-inspection>=0.4.0",
     # `genai-prices>=0.2.3` has Anthropic's fast mode price variants, which `provider_details['speed'] == 'fast'` selects.
     # `genai-prices>=0.2.4` prices Gemini 4 Hydrogen and Carbon, so their runs report a cost.
-    "genai-prices>=0.2.4",
+    # `genai-prices>=0.3.0` prices `gemini-2.5-pro` at the Gemini 3.8 Flash rates Google bills it at from 2026-12-01.
+    "genai-prices>=0.3.0",
 ]
 
 [tool.hatch.metadata.hooks.uv-dynamic-versioning.optional-dependencies]
@@ -89,10 +91,8 @@ cohere = ["cohere>=5.20.6,<8; platform_system != 'Emscripten'"]
 # Below that, `GoogleModel` would still need 2.30.0, the first release that continues a `generateContent` long
 # decode past the per-request output cap (`automatic_continuation`) and reports the first request's prompt size
 # (`initial_prompt_token_count`).
-# `<3` until we migrate: 3.0.0 moves the Gemini API default from `v1beta` to `v1`, which `GoogleProvider` does not
-# pin, and its `types.py` has an invalid `\/` escape whose `SyntaxWarning` fails any import under `-W error`.
-# https://github.com/googleapis/python-genai/releases/tag/v3.0.0
-google = ["google-genai>=2.34.0,<3"]
+# 2.x stays allowed because `google-adk` and `google-cloud-aiplatform` still require `google-genai<3`.
+google = ["google-genai>=2.34.0,<4"]
 # `anthropic>=1` is built on `httpx2` and drops legacy HTTPX entirely; it also removes
 # `temperature`/`top_p`/`top_k` from `messages.create()`, which the model sends via `extra_body`.
 anthropic = ["anthropic>=1.15.0,<3"]
@@ -192,6 +192,10 @@ dbos = ["dbos>=3.4.0"]
 # keyword FastAPI 0.155 rejects (PrefectHQ/prefect#23476); earlier ones fail to import their server on
 # a current FastAPI.
 prefect = ["prefect>=3.9.0"]
+# Hatchet
+# 2.0.0 is the first stable release with the 2.0 API, and the 2.0 line allows protobuf 7, which other extras need.
+# `<3` as the backend builds on the 2.0 durable task and stream APIs, which a new major may change.
+hatchet = ["hatchet-sdk>=2.0.0,<3"]
 # Spec (YAML agent specs)
 spec = ["pyyaml>=6.0.2", "pydantic-handlebars>=0.1.0"]
 # JSON Schema validation for `StructuredDict(validate=True)`

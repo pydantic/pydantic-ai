@@ -6,11 +6,14 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, ClassVar, Literal, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import CodeExecutionTool
-from pydantic_ai.profiles import merge_profile
+from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer, merge_profile
 from pydantic_ai.profiles.amazon import amazon_model_profile
 from pydantic_ai.profiles.anthropic import AnthropicModelProfile, anthropic_model_profile
 from pydantic_ai.profiles.cohere import cohere_model_profile
@@ -438,6 +441,10 @@ def bedrock_anthropic_model_profile(model_name: str) -> ModelProfile | None:
 def bedrock_amazon_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for an Amazon model used via Bedrock."""
     profile = _strip_builtin_tools(amazon_model_profile(model_name))
+    if model_name == 'ergo-1.0':
+        # Ergo accepts numeric and array bounds in native output schemas on Converse.
+        return merge_profile(profile, ModelProfile(supports_json_schema_output=True))
+
     if 'nova' in model_name:
         # Bedrock-specific overrides apply on top of the upstream Amazon profile.
         # Nova is intentionally left at the default `bedrock_supported_media_kinds_in_tool_returns`
@@ -469,10 +476,15 @@ def bedrock_deepseek_model_profile(model_name: str) -> ModelProfile | None:
         return merge_profile(profile, BedrockModelProfile(bedrock_send_back_thinking_parts=True))
     if model_name == 'v3.2':
         # Bedrock's id doesn't match the native DeepSeek names, and V3.2 only reasons with `reasoning_effort='high'`.
+        # It also sends an object argument whose schema is a `$ref` as a JSON string, which fails validation, so tool
+        # schemas go inline (https://github.com/pydantic/pydantic-ai/issues/12273).
         return merge_profile(
             profile,
             BedrockModelProfile(
-                supports_thinking=True, bedrock_thinking_variant='deepseek', bedrock_supports_stop_sequences=False
+                supports_thinking=True,
+                bedrock_thinking_variant='deepseek',
+                bedrock_supports_stop_sequences=False,
+                json_schema_transformer=InlineDefsJsonSchemaTransformer,
             ),
         )
     return profile  # pragma: no cover
@@ -716,6 +728,8 @@ _BEDROCK_OPENAI_30_MINUTE_CACHE_MODELS = frozenset(
         'gpt-6-astra',
         'gpt-6.1-sol',
         'gpt-6.1-terra',
+        'gpt-6.2-sol',
+        'gpt-6.2-astra',
     }
 )
 
@@ -727,6 +741,8 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-astra.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-sol.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html
+    # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html
+    # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-sol.html
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html
     if model_name in {
@@ -738,18 +754,34 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
         'gpt-6-astra',
         'gpt-6.1-sol',
         'gpt-6.1-terra',
+        'gpt-6.2-sol',
+        'gpt-6.2-astra',
     }:
         # Converse rejects `temperature`, `top_p` and `top_k` for these. Reasoning effort takes the Responses API
         # shape, `{'reasoning': {'effort': ...}}`: Converse rejects the flat `reasoning_effort` that gpt-oss takes as an
-        # unknown parameter. Which models can turn reasoning off follows the OpenAI profile (GPT-6 Astra and GPT-6.1
-        # Sol reject `effort='none'` here too, verified with live requests).
-        return BedrockModelProfile(
+        # unknown parameter. Which models can turn reasoning off follows the OpenAI profile (GPT-6 Astra, GPT-6.1 Sol
+        # and GPT-6.2 Sol/Astra reject `effort='none'` here too, verified with live requests). Converse has no
+        # mid-conversation system role, so the `<system>` blocks follow the OpenAI profile too: sealed on GPT-6.1 Sol.
+        openai_profile = openai_model_profile(model_name)
+        profile = BedrockModelProfile(
+            # All ten accept a forced `toolChoice`, but in live runs forcing made GPT-5.6 Terra (at low and high
+            # reasoning effort) and GPT-6 Luna (at low effort) answer wrong more often, and GPT-5.6 Luna take extra
+            # requests to finish runs with both function tools and an output tool, so those three don't force tool
+            # use. See https://github.com/pydantic/pydantic-ai/issues/15360.
+            bedrock_supports_tool_choice=model_name not in {'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-luna'},
             bedrock_disallows_sampling_settings=True,
             bedrock_supports_stop_sequences=False,
             bedrock_thinking_variant='openai_responses',
             supports_thinking=True,
-            thinking_always_enabled=openai_model_profile(model_name).get('thinking_always_enabled', False),
+            thinking_always_enabled=openai_profile.get('thinking_always_enabled', False),
+            # Their model cards say Converse rejects `document` blocks and an `image` inside a `toolResult` for these,
+            # so a tool's image goes in the following user content and a tool's document becomes a note.
+            bedrock_supported_media_kinds_in_tool_returns=frozenset(),
+            supports_document_input=False,
         )
+        if openai_profile.get('needs_sealed_system_blocks', False):
+            profile['needs_sealed_system_blocks'] = True
+        return profile
     # Keep other proprietary GPT models gated until their Converse support is confirmed.
     if not model_name.startswith('gpt-oss'):
         return BedrockModelProfile(bedrock_supported_on_converse=False)
@@ -822,11 +854,13 @@ class BedrockProvider(Provider[BaseClient]):
             'deepseek': lambda model_name: _strip_builtin_tools(bedrock_deepseek_model_profile(model_name)),
             'openai': lambda model_name: merge_profile(
                 bedrock_openai_model_profile(model_name),
-                # Bedrock documents a 30-minute minimum TTL for these: GPT-6.1 Terra's is stated on its model card,
-                # which the prompt-caching page defers to for TTL, and the others' in the page's table. Other OpenAI
-                # models get automatic caching with no documented retention.
+                # Bedrock documents a 30-minute minimum TTL for these: GPT-6.1 Terra's, GPT-6.2 Sol's and GPT-6.2
+                # Astra's are stated on their model cards, which the prompt-caching page defers to for TTL, and the
+                # others' in the page's table. Other OpenAI models get automatic caching with no documented retention.
                 # https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html
                 # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html
+                # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html
+                # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html
                 ModelProfile(default_cache_retention=timedelta(minutes=30))
                 if model_name in _BEDROCK_OPENAI_30_MINUTE_CACHE_MODELS
                 else None,
@@ -869,7 +903,7 @@ class BedrockProvider(Provider[BaseClient]):
     def __init__(
         self,
         *,
-        api_key: str,
+        api_key: str | SecretStr,
         base_url: str | None = None,
         region_name: str | None = None,
         profile_name: str | None = None,
@@ -882,8 +916,8 @@ class BedrockProvider(Provider[BaseClient]):
         self,
         *,
         aws_access_key_id: str | None = None,
-        aws_secret_access_key: str | None = None,
-        aws_session_token: str | None = None,
+        aws_secret_access_key: str | SecretStr | None = None,
+        aws_session_token: str | SecretStr | None = None,
         base_url: str | None = None,
         region_name: str | None = None,
         profile_name: str | None = None,
@@ -896,12 +930,12 @@ class BedrockProvider(Provider[BaseClient]):
         *,
         bedrock_client: BaseClient | None = None,
         aws_access_key_id: str | None = None,
-        aws_secret_access_key: str | None = None,
-        aws_session_token: str | None = None,
+        aws_secret_access_key: str | SecretStr | None = None,
+        aws_session_token: str | SecretStr | None = None,
         base_url: str | None = None,
         region_name: str | None = None,
         profile_name: str | None = None,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         aws_read_timeout: float | None = None,
         aws_connect_timeout: float | None = None,
     ) -> None:
@@ -919,6 +953,9 @@ class BedrockProvider(Provider[BaseClient]):
             aws_read_timeout: The read timeout for Bedrock client.
             aws_connect_timeout: The connect timeout for Bedrock client.
         """
+        aws_secret_access_key = secret_value(aws_secret_access_key)
+        aws_session_token = secret_value(aws_session_token)
+        api_key = secret_value(api_key)
         if bedrock_client is not None:
             self._client = bedrock_client
         else:

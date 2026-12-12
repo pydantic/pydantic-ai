@@ -33,11 +33,16 @@ Set the light model's effort from the PR's complexity.
 ## Merge bar
 
 [Who merges](#who-merges) says who merges a PR that meets this bar.
+Read the bar from main's copy of this skill, not your branch's: main's workflows enforce main's bar.
+Run `git fetch upstream main || git fetch origin main`, then `git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/SKILL.md`.
+A body edit re-runs the PR gates, so make every title, body and label edit before you report the PR mergeable.
+While https://github.com/pydantic/pydantic-ai/issues/13322 is open, resolving the last review thread does not re-run `PR Review Gates`.
+Make a real PR body edit to re-run it.
 
 | Size label | Needs |
 |---|---|
-| S | CI green, `PR Review Checks` passed, `Gate: review findings dispositioned` passed, and a clean douwebot approval. An obviously trivial S PR needs CI green, `PR Review Checks` passed and `Gate: review findings dispositioned` passed only. |
-| M, L, XL | CI green, `PR Review Checks` passed, `Gate: review findings dispositioned` passed, and a clean douwebot approval. |
+| S | CI green, `Gate: review findings dispositioned` passed, and a clean douwebot approval. An obviously trivial S PR needs CI green and `Gate: review findings dispositioned` passed only. |
+| M, L, XL | CI green, `Gate: review findings dispositioned` passed, and a clean douwebot approval. |
 
 Judge an S PR trivial only for string fixes or a clearly positive one-file docs update.
 State that judgment in the PR body.
@@ -51,24 +56,24 @@ After addressing comments, obtain a clean approval on the resulting head.
 Resolve every review thread.
 
 Douwebot posts as `github-actions[bot]` through the trusted [PR Bots publisher](../../../.github/workflows/bots.yml).
-Verify its successful run and `<!-- douwebot:review run=<id> head=<sha> engine=<claude|opencode|opencode-zai> -->` receipt.
-Legacy receipts omit `engine` or carry `engine=opencode-deepinfra`.
-`CI Review` can use the same bot account but carries a separate gh-aw receipt; it cannot satisfy this bar.
+Verify its successful run and `<!-- douwebot:review run=<id> head=<sha> engine=<claude|opencode|opencode-refuseless> -->` receipt.
+Legacy receipts omit `engine` or carry `engine=opencode-zai` or `engine=opencode-deepinfra`.
+Retired gh-aw review workflows (`CI Review`, `UI security review`) used the same bot account with separate gh-aw receipts; they cannot satisfy this bar.
 Associate inline comments with the `head=` in their parent review's receipt, or with the comment's `original_commit_id` when the parent has none, because GitHub can move both a review's and a comment's `commit_id` after a push.
 A clean, maintainer-authorized `douwebot:review-agent-config` approval satisfies the same requirement for protected paths.
 A human approval does not substitute for douwebot.
 
 `PR Review Gates` enforces the douwebot approval on M/L/XL against the recomputed size and exactly one matching label.
 On size S the douwebot approval remains a manual judgment. `Gate: review findings dispositioned` applies at every size.
-Review enforcement skips merge groups after admission.
+Review enforcement skips merge groups after admission, except `Gate: .github changes by a maintainer`, which judges each pull request the group carries.
 On M, L and XL, the `Gate: clean douwebot approval` status reads `failure` until the head has a clean douwebot approval.
 Its description `Requires a marked, successful douwebot approval on the current head.` means douwebot has not approved this head.
 If douwebot already reviewed the head, triage its findings in step 4; otherwise trigger douwebot as step 3 of the loop says. Do not debug that failure as a CI failure.
 
-`PR Review Checks` passed means its commit status reads `success` on the current head.
+`PR Review Checks` is not part of the merge bar: the `main` ruleset, which is the source of truth for required checks, does not require it.
+Its findings still count. Triage each one in step 4, and each inline one needs its reply for `Gate: review findings dispositioned`.
 [`.github/workflows/AGENTS.md`](../../../.github/workflows/AGENTS.md#pr-review-checks-reviews-every-same-repository-pull-request-head) and [`publish_pr_review_checks.py`](../../../.github/scripts/publish_pr_review_checks.py) define the workflow and its verdict.
-A maintainer can pass a head despite its findings by applying `pr-review-checks:accepted`. That label covers only the current head; a push removes it.
-The label passes only the `PR Review Checks` status: each finding still needs its reply for `Gate: review findings dispositioned`.
+A maintainer can turn its status green despite its findings by applying `pr-review-checks:accepted`. That label covers only the current head; a push removes it.
 Never apply `pr-review-checks:accepted` yourself.
 `PR Review Checks` posts as `github-actions[bot]` with its own `<!-- pr-review-checks run=… head=… -->` receipt. Its comments are not douwebot comments.
 
@@ -85,11 +90,16 @@ Enqueue it after the final metadata check.
 **A re-enqueue.** Re-enqueue a PR the merge queue removed when all of these hold:
 
 - A maintainer enqueued it, or you enqueued it as a flake fix.
-- The removal's `reason` is `failed_checks`.
+- The removal's `reason` is `failed_checks`, or one of these with its condition:
+  - `branch_protection_failure`: every check on the merge group succeeded, and no commit landed on `main` since the removal.
+  - `checks_timed_out`: the merge group's test jobs never started, the newest `CI` run on `main` that ran the test jobs succeeded, and no queued run has waited more than 10 minutes: `gh api --paginate 'repos/pydantic/pydantic-ai/actions/runs?status=queued&per_page=100' --jq '.workflow_runs[].created_at'` prints no `created_at` older than 10 minutes.
 - No maintainer asked to hold the PR since that enqueue.
 - Since that enqueue, the PR changed only by merging `main` without conflicts, or by commits that meet the [Flake fixes](#flake-fixes) conditions other than the size label. Outside the flake-fixed test module and its cassettes and snapshots, `git diff main...<enqueued-head>` equals `git diff main...HEAD`, with `main` freshly fetched. If you cannot establish the head at enqueue, hand the PR to a maintainer.
 - You pushed every commit since that enqueue.
 - Its current head meets the merge bar again.
+
+Re-enqueue after a `branch_protection_failure` or `checks_timed_out` removal once, pinned to the current head: `gh pr merge <number> --auto --match-head-commit <head-sha>`.
+When the merge queue removes the PR again with the same reason, stop and hand the PR to a maintainer with both removals and the merge group's checks.
 
 In every other case, hand the PR to a maintainer.
 For a removed PR, comment that it is ready to re-enqueue once its current head meets the merge bar again.
@@ -97,7 +107,9 @@ For a removed PR, comment that it is ready to re-enqueue once its current head m
 ### Merge-queue removals
 
 A merge-queue removal posts no comment and leaves the PR open. Detect it as a new `removed_from_merge_queue` event in `gh api --paginate repos/pydantic/pydantic-ai/issues/<number>/timeline` while the PR is still open; a merge logs the same event.
+Read the removal's `reason` from the PR's GraphQL `timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT])`. The REST timeline event omits it.
 Diagnose the failed jobs of the PR's newest `merge_group` run (`head_branch` `gh-readonly-queue/main/pr-<number>-<sha>`) as step 2 of "After you push — the loop" requires.
+A merge group cancels its run once a job fails or times out, so most of its cancelled jobs neither passed nor failed. The `cancel-after-<job>` job that ran names the cause; a timed-out job also ends `cancelled`, and its log says it exceeded the maximum execution time.
 After diagnosing, post a PR comment that names each failed job and its cause, with evidence: your fix commit, a known flake, or a failure already on `main`.
 [Who merges](#who-merges) says whether you re-enqueue it.
 
@@ -152,6 +164,13 @@ Follow the title and template rules in the root `AGENTS.md`.
 Put every closing issue reference at the start of the body, immediately after any required
 attribution line. These references are the first non-attribution content; use one `Closes #<issue>`
 line per issue the PR will close. Put related but non-closing issues in the explanation instead.
+
+A delta that states or implies a security rule gets a human's eye before it ships: list each such
+sentence in the body under a `Security claims` heading, and ask the author to confirm them. A
+non-interactive run has nobody to ask, so it lists them under that heading and says in its handback
+that they are unconfirmed, rather than skipping the list or stalling on a question. This holds for
+every PR, the prose-only documentation path included, which is where such sentences are usually
+written. The heading and its list do not count toward the body limit below.
 
 Keep visible body content within 40 lines. Exclude template lines and collapsed `<details>`
 contents from the count. For a feature or behavior change, use this order:
@@ -230,7 +249,7 @@ Choose the `area:` and `provider:` topic labels this way:
   Choose the subsystem whose code changes, not the API a reporter called.
   A Harness capability built on a core concept takes that concept's area.
   An engine label (`area:temporal`, `area:dbos`, `area:prefect`, `area:absurd` or `area:pgtask`) also takes `area:durable-exec`, which does not count toward the two.
-  A change labelled `pkg:evals`, `pkg:graph`, `pkg:clai2` or `pkg:clai` takes no `area:` label: its package label is its segment. The exception is `area:clai2-web-ui`, for a `pkg:clai2` change to its web UI.
+  A change labelled `pkg:evals`, `pkg:graph`, `pkg:pax` or `pkg:clai` takes no `area:` label: its package label is its segment. The exception is `area:clai2-web-ui`, for a `pkg:pax` change to its web UI.
   `clai web` and `Agent.to_web()` live in `pydantic_ai_slim/pydantic_ai/` (`_cli/web.py`, `ui/_web/`), so a change to them is `pkg:core` and takes `area:web-chat-ui`.
 - Apply zero to two `provider:` labels, only when the behavior depends on a vendor endpoint. Leave them off when the change reproduces with `TestModel`.
 - Label a provider adapter's request or response mapping `area:models`. Label any other adapter change with the area of the feature it implements, such as `area:thinking` or `area:streaming`.
@@ -243,7 +262,7 @@ Remove topic labels only when the final scope no longer supports those labels.
 Preserve size, priority, review, and automation labels. Do not create or rename labels unless the user requests that change or approves a cluster name under [PR clusters](#pr-clusters).
 Apply label additions and removals in a batch with the title/body update. Verify the resulting metadata.
 
-Apply exactly one package label: `pkg:core`, `pkg:harness`, `pkg:clai2`, `pkg:evals`, `pkg:graph` or `pkg:clai`.
+Apply exactly one package label: `pkg:core`, `pkg:harness`, `pkg:pax`, `pkg:evals`, `pkg:graph` or `pkg:clai`.
 Use the catalog descriptions to choose. Tests and docs count toward the package they cover.
 Use `pkg:core` for repository infrastructure. For changes spanning packages, choose the package whose users the change serves.
 
@@ -527,33 +546,48 @@ if the head changes, capture the new SHA and restart the loop.
    Otherwise, if the issue's claim belongs to another branch or a maintainer, cite the issue as the flake's evidence and leave the fix to them.
    In every other case, ask the person driving you whether to start a separate worktree and task to fix it.
    Recommend yes.
+   On a same-repository PR against `v1` that lacks `ci:slow`, add `ci:slow`, then close and reopen the PR to start a new `CI` run.
+   `v1`'s `ci.yml` sends same-repository test jobs to Depot runners, which lose contact before the first step; `ci:slow` sends them to GitHub's runners.
+   Adding a label starts no `CI` run, and a rerun keeps the labels of the run it repeats.
 3. **Meet the merge bar on the captured SHA.**
-   - **`PR Review Checks`:** required for every PR. It starts on every push without a label, so watch it while CI runs.
+   Check it with [`pr-readiness`](pr-readiness), always `main`'s copy, never the one in the PR's checkout, which a
+   contributor could change: `(git fetch -q upstream main || git fetch -q origin main) && git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 -I - <pr>`.
+   Run `ack` the same way.
+   It reads the PR once (every list paginated) and prints one line: `READY`, `NOT READY` with what blocks, or `STALE`.
+   It names each blocker it finds; its docstring is the one list of what it checks. On a `size: S` PR a missing
+   douwebot review is only a note, since only you can judge it obviously trivial. A bot's standing request for
+   changes (`bot_changes`) clears once you have handled every finding and dismissed it with
+   [`dismiss-addressed-bot-review`](dismiss-addressed-bot-review) (step 4).
+   It lists every review body and top-level comment with content, APPROVED reviews included, until you
+   acknowledge each one after handling it: `pr-readiness ack <pr> <id>...`. Acknowledgements are local, not GitHub replies,
+   and are bound to the body read: an edited body is listed again.
+   `--json` prints the full result, `--full` adds the bodies, and `--cache DIR` reads a poller's saved `--json`
+   output, checks that the head has not moved, and reads GitHub afresh before it reports READY. Exit codes: 0 READY, 1 NOT READY, 2 STALE or unknown,
+   3 queued, merged or closed. Run it when something changes, not in a loop: never poll with `gh pr checks --watch`.
+   `READY` covers what can be computed; reading the diff yourself is still yours.
+   - **`PR Review Checks`:** not required, but its findings are. It starts on every push without a label, so watch it while CI runs.
      Its verdict is a commit status on the PR head, not a check run: the `CI` run and
      `commits/<sha>/check-runs` both miss it. Read it with
      `gh api repos/pydantic/pydantic-ai/commits/<sha>/status --jq '.statuses[] | select(.context == "PR Review Checks")'`.
-     No status yet, or `pending`, means the review has not finished; wait for `success` or `failure`.
+     No status yet, or `pending`, means the review has not finished. Any findings it posts later still need
+     answers, but don't hold the merge for it: it can be down for days.
      When the status reads "Awaiting maintainer", the author lacks write access.
      Ask a maintainer to apply `trusted:ci-run`; the label also covers later pushes and starts the PR Bots labels.
      It does nothing on a PR whose author has write access.
      A fork PR gets no `PR Review Checks` status: recreate it as a same-repository PR.
      A Dependabot push gets none either: a maintainer removes and reapplies `trusted:ci-run`.
-     A `failure` leaves the gate unsatisfied until a later head passes or a maintainer applies `pr-review-checks:accepted`.
-     A `failure` whose description names `Incomplete`, `No result` or a rerun, and not `Blocking findings`, has no finding to triage. Rerun that `PR Review Checks` run once, then escalate.
+     A `failure` blocks nothing by itself: what blocks is a finding you have not answered.
+     A `failure` whose description names `Incomplete`, `No result` or a rerun, and not `Blocking findings`, has no finding to triage. Rerun that `PR Review Checks` run once; if it fails the same way, report it as
+     reviewer infrastructure and don't hold the merge for it.
      A rerun keeps the original run's `pr-review-checks.yml`, including the secrets its steps receive, but checks out its scripts from current `main`. When a fix to that workflow file has merged since, push a new head instead.
      When the run posted findings, its `target_url` links that review. Triage the findings in step 4.
    - **`Gate: review findings dispositioned`:** required for every PR. Read it like `PR Review Checks`: it is a commit status on the PR head.
      It reads `failure` until every inline thread a review bot started has a reply that counts. Step 4 posts those replies.
      Its `target_url` links the `PR Review Gates` run, whose summary lists each unanswered thread and why each reply does not count.
-   - **`CI Review`:** do not wait for it unless explicitly requested. On same-repository PRs, it runs
-     when a user with write access approves the current head, when someone adds the `final-review`
-     label, or on dispatch
-     ([`.github/workflows/pydantic-ai-pr-review.md`](../../../.github/workflows/pydantic-ai-pr-review.md)
-     is the source of truth). Do not add that label or dispatch the workflow unless the person
-     driving you asks. When `CI Review` posts on your PR, triage its findings in step 4 like any
-     other review.
    - **Douwebot:** required for every same-repository PR, except an obviously trivial S PR.
-     A fork PR gets no douwebot review: recreate it as a same-repository PR. First apply the
+     A fork PR gets no douwebot review: recreate it as a same-repository PR.
+     Apply either douwebot label, or ask a maintainer to, only after the `CI` workflow has succeeded on the captured SHA (step 2).
+     A head that fails CI gets another push, which leaves douwebot's review of that head stale. First apply the
      agent-config guard from `.github/workflows/bots.yml` to the captured base-to-head diff. If the
      PR changes an `AGENTS.md` or `CLAUDE.md` at any depth, `CLAUDE.local.md`, `.mcp.json`,
      `.claude/`, `.agents/`, or `agent_docs/`, check whether the PR author has write or admin access.
@@ -580,7 +614,7 @@ if the head changes, capture the new SHA and restart the loop.
    Address every `PR Review Checks` finding the same way, `medium` findings included.
    Its findings sit inline, keyed `<!-- pr-review-checks finding=… -->`, or in its review body when GitHub rejected inline comments.
    An inline finding that an earlier run posted is not posted again, but it still counts toward the status. Find it in the earlier `PR Review Checks` threads.
-   After you refute a `critical` or `high` finding, the status still fails. Ask a maintainer to apply `pr-review-checks:accepted` to the current head.
+   After you refute a `critical` or `high` finding, the status still fails. Say so in the PR; it does not block the merge.
    For each comment:
    - **Valid** → fix it, run targeted verification, commit, apply the pre-push gate and its scope/exemptions, and
      push. Then reply with what changed. On an inline finding from a review bot, open the reply, after any required
@@ -607,6 +641,7 @@ if the head changes, capture the new SHA and restart the loop.
      Dismissal is not approval and never satisfies a required fresh review.
    - A human `REQUEST_CHANGES` remains blocking until that human re-reviews or a maintainer
      dismisses it. Do not dismiss a human request.
+     After you fix what it asks, request that person's review of the current head.
    - Minimize issue-level review dumps when handled. Never silently ignore feedback or close it
      without a reply.
 
@@ -671,8 +706,6 @@ if the head changes, capture the new SHA and restart the loop.
 Skip this choice for prose-only documentation, mechanical text/data refreshes defined above, and [flake fixes](#flake-fixes).
 
 The required reviews are not on this menu. Step 3 applies the merge bar to them.
-`CI Review` starts on a write-access approval of the head, a `final-review` label,
-or a dispatch. Green CI alone never starts `CI Review`.
 
 What this section chooses is a second opinion on top of the required reviews, and the choice belongs to the
 person whose PR it is, not to you.
@@ -721,7 +754,10 @@ maintainers run them, not something this repo can show you.
   - `Approve.`: a clean pass. Pydanty adds `pydanty:reviewed` and posts no review.
   - `No verdict:`, or `Not approved:` naming review checks that did not finish: the PR has not
     passed. Pydanty posts no review and removes `pydanty:reviewed`. Re-apply the label that started
-    the run once. If the re-run also ends with no verdict, stop and hand the PR back with both runs.
+    the run once. If the re-run also ends with no verdict, report both runs, and ask the author to
+    choose the second opinion again from the surface table above without the `pydanty:*` rows.
+    Recommend `local`.
+    Do not wait for a pydanty fix.
   - `Review analysis did not produce an accepted result.` or `Review publication withheld:`: the run
     failed or was withheld, and posts no review. Stop and hand the PR back with the run.
   - `This review attempt failed:`: pydanty retried the run on its own and kept `pydanty:is-working`

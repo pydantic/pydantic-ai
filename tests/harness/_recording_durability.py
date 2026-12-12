@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Literal
+from dataclasses import replace
+from typing import Literal, TypeAlias
 
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
@@ -11,6 +13,7 @@ from pydantic_ai.durable_exec import (
     CallableOperationBackend,
     DurabilityEngineSpec,
     DurableOperationId,
+    DurableRunContext,
     JournalOperationNamer,
     OperationConfigRole,
 )
@@ -108,8 +111,9 @@ class RecordingDurability(BaseDurabilityCapability[object]):
         journal: Mapping[str, object] | None = None,
         failure: type[Exception] = RuntimeError,
         models: Mapping[str, Model] | None = None,
+        name: str | None = None,
     ) -> None:
-        super().__init__(models=models)
+        super().__init__(models=models, name=name)
         self.calls: list[tuple[str, tuple[object, ...]]] = []
         self.results: list[tuple[str, object]] = []
         """Each completed operation's result, as an engine would journal it."""
@@ -134,3 +138,46 @@ class RecordingDurability(BaseDurabilityCapability[object]):
             self.journal,
             self.failure,
         )
+
+
+class FunctionToolsetRejectingDurability(RecordingDurability):
+    """Rejects executing function toolsets added per-run, as Temporal and Prefect do."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, unsupported_runtime_toolset_kinds=frozenset({'function'}))
+
+
+_SerializedRunContext: TypeAlias = dict[str, object]
+
+
+class SerializedContextDurability(RecordingDurability):
+    """Rebuilds `RunContext` through `DurableRunContext`, as Temporal and Hatchet do."""
+
+    def _durable_run_context(self, ctx: RunContext[object]) -> RunContext[object]:
+        serialized = JSON_CODEC.load(
+            _SerializedRunContext, JSON_CODEC.dump(_SerializedRunContext, DurableRunContext.serialize_run_context(ctx))
+        )
+        return DurableRunContext.restore(serialized, deps=ctx.deps, agent=ctx.agent, engine_spec=self.engine_spec)
+
+
+class TokenDrawingDurability(SerializedContextDurability):
+    """Draws a replay-stable workspace create token, as Temporal, DBOS and Prefect do.
+
+    The token is journaled for one execution: every run of the agent replays it, the way a retried or
+    recovered workflow does. `new_execution()` starts another one, such as another workflow given the same
+    `run_id`, which draws its own. The journal is shared with the copy the agent binds.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tokens: list[str] = []
+        """The tokens drawn, one per execution."""
+        self._journal: dict[str, str] = {}
+
+    def new_execution(self) -> None:
+        self._journal.clear()
+
+    async def _replay_stable_token(self, ctx: RunContext[object]) -> str | None:
+        if 'token' not in self._journal:
+            self._journal['token'] = uuid.uuid4().hex
+            self.tokens.append(self._journal['token'])
+        return self._journal['token']

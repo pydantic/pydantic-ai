@@ -3,7 +3,7 @@
 The built-in `mcp` plugin: `/mcp` manages MCP servers the way Code Puppy's `/mcp` does.
 
 Servers live in `mcp.json` in the Pax config folder, written by the `/mcp install` and `/mcp edit` form.
-A repository's `.clai/mcp_servers.json` and Claude Code-style `.mcp.json` load after `/mcp trust accept`. Servers given as plugin
+A repository's `.pax/mcp_servers.json` (with `.clai/mcp_servers.json` fallback) and Claude Code-style `.mcp.json` load after `/mcp trust accept`. Servers given as plugin
 settings (`/plugins add mcp pydantic_ai_pax.mcp JSON`) still load, read-only.
 """
 
@@ -31,7 +31,6 @@ from pydantic_ai_pax.mcp.settings import (
 from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PROJECT_MCP_FILE, PROJECT_MCP_FILES, MCPStore, UserFile
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionEnd
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.mcp.client import SignIn, http_client
@@ -84,16 +83,22 @@ DEFER_LOADING_FEATURE = 'mcp-defer-loading'
 """The feature saved plugin-settings servers need when they use `defer_loading` or `description`."""
 
 
+def _requires(settings: MCPSettings) -> dict[str, list[str]]:
+    """Tag servers saved with the on-demand keys: a build without them drops the servers instead of failing.
+
+    `host.save_settings` writes both keys for every server, so it leaves only an empty `servers` untagged.
+    """
+    if any({'defer_loading', 'description'} & server.model_fields_set for server in settings.servers.values()):
+        return {'servers': [DEFER_LOADING_FEATURE]}
+    return {}
+
+
 class MCPPlugin(Plugin[MCPSettings]):
     """Offer enabled servers to every run; nothing connects until a run, a load, or `/mcp start`."""
 
     @classmethod
     def from_host(cls, host: PluginHost[None]) -> Self:
-        # Tags servers saved with the on-demand keys: a build without them drops the servers instead of failing.
-        settings = host.settings(MCPSettings)
-        if any({'defer_loading', 'description'} & server.model_fields_set for server in settings.servers.values()):
-            settings = host.settings(MCPSettings, requires={'servers': [DEFER_LOADING_FEATURE]})
-        return cls(host, settings)
+        return cls(host, host.settings(MCPSettings, requires=_requires))
 
     def __init__(self, host: PluginHost[None], settings: MCPSettings, *, store: MCPStore | None = None) -> None:
         """`store` defaults to the user's `mcp.json`, with the session's project files; tests pass their own."""
@@ -103,7 +108,7 @@ class MCPPlugin(Plugin[MCPSettings]):
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (
             Toolset(DynamicToolset(self.servers.toolset, per_run_step=False)),
-            WorkspacelessCapability[None](self.servers.capability),
+            self.servers.capability,
         )
 
     def get_commands(self) -> Sequence[Command]:

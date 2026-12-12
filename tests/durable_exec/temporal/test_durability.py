@@ -30,6 +30,7 @@ import anyio
 import httpx2
 import pytest
 from pydantic import TypeAdapter
+from typing_extensions import TypedDict
 
 from pydantic_ai import (
     Agent,
@@ -39,6 +40,8 @@ from pydantic_ai import (
     CodeExecutionTool,
     DocumentUrl,
     ExternalToolset,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
     FunctionToolset,
     ImageGenerationTool,
     ImageGenerator,
@@ -102,7 +105,13 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
 from pydantic_ai.capabilities.combined import CombinedCapability
-from pydantic_ai.durable_exec._operation import ToolsetCallToolId
+from pydantic_ai.durable_exec._operation import (
+    EventStreamHandlerParams,
+    ToolsetCallToolId,
+    event_stream_handler_params,
+    handled_events,
+)
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
     ContentFilterError,
     FallbackExceptionGroup,
@@ -133,7 +142,7 @@ from pydantic_ai.images import (
     ImageGenerationSettings,
     TestImageGenerationModel,
 )
-from pydantic_ai.messages import ModelRequestAttempt, UploadedFile
+from pydantic_ai.messages import CapabilityLoadDeltaPart, ModelRequestAttempt, UploadedFile
 from pydantic_ai.models import (
     Model,
     ModelRequestContext,
@@ -150,8 +159,9 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.output import OutputSpec
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings
+from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings, WebRTCSession
 from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection, RealtimeInput, ResponseDone
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
@@ -162,6 +172,7 @@ from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceBackend, WorkspaceRef, WrapperWorkspace
 from pydantic_graph import GraphBuilder, StepContext
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import FALLBACK_REWINDS, TOOLS_CHANGE_MID_RUN
 
 from ..._inline_snapshot import snapshot
@@ -169,6 +180,7 @@ from ...batch_utils import FAST_BATCH_SETTINGS, FAST_POLLING, FailingBatchTestMo
 from ...continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ...realtime_connections import InferredConnection
 from ...schema_too_complex_utils import CompilingModel
+from ..durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
 from ..override_rebind_cases import REBIND_CASES, RebindCase
 from ..span_utils import drop_fastmcp_client_spans
 
@@ -178,6 +190,7 @@ try:
     from temporalio.api.enums.v1 import EventType
     from temporalio.client import Client, WorkflowFailureError, WorkflowHistory
     from temporalio.common import RetryPolicy
+    from temporalio.contrib.pydantic import pydantic_data_converter
     from temporalio.exceptions import ActivityError, ApplicationError, RetryState
     from temporalio.worker import (
         Interceptor,
@@ -189,7 +202,13 @@ try:
         WorkflowInterceptorClassInput,
         WorkflowOutboundInterceptor,
     )
-    from temporalio.workflow import ActivityConfig, ActivityHandle, ChildWorkflowConfig, NondeterminismError
+    from temporalio.workflow import (
+        ActivityCancellationType,
+        ActivityConfig,
+        ActivityHandle,
+        ChildWorkflowConfig,
+        NondeterminismError,
+    )
 
     import pydantic_ai.durable_exec.temporal._toolset as temporal_toolset
     from pydantic_ai.durable_exec._base import MODEL_RESPONSE_STREAM_EVENT_TYPES
@@ -207,7 +226,17 @@ try:
         temporalize_function_toolset,
     )
     from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
+    from pydantic_ai.durable_exec.temporal._spec import TEMPORAL_ENGINE_SPEC
     from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
+    from pydantic_ai.durable_exec.temporal._transports import _EventStreamHandlerTransport
+
+    from .main_recorded_wrapped_hook import (
+        MAIN_RECORDED_WRAPPED_HOOK_HISTORY,
+        MAIN_RECORDED_WRAPPED_HOOK_WORKFLOW_ID,
+        HouseStyleReminder,
+        MainRecordedWrappedHookWorkflow,
+        main_recorded_wrapped_hook_agent,
+    )
 
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
@@ -253,6 +282,7 @@ with workflow.unsafe.imports_passed_through():
     # https://github.com/temporalio/sdk-python/blob/3244f8bffebee05e0e7efefb1240a75039903dda/tests/test_client.py#L112C1-L113C1
 
     from ..._inline_snapshot import snapshot
+    from ...clock_utils import LONG_TIMEOUT, Clock
 
     # Loads `vcr`, which Temporal doesn't like without passing through the import
     from ...conftest import IsDatetime, IsInt, IsList, IsSameStr, IsStr
@@ -267,6 +297,8 @@ with workflow.unsafe.imports_passed_through():
         preamble_text_before_output_tool,
         run_and_stream,
     )
+    from ..queued_output import output_outcomes, queued_output_agent, streamed_output, streamed_queued_output_agent
+    from ..streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
 
     # `_shared` loads the same sandbox-sensitive modules, so import it passed-through as well.
     from ._shared import (
@@ -311,9 +343,9 @@ with workflow.unsafe.imports_passed_through():
 # at module import time (e.g. module-level construction of `TemporalAgent`).
 warnings.filterwarnings('ignore', message='`TemporalAgent` is deprecated', category=PydanticAIDeprecationWarning)
 
+# No `xdist_group`: see `temporal_env` in `conftest.py`.
 pytestmark = [
     pytest.mark.vcr,
-    pytest.mark.xdist_group(name='temporal-durability'),
     pytest.mark.filterwarnings(
         'ignore:`TemporalAgent` is deprecated:pydantic_ai._warnings.PydanticAIDeprecationWarning'
     ),
@@ -338,6 +370,102 @@ class RunSyncDurableAgentWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
         return simple_durable_agent.run_sync(prompt).output
+
+
+_bounded_tool_active = 0
+_bounded_tool_peak = 0
+_bounded_tool_active_by_workflow: dict[str, int] = {}
+_bounded_tool_peak_by_workflow: dict[str, int] = {}
+_BOUNDED_TOOL_WORKFLOWS = 4
+_BOUNDED_TOOL_CONCURRENCY = 2
+_bounded_tool_all_running = anyio.Event()
+
+
+def _bounded_tool_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('bounded_work', {'value': value}) for value in range(6)])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def bounded_work(value: int) -> int:
+    global _bounded_tool_active, _bounded_tool_peak
+    workflow_id = activity.info().workflow_id
+    assert workflow_id is not None
+    _bounded_tool_active += 1
+    _bounded_tool_peak = max(_bounded_tool_peak, _bounded_tool_active)
+    active = _bounded_tool_active_by_workflow.get(workflow_id, 0) + 1
+    _bounded_tool_active_by_workflow[workflow_id] = active
+    _bounded_tool_peak_by_workflow[workflow_id] = max(_bounded_tool_peak_by_workflow.get(workflow_id, 0), active)
+    if _bounded_tool_active == _BOUNDED_TOOL_WORKFLOWS * _BOUNDED_TOOL_CONCURRENCY:
+        _bounded_tool_all_running.set()
+    # Hold every activity of the first wave until each workflow has filled its bound, so the overlap the test
+    # asserts never depends on how quickly the worker starts the activities.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await _bounded_tool_all_running.wait()
+    _bounded_tool_active -= 1
+    _bounded_tool_active_by_workflow[workflow_id] -= 1
+    return value
+
+
+bounded_tool_agent = Agent(
+    FunctionModel(_bounded_tool_model),
+    name='bounded_tool_agent',
+    tools=[bounded_work],
+    max_tool_concurrency=_BOUNDED_TOOL_CONCURRENCY,
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class BoundedToolDurableAgentWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await bounded_tool_agent.run('run bounded tools')).output
+
+
+async def test_max_tool_concurrency_temporal_replay(client: Client) -> None:
+    """Each workflow gets an independent agent-level bound and replays deterministically."""
+    global _bounded_tool_active, _bounded_tool_peak, _bounded_tool_all_running
+    _bounded_tool_all_running = anyio.Event()
+    _bounded_tool_active = 0
+    _bounded_tool_peak = 0
+    _bounded_tool_active_by_workflow.clear()
+    _bounded_tool_peak_by_workflow.clear()
+    workflow_ids = [
+        f'{BoundedToolDurableAgentWorkflow.__name__}-{uuid.uuid4()}' for _ in range(_BOUNDED_TOOL_WORKFLOWS)
+    ]
+
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[BoundedToolDurableAgentWorkflow],
+        plugins=[AgentPlugin(bounded_tool_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        outputs = await asyncio.gather(
+            *[
+                client.execute_workflow(
+                    BoundedToolDurableAgentWorkflow.run,
+                    id=workflow_id,
+                    task_queue=TASK_QUEUE,
+                )
+                for workflow_id in workflow_ids
+            ]
+        )
+        histories = await asyncio.gather(
+            *[client.get_workflow_handle(workflow_id).fetch_history() for workflow_id in workflow_ids]
+        )
+
+    assert outputs == ['done'] * _BOUNDED_TOOL_WORKFLOWS
+    assert _bounded_tool_peak_by_workflow == {workflow_id: _BOUNDED_TOOL_CONCURRENCY for workflow_id in workflow_ids}
+    assert _bounded_tool_peak > 2
+    replayer = Replayer(
+        workflows=[BoundedToolDurableAgentWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    )
+    for history in histories:
+        await replayer.replay_workflow(history)
 
 
 async def _submit_output_tool(ctx: RunContext[None]) -> str:
@@ -379,6 +507,15 @@ class SubmitOutputInWorkflowWorkflow:
         return (await submit_output_in_workflow_agent.run(prompt)).output
 
 
+def test_durability_engine_spec_declares_how_workflow_code_runs():
+    """Workflow code replays and runs on a loop other threads can't wake.
+
+    Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+    """
+    spec = TemporalDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, False)
+
+
 async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: Client):
     """`submit_output()` can't reach the run from a tool's activity, but works from a tool opted out of one."""
     async with Worker(
@@ -407,6 +544,272 @@ async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: C
     assert isinstance(activity_error.cause, ApplicationError)
     assert activity_error.cause.type == 'UserError'
     assert 'in the same process as the run itself' in activity_error.cause.message
+
+
+class _Borrowed(Capability[None]):
+    pass
+
+
+def _borrow(ctx: RunContext[None]) -> str:
+    try:
+        ctx.attributed_to(_Borrowed(id='borrowed'))
+    except UserError as exc:
+        return str(exc)
+    return 'attributed'
+
+
+def _attributing_agent(name: str, *, capability_tool: bool) -> Agent[None, str]:
+    owner = Capability[None](id='owner')
+    if capability_tool:
+        owner.tool(_borrow)
+    return Agent(
+        TestModel(call_tools=['_borrow']),
+        name=name,
+        deps_type=type(None),
+        toolsets=[] if capability_tool else [FunctionToolset([_borrow], id='application')],
+        capabilities=[owner, TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    )
+
+
+capability_tool_attributing_agent = _attributing_agent('durability_capability_tool_attributing', capability_tool=True)
+application_tool_attributing_agent = _attributing_agent(
+    'durability_application_tool_attributing', capability_tool=False
+)
+
+
+@workflow.defn
+class CapabilityToolAttributingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await capability_tool_attributing_agent.run(prompt)).output
+
+
+@workflow.defn
+class ApplicationToolAttributingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await application_tool_attributing_agent.run(prompt)).output
+
+
+async def test_durability_attributed_to_in_a_tool_activity(client: Client):
+    """A tool's activity answers `attributed_to` as the run would: refused for a capability's tool, allowed otherwise.
+
+    The tool manager doesn't cross into the activity, so the tool's capability crosses with its run context.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[CapabilityToolAttributingWorkflow, ApplicationToolAttributingWorkflow],
+        plugins=[AgentPlugin(capability_tool_attributing_agent), AgentPlugin(application_tool_attributing_agent)],
+    ):
+        refused = await client.execute_workflow(
+            CapabilityToolAttributingWorkflow.run,
+            args=['Borrow'],
+            id=CapabilityToolAttributingWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+        allowed = await client.execute_workflow(
+            ApplicationToolAttributingWorkflow.run,
+            args=['Borrow'],
+            id=ApplicationToolAttributingWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    in_process = await capability_tool_attributing_agent.run('Borrow')
+    assert 'This context already belongs to capability' in refused
+    assert refused == in_process.output
+    assert allowed == snapshot('{"_borrow":"attributed"}')
+
+
+async def _user_id_tool(ctx: RunContext[object]) -> str:
+    return f'user: {ctx.user_id}'
+
+
+def _call_user_id_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    last = messages[-1]
+    if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+        [tool_return] = [part for part in last.parts if isinstance(part, ToolReturnPart)]
+        return ModelResponse(parts=[TextPart(str(tool_return.content))])
+    return ModelResponse(parts=[ToolCallPart('_user_id_tool', {})])
+
+
+user_id_toolset = FunctionToolset[object](id='user_id_tools')
+user_id_toolset.add_function(_user_id_tool)
+user_id_durable_agent = Agent(
+    FunctionModel(_call_user_id_tool),
+    name='durability_user_id',
+    toolsets=[user_id_toolset],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UserIdWorkflow:
+    @workflow.run
+    async def run(self, user_id: str | None) -> str:
+        return (await user_id_durable_agent.run('Who am I?', user_id=user_id)).output
+
+
+async def test_durability_carries_user_id_into_activities(client: Client):
+    """`ctx.user_id` reaches a tool running in an activity, which has none of the workflow's run state."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdWorkflow],
+        plugins=[AgentPlugin(user_id_durable_agent)],
+    ):
+        for user_id, expected in [('u-42', 'user: u-42'), (None, 'user: None')]:
+            output = await client.execute_workflow(
+                UserIdWorkflow.run,
+                args=[user_id],
+                id=f'{UserIdWorkflow.__name__}-{user_id}',
+                task_queue=TASK_QUEUE,
+            )
+            assert output == expected
+
+
+user_id_inner_agent = Agent(
+    FunctionModel(_call_user_id_tool), name='durability_user_id_inner', toolsets=[user_id_toolset]
+)
+
+
+async def _delegate_tool(ctx: RunContext[object]) -> str:
+    return (await user_id_inner_agent.run('Who am I?')).output
+
+
+def _call_delegate_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    last = messages[-1]
+    if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+        [tool_return] = [part for part in last.parts if isinstance(part, ToolReturnPart)]
+        return ModelResponse(parts=[TextPart(str(tool_return.content))])
+    return ModelResponse(parts=[ToolCallPart('_delegate_tool', {})])
+
+
+delegate_toolset = FunctionToolset[object](id='user_id_delegate_tools')
+delegate_toolset.add_function(_delegate_tool)
+user_id_delegating_agent = Agent(
+    FunctionModel(_call_delegate_tool),
+    name='durability_user_id_delegating',
+    toolsets=[delegate_toolset],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UserIdDelegatingWorkflow:
+    @workflow.run
+    async def run(self, user_id: str) -> str:
+        return (await user_id_delegating_agent.run('Delegate', user_id=user_id)).output
+
+
+async def test_durability_activity_tool_runs_inherit_user_id(client: Client):
+    """An agent a tool runs inside an activity inherits the run's `user_id` from the serialized context."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdDelegatingWorkflow],
+        plugins=[AgentPlugin(user_id_delegating_agent)],
+    ):
+        output = await client.execute_workflow(
+            UserIdDelegatingWorkflow.run,
+            args=['u-42'],
+            id=UserIdDelegatingWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    assert output == 'user: u-42'
+
+
+model_request_user_ids: list[str | None] = []
+
+
+_user_id_recorder: Agent[object, str] = Agent(TestModel(), name='durability_user_id_recorder')
+
+
+@_user_id_recorder.instructions
+def _record_recorder_user_id(ctx: RunContext[object]) -> str:
+    model_request_user_ids.append(ctx.user_id)
+    return ''
+
+
+async def _record_model_request_user_id(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # A run started inside the model request activity inherits the user the activity bound.
+    await _user_id_recorder.run('inside the model request')
+    return ModelResponse(parts=[TextPart('ok')])
+
+
+user_id_model_agent = Agent(
+    FunctionModel(_record_model_request_user_id),
+    name='durability_user_id_model',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UserIdModelWorkflow:
+    @workflow.run
+    async def run(self, user_id: str) -> str:
+        return (await user_id_model_agent.run('Hi', user_id=user_id)).output
+
+
+async def test_durability_model_request_activity_sees_user_id(client: Client):
+    """A model request in an activity, outside the run's own context, gets the run's `user_id` from the serialized context."""
+    model_request_user_ids.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdModelWorkflow],
+        plugins=[AgentPlugin(user_id_model_agent)],
+    ):
+        await client.execute_workflow(
+            UserIdModelWorkflow.run, args=['u-42'], id=UserIdModelWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+    assert model_request_user_ids == ['u-42']
+
+
+async def _record_streamed_request_user_id(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    # A run started inside the streamed model request activity inherits the user the activity bound.
+    await _user_id_recorder.run('inside the streamed model request')
+    yield 'ok'
+
+
+async def _record_stream_handler_user_id(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _event in stream:
+        pass
+    await _user_id_recorder.run('inside the event stream handler')
+
+
+user_id_streamed_model_agent = Agent(
+    FunctionModel(stream_function=_record_streamed_request_user_id),
+    name='durability_user_id_streamed_model',
+    capabilities=[
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_record_stream_handler_user_id)
+    ],
+)
+
+
+@workflow.defn
+class UserIdStreamedModelWorkflow:
+    @workflow.run
+    async def run(self, user_id: str) -> str:
+        return (await user_id_streamed_model_agent.run('Hi', user_id=user_id)).output
+
+
+async def test_durability_streamed_model_request_activity_sees_user_id(client: Client):
+    """The streamed model request activity, which also runs the event stream handler, gets the run's `user_id` too."""
+    model_request_user_ids.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserIdStreamedModelWorkflow],
+        plugins=[AgentPlugin(user_id_streamed_model_agent)],
+    ):
+        await client.execute_workflow(
+            UserIdStreamedModelWorkflow.run,
+            args=['u-42'],
+            id=UserIdStreamedModelWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    # Once from the streaming model, once from the event stream handler.
+    assert model_request_user_ids == ['u-42', 'u-42']
 
 
 async def test_durability_run_sync_in_workflow_fails_the_workflow(client: Client):
@@ -546,6 +949,58 @@ async def test_durability_override_capabilities_in_workflow(client: Client):
     )
 
 
+# --- Capabilities that can't run durably ---
+
+
+def test_durability_refuses_a_durable_unsupported_capability_when_it_binds():
+    with pytest.raises(UserError) as exc_info:
+        Agent(
+            TestModel(),
+            name='durable_unsupported',
+            capabilities=[DurableUnsupportedCapability(id='live', defer_loading=True), TemporalDurability()],
+        )
+    assert str(exc_info.value) == durable_unsupported_message(TEMPORAL_ENGINE_SPEC)
+
+
+@workflow.defn
+class DurableUnsupportedRunWorkflow:
+    @workflow.run
+    async def run(self, case: str) -> str:
+        if case == 'override':
+            with simple_durable_agent.override(
+                capabilities=[*simple_durable_agent.root_capability.capabilities, DurableUnsupportedCapability()]
+            ):
+                result = await simple_durable_agent.run('Hello')
+        else:
+            result = await simple_durable_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
+        return result.output  # pragma: no cover
+
+
+@pytest.mark.parametrize('case', [*RUN_CAPABILITY_CASES, 'override'])
+async def test_durability_refuses_a_durable_unsupported_run_capability_in_workflow(client: Client, case: str):
+    """Refused once the run resolves it, before the per-run registration check, including a capability function or
+    a `DynamicCapability` (#15737)."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DurableUnsupportedRunWorkflow],
+        plugins=[AgentPlugin(simple_durable_agent)],
+    ):
+        with workflow_raises(UserError, durable_unsupported_message(TEMPORAL_ENGINE_SPEC)):
+            await client.execute_workflow(
+                DurableUnsupportedRunWorkflow.run,
+                args=[case],
+                id=f'{DurableUnsupportedRunWorkflow.__name__}_{case}',
+                task_queue=TASK_QUEUE,
+            )
+
+
+async def test_durability_takes_a_durable_unsupported_run_capability_outside_a_workflow():
+    """Outside a workflow the durability capability is transparent."""
+    result = await simple_durable_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+    assert result.output == 'Echo: Hello'
+
+
 # --- Durability with the `ModelFallback` capability ---
 
 
@@ -599,6 +1054,116 @@ async def test_durability_fallback_attempts_run_as_activities(client: Client):
     assert output == ('from fallback', 'fallback_target')
     # The failed attempt on the agent's model and the one on the fallback model.
     assert _scheduled_activity_count(history) == 2
+
+
+# --- Durability when a model's profile can't serve the request ---
+
+
+_feature_unsupported_calls: list[str] = []
+
+
+def _feature_unsupported_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+    _feature_unsupported_calls.append('incapable')
+    return ModelResponse(parts=[TextPart('unreachable')])
+
+
+def _feature_capable_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    params = info.model_request_parameters
+    if params.output_tools:
+        return ModelResponse(parts=[ToolCallPart(params.output_tools[0].name, {'label': 'city', 'answer': 'Paris'})])
+    return ModelResponse(parts=[TextPart('{"label": "city", "answer": "Paris"}')])
+
+
+def _feature_fallback_agent(
+    name: str, output_type: OutputSpec[Answer], incapable_profile: ModelProfile
+) -> Agent[None, Answer]:
+    return Agent(
+        FunctionModel(_feature_unsupported_fn, model_name='incapable', profile=incapable_profile),
+        name=name,
+        output_type=output_type,
+        capabilities=[
+            ModelFallback('capable'),
+            TemporalDurability(
+                # A retry policy that would retry, and no model errors listed as non-retryable: the error is still
+                # never retried, as it's also a `UserError`, which every retry policy lists.
+                activity_config=ActivityConfig(
+                    start_to_close_timeout=timedelta(seconds=60),
+                    retry_policy=RetryPolicy(maximum_attempts=3, initial_interval=timedelta(milliseconds=10)),
+                ),
+                non_retryable_model_errors=(),
+                models={
+                    'capable': FunctionModel(
+                        _feature_capable_fn,
+                        model_name='capable',
+                        profile=ModelProfile(supports_json_schema_output=True),
+                    )
+                },
+            ),
+        ],
+    )
+
+
+_feature_fallback_agents = {
+    # Refused only in the model request activity, by the concrete model's `prepare_request`.
+    'native_output': _feature_fallback_agent(
+        'durability_native_output_unsupported',
+        NativeOutput(Answer),
+        ModelProfile(supports_json_schema_output=False),
+    ),
+    # Refused first in the workflow, where the run resolves the inferred output mode with `TemporalModel.prepare_request`,
+    # and then in the activity, when the request is attempted.
+    'inferred_tool_output': _feature_fallback_agent(
+        'durability_inferred_tool_output_unsupported', Answer, ModelProfile(supports_tools=False)
+    ),
+}
+
+
+@workflow.defn
+class FeatureUnsupportedFallbackWorkflow:
+    @workflow.run
+    async def run(self, case: str) -> tuple[str, str | None, list[str | None]]:
+        result = await _feature_fallback_agents[case].run('Which city?')
+        return (
+            result.output.answer,
+            result.response.model_name,
+            [attempt.error for attempt in result.response.failed_attempts or []],
+        )
+
+
+@pytest.mark.parametrize('case', list(_feature_fallback_agents))
+async def test_durability_fallback_moves_past_a_model_that_cant_serve_the_request(client: Client, case: str):
+    """The `ModelFeatureUnsupportedError` the incapable model raises in its activity reaches the workflow as itself,
+    so `ModelFallback` moves on to the next model without the activity being retried or the model being called."""
+    _feature_unsupported_calls.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FeatureUnsupportedFallbackWorkflow],
+        plugins=[AgentPlugin(_feature_fallback_agents[case])],
+    ):
+        wf = await client.start_workflow(
+            FeatureUnsupportedFallbackWorkflow.run,
+            args=[case],
+            id=f'{FeatureUnsupportedFallbackWorkflow.__name__}-{case}',
+            task_queue=TASK_QUEUE,
+        )
+        output = await wf.result()
+        history = await wf.fetch_history()
+
+    message = (
+        'Native structured output is not supported by this model.'
+        if case == 'native_output'
+        else 'Tool output is not supported by this model.'
+    )
+    assert output == ('Paris', 'capable', [f'ModelFeatureUnsupportedError: {message}'])
+    # One attempt on the incapable model, which isn't retried, then the capable one.
+    assert _scheduled_activity_count(history) == 2
+    assert [
+        event.activity_task_started_event_attributes.attempt
+        for event in history.events
+        if event.HasField('activity_task_started_event_attributes')
+    ] == [1, 1]
+    assert _feature_unsupported_calls == []
 
 
 # --- Durability when the provider can't compile an inferred Native Output schema ---
@@ -1134,6 +1699,77 @@ async def test_durability_retry_owns_model_errors_over_the_activity_retry_policy
     assert _flaky_calls == ['flaky', 'flaky']
     assert _scheduled_activity_count(history) == 2
     assert len([e for e in history.events if e.HasField('timer_started_event_attributes')]) == 1
+
+
+_pass_calls: list[str] = []
+
+
+def _fails_first_pass_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _pass_calls.append('pass_primary')
+    if len(_pass_calls) == 1:
+        raise ModelUnavailableError(model_name='pass_primary', message='down')
+    return ModelResponse(parts=[TextPart('second pass')])
+
+
+def _always_failing_pass_target_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _pass_calls.append('pass_target')
+    raise ModelUnavailableError(model_name='pass_target', message='down')
+
+
+passes_durable_agent = Agent(
+    FunctionModel(_fails_first_pass_model_fn, model_name='pass_primary'),
+    name='durability_passes_agent',
+    capabilities=[
+        ModelFallback('pass_target', passes=2, initial_delay=0.01),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            models={'pass_target': FunctionModel(_always_failing_pass_target_fn, model_name='pass_target')},
+        ),
+    ],
+)
+
+
+@workflow.defn
+class PassesDurableAgentWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> tuple[str, list[tuple[str, str]]]:
+        result = await passes_durable_agent.run(prompt)
+        attempts = result.response.failed_attempts or []
+        return result.output, [(attempt.model_name, attempt.kind) for attempt in attempts]
+
+
+async def test_durability_fallback_passes_wait_on_a_durable_timer(client: Client):
+    """The wait before another pass through a `ModelFallback` chain is a workflow timer, which replays deterministically.
+
+    Each attempt in each pass is a model activity of its own.
+    """
+    _pass_calls.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PassesDurableAgentWorkflow],
+        plugins=[AgentPlugin(passes_durable_agent)],
+    ):
+        wf = await client.start_workflow(
+            PassesDurableAgentWorkflow.run,
+            args=['hello'],
+            id=PassesDurableAgentWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+        output = await wf.result()
+        history = await wf.fetch_history()
+    assert output == ('second pass', [('pass_primary', 'fallback'), ('pass_target', 'fallback')])
+    assert _pass_calls == ['pass_primary', 'pass_target', 'pass_primary']
+    assert _scheduled_activity_count(history) == 3
+    assert len([e for e in history.events if e.HasField('timer_started_event_attributes')]) == 1
+
+    # Replaying the history makes the same activities and timer in the same order, without calling the models again.
+    await Replayer(
+        workflows=[PassesDurableAgentWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        plugins=[PydanticAIPlugin(), AgentPlugin(passes_durable_agent)],
+    ).replay_workflow(history)
+    assert _pass_calls == ['pass_primary', 'pass_target', 'pass_primary']
 
 
 def test_durability_warns_that_retry_on_model_errors_ignores_non_retryable_model_errors():
@@ -1797,6 +2433,68 @@ async def test_durability_model_error_retry_after_delays_next_attempt(
     assert _retry_after_attempts[1] - _retry_after_attempts[0] < 10
 
 
+_fallback_retry_after_attempts: list[float] = []
+
+
+def _fallback_rate_limited_fn(retry_after: float) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if retry_after == 0.05:
+            _fallback_retry_after_attempts.append(time.monotonic())
+        raise ModelHTTPError.for_category(
+            ModelRateLimitError, status_code=429, model_name='test-model', retry_after=retry_after
+        )
+
+    return model_fn
+
+
+# Both models are rate-limited; the retry policy's own backoff would wait 30 seconds before the second attempt.
+fallback_retry_after_agent = Agent(
+    FallbackModel(FunctionModel(_fallback_rate_limited_fn(0.2)), FunctionModel(_fallback_rate_limited_fn(0.05))),
+    name='durability_fallback_retry_after',
+    capabilities=[
+        TemporalDurability(
+            activity_config=ActivityConfig(
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(seconds=30)),
+            )
+        )
+    ],
+)
+
+
+@workflow.defn
+class FallbackRetryAfterWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        try:
+            return (await fallback_retry_after_agent.run('hi')).output
+        except Exception as error:
+            cause: BaseException | None = error
+            while cause is not None and not isinstance(cause, ApplicationError):
+                cause = cause.__cause__
+            assert isinstance(cause, ApplicationError)
+            return f'{cause.type} {cause.next_retry_delay}'
+
+
+async def test_durability_fallback_group_waits_the_shortest_retry_after(client: Client):
+    """When every model in a `FallbackModel` chain asked for a wait, Temporal waits the shortest of them before
+    attempting the model request again, rather than the retry policy's backoff."""
+    _fallback_retry_after_attempts.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FallbackRetryAfterWorkflow],
+        plugins=[AgentPlugin(fallback_retry_after_agent)],
+    ):
+        output = await client.execute_workflow(
+            FallbackRetryAfterWorkflow.run, id=FallbackRetryAfterWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+    assert output == 'FallbackExceptionGroup 0:00:00.050000'
+    assert len(_fallback_retry_after_attempts) == 2
+    # Well before the policy's 30-second backoff.
+    assert _fallback_retry_after_attempts[1] - _fallback_retry_after_attempts[0] < 10
+
+
 # --- Subclasses of the framework's non-retryable errors aren't retried either ---
 
 
@@ -2327,8 +3025,74 @@ async def test_durability_request_timeout_cancels_the_model_activity(client: Cli
 
     # The deadline replays from history, so a replayed run raises at the same point.
     await Replayer(
-        workflows=[RequestTimeoutWorkflow], workflow_runner=UnsandboxedWorkflowRunner(), plugins=[AgentPlugin(agent)]
+        workflows=[RequestTimeoutWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        plugins=[PydanticAIPlugin(), AgentPlugin(agent)],
     ).replay_workflow(history)
+
+
+async def _stream_then_hang_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'The partial reply'
+    await asyncio.Event().wait()
+    yield 'unreachable'  # pragma: no cover
+
+
+opted_in_run_timeout_agent = Agent(
+    FunctionModel(stream_function=_stream_then_hang_fn, model_name='hanging'),
+    name='durability_opted_in_run_timeout',
+    deps_type=type(None),
+    capabilities=[
+        ProcessEventStream(_drain_events),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            # Opted in to keeping a cancelled stream's partial. A short heartbeat timeout delivers the cancellation to
+            # the activity quickly.
+            model_activity_config=ActivityConfig(
+                cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+                heartbeat_timeout=timedelta(seconds=1),
+            ),
+        ),
+    ],
+)
+
+
+@workflow.defn
+class OptedInRunTimeoutWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        try:
+            # Long enough for the activity to stream its text before the deadline.
+            await opted_in_run_timeout_agent.run('hello', timeout=1)
+        except RunTimedOut as exc:
+            last = exc.all_messages()[-1]
+            assert isinstance(last, ModelResponse)
+            return f'RunTimedOut {last.state} {[part.content for part in last.parts if isinstance(part, TextPart)]}'
+        raise AssertionError('unreachable')  # pragma: no cover
+
+
+async def test_durability_opted_in_run_timeout_waits_for_the_model_activity(client: Client):
+    """A run's `timeout=` waits for its cancelled streamed model activity, as any cancellation does under an opted-in
+    `WAIT_CANCELLATION_COMPLETED`, and keeps what it streamed: the activity returns it for the cancellation, so it
+    completes, rather than being recorded as cancelled, before the workflow does."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[OptedInRunTimeoutWorkflow],
+        plugins=[AgentPlugin(opted_in_run_timeout_agent)],
+    ):
+        handle = await client.start_workflow(
+            OptedInRunTimeoutWorkflow.run,
+            id=f'{OptedInRunTimeoutWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        output = await handle.result()
+        history = await handle.fetch_history()
+
+    assert output == "RunTimedOut interrupted ['The partial reply']"
+    event_types = [event.WhichOneof('attributes') for event in history.events]
+    assert 'activity_task_canceled_event_attributes' not in event_types
+    completed = event_types.index('activity_task_completed_event_attributes')
+    assert completed < event_types.index('workflow_execution_completed_event_attributes')
 
 
 _pausing_model_fresh_starts = 0
@@ -2404,19 +3168,228 @@ async def test_durability_fallback_continuation_keeps_its_deadline_across_activi
     assert output == snapshot(['fallback answer', 'pauses: ModelRequestTimeout', 'pauses: ModelAPIError'])
 
 
+_fallback_group_attempts = 0
+
+
+def _unavailable_on_first_attempt_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    global _fallback_group_attempts
+    _fallback_group_attempts += 1
+    if _fallback_group_attempts == 1:
+        raise ModelHTTPError.for_category(ModelUnavailableError, status_code=503, model_name='primary')
+    return ModelResponse(parts=[TextPart('answer')])
+
+
+def _always_unavailable_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    raise ModelHTTPError.for_category(ModelUnavailableError, status_code=503, model_name='backup')
+
+
+def _unauthenticated_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    global _fallback_group_attempts
+    _fallback_group_attempts += 1
+    raise ModelHTTPError.for_category(ModelAuthenticationError, status_code=401, model_name='primary')
+
+
+def _unauthenticated_backup_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    raise ModelHTTPError.for_category(ModelAuthenticationError, status_code=401, model_name='backup')
+
+
+_RETRYING_ACTIVITY_CONFIG = ActivityConfig(
+    start_to_close_timeout=timedelta(seconds=60),
+    retry_policy=RetryPolicy(maximum_attempts=3, initial_interval=timedelta(milliseconds=10)),
+)
+
+retryable_fallback_group_agent = Agent(
+    FallbackModel(
+        FunctionModel(_unavailable_on_first_attempt_fn, model_name='primary'),
+        FunctionModel(_always_unavailable_fn, model_name='backup'),
+    ),
+    name='durability_retryable_fallback_group',
+    capabilities=[TemporalDurability(activity_config=_RETRYING_ACTIVITY_CONFIG)],
+)
+
+non_retryable_fallback_group_agent = Agent(
+    FallbackModel(
+        FunctionModel(_unauthenticated_fn, model_name='primary'),
+        FunctionModel(_unauthenticated_backup_fn, model_name='backup'),
+    ),
+    name='durability_non_retryable_fallback_group',
+    capabilities=[TemporalDurability(activity_config=_RETRYING_ACTIVITY_CONFIG)],
+)
+
+
+policy_named_fallback_group_agent = Agent(
+    FallbackModel(
+        FunctionModel(_unavailable_on_first_attempt_fn, model_name='primary'),
+        FunctionModel(_always_unavailable_fn, model_name='backup'),
+    ),
+    name='durability_policy_named_fallback_group',
+    capabilities=[
+        TemporalDurability(
+            activity_config=ActivityConfig(
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=RetryPolicy(
+                    maximum_attempts=3,
+                    initial_interval=timedelta(milliseconds=10),
+                    non_retryable_error_types=['ModelHTTPError'],
+                ),
+            )
+        )
+    ],
+)
+
+
+@workflow.defn
+class PolicyNamedFallbackGroupWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await policy_named_fallback_group_agent.run('hello')).output
+
+
+@workflow.defn
+class RetryableFallbackGroupWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await retryable_fallback_group_agent.run('hello')).output
+
+
+@workflow.defn
+class NonRetryableFallbackGroupWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await non_retryable_fallback_group_agent.run('hello')).output
+
+
+async def test_durability_retries_a_fallback_model_whose_models_were_unavailable(client: Client):
+    """When every model of a `FallbackModel` fails with an error a retry can fix, the model activity is retried.
+
+    A single unavailable model is retried by the activity's retry policy, so a chain of them is too.
+    """
+    global _fallback_group_attempts
+    _fallback_group_attempts = 0
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RetryableFallbackGroupWorkflow],
+        plugins=[AgentPlugin(retryable_fallback_group_agent)],
+    ):
+        output = await client.execute_workflow(
+            RetryableFallbackGroupWorkflow.run,
+            id=RetryableFallbackGroupWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    assert output == 'answer'
+    assert _fallback_group_attempts == 2
+
+
+async def test_durability_does_not_retry_a_fallback_model_whose_models_all_failed_for_good(client: Client):
+    """When every model of a `FallbackModel` fails with an error a retry can't fix, the activity isn't retried."""
+    global _fallback_group_attempts
+    _fallback_group_attempts = 0
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[NonRetryableFallbackGroupWorkflow],
+        plugins=[AgentPlugin(non_retryable_fallback_group_agent)],
+    ):
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await client.execute_workflow(
+                NonRetryableFallbackGroupWorkflow.run,
+                id=NonRetryableFallbackGroupWorkflow.__name__,
+                task_queue=TASK_QUEUE,
+            )
+    cause = _workflow_failure_cause(exc_info.value)
+    assert (cause.type, cause.non_retryable) == ('FallbackExceptionGroup', True)
+    assert _fallback_group_attempts == 1
+
+
+async def test_durability_does_not_retry_a_fallback_model_whose_errors_the_retry_policy_names(client: Client):
+    """A retry policy that names `ModelHTTPError` stops a chain of 503s on its first attempt, as it does one model."""
+    global _fallback_group_attempts
+    _fallback_group_attempts = 0
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PolicyNamedFallbackGroupWorkflow],
+        plugins=[AgentPlugin(policy_named_fallback_group_agent)],
+    ):
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await client.execute_workflow(
+                PolicyNamedFallbackGroupWorkflow.run,
+                id=PolicyNamedFallbackGroupWorkflow.__name__,
+                task_queue=TASK_QUEUE,
+            )
+    cause = _workflow_failure_cause(exc_info.value)
+    assert (cause.type, cause.non_retryable) == ('FallbackExceptionGroup', True)
+    assert _fallback_group_attempts == 1
+
+
+unsupported_setting_fallback_group_agent = Agent(
+    FallbackModel(
+        _IgnoresStopSequences(_fallback_target_fn, model_name='primary'),
+        _IgnoresStopSequences(_fallback_target_fn, model_name='backup'),
+        fallback_on=(UnsupportedSettingWarning,),
+    ),
+    name='durability_unsupported_setting_fallback_group',
+    model_settings={'stop_sequences': ['STOP']},
+    capabilities=[TemporalDurability(activity_config=_RETRYING_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UnsupportedSettingFallbackGroupWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await unsupported_setting_fallback_group_agent.run('hello')).output
+
+
+async def test_durability_does_not_retry_a_fallback_model_whose_models_all_ignore_a_setting(client: Client):
+    """A chain whose models all raised an `UnsupportedSettingWarning` for `fallback_on` fails on its first attempt.
+
+    Each model raises it before sending anything, so another attempt would raise it again.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UnsupportedSettingFallbackGroupWorkflow],
+        plugins=[AgentPlugin(unsupported_setting_fallback_group_agent)],
+    ):
+        wf = await client.start_workflow(
+            UnsupportedSettingFallbackGroupWorkflow.run,
+            id=UnsupportedSettingFallbackGroupWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await wf.result()
+        history = await wf.fetch_history()
+    cause = _workflow_failure_cause(exc_info.value)
+    assert (cause.type, cause.non_retryable) == ('FallbackExceptionGroup', True)
+    attempts = [
+        event.activity_task_started_event_attributes.attempt
+        for event in history.events
+        if event.HasField('activity_task_started_event_attributes')
+    ]
+    assert attempts == [1]
+
+
 # --- `ModelSettings['first_event_timeout']` runs in the model activity, which sees the stream's events ---
+
+
+# The activity runs on the test's event loop, so the stream functions move its clock past the deadline rather than wait.
+first_event_clock = Clock()
 
 
 async def _stalls_before_first_event_fn(
     messages: list[ModelMessage], info: AgentInfo
 ) -> AsyncIterator[str | DeltaToolCalls]:
     yield {}  # opens the stream without producing an event
+    first_event_clock.advance()
     await asyncio.sleep(3600)
 
 
 async def _pauses_after_first_event_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     yield 'partial '
-    await asyncio.sleep(0.1)
+    first_event_clock.advance(2 * LONG_TIMEOUT)
+    await anyio.lowlevel.checkpoint()  # a first-event deadline that survived the first event would cancel here
     yield 'answer'
 
 
@@ -2426,7 +3399,7 @@ def _first_event_timeout_agent(name: str, stream_function: StreamFunctionDef) ->
         name=name,
         deps_type=type(None),
         capabilities=[ProcessEventStream(_drain_events), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
-        model_settings={'first_event_timeout': 0.05},
+        model_settings={'first_event_timeout': LONG_TIMEOUT},
     )
 
 
@@ -2452,15 +3425,18 @@ class FirstEventTimeoutWorkflow:
 @pytest.mark.parametrize(
     ('agent', 'expected'),
     [
-        pytest.param(stalled_first_event_agent, 'ModelRequestTimeout first_event_timeout 0.05', id='stalled'),
+        pytest.param(
+            stalled_first_event_agent, f'ModelRequestTimeout first_event_timeout {LONG_TIMEOUT}', id='stalled'
+        ),
         pytest.param(paused_first_event_agent, 'partial answer', id='paused-after-first-event'),
     ],
 )
 async def test_durability_first_event_timeout_runs_in_the_model_activity(
-    client: Client, agent: Agent[None, str], expected: str
+    client: Client, monkeypatch: pytest.MonkeyPatch, agent: Agent[None, str], expected: str
 ):
     """The workflow only gets a streamed response once the activity has consumed it, so the activity enforces the
     deadline: a stream that stalls before its first event times out, and one that pauses after it doesn't."""
+    first_event_clock.install(monkeypatch)
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -2935,6 +3911,118 @@ async def test_durability_operation_called_from_a_tool_runs_in_the_tool_activity
     assert output == 'agent__operation_from_tool__toolset__operation_from_tool__call_tool'
 
 
+# --- A durable hook behind a `WrapperCapability` ---
+
+_WRAPPED_HOOKS_PATCH = 'pydantic_ai:dispatch_wrapped_capability_operations'
+
+
+def _patch_ids(history: WorkflowHistory) -> list[str]:
+    return [
+        json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
+        for event in history.events
+        if event.HasField('marker_recorded_event_attributes')
+        and event.marker_recorded_event_attributes.marker_name == 'core_patch'
+    ]
+
+
+def _wrapped_hook_replayer(*workflows: type) -> Replayer:
+    return Replayer(workflows=workflows, plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner())
+
+
+async def test_a_wrapped_hook_recorded_inline_replays(monkeypatch: pytest.MonkeyPatch):
+    """A history in which a wrapped capability's durable hook ran inline, before it was dispatched, replays.
+
+    The history was recorded on `main` at c1a36a7e0b with `main_recorded_wrapped_hook.py`, not with this code, which
+    a history recorded in the test itself would be. Without the patch gate, the replay would schedule the hook's
+    activity where the history has the model request's.
+    """
+    history = WorkflowHistory.from_json(
+        MAIN_RECORDED_WRAPPED_HOOK_WORKFLOW_ID, MAIN_RECORDED_WRAPPED_HOOK_HISTORY.read_text()
+    )
+    assert scheduled_activity_types(history) == ['agent__temporal_main_recorded_wrapped_hook__model_request']
+    assert _WRAPPED_HOOKS_PATCH not in _patch_ids(history)
+
+    replay = await _wrapped_hook_replayer(MainRecordedWrappedHookWorkflow).replay_workflow(history)
+    assert replay.replay_failure is None
+
+    def ungated(self: TemporalDurability[None], ctx: RunContext[None]) -> bool:
+        return True
+
+    monkeypatch.setattr(TemporalDurability, '_dispatches_wrapped_capability_operations_in_run', ungated)
+    replay = await _wrapped_hook_replayer(MainRecordedWrappedHookWorkflow).replay_workflow(
+        history, raise_on_replay_failure=False
+    )
+    assert isinstance(replay.replay_failure, NondeterminismError)
+
+
+async def test_a_wrapped_hook_dispatches_to_its_activity_and_replays(client: Client):
+    """A workflow started with this code runs the wrapped hook in its activity, behind the patch marker."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[MainRecordedWrappedHookWorkflow],
+        plugins=[AgentPlugin(main_recorded_wrapped_hook_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            MainRecordedWrappedHookWorkflow.run,
+            args=['Write the release notes'],
+            id=f'wrapped-hook-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'read 2 prompts'
+    history = await handle.fetch_history()
+
+    assert scheduled_activity_types(history) == snapshot(
+        [
+            'agent__temporal_main_recorded_wrapped_hook__capability__house_style_reminder__before_model_request',
+            'agent__temporal_main_recorded_wrapped_hook__model_request',
+        ]
+    )
+    assert _WRAPPED_HOOKS_PATCH in _patch_ids(history)
+    replay = await _wrapped_hook_replayer(MainRecordedWrappedHookWorkflow).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+_unwrapped_hook_agent = Agent(
+    FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+    name='unwrapped_hook',
+    deps_type=type(None),
+    capabilities=[HouseStyleReminder(), TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class UnwrappedHookWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _unwrapped_hook_agent.run(prompt)).output
+
+
+async def test_an_unwrapped_hook_records_no_wrapped_hooks_patch_marker(client: Client):
+    """A run with no wrapper standing in for a capability with durable operations isn't asked the patch."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UnwrappedHookWorkflow],
+        plugins=[AgentPlugin(_unwrapped_hook_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            UnwrappedHookWorkflow.run, args=['Hello'], id=f'unwrapped-hook-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+        assert await handle.result() == 'done'
+    history = await handle.fetch_history()
+
+    assert scheduled_activity_types(history) == snapshot(
+        [
+            'agent__unwrapped_hook__capability__house_style_reminder__before_model_request',
+            'agent__unwrapped_hook__model_request',
+        ]
+    )
+    assert _WRAPPED_HOOKS_PATCH not in _patch_ids(history)
+
+
 # --- Durability outside workflow (transparent passthrough) ---
 
 
@@ -3335,7 +4423,6 @@ def test_durability_activity_config_not_mutated():
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
         'UsageLimitExceeded',
         'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
@@ -3384,7 +4471,6 @@ def test_durability_custom_retry_policy_keeps_non_retryable_errors():
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
         'UsageLimitExceeded',
         'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
@@ -3405,7 +4491,6 @@ def test_durability_custom_retry_policy_keeps_non_retryable_errors():
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
         'UsageLimitExceeded',
         'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
@@ -3434,7 +4519,6 @@ def test_durability_event_stream_handler_activity_config_keeps_non_retryable_err
         'UserError',
         'PydanticUserError',
         'UnexpectedModelBehavior',
-        'FallbackExceptionGroup',
         'UsageLimitExceeded',
         'SuspendedResponseExpired',
         'WorkspaceTimeoutError',
@@ -3984,6 +5068,12 @@ async def test_durability_validates_only_resolved_runtime_capability_layers():
         capabilities=[base_factory, WrapperCapability(wrapped=TemporalDurability())],
     )
 
+    # The patch replaces `in_workflow` on `temporalio.workflow` itself. A replay-safe tracer provider that an
+    # earlier test's `LogfirePlugin` left in Logfire's proxy asks Temporal's id generator for workflow
+    # randomness, which reads the patched `in_workflow` and raises outside a workflow event loop, so the run
+    # gets a tracer provider of its own.
+    from opentelemetry.sdk.trace import TracerProvider
+
     # Only `in_workflow` is faked, so keep the default-ID hook and replay telemetry off the real workflow APIs.
     with (
         patch('pydantic_ai.durable_exec.temporal._durability.workflow.in_workflow', return_value=True),
@@ -3993,7 +5083,9 @@ async def test_durability_validates_only_resolved_runtime_capability_layers():
             return_value=False,
         ),
     ):
-        result = await agent.run('hello', capabilities=[Instrumentation(InstrumentationSettings())])
+        result = await agent.run(
+            'hello', capabilities=[Instrumentation(InstrumentationSettings(tracer_provider=TracerProvider()))]
+        )
         assert result.output == 'skipped'
 
         with pytest.raises(UserError, match='Capabilities added per-run inside a Temporal workflow'):
@@ -4475,6 +5567,216 @@ async def test_durability_run_stream_in_workflow(client: Client) -> None:
     )
 
 
+_streamed_deferred_call_agent = streamed_deferred_call_agent(
+    'durability_streamed_deferred_call_agent', TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)
+)
+
+
+@workflow.defn
+class StreamedDeferredCallWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return await run_stream_output(_streamed_deferred_call_agent)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_durability_run_stream_gives_a_deferred_call_to_handlers_behind_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a history with the patch marker has `run_stream()` give a streamed deferred call to the handlers.
+
+    A history recorded before the patch ended the run on the call after the model request activity, so replaying it
+    under this code must end there too, not schedule the tool call and the next model request. Faking
+    `workflow.patched` off for this patch stands in for the code before the upgrade, which never called it; without
+    the gate, replaying that history fails. Unsandboxed, so the fake reaches workflow code.
+    """
+    if not patched:
+        real_patched = workflow.patched
+
+        def before_the_patch(patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai:run_stream_deferred_handlers' and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[StreamedDeferredCallWorkflow],
+        plugins=[AgentPlugin(_streamed_deferred_call_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            StreamedDeferredCallWorkflow.run,
+            id=f'{StreamedDeferredCallWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == ('done' if patched else 'deferred')
+    monkeypatch.undo()
+
+    history = await handle.fetch_history()
+    model_request = 'agent__durability_streamed_deferred_call_agent__model_request_stream'
+    tool_call = 'agent__durability_streamed_deferred_call_agent__toolset__<agent>__call_tool'
+    assert scheduled_activity_types(history) == (
+        [model_request, tool_call, model_request] if patched else [model_request]
+    )
+
+    def replayer() -> Replayer:
+        return Replayer(
+            workflows=[StreamedDeferredCallWorkflow],
+            plugins=[PydanticAIPlugin()],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        )
+
+    replay = await replayer().replay_workflow(history)
+    assert replay.replay_failure is None
+
+    if not patched:
+
+        async def ungated(self: TemporalDurability[None], ctx: RunContext[None]) -> bool:
+            return True
+
+        monkeypatch.setattr(TemporalDurability, '_hands_streamed_deferred_calls_to_handlers', ungated)
+        replay = await replayer().replay_workflow(history, raise_on_replay_failure=False)
+        assert isinstance(replay.replay_failure, NondeterminismError)
+
+
+_queued_output_agent = queued_output_agent(
+    'durability_queued_output_agent', TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)
+)
+
+
+@workflow.defn
+class QueuedOutputWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        return await output_outcomes(_queued_output_agent)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_durability_refuses_an_output_with_queued_content_behind_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a history with the patch marker refuses an output tool call made while content is queued.
+
+    A history recorded before accepted that output, and the end-of-run drain sent the content in another model
+    request. That's the same activities with a different request, which Temporal doesn't check, so the gate is what
+    keeps such a history replaying as it ran. Faking `workflow.patched` off for this patch stands in for the code
+    before the upgrade, which never called it. Unsandboxed, so the fake reaches workflow code.
+    """
+    if not patched:
+        real_patched = workflow.patched
+
+        def before_the_patch(patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai:refuse_output_while_pending' and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[QueuedOutputWorkflow],
+        plugins=[AgentPlugin(_queued_output_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            QueuedOutputWorkflow.run,
+            id=f'{QueuedOutputWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == (['retried', 'success'] if patched else ['success', 'success'])
+    monkeypatch.undo()
+
+    history = await handle.fetch_history()
+    model_request = 'agent__durability_queued_output_agent__model_request'
+    tool_call = 'agent__durability_queued_output_agent__toolset__<agent>__call_tool'
+    assert scheduled_activity_types(history) == [model_request, tool_call, model_request]
+
+    replay = await Replayer(
+        workflows=[QueuedOutputWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+_streamed_queued_output_agent = streamed_queued_output_agent(
+    'durability_streamed_queued_output_agent', TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)
+)
+
+
+@workflow.defn
+class StreamedQueuedOutputWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return await streamed_output(_streamed_queued_output_agent)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_durability_run_stream_refuses_a_streamed_output_with_queued_content_behind_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a history with the patch marker has `run_stream()` refuse an output tool call streamed while content is queued.
+
+    A history recorded before committed that output when it streamed in, so it replays that way. Faking
+    `workflow.patched` off for this patch stands in for the code before the upgrade, which never called it.
+    Unsandboxed, so the fake reaches workflow code.
+    """
+    if not patched:
+        real_patched = workflow.patched
+
+        def before_the_patch(patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai:refuse_output_while_pending' and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[StreamedQueuedOutputWorkflow],
+        plugins=[AgentPlugin(_streamed_queued_output_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            StreamedQueuedOutputWorkflow.run,
+            id=f'{StreamedQueuedOutputWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == ('second' if patched else 'first')
+    monkeypatch.undo()
+
+    history = await handle.fetch_history()
+    activities = scheduled_activity_types(history)
+    if patched:
+        assert activities == snapshot(
+            [
+                'agent__durability_streamed_queued_output_agent__model_request_stream',
+                'agent__durability_streamed_queued_output_agent__toolset__<agent>__call_tool',
+                'agent__durability_streamed_queued_output_agent__model_request_stream',
+                'agent__durability_streamed_queued_output_agent__model_request_stream',
+            ]
+        )
+    else:
+        assert activities == snapshot(
+            [
+                'agent__durability_streamed_queued_output_agent__model_request_stream',
+                'agent__durability_streamed_queued_output_agent__toolset__<agent>__call_tool',
+                'agent__durability_streamed_queued_output_agent__model_request_stream',
+            ]
+        )
+
+    replay = await Replayer(
+        workflows=[StreamedQueuedOutputWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+async def test_durability_refuses_an_output_with_queued_content_outside_a_workflow() -> None:
+    """Outside a workflow nothing was recorded, so the output is refused without asking `workflow.patched`."""
+    assert await output_outcomes(_queued_output_agent) == ['retried', 'success']
+
+
+async def test_durability_run_stream_refuses_a_streamed_output_with_queued_content_outside_a_workflow() -> None:
+    """Outside a workflow, `run_stream()` refuses the streamed output without asking `workflow.patched`."""
+    assert await streamed_output(_streamed_queued_output_agent) == 'second'
+
+
 _run_stream_events_durable_agent = Agent(
     TestModel(custom_output_text='Streamed events output'),
     name='durability_run_stream_events_agent',
@@ -4523,6 +5825,40 @@ async def test_durability_structured_output_after_preamble_text_in_workflow(clie
     assert output == await plain_run_and_stream()
 
 
+_fallback_preamble_text_agents = preamble_text_agents(
+    lambda: TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG), fallback=True
+)
+
+
+@workflow.defn
+class FallbackStructuredOutputAfterPreambleTextWorkflow:
+    @workflow.run
+    async def run(self) -> list[RunAndStreamResult]:
+        return [await run_and_stream(agent) for agent in _fallback_preamble_text_agents]
+
+
+async def test_durability_fallback_model_structured_output_after_preamble_text_in_workflow(client: Client) -> None:
+    """Behind a `FallbackModel`, text streamed before a tool call isn't the final result either.
+
+    Preparing the request again in the workflow leaves `'auto'` to the candidate, so the activity returns the mode the
+    candidate that answered resolved it to with the response, and the workflow prepares the replay's parameters with
+    it.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FallbackStructuredOutputAfterPreambleTextWorkflow],
+        plugins=[AgentPlugin(agent) for agent in _fallback_preamble_text_agents],
+    ):
+        output = await client.execute_workflow(
+            FallbackStructuredOutputAfterPreambleTextWorkflow.run,
+            id=FallbackStructuredOutputAfterPreambleTextWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+
+    assert output == await plain_run_and_stream()
+
+
 _rejected_native_output_agent = Agent(
     FunctionModel(
         stream_function=preamble_text_before_output_tool, profile=ModelProfile(supports_json_schema_output=False)
@@ -4545,7 +5881,8 @@ async def test_durability_streamed_request_the_model_rejects_fails_in_the_activi
     """A streamed request the model rejects fails in the activity, as a request that isn't streamed does.
 
     The workflow prepares the request again for the replay only once the activity has returned, so
-    `prepare_request` rejecting native output for this model reaches the workflow as an `ActivityError`.
+    `prepare_request` rejecting native output for this model fails the activity, and the workflow raises the
+    `ModelFeatureUnsupportedError` it rebuilds from that failure.
     """
     async with Worker(
         client,
@@ -4560,9 +5897,12 @@ async def test_durability_streamed_request_the_model_rejects_fails_in_the_activi
                 task_queue=TASK_QUEUE,
             )
 
-    activity_error = exc_info.value.cause
-    assert isinstance(activity_error, ActivityError)
-    assert str(activity_error.cause) == snapshot('UserError: Native structured output is not supported by this model.')
+    failure = exc_info.value.cause
+    assert isinstance(failure, ApplicationError)
+    assert (failure.type, failure.message) == snapshot(
+        ('ModelFeatureUnsupportedError', 'Native structured output is not supported by this model.')
+    )
+    assert isinstance(failure.cause, ActivityError)
 
 
 async def test_durability_run_stream_events_in_workflow(client: Client) -> None:
@@ -4911,8 +6251,8 @@ class CapabilityEventWorkflow:
 async def test_durability_capability_event_reaches_event_stream_handler_activity(client: Client) -> None:
     """A capability event emitted workflow-side reaches the handler activity as a typed event.
 
-    This is the one emission path Temporal supports today: hooks run in workflow code, so the event
-    reaches the run's event stream and is dispatched to the durability handler in its own activity,
+    Hooks run in workflow code, so the event reaches the run's event stream directly, rather than being
+    carried in an activity's result, and is dispatched to the durability handler in its own activity,
     where it has to survive the payload round trip rather than degrading to `UnknownCapabilityEvent`.
 
     Class identity survives too. The sandbox re-executes application modules, so the workflow side
@@ -5058,12 +6398,30 @@ class CompletionOrderWorkflow:
         return (await _completion_order_agent.run(prompt)).output
 
 
-def _completion_order_event_key(data: bytes) -> tuple[str, str]:
-    event = json.loads(data)['event']
-    return event['event_kind'], event['part']['tool_call_id']
+class _CompletionOrderPart(TypedDict):
+    tool_call_id: str
 
 
-_completion_order_replayed_inputs: list[tuple[str, str]] = []
+class _CompletionOrderEvent(TypedDict):
+    event_kind: str
+    part: _CompletionOrderPart
+
+
+class _CompletionOrderActivityInput(TypedDict):
+    event: _CompletionOrderEvent | list[_CompletionOrderEvent]
+
+
+_completion_order_activity_input_ta = TypeAdapter(_CompletionOrderActivityInput)
+
+
+def _completion_order_event_key(data: bytes) -> tuple[tuple[str, str], ...]:
+    """The events one event-handler activity carries: a single event, or a burst of them under batched dispatch."""
+    payload = _completion_order_activity_input_ta.validate_json(data)['event']
+    events = payload if isinstance(payload, list) else [payload]
+    return tuple((event['event_kind'], event['part']['tool_call_id']) for event in events)
+
+
+_completion_order_replayed_inputs: list[tuple[tuple[str, str], ...]] = []
 
 
 class _CompletionOrderInterceptor(Interceptor):
@@ -5183,12 +6541,16 @@ async def test_tool_results_completed_together_replay_in_recorded_order(
         if event.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED
         and event.activity_task_scheduled_event_attributes.activity_type.name.endswith('__event_stream_handler')
     ]
-    assert recorded == [
+    assert [event for burst in recorded for event in burst] == [
         ('function_tool_call', 'call_a'),
         ('function_tool_call', 'call_b'),
         ('function_tool_result', 'call_a'),
         ('function_tool_result', 'call_b'),
     ]
+    # Only call events share an activity; each result keeps one of its own. How the calls group depends on when the
+    # dispatcher wakes, so only their being calls is pinned.
+    assert recorded[-2:] == [(('function_tool_result', 'call_a'),), (('function_tool_result', 'call_b'),)]
+    assert all(kind == 'function_tool_call' for burst in recorded[:-2] for kind, _ in burst)
 
     completion_order_wait.reverse = True
     completion_order_wait.tools_done_together = False
@@ -5311,8 +6673,6 @@ async def test_durability_complex_agent_logfire_span_tree(
 
     def _normalize_json_spans(span: BasicSpan) -> None:
         """Normalize non-deterministic tool_call_ids in JSON event spans."""
-        import json
-
         for child in span.children:
             if child.content.startswith('{'):
                 try:
@@ -5395,16 +6755,6 @@ async def test_durability_complex_agent_logfire_span_tree(
                                         BasicSpan(
                                             content='{"part": {"tool_name": "get_country", "args": "{}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "function_tool_call"}'
                                         ),
-                                    ],
-                                )
-                            ],
-                        ),
-                        BasicSpan(
-                            content='StartActivity:agent__durability_complex_agent_logfire__event_stream_handler',
-                            children=[
-                                BasicSpan(
-                                    content='RunActivity:agent__durability_complex_agent_logfire__event_stream_handler',
-                                    children=[
                                         BasicSpan(content='ctx.run_step=1'),
                                         BasicSpan(
                                             content='{"part": {"tool_name": "get_product_name", "args": "{}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "function_tool_call"}'
@@ -5434,7 +6784,7 @@ async def test_durability_complex_agent_logfire_span_tree(
                                     children=[
                                         BasicSpan(content='ctx.run_step=1'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "get_country", "content": "Mexico", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                            content='{"part": {"tool_name": "get_country", "content": "Mexico", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                         ),
                                     ],
                                 )
@@ -5462,7 +6812,7 @@ async def test_durability_complex_agent_logfire_span_tree(
                                     children=[
                                         BasicSpan(content='ctx.run_step=1'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "get_product_name", "content": "Pydantic AI", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                            content='{"part": {"tool_name": "get_product_name", "content": "Pydantic AI", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                         ),
                                     ],
                                 )
@@ -5543,7 +6893,7 @@ async def test_durability_complex_agent_logfire_span_tree(
                                     children=[
                                         BasicSpan(content='ctx.run_step=2'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "get_weather", "content": "sunny", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
+                                            content='{"part": {"tool_name": "get_weather", "content": "sunny", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "content": null, "event_kind": "function_tool_result"}'
                                         ),
                                     ],
                                 )
@@ -5560,7 +6910,7 @@ async def test_durability_complex_agent_logfire_span_tree(
                                             children=[
                                                 BasicSpan(content='ctx.run_step=3'),
                                                 BasicSpan(
-                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "previous_part_kind": null, "canonical_system": null, "event_kind": "part_start"}'
+                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "previous_part_kind": null, "canonical_system": null, "event_kind": "part_start"}'
                                                 ),
                                                 BasicSpan(
                                                     content='{"tool_name": "final_result", "tool_call_id": null, "event_kind": "final_result"}'
@@ -5686,7 +7036,7 @@ async def test_durability_complex_agent_logfire_span_tree(
                                                     content='{"index": 0, "delta": {"tool_name_delta": null, "args_delta": "]}", "tool_call_id": null, "provider_name": null, "provider_details": null, "part_delta_kind": "tool_call"}, "event_kind": "part_delta"}'
                                                 ),
                                                 BasicSpan(
-                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "next_part_kind": null, "canonical_system": null, "event_kind": "part_end"}'
+                                                    content='{"index": 0, "part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "next_part_kind": null, "canonical_system": null, "event_kind": "part_end"}'
                                                 ),
                                             ],
                                         )
@@ -5702,7 +7052,7 @@ async def test_durability_complex_agent_logfire_span_tree(
                                     children=[
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "output_tool_call"}'
+                                            content='{"part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "args_valid": true, "event_kind": "output_tool_call"}'
                                         ),
                                     ],
                                 )
@@ -5716,7 +7066,7 @@ async def test_durability_complex_agent_logfire_span_tree(
                                     children=[
                                         BasicSpan(content='ctx.run_step=3'),
                                         BasicSpan(
-                                            content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
+                                            content='{"part": {"tool_name": "final_result", "content": "Final result processed.", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "metadata": null, "timestamp": null, "outcome": "success", "retry": null, "answered_by": null, "part_kind": "tool-return"}, "event_kind": "output_tool_result"}'
                                         ),
                                     ],
                                 )
@@ -5815,6 +7165,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='tool_call',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
                 ModelRequest(
                     parts=[
@@ -5866,6 +7217,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='tool_call',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
                 ModelRequest(
                     parts=[
@@ -5909,6 +7261,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='stop',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
             ]
         )
@@ -6375,6 +7728,165 @@ async def test_durability_dynamic_capability_tool_runs_in_activity(client: Clien
             task_queue=TASK_QUEUE,
         )
     assert output == '{"dynamic_capability_tool":"called in activity"}'
+
+
+_temporal_per_step_tools_seen: list[list[str]] = []
+
+
+def _temporal_refund_status() -> str:
+    assert activity.in_activity()
+    return 'refund issued'
+
+
+def _temporal_per_step_factory(ctx: RunContext[object]) -> AbstractCapability[object] | None:
+    if ctx.run_step < 2:
+        return None
+    return Capability[object](
+        id='refunds', description='Refund tools.', tools=[_temporal_refund_status], defer_loading=True
+    )
+
+
+def _temporal_per_step_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    revealed = info.model_request_parameters.revealed_tool_names
+    _temporal_per_step_tools_seen.append(
+        sorted(
+            tool_def.name for tool_def in info.function_tools if not tool_def.defer_loading or tool_def.name in revealed
+        )
+    )
+    step = sum(isinstance(message, ModelResponse) for message in messages)
+    if step == 0:
+        return ModelResponse(parts=[ToolCallPart('_temporal_ping', {}, tool_call_id='ping')])
+    if step == 1:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+    if step == 2:
+        return ModelResponse(parts=[ToolCallPart('_temporal_refund_status', {}, tool_call_id='status')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def _temporal_ping() -> str:
+    return 'pong'
+
+
+_temporal_per_step_capability_agent = Agent(
+    FunctionModel(_temporal_per_step_model),
+    name='temporal_per_step_capability_agent',
+    tools=[_temporal_ping],
+    capabilities=[
+        DynamicCapability(_temporal_per_step_factory, id='dyn_per_step', per_run_step=True),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class TemporalPerStepCapabilityWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _temporal_per_step_capability_agent.run('Refund my order')).output
+
+
+async def test_durability_per_step_dynamic_capability_appearing_mid_run(client: Client):
+    """An on-demand capability a per-step factory first returns mid-run stays hidden until loaded, then runs in an activity."""
+    _temporal_per_step_tools_seen.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[TemporalPerStepCapabilityWorkflow],
+        plugins=[AgentPlugin(_temporal_per_step_capability_agent)],
+    ):
+        output = await client.execute_workflow(
+            TemporalPerStepCapabilityWorkflow.run,
+            id='test_temporal_per_step_capability',
+            task_queue=TASK_QUEUE,
+        )
+    assert output == 'done'
+    # The model is offered the tools it can call: `_temporal_refund_status` only once `refunds` is loaded.
+    assert _temporal_per_step_tools_seen == snapshot(
+        [
+            ['_temporal_ping', 'load_capability'],
+            ['_temporal_ping', 'load_capability'],
+            ['_temporal_ping', '_temporal_refund_status', 'load_capability'],
+            ['_temporal_ping', '_temporal_refund_status', 'load_capability'],
+        ]
+    )
+
+
+def _temporal_leaving_factory(ctx: RunContext[object]) -> AbstractCapability[object] | None:
+    if ctx.run_step == 4:
+        return None
+    return Capability[object](
+        id='refunds', description='Refund tools.', tools=[_temporal_refund_status], defer_loading=True
+    )
+
+
+def _temporal_leaving_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    revealed = info.model_request_parameters.revealed_tool_names
+    _temporal_per_step_tools_seen.append(
+        sorted(
+            tool_def.name for tool_def in info.function_tools if not tool_def.defer_loading or tool_def.name in revealed
+        )
+    )
+    step = sum(isinstance(message, ModelResponse) for message in messages)
+    if step in (0, 4):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id=f'load-{step}')])
+    if step in (1, 5):
+        return ModelResponse(parts=[ToolCallPart('_temporal_refund_status', {}, tool_call_id=f'status-{step}')])
+    if step in (2, 3):
+        return ModelResponse(parts=[ToolCallPart('_temporal_ping', {}, tool_call_id=f'ping-{step}')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_temporal_leaving_capability_agent = Agent(
+    FunctionModel(_temporal_leaving_model),
+    name='temporal_leaving_capability_agent',
+    tools=[_temporal_ping],
+    capabilities=[
+        DynamicCapability(_temporal_leaving_factory, id='dyn_leaving', per_run_step=True),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class TemporalLeavingCapabilityWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        result = await _temporal_leaving_capability_agent.run('Refund my order')
+        return [
+            f'message {index}: unloaded {part.unloaded}'
+            for index, message in enumerate(result.all_messages())
+            for part in message.parts
+            if isinstance(part, CapabilityLoadDeltaPart)
+        ]
+
+
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_durability_per_step_dynamic_capability_leaving_is_unloaded(client: Client):
+    """A loaded capability a per-step factory stops returning is unloaded at that step, and loaded again on return."""
+    _temporal_per_step_tools_seen.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[TemporalLeavingCapabilityWorkflow],
+        plugins=[AgentPlugin(_temporal_leaving_capability_agent)],
+    ):
+        unloads = await client.execute_workflow(
+            TemporalLeavingCapabilityWorkflow.run,
+            id='test_temporal_per_step_capability_leaving',
+            task_queue=TASK_QUEUE,
+        )
+    assert unloads == snapshot(["message 6: unloaded ['refunds']"])
+    assert _temporal_per_step_tools_seen == snapshot(
+        [
+            ['_temporal_ping', 'load_capability'],
+            ['_temporal_ping', '_temporal_refund_status', 'load_capability'],
+            ['_temporal_ping', '_temporal_refund_status', 'load_capability'],
+            ['_temporal_ping', 'load_capability'],
+            ['_temporal_ping', 'load_capability'],
+            ['_temporal_ping', '_temporal_refund_status', 'load_capability'],
+            ['_temporal_ping', '_temporal_refund_status', 'load_capability'],
+        ]
+    )
 
 
 def test_durability_dynamic_capability_requires_id() -> None:
@@ -8353,6 +9865,7 @@ async def test_durability_batch_model_replay_does_not_submit_again(client: Clien
         workflows=[DurabilityBatchWorkflow],
         workflow_runner=UnsandboxedWorkflowRunner(),
         plugins=[AgentPlugin(_batch_agent)],
+        data_converter=pydantic_data_converter,
     ).replay_workflow(history)
 
     assert (len(_batch_wrapped_model.created), _batch_wrapped_model.status_checks) == (1, 2)
@@ -9842,6 +11355,25 @@ async def test_realtime_session_with_durability_outside_workflow_does_not_warn()
             pass
 
 
+async def test_realtime_session_with_durability_in_workflow_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In workflow code, a session and the signaling for one are refused before the provider is contacted.
+
+    Temporal can't record or replay a live connection. The agent is built outside the workflow, as it must be.
+    """
+    agent = Agent(TestModel(), name='realtime_durability_in_workflow', capabilities=[TemporalDurability()])
+    realtime = agent.realtime(_RealtimeModel())
+    monkeypatch.setattr(workflow, 'in_workflow', lambda: True)
+    with pytest.raises(UserError, match='Realtime sessions cannot run in Temporal workflow code'):
+        async with realtime.session():
+            pass  # pragma: no cover
+    with pytest.raises(UserError, match='cannot run in Temporal workflow code'):
+        await realtime.answer_webrtc_offer('v=0')
+    with pytest.raises(UserError, match='cannot run in Temporal workflow code'):
+        await realtime.create_client_secret()
+    with pytest.raises(UserError, match='cannot run in Temporal workflow code'):
+        await realtime.hang_up(WebRTCSession(provider_name='openai', session_id='rtc_x'))
+
+
 # --- `FileUnderstanding`'s text downloads ---
 
 
@@ -9904,3 +11436,118 @@ async def test_durability_file_understanding_text_downloads_have_the_per_file_li
 
     assert output == 'ok'
     assert len(in_flight) == 12
+
+
+def test_event_transport_keeps_single_event_wire_and_writes_bursts_as_lists() -> None:
+    """Older histories carry single-event payloads, so the transport must still load them; no cassette sees the wire."""
+    agent = Agent(TestModel(), name='event-wire-compat', capabilities=[TemporalDurability()])
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), agent=agent)
+    transport = _EventStreamHandlerTransport(durability)
+    call = FunctionToolCallEvent(ToolCallPart('tool', {}, '0'))
+    result = FunctionToolResultEvent(ToolReturnPart('tool', 0, '0'))
+
+    wire, deps = transport.dump(EventStreamHandlerParams(call, run_context=ctx))
+    assert wire.event == call
+    loaded = transport.load((wire, deps), runtime=object())
+    assert type(loaded) is EventStreamHandlerParams
+    assert loaded.event == call
+
+    burst: list[AgentStreamEvent] = [call, result]
+    wire, deps = transport.dump(event_stream_handler_params(burst, ctx))
+    assert wire.event == burst
+    assert handled_events(transport.load((wire, deps), runtime=object())) == burst
+
+
+# --- The replay patch hook a capability asks through `ctx.durability` ---
+
+_REPLAY_PATCH = 'tests:replay_patch_hook'
+
+
+@dataclass
+class _AsksReplayPatch(AbstractCapability[None]):
+    """Asks whether the run takes a patched path as it starts, as code that adds durable units behind a patch would.
+
+    `asks=False` stands in for the code before the patch, which never asked.
+    """
+
+    asks: bool = True
+    answers: list[tuple[str, bool]] = field(default_factory=list[tuple[str, bool]])
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        if self.asks:
+            self.answers.append(('run', await replay_patched(ctx, _REPLAY_PATCH)))
+
+
+_asks_replay_patch = _AsksReplayPatch()
+
+
+def _ask_in_unit_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('ask_in_unit', {}, tool_call_id='ask')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_replay_patch_agent = Agent(
+    FunctionModel(_ask_in_unit_then_finish),
+    name='replay_patch',
+    deps_type=type(None),
+    capabilities=[_asks_replay_patch, TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@_replay_patch_agent.tool
+async def ask_in_unit(ctx: RunContext[None]) -> str:
+    _asks_replay_patch.answers.append(('unit', await replay_patched(ctx, _REPLAY_PATCH)))
+    return 'asked'
+
+
+@workflow.defn
+class ReplayPatchWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _replay_patch_agent.run(prompt)).output
+
+
+@pytest.mark.parametrize(
+    'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
+)
+async def test_replay_patch_hook_replays_the_answer_the_history_recorded(
+    client: Client, monkeypatch: pytest.MonkeyPatch, started_with_patch: bool
+) -> None:
+    """A history recorded before the patch replays with `_patched` `False`; one started with it replays `True`.
+
+    The recording run doesn't ask when it stands for the code before the patch, so its history holds no marker, as
+    that code's would. The tool asks in its activity, where nothing replays the code, so it gets `True` and records no
+    marker. Not a VCR test: it pins the markers Temporal records and replays; the model is a `FunctionModel`.
+    """
+    _asks_replay_patch.answers.clear()
+    monkeypatch.setattr(_asks_replay_patch, 'asks', started_with_patch)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ReplayPatchWorkflow],
+        plugins=[AgentPlugin(_replay_patch_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            ReplayPatchWorkflow.run, args=['Ask.'], id=f'replay-patch-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+        assert await handle.result() == 'done'
+    history = await handle.fetch_history()
+    assert _asks_replay_patch.answers == [*([('run', True)] if started_with_patch else []), ('unit', True)]
+    assert (_REPLAY_PATCH in _patch_ids(history)) is started_with_patch
+
+    monkeypatch.undo()
+    _asks_replay_patch.answers.clear()
+    replay = await _wrapped_hook_replayer(ReplayPatchWorkflow).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert _asks_replay_patch.answers == [('run', started_with_patch)]
+
+
+async def test_replay_patch_hook_is_applied_outside_a_workflow() -> None:
+    """Outside a workflow nothing replays the run, so `_patched` is `True` without asking `workflow.patched`."""
+    _asks_replay_patch.answers.clear()
+    assert (await _replay_patch_agent.run('Ask.')).output == 'done'
+    assert _asks_replay_patch.answers == [('run', True), ('unit', True)]

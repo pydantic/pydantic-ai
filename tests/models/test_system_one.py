@@ -53,6 +53,8 @@ Frustration = Annotated[
     WithJsonSchema(
         {
             'type': 'integer',
+            'minimum': 0,
+            'maximum': 2,
             'anyOf': [
                 {'const': 0, 'description': 'Calm'},
                 {'const': 1, 'description': 'Frustrated'},
@@ -226,7 +228,9 @@ async def test_output_type(allow_model_requests: None):
     result = await agent.run('My invoice was charged twice and nobody answers the phone!')
 
     assert result.output == Ticket(urgent=True, area='billing')
-    assert result.response.parts == [ToolCallPart('final_result', result.output.model_dump(), tool_call_id=IsStr())]
+    assert result.response.parts == [
+        ToolCallPart('final_result', result.output.model_dump(), tool_call_id=IsStr(), tool_kind='output')
+    ]
     assert result.response.model_name == 'clm-latest'
     assert result.response.usage == RequestUsage(input_tokens=42)
     assert result.response.provider_name == 'system-one'
@@ -855,7 +859,12 @@ async def test_provider_recreates_its_client():
 Level = Annotated[
     Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     WithJsonSchema(
-        {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)]}
+        {
+            'type': 'integer',
+            'minimum': 0,
+            'maximum': 10,
+            'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)],
+        }
     ),
 ]
 
@@ -868,24 +877,22 @@ class Review(BaseModel):
 
 def eleven_levels(request: httpx2.Request) -> httpx2.Response:
     probabilities = {str(level): 0.8 if level == 3 else 0.1 if level in (2, 4) else 0.0 for level in range(11)}
-    if json.loads(request.content)['questions']['score']['type'] == 'score':
-        return answers(score={'type': 'score', 'score': 3.0, 'confidence': 0.5, 'probabilities': probabilities})
-    return answers(score={'type': 'choice', 'choice': '3', 'confidence': 0.5, 'probabilities': probabilities})
+    assert json.loads(request.content)['questions']['score']['type'] == 'score'
+    return answers(score={'type': 'score', 'score': 3.0, 'confidence': 0.5, 'probabilities': probabilities})
 
 
-@pytest.mark.parametrize(
-    ('profile', 'question_type'), [(None, 'score'), (DecisionModelProfile(decision_max_score_levels=10), 'choice')]
-)
-async def test_score_limit_from_profile(
-    profile: DecisionModelProfile | None, question_type: str, allow_model_requests: None
-):
-    """Eleven levels are a rubric where the profile sets no limit, and a pick-one where it allows ten."""
+async def test_score_limit_from_profile(allow_model_requests: None):
+    """Eleven levels are a rubric where the profile sets no limit, and refused where it allows ten."""
     captured = Captured(eleven_levels)
-    result = await Agent(mock_model(captured, profile=profile), output_type=Review).run('Great product.')
+    result = await Agent(mock_model(captured), output_type=Review).run('Great product.')
     assert result.output == Review(score=3)
     questions = captured.body['questions']
     assert isinstance(questions, dict)
-    assert questions['score']['type'] == question_type
+    assert questions['score']['type'] == 'score'
+
+    limited = mock_model(Captured(eleven_levels), profile=DecisionModelProfile(decision_max_score_levels=10))
+    with pytest.raises(UserError, match='this model scores at most 10'):
+        await Agent(limited, output_type=Review).run('Great product.')
 
 
 async def test_profile_sets_limits(allow_model_requests: None):

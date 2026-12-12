@@ -9,6 +9,24 @@ Tell the model the workspace's working directory, so it uses relative paths inst
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Announce Working Directory: name the workspace's directory in the instructions
+    accDescr: Before the first model request, AnnounceWorkingDirectory asks the run's workspace for working_dir(), starting a sandbox that isn't running yet. The model's instructions then say the working directory is that path, so the model uses relative paths. Without a workspace, or with one that is gone, the line is left out.
+    announce["AnnounceWorkingDirectory()<br/>before the first request"]:::capability
+    workspace["run's workspace<br/>working_dir(), starts<br/>a sandbox if needed"]:::external
+    instructions["instructions: The working<br/>directory is /home/me/project"]
+    model(["model<br/>uses relative paths"])
+    missing["no workspace,<br/>or one that is gone:<br/>line left out"]:::blocked
+    announce <-->|"asks for its directory"| workspace
+    announce --> instructions
+    instructions --> model
+    announce -.-x missing
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Usage
 
 ```bash
@@ -34,6 +52,10 @@ The line asks the workspace for its directory with `working_dir()`. A sandbox th
 `AnnounceWorkingDirectory` has a fixed `id`, so any number of them on one agent, including the ones `FileSystem` and `Shell` bring, merge into one line. A `FileSystem` or `Shell` with `defer_loading=True` doesn't bring it, so a sandbox isn't started for tools the model may never load; add `AnnounceWorkingDirectory()` yourself to name the directory anyway.
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/announce_working_directory/).
+
+## Telemetry
+
+`AnnounceWorkingDirectory` emits no spans, events, or callbacks. It adds one line to the model's instructions, which the `chat` span records. To state the directory it asks the workspace, which starts a sandbox that isn't running yet (see [Starting a sandbox](#starting-a-sandbox)); that work happens before the first request, outside any tool call.
 
 ## API reference
 

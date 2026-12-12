@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -11,6 +12,8 @@ from inline_snapshot import snapshot
 from pydantic_ai import prices
 from pydantic_ai._genai_prices import calculate_price_for_usage
 from pydantic_ai.usage import RequestUsage, RunUsage
+
+from .conftest import PRICES_AS_OF
 
 
 def test_update_in_background(monkeypatch: pytest.MonkeyPatch):
@@ -77,3 +80,24 @@ def test_audio_seconds_takes_part_in_usage_arithmetic():
 
     before = RunUsage(audio_seconds=1.0)
     assert (run - before).audio_seconds == 2.75
+
+
+def test_tests_price_at_a_fixed_date(monkeypatch: pytest.MonkeyPatch):
+    """A request priced after `PRICES_AS_OF` costs what it did on that date, here across a scheduled price change."""
+    usage = RequestUsage(input_tokens=1_000_000, output_tokens=1_000_000)
+    later = datetime(2027, 6, 1, tzinfo=UTC)
+    assert later > PRICES_AS_OF
+    at_fixed_date = calculate_price_for_usage(
+        usage, model_name='gemini-3.8-flash', provider_name='google', genai_request_timestamp=PRICES_AS_OF
+    )
+    after_it = calculate_price_for_usage(
+        usage, model_name='gemini-3.8-flash', provider_name='google', genai_request_timestamp=later
+    )
+    assert after_it.total_price == at_fixed_date.total_price
+
+    # Without the `prices_as_of_a_fixed_date` patch, genai-prices does change this model's price by then.
+    monkeypatch.undo()
+    unpatched = calculate_price_for_usage(
+        usage, model_name='gemini-3.8-flash', provider_name='google', genai_request_timestamp=later
+    )
+    assert unpatched.total_price != at_fixed_date.total_price

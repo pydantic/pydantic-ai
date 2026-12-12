@@ -51,8 +51,10 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import DROP, PREVIEW, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_stream_event
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
     ColorSystemName,
@@ -69,7 +71,8 @@ PROMPT_MARKER = '> '
 def prompt_line(text: str) -> Text:
     """Text the user typed, as the transcript shows it.
 
-    An accent marker and bold text set it apart from answers, on a tinted background under a palette.
+    An accent marker and bold text set it apart from answers, on a tinted background under a palette or
+    under `default` when the terminal reported its background.
     """
     background = theme.prompt_background()
     on = '' if background is None else f' on {background}'
@@ -398,6 +401,7 @@ def render_markdown(
     thinking: bool,
     colors: ColorSystemName | None,
     continuation: tuple[Parser, str] | None = None,
+    hyperlinks: bool = True,
 ) -> str:
     """Render a whole part as the stream did, for a width or theme it was not streamed at.
 
@@ -406,6 +410,7 @@ def render_markdown(
     system would change what the main console emits afterwards.
     """
     output = io.StringIO()
+    source = terminal_text(source)
     console = Console(file=io.StringIO(), force_terminal=True, color_system=colors, width=width)
     if thinking and source:
         output.write(thinking_heading(console))
@@ -413,7 +418,7 @@ def render_markdown(
         output=LinkOutput(output=output),
         console=console,
         thinking=thinking,
-        hyperlinks=True,
+        hyperlinks=hyperlinks,
         continuation=continuation,
     )
     *lines, rest = source.split('\n')
@@ -455,6 +460,7 @@ class StreamRenderer:
         )
         self._grep_output = GrepOutput(self._tool_output, lines=grep_lines, show_output=show_tool_output)
         self._group = ToolCallGroup(console, colors=color_system(console)) if tool_calls == 'grouped' else None
+        self._explored = ExploredGroup(self._tool_output)
         self._delegations: set[str] = set()
         """Delegation calls in flight, whose outcome the task row already shows."""
         self.smooth_seconds = smooth_seconds
@@ -469,10 +475,30 @@ class StreamRenderer:
         """Where the console printed when the open part started."""
         self._buffer = ''
         self._index: int | None = None
-        self.rendered_text = False
+        self.rendered_text: bool = False
+
+    def _before_event(self) -> None:
+        """Hook called at the start of every stream event before dispatch."""
+
+    def _owns_delta(self, index: int) -> bool:
+        """Whether a `PartDeltaEvent` for `index` belongs to the open part."""
+        return index == self._index
+
+    async def _end_non_text_part(self) -> None:
+        """Finalize open text or thinking when a non-text part starts."""
+        await self._drain()
+
+    async def _end_part(self, index: int) -> None:
+        """Finalize the open part if `index` matches it."""
+        if index == self._index:
+            await self._drain()
+
+    async def _before_plugin_renderable(self, event: AgentStreamEvent) -> None:
+        """Hook called right before a plugin-rendered event prints."""
 
     async def on_stream_event(self, event: AgentStreamEvent) -> None:
         """Bind this callback to `Session.on_stream_event`."""
+        self._before_event()
         if self._markdown is not None and self.console.file is not self._output:
             await self._follow_console(self._markdown)
         if await self._render_sandbox_call(event):
@@ -482,15 +508,16 @@ class StreamRenderer:
             return
         if isinstance(event, CapabilityEvent) and await self._render_capability(event):
             return
+        event = native_stream_event(event) or event
         match event:
             case PartStartEvent() if isinstance(event.part, (TextPart, ThinkingPart)):
                 await self._stream_part(event.index, event.part)
-            case PartDeltaEvent() if event.index == self._index:
+            case PartDeltaEvent() if self._owns_delta(event.index):
                 self._feed_delta(event)
             case PartStartEvent():
-                await self._drain()
-            case PartEndEvent() if event.index == self._index:
-                await self._drain()
+                await self._end_non_text_part()
+            case PartEndEvent():
+                await self._end_part(event.index)
             case FunctionToolCallEvent() | FunctionToolResultEvent():
                 await self._render_tool(event)
             case _:
@@ -532,12 +559,12 @@ class StreamRenderer:
     async def _render_capability(self, event: CapabilityEvent) -> bool:
         """Return whether the event was handled. A diff ends the tool-call group."""
         await self._drain()
-        if self._group is not None and self._tool_output.prints_diff(event):
-            self._group.close()
+        if self._tool_output.prints_diff(event):
+            self._close_group()
         return self._tool_output.render(event)
 
     async def _render_sandbox_call(self, event: AgentStreamEvent) -> bool:
-        """Render a call from inside `run_code` like a direct one, under its `run_code` header."""
+        """Render a call from inside `run_code` like a direct one."""
         tool_events = self._sandbox_calls.tool_events(event)
         if tool_events is None:
             return False
@@ -560,9 +587,11 @@ class StreamRenderer:
             self._render_call(event)
 
     def _render_result(self, event: FunctionToolResultEvent) -> None:
-        """A grouped style counts calls only; otherwise a failure gets its row."""
+        """A grouped style counts calls only; otherwise a failure gets its row, after the explored group it ends."""
         delegated = event.part.tool_call_id in self._delegations
         self._delegations.discard(event.part.tool_call_id)
+        if event.part.outcome != 'success':
+            self._explored.close()
         if self._group is None and not delegated and not self._grep_output.render(event):
             self._tool_output.render_result(event)
         self._tool_output.discard_call(event.part.tool_call_id)
@@ -575,6 +604,9 @@ class StreamRenderer:
                 return
             # A count would repeat the header its diff prints under.
             self._group.close()
+        elif self._explored.add(event.part, grep_shown=self._grep_output.show_output, arg_chars=self.tool_arg_chars):
+            return
+        self._explored.close()
         if self._grep_output.render(event):
             return
         if not self._tool_output.render_call(event):
@@ -582,14 +614,23 @@ class StreamRenderer:
             arguments = tool_arguments_text(event.part.args_as_dict(), max_chars=self.tool_arg_chars)
             self._tool_output.header(event.part.tool_call_id, name=name, argument=arguments)
 
+    async def print_renderable(self, renderable: RenderableType) -> None:
+        """Finish open output and print a standalone renderable followed by a blank line."""
+        await self.finish()
+        self.stop_loading()
+        self.console.print(renderable)
+        self.console.print()
+
+    async def pause(self) -> None:
+        """Flush open output before a full-screen widget borrows the screen."""
+        await self.finish()
+
     async def _render_with_plugins(self, event: AgentStreamEvent) -> bool:
         for renderer in self._renderers:
             renderable = renderer(event)
             if renderable is not None:
-                await self.finish()
-                self.stop_loading()
-                self.console.print(renderable)
-                self.console.print()
+                await self._before_plugin_renderable(event)
+                await self.print_renderable(renderable)
                 return True
         return False
 
@@ -666,6 +707,15 @@ class StreamRenderer:
         assert self._markdown is not None
         self._markdown.line(line)
 
+    async def _finish_for_echo(self) -> None:
+        await self.finish()
+
+    def _resume_after_echo(self, *, index: int | None, thinking: bool, continuation: tuple[Parser, str] | None) -> None:
+        if index is not None:
+            self._index = index
+            self._thinking = thinking
+            self._start_part(continuation)
+
     async def echo_prompt(self, text: str) -> None:
         """Print a steering prompt between streamed chunks without ending the active part."""
         index, thinking = self._index, self._thinking
@@ -673,12 +723,9 @@ class StreamRenderer:
             self._line(self._buffer)
             self._buffer = ''
         continuation = self._markdown.continuation() if self._markdown is not None else None
-        await self.finish()
+        await self._finish_for_echo()
         print_prompt(self.console, text)
-        if index is not None:
-            self._index = index
-            self._thinking = thinking
-            self._start_part(continuation)
+        self._resume_after_echo(index=index, thinking=thinking, continuation=continuation)
 
     async def finish(self) -> None:
         """Drain rendered Markdown and end any tool-call group before a plugin rendering, a widget, or the prompt appears."""
@@ -686,13 +733,14 @@ class StreamRenderer:
         self._close_group()
 
     def _close_group(self) -> None:
-        """End what tool output left open: the group's line, or the blank line a header owes."""
+        """End what tool output left open: a group's line, or the blank line a header owes."""
         self._tool_output.separate()
+        self._explored.close()
         if self._group is not None:
             self._group.close()
 
-    async def _drain(self) -> None:
-        """Flush the open Markdown part. Tool calls keep counting into their group around it."""
+    async def _drain_markdown(self) -> bool:
+        """Flush the open Markdown part and return whether it rendered visible text."""
         if self._buffer:
             self._line(self._buffer)
         if self._markdown is not None:
@@ -707,7 +755,11 @@ class StreamRenderer:
             # A cancelled close leaves the streamed rows; nothing else can reach the block to end it.
             if block is not None:
                 block.end()
-        if visible:
+        return visible
+
+    async def _drain(self) -> None:
+        """Flush the open Markdown part. Tool calls keep counting into their group around it."""
+        if await self._drain_markdown():
             self.console.print()
         self.console.file.flush()
 

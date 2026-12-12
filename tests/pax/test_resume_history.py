@@ -18,6 +18,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     NativeToolCallPart,
+    NativeToolReturnPart,
     RetryFeedbackPart,
     RetryInfo,
     SystemPromptPart,
@@ -108,6 +109,7 @@ async def test_prompts_answers_thinking_and_tool_calls_render_like_a_live_turn()
                 ThinkingPart('pondering'),
                 TextPart('**checking**'),
                 NativeToolCallPart(tool_name='web_search', tool_call_id='w1'),
+                NativeToolReturnPart('web_search', [{'url': 'https://ai.pydantic.dev/'}], tool_call_id='w1'),
                 ToolCallPart('grep', {'pattern': 'needle', 'path': 'src'}, tool_call_id='g1'),
                 ToolCallPart('lookup', {'key': 'value'}, tool_call_id='l1'),
             ]
@@ -123,9 +125,11 @@ async def test_prompts_answers_thinking_and_tool_calls_render_like_a_live_turn()
     ]
     text = await rendered(messages)
     assert '> look\n  [attachment]' in text
-    assert text.index('Thinking pondering') < text.index('checking') < text.index("● grep 'needle' in 'src'")
+    assert text.index('checking') < text.index('● web_search (provider)') < text.index("● grep 'needle' in 'src'")
+    assert '● web_search (provider)\n  ⎿ 1 result: ai.pydantic.dev\n' in text
+    assert text.index('Thinking pondering') < text.index('checking')
     assert text.index("● grep 'needle' in 'src'") < text.index('● lookup key="value"') < text.index('found it')
-    assert 'system' not in text and 'web_search' not in text and 'output invalid' not in text
+    assert 'system' not in text and 'output invalid' not in text
     assert 'pondering' not in await rendered(messages, thinking=False)
 
 
@@ -265,3 +269,41 @@ async def test_resumed_tool_calls_replay_in_the_chosen_tool_call_style(
             resume=prior.summary.id,
         )
     assert '● ping 1, pong 1\n\nsaved answer' in output.getvalue()
+
+
+async def test_fork_replay_on_released_compact_surface_prints_every_reply(tmp_path: Path) -> None:
+    """Replaying history on a released compact `PromptSurface` must not drop replies before `PartEndEvent` flushes them."""
+    replies = iter(['first reply', 'second reply', 'third reply'])
+    session = Session(
+        Agent(TestModel(call_tools=[], custom_output_text='unused')),
+        deps=None,
+        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+        workspace=tmp_path,
+    )
+    session.agent = Agent(TestModel(call_tools=[], custom_output_text=next(replies)))
+    await session.prompt('first prompt')
+    session.agent = Agent(TestModel(call_tools=[], custom_output_text=next(replies)))
+    await session.prompt('second prompt')
+    session.agent = Agent(TestModel(call_tools=[], custom_output_text=next(replies)))
+    await session.prompt('third prompt')
+
+    output = io.StringIO()
+    tick = iter(float(i) for i in range(1, 1000))
+    surface = PromptSurface(output=output, size=lambda: (80, 24), clock=lambda: next(tick))
+    console = Console(file=surface, force_terminal=True, width=80, height=24)
+
+    async def show_resumed() -> None:
+        renderer = StreamRenderer(console, stop_loading=lambda: None, smooth=False)
+        await render_history(session.messages, console=console, renderer=renderer)
+
+    session.on_resumed = show_resumed
+    surface.paint(('> ',))
+    surface.release()
+
+    await session.fork(message_count=4, title_suffix=' (fork)')
+
+    plain = Text.from_ansi(output.getvalue()).plain
+    assert plain.index('> first prompt') < plain.index('first reply')
+    assert plain.index('first reply') < plain.index('> second prompt') < plain.index('second reply')
+    assert 'third prompt' not in plain and 'third reply' not in plain
+    assert surface.transcript.printed(width=80) == ''

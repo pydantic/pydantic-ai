@@ -34,6 +34,27 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[FileSystem(), Shell(), 
 
 Each edit makes every earlier check result stale. When the run would end after an edit, it is sent back unless at least one check has run since then and the latest run of each passed: an instruction carrying `instructions` is added to the conversation and the model answers again, with its tools available. After `max_attempts` of these redirects in one run, the run ends anyway and reports it with a `CompletionUnverifiedEvent`.
 
+```mermaid
+flowchart TB
+    accTitle: Require Verification: send an unverified run back
+    accDescr: The agent edits code and tries to finish. RequireVerification checks that a check has run since the last edit and the latest run of each passed. If so, the run ends. If not, an instruction sends the agent back to run its checks before it tries to finish again. Once max_attempts redirects are used, or the agent answers a redirect without calling a tool, the run ends unverified and emits a CompletionUnverifiedEvent.
+    edit["agent edits code"]
+    finish["agent tries to finish"]
+    rv{"RequireVerification()<br/>checks since last edit,<br/>all passing?"}:::capability
+    done["run ends"]
+    redirect["instruction:<br/>run your checks"]:::capability
+    check["agent runs checks"]
+    unverified["run ends unverified<br/>CompletionUnverifiedEvent"]:::blocked
+    edit --> finish --> rv
+    rv -->|"yes"| done
+    rv -->|"no, attempts left"| redirect --> check --> finish
+    rv -.-x|"no, max_attempts used"| unverified
+    redirect -.-x|"answered with<br/>no tool call"| unverified
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 | Field | Default | Meaning |
 |---|---|---|
 | `max_attempts` | `2` | How many times per run the agent is sent back to verify |
@@ -55,9 +76,11 @@ RequireVerification(
 ## Recognizing commands
 
 - A command is read from the argument a tool's metadata names with `code_arg_name`, on tools whose metadata sets `code_arg_language='shell'`, as `Shell`'s `run_command` and `shell` tools do.
-- A command's exit status is that of its last `;`- or newline-separated statement, so a command counts as a check when one of the `&&`-joined steps of that statement starts with a match for a `verification_commands` pattern, after any leading `NAME=value` assignments. `cd pkg; pytest` counts, and `pytest; echo done` does not. A probe such as `pytest --version`, `--help`, or `--collect-only` is not a check. A statement with `|`, `||`, a background `&`, or a command substitution does not count, and neither does a command with `exit`, `exec`, or `return`, because the exit status can then hide a failed check. File-descriptor duplications such as `2>&1`, and separators and pipes inside quotes, are ignored for this.
+- A command counts as a check when one of the `&&`-joined steps of its last statement starts with a `verification_commands` match, after any leading `NAME=value` assignments. `cd pkg; pytest`, `make build && pytest` and `CI=1 pytest` count, and `pytest; echo done` does not.
+- A probe such as `pytest --version` is not a check. Neither is a command whose exit status can hide a failed check, such as one with a pipe, `||`, or a background `&` (`2>&1` is fine).
 - A command counts as an edit when an `edit_commands` pattern matches anywhere in it outside quoted strings. The default `>` pattern skips `->`, `>&`, and redirections to `/dev/null`. An edit command is not also a check, so `ruff check --fix` makes earlier checks stale and leaves the run with none.
-- A check passed when `run_command` reports no `[exit code: N]`, timeout, or file-size limit notice, or when the `shell` tool reports an `exit_code` of `0`. Results are read in the formats of `Shell`'s tools and of ACP's `run_command`, which reports `[exited with code N]` or `[terminated by signal S]`. Only the `shell` tool's result, recognized by its `PID: ... (supervisor; ...)` handles, is read for a JSON status, so a check whose own output ends in JSON still counts. A custom shell tool must end a failed command's result with one of these lines, or its failures count as passes. A command started with `start_command` or the `shell` tool's background mode, or still running when the `shell` tool returns, never counts as a check, even after it finishes, and clears the result of an earlier run of the same command. Run checks in the foreground.
+- A check passed when `run_command` reports no `[exit code: N]`, timeout, or file-size limit notice, or when the `shell` tool reports an `exit_code` of `0`. ACP's `run_command` results are read too. A custom shell tool must end a failed command's result with `[exit code: N]`, `[exited with code N]` or `[terminated by signal S]`, or its failures count as passes.
+- A command run in the background (`start_command` or the `shell` tool's background mode), or still running when its tool returns, never counts as a check and clears the earlier result of the same command. Run checks in the foreground.
 - Results are kept per command text, not per working directory. With `Shell(persist_cwd=True)`, a later run of the same command in another directory replaces the earlier result. Use a command that names its directory, such as `cd pkg && pytest`, when the directory matters.
 - Results are read before [Tool Output Limits](../tool_output_limits/) truncates, spills, or summarizes them, wherever it is listed.
 - Calls from one model response run in parallel. A check that started before an edit in another call finished records no result, as it may have checked the code from before the edit.
@@ -92,7 +115,7 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[FileSystem(), Shell(), 
 
 - A redirect costs at least one more model request, more when the model runs checks during it, and counts toward [`UsageLimits`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits) like any other request.
 - The instruction is a `VerificationRequiredPart`, an [`InstructionCapabilityPart`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.InstructionCapabilityPart) kind (a [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) in the application's voice) whose `attempt` field holds the redirect number and never reaches the model. It keeps the default conversation scope, so it stays in the message history. Find redirects by `isinstance(part, VerificationRequiredPart)` (from `pydantic_ai_harness.require_verification`), not by their text.
-- Edits, check results, and attempts live in the instance `for_run` creates for each run, so each run starts with none and compaction does not reset them.
+- Edits, check results, and attempts are kept per run, so each run starts with none and compaction does not reset them.
 - A run resumed after a pause for [deferred tools](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/), such as an approval, still knows about the successful `write_file` and `edit_file` edits made earlier in the same turn (not denied or failed ones): they are read from the message history. So are shell edit commands, for tools offered in the resumed run. Check results from before the pause are not, so the resumed run is sent back if it edited code earlier in the turn and has not run a check since resuming.
 - A model that answers a redirect without calling a tool, such as by explaining a blocker, is not sent back again: the run ends and emits the `CompletionUnverifiedEvent`.
 
@@ -115,6 +138,7 @@ Each redirect records a zero-duration `verification required` span with `require
 - Any edit makes every earlier check stale, including checks of code the edit cannot affect. Telling them apart would need each check's full dependency closure (fixtures, configuration, imports), and a wrong guess would let unverified work through, so the capability prefers an extra check.
 - Edits made through other tools, such as a custom file tool, are not recorded.
 - [Refine Output](../refine_output/) asks the agent to review its answer. `RequireVerification` asks it to run checks, and only after it edited code. With both on one agent, each sends the run back for its own reason.
+- [Wrap Up at Limits](../wrap_up_at_limits/) makes the final request answer without tools; `RequireVerification` does not send that response back, ending the run with it and emitting `CompletionUnverifiedEvent`.
 - [Permissions](../permissions/) may ask a person before a check runs. A denied check is not a check result.
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/require_verification/).

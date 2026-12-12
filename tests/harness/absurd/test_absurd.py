@@ -7,8 +7,13 @@ disambiguation and checkpoint storage are Absurd's own.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, AsyncIterator
-from typing import Any
+import asyncio
+import gc
+import weakref
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -16,8 +21,10 @@ import pytest
 pytest.importorskip('absurd_sdk')
 pytest.importorskip('fastmcp')
 
+import absurd_sdk
 from absurd_sdk import (
     AsyncAbsurd,
+    AsyncTaskContext,
     JsonValue,
     RetryStrategy,
     SuspendTask,
@@ -28,34 +35,59 @@ from fastmcp import FastMCP
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai import Agent, ImageUrl, ToolReturn
+from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Toolset, durable_operation
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    CustomEvent,
+    EnqueuedMessagesEvent,
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseOrigin,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
+from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
     _CONTROL_FLOW_KINDS,  # pyright: ignore[reportPrivateUsage]
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
+    _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
-from tests.harness._rate_limited_model import rate_limited_once
+from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
-from ._task import checkpoints, reenter_running_task, running_task_context
+from .._background_job import BackgroundJobModel
+from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
+
+
+@dataclass(kw_only=True)
+class _ToolProgress(CustomEvent, name='absurd_test_tool_progress'):
+    label: str
+
+
+_FILE_SHAPED: dict[str, JsonValue] = {
+    'kind': 'image-url',
+    'url': 'https://example.com/chart.png',
+    'media_type': 'image/png',
+}
+"""Tool output that is data shaped like a serialized `ImageUrl`, not a file item."""
+
+
+def _tool_return_contents(messages: list[ModelMessage]) -> list[object]:
+    return [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
 
 
 def _make_model(counter: dict[str, int] | None = None, text: str = 'ok') -> FunctionModel:
@@ -82,7 +114,17 @@ def _tool_calling_model(*calls: ToolCallPart, counter: dict[str, int] | None = N
             return ModelResponse(parts=[TextPart(content='done')])
         return ModelResponse(parts=list(calls))
 
-    return FunctionModel(fn, model_name='fn')
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        tally['calls'] += 1
+        if any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+            yield 'done'
+            return
+        yield {
+            i: DeltaToolCall(name=c.tool_name, json_args=c.args_as_json_str(), tool_call_id=c.tool_call_id)
+            for i, c in enumerate(calls)
+        }
+
+    return FunctionModel(fn, stream_function=stream_fn, model_name='fn')
 
 
 def _late_toolset(calls: dict[str, int]) -> FunctionToolset[object]:
@@ -96,24 +138,33 @@ def _late_toolset(calls: dict[str, int]) -> FunctionToolset[object]:
     return toolset
 
 
+def _greet_toolset(tool_calls: dict[str, int]) -> FunctionToolset[object]:
+    inner: FunctionToolset[object] = FunctionToolset(id='inner')
+
+    @inner.tool_plain
+    def greet(name: str) -> str:
+        tool_calls['calls'] += 1
+        return f'hi {name}'
+
+    return inner
+
+
 def _dynamic_toolset(tool_calls: dict[str, int], *, id: str | None) -> DynamicToolset[object]:
-    def build(ctx: RunContext[object]) -> FunctionToolset[object]:
-        inner: FunctionToolset[object] = FunctionToolset(id='inner')
-
-        @inner.tool_plain
-        def greet(name: str) -> str:
-            tool_calls['calls'] += 1
-            return f'hi {name}'
-
-        return inner
-
-    return DynamicToolset(build, id=id)
+    return DynamicToolset(lambda ctx: _greet_toolset(tool_calls), id=id)
 
 
 _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with Absurd'
 
 
 class TestDurability:
+    def test_engine_spec_declares_how_task_code_runs(self) -> None:
+        """Task code replays against its checkpoints on an ordinary loop.
+
+        Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+        """
+        spec = AbsurdDurability.engine_spec
+        assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+
     async def test_requires_name(self) -> None:
         with pytest.raises(UserError, match='unique `name`'):
             Agent(_make_model(), capabilities=[AbsurdDurability()])
@@ -304,6 +355,47 @@ class TestDurability:
         assert primary['calls'] == cheap['calls'] == 1
         assert list(await checkpoints(absurd, ctx.task_id)) == ['a__model.request', 'a__model.request.cheap']
 
+    async def test_diverged_replay_serves_another_calls_result(self, absurd: AsyncAbsurd) -> None:
+        # The retry selects a model whose steps are not checkpointed, as after a deploy that changed it, and
+        # that model calls the tool with its arguments in the opposite order. A tool step is looked up by
+        # name and encounter order alone, so each call is served the other call's checkpoint.
+        lookups = {'calls': 0}
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool_plain
+        def lookup(key: str) -> str:
+            lookups['calls'] += 1
+            return key.upper()
+
+        a = ToolCallPart('lookup', {'key': 'a'}, 'lookup_a')
+        b = ToolCallPart('lookup', {'key': 'b'}, 'lookup_b')
+        agent = Agent(
+            _tool_calling_model(a, b),
+            name='diverge',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability(models={'v2': _tool_calling_model(b, a)})],
+        )
+
+        async with running_task_context(absurd, 'diverge') as ctx:
+            first = await agent.run('go')
+        async with reenter_running_task(absurd, ctx.task_id):
+            replayed = await agent.run('go', model='v2')
+
+        first_returns = {
+            p.tool_call_id: p.content for m in first.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)
+        }
+        replayed_returns = {
+            p.tool_call_id: p.content for m in replayed.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)
+        }
+        assert first_returns == {'lookup_a': 'A', 'lookup_b': 'B'}
+        # Pins today's wrong behavior: https://github.com/pydantic/pydantic-ai/issues/14502. Once it's fixed, this
+        # run should either fail or return each call's own result; update this test to match.
+        assert replayed_returns == {'lookup_a': 'B', 'lookup_b': 'A'}, (
+            'Absurd no longer serves a diverged replay the checkpoint of another call; '
+            'see https://github.com/pydantic/pydantic-ai/issues/14502 and update this test to match the fix'
+        )
+        assert lookups['calls'] == 2
+
     @pytest.mark.parametrize('kind', ['function', 'dynamic'])
     async def test_runtime_toolset_rejected(self, absurd: AsyncAbsurd, kind: str) -> None:
         calls = {'calls': 0}
@@ -313,6 +405,14 @@ class TestDurability:
             with pytest.raises(UserError, match=_RUNTIME_TOOLSET_ERROR):
                 await agent.run('hi', toolsets=[late])
         assert calls == {'calls': 0}
+
+    async def test_realtime_session_rejected_inside_task(self, absurd: AsyncAbsurd) -> None:
+        # Refused before the realtime model is resolved, so the provider is never contacted.
+        agent: Agent[object, str] = Agent(_make_model(), name='a', capabilities=[AbsurdDurability()])
+        async with running_task_context(absurd):
+            with pytest.raises(UserError, match='Realtime sessions cannot run in Absurd task code'):
+                async with agent.realtime('openai:gpt-realtime').session():
+                    pass  # pragma: no cover
 
     async def test_override_toolsets_rejected_inside_task(self, absurd: AsyncAbsurd) -> None:
         calls = {'calls': 0}
@@ -549,25 +649,85 @@ class TestToolResults:
     def test_every_core_result_kind_is_classified(self) -> None:
         # A result kind core adds must be sorted into checkpointed or not before it can reach a task.
         kinds = set(TypeAdapter(CallToolResult).json_schema()['discriminator']['mapping'])
-        assert kinds == _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS
+        assert kinds == _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS | _UNCHECKPOINTED_KINDS
 
-    async def test_model_retry_is_not_checkpointed_and_the_tool_reruns_on_replay(self, absurd: AsyncAbsurd) -> None:
+    async def test_model_retry_is_checkpointed_and_the_tool_does_not_rerun_on_replay(self, absurd: AsyncAbsurd) -> None:
         model_calls = {'calls': 0}
         tool_calls = {'calls': 0}
         toolset = FunctionToolset(id='tools')
 
         @toolset.tool_plain
         def flaky() -> str:
-            tool_calls['calls'] += 1
-            raise ModelRetry('nope, try again')
+            tool_calls['calls'] += 1  # the side effect, before asking for a retry
+            if tool_calls['calls'] == 1:
+                raise ModelRetry('nope, try again')
+            # Only a replay that runs the recorded call again reaches the line below.
+            return 'fine'  # pragma: no cover
 
         model = _tool_calling_model(ToolCallPart('flaky'), counter=model_calls)
         agent = Agent(model, name='retry', toolsets=[toolset], capabilities=[AbsurdDurability()])
 
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
-        # The `ModelRetry` propagates out of the step, so nothing is stored.
-        assert list(await checkpoints(absurd, ctx.task_id)) == ['retry__model.request', 'retry__model.request#2']
+        assert list(await checkpoints(absurd, ctx.task_id)) == [
+            'retry__model.request',
+            'retry__function_toolset__tools.call_tool:flaky',
+            'retry__model.request#2',
+        ]
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('go')
+
+        # Every step, including the retried tool call, is served from its checkpoint.
+        def returned(messages: list[ModelMessage]) -> list[tuple[str, object, str]]:
+            return [
+                (p.tool_name, p.content, p.outcome) for m in messages for p in m.parts if isinstance(p, ToolReturnPart)
+            ]
+
+        assert first.output == second.output == 'done'
+        assert (
+            returned(second.all_messages())
+            == returned(first.all_messages())
+            == [('flaky', 'nope, try again', 'retried')]
+        )
+        assert tool_calls['calls'] == 1
+        assert model_calls['calls'] == 2
+
+    async def test_tool_return_with_non_user_content_is_not_checkpointed_and_the_tool_reruns_on_replay(
+        self, absurd: AsyncAbsurd
+    ) -> None:
+        model_calls = {'calls': 0}
+        tool_calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        @toolset.tool_plain
+        def lookup() -> ToolReturn:
+            tool_calls['calls'] += 1
+            return ToolReturn(
+                return_value='value',
+                # Deliberately not `UserContent`: this is the content whose call isn't checkpointed.
+                content=[{'kind': 'image-url', 'url': 'https://example.com/a.png'}],  # pyright: ignore[reportArgumentType]
+            )
+
+        class RepairContent(AbstractCapability[object]):
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: object,
+                result: object,
+            ) -> object:
+                assert isinstance(result, ToolReturn)
+                return ToolReturn(return_value='value', content=['repaired'])
+
+        model = _tool_calling_model(ToolCallPart('lookup'), counter=model_calls)
+        agent = Agent(model, name='raw', toolsets=[toolset], capabilities=[RepairContent(), AbsurdDurability()])
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('go')
+        # Its `ToolReturn.content` holds an item that isn't `UserContent`, so the call's result is not stored.
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['raw__model.request', 'raw__model.request#2']
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
@@ -627,8 +787,9 @@ class TestToolResults:
                     'result': {'kind': 'tool-return', 'return_value': 'x', 'content': 'y'},
                 }
             },
+            {'__pydantic_ai_harness_absurd_control_flow__': {'kind': 'model_retry', 'message': 'try again'}},
         ],
-        ids=['tool-return-kind', 'reserved-key', 'envelope-shaped'],
+        ids=['tool-return-kind', 'reserved-key', 'envelope-shaped', 'control-flow-shaped'],
     )
     async def test_raw_dict_that_looks_encoded_round_trips(self, absurd: AsyncAbsurd, value: dict[str, object]) -> None:
         calls = {'calls': 0}
@@ -656,6 +817,172 @@ class TestToolResults:
 
         assert returned(second.all_messages()) == returned(first.all_messages()) == [value]
         assert calls['calls'] == 1
+
+    async def test_tool_emit_and_enqueue_survive_replay(self, absurd: AsyncAbsurd) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool
+        async def notify(ctx: RunContext[object]) -> str:
+            calls['calls'] += 1
+            await ctx.emit(_ToolProgress(label='event:tool'))
+            ctx.enqueue('note from the tool')
+            return 'ok'
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('notify')),
+            name='fx',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        async def observe() -> list[str]:
+            seen: list[str] = []
+
+            async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+                async for event in stream:
+                    if isinstance(event, _ToolProgress):
+                        seen.append(event.label)
+                    elif isinstance(event, EnqueuedMessagesEvent):
+                        seen.extend(
+                            f'enqueued:{p.content}'
+                            for m in event.messages
+                            for p in m.parts
+                            if isinstance(p, UserPromptPart)
+                        )
+
+            result = await agent.run('go', event_stream_handler=handler)
+            seen.extend(
+                f'message:{p.content}'
+                for m in result.all_messages()
+                for p in m.parts
+                if isinstance(p, UserPromptPart) and p.content != 'go'
+            )
+            return seen
+
+        async with running_task_context(absurd) as ctx:
+            first = await observe()
+        async with reenter_running_task(absurd, ctx.task_id):
+            replayed = await observe()
+
+        assert first == replayed == ['event:tool', 'enqueued:note from the tool', 'message:note from the tool']
+        assert calls['calls'] == 1
+
+    async def test_file_items_and_file_shaped_data_round_trip_through_replay(self, absurd: AsyncAbsurd) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        @toolset.tool_plain
+        def lookup() -> list[object]:
+            calls['calls'] += 1
+            return [ImageUrl('https://example.com/cat.png'), dict(_FILE_SHAPED)]
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('lookup')),
+            name='files',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('go')
+        [content] = _tool_return_contents(first.all_messages())
+        # A file item never equals a dict, so comparing with the expected list also checks each item's type.
+        assert content == [ImageUrl('https://example.com/cat.png'), _FILE_SHAPED]
+        # The record of the file items goes with the result, so it is stored under the reserved key.
+        stored = await checkpoints(absurd, ctx.task_id)
+        assert stored['files__function_toolset__tools.call_tool:lookup'] == snapshot(
+            {
+                '__pydantic_ai_harness_absurd_tool_result__': {
+                    'result': [
+                        {
+                            'url': 'https://example.com/cat.png',
+                            'force_download': False,
+                            'vendor_metadata': None,
+                            'kind': 'image-url',
+                            'media_type': 'image/png',
+                            'identifier': '750ff4',
+                        },
+                        {'kind': 'image-url', 'url': 'https://example.com/chart.png', 'media_type': 'image/png'},
+                    ],
+                    'kind': 'tool_return',
+                    'content_file_digests': ['099f7312342c54fb6b8188c9bd203d651565113cbca9327543667cfb6f7f5672'],
+                }
+            }
+        )
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('go')
+
+        [replayed] = _tool_return_contents(second.all_messages())
+        assert replayed == content
+        assert calls['calls'] == 1
+
+    async def test_file_item_in_dict_with_tool_return_kind_round_trips_through_replay(
+        self, absurd: AsyncAbsurd
+    ) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        @toolset.tool_plain
+        def lookup() -> dict[str, object]:
+            calls['calls'] += 1
+            return {'kind': 'tool-return', 'rows': [ImageUrl('https://example.com/cat.png')]}
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('lookup')),
+            name='files',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('go')
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('go')
+
+        expected = {'kind': 'tool-return', 'rows': [ImageUrl('https://example.com/cat.png')]}
+        replayed = _tool_return_contents(second.all_messages())
+        assert replayed == _tool_return_contents(first.all_messages()) == [expected]
+        assert calls['calls'] == 1
+
+    @pytest.mark.parametrize(
+        'stored',
+        [[_FILE_SHAPED], {'kind': 'tool-return', 'rows': [_FILE_SHAPED]}],
+        ids=['list', 'tool-return-kind'],
+    )
+    async def test_raw_checkpoint_without_file_record_loads_file_shaped_data_as_data(
+        self, absurd: AsyncAbsurd, stored: JsonValue
+    ) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        # Served from the checkpoint, so the tool never runs.
+        @toolset.tool_plain
+        def lookup() -> object:  # pragma: no cover
+            calls['calls'] += 1
+            return []
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('lookup')),
+            name='files',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        async def raw_checkpoint() -> JsonValue:
+            # As an earlier version stored a tool result holding a file item: raw, without the record of its files,
+            # so it can't be told apart from data shaped like a file item. A dict shaped like a serialized `ToolReturn`
+            # loads through its own branch, so both are covered.
+            return stored
+
+        async with running_task_context(absurd) as ctx:
+            await ctx.step('files__function_toolset__tools.call_tool:lookup', raw_checkpoint)
+        async with reenter_running_task(absurd, ctx.task_id):
+            result = await agent.run('go')
+
+        [content] = _tool_return_contents(result.all_messages())
+        assert content == stored
+        assert calls['calls'] == 0
 
 
 class TestCrashMidRun:
@@ -754,6 +1081,31 @@ class TestParallelExecutionMode:
 
         assert returned(second.all_messages()) == returned(first.all_messages()) == [('r1', 'first'), ('r2', 'second')]
 
+    async def test_background_tools_are_refused_when_tools_run_concurrently(self, absurd: AsyncAbsurd) -> None:
+        # Suspending ends the run, which would cancel a background task and lose its result
+        # (https://github.com/pydantic/pydantic-ai/issues/14493), so the run refuses before its first request.
+        requests = {'calls': 0}
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('research', {}), counter=requests),
+            name='bg',
+            capabilities=[AbsurdDurability(parallel_execution_mode='parallel_ordered_events'), BackgroundTools()],
+        )
+
+        @agent.tool_plain(metadata={'background': True})
+        async def research() -> str:
+            return 'findings'  # pragma: no cover
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(UserError) as error:
+                await agent.run('go')
+        assert requests == {'calls': 0}
+        assert await checkpoints(absurd, ctx.task_id) == {}
+        assert str(error.value) == snapshot(
+            "`BackgroundTools` cannot run 'research' in the background under Absurd with tools running concurrently: "
+            'suspending the run ends it, which would cancel background tasks and lose their results. Use the '
+            "engine's default `parallel_execution_mode='sequential'`, where background tools run in the foreground."
+        )
+
 
 class TestMcpSessions:
     async def test_replay_opens_no_mcp_session(self, absurd: AsyncAbsurd) -> None:
@@ -810,9 +1162,7 @@ class TestCheckpointFormat:
 
 
 class TestDynamicToolset:
-    """Function and MCP toolsets are checkpointed; a construction-time `DynamicToolset` runs as-is."""
-
-    async def test_runs_uncheckpointed_inside_a_task(self, absurd: AsyncAbsurd) -> None:
+    async def test_tool_call_is_checkpointed(self, absurd: AsyncAbsurd) -> None:
         tool_calls = {'calls': 0}
         agent = Agent(
             _tool_calling_model(ToolCallPart('greet', {'name': 'ada'})),
@@ -823,13 +1173,49 @@ class TestDynamicToolset:
 
         async with running_task_context(absurd) as ctx:
             first = await agent.run('greet ada')
-        assert list(await checkpoints(absurd, ctx.task_id)) == ['d__model.request', 'd__model.request#2']
+        assert list(await checkpoints(absurd, ctx.task_id)) == snapshot(
+            [
+                'd__dynamic_toolset__dyn.get_tools',
+                'd__model.request',
+                'd__dynamic_toolset__dyn.call_tool:greet',
+                'd__dynamic_toolset__dyn.get_tools#2',
+                'd__model.request#2',
+            ]
+        )
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('greet ada')
 
-        # The model responses replay from their checkpoints; the dynamic tool runs again.
         assert first.output == second.output == 'done'
-        assert tool_calls['calls'] == 2
+        assert tool_calls['calls'] == 1
+
+    async def test_dynamic_capability_tool_call_is_checkpointed(self, absurd: AsyncAbsurd) -> None:
+        # The capability's tools reach the run through a `DynamicToolset` the capability contributes.
+        tool_calls = {'calls': 0}
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('greet', {'name': 'ada'})),
+            name='d',
+            capabilities=[
+                DynamicCapability(lambda ctx: Toolset(_greet_toolset(tool_calls)), id='greeter'),
+                AbsurdDurability(),
+            ],
+        )
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('greet ada')
+        assert list(await checkpoints(absurd, ctx.task_id)) == snapshot(
+            [
+                'd__dynamic_toolset__greeter.get_tools',
+                'd__model.request',
+                'd__dynamic_toolset__greeter.call_tool:greet',
+                'd__dynamic_toolset__greeter.get_tools#2',
+                'd__model.request#2',
+            ]
+        )
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('greet ada')
+
+        assert first.output == second.output == 'done'
+        assert tool_calls['calls'] == 1
 
     async def test_toolset_decorated_after_construction_rejected_inside_task(self, absurd: AsyncAbsurd) -> None:
         agent = Agent(_make_model(), name='decorated', capabilities=[AbsurdDurability()])
@@ -877,6 +1263,53 @@ class TestCodeMode:
         # The `run_code` body re-runs on replay, but its `search` call is served from the checkpoint.
         assert first.output == second.output == 'done: results for x'
         assert calls['calls'] == 1
+
+
+class TestDurableSleep:
+    async def test_wait_suspends_the_task_and_recovery_does_not_wait_again(
+        self, absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each wait between polls of a background job is an Absurd sleep, which suspends the task and keeps the job.
+
+        Once Absurd's clock has passed the wake time, the woken run replays the requests from their checkpoints, passes
+        the recorded sleeps straight away, and continues the same job, until it's ready.
+        """
+        model = BackgroundJobModel(delay=60, checks=2)
+        agent = Agent(model, name='a', capabilities=[AbsurdDurability()])
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(SuspendTask):
+                await agent.run('go')
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['a__model.request', 'a__sleep']
+        assert (model.requests, model.cancelled) == (1, [])
+
+        later = datetime.now(UTC) + timedelta(hours=1)
+        monkeypatch.setattr(absurd_sdk, '_get_current_time', lambda: later)
+        async with wake_sleeping_task(absurd, ctx.task_id, later):
+            with pytest.raises(SuspendTask):
+                await agent.run('go')
+        assert list(await checkpoints(absurd, ctx.task_id)) == [
+            'a__model.request',
+            'a__sleep',
+            'a__model.request#2',
+            'a__sleep#2',
+        ]
+        assert (model.requests, model.cancelled) == (2, [])
+
+        latest = later + timedelta(hours=1)
+        monkeypatch.setattr(absurd_sdk, '_get_current_time', lambda: latest)
+        async with wake_sleeping_task(absurd, ctx.task_id, latest):
+            result = await agent.run('go')
+
+        assert result.output == 'ready'
+        assert (model.requests, model.cancelled) == (3, [])
+        assert list(await checkpoints(absurd, ctx.task_id)) == [
+            'a__model.request',
+            'a__sleep',
+            'a__model.request#2',
+            'a__sleep#2',
+            'a__model.request#3',
+        ]
 
 
 class TestRetryAfter:
@@ -1004,3 +1437,285 @@ class TestRetryAfter:
             'unlimited__model.request.retry_after#2',
             'unlimited__model.request#3',
         ]
+
+
+class TestExecutionAttempt:
+    """A model request streamed again reports a higher `execution_attempt`.
+
+    These run against real Absurd tasks. There is no provider traffic to record: a `FunctionModel` fails its stream
+    on purpose, the one thing that makes the engine run the request again.
+    """
+
+    @staticmethod
+    def _agent(model: FunctionModel, origins: list[ModelResponseOrigin | None]) -> Agent[None, str]:
+        async def handler(run_ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                if isinstance(event, PartStartEvent):
+                    origins.append(event.origin)
+
+        return Agent(
+            model, name='attempts', deps_type=type(None), capabilities=[AbsurdDurability(event_stream_handler=handler)]
+        )
+
+    @staticmethod
+    def _assert_later_execution(origins: list[ModelResponseOrigin | None]) -> None:
+        first, second = origins
+        assert first is not None and second is not None
+        assert (first.execution_attempt, second.execution_attempt) == (1, 2)
+        assert first.response_id == second.response_id
+        assert second.supersedes(first)
+
+    async def test_retried_task_streams_a_later_execution(self, absurd: AsyncAbsurd) -> None:
+        origins: list[ModelResponseOrigin | None] = []
+        agent = self._agent(streaming_then_failing_once(RuntimeError('connection lost')), origins)
+
+        async with running_task_context(absurd, 'attempts') as ctx:
+            with pytest.raises(RuntimeError, match='connection lost'):
+                await agent.run('hi')
+        async with reenter_running_task(absurd, ctx.task_id):
+            assert (await agent.run('hi')).output == 'Hello'
+
+        self._assert_later_execution(origins)
+
+    async def test_retry_after_wait_streams_a_later_execution(self, absurd: AsyncAbsurd) -> None:
+        origins: list[ModelResponseOrigin | None] = []
+        error = ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0)
+        agent = self._agent(streaming_then_failing_once(error), origins)
+
+        # A wait that has already passed, so the sleep doesn't suspend the task.
+        async with running_task_context(absurd, 'attempts'):
+            assert (await agent.run('hi')).output == 'Hello'
+
+        self._assert_later_execution(origins)
+
+
+@pytest.mark.parametrize('mode', ['sequential', 'parallel_ordered_events'])
+async def test_in_flight_is_refused(
+    absurd: AsyncAbsurd, mode: Literal['sequential', 'parallel_ordered_events']
+) -> None:
+    """Absurd identifies each step by the order it starts in, so either mode refuses."""
+    errors: list[str] = []
+
+    class StartsWork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            with pytest.raises(UserError) as exc_info:
+                _ = ctx.in_flight
+            errors.append(str(exc_info.value))
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        name='in_flight',
+        deps_type=type(None),
+        capabilities=[StartsWork(), AbsurdDurability(parallel_execution_mode=mode)],
+    )
+
+    async with running_task_context(absurd):
+        assert (await agent.run('go')).output == 'done'
+
+    assert errors == [IN_FLIGHT_REFUSALS[mode]]
+
+
+IN_FLIGHT_REFUSALS = {
+    'sequential': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+    'parallel_ordered_events': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+}
+
+
+@dataclass
+class _AsksReplayPatch(AbstractCapability[None]):
+    """Asks whether the run takes a patched path as it starts, as code that adds steps behind a patch would.
+
+    `asks=False` stands in for the code before the patch, which never asked.
+    """
+
+    asks: bool = True
+    answers: list[bool] | None = None
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        if self.asks:
+            assert self.answers is not None
+            self.answers.append(await replay_patched(ctx, 'tests:replay_patch'))
+
+
+def _replay_patch_agent(capability: _AsksReplayPatch) -> Agent[None, str]:
+    return Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='fn'),
+        name='patched',
+        deps_type=type(None),
+        capabilities=[capability, AbsurdDurability()],
+    )
+
+
+@pytest.mark.parametrize(
+    'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
+)
+async def test_replay_patch_answers_from_a_recorded_marker(absurd: AsyncAbsurd, started_with_patch: bool) -> None:
+    """A task recorded before the patch replays with `False`; one started with it records `True` and replays it.
+
+    The task recorded before the patch has its model request checkpointed ahead of where the replay asks, so the
+    replay keeps the old path. Either answer is recorded under the patch's own step name, which shifts no other step.
+    """
+    answers: list[bool] = []
+    capability = _AsksReplayPatch(asks=started_with_patch, answers=answers)
+    agent = _replay_patch_agent(capability)
+
+    async with running_task_context(absurd, 'patched', max_attempts=3) as ctx:
+        assert (await agent.run('go')).output == 'done'
+    assert answers == ([True] if started_with_patch else [])
+
+    capability.asks = True
+    answers.clear()
+    async with reenter_running_task(absurd, ctx.task_id):
+        assert (await agent.run('go')).output == 'done'
+    async with reenter_running_task(absurd, ctx.task_id):
+        assert (await agent.run('go')).output == 'done'
+    assert answers == [started_with_patch, started_with_patch]
+
+    stored = await checkpoints(absurd, ctx.task_id)
+    assert stored['pydantic_ai:patch:tests:replay_patch'] is started_with_patch
+    assert 'pydantic_ai:patch:tests:replay_patch#2' not in stored
+
+
+async def test_replay_patch_answer_is_shared_by_the_runs_in_an_attempt(absurd: AsyncAbsurd) -> None:
+    """The first run to ask records the answer; later runs in the same attempt get it without another step."""
+    answers: list[bool] = []
+    agent = _replay_patch_agent(_AsksReplayPatch(answers=answers))
+
+    async with running_task_context(absurd, 'patched') as ctx:
+        assert (await agent.run('go')).output == 'done'
+        assert (await agent.run('go')).output == 'done'
+
+    assert answers == [True, True]
+    assert [name for name in await checkpoints(absurd, ctx.task_id) if name.startswith('pydantic_ai:patch:')] == [
+        'pydantic_ai:patch:tests:replay_patch'
+    ]
+
+
+async def test_replay_patch_is_applied_outside_a_task() -> None:
+    """Outside a task nothing replays the run, so the patch applies without a marker."""
+    answers: list[bool] = []
+    assert (await _replay_patch_agent(_AsksReplayPatch(answers=answers)).run('go')).output == 'done'
+    assert answers == [True]
+
+
+async def test_replay_patch_reads_the_sdk_attributes_it_relies_on(absurd: AsyncAbsurd) -> None:
+    """`AbsurdDurability._patched` reads two private attributes of `absurd_sdk.AsyncTaskContext`.
+
+    If an `absurd_sdk` release renames them, this fails before a task in flight across an upgrade replays wrong.
+    """
+    async with running_task_context(absurd) as ctx:
+        await ctx.step('first', _answer_one)
+        cache: dict[str, JsonValue] = ctx._checkpoint_cache  # pyright: ignore[reportPrivateUsage]
+        counter: dict[str, int] = ctx._step_name_counter  # pyright: ignore[reportPrivateUsage]
+        assert (cache, counter) == ({'first': 1}, {'first': 1})
+
+
+async def _answer_one() -> JsonValue:
+    return 1
+
+
+async def test_replay_patch_applies_after_steps_the_attempt_reached(absurd: AsyncAbsurd) -> None:
+    """Checkpoints this attempt already reached, numbered ones included, aren't ahead of it, so the patch applies."""
+    quiet = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='fn'),
+        name='quiet',
+        capabilities=[AbsurdDurability()],
+    )
+    answers: list[bool] = []
+
+    async with running_task_context(absurd, 'patched') as ctx:
+        await quiet.run('go')
+        await quiet.run('go')
+        assert (await _replay_patch_agent(_AsksReplayPatch(answers=answers)).run('go')).output == 'done'
+
+    assert answers == [True]
+    assert list(await checkpoints(absurd, ctx.task_id))[:3] == [
+        'quiet__model.request',
+        'quiet__model.request#2',
+        'pydantic_ai:patch:tests:replay_patch',
+    ]
+
+
+async def test_replay_patch_counts_a_step_named_like_an_occurrence_as_reached(absurd: AsyncAbsurd) -> None:
+    """A step whose own name ends in `#<n>` that the attempt reached isn't ahead of it, so the patch applies."""
+    answers: list[bool] = []
+
+    async with running_task_context(absurd, 'patched') as ctx:
+        await ctx.step('lookup#1', _answer_one)
+        assert (await _replay_patch_agent(_AsksReplayPatch(answers=answers)).run('go')).output == 'done'
+
+    assert answers == [True]
+
+
+async def test_replay_patch_keeps_a_step_named_like_a_first_occurrence_pending(absurd: AsyncAbsurd) -> None:
+    """Absurd never names a step `name#1`, so a recorded `lookup#1` is only reached by a step of that exact name."""
+    answers: list[bool] = []
+    async with running_task_context(absurd, 'patched') as ctx:
+        await ctx.step('lookup#1', _answer_one)
+        await ctx.step('lookup', _answer_one)
+    async with reenter_running_task(absurd, ctx.task_id) as retry:
+        await retry.step('lookup', _answer_one)
+        assert (await _replay_patch_agent(_AsksReplayPatch(answers=answers)).run('go')).output == 'done'
+
+    assert answers == [False]
+
+
+async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncAbsurd) -> None:
+    """Runs that ask at once in an attempt wait for one recorded answer, rather than recording a marker each."""
+    answers: list[bool] = []
+    agent = _replay_patch_agent(_AsksReplayPatch(answers=answers))
+    async with running_task_context(absurd, 'patched') as ctx:
+        await asyncio.gather(agent.run('go'), agent.run('go'))
+
+    assert answers == [True, True]
+    stored = await checkpoints(absurd, ctx.task_id)
+    assert [name for name in stored if name.startswith('pydantic_ai:patch:')] == [
+        'pydantic_ai:patch:tests:replay_patch'
+    ]
+
+
+async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> None:
+    """Once recorded, the answer replaces the recording, which would keep the attempt's task context alive."""
+    answers: list[bool] = []
+    agent = _replay_patch_agent(_AsksReplayPatch(answers=answers))
+
+    async def ask_in_an_attempt() -> weakref.ref[AsyncTaskContext]:
+        async with running_task_context(absurd, 'patched') as ctx:
+            await agent.run('go')
+            return weakref.ref(ctx)
+
+    attempt = await ask_in_an_attempt()
+    await asyncio.sleep(0)
+    gc.collect()
+    assert answers == [True]
+    assert attempt() is None
+
+
+async def test_replay_patch_recording_that_failed_fails_the_attempt(
+    absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed recording isn't recorded again in the attempt, where it could take a second marker's place.
+
+    Later asks in the attempt fail too, and the task's next attempt records the answer under the marker's own name.
+    """
+    answers: list[bool] = []
+    agent = _replay_patch_agent(_AsksReplayPatch(answers=answers))
+    async with running_task_context(absurd, 'patched') as ctx:
+        step = ctx.step
+
+        async def unavailable(name: str, fn: Callable[[], Awaitable[JsonValue]]) -> JsonValue:
+            raise ConnectionError('database unavailable')
+
+        monkeypatch.setattr(ctx, 'step', unavailable)
+        with pytest.raises(ConnectionError, match='database unavailable'):
+            await agent.run('go')
+        monkeypatch.setattr(ctx, 'step', step)
+        with pytest.raises(RuntimeError, match="replay patch 'tests:replay_patch' failed earlier in this attempt"):
+            await agent.run('go')
+    async with reenter_running_task(absurd, ctx.task_id):
+        assert (await agent.run('go')).output == 'done'
+
+    assert answers == [True]
+    assert [name for name in await checkpoints(absurd, ctx.task_id) if name.startswith('pydantic_ai:patch:')] == [
+        'pydantic_ai:patch:tests:replay_patch'
+    ]

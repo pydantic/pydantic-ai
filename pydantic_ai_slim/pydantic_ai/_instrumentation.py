@@ -14,7 +14,16 @@ from urllib.parse import urlparse
 
 from opentelemetry import context as otel_context
 from opentelemetry.baggage import get_baggage, remove_baggage
-from opentelemetry.trace import INVALID_SPAN, Span, SpanKind, Status, StatusCode, Tracer, get_current_span
+from opentelemetry.trace import (
+    INVALID_SPAN,
+    NoOpTracer,
+    Span,
+    SpanKind,
+    Status,
+    StatusCode,
+    Tracer,
+    get_current_span,
+)
 from opentelemetry.util.types import AttributeValue
 from pydantic import ConfigDict, PydanticUserError, TypeAdapter
 from pydantic_core import PydanticSerializationError, to_json
@@ -24,14 +33,23 @@ from pydantic_graph._utils import get_traceparent
 from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from .exceptions import ModelHTTPError
 
 if TYPE_CHECKING:
     from typing import Self
 
     from genai_prices.types import PriceCalculation
 
+    from pydantic_ai._run_context import RunContext
     from pydantic_ai.capabilities.abstract import AbstractCapability
-    from pydantic_ai.messages import InstructionPart, ModelMessage, ModelRequest, ModelResponse, MultiModalContent
+    from pydantic_ai.messages import (
+        InstructionPart,
+        ModelMessage,
+        ModelRequest,
+        ModelResponse,
+        MultiModalContent,
+        ToolCallPart,
+    )
     from pydantic_ai.models import AbstractModel, ModelRequestContext, ModelRequestParameters
     from pydantic_ai.models.instrumented import InstrumentationSettings
     from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
@@ -70,6 +88,10 @@ MODEL_SETTING_ATTRIBUTES: tuple[
     'presence_penalty',
     'frequency_penalty',
 )
+
+# Response headers that carry the provider's request ID: OpenAI, Azure OpenAI and others use `x-request-id`, Anthropic `request-id`.
+_PROVIDER_REQUEST_ID_HEADERS = ('x-request-id', 'request-id')
+_PROVIDER_REQUEST_ID_ATTRIBUTE = 'pydantic_ai.provider.request_id'
 
 ANY_ADAPTER = TypeAdapter[Any](Any)
 _BASE64_ANY_ADAPTER = TypeAdapter[Any](Any, config=ConfigDict(ser_json_bytes='base64'))
@@ -289,6 +311,21 @@ def get_agent_run_baggage_attributes() -> dict[str, Any]:
     return attrs
 
 
+def run_metadata_span_attributes(
+    settings: InstrumentationSettings, metadata: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Return `pydantic_ai.run.metadata.<key>` span attributes for the `settings.span_metadata_keys` found in `metadata`."""
+    if not metadata:
+        return {}
+    return {
+        f'pydantic_ai.run.metadata.{key}': value
+        if isinstance(value, str | int | float | bool)
+        else safe_to_json(serialize_any(redact_binary_content(value, settings))).decode()
+        for key in settings.span_metadata_keys
+        if (value := metadata.get(key)) is not None
+    }
+
+
 _top_level_conversation_id: ContextVar[str | None] = ContextVar('pydantic_ai.top_level_conversation_id', default=None)
 """The top-level run's `conversation_id`, while an instrumented agent run is running.
 
@@ -331,6 +368,9 @@ def track_top_level_conversation(conversation_id: str | None) -> Generator[None]
 
 CIRCULAR_REFERENCE_PLACEHOLDER = '<circular reference>'
 
+_PLAIN_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
+_PLAIN_CONTAINER_TYPES = frozenset({list, tuple, dict})
+
 
 def redact_binary_content(value: Any, settings: InstrumentationSettings) -> object:
     """Strip binary data out of a value that's about to be serialized into a span attribute.
@@ -344,7 +384,7 @@ def redact_binary_content(value: Any, settings: InstrumentationSettings) -> obje
     than the `mime_type` `_convert_binary_to_otel_part` keeps, because this replaces a value the
     type itself serialized rather than building a spec-shaped message part.
 
-    Containers and `ToolReturn` are walked, matching the depth at which binary content is honored
+    Containers, `ToolReturn` and tool return parts are walked, matching the depth at which binary content is honored
     elsewhere (the sequence in a `UserPromptPart`'s content). A `BinaryContent` nested inside a
     user's own model is left alone: rebuilding that model to redact one field would change how
     everything else in the attribute is serialized.
@@ -364,7 +404,9 @@ def tool_result_otel_value(value: Any, settings: InstrumentationSettings) -> obj
     messages renders it here too. The part honors `include_binary_content` itself, so the result needs no
     separate redaction.
 
-    Walked to the depth `redact_binary_content` walks: containers and `ToolReturn`, not a user's own model.
+    Walked to the depth `redact_binary_content` walks: containers, `ToolReturn` and tool return parts, not a user's
+    own model. A tool return part keeps its own serialization, with its binary content redacted as
+    `redact_binary_content` does when binary content is excluded.
     """
     from pydantic_ai.messages import multi_modal_otel_part
 
@@ -380,7 +422,8 @@ def _walk_binary_content(
 ) -> object:
     """Walk `value` replacing its media: with `media_part`'s message part, or, without one, `BinaryContent` redacted.
 
-    `redact` also drops the base64 data an MCP Apps record in a `ToolReturn`'s metadata keeps in wire form.
+    `redact` also drops the base64 data an MCP Apps record in a `ToolReturn`'s or tool return part's metadata keeps in
+    wire form.
     """
     try:
         return _replace_binary_content(value, set(), media_part, redact)
@@ -398,14 +441,20 @@ def _walk_binary_content(
 def _replace_binary_content(
     value: Any, active: set[int], media_part: Callable[[MultiModalContent], object] | None, redact: bool
 ) -> object:
+    # Plain containers make up most of a large result, so they skip the imports and type checks below.
+    if type(value) in _PLAIN_CONTAINER_TYPES:
+        return _replace_in_container(value, active, media_part, redact)
+
     from pydantic_ai._deferred import DeferredToolRequests
     from pydantic_ai._mcp_apps import redact_mcp_app_binary
-    from pydantic_ai.messages import BinaryContent, ToolReturn, is_multi_modal_content
+    from pydantic_ai.messages import BaseToolReturnPart, BinaryContent, ToolReturn, is_multi_modal_content
 
     if media_part is not None and is_multi_modal_content(value):
         return media_part(value)
     identity = id(value)
-    if not isinstance(value, (BinaryContent, ToolReturn, DeferredToolRequests, Mapping, list, tuple)):
+    if not isinstance(value, (BinaryContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests)):
+        if isinstance(value, list | tuple | Mapping):
+            return _replace_in_container(value, active, media_part, redact)  # pyright: ignore[reportUnknownArgumentType]
         return value
     if identity in active:
         return CIRCULAR_REFERENCE_PLACEHOLDER
@@ -417,38 +466,75 @@ def _replace_binary_content(
     # occurrence being mistaken for a cycle.
     active.add(identity)
     try:
-        if isinstance(value, BinaryContent):
-            return {
-                'media_type': value.media_type,
-                # Typed `dict[str, Any]`, so it can hold binary content of its own.
-                'vendor_metadata': walk(value.vendor_metadata),
-                'kind': value.kind,
-                'identifier': value.identifier,
-            }
-        if isinstance(value, ToolReturn):
-            return {
-                'return_value': walk(value.return_value),
-                'content': walk(value.content),
-                'metadata': walk(redact_mcp_app_binary(value.metadata) if redact else value.metadata),
-                # Tool names, so never binary.
-                'tools': value.tools,
-                'kind': value.kind,
-            }
-        if isinstance(value, DeferredToolRequests):
-            # Carries the metadata a deferring tool attached, so the run's own output has to drop
-            # the same binary the tool's span already did.
-            return {
-                'calls': walk(value.calls),
-                'approvals': walk(value.approvals),
-                'metadata': walk(value.metadata),
-                # `validated_args` is left out: it's already dumped to JSON, where a validation hook's
-                # `BinaryContent` or `bytes` is base64 text that can't be told apart from other text.
-                # Kind names, so never binary; serialized only when there are questions, as the type does.
-                **({'_kinds': value._kinds} if value._kinds else {}),  # pyright: ignore[reportPrivateUsage]
-            }
-        if isinstance(value, Mapping):
-            return {key: walk(item) for key, item in value.items()}  # pyright: ignore[reportUnknownVariableType]
-        return [walk(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+        match value:
+            case BinaryContent():
+                return {
+                    'media_type': value.media_type,
+                    # Typed `dict[str, Any]`, so it can hold binary content of its own.
+                    'vendor_metadata': walk(value.vendor_metadata),
+                    'kind': value.kind,
+                    'identifier': value.identifier,
+                }
+            case ToolReturn():
+                return {
+                    'return_value': walk(value.return_value),
+                    'content': walk(value.content),
+                    'metadata': walk(redact_mcp_app_binary(value.metadata) if redact else value.metadata),
+                    # Tool names, so never binary.
+                    'tools': value.tools,
+                    'kind': value.kind,
+                }
+            case BaseToolReturnPart():
+                # A capability that runs tools itself, like `CodeMode`, keeps their return parts in its own
+                # `ToolReturn.metadata`, MCP Apps records included. A part keeps its own serialization, so
+                # its media is only redacted, never turned into message parts.
+                # `value` narrows to `BaseToolReturnPart[Unknown, Unknown]`; the annotation types the rest of the branch.
+                part: BaseToolReturnPart[object, object] = value  # pyright: ignore[reportUnknownVariableType]
+                if not redact:
+                    return part
+                redact_walk = partial(_replace_binary_content, active=active, media_part=None, redact=True)
+                return replace(
+                    part, content=redact_walk(part.content), metadata=redact_walk(redact_mcp_app_binary(part.metadata))
+                )
+            case _:
+                # Only `DeferredToolRequests` survives the guards above. It carries the metadata a deferring
+                # tool attached, so the run's own output has to drop the same binary the tool's span already did.
+                return {
+                    'calls': walk(value.calls),
+                    'approvals': walk(value.approvals),
+                    'metadata': walk(value.metadata),
+                    # `validated_args` is left out: it's already dumped to JSON, where a validation hook's
+                    # `BinaryContent` or `bytes` is base64 text that can't be told apart from other text.
+                    # Kind names, so never binary; serialized only when there are questions, as the type does.
+                    **({'_kinds': value._kinds} if value._kinds else {}),  # pyright: ignore[reportPrivateUsage]
+                }
+    finally:
+        active.discard(identity)
+
+
+def _replace_in_container(
+    value: Mapping[Any, Any] | list[Any] | tuple[Any, ...],
+    active: set[int],
+    media_part: Callable[[MultiModalContent], object] | None,
+    redact: bool,
+) -> object:
+    identity = id(value)
+    if identity in active:
+        return CIRCULAR_REFERENCE_PLACEHOLDER
+    active.add(identity)
+    try:
+        # Plain scalars never change, so they skip the call.
+        if isinstance(value, list | tuple):
+            return [
+                item if type(item) in _PLAIN_SCALAR_TYPES else _replace_binary_content(item, active, media_part, redact)
+                for item in value
+            ]
+        return {
+            key: item
+            if type(item) in _PLAIN_SCALAR_TYPES
+            else _replace_binary_content(item, active, media_part, redact)
+            for key, item in value.items()
+        }
     finally:
         active.discard(identity)
 
@@ -640,6 +726,33 @@ def mcp_telemetry_url_toolset_ids(toolset: AbstractToolset[AgentDepsT]) -> set[s
 
             toolset.apply(collect_mcp_toolset)
     return identities
+
+
+def withhold_unowned_toolset_ids(
+    parameters: ModelRequestParameters, current: Sequence[InstructionPart] | None
+) -> ModelRequestParameters:
+    """Withhold from traces the toolset id of each instruction part sent that no `current` part comes from.
+
+    An append-mode part stays in the request after the toolset that wrote it is gone, and so does its id, which
+    may be URL-derived, as an `MCPToolset` takes its server's hostname. With the toolset gone, nothing says
+    whether it is, so the trace withholds it, as `mcp_telemetry_history_ids` does for MCP names in history.
+    The request itself is unchanged.
+    """
+    unowned = _toolset_source_ids(parameters.instruction_parts) - _toolset_source_ids(current)
+    if not unowned:
+        return parameters
+    toolset_ids = parameters._telemetry_mcp_url_toolset_ids | unowned  # pyright: ignore[reportPrivateUsage]
+    return replace(parameters, _telemetry_mcp_url_toolset_ids=toolset_ids)
+
+
+def _toolset_source_ids(parts: Sequence[InstructionPart] | None) -> set[str]:
+    from pydantic_ai.messages import ToolsetInstructionSource
+
+    return {
+        part.id.source.id
+        for part in parts or ()
+        if part.id is not None and isinstance(part.id.source, ToolsetInstructionSource)
+    }
 
 
 def mcp_telemetry_url_tool_names(tools: Mapping[str, ToolsetTool[AgentDepsT]] | None) -> set[str]:
@@ -971,6 +1084,7 @@ def response_price_calculation(response: ModelResponse) -> PriceCalculation | No
         model_name=response.model_name,
         provider_api_url=response.provider_url,
         provider_name=response.provider_name,
+        pricing_provider=response.pricing_provider,
         genai_request_timestamp=response.timestamp,
         price_context=response.provider_details,
     )
@@ -1049,16 +1163,26 @@ def record_exception(
     if include_content:
         span.record_exception(error, attributes=attributes, escaped=escaped)
         return
-    error_type = type(error)
-    type_name = (
-        f'{error_type.__module__}.{error_type.__qualname__}'
-        if error_type.__module__ != 'builtins'
-        else error_type.__qualname__
-    )
     # The SDK stringifies `escaped`, so match its shape rather than mixing attribute types.
     span.add_event(
-        'exception', attributes={'exception.type': type_name, 'exception.escaped': str(escaped), **(attributes or {})}
+        'exception',
+        attributes={
+            'exception.type': exception_type_name(error),
+            'exception.escaped': str(escaped),
+            **(attributes or {}),
+        },
     )
+
+
+def exception_type_name(error: BaseException) -> str:
+    """`error`'s type as `module.QualName`, or just the name for a builtin.
+
+    The form OTel's `exception.type` and `error.type` use.
+    """
+    error_type = type(error)
+    if error_type.__module__ == 'builtins':
+        return error_type.__qualname__
+    return f'{error_type.__module__}.{error_type.__qualname__}'
 
 
 def set_error_status(span: Span, error: BaseException, *, include_content: bool) -> None:
@@ -1100,12 +1224,37 @@ def record_uncaught_errors(
 
 
 @contextmanager
+def record_provider_request_id(span: Span) -> Generator[None]:
+    """Put the provider's request ID on `span` when a `ModelHTTPError` leaves its scope.
+
+    The ID is an opaque handle the provider issues for support, not content, so it is recorded
+    whether or not `include_content` is set. Enter this inside `record_uncaught_errors`.
+    """
+    try:
+        yield
+    except ModelHTTPError as error:
+        set_provider_request_id(span, error)
+        raise
+
+
+def set_provider_request_id(span: Span, error: BaseException) -> None:
+    """Put the provider's request ID on `span` if `error` is a `ModelHTTPError` whose response carried one."""
+    if (
+        isinstance(error, ModelHTTPError)
+        and error.headers
+        and (request_id := next((error.headers[h] for h in _PROVIDER_REQUEST_ID_HEADERS if h in error.headers), None))
+    ):
+        span.set_attribute(_PROVIDER_REQUEST_ID_ATTRIBUTE, request_id)
+
+
+@contextmanager
 def open_model_request_span(
     settings: InstrumentationSettings,
     request_context: ModelRequestContext,
     *,
     message_json_cache: MessageJsonCache | None = None,
     defer_request_attributes: bool = False,
+    run_metadata: Mapping[str, Any] | None = None,
 ) -> Generator[tuple[_FinishModelRequestSpan, ModelRequestContext]]:
     """Open a `chat <model>` CLIENT span; yield `(finish, prepared_request_context)`.
 
@@ -1121,6 +1270,7 @@ def open_model_request_span(
     isn't re-serialized in full each time; the agent flow passes one, one-off requests pass `None`.
     With `defer_request_attributes=True`, the span opens immediately and the agent graph populates
     request attributes at the model-call boundary after request hooks have finished.
+    `run_metadata` is the run's metadata, from which `settings.span_metadata_keys` are recorded.
     """
     # TODO Missing attributes:
     #  - error.type: unclear if we should do something here or just always rely on span exceptions
@@ -1130,6 +1280,7 @@ def open_model_request_span(
     attributes: dict[str, AttributeValue] = {
         'gen_ai.operation.name': operation,
         **get_agent_run_baggage_attributes(),
+        **run_metadata_span_attributes(settings, run_metadata),
     }
     prepared_request_context: ModelRequestContext | None = None
 
@@ -1147,6 +1298,7 @@ def open_model_request_span(
                 set_status_on_exception=False,
             ) as span,
             record_uncaught_errors(span, include_content=settings.include_content),
+            record_provider_request_id(span),
         ):
             # Set inside the `with`, because the policy names the span it speaks for.
             include_content_ctx.set(ContentPolicy(span, settings.include_content, settings.tracer))
@@ -1219,6 +1371,8 @@ def open_model_request_span(
 
                 attributes_to_set = response_attributes(accounted_response, response_model, price_calculation)
                 if time_to_first_chunk is not None:
+                    attributes_to_set['gen_ai.response.time_to_first_chunk'] = time_to_first_chunk
+                    # Deprecated: the metric's name, recorded on the span before the conventions named the attribute.
                     attributes_to_set['gen_ai.client.operation.time_to_first_chunk'] = time_to_first_chunk
                 span.set_attributes(attributes_to_set)
                 span.update_name(f'{operation} {request_model}')
@@ -1286,6 +1440,30 @@ def capture_current_context() -> Callable[[], AbstractContextManager[None]]:
             include_content_ctx.set(previous_include_content)
 
     return attach_captured_context
+
+
+def get_instruction_parts(
+    messages: Sequence[ModelMessage],
+    model_request_parameters: ModelRequestParameters | None = None,
+    *,
+    url_ids: set[str] | None = None,
+    toolset_ids: set[str] | None = None,
+) -> list[InstructionPart]:
+    """Get the instruction parts for the current request, with MCP-URL-derived source ids redacted.
+
+    The parts `get_instructions` joins, kept apart so telemetry can record each one with its source.
+    `url_ids` and `toolset_ids` are the MCP identities derived from URLs, as `_redact_mcp_instruction_parts` takes them.
+    """
+    from pydantic_ai.messages import InstructionPart
+    from pydantic_ai.models import _instruction_parts_of  # pyright: ignore[reportPrivateUsage]
+
+    if model_request_parameters:
+        parts = _instruction_parts_of(messages, model_request_parameters) or []
+    elif (source := get_instructions_source(messages)) is not None and source.instructions is not None:
+        parts = [InstructionPart(content=source.instructions)]
+    else:
+        parts = []
+    return _redact_mcp_instruction_parts(parts, url_ids or set(), toolset_ids or set()) or []
 
 
 def get_instructions(
@@ -1484,3 +1662,54 @@ class InstrumentationNames:
         if self.output_tool_span_name == 'execute_tool':
             return f'execute_tool {tool_name}'
         return self.output_tool_span_name
+
+
+def record_approval_decision(span: Span, *, tool_name: str, tool_call_id: str, approved: bool) -> None:
+    """Record a deferred tool call's approval decision as an event on `span`.
+
+    The event's timestamp is when the decision took effect for the call. Only the decision is recorded;
+    who answered is the `pydantic_ai.approval.answered_by` span attribute.
+    """
+    span.add_event(
+        'pydantic_ai.approval.decision',
+        attributes={
+            'gen_ai.tool.call.id': tool_call_id,
+            'gen_ai.tool.name': tool_name,
+            'pydantic_ai.approval.approved': approved,
+        },
+    )
+
+
+def record_denied_tool_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> None:
+    """Record a denied deferred tool call's approval decision on the run's own current span.
+
+    A denied call never executes, so it has no `execute_tool` span of its own to carry
+    the decision, and none is opened for it: the `pydantic_ai.approval.decision`
+    event, with `pydantic_ai.approval.approved=False`, goes on the span the run currently has open where the
+    denial is applied — the run span itself for a batch's supplied results, the calling
+    tool's span for a call resolved on its own through `handle_call` — so the trace shows
+    that a decision was obtained for the call and what it was. Only the decision is
+    recorded, never who made it: `DeferredToolResults.answered_by` is not read.
+
+    Nothing is recorded unless the current context belongs to the run. The run must be traced (its
+    tracer is not a `NoOpTracer`) and the baggage `Instrumentation.wrap_run` attaches for
+    the run's context must name this run, so an uninstrumented run never writes the event onto an
+    enclosing span, such as a host application's, and a span that cannot be attributed
+    to the run gets nothing.
+
+    Nothing is recorded while a durable engine is replaying the run either: the denial
+    was already recorded when the run first ran, and the replayed run's span can still
+    be exported once the engine catches up, so recording again would duplicate it. An
+    engine that reports no replay state can only drop replayed telemetry with the rest
+    of the run's spans, so the event follows them.
+    """
+    if (replay := replay_snapshot_now()) is not None and replay.replayed():
+        return
+    # A context rebuilt inside a durable unit may not carry `tracer`, and reading a field it doesn't carry raises.
+    if 'tracer' not in ctx.__dataclass_fields__ or isinstance(ctx.tracer, NoOpTracer):
+        return
+    if not ctx.run_id or get_baggage(RUN_ID_BAGGAGE_KEY) != ctx.run_id:
+        return
+    record_approval_decision(
+        get_current_span(), tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=False
+    )

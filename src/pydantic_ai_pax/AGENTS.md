@@ -14,7 +14,7 @@ The three layers, and who owns what:
 
 | Layer | Owns | Never does |
 |---|---|---|
-| Pydantic AI core | the agent loop, hooks, events, toolsets | know Pax exists |
+| Pydantic AI core | the agent loop, hooks, events, toolsets | know Pax exists (sole exception: `to_cli()` lazily imports Pax when installed, per #9356) |
 | `pydantic_ai_harness` | reusable capabilities (`Coder`, `Shell`, ...) | print to a terminal |
 | `pydantic_ai_pax` | the prompt loop, rendering, `/commands`, plugin loading | reimplement a core hook |
 
@@ -29,10 +29,10 @@ in the same way core's `AbstractCapability` is: every contribution is a method
 with a default that contributes nothing, and a plugin overrides only what it
 needs. `get_capabilities` for tools, instructions, and agent-run hooks (a `Hooks`
 capability, or `@on_event` on your own capability); `get_commands` for
-`/commands`; `render` for custom output; `get_status_segments`, `get_spinners`,
+`/commands`; `render` and `render_task` for custom output; `get_status_segments`, `get_spinners`,
 `get_model_providers`, and `get_side_panels` (pages the web UI shows beside the
 chat); `configure` for a settings menu; `on_session_start`,
-`on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, and `on_install_progress` for Pax's own moments;
+`on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, and `on_install_progress` for Pax's own moments;
 `prepare` for async reads the `get_*` methods depend on. The
 settings model is the class's type parameter (`Plugin[Settings]`), validated into
 `self.settings`. `self.host` is a `PluginHost`, the plugin's runtime context
@@ -49,8 +49,8 @@ they agree in the same PR.
   methods, which the loader calls once per load (`collect`), after awaiting
   `prepare()`. No registration calls, no module-level dicts, no import-time side
   effects. Tests call `load_plugin(PluginClass, host)`; it raises `TypeError` for
-  a plugin that overrides `prepare`, whose tests call `from_host`, then
-  `await plugin.prepare()`, then `collect`.
+  a plugin that overrides `prepare`, whose tests use
+  `await prepare_plugin(PluginClass, host)`.
 - **One method per moment, one typed event per method.** A handler never receives
   `*args`, `**kwargs`, `dict`, or `context: object = None`.
 - **No string sub-dispatch.** A handler does not receive `event_type: str` and
@@ -64,32 +64,38 @@ they agree in the same PR.
   waits for its tools, so neither may open a browser or wait on a sign-in. Use
   `plugins/sign_in.py`: a `SignInMethod` (`mcp.OAuthSignIn` for MCP OAuth),
   `sign_in_now` from a menu or `/NAME login`, and no tools while signed out.
-- **A built-in's per-run capability is a `WorkspacelessCapability`.** A bare
-  capability function might return a sandbox, so `local_workspace()` attaches the
-  launch directory only after every `for_run`, and harness `Skills` (which reads its
-  libraries in `for_run`) fails the turn. Wrap a function that never returns a
-  workspace in `runtime/session.py`'s `WorkspacelessCapability`.
-  The one exception is a built-in that moves some conversations elsewhere, as
-  `sandbox` does: subclass `ConversationWorkspace` and answer `supplies` from the
-  run's own history, the same history `get_workspace` resolves from. Answer
+- **A built-in that moves some conversations elsewhere, as `sandbox` does,
+  subclasses `ConversationWorkspace`** and answers `supplies` from the run's own
+  history, the same history `get_workspace` resolves from. It answers
   `shell_line_workspace` from that history too, so `!` lines run where the runs do.
+  To change how commands run in the session's own folder while keeping each
+  conversation there, as `/workspace bubblewrap` does, return a wrapper from
+  `local_wrapper` instead of supplying the workspace, and wrap `!` lines alike in
+  `local_shell_line_workspace`. It wraps the agent's own
+  `LocalWorkspace` in the folder Pax picked too, with that workspace's `id`,
+  `env` and root (the agent's folder under `--agent`); the footer's
+  `auto mode (no sandbox)` reads both (`runs_unwrapped`).
 - **Pax moments are `on_<subject>_<moment>`** (`on_turn_start`). Core hooks stay
   core's, reached through a `Hooks` capability. Do not wrap a core hook in a
   plugin method.
 - **Payloads are kw-only dataclasses.** Not `BaseModel`. Pydantic is for the
   settings JSON boundary only.
 - **No `getattr`/`hasattr` on a plugin** to discover what it supports. It
-  returned the thing from a `get_*` method or it did not; `has_configure` and
-  `has_render` compare against the base-class default.
+  returned the thing from a `get_*` method or it did not; the loader checks
+  whether `settings_menu`, `configure`, `render`, or `render_task` was overridden
+  by comparing against the base-class default on `Plugin`.
 - **Only shell-owned moments.** `on_session_start`, `on_session_end`,
-  `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`,
+  `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`,
   `on_fork_end`, `on_install_progress`.
   Startup load failures happen before an agent run, so core's `before_run` cannot
   observe them. The loader reports them after trying every enabled plugin so
   observability can receive failures that preceded its own load. Which conversation
   the shell holds, and its title, change between runs (`/new`, `/resume`, background
   naming); core only sees a `conversation_id` per run. `Session._publish` is the one
-  place `ConversationChanged` is fired from. `/commands` never reach the agent, so no core
+  place `ConversationChanged` is fired from. Deleting a saved conversation in `/resume`
+  or `host.sessions.delete`, or claiming an explicit unused ID with `--session-id`, also
+  happens outside any agent run; `Session.deleted` is the one place `ConversationDeleted`
+  is fired from. `/commands` never reach the agent, so no core
   hook sees them; the shell fires `CommandEnd` around `_execute_command`, outside the scope
   Esc cancels: a refused `/plugins` fires its refusal instead, and a cancelled command
   fires nothing. A delegated task's own events never enter the parent run's stream, and a
@@ -113,7 +119,14 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   mid-turn, but the run keeps the snapshot `run_turn` bound. `SessionPlugins.turn()`
   defers `on_session_end` of plugins unloaded meanwhile until the run is over,
   shielded from cancellation. Do not swap capabilities inside a run; that needs
-  core support.
+  core support. One exception: the model's `load_plugin` (`runtime/plugin_loading.py`)
+  serves, from the next step, the tools of a capability `is_plain` accepts that has
+  operator authority, no `id`, isn't deferred and has no `requires`; everything else
+  waits for the next prompt, where a model-loaded plugin's plain capabilities bind
+  their instructions through `AppendedInstructions`; one that hooks the run binds as
+  itself, and its instructions rewrite the prompt. `load_plugin` won't reload a plugin
+  this turn didn't load itself that hooks the run or handles `turn_start`; that's left to
+  `/plugins reload`. Served tools are withdrawn once their plugin unloads.
 - **Plugins are per live session; declarations are per process.** Each live
   session's `SessionPlugins` (`plugins/loader.py`) holds its loaded instances,
   guards, and deferred ends, and is its `host.plugins`. They all join the
@@ -123,6 +136,9 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   they came from under that lock (`ProcessPlugins.change`), then every other live
   session `follow`s them, also when the origin failed; `/plugins add` and settings
   edits are followed once saved. Each session follows under the `turn()` rule above.
+  The exception is `reload_here`, the model's `load_plugin`: it reloads under the lock
+  in its own session only, with no `follow`, and refuses a process-scoped plugin
+  (`_session_only`) before it is registered or shared.
   `PluginLoader` is the former name of `SessionPlugins`, kept for tests; built with
   `store=` and no `process=`, it gets a process of its own, as one-session hosts do.
 - **`Plugin.scope = 'process'` builds a plugin once per process.** `observability`,
@@ -132,11 +148,14 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   once, when unloaded (after every running turn that bound it) or when the last
   session closes; sessions load a name one at a time, so it is built once.
   Its host's `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
-  `submit_prompt`, `interrupt`, and `ask_in_composer` follow the session being handled (moments,
-  commands, and runs set it); its other attributes are the loading session's.
+  `submit_prompt`, `append_to_draft`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
+  commands, and runs set it); its other attributes are the loading session's,
+  then, once it closes, the oldest live session's that holds the plugin (`ProcessPlugins.leave`); while none does, `console`, `conversation`,
+  `status`, `sessions`, and commands are detached (dropped output, empty `Transcript`, no catalog or commands) and the
+  rest act on the oldest live session, until a session loads it (`ProcessPlugins.claim`).
   `restart` keeps it. A process plugin that includes a session plugin (`web` and
   `ask_user`) keeps it off in every session. `Plugin.scope`, `host.live`, and the
-  `LiveSession`/`LiveSessions` protocols are public: `PLUGINS.md`'s "Several live
+  `LiveSession`/`LiveSessions` protocols are public: `docs/writing-plugins.md`'s "Several live
   sessions" is their contract, with the six rules every plugin follows. Change them
   as public API, and update that section in the same PR.
 - **A process holds many live sessions; a conversation is live in one.**
@@ -177,7 +196,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   live, and the session Pax started with is closed for idleness like any other while
   hidden. Prompts queued for a session stay its own when the terminal shows another.
   `pax --web` keeps its terminal on the session it started with. With one live
-  session nothing changes, and the toolbar adds `N live` only for more.
+  session nothing changes, and the toolbar adds `N live` only for more (with `M waiting` when other live sessions wait on the user).
 - **Load runs `on_session_start` for that plugin; unload runs `on_session_end`.** A
   plugin cannot tell whether it was loaded at startup or later, and must not
   need to.
@@ -206,7 +225,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `config/builtins.py` lists the library's built-ins (re-exported by `app.py`,
   kept apart so `pax plugins` can toggle one without importing the shell); `STOCK_PLUGINS` opts the CLI-owned
   agent into delegation without changing supplied-agent defaults. Pax ships enabled (`coder`, `ask_user`, `repo_context`,
-  `compaction`, `persistence`, `observability`, `hooks`). The loader treats them like drop-ins with the lowest
+  `compaction`, `persistence`, `observability`, `hooks`, `plugin_loading`). The loader treats them like drop-ins with the lowest
   precedence: a store declaration with the same id replaces one, `disable`
   persists an override, `remove` resets it. Do not special-case `Coder`
   anywhere else; the agent from `create_agent()` has no coding tools of its
@@ -220,7 +239,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   user's Pax configuration directory. Hosts rely on a configuration that the user's
   saved settings cannot change.
 - **Project declarations rank just above built-ins and start off.**
-  `.clai/settings.json` (`project_settings.py`) may declare plugins; the loader
+  `.pax/settings.json` (with `.clai/settings.json` fallback; `project_settings.py`) may declare plugins; the loader
   takes them as `project=`, every one `enabled=False`, because a repository
   must not run code as the user on launch. `/plugins enable` is the approval
   and persists the approved declaration in the store. Precedence is store,
@@ -240,7 +259,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   contents (read through `host.settings_database`), stopping a `before_tool`
   call on a mismatch. `approve` refuses a file it cannot read, so an empty
   digest never matches.
-- **Project settings beyond display wait for approval.** `.clai/settings.json`
+- **Project settings beyond display wait for approval.** `.pax/settings.json` (or `.clai/settings.json`)
   keys in `SAFE_PROJECT_KEYS` (`display.*`) apply at once; every other key is
   `pending` until `/project approve` stores that exact value for the project
   root in the store's `approved_project_settings` table, so a changed value
@@ -249,7 +268,9 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   cannot widen anything. `update_channel` is user-only, rejected in a project file.
   Approval is a `/command` only, never a `pax` subcommand, because the agent
   can run `pax` from its shell. For the same reason `pax config` refuses a
-  change `widens` (`refuse_widening`), and `pax plugins` only lists. Unapproved `instructions` go to the model as
+  change `widens` (`refuse_widening`), and `pax plugins` only lists. Outside `full`,
+  `runtime/permissions.py`'s `protected_paths` and `PROTECTED_COMMANDS` make every change to
+  Pax's own settings ask; extend them when Pax keeps settings somewhere new. Unapproved `instructions` go to the model as
   `ProjectInstructions` user-channel data, never as `Session.instructions`.
   Default-on CLI `.env` loading is a deliberate exception to this repository-content
   trust rule: it assumes trusted launch and parent directories, without plugin
@@ -271,15 +292,36 @@ both run by default). While the including plugin is loaded, the
 loader keeps the included ones unloaded and refuses to enable or configure them, and `/plugins`
 greys their rows out. Their saved `enabled` flag is untouched, so turning the
 including plugin off loads them again. Add a row there; do not special-case ids.
+`AGENT_INCLUDED` and `agent_included` extend the same `included_in` mechanism to
+a supplied agent's own capabilities (`the agent` as owner): when the agent binds
+a capability class listed in `AGENT_INCLUDED` (walked via shared `binds`),
+startup skips the matching plugin once per process with `agent_skip_notice` and
+`/plugins` greys it out and refuses to enable it. `YIELDS`, `filter_yielded`, `yielded_to`, and `agent_yielded`
+handle per-capability overlap when two plugins still run together or when a supplied
+agent binds the capability: a factory listed in `YIELDS` drops those standalone
+capability classes whenever another loaded plugin factory or the supplied agent
+(`the agent`, passed via `SessionPlugins(agent_yields=...)`) already binds them
+(`compaction`'s `search_history` yields `ConversationSearch` to `coder`'s
+`session_recall` or an agent's own `ConversationSearch`), and `yielded_to` surfaces
+that owner on `PluginInfo.yielded_to` so settings menus can report when the option
+is inactive.
 
 Compaction registers harness `FallbackCompaction` directly with `max_fraction`
-(or `max_tokens`, when `threshold_tokens` is set) and `context_window` for both strategies, and
-passes the same trigger to `RelevanceCompaction`. While `run.decision_model` is set, `prepare` reads it
-(`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
-chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain
-without the judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
-plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeError`; tests use
-`collect(CompactionPlugin.from_host(...))`, or await `prepare` first. Harness owns the trigger; do not add
+(or `max_tokens`, when `threshold_tokens` is set) and `context_window` for every strategy, and
+passes the same trigger to `RelevanceCompaction`. Tag a saved `reset` strategy by passing
+`requirements` to `host.settings` in `from_host`, not with a class-level `requires`: a class-level tag would also drop a
+saved `truncation` in builds without `reset`. `reset`'s `SessionWorkLogStore` keeps a delegated task's log (an ID
+`host.tasks` lists or `TaskProgress` reported running) in a folder beside its conversation's log, since no
+`ConversationDeleted` names a task's ID and a saved task resumes after a restart. It copies a fork's log from its
+source's when the session shows the fork, before the source can be deleted, and in a `before_run` hook for a fork
+that runs unshown. With another strategy, `_work_log_after_a_reset` binds the same `WorkLog` for a run whose history
+holds a `ResetNoticePart`, since the notice keeps naming its tools. While `run.decision_model` is set, `prepare`
+reads it (`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
+chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain without the
+judge, since `RelevanceCompaction` keeps a history that already fits its target. Because the
+plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeError`; use
+`await prepare_plugin(CompactionPlugin, ...)` in tests, or `collect(CompactionPlugin.from_host(...))` when
+skipping `prepare`. Harness owns the trigger; do not add
 threshold math or an orchestrator in Pax. Register the usage gauge after the
 chain so yellow means the compacted request still exceeds the threshold.
 `/compact` drives the chain without the judge, regardless of threshold, keeps the result only
@@ -315,8 +357,8 @@ yet, such as a resumed one, reads its last response's `context_tokens`.
 1. Add the event dataclass and an `on_*` method (or a `get_*` method with a
    no-op default) to `Plugin`, and route it in `_HANDLERS` or `collect`.
 2. Fire it, or read the collected value, from exactly one place in the shell.
-3. Document it in `PLUGINS.md` in the table it belongs to, and in
-   `docs/declarative-plugins.md` if it changes the design.
+3. Document it in the "What a plugin declares" table in `docs/writing-plugins.md`,
+   and in `docs/declarative-plugins.md` if it changes the design.
 
 ## The `/plugins`, `/set`, `/theme`, `/model`, and `/model add` menus
 
@@ -370,8 +412,10 @@ one that is not.
   `PLUGINS.md` for the repository layout, trust boundary, and checkout management.
 - Anything that is "edit named, validated fields" uses `field_menu.py`: a
   `FieldSource` supplies rows, current values, validation, apply, and reset;
-  `FieldMenu` builds the widgets; `run_flow` is the loop. `/set` and per-model
-  settings are two sources, not two editors. Do not write a third editor.
+  `FieldMenu` builds the widgets; `run_flow` is the loop. For Pydantic-backed
+  plugin settings, use or subclass `ModelFieldSource` in `plugins/menus.py`
+  rather than writing a `FieldSource` by hand. `/set` and per-model settings
+  are two sources, not two editors. Do not write a third editor.
 - `/set` edits go through `CommandContext.set_setting` / `reset_setting`, the
   same path as the typed command, so validation lives in one place.
 - Multi-line text goes through `text_editor.edit_text`: `$VISUAL` or `$EDITOR`
@@ -426,9 +470,10 @@ colours. On a dark or unknown background it is unchanged.
 (or the palette's own text contrast); `test_theme_preview.py` checks both for every palette.
 
 Echo the user's own text through `rendering.prompt_line`, which paints it on
-`theme.prompt_background()`: under a palette, its background moved towards its text, on a truecolor
-terminal only (`theme.truecolor()`, as `theme.sgr` decides). The default theme has no tint, on a light
-terminal background as on a dark one.
+`theme.prompt_background()`: under a palette, its background moved towards its text, and under `default`,
+the terminal's OSC 11 reported background moved towards white on dark terminals or black on light ones, on
+a truecolor terminal only (`theme.truecolor()`, as `theme.sgr` decides). A `COLORFGBG` guess or unanswered
+query keeps bold text alone.
 
 ## Source layout
 
@@ -458,7 +503,11 @@ which older builds sharing the database still import. The `clai2-bleeding` relea
 name so existing installs keep updating. The keyring service is `pydantic-ai-pax`: `credential_store` copies an
 encryption key saved under `pydantic-clai2` and keeps the old entry for older builds, and older per-entry logins are
 still read from `pydantic-clai2`. The config and state folders moved to `pydantic-ai-pax`: `paths.py` moves a
-`pydantic-clai2` folder on first use and leaves a symlink, so older builds still share it.
+`pydantic-clai2` folder on first use and leaves a symlink, so older builds still share it. `/update` in a
+`pydantic-clai2` `uv tool` environment installs `pydantic-ai-pax` as its own tool, at the running version when
+nothing is newer, and restarts as `pax`, leaving the old environment and its `clai2` command in place, so the shim
+needs no release after V1. Where another `clai2` session already moved, so that environment's metadata names the same
+build, it restarts into that `pax` without installing.
 
 ## File map
 
@@ -516,8 +565,10 @@ switches. Different versions can share the same settings database.
   If a change introduces a migration, test failure rollback as well as success.
 - When a plugin setting's valid values or meaning depend on code other builds may
   lack, add a feature name to `SUPPORTED_FEATURES` in `config/features.py` and tag
-  the setting (`host.settings(Model, requires=...)`, or `CAPABILITY_REQUIREMENTS`
-  for a `module:Class` capability). Tags live in the `plugin_requirements` table;
+  the setting with class-level `Plugin.requires`, or `CAPABILITY_REQUIREMENTS` for
+  a `module:Class` capability. Pass a function, `host.settings(Model, requires=function)`,
+  from an overridden `from_host` only when tags depend on the saved values themselves, as
+  `MCPPlugin` does: every save calls it again. Tags live in the `plugin_requirements` table;
   never add a field to `PluginSettings`, a key to its `settings`, or bump
   `user_version`, since older builds reject all three. A build lacking a feature
   drops only that setting and uses the default. Run setup `UserError`s are caught
@@ -537,6 +588,15 @@ uv run --no-sync ruff check .
 PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run --no-sync pyright src/pydantic_ai_pax tests/pax
 uv run --no-sync pytest -p no:cacheprovider tests/pax
 ```
+
+## Screenshots in PRs
+
+A Pax PR that changes anything you can see shows it in a screenshot in the PR description. That covers the
+terminal UI, the web UI, a menu, a status or footer field, and a plugin's own panels, renderers, or messages.
+A plugin with any visual part counts too. Reviewers judge a UI change by looking at it, not by reading the diff.
+Show the change itself: the new field, the menu state, the before and after when the PR changes something
+existing. How to capture and publish it: `scripts/screenshots/README.md`. A PR with no visible change says so in
+one line instead ("No visible change.").
 
 ## Docs parity
 
@@ -564,6 +624,13 @@ run through `menu_worker`. Metadata refreshes must preserve selection by ID.
 streams beside an input needs a frame loop. Its actions are Ctrl chords, since
 letters type the message. Keep `TaskView` free of the terminal and the event loop:
 `snapshot`, `act` and `size` are injected, and tests pass `open_tasks` a scripted `run`.
+`/diffs` (`ui/menus/diff_browser.py`, from the `diffs` built-in plugin) is a third exception: a split-pane diff browser
+with a file sidebar, dual-gutter syntax-highlighted diff rows rendered through
+`theme.diff_renderer()`, and inline line-anchored note editing cannot be built from
+`MenuBuilder` or `FieldMenu`. It keeps the resume browser's rules: keep `DiffBrowser.frame`
+pure, inject keys/size/IO/editor callbacks, use Termflow's `terminal_session` and
+`split_frame` with no idle repaint timer, run through `menu_worker.run_worker`, and
+pass a scripted `run` in tests.
 History-changing plugins use `await conversation.commit_messages`, not the legacy
 in-memory `replace_messages`, so exiting immediately after `/compact` is durable.
 

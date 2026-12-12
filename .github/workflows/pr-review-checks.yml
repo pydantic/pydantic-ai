@@ -44,6 +44,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/scripts/publish_pr_review_checks.py
+            .github/scripts/review_areas.py
             .github/scripts/pr_gates.py
             .github/scripts/check_api_compatibility.py
             .github/scripts/requirements.txt
@@ -74,6 +75,7 @@ jobs:
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
       checks: ${{ steps.select.outputs.checks }}
+      base_sha: ${{ steps.select.outputs.base_sha }}
     steps:
       - name: Checkout trusted default-branch selection
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,13 +97,17 @@ jobs:
         id: select
         run: |
           set -euo pipefail
-          git -C pr-head fetch --no-tags --quiet "https://github.com/${GITHUB_REPOSITORY}.git" "$BASE_SHA"
-          matrix=$(python3 -I .github/scripts/pr_review_checks.py pr-head "$BASE_SHA" "$HEAD_SHA")
+          # The event's `base.sha` can lag a base-branch commit the head already merged. The PR files API, which lists
+          # the review context's files, compares against the base branch's tip, so every job diffs against that tip.
+          git -C pr-head fetch --no-tags --quiet "https://github.com/${GITHUB_REPOSITORY}.git" "refs/heads/${BASE_REF}"
+          base_sha=$(git -C pr-head rev-parse FETCH_HEAD)
+          matrix=$(python3 -I .github/scripts/pr_review_checks.py pr-head "$base_sha" "$HEAD_SHA")
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "checks=$(jq -c 'map(.check)' <<< "$matrix")" >> "$GITHUB_OUTPUT"
           echo "Selected: $matrix"
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 
   review:
@@ -138,7 +144,7 @@ jobs:
       - name: Fetch the base commit
         run: git -C pr-head fetch --no-tags --quiet "https://github.com/${GITHUB_REPOSITORY}.git" "$BASE_SHA"
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ needs.detect.outputs.base_sha }}
 
       - name: Gather PR context
         run: |
@@ -153,6 +159,9 @@ jobs:
 
       - name: Set up OpenCode and review tools
         uses: ./.github/actions/setup-douwebot-tools
+        with:
+          # A chain that names a Mistral link runs it on Mistral's Vibe CLI.
+          vibe: ${{ contains(vars.PR_REVIEW_MODEL_CHAIN, '"mistral/') }}
 
       - name: Review with OpenCode
         run: |
@@ -162,11 +171,13 @@ jobs:
         env:
           CHECK: ${{ matrix.check }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ needs.detect.outputs.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }} # zizmor: ignore[secrets-outside-env] -- the default-branch runner hands OpenCode only the key of the provider it runs on, and the Logfire token
-          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }} # zizmor: ignore[secrets-outside-env] -- used only by the Coding Plan link of the provider chain
+          OPENCODE_API_KEY_2: ${{ secrets.OPENCODE_API_KEY_2 }} # zizmor: ignore[secrets-outside-env] -- used only by the second OpenCode Go link of the provider chain
           MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }} # zizmor: ignore[secrets-outside-env] -- used only by a Mistral link of the provider chain
+          MISTRAL_API_KEY_2: ${{ secrets.MISTRAL_API_KEY_2 }} # zizmor: ignore[secrets-outside-env] -- used only by the second Mistral link of the provider chain
+          REFUSELESS_API_KEY: ${{ secrets.REFUSELESS_API_KEY }} # zizmor: ignore[secrets-outside-env] -- used only by the Refuseless link of the provider chain
           # A repository variable, which only someone with write access sets, can replace the provider chain. Its
           # entries name the secrets above, and the runner hands each key only to the provider it belongs to.
           PR_REVIEW_MODEL_CHAIN: ${{ vars.PR_REVIEW_MODEL_CHAIN }}
@@ -236,6 +247,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/scripts/publish_pr_review_checks.py
+            .github/scripts/review_areas.py
             .github/scripts/pr_gates.py
             .github/scripts/check_api_compatibility.py
             .github/scripts/requirements.txt

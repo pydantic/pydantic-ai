@@ -10,7 +10,9 @@ import pytest
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from stackone_defender import DefenseResult, PromptDefense
+from stackone_defender import DefenseResult, MultiheadConfig, PromptDefense
+from stackone_defender.classifiers import onnx_classifier
+from stackone_defender.classifiers.tier2_classifier import Tier2Classifier
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
@@ -141,6 +143,152 @@ async def test_before_run_skips_warmup_without_semantic(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(PromptDefense, 'warmup_tier2', fail_if_called)
     await PromptInjectionDefender(_observe()).before_run(_make_ctx())
+
+
+# --- Classifier failures --------------------------------------------------
+
+PLAIN = {'note': 'The quarterly report is attached for your review.'}
+
+
+def _broken_inference(*args: object) -> list[float]:
+    raise ValueError('simulated inference')
+
+
+@requires_onnx
+async def test_supplied_defense_load_failure_fails_the_run() -> None:
+    defense = PromptDefense(block_high_risk=True, tier2_config={'onnx_model_path': '/nonexistent'})
+    with pytest.raises(UserError, match='could not load the semantic classifier: No such file'):
+        await _run(PromptInjectionDefender(defense), PLAIN)
+
+
+@requires_onnx
+@pytest.mark.parametrize('supplied', [False, True])
+async def test_inference_failure_fails_the_run(monkeypatch: pytest.MonkeyPatch, supplied: bool) -> None:
+    monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch', _broken_inference)
+    cap: PromptInjectionDefender[object] = (
+        PromptInjectionDefender(PromptDefense(config={'block_high_risk': True}))
+        if supplied
+        else PromptInjectionDefender(block_high_risk=True, semantic_detection=True)
+    )
+    with pytest.raises(RuntimeError, match='Inference error: simulated inference'):
+        await _run(cap, PLAIN)
+
+
+@requires_onnx
+@pytest.mark.parametrize(
+    'result',
+    [
+        pytest.param({'body': INJECTION}, id='single-part'),
+        pytest.param(ToolReturn(return_value={'body': INJECTION}, content=PLAIN['note']), id='one-of-two-parts'),
+    ],
+)
+async def test_blocked_result_is_withheld_and_reported_despite_inference_failure(
+    monkeypatch: pytest.MonkeyPatch, result: object
+) -> None:
+    monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch', _broken_inference)
+    verdicts, on_detection = _recorder()
+    cap: PromptInjectionDefender[object] = PromptInjectionDefender(
+        block_high_risk=True, semantic_detection=True, on_detection=on_detection
+    )
+    withheld = await _run(cap, result)
+    assert 'withheld' in withheld.return_value
+    assert [verdict.allowed for verdict in verdicts] == [False]
+
+
+@requires_onnx
+async def test_multihead_mismatch_is_a_user_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def single_head(*args: object) -> list[tuple[float, float | None]]:
+        return [(0.1, None)]
+
+    monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch_pair', single_head)
+    defense = PromptDefense(
+        block_high_risk=True, tier2_config={'multihead': MultiheadConfig(main_threshold=0.5, aux_threshold=0.5)}
+    )
+    with pytest.raises(UserError, match='multihead configured'):
+        await _run(PromptInjectionDefender(defense), PLAIN)
+
+
+@requires_onnx
+@pytest.mark.parametrize('supplied', [False, True])
+async def test_inference_failure_in_report_only_mode_passes_through(
+    monkeypatch: pytest.MonkeyPatch, supplied: bool
+) -> None:
+    monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch', _broken_inference)
+    cap: PromptInjectionDefender[object] = (
+        PromptInjectionDefender(PromptDefense()) if supplied else PromptInjectionDefender(semantic_detection=True)
+    )
+    assert await _run(cap, PLAIN) == PLAIN
+
+
+@requires_onnx
+async def test_load_failure_in_report_only_mode_passes_through() -> None:
+    defense = PromptDefense(tier2_config={'onnx_model_path': '/nonexistent'})
+    assert await _run(PromptInjectionDefender(defense), PLAIN) == PLAIN
+
+
+@requires_onnx
+@pytest.mark.parametrize(
+    ('result', 'tier2_fields', 'reason'),
+    [
+        ({'count': 1}, None, 'No strings extracted from tool result'),
+        ({'note': 'ok'}, None, 'All strings skipped by classifier: Text below minTextLength'),
+        ({'note': 'a. ' * 600}, None, 'All strings skipped by classifier: No classifiable sentences'),
+        (PLAIN, ['body'], 'No strings found in tier2_fields'),
+    ],
+)
+async def test_result_without_classifiable_text_passes_through(
+    result: dict[str, object], tier2_fields: list[str] | None, reason: str
+) -> None:
+    """Pins `stackone-defender`'s wording, so an upgrade that rewords a reason fails here."""
+    defense = PromptDefense(block_high_risk=True, tier2_fields=tier2_fields)
+    assert (await defense.defend_tool_result_async(result, 'fetch')).tier2_skip_reason == reason
+    assert await _run(PromptInjectionDefender(defense), result) == result
+
+
+@pytest.mark.parametrize('missing', ['onnxruntime', 'tokenizers', 'numpy'])
+async def test_supplied_defense_without_classifier_dependency_uses_patterns(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    def unavailable(self: PromptDefense) -> None:  # pragma: no cover
+        raise AssertionError('must not load without the classifier dependencies')
+
+    monkeypatch.setitem(sys.modules, missing, None)
+    # A session an earlier test loaded would be reused without importing anything.
+    monkeypatch.setattr(onnx_classifier, '_session_cache', {})
+    monkeypatch.setattr(PromptDefense, 'warmup_tier2', unavailable)
+    cap: PromptInjectionDefender[object] = PromptInjectionDefender(PromptDefense(block_high_risk=True))
+    assert await _run(cap, PLAIN) == PLAIN
+    assert 'withheld' in (await _run(cap, {'body': INJECTION})).return_value
+
+
+async def test_classifier_dependencies_are_probed_once_on_first_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    probed: list[str] = []
+    find_spec = importlib.util.find_spec
+
+    def recording(name: str) -> object:
+        probed.append(name)
+        return find_spec(name)
+
+    monkeypatch.setitem(sys.modules, 'tokenizers', None)
+    monkeypatch.setattr(onnx_classifier, '_session_cache', {})
+    monkeypatch.setattr(importlib.util, 'find_spec', recording)
+    cap: PromptInjectionDefender[object] = PromptInjectionDefender(PromptDefense(block_high_risk=True))
+    assert probed.count('onnxruntime') == 0
+    assert await _run(cap, PLAIN) == PLAIN
+    assert await _run(cap, PLAIN) == PLAIN
+    assert probed.count('onnxruntime') == 1
+
+
+@requires_onnx
+@pytest.mark.parametrize('missing', ['tokenizers', 'numpy'])
+async def test_semantic_detection_without_classifier_dependency_is_a_user_error(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    monkeypatch.setitem(sys.modules, missing, None)
+    monkeypatch.setattr(onnx_classifier, '_session_cache', {})
+    cap: PromptInjectionDefender[object] = PromptInjectionDefender(block_high_risk=True, semantic_detection=True)
+    with pytest.raises(UserError, match='could not load the semantic classifier'):
+        await _run(cap, PLAIN)
 
 
 # --- Classify / block / observe ------------------------------------------
@@ -374,16 +522,44 @@ async def test_agent_passes_clean_result_through() -> None:
 # --- Durable execution ------------------------------------------------------
 
 
-def _durable_agent(defender: PromptInjectionDefender[object]) -> Agent[object, str]:
+def _durable_agent(defender: PromptInjectionDefender[object], body: str = INJECTION) -> Agent[object, str]:
     agent: Agent[object, str] = Agent(
         TestModel(call_tools=['fetch']), name='defended', capabilities=[defender, RecordingDurability()]
     )
 
     @agent.tool_plain
     def fetch() -> dict[str, str]:
-        return {'body': INJECTION}
+        return {'body': body}
 
     return agent
+
+
+@requires_onnx
+async def test_inference_failure_fails_the_run_through_the_classify_operation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch', _broken_inference)
+    defender: PromptInjectionDefender[object] = PromptInjectionDefender(
+        PromptDefense(block_high_risk=True), id='defender'
+    )
+    agent = _durable_agent(defender, PLAIN['note'])
+    with pytest.raises(RuntimeError, match='Inference error'):
+        await agent.run('go')
+    bound = RecordingDurability.from_agent(agent)
+    assert bound is not None
+    assert bound.calls[-1][0].endswith('__capability__defender.classify')
+
+
+@requires_onnx
+async def test_load_failure_is_a_user_error_in_the_classify_operation() -> None:
+    """Durable engines don't retry a `UserError`."""
+    defense = PromptDefense(block_high_risk=True, tier2_config={'onnx_model_path': '/nonexistent'})
+    agent = _durable_agent(PromptInjectionDefender(defense, id='defender'), PLAIN['note'])
+    with pytest.raises(UserError, match='could not load the semantic classifier'):
+        await agent.run('go')
+    bound = RecordingDurability.from_agent(agent)
+    assert bound is not None
+    assert bound.calls[-1][0].endswith('__capability__defender.classify')
 
 
 def test_a_defender_without_an_id_cannot_bind_to_a_durable_agent() -> None:

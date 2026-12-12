@@ -28,6 +28,7 @@ try:
         AgentPlugin,
         PydanticAIPlugin,
         TemporalDurability,
+        TemporalRunContext,
         resolve_external_event,
     )
 except ImportError:  # pragma: lax no cover
@@ -47,6 +48,7 @@ TASK_QUEUE = 'pydantic-ai-harness-ask-user-queue'
 _QUESTIONS = [{'header': 'Scope', 'question': 'Which files?', 'options': [{'label': 'All'}, {'label': 'Some'}]}]
 
 _tokens: list[str] = []
+_contexts: list[RunContext[None]] = []
 _handed_on: list[anyio.Event] = []
 
 
@@ -59,6 +61,7 @@ def _ask_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
 
 async def _hand_on(ctx: RunContext[None], request: AskUserRequest, token: str) -> AskUserResponse | None:
     _tokens.append(token)
+    _contexts.append(ctx)
     _handed_on[-1].set()
     return None
 
@@ -116,9 +119,23 @@ async def test_a_question_waits_for_the_answer_and_its_answerer_is_not_asked_aga
         await resolve_external_event(client, token, TypeAdapter(AskUserResponse).dump_python(response, mode='json'))
         assert json.loads(await handle.result()) == {'Scope': ['All']}
 
+    history = await handle.fetch_history()
+    # The answerer ran in the capability's own activity, with the worker-side context a tool gets, not in a local activity.
+    markers = [event.marker_recorded_event_attributes.marker_name for event in history.events]
+    activities = [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ]
+    assert 'agent__temporal_ask_user__capability__ask_user__ask' in activities
+    assert 'core_local_activity' not in markers
+    [ctx] = _contexts
+    assert isinstance(ctx, TemporalRunContext)
+    assert ctx.tool_call_id == 'q-1', 'the context the answerer got is the one of the call that asked'
+
     await Replayer(
         workflows=[AskUserWorkflow],
         workflow_runner=UnsandboxedWorkflowRunner(),
         data_converter=pydantic_data_converter,
-    ).replay_workflow(await handle.fetch_history())
+    ).replay_workflow(history)
     assert _tokens == [token], 'the replay does not hand the question on again'

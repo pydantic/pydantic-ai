@@ -41,7 +41,6 @@ from pydantic import JsonValue, ValidationError
 from ... import _utils, usage
 from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, TEXT_DOCUMENT_MEDIA_TYPES
 from ..._http import to_httpx2_timeout
-from ..._output import DEFAULT_OUTPUT_TOOL_NAME
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
@@ -52,6 +51,7 @@ from ..._utils import (
     now_utc as _now_utc,
     number_to_datetime,
 )
+from ..._warnings import alias_deprecated_hooks
 from ...exceptions import ModelEmptyResponseError, ModelInvalidResponseError, ModelRequestRejectedError, UserError
 from ...messages import (
     AudioUrl,
@@ -84,7 +84,7 @@ from ...messages import (
     VideoUrl,
 )
 from ...native_tools import SUPPORTED_NATIVE_TOOLS, AbstractNativeTool, WebSearchTool
-from ...output import OutputObjectDefinition
+from ...output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.openai import OpenAIModelProfile, OpenAISystemPromptRole, validate_openai_profile
 from ...providers import Provider, infer_provider
@@ -95,6 +95,7 @@ from .. import (
     ModelRequestParameters,
     OpenAIChatCompatibleProvider,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -102,7 +103,6 @@ from .. import (
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     _with_default_user_agent,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from .._decode_errors import map_decode_errors
 from .._sdk_retries import with_max_retries
@@ -251,13 +251,20 @@ def backfill_sent_thinking_field(
             message[sent_field] = ''
 
 
+_DEPRECATED_HOOKS = {'_validate_completion': 'validate_completion', '_streamed_response_cls': 'streamed_response_cls'}
+"""The hooks `OpenAIChatModel` renamed from a private name, by their old name."""
+
+
 @dataclass(init=False)
 class OpenAIChatModel(Model[AsyncOpenAI]):
     """A model that uses the OpenAI API.
 
     Internally, this uses the [OpenAI Python client](https://github.com/openai/openai-python) to interact with the API.
 
-    Apart from `__init__`, all methods are private or match those of the base class.
+    Apart from `__init__`, all methods are private or match those of the base class, except the hooks
+    [`validate_completion`][pydantic_ai.models.openai.OpenAIChatModel.validate_completion] and
+    [`streamed_response_cls`][pydantic_ai.models.openai.OpenAIChatModel.streamed_response_cls], which subclasses may
+    override to work with an OpenAI-compatible server whose responses don't match the OpenAI schema.
     """
 
     # Chat Completions has no video content part, and `input_audio` takes only WAV and MP3.
@@ -265,11 +272,16 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     _supported_media_types = {'audio': frozenset({'audio/wav', 'audio/mpeg'})}
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
 
     unsupported_settings = frozenset({'top_k'})
 
     _model_name: OpenAIModelName = field(repr=False)
     _provider: Provider[AsyncOpenAI] = field(repr=False)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        alias_deprecated_hooks(cls, _DEPRECATED_HOOKS)  # TODO(v3): remove
 
     def __init__(
         self,
@@ -344,9 +356,22 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         with a 400 (verified live on every GPT-5.6, GPT-6, GPT-6.1 and GPT-6.2 model), while the Responses API on the same
         models accepts it, and the providers declare their tiers per model rather than per API.
 
-        `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
+        `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule. On
+        `OpenAIProvider`, documents are narrowed to PDF and text types, which Chat Completions accepts.
         """
         profile = merge_profile(profile, ModelProfile(supports_compaction_on_demand=False))
+        if self._provider.name == 'openai':
+            # OpenAI's Chat Completions takes PDF as its only `file` type, answering Word, Excel and PowerPoint with a 400,
+            # where the Responses API reads them (`tests/models/test_file_format_support.py`). Text documents are
+            # inlined into the prompt, so they stay. Set here so a user's `profile=` can still opt back in.
+            document_media_types = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            profile = merge_profile(
+                profile,
+                ModelProfile(
+                    supported_document_media_types=document_media_types
+                    & (TEXT_DOCUMENT_MEDIA_TYPES | {'application/pdf'})
+                ),
+            )
         if 'deprecation' in profile and is_azure(self._provider.client, self._provider.name):
             profile = merge_profile(profile, ModelProfile(deprecation=None))
         retentions = profile.get('supported_cache_retentions', ())
@@ -404,7 +429,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 _profile,
                 ModelProfile(supported_document_media_types=document_media_types & TEXT_DOCUMENT_MEDIA_TYPES),
             )
-        if not _profile.get('openai_chat_supports_web_search', False):
+        if not self._supports_web_search(_profile):
             new_tools = _profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) - {WebSearchTool}
             _profile = merge_profile(_profile, ModelProfile(supported_native_tools=new_tools))
         if (provider := self.provider) is not None and (
@@ -415,6 +440,13 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             _profile = merge_profile(_profile, ModelProfile(supports_image_output=False))
         return cast(OpenAIModelProfile, _profile)
 
+    def _supports_web_search(self, profile: ModelProfile) -> bool:
+        """Whether the model sends `WebSearchTool`, given its resolved profile.
+
+        This method may be overridden by subclasses of `OpenAIChatModel` whose API declares web search another way.
+        """
+        return profile.get('openai_chat_supports_web_search', False)
+
     def prepare_request(
         self,
         model_settings: ModelSettings | None,
@@ -423,7 +455,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         # Check for WebSearchTool before base validation to provide a helpful error message
         if (
             any(isinstance(tool, WebSearchTool) for tool in model_request_parameters.native_tools)
-            and not self.profile.get('openai_chat_supports_web_search', False)
+            and not self._supports_web_search(self.profile)
             and not any(t.unless_native == 'web_search' for t in model_request_parameters.function_tools)
         ):
             raise UserError(
@@ -640,10 +672,21 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                     return model_response
                 raise
 
-    def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
-        """Hook that validates chat completions before processing.
+    def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
+        """Validate a non-streamed chat completion before it's mapped to a `ModelResponse`.
 
-        This method may be overridden by subclasses of `OpenAIChatModel` to apply custom completion validations.
+        Override this in a subclass when an OpenAI-compatible server returns a response that doesn't match the OpenAI
+        schema even after the leniency of [`LenientChatCompletion`][pydantic_ai.models.openai.LenientChatCompletion]:
+        repair the payload, then validate it. The default validates `response.model_dump(warnings=False)` as a
+        `LenientChatCompletion`, which raises a `ValidationError` that ends the run with a
+        [`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError] if the payload doesn't match.
+
+        Args:
+            response: The chat completion as parsed by the OpenAI SDK, which doesn't validate it.
+
+        Returns:
+            A `LenientChatCompletion` (or a subclass) built from the possibly repaired payload, for example with
+            `LenientChatCompletion.model_validate(payload)` after editing `response.model_dump(warnings=False)`.
         """
         return LenientChatCompletion.model_validate(response.model_dump(warnings=False))
 
@@ -721,7 +764,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         content_parts = raw_non_text_content_parts(response)
 
         try:
-            response = self._validate_completion(response)
+            response = self.validate_completion(response)
         except ValidationError as e:
             raise ModelInvalidResponseError(
                 self.model_name,
@@ -764,10 +807,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 provider_name=self._provider.name,
                 provider_url=self._provider.base_url,
                 canonical_system=self._canonical_system_stamp,
+                pricing_provider=self._pricing_provider_stamp,
                 finish_reason='content_filter',
             )
 
-        items: list[ModelResponsePart] = []
+        items = self._process_native_tool_calls(choice.message)
 
         if thinking_parts := self._process_thinking(choice.message):
             items.extend(thinking_parts)
@@ -799,14 +843,22 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             provider_name=self._provider.name,
             provider_url=self._provider.base_url,
             canonical_system=self._canonical_system_stamp,
+            pricing_provider=self._pricing_provider_stamp,
             finish_reason=finish_reason,
         )
+
+    def _process_native_tool_calls(self, message: chat.ChatCompletionMessage) -> list[ModelResponsePart]:
+        """Hook that maps the native tool calls the API ran before it answered, and their thinking, to parts.
+
+        This method may be overridden by subclasses of `OpenAIChatModel` whose API returns these calls.
+        """
+        return []
 
     def _fill_missing_finish_reason(self, response: chat.ChatCompletion) -> bool:
         """Fill in the finish reason of a response that came without one, and say whether it did."""
         # Some OpenAI-compatible providers omit the finish reason (e.g. local Ollama) or send an empty one (e.g. Snowflake
         # Cortex), which fails validation. The response is treated as `_missing_finish_reason` says, like a stream that
-        # ends without one (subclasses may also handle an empty one in `_validate_completion`), but that's not reported
+        # ends without one (subclasses may also handle an empty one in `validate_completion`), but that's not reported
         # as the provider's value.
         if not response.choices or (choice := response.choices[0]).finish_reason:
             return False
@@ -899,7 +951,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         # so we set it from a later chunk in `OpenAIChatStreamedResponse`.
         model_name = first_chunk.model or self.model_name
 
-        streamed_response = self._streamed_response_cls(
+        streamed_response = self.streamed_response_cls(
             model_request_parameters=model_request_parameters,
             _model_name=model_name,
             _model_profile=self.profile,
@@ -910,13 +962,16 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             _model_settings=model_settings,
         )
         streamed_response.canonical_system = self._canonical_system_stamp
+        streamed_response.pricing_provider = self._pricing_provider_stamp
         return streamed_response
 
     @property
-    def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
-        """Returns the `StreamedResponse` type that will be used for streamed responses.
+    def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
+        """The `StreamedResponse` type used for streamed responses.
 
-        This method may be overridden by subclasses of `OpenAIChatModel` to provide their own `StreamedResponse` type.
+        Override this in a subclass to return your own subclass of
+        [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse], for example one that repairs
+        non-conforming chunks in [`validate_chunks`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks].
         """
         return OpenAIStreamedResponse
 
@@ -1113,7 +1168,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                     self._map_response_thinking_part(item)
                 elif isinstance(item, ToolCallPart):
                     self._map_response_tool_call_part(item)
-                elif isinstance(item, NativeToolCallPart | NativeToolReturnPart):  # pragma: no cover
+                elif isinstance(item, NativeToolCallPart | NativeToolReturnPart):
                     self._map_response_builtin_part(item)
                 elif isinstance(item, FilePart):  # pragma: no cover
                     self._map_response_file_part(item)
@@ -1468,7 +1523,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         if metadata := item.vendor_metadata:
             image_url['detail'] = metadata.get('detail', 'auto')
         if item.force_download:
-            image_content = await download_item(item, data_format='base64_uri', type_format='extension')
+            image_content = await _download_item(item, data_format='base64_uri', type_format='extension')
             image_url['url'] = image_content['data']
         return ChatCompletionContentPartImageParam(image_url=image_url, type='image_url')
 
@@ -1476,7 +1531,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     def _is_inlined_as_text(item: BinaryContent) -> bool:
         """Whether `item` is inlined as a text block.
 
-        An `image/*+yaml` type is an image, and a `+yaml` type the OS mime table knows an extension for is a
+        An `image/*+yaml` type is an image, and a `+yaml` type Pydantic AI's media type table has an extension for is a
         document: both keep their own part.
         """
         return _is_text_like_media_type(item.media_type) or (
@@ -1531,16 +1586,27 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             raise UserError(_chat_audio_format_error(item.media_type))
         profile = self.profile
         data_format = 'base64_uri' if profile.get('openai_chat_audio_input_encoding', 'base64') == 'uri' else 'base64'
-        downloaded_item = await download_item(item, data_format=data_format, type_format='extension')
+        downloaded_item = await _download_item(item, data_format=data_format, type_format='extension')
         audio = InputAudio(data=downloaded_item['data'], format=audio_format)
         return ChatCompletionContentPartInputAudioParam(input_audio=audio, type='input_audio')
+
+    def _sends_file_url(self, item: DocumentUrl) -> bool:
+        """Whether `item` goes out as its URL rather than downloaded.
+
+        OpenAI Chat API's FileFile only supports base64-encoded data, not URLs. Some providers (e.g., OpenRouter)
+        support URLs via the profile flag.
+        """
+        return not item.force_download and self.profile.get('openai_chat_supports_file_urls', False)
+
+    def _inlines_text_file(self, item: BinaryContent | DocumentUrl) -> bool:
+        if isinstance(item, BinaryContent):
+            return self._is_inlined_as_text(item)
+        return not self._sends_file_url(item) and _is_text_like_media_type(item.media_type)
 
     async def _map_document_url_item(self, item: DocumentUrl) -> ChatCompletionContentPartParam:
         """Map a DocumentUrl to a chat completion content part."""
         profile = self.profile
-        # OpenAI Chat API's FileFile only supports base64-encoded data, not URLs.
-        # Some providers (e.g., OpenRouter) support URLs via the profile flag.
-        if not item.force_download and profile.get('openai_chat_supports_file_urls', False):
+        if self._sends_file_url(item):
             return File(
                 file=FileFile(
                     file_data=item.url,
@@ -1549,7 +1615,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 type='file',
             )
         if _is_text_like_media_type(item.media_type):
-            downloaded_text = await download_item(item, data_format='text')
+            downloaded_text = await _download_item(item, data_format='text')
             return self._inline_text_file_part(
                 downloaded_text['data'],
                 media_type=item.media_type,
@@ -1558,7 +1624,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         else:
             if not profile.get('openai_chat_supports_document_input', True):
                 self._raise_document_input_not_supported_error()
-            downloaded_item = await download_item(item, data_format='base64_uri', type_format='extension')
+            downloaded_item = await _download_item(item, data_format='base64_uri', type_format='extension')
             return File(
                 file=FileFile(
                     file_data=downloaded_item['data'],
@@ -1661,6 +1727,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             text=self._format_inlined_text_file(text, media_type=media_type, identifier=identifier),
             type='text',
         )
+
+
+alias_deprecated_hooks(OpenAIChatModel, _DEPRECATED_HOOKS)  # TODO(v3): remove
 
 
 def _chat_extra_body(

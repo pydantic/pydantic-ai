@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai_pax import warm_imports
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 pytestmark = pytest.mark.subprocess(reason='asserts what a fresh `pydantic_ai_pax` process imports at startup')
 
@@ -33,7 +34,7 @@ finally:
         cwd=tmp_path,
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=READINESS_WAIT_TIMEOUT,
         check=False,
     )
     assert result.returncode == exit_code, result.stderr
@@ -48,7 +49,9 @@ import pydantic_ai_pax.ui.rendering.splash
 for name in ('pydantic', 'pydantic_ai_pax.config'):
     assert name not in sys.modules, name
 """
-    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=15, check=False)
+    result = subprocess.run(
+        [sys.executable, '-c', script], capture_output=True, text=True, timeout=READINESS_WAIT_TIMEOUT, check=False
+    )
     assert result.returncode == 0, result.stderr
 
 
@@ -105,7 +108,7 @@ main()
         env=dict(os.environ, CLAI_NO_SPLASH='1'),
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=READINESS_WAIT_TIMEOUT,
         check=False,
     )
     assert result.returncode == 0, result.stderr

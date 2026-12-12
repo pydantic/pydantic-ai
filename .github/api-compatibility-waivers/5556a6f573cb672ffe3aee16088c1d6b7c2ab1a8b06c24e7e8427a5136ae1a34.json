@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Pre-V1 Pax migration (#15752): find_project_file defaults to PROJECT_FILES (.pax/settings.json with .clai/settings.json fallback) and still accepts a single Path.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15761"
+}

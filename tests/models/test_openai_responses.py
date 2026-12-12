@@ -474,6 +474,44 @@ async def test_openai_responses_tool_output_cut_off_by_max_tokens(
             await agent.run(prompt)
 
 
+@pytest.mark.parametrize('stream', [False, True])
+async def test_openai_responses_function_tool_call_cut_off_by_max_tokens(
+    allow_model_requests: None, openai_api_key: str, stream: bool
+):
+    """Function tool arguments the token limit cut off raise right away instead of re-prompting the model with the same limit."""
+    model = OpenAIResponsesModel('gpt-5.4-mini', provider=OpenAIProvider(api_key=openai_api_key))
+
+    class City(BaseModel):
+        name: str
+        country: str
+
+    agent = Agent(model, model_settings=OpenAIResponsesModelSettings(max_tokens=40), retries=3)
+
+    @agent.tool_plain
+    def save_cities(cities: list[City]) -> str:
+        """Save a list of cities."""
+        raise NotImplementedError
+
+    prompt = 'Save the 20 largest cities in the world with the `save_cities` tool.'
+
+    with (
+        capture_run_messages() as messages,
+        pytest.raises(
+            IncompleteToolCall,
+            match=r'Model token limit \(40\) exceeded while generating a tool call, resulting in incomplete arguments\.',
+        ),
+    ):
+        if stream:
+            # The cut-off call is the response's last part, so `run_stream()` raises as it's entered.
+            async with agent.run_stream(prompt):
+                pass
+        else:
+            await agent.run(prompt)
+
+    # The model was asked once: none of the three retries was spent re-prompting it.
+    assert len([message for message in messages if isinstance(message, ModelResponse)]) == 1
+
+
 async def test_tool_availability_delta_uses_additional_tools(allow_model_requests: None):
     """The wire item declares the revealed tool, and `tools` is left exactly as the previous turn sent it.
 
@@ -4427,6 +4465,7 @@ async def test_tool_output(allow_model_requests: None, openai_api_key: str):
                         tool_name='final_result',
                         args='{"city":"Mexico City","country":"Mexico"}',
                         tool_call_id='call_iFBd0zULhSZRR908DfH73VwN',
+                        tool_kind='output',
                         id='fc_68477f0c91cc819e8024e7e633f0f09401dc81d4bc91f560',
                         provider_name='openai',
                     )
@@ -4460,6 +4499,7 @@ async def test_tool_output(allow_model_requests: None, openai_api_key: str):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_iFBd0zULhSZRR908DfH73VwN',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -5595,18 +5635,6 @@ async def test_openai_previous_response_id_auto_broken_by_compaction(openai_api_
         pytest.param(
             'openai-codex',
             None,
-            'summary',
-            True,
-            {
-                'previous_response_id': 'resp_old',
-                'input': [{'role': 'user', 'content': 'after compaction'}],
-                'prompt_cache_options': {'comparison_response_id': 'resp_old'},
-            },
-            id='foreign-summary-unrenderable',
-        ),
-        pytest.param(
-            'openai-codex',
-            None,
             'empty',
             True,
             {
@@ -5673,7 +5701,7 @@ async def test_compatible_compaction_stops_previous_response_chaining(
     previous_id: Literal['auto', 'resp_seed'],
     compaction_provider: Literal['openai', 'openai-codex', 'azure'],
     compaction_provider_url: str | None,
-    payload: Literal['encrypted', 'summary', 'empty'],
+    payload: Literal['encrypted', 'empty'],
     marked: bool,
     expected: dict[str, object],
 ):
@@ -5693,9 +5721,8 @@ async def test_compatible_compaction_stops_previous_response_chaining(
             parts=[
                 CompactionPart(
                     id='cmp_1',
-                    content='summary' if payload == 'summary' else None,
+                    encrypted_content='encrypted' if payload == 'encrypted' else None,
                     provider_name=compaction_provider,
-                    provider_details={'encrypted_content': 'encrypted'} if payload == 'encrypted' else None,
                 )
             ],
             provider_name=compaction_provider,
@@ -7683,6 +7710,83 @@ async def test_openai_responses_thinking_without_summary(allow_model_requests: N
             },
         ]
     )
+
+
+@pytest.mark.parametrize(
+    ('response_provider', 'provider_url', 'part_provider', 'signature', 'expected'),
+    [
+        pytest.param(
+            'openai-codex',
+            'https://chatgpt.com/backend-api/codex',
+            'openai-codex',
+            'enc',
+            {'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
+            id='other-endpoint',
+        ),
+        pytest.param(
+            'openai',
+            'https://example-gateway.test/v1',
+            'openai',
+            'enc',
+            {'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
+            id='other-endpoint-same-provider',
+        ),
+        pytest.param(
+            'openai',
+            'https://api.openai.com/v1',
+            'openai',
+            'enc',
+            {'id': 'rs_x', 'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
+            id='same-endpoint',
+        ),
+        pytest.param(
+            None,
+            None,
+            'openai',
+            None,
+            {
+                'id': 'rs_x',
+                'summary': [{'text': 'thought', 'type': 'summary_text'}],
+                'encrypted_content': None,
+                'type': 'reasoning',
+            },
+            id='response-without-provider',
+        ),
+    ],
+)
+async def test_openai_responses_encrypted_reasoning_id_only_to_same_endpoint(
+    allow_model_requests: None,
+    response_provider: str | None,
+    provider_url: str | None,
+    part_provider: str,
+    signature: str | None,
+    expected: dict[str, object],
+):
+    """Reasoning is sent back with the ID it was recorded under only when it's from this provider and endpoint.
+
+    Not a VCR test: the history has to come from another endpoint (or from none), which one recording can't produce,
+    and the cassette matcher ignores the request body, so the reasoning item's `id` is pinned directly.
+    """
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock([])))
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='What is 2+2?')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart(
+                    content='' if signature else 'thought', id='rs_x', signature=signature, provider_name=part_provider
+                ),
+                TextPart(content='4', id='msg_x', provider_name=part_provider),
+            ],
+            provider_name=response_provider,
+            provider_url=provider_url,
+        ),
+    ]
+    _, openai_messages = await model._map_messages(  # type: ignore[reportPrivateUsage]
+        messages,
+        model_settings=cast(OpenAIResponsesModelSettings, model.settings or {}),
+        model_request_parameters=ModelRequestParameters(),
+    )
+    assert [m for m in openai_messages if m.get('type') == 'reasoning'] == [expected]
 
 
 @pytest.mark.parametrize(
@@ -12196,6 +12300,7 @@ async def test_openai_responses_image_generation_with_tool_output(allow_model_re
                         tool_name='final_result',
                         args='{"species":"Axolotl","name":"Axie"}',
                         tool_call_id='call_eE7MHM5WMJnMt5srV69NmBJk',
+                        tool_kind='output',
                         id='fc_0360827931d9421b0068dd83918a8c81a08a765e558fd5e071',
                         provider_name='openai',
                     ),
@@ -12229,6 +12334,7 @@ async def test_openai_responses_image_generation_with_tool_output(allow_model_re
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_eE7MHM5WMJnMt5srV69NmBJk',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -12890,6 +12996,7 @@ async def test_openai_responses_history_with_combined_tool_call_id(allow_model_r
                         tool_name='final_result',
                         args='{"city":"Mexico City","country":"Mexico"}',
                         tool_call_id='call_LIXPi261Xx3dGYzlDsOoyHGk',
+                        tool_kind='output',
                         id='fc_001fd29e2d5573f70068ece2ecc140819c97ca83bd4647a717',
                         provider_name='openai',
                     ),
@@ -12923,6 +13030,7 @@ async def test_openai_responses_history_with_combined_tool_call_id(allow_model_r
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_LIXPi261Xx3dGYzlDsOoyHGk',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -17551,16 +17659,40 @@ async def test_openai_responses_foreign_compaction_does_not_trim(allow_model_req
     )
 
 
-async def test_openai_responses_compaction_without_encrypted_content_does_not_trim(allow_model_requests: None):
-    """A compaction part the Responses API render skips must not act as a trim boundary either."""
+async def test_openai_responses_compaction_without_encrypted_content_raises(allow_model_requests: None):
+    """An accepted compaction part with a summary but no encrypted content is a boundary the API can't take.
+
+    The trim cuts at it, so skipping it would drop the earlier history with nothing sent in its place.
+    """
     model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(api_key='test'))
     messages: list[ModelMessage] = [
-        ModelRequest.user_text_prompt('keep before unrenderable boundary'),
+        ModelRequest.user_text_prompt('history before the boundary'),
         ModelResponse(
             parts=[
                 CompactionPart(content='summary without payload', provider_name='openai'),
                 TextPart(content='keep text'),
             ],
+            provider_name='openai',
+        ),
+        ModelRequest.user_text_prompt('keep tail'),
+    ]
+
+    with pytest.raises(UserError, match='has a summary but no `encrypted_content`'):
+        await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+            messages, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
+        )
+
+
+async def test_openai_responses_compaction_without_payload_does_not_trim(allow_model_requests: None):
+    """A compaction part with no payload at all is a failed compaction: skipped, and not a boundary.
+
+    Unit test on `_map_messages`: no provider emits a payload-less compaction item, so no cassette can record one.
+    """
+    model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(api_key='test'))
+    messages: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('keep before empty boundary'),
+        ModelResponse(
+            parts=[CompactionPart(content=None, provider_name='openai'), TextPart(content='keep text')],
             provider_name='openai',
         ),
         ModelRequest.user_text_prompt('keep tail'),
@@ -17572,7 +17704,7 @@ async def test_openai_responses_compaction_without_encrypted_content_does_not_tr
 
     assert mapped == snapshot(
         [
-            {'role': 'user', 'content': 'keep before unrenderable boundary'},
+            {'role': 'user', 'content': 'keep before empty boundary'},
             {'role': 'assistant', 'content': 'keep text'},
             {'role': 'user', 'content': 'keep tail'},
         ]
@@ -17585,9 +17717,8 @@ async def test_openai_responses_non_openai_provider_name_still_requires_encrypte
     """The render condition follows the adapter, not the provider's name.
 
     This adapter serves providers under names other than `'openai'` — Azure among them — and it
-    sends only the encrypted compaction item. Keying the boundary on the name would treat an
-    unrenderable part as a trim boundary here and drop the pre-boundary history with nothing sent
-    in its place, which is a silent context loss rather than a size optimization.
+    sends only the encrypted compaction item, so an accepted part without it raises under any name
+    rather than being dropped along with the history it replaced.
     """
     model = OpenAIResponsesModel(
         'gpt-5.2',
@@ -17597,7 +17728,7 @@ async def test_openai_responses_non_openai_provider_name_still_requires_encrypte
     )
     assert model.system == 'azure'
     messages: list[ModelMessage] = [
-        ModelRequest.user_text_prompt('keep before unrenderable boundary'),
+        ModelRequest.user_text_prompt('history before the boundary'),
         ModelResponse(
             parts=[
                 CompactionPart(content='summary without payload', provider_name='azure'),
@@ -17608,17 +17739,10 @@ async def test_openai_responses_non_openai_provider_name_still_requires_encrypte
         ModelRequest.user_text_prompt('keep tail'),
     ]
 
-    _, mapped = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
-        messages, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
-    )
-
-    assert mapped == snapshot(
-        [
-            {'role': 'user', 'content': 'keep before unrenderable boundary'},
-            {'role': 'assistant', 'content': 'keep text'},
-            {'role': 'user', 'content': 'keep tail'},
-        ]
-    )
+    with pytest.raises(UserError, match='has a summary but no `encrypted_content`'):
+        await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+            messages, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
+        )
 
 
 async def test_openai_responses_without_compaction_maps_unchanged(allow_model_requests: None):
@@ -19694,6 +19818,7 @@ async def test_request_stream_model_response_with_parts(allow_model_requests: No
         model_name='gpt-4o',
         provider_name='azure',
         finish_reason='content_filter',
+        pricing_provider='doubleword',
     )
 
     async def mock_responses_create(
@@ -19716,6 +19841,8 @@ async def test_request_stream_model_response_with_parts(allow_model_requests: No
     model_response = request_stream.get()
     assert model_response.parts == [TextPart('filtered content')]
     assert model_response.finish_reason == 'content_filter'
+    # The response's pricing identity carries over, as its other provider fields do.
+    assert model_response.pricing_provider == 'doubleword'
     # Parts are set up via handle_part in __post_init__, but _get_event_iterator yields nothing
     assert events == []
 
