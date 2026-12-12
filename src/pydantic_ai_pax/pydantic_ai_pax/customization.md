@@ -221,7 +221,7 @@ Labels do not detect key transport or recover modifiers lost over SSH. /input te
 shows decoded keys/actions without submitting, interrupting, or
 showing draft/paste contents. Ctrl+G closes testing. Ctrl+J is the newline
 fallback in the composer and custom answers, never question confirmation, except
-on Windows, where Ctrl+Enter and Ctrl+J steer.
+on Windows, where Ctrl+Enter and Ctrl+J steer. Alt+M steers on all platforms, even after remapping Steer.
 F4 (configurable) shows the queue's Edit, Remove and Steer actions. See the reference's
 Keyboard setup and Prompt area sections for the complete controls.
 

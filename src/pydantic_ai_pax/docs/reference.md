@@ -895,8 +895,8 @@ then move through the suggestions. Editing recalled text keeps the walk when it
 protects a nonempty original draft; otherwise editing ends the walk (see
 [Input history](#input-history)). Esc closes the suggestions, and Tab brings them back.
 Enter submits a prompt when idle and queues a separate follow-up turn when busy.
-To steer the active run instead, press Alt+Enter (Option+Enter; Ctrl+Enter on
-Windows, see [Windows Terminal](#windows-terminal)). With a typed
+To steer the active run instead, press Alt+M (Option+M) on any platform, or
+Alt+Enter (Option+Enter; Ctrl+Enter on [Windows](#windows-terminal)). With a typed
 draft, this immediately shows the message in the transcript and enqueues it for
 the run's next model request. It does not interrupt the current response or
 cancel in-flight tools. Messages already queued stay queued. With an empty

@@ -133,6 +133,16 @@ async def test_remapped_composer_and_hints_use_effective_bindings() -> None:
         assert live.queued_messages == ()
 
 
+@pytest.mark.parametrize('sequence', ['\x1bm', '\x1b[109;3u'])
+async def test_alt_m_follows_remapped_steer_without_changing_enter(sequence: str) -> None:
+    async with editor() as (live, pipe, _):
+        live.bindings = lambda: InputBindings(steer='alt-s')
+        live.steer = steered = Steered()
+        pipe.send_text(f'steer{sequence}send\r')
+        assert await live.read() == 'send'
+        assert steered == ['steer']
+
+
 @pytest.mark.parametrize('key', ['ctrl-enter', 'ctrl-j'])
 async def test_windows_ctrl_enter_follows_a_remapped_steer_binding(key: str) -> None:
     """Where Ctrl+Enter steers, it and the Ctrl+J older terminals send for it steer with the steer binding."""
@@ -164,6 +174,7 @@ async def test_explicit_key_capture_never_executes_and_hides_draft() -> None:
         live.feed('enter')
         assert live.calibration.test is not None
         assert 'cannot be recovered' in live.calibration.test.report
+        assert 'or Alt+M' in live.calibration.test.report
         assert 'Ctrl+J' in live.calibration.test.report
         pipe.send_text('\x1b[200~typeahead\nnot submitted\x1b[201~\r\r')
         live.keys.read()
