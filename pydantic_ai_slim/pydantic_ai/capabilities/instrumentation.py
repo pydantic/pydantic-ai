@@ -750,12 +750,12 @@ class Instrumentation(AbstractCapability[Any]):
                 {
                     'type': 'object',
                     'properties': {
-                        **({names.tool_result_attr: {'type': 'object'}} if include_content else {}),
                         **(
                             {names.tool_arguments_attr: {'type': 'object'}}
                             if include_content and declare_arguments
                             else {}
                         ),
+                        **({names.tool_result_attr: {'type': 'object'}} if include_content else {}),
                         'gen_ai.tool.name': {},
                         'gen_ai.tool.call.id': {},
                     },

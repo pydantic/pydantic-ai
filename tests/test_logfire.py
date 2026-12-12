@@ -4869,8 +4869,9 @@ def test_a_removed_key_shows_the_marker(include_content: bool) -> None:
         'after_tool_validate_then_an_execute_hook_raises',
     ],
 )
-def test_an_argument_a_validation_hook_changed_shows_the_marker_from_the_start(case: str) -> None:
-    """Validation is done when the span opens, so even the pending span shows the marker. This closes #17610."""
+def test_an_argument_a_validation_hook_changed_shows_the_marker(case: str) -> None:
+    """A validation hook's change is known when the span opens, so the pending span shows the marker unless an
+    execute hook can still change the arguments, which then arrive when the call ends. This closes #17610."""
     capabilities: dict[str, list[AgentCapability[Any]]] = {
         'after_tool_validate': [ChangeUrlAfterValidate()],
         'before_tool_validate': [ChangeUrlBeforeValidate()],
