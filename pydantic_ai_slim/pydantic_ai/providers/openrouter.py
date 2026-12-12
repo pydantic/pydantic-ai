@@ -72,10 +72,10 @@ class OpenRouterModelProfile(OpenAIModelProfile, total=False):
     Anthropic enforces a limit of 4. When set, excess breakpoints are silently removed
     from messages (newest kept first). `None` means no limit."""
     openrouter_system_messages_precede_generation: bool
-    """Whether the downstream provider keeps a mid-conversation `system` message only right before an assistant turn or at the end of the request.
+    """Whether a mid-conversation `system` message must go right before an assistant turn or at the end of the request, as on Anthropic's API.
 
-    OpenRouter turns one anywhere else into user text on Anthropic routes, so `OpenRouterModel` moves each one past
-    the user and tool messages that follow it, as `AnthropicModel` does. Only meaningful together with
+    On these routes `OpenRouterModel` moves each one past the user and tool messages that follow it, as
+    `AnthropicModel` does. Only meaningful together with
     `supports_inline_system_prompts`."""
     openrouter_lowest_reasoning_effort: Literal['minimal', 'low']
     """The lowest `reasoning.effort` the route accepts, which `thinking=False` sends when `thinking_always_enabled`.
@@ -257,8 +257,8 @@ the message and whether a withdrawal it carries is followed where the same text 
 
 - OpenAI routes keep it where it was sent, from GPT-4o through GPT-6.1, `-pro` variants and o3 included. One `gpt-oss`
   host dropped it from the prompt altogether.
-- Anthropic routes keep it as a native entry only where Anthropic's own API accepts one, right before an assistant turn
-  or at the end of the request (see `openrouter_system_messages_precede_generation`), and only on the models Anthropic
+- Anthropic routes take it as a native entry where Anthropic's own API does, right before an assistant turn or at the
+  end of the request (see `openrouter_system_messages_precede_generation`), and only on the models Anthropic
   serves the role on, which is the same list as `AnthropicProvider`'s. On Claude Sonnet 4.6, Opus 4.7 and Haiku 4.5,
   OpenRouter moves it into the top-level system prompt, which busts the cached prefix after it. Claude Sonnet 5 keeps
   it in place, but Anthropic documents that model as not acting on the entry. This held on every upstream OpenRouter
@@ -409,8 +409,8 @@ class OpenRouterProvider(_OpenAISDKProvider):
         #    accepts `reasoning` universally, so the gate also forces `supports_thinking=True` so the unified `thinking`
         #    setting is always forwarded regardless of the upstream model's own thinking support. OpenRouter only
         #    accepts the older `max_tokens` field, so `openai_chat_supports_max_completion_tokens=False`.
-        #    It keeps mid-conversation system messages only on some routes (see `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`)
-        #    and moves or rewrites them on the others, so those get the deliberate `<system>`-wrapped fallback.
+        #    Mid-conversation system messages stay native only on some routes (see `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`),
+        #    and the others get the deliberate `<system>`-wrapped fallback.
         return merge_profile(
             OpenAIModelProfile(
                 json_schema_transformer=OpenAIJsonSchemaTransformer,
