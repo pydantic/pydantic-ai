@@ -1636,8 +1636,8 @@ def redact_url(url: str, *, keep_digests: bool = False) -> str:
     such as one read back from history: a value already in the `REDACTED-<8 hex>` form is then left as is, so
     history read back isn't digested twice.
 
-    A fragment is kept. A URL with neither user info nor a query is returned unchanged. One too malformed to split, which may have
-    either, becomes `REDACTED`.
+    A fragment is kept. A URL with neither user info nor a query is returned unchanged. One too malformed to
+    split, which may have either, becomes `REDACTED`.
     """
     # This runs for every response, so most URLs are passed over without being parsed.
     if '@' not in url and '?' not in url:

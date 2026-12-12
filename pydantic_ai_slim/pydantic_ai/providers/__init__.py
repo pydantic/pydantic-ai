@@ -185,8 +185,7 @@ class Provider(ABC, Generic[InterfaceClient]):
         the case of the scheme and host, a default port, a trailing `/` and user info. Query values are compared by
         the short digests that `provider_url` records in their place, so two values with the same digest count as
         one endpoint, and a value already in the `REDACTED-<8 hex>` form stands for itself. Override this when two
-        URLs reach the same
-        stored state, like a proxy alias for the API.
+        URLs reach the same stored state, like a proxy alias for the API.
         """
         return _normalized_url(redact_url(provider_url, keep_digests=True)) == _normalized_url(
             redact_url(self.base_url, keep_digests=True)
@@ -290,9 +289,7 @@ class Provider(ABC, Generic[InterfaceClient]):
                     await self._own_http_client.aclose()
 
     def __repr__(self) -> str:
-        return (
-            f'{self.__class__.__name__}(name={self.name}, base_url={redact_url(self.base_url)})'  # pragma: lax no cover
-        )
+        return f'{self.__class__.__name__}(name={self.name}, base_url={redact_url(self.base_url, keep_digests=True)})'  # pragma: lax no cover
 
 
 def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
