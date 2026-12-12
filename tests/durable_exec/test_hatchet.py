@@ -127,6 +127,7 @@ with try_import() as imports_successful:
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+    from pydantic_ai.durable_exec._capability_operation import CapabilityOperationParams
     from pydantic_ai.durable_exec._operation import (
         DynamicToolsetCallToolParams,
         ModelCancelSuspendedResponseParams,
@@ -1696,6 +1697,39 @@ async def test_only_dynamic_tool_call_task_inputs_carry_the_discovered_fingerpri
 
     del dynamic_input.params['discovered_fingerprint']
     assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
+
+
+async def test_only_capability_operation_task_inputs_after_processed_history_carry_the_flag(app: App):
+    """A capability operation's task input carries the history processed flag only when it's set.
+
+    Any other input is what it was before the flag was carried, and an input without it decodes as unset.
+    """
+
+    class BeforeModelRequest(AbstractCapability[Any]):
+        id = 'before'
+
+        @durable_operation('before_model_request')
+        async def before_model_request(  # pragma: no cover - only its declaration is used
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    durability = HatchetDurability[Any](app.hatchet)
+    agent = Agent(TestModel(), name='history_processed_inputs', capabilities=[BeforeModelRequest(), durability])
+    bound = next(cap for cap in leaf_capabilities(agent.root_capability) if isinstance(cap, HatchetDurability))
+    declaration = bound._capability_declarations[('before', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
+    transport = HatchetParameterTransports(bound).capability_operation(declaration)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
+    assert isinstance(unset.params, dict)
+    assert '_history_processed' not in cast(dict[str, Any], unset.params['serialized_run_context'])
+    assert not transport.load(unset, runtime=None).history_processed
+
+    processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
+    assert isinstance(processed.params, dict)
+    assert cast(dict[str, Any], processed.params['serialized_run_context'])['_history_processed'] is True
+    assert transport.load(processed, runtime=None).history_processed
 
 
 async def test_mcp_app_tool_input_crosses_into_its_task(app: App):

@@ -3924,6 +3924,28 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::<module>"
       ]
     },
+    "_history_processed": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::<module>"
+      ]
+    },
+    "_history_processing": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::<module>"
+      ]
+    },
     "leaf_capabilities": {
       "engines": [
         "durable_exec",
@@ -3979,7 +4001,8 @@
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::<module>"
       ]
     },
     "CombinedCapability._can_supply_model": {
