@@ -289,6 +289,7 @@ class TestRequireVerification:
             'pytest $(cat args)',
             'pytest `cat args`',
             ';',
+            'uv run',
             'pytest --version',
             'pyright --help',
             'pytest --collect-only -q',
