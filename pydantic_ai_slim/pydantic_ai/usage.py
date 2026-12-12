@@ -445,9 +445,6 @@ class RunUsage(UsageBase):
     tool_calls: int = 0
     """Number of successful tool calls executed during the run."""
 
-    input_tokens: int = 0
-    """Total number of input/prompt tokens."""
-
     cache_write_tokens: int = 0
     """Total number of tokens written to the cache."""
 
@@ -459,9 +456,6 @@ class RunUsage(UsageBase):
 
     cache_audio_read_tokens: int = 0
     """Total number of audio tokens read from the cache."""
-
-    output_tokens: int = 0
-    """Total number of output/completion tokens."""
 
     details: dict[str, int] = dataclasses.field(default_factory=dict[str, int])
     """Any extra details returned by the model."""
