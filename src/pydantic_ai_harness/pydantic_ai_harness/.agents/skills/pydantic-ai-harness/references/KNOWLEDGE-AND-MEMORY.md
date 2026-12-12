@@ -242,7 +242,9 @@ agent = Agent(
 
 Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'` or `'all'`),
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
-`tool_id='conversation-search'`, `max_scanned_messages=2000` (keyword-only).
+`tool_id='conversation-search'`, and keyword-only `max_scanned_messages=2000` and
+`search_past_runs='when_needed'` (`'always'` tells the model to search before every task: more searches, more
+cost per task; suits an autonomous agent whose tasks build on earlier work).
 
 To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your

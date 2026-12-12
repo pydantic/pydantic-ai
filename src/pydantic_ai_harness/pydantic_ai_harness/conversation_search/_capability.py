@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Annotated, Any, TypeVar
+from typing import Annotated, Any, Literal, TypeVar, get_args
 
 from pydantic import GetPydanticSchema
 from pydantic_core import core_schema
@@ -28,14 +28,29 @@ _INSTRUCTIONS_PREFIX = (
     'A `search_conversation_history` tool can retrieve exact details from persisted history: '
     'earlier turns that context compaction has since dropped from the live context, and past '
 )
-_INSTRUCTIONS_SUFFIX = ' Reach for it when the current context, or a compaction summary, lacks a detail you need.'
+_CONVERSATION_CORPUS = 'runs in the same conversation.'
+"""Corpus wording under `scope='conversation'`, where the corpus stops at the conversation."""
 
-_CONVERSATION_INSTRUCTIONS = f'{_INSTRUCTIONS_PREFIX}runs in the same conversation.{_INSTRUCTIONS_SUFFIX}'
-"""Instruction text under `scope='conversation'`, where the corpus stops at the conversation."""
-
-_ALL_INSTRUCTIONS = f'{_INSTRUCTIONS_PREFIX}runs persisted in the same store.{_INSTRUCTIONS_SUFFIX}'
-"""Instruction text under `scope='all'`. Naming the conversation boundary here would talk the
+_ALL_CORPUS = 'runs persisted in the same store.'
+"""Corpus wording under `scope='all'`. Naming the conversation boundary here would talk the
 model out of the cross-conversation recall that opting into `all` exists to enable."""
+
+_PastRunSearch = Literal['when_needed', 'always']
+"""How readily the model is told to search past runs; see `ConversationSearch.search_past_runs`."""
+
+_WHEN_TO_SEARCH: dict[_PastRunSearch, str] = {
+    'when_needed': (
+        ' Reach for it when the current context, or a compaction summary, lacks a detail you need, or when the'
+        ' task may depend on something from earlier: a person, account or entity you have dealt with before, a'
+        " convention or correction you were taught, or anything the instructions don't settle."
+        ' Even when the task looks fully specified, if it names someone or something you have history with,'
+        ' check that history first.'
+    ),
+    'always': (
+        ' Check it before every task,'
+        ' and again whenever the current context, or a compaction summary, lacks a detail you need.'
+    ),
+}
 
 
 ToolsetT = TypeVar('ToolsetT', bound=ConversationSearchToolset[Any])
@@ -152,6 +167,15 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     """Emit a short instruction telling the model the recall tool exists."""
 
     _: KW_ONLY
+    search_past_runs: Literal['when_needed', 'always'] = 'when_needed'
+    """How readily the instruction tells the model to search past runs.
+
+    `'when_needed'` has it search when the current context lacks a detail, or when the task names someone or
+    something it has history with. `'always'` has it search before every task: more searches, so each task costs
+    more, which suits an autonomous, long-running agent whose tasks usually build on earlier work. Has no effect
+    when `add_instructions` is false. Any other value raises `ValueError`.
+    """
+
     max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES
     """How many of the newest in-scope messages one search scores. Must be positive.
 
@@ -187,6 +211,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
                 impact=SCOPE_DEFAULT_CHANGE_IMPACT,
             )
         check_scope(self.effective_scope)
+        if self.search_past_runs not in get_args(_PastRunSearch):
+            raise ValueError(f"`search_past_runs` must be 'when_needed' or 'always', got {self.search_past_runs!r}.")
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -229,10 +255,9 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         """Tell the model the recall tool exists, unless `add_instructions` is false.
 
         The wording follows `scope` so it never describes a corpus narrower than the
-        one configured.
+        one configured, and `search_past_runs` for how readily to search.
         """
         if not self.add_instructions:
             return None
-        if self.effective_scope == 'conversation':
-            return _CONVERSATION_INSTRUCTIONS
-        return _ALL_INSTRUCTIONS
+        corpus = _CONVERSATION_CORPUS if self.effective_scope == 'conversation' else _ALL_CORPUS
+        return f'{_INSTRUCTIONS_PREFIX}{corpus}{_WHEN_TO_SEARCH[self.search_past_runs]}'

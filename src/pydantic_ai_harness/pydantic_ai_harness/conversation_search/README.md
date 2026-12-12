@@ -194,6 +194,28 @@ from pydantic_ai_harness import HarnessDeprecationWarning
 warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 ```
 
+## How readily the model searches
+
+By default the instruction tells the model to search when the current context, or a compaction summary, lacks a detail it needs, or when the task may depend on something from earlier: a person, account or entity it has dealt with before, a convention or correction it was taught, or anything the instructions don't settle. It also tells it to check its history first when a task names someone or something it has history with, even if the task looks fully specified. `search_past_runs='always'` tells it to search before every task instead:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import ConversationSearch, StepPersistence
+from pydantic_ai_harness.conversation_search import SnapshotHistorySource
+from pydantic_ai_harness.step_persistence import SqliteStepStore
+
+store = SqliteStepStore(database='sessions.db')
+agent = Agent(
+    'openai:gpt-5',
+    capabilities=[
+        StepPersistence(store=store),
+        ConversationSearch(SnapshotHistorySource(store), scope='conversation', search_past_runs='always'),
+    ],
+)
+```
+
+Both values find the history a task needs about equally well; `'always'` makes more searches, so each task costs more. Use it for an autonomous, long-running agent whose tasks usually build on earlier work, and keep the default for an assistant whose questions are mostly self-contained. The option picks the instruction, so it has no effect with `add_instructions=False`.
+
 ## Key options
 
 | Option | Default | Purpose |
@@ -205,6 +227,7 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |
 | `bm25_b` | `0.75` | `HistorySource` only. BM25 length normalization (Lucene default). |
 | `add_instructions` | `True` | Emit a short note telling the model the recall tool exists. |
+| `search_past_runs` | `'when_needed'` | How readily the instruction tells the model to search: `'when_needed'`, or `'always'` before every task. See [How readily the model searches](#how-readily-the-model-searches). |
 | `max_scanned_messages` | `2000` | `HistorySource` only. How many of the newest in-scope messages one search scores. Raise it to search further back; each search then holds the event loop longer. |
 | `tool_id` | `conversation-search` | Toolset id for the search tool. |
 
