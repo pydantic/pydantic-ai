@@ -1197,6 +1197,35 @@ def test_archiving_a_worktree_archives_every_session_in_it(make_web: 'MakeWeb') 
     assert listed() == ['New session']
 
 
+def _install_legacy_git_worktree_wrapper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    real_git = shutil.which('git')
+    assert real_git is not None
+    wrapper_dir = tmp_path / 'git-wrapper'
+    wrapper_dir.mkdir()
+    calls = tmp_path / 'git-wrapper.log'
+    wrapper = wrapper_dir / 'git'
+    wrapper.write_text(
+        '#!/bin/sh\n'
+        'case "$*" in\n'
+        '  *"worktree list --porcelain -z")\n'
+        '    printf "%s\\n" "rejected -z" >> "$PAX_GIT_CALLS"\n'
+        '    exit 129\n'
+        '    ;;\n'
+        '  *"worktree list --porcelain")\n'
+        '    printf "%s\\n" "retried without -z" >> "$PAX_GIT_CALLS"\n'
+        '    if [ "${PAX_GIT_REJECT_RETRY:-}" = "1" ]; then exit 129; fi\n'
+        '    ;;\n'
+        'esac\n'
+        'exec "$PAX_REAL_GIT" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv('PAX_REAL_GIT', real_git)
+    monkeypatch.setenv('PAX_GIT_CALLS', str(calls))
+    monkeypatch.setenv('PATH', f'{wrapper_dir}{os.pathsep}{os.environ.get("PATH", "")}')
+    return calls
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='A POSIX shell is required for the planted Git wrapper.')
 def test_new_session_offers_every_worktree_of_a_known_repository(
     make_web: 'MakeWeb', tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1214,6 +1243,7 @@ def test_new_session_offers_every_worktree_of_a_known_repository(
     plain = tmp_path / 'plain'
     plain.mkdir()
     web_.shell.session.workspace = str(plain.resolve())
+    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
 
     def shown(query: str) -> list[tuple[str, str, list[str]]]:
         [project] = [p for p in web_.get(f'/api/sessions?{query}').json() if p['name'] == 'repo']
@@ -1223,6 +1253,10 @@ def test_new_session_offers_every_worktree_of_a_known_repository(
     assert shown('include_worktrees=true') == [main, ('feature', str(feature.resolve()), [])]
     assert shown('q=') == [main], 'the sidebar lists checkouts with sessions only'
     assert shown('q=Main&include_worktrees=true') == [main]
+    assert {'rejected -z', 'retried without -z'} <= set(git_calls.read_text().splitlines())
+    monkeypatch.setenv('PAX_GIT_REJECT_RETRY', '1')
+    assert shown('include_worktrees=true') == [main]
+    monkeypatch.delenv('PAX_GIT_REJECT_RETRY')
     monkeypatch.setenv('PATH', '')
     assert shown('include_worktrees=true') == [main]
 
@@ -1297,7 +1331,10 @@ def test_new_session_checks_out_a_new_worktree(make_web: 'MakeWeb', tmp_path: Pa
     assert add({'repo': 'relative'}) == (400, "Choose a directory by its absolute path, not 'relative'.")
 
 
-def test_new_session_completes_a_typed_path_with_its_repository_worktrees(make_web: 'MakeWeb', tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name == 'nt', reason='A POSIX shell is required for the planted Git wrapper.')
+def test_new_session_completes_a_typed_path_with_its_repository_worktrees(
+    make_web: 'MakeWeb', tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """New session completes a typed path to directories, listing each repository's worktrees before any session.
 
     A subfolder of a checkout is offered as itself, hidden folders only when typed, and a relative,
@@ -1313,6 +1350,7 @@ def test_new_session_completes_a_typed_path_with_its_repository_worktrees(make_w
     (tmp_path / 'frozen').mkdir()
     (tmp_path / '.free').mkdir()
     (tmp_path / 'french.txt').touch()
+    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
     assert not any(p['name'] == 'fresh' for p in web_.get('/api/sessions?include_worktrees=true').json())
 
     def completed(path: str) -> list[tuple[str, list[tuple[str, str]]]]:
@@ -1327,6 +1365,7 @@ def test_new_session_completes_a_typed_path_with_its_repository_worktrees(make_w
 
     repo = ('fresh', [('main', at('fresh')), ('wt', at('fresh-wt'))])
     assert completed(at('fr')) == [repo, ('frozen', [('frozen', at('frozen'))])]
+    assert {'rejected -z', 'retried without -z'} <= set(git_calls.read_text().splitlines())
     assert completed(at('fresh')) == [repo]
     [found] = web_.get(f'/api/directories?path={quote(at("fresh-"))}').json()
     assert (at('gone'), True) in [(w['root'], w['missing']) for w in found['worktrees']]
