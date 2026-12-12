@@ -250,6 +250,20 @@ async def test_a_broken_cell_must_still_show_its_symptom(tmp_path: Path) -> None
         await _judge(suite, _Engine([run, run]), {}, {}, {}, directory=tmp_path)
 
 
+async def test_a_broken_cell_fails_on_a_break_its_symptom_does_not_explain(tmp_path: Path) -> None:
+    """A `broken` cell's symptom accounts for its known bug only: any other way the run breaks still fails the cell.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    suite = _suite({'case': Support('broken', 'answers wrong', match='returned', issue=1)}, cases={'case': _script()})
+    run = EngineRun('', 'other')
+    await _judge(suite, _Engine([run, run]), {}, {}, {}, directory=tmp_path)
+    searched = {'search': 2}
+    unexplained = "does not explain: a request was made more than once: {'search': 2}"
+    with pytest.raises(AssertionError, match=unexplained):
+        await _judge(suite, _Engine([run, run]), searched, searched, searched, directory=tmp_path)
+
+
 async def test_an_untested_cell_fails(tmp_path: Path) -> None:
     """An `untested` cell is a failure, not a skip.
 
