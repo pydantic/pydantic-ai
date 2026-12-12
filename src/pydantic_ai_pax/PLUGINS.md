@@ -3501,6 +3501,29 @@ The resume transcript preview displays at most 24,000 characters of the newest-f
 text, with a truncation notice for longer histories. Search is Unicode
 case-insensitive and includes text instructions in multimodal prompts.
 
+### Acting on selected text
+
+Override `on_transcript_selection` to hear when the user selects part of an answer with the mouse.
+`event.block.response` and `event.block.part_index` name the message part, and `event.start` and
+`event.end` give the selected range of its Markdown source, snapped to whole words; `event.text` is
+that source. A selection over several parts calls the method once per part.
+
+```python
+from pydantic_ai_pax.plugins import Plugin, TranscriptSelection
+
+
+class QuoteSelection(Plugin):
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        self.host.append_to_draft(f'> {event.text}\n')
+```
+
+`host.transcript_blocks()` lists the answers of this conversation that the transcript shows, each
+with its response, part index, and part. Both cover finished assistant text only: not thinking,
+tool output, or a part still streaming (a part counts once it ends, even while its response and the turn go on), and not text the compact view folded into its summary.
+`Session.locate_part(part)` finds the response and part index of a `TextPart`: the response holding that very part, else the latest holding an equal one (after a resume or compaction copy).
+A handler still running when the session closes is cancelled. Unloading a plugin while its handler runs ends the plugin after the handler finishes. Mouse selection exists only on the alternate screen, and a selection whose words Pax cannot find in
+the Markdown source is not reported, nor is one made while a question or a line prompt is open. The selection is copied to the clipboard either way.
+
 ## Image input
 
 Clipboard and image-path paste are part of the shell's prompt editor, not a plugin
@@ -3566,7 +3589,7 @@ What does not apply under `pax acp`:
 - `get_commands()`, `render()`, `get_status_segments()`, `get_spinners()`, `get_side_panels()`,
   and `configure()`
 - Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
-  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`), so plugins
+  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`), so plugins
   that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
 - Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`
   (skipped before loading and rejected via `-x project_hooks`)

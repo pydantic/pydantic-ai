@@ -895,8 +895,9 @@ then move through the suggestions. Editing recalled text keeps the walk when it
 protects a nonempty original draft; otherwise editing ends the walk (see
 [Input history](#input-history)). Esc closes the suggestions, and Tab brings them back.
 Enter submits a prompt when idle and queues a separate follow-up turn when busy.
-To steer the active run instead, press Alt+Enter (Option+Enter; Ctrl+Enter on
-Windows, see [Windows Terminal](#windows-terminal)). With a typed
+To steer the active run instead, press Alt+M (Option+M if your terminal
+[sends Option as Alt](#option-keys-on-macos)) or
+Alt+Enter (Option+Enter; Ctrl+Enter on [Windows](#windows-terminal)). With a typed
 draft, this immediately shows the message in the transcript and enqueues it for
 the run's next model request. It does not interrupt the current response or
 cancel in-flight tools. Messages already queued stay queued. With an empty
@@ -908,7 +909,7 @@ skipped over. Ctrl+N sends the oldest queued follow-up the same way, one per
 press, and leaves the draft untouched, so you can keep typing. While running
 with a draft or a queued message, the input box shows the queue and steer
 shortcuts, plus Ctrl+N when a message is queued and the terminal is wide enough.
-If Option+Enter queues like Enter, see
+If Option+Enter queues like Enter, try Option+M after setting up
 [Option keys on macOS](#option-keys-on-macos).
 Shift+Enter inserts a newline when the terminal reports it separately from Enter.
 Ctrl+J inserts a newline in the editor (it steers on Windows, see
@@ -1648,7 +1649,7 @@ has omitted usage information.
 
 Run `/input` to choose Mac, PC, or neutral key labels and configure **Send**,
 **Steer**, **Newline**, **Question**, and **Queue**. The launch hints name `/input`.
-The defaults stay Enter to send or queue, Alt/Option+Enter to steer, a
+The defaults are Enter to send or queue, Alt+Enter to steer, a
 distinctly reported Shift+Enter to insert a newline, F2 to focus waiting
 composer questions or approvals, and F4 to open queue actions and delivery
 controls. On macOS laptops with default function-key settings, F2 and F4
@@ -1657,7 +1658,7 @@ require holding Fn (`Fn+F2` / `Fn+F4`), so you can remap them in `/input`
 Option as Alt; see [Option keys on macOS](#option-keys-on-macos)). Ctrl+J inserts a
 newline, including in custom question answers, except on
 [Windows](#windows-terminal), where Ctrl+Enter and Ctrl+J steer with whatever
-key you bind to **Steer**.
+key you bind to **Steer**. Alt+M always steers, even if you remap **Steer**.
 
 Mac labels use Return, Option, and Cmd, including modified Return bindings.
 PC labels name the Super key Win; neutral labels call it Super.
@@ -1670,7 +1671,7 @@ Text typed or pasted during testing stays in the draft; control keys are tested,
 not executed. No probe runs without this explicit action.
 
 If Shift+Enter or Option+Enter reports Enter, it is indistinguishable from Enter
-on that connection. Test Ctrl+J for newline or another offered binding before
+on that connection. Test Ctrl+J for newline or Alt+M for steering before
 remapping. Ctrl+M, Ctrl+Enter and Ctrl+Shift+Enter act as Enter (Ctrl+Enter
 steers on Windows), so they cannot be bound separately; `/set` rejects bindings that collide. In `/input`, choosing a
 key another action holds swaps the two, so Enter can become the newline and Alt+Enter send; resetting one action
@@ -1965,10 +1966,10 @@ Pax asks the terminal to report modified keys, so Option+Enter (steer) works in
 Herdr, and in iTerm2 even with its default Option key setting because Enter has
 no composed character.
 
-Alt/Option letter bindings offered in `/input` (`alt-a`, `alt-q`, `alt-s`,
-`alt-n`, and word editing such as Option+B / Option+F / Option+Backspace) need
+Option+M (steer), the letter bindings in `/input` (`alt-a`, `alt-q`, `alt-s`,
+`alt-n`) and word editing such as Option+B / Option+F / Option+Backspace need
 the terminal to send Option as Meta/Alt. Without that setting, macOS composes a
-character such as `å` or `œ` instead of sending the shortcut to Pax:
+character such as `µ`, `å` or `œ` instead of sending the shortcut to Pax:
 
 - Terminal.app: turn on Settings > Profiles > Keyboard > Use Option as Meta key.
 - iTerm2: set Settings > Profiles > Keys > Left Option key to *Esc+*.
@@ -1994,8 +1995,8 @@ reports it separately from Enter, such as Windows Terminal 1.25 or later.
 Older terminals send Shift+Enter as Enter, so there a newline needs a paste or
 a terminal that reports modified keys.
 SSH does not forward `WT_SESSION`, so a remote session started from Windows
-Terminal has no working steer chord. Set `WT_SESSION` on the remote host, for
-example with `export WT_SESSION=1` in the shell you start Pax from.
+Terminal can use Alt+M to steer. To use Ctrl+Enter instead, set `WT_SESSION`
+on the remote host with `export WT_SESSION=1` before starting Pax.
 
 ### Interrupting a turn
 

@@ -79,6 +79,7 @@ from .. import (
     get_user_agent,
 )
 from .._tool_choice import resolve_tool_choice
+from .._transport_errors import redact_echoed_header_value
 
 try:
     from google.genai import Client, __version__ as _genai_version, interactions as gi
@@ -412,13 +413,17 @@ class GoogleInteractionsModel(Model[Client]):
             # with the request's own error as its cause.
             error = exc.__cause__ if isinstance(exc, ContinuationInterruptedError) else exc
             if isinstance(error, APITimeoutError):
-                raise _model_errors.connection_error(self.model_name, str(error), error, timeout=True) from exc
+                raise _model_errors.connection_error(
+                    self.model_name, redact_echoed_header_value(str(error)), error, timeout=True
+                ) from exc
             elif isinstance(error, APIConnectionError):
                 if isinstance(error.__cause__, httpx.HTTPStatusError | httpx2.HTTPStatusError):
                     response = error.__cause__.response
                     body, _, text = _model_errors.transport_error_body(response)
                     raise self._status_error(response.status_code, body, dict(response.headers), text) from exc
-                raise _model_errors.connection_error(self.model_name, str(error), error, timeout=False) from exc
+                raise _model_errors.connection_error(
+                    self.model_name, redact_echoed_header_value(str(error)), error, timeout=False
+                ) from exc
             elif isinstance(error, APIStatusError):
                 headers = dict(error.response.headers)
                 raise self._status_error(error.response.status_code, error.body, headers, str(error)) from exc

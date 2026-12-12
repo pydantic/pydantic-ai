@@ -96,10 +96,54 @@ from ._inline_snapshot import snapshot
             'foo bar<think>thinking</think>baz',
             [TextPart(content='foo bar<think>thinking</think>baz')],
         ),
+        # empty start tag cases
+        (
+            ('', '</think>'),
+            'thinking</think>after',
+            [ThinkingPart(content='thinking'), TextPart(content='after')],
+        ),
+        (
+            ('', '</think>'),
+            'thinking</think>',
+            [ThinkingPart(content='thinking')],
+        ),
+        (
+            ('', '</think>'),
+            '</think>after',
+            [ThinkingPart(content=''), TextPart(content='after')],
+        ),
+        (
+            ('', '</think>'),
+            '  \nthinking</think>after',
+            [ThinkingPart(content='  \nthinking'), TextPart(content='after')],
+        ),
+        (
+            ('', '</think>'),
+            'thinking</think>after</think>more',
+            [ThinkingPart(content='thinking'), TextPart(content='after</think>more')],
+        ),
+        # In non-streaming, an unclosed tag becomes TextPart (consistent with unclosed `<think>` above and #4741),
+        # whereas streaming keeps an already-started ThinkingPart when `</think>` never arrives.
+        (
+            ('', '</think>'),
+            'text only',
+            [TextPart(content='text only')],
+        ),
+        (
+            ('', '</think>'),
+            '',
+            [],
+        ),
     ],
 )
 def test_split_content(thinking_tags: tuple[str, str], content: str, parts: list[ModelResponsePart]):
     assert split_content_into_text_and_thinking(content, thinking_tags) == parts
+
+
+@pytest.mark.parametrize('thinking_tags', [('', ''), ('<think>', '')])
+def test_split_content_rejects_empty_close_tag(thinking_tags: tuple[str, str]):
+    with pytest.raises(ValueError, match='`close_tag` must not be empty'):
+        split_content_into_text_and_thinking('hello', thinking_tags)
 
 
 def test_thinking_part_delta_applies_both_content_and_signature():
