@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import warnings
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -65,6 +66,7 @@ from ..models import (
     ModelRequestParameters,
     StreamedResponse,
     _download_item,  # pyright: ignore[reportPrivateUsage]
+    _instruction_parts_of,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -96,6 +98,8 @@ try:
     from xai_sdk.chat import assistant, file, image, required_tool, system, tool, tool_result, user
     from xai_sdk.proto import chat_pb2, sample_pb2, usage_pb2
     from xai_sdk.tools import code_execution, collections_search, get_tool_call_type, mcp, web_search, x_search
+
+    from ..providers.xai import XaiProvider
 except ImportError as _import_error:
     raise ImportError(
         'Please install `xai-sdk` to use the xAI model, '
@@ -360,6 +364,35 @@ class XaiModelSettings(ModelSettings, total=False):
     Forwarded to `chat.create(agent_count=...)`. Documented values are `4` and `16`; more
     agents increase token usage and latency. Only affects multi-agent models; other models
     ignore it. The multi-agent API is in beta, so the accepted values may change.
+    """
+
+    xai_prompt_cache_key: str | Literal[False]
+    """The key xAI routes the request to a prompt-cache server by, sent as `x-grok-conv-id` gRPC metadata.
+
+    Requests with the same key go to the same server, so a new conversation can read the prefix (instructions and
+    tools) that earlier conversations cached there. See
+    [xAI's prompt-caching docs](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits).
+
+    When unset, `XaiModel` derives a key from the model name, the static (not
+    [`dynamic`][pydantic_ai.messages.InstructionPart.dynamic]) instructions and system prompts, and the tool
+    definitions (not those the caller supplies, such as AG-UI frontend tools), so every conversation of an agent
+    shares one key and unrelated agents don't. It derives none for a request without any of those, or when the
+    [`XaiProvider`][pydantic_ai.providers.xai.XaiProvider] was given an `x-grok-conv-id` in its `metadata` or was built
+    from a pre-configured `xai_client`, whose metadata it can't see.
+
+    A string can't be empty: an empty string raises a `UserError`. `False` stops the derived key, but can't remove an
+    `x-grok-conv-id` your application set in `XaiProvider(metadata=...)` or on its own `xai_client`: that header is
+    configuration you own, and is still sent.
+
+    Every conversation of an agent shares the derived key, so cache hits across them are predictable. The key is a
+    routing hint, not a tenant isolation control: xAI doesn't promise that different keys get different servers or
+    separate caches, and omitting the key doesn't turn off its automatic prompt caching. If your app serves users who
+    don't trust each other, set a string key per tenant, or `False` to send none, to make cross-conversation cache hits
+    less likely.
+
+    The xAI SDK only sets gRPC metadata per client, so the provider keeps a client, with its own gRPC channel, for each
+    of the 32 most recently used keys. A provider built from a pre-configured `xai_client`, or a subclass overriding
+    `client`, can't make one, so the key isn't sent, with a warning when it was set here.
     """
 
 
@@ -966,6 +999,8 @@ class XaiModel(Model[AsyncClient]):
         Returns:
             The xAI SDK chat object, ready to call .sample() or .stream() on.
         """
+        client = self._client_for_request(messages, model_settings, model_request_parameters)
+
         # Convert messages to xAI format
         xai_messages = await self._map_messages(messages, model_request_parameters)
 
@@ -1017,7 +1052,7 @@ class XaiModel(Model[AsyncClient]):
         include = self._map_include_options(model_settings, model_request_parameters)
 
         # Create and return chat instance
-        return self._provider.client.chat.create(
+        return client.chat.create(
             model=self._model_name,
             messages=xai_messages,
             tools=tools_param,
@@ -1027,6 +1062,43 @@ class XaiModel(Model[AsyncClient]):
             include=include,
             **xai_settings,
         )
+
+    def _client_for_request(
+        self,
+        messages: Sequence[ModelMessage],
+        model_settings: XaiModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> AsyncClient:
+        """The provider's client, or one that sends the request's prompt-cache routing key as `x-grok-conv-id`.
+
+        The key is the `xai_prompt_cache_key` the user set, or else one derived from the request's static prefix. It's
+        derived from the whole `messages`, so a request that continues from a stored response, and doesn't resend the
+        system prompts and instructions, keeps the same key.
+        """
+        provider = self._provider
+        key = model_settings.get('xai_prompt_cache_key')
+        if key == '':
+            raise UserError(
+                "`xai_prompt_cache_key` can't be empty: pass `False` to send no key, or leave it unset to derive one."
+            )
+        explicit = key is not None
+        if key is None:
+            key = _prefix_cache_key(self._model_name, messages, model_request_parameters)
+        if key:
+            # A subclass that overrides `client` (e.g. to route through a gateway) is used as is, not bypassed.
+            if isinstance(provider, XaiProvider) and type(provider).client is XaiProvider.client:
+                client = provider._client_for_cache_key(key, derived=not explicit)  # pyright: ignore[reportPrivateUsage]
+                if client is not None:
+                    return client
+            if explicit:
+                warnings.warn(
+                    '`xai_prompt_cache_key` was not sent: the xAI SDK only sets metadata per client, and Pydantic AI'
+                    " can't make a client for the key from this provider's pre-configured or overridden client."
+                    " Set `x-grok-conv-id` in that client's `metadata` instead.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        return provider.client
 
     @staticmethod
     def _map_include_options(
@@ -1515,6 +1587,38 @@ class XaiStreamedResponse(StreamedResponse):
     def timestamp(self) -> datetime:
         """Get the timestamp of the response."""
         return self._timestamp
+
+
+def _prefix_cache_key(
+    model_name: str, messages: Sequence[ModelMessage], model_request_parameters: ModelRequestParameters
+) -> str | None:
+    """A key naming the static prefix of a request: the model, the system prompts, the instructions and the tools.
+
+    Only the static system prompts of the conversation's first request count, and only the static instructions, so
+    dynamic ones don't change the key. Every tool the agent has counts, revealed or not, so the key doesn't change as
+    tools are revealed. Tools the caller supplies, `kind='external'` as in AG-UI's frontend tools, are left out, so a
+    caller can't vary the key to make the provider build new clients. `None` when there's none of these, so requests
+    with nothing in common don't share a key.
+    """
+    first_request = next((message for message in messages if isinstance(message, ModelRequest)), None)
+    system_prompts = [
+        part.content
+        for part in (first_request.parts if first_request is not None else ())
+        if isinstance(part, SystemPromptPart) and part.dynamic_ref is None
+    ]
+    instructions = [
+        part.content for part in _instruction_parts_of(messages, model_request_parameters) or () if not part.dynamic
+    ]
+    tools = [
+        [tool_def.name, tool_def.description, tool_def.parameters_json_schema]
+        for tool_def in model_request_parameters.tool_defs.values()
+        if tool_def.kind != 'external'
+    ]
+    native_tools = [native_tool.kind for native_tool in model_request_parameters.native_tools]
+    if not system_prompts and not instructions and not tools and not native_tools:
+        return None
+    prefix = json.dumps([model_name, system_prompts, instructions, tools, native_tools], sort_keys=True, default=str)
+    return f'pai-{hashlib.sha256(prefix.encode()).hexdigest()[:16]}'
 
 
 def _map_json_schema(o: OutputObjectDefinition) -> chat_pb2.ResponseFormat:

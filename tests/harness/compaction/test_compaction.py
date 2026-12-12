@@ -1372,6 +1372,7 @@ _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'xai_logprobs',
         'xai_max_turns',
         'xai_previous_response_id',
+        'xai_prompt_cache_key',
         'xai_reasoning_effort',
         'xai_top_logprobs',
         'zai_clear_thinking',
