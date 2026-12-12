@@ -88,6 +88,7 @@ class Selections(Plugin):
         ('one two', 'one three', '', None),
         ('[go](go) go', 'go', 'go ', 'go'),
         ('\\[x](y) z', 'y z', '', 'y) z'),
+        ('[[ab]( cd]( ef', 'ab cd ef', '', 'ab]( cd]( ef'),
         ('See [the docs][1] first', 'the docs first', '', 'the docs][1] first'),
         ('See [docs](first) first now', 'first now', 'See docs ', 'first now'),
         ('a [b](c) d [e](f) b', 'b', 'a b d e ', 'b'),

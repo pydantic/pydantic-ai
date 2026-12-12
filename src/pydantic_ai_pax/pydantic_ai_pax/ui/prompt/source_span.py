@@ -22,6 +22,7 @@ def _hidden_ranges(source: str) -> list[range]:
     hidden: list[range] = []
     open_brackets = skip_to = 0
     closers: dict[str, str] = {'(': ')', '[': ']'}
+    absent: set[str] = set()
     for bracket in _BRACKET.finditer(scan):
         at = bracket.start()
         if at < skip_to:
@@ -31,10 +32,12 @@ def _hidden_ranges(source: str) -> list[range]:
         elif open_brackets:
             open_brackets -= 1
             closer = closers.get(scan[at + 1 : at + 2])
-            end = -1 if closer is None else scan.find(closer, at + 2)
+            end = -1 if closer is None or closer in absent else scan.find(closer, at + 2)
             if end != -1:
                 hidden.append(range(at + 2, end))
                 skip_to = end
+            elif closer is not None:
+                absent.add(closer)  # nothing later closes it either, so later openers skip the search
     return hidden
 
 
