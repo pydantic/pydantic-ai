@@ -165,8 +165,9 @@ Put every closing issue reference at the start of the body, immediately after an
 attribution line. These references are the first non-attribution content; use one `Closes #<issue>`
 line per issue the PR will close. Put related but non-closing issues in the explanation instead.
 
-A delta that states or implies a security rule gets a human's eye before it ships: list each such
-sentence in the body under a `Security claims` heading, and ask the author to confirm them. A
+A delta that states or implies a security rule is confirmed before it ships: list each such
+sentence in the body under a `Security claims` heading, and ask the author to confirm them or to
+have a verifier they choose confirm them. A
 non-interactive run has nobody to ask, so it lists them under that heading and says in its handback
 that they are unconfirmed, rather than skipping the list or stalling on a question. This holds for
 every PR, the prose-only documentation path included, which is where such sentences are usually
