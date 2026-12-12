@@ -153,6 +153,10 @@ async def _call_shell_tool(toolset: ShellToolset[None], working_dir: Path, name:
     ctx = _ctx(working_dir)
     tools = await toolset.get_tools(ctx)
     result = await toolset.call_tool(name, tool_args, ctx, tools[name])
+    if isinstance(result, ToolReturn):
+        # A cap below the truncation marker's length leaves a bare tail, which comes back marked `truncated`.
+        assert result.metadata == {'truncated': True}
+        result = result.return_value
     assert isinstance(result, str)
     return result
 
