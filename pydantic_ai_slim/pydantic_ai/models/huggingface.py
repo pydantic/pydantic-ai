@@ -749,7 +749,16 @@ def _map_usage(response: ChatCompletionOutput | ChatCompletionStreamOutput) -> u
     if response_usage is None:
         return usage.RequestUsage(unmeasured_requests=1)
 
-    return usage.RequestUsage(
+    request_usage = usage.RequestUsage(
         input_tokens=response_usage.prompt_tokens,
         output_tokens=response_usage.completion_tokens,
     )
+    # `prompt_tokens_details` isn't declared by the `huggingface_hub` types, so a backend that reports it (as
+    # OpenAI-compatible routers do) leaves it as an extra attribute. Set the field only when it's a real count:
+    # `UsageBase.__eq__` compares `__dict__` keys, so assigning `None` would also make usage without cache data
+    # unequal to a `RequestUsage` that never set the field.
+    details: dict[str, object] | None = getattr(response_usage, 'prompt_tokens_details', None)
+    cached_tokens = details.get('cached_tokens') if isinstance(details, dict) else None
+    if isinstance(cached_tokens, int):
+        request_usage.cache_read_tokens = cached_tokens
+    return request_usage

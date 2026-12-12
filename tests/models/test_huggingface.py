@@ -73,7 +73,7 @@ with try_import() as imports_successful:
     )
     from huggingface_hub.errors import GenerationError, HfHubHTTPError, OverloadedError
 
-    from pydantic_ai.models.huggingface import HuggingFaceModel
+    from pydantic_ai.models.huggingface import HuggingFaceModel, _map_usage  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.providers.huggingface import HuggingFaceProvider
 
     MockChatCompletion = ChatCompletionOutput | Exception
@@ -1594,3 +1594,86 @@ async def test_empty_stream_raises_model_empty_response_error(allow_model_reques
     with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
         async with Agent(model).run_stream('hello'):
             pass
+
+
+@pytest.mark.parametrize(
+    'prompt_tokens_details, expected_cache_read_tokens',
+    [
+        pytest.param({'cached_tokens': 1920}, 1920, id='set'),
+        pytest.param({'cached_tokens': 0}, 0, id='zero'),
+        pytest.param({'cached_tokens': None}, 0, id='null'),
+        pytest.param(None, 0, id='absent'),
+        pytest.param('not-a-dict', 0, id='non_dict_details'),
+    ],
+)
+def test_map_usage_reads_prompt_tokens_details_cached_tokens(
+    prompt_tokens_details: dict[str, Any] | None | str, expected_cache_read_tokens: int
+):
+    """A backend reporting OpenAI-style `prompt_tokens_details.cached_tokens` surfaces it as `cache_read_tokens`."""
+
+    def build_output() -> ChatCompletionOutput:
+        usage: dict[str, Any] = {'prompt_tokens': 1986, 'completion_tokens': 5, 'total_tokens': 1991}
+        if prompt_tokens_details is not None:
+            usage['prompt_tokens_details'] = prompt_tokens_details
+        return ChatCompletionOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
+            {
+                'id': '123',
+                'model': 'hf-model',
+                'object': 'chat.completion',
+                'created': 0,
+                'choices': [
+                    {
+                        'index': 0,
+                        'message': {'role': 'assistant', 'content': 'hello'},
+                        'finish_reason': 'stop',
+                    }
+                ],
+                'usage': usage,
+            }
+        )
+
+    def build_stream_output() -> ChatCompletionStreamOutput:
+        usage: dict[str, Any] = {'prompt_tokens': 1986, 'completion_tokens': 5, 'total_tokens': 1991}
+        if prompt_tokens_details is not None:
+            usage['prompt_tokens_details'] = prompt_tokens_details
+        return ChatCompletionStreamOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
+            {
+                'id': '123',
+                'model': 'hf-model',
+                'object': 'chat.completion.chunk',
+                'created': 0,
+                'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'hello'}, 'finish_reason': 'stop'}],
+                'usage': usage,
+            }
+        )
+
+    for response in (build_output(), build_stream_output()):
+        mapped = _map_usage(response)
+
+        assert mapped.input_tokens == 1986
+        assert mapped.output_tokens == 5
+        assert mapped.cache_read_tokens == expected_cache_read_tokens
+
+
+def test_map_usage_without_usage_is_unmeasured():
+    """A response carrying no usage object stays unmeasured rather than reporting zero tokens."""
+    response = ChatCompletionOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
+        {
+            'id': '123',
+            'model': 'hf-model',
+            'object': 'chat.completion',
+            'created': 0,
+            'choices': [
+                {
+                    'index': 0,
+                    'message': {'role': 'assistant', 'content': 'hello'},
+                    'finish_reason': 'stop',
+                }
+            ],
+            'usage': None,
+        }
+    )
+
+    mapped = _map_usage(response)
+
+    assert mapped == RequestUsage(unmeasured_requests=1)
