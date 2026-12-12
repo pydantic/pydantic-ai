@@ -10510,7 +10510,7 @@ def test_load_drops_part_metadata_that_is_not_a_string(wrong: object):
                         type='tool-get_weather', tool_call_id='call-1', input={}, call_provider_metadata=forged
                     ),
                     native('call-2', {**fields, 'call_meta': fields, 'return_meta': fields}),
-                    # A wrong-typed `call_meta`/`return_meta` value falls back to the valid top-level one.
+                    # A wrong-typed value inside `call_meta`/`return_meta` falls back to the valid top-level one.
                     native(
                         'call-3', {'id': 'ok', 'provider_name': 'openai', 'call_meta': fields, 'return_meta': fields}
                     ),
