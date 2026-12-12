@@ -9,6 +9,7 @@ datetime it re-serializes or a field it ignores is not a change.
 from __future__ import annotations
 
 import dataclasses
+from collections import deque
 from collections.abc import Mapping
 from typing import Any, Final
 
@@ -74,6 +75,9 @@ def _comparable(value: Any, path: tuple[int, ...] = ()) -> _Comparable:
 
     A value that changes type counts as changed even when it holds the same text: `'abc'` and `b'abc'` serialize
     alike, but `bytes` is not plain data, so it is an `_Opaque` and never the same as the `str`.
+
+    Two more over-marks are accepted, both in the safe direction: reading a `cached_property` on a model fills
+    its `__dict__`, which marks it, and a new but equal `datetime` or `SecretStr` is a different object.
     """
     if value.__class__ in (str, int, float, bool, type(None)):
         return value
@@ -90,9 +94,26 @@ def _comparable_container(value: Any, path: tuple[int, ...]) -> _Comparable:
         return [_comparable(item, path) for item in value]
     if cls in (set, frozenset):
         return [_comparable(item, path) for item in sorted(value, key=repr)]
-    if (fields := _struct_fields(value)) is not None:
-        return _Struct(cls, {str(key): _comparable(item, path) for key, item in fields.items()})
+    items = _struct_fields(value)
+    items = _subclass_items(value) if items is None else items
+    if items is not None:
+        return _Struct(cls, {str(key): _comparable(item, path) for key, item in items.items()})
     return _Opaque(value, serialize_any(value))
+
+
+def _subclass_items(value: Any) -> dict[str, Any] | None:
+    """The items of a subclass of a builtin container, such as a `deque`, an `OrderedDict` or a `NamedTuple`.
+
+    Only the builtin containers, never a `str`, a `bytes` or a lazy sequence such as a `range`.
+    """
+    cls = value.__class__
+    if issubclass(cls, Mapping):
+        return {str(key): item for key, item in value.items()}
+    if issubclass(cls, (list, tuple, deque)):
+        return {str(index): item for index, item in enumerate(value)}
+    if issubclass(cls, (set, frozenset)):
+        return {str(index): item for index, item in enumerate(sorted(value, key=repr))}
+    return None
 
 
 def _snapshot(args: Mapping[str, Any] | None) -> _Comparable:

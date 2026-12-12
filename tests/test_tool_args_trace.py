@@ -7,8 +7,9 @@ makes exactly that change; `tests/test_logfire.py` covers the same rules through
 from __future__ import annotations
 
 import json
+from collections import OrderedDict, deque
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr
@@ -358,3 +359,65 @@ def test_an_argument_that_holds_itself_does_not_fail_the_trace():
 
 def test_a_str_replaced_by_the_same_text_as_bytes_shows_the_marker():
     assert masked(executed({'v': 'abc'}, {'v': b'abc'}), {'v': 'MODEL'}) == {'v': REDACTED}
+
+
+class Pair(NamedTuple):
+    vault: Vault
+    label: str
+
+
+class Tags(set[str]):
+    pass
+
+
+class Names(list[str]):
+    pass
+
+
+def swap_in_deque(items: deque[SecretStr]) -> None:
+    items[0] = SecretStr('hook')
+
+
+def swap_in_ordered_dict(items: OrderedDict[str, SecretStr]) -> None:
+    items['k'] = SecretStr('hook')
+
+
+def edit_vault_in_named_tuple(pair: Pair) -> None:
+    pair.vault.token = '***'
+
+
+def edit_vault_in_ordered_dict(items: OrderedDict[str, Vault]) -> None:
+    items['k'].token = '***'
+
+
+def add_to_tags(tags: Tags) -> None:
+    tags.add('b')
+
+
+def rename_in_names(names: Names) -> None:
+    names[0] = 'b'
+
+
+@pytest.mark.parametrize(
+    ('value', 'edit'),
+    [
+        pytest.param(deque([SecretStr('a')]), swap_in_deque, id='secret-in-deque'),
+        pytest.param(
+            OrderedDict[str, SecretStr]([('k', SecretStr('a'))]), swap_in_ordered_dict, id='secret-in-ordered-dict'
+        ),
+        pytest.param(Pair(Vault(name='n'), 'x'), edit_vault_in_named_tuple, id='model-in-named-tuple'),
+        pytest.param(
+            OrderedDict[str, Vault]([('k', Vault(name='n'))]), edit_vault_in_ordered_dict, id='model-in-ordered-dict'
+        ),
+        pytest.param(Tags({'a'}), add_to_tags, id='set-subclass'),
+        pytest.param(Names(['a']), rename_in_names, id='list-subclass'),
+    ],
+)
+def test_an_edit_inside_a_container_subclass_shows_the_marker(value: Any, edit: Any):
+    assert masked(in_place(value, edit), {'v': 'MODEL', 'keep': 'k'}) == {'v': REDACTED, 'keep': 'k'}
+
+
+def test_a_container_subclass_handed_on_unchanged_is_not_a_change():
+    value = OrderedDict[str, list[SecretStr]]([('k', [SecretStr('a')])])
+
+    assert masked(executed({'v': value}, {'v': value}), {'v': 'MODEL'}) == {'v': 'MODEL'}
