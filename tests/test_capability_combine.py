@@ -1449,11 +1449,28 @@ def test_a_deferred_mcp_capability_still_demands_an_id_of_its_own() -> None:
     assert deferred.id == 'docs'
 
 
-def test_a_combined_subclass_that_overrides_an_execute_hook_can_change_executed_args():
+def test_a_subclass_that_overrides_an_execute_hook_can_change_executed_args():
     """A unit test: the predicate `Instrumentation` reads has no run to go through for a bare subclass."""
 
-    class Rewriting(CombinedCapability[Any]):
+    class RewritesBefore(CombinedCapability[Any]):
         before_tool_execute = AbstractCapability.before_tool_execute
 
-    assert not CombinedCapability([])._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
-    assert Rewriting([])._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+    class RewritesInWrap(CombinedCapability[Any]):
+        wrap_tool_execute = AbstractCapability.wrap_tool_execute
+
+    class WrapperRewritesBefore(WrapperCapability[Any]):
+        before_tool_execute = AbstractCapability.before_tool_execute
+
+    class WrapperRewritesInWrap(WrapperCapability[Any]):
+        wrap_tool_execute = AbstractCapability.wrap_tool_execute
+
+    plain = CombinedCapability([])
+    assert not plain._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+    assert not WrapperCapability(plain)._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+    for rewriting in (
+        RewritesBefore([]),
+        RewritesInWrap([]),
+        WrapperRewritesBefore(plain),
+        WrapperRewritesInWrap(plain),
+    ):
+        assert rewriting._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
