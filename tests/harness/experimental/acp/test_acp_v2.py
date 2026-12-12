@@ -19,7 +19,7 @@ from acp.experimental.negotiation import AgentProtocolRouter
 from acp.experimental.v2 import schema as v2_schema
 from pydantic import AnyUrl, BaseModel, TypeAdapter
 
-from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext, UsageLimitExceeded
+from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimitExceeded
 from pydantic_ai.capabilities import AbstractCapability, Hooks, Toolset
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import (
@@ -386,8 +386,8 @@ class TestV2LifecycleAndStreaming:
         assert f'ACP v2 turn failed for session {session_id}' in caplog.text
         assert 'RuntimeError: model exploded' in caplog.text
 
-        # Also cover RequestError conversion via unsupported external tool call (`DeferredToolRequests.calls`).
-        agent2 = Agent(TestModel(), output_type=[str, DeferredToolRequests])
+        # Also cover a tool raising RequestError mapping to an invalid_params idle error.
+        agent2 = Agent(TestModel())
 
         @agent2.tool_plain
         def ext() -> str:

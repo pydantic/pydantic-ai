@@ -61,6 +61,7 @@ from pydantic_ai_harness.experimental.acp import (
     ACPSession,
     ACPSessionConfig,
     ACPTerminalToolset,
+    ACPv2Session,
     InMemorySessionStore,
     PydanticAIACPAgent,
     ToolCallPresentation,
@@ -2200,16 +2201,24 @@ class TestEntryPoints:
         async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
             served.append(router)
 
+        seen_v2: list[ACPv2Session] = []
+
+        def v2_cfg(session: ACPv2Session) -> ACPSessionConfig[_Workspace]:
+            seen_v2.append(session)
+            return ACPSessionConfig(deps=_Workspace(cwd=f'v2:{session.cwd}'))
+
         with monkeypatch.context() as mp:
             mp.setattr(AgentProtocolRouter, 'run', fake_run)
             await run_acp_stdio(
                 _workspace_agent(),
                 deps=_Workspace(cwd='/fallback'),
                 session_config=lambda s: ACPSessionConfig(deps=_Workspace(cwd=s.cwd)),
+                v2_session_config=v2_cfg,
                 permission_policy=lambda call: call.tool_name,
             )
 
-        # The helper handed the workspace factory to the router: a wired run uses the per-session deps.
+        # The helper handed both session_config and v2_session_config to the router: wired v1 and v2 runs
+        # each use their respective per-session deps.
         async with wire_router_v1(served[0]) as (conn, client):
             await conn.initialize(protocol_version=1)
             session = await conn.new_session(cwd='/wired', mcp_servers=[])
@@ -2220,6 +2229,26 @@ class TestEntryPoints:
         assert [
             u.raw_output for u in client.updates if isinstance(u, schema.ToolCallProgress) and u.status == 'completed'
         ] == ['/wired']
+
+        async with wire_router_v2(served[0]) as (conn2, client2):
+            await conn2.initialize(
+                protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+            )
+            session2 = await conn2.new_session(cwd='/wired-v2', mcp_servers=[])
+            await conn2.prompt(
+                prompt=[v2_schema.TextContentBlock(type='text', text='where')], session_id=session2.session_id
+            )
+            idle2 = await client2.wait_for_idle()
+
+        assert idle2.stop_reason == 'end_turn'
+        assert len(seen_v2) == 1
+        assert isinstance(seen_v2[0], ACPv2Session)
+        assert seen_v2[0].cwd == '/wired-v2'
+        assert [
+            u.raw_output
+            for u in client2.updates
+            if isinstance(u, v2_schema.SessionToolCallUpdate) and u.status == 'completed'
+        ] == ['v2:/wired-v2']
 
     async def test_run_acp_stdio_forwards_usage_limits(self, monkeypatch: pytest.MonkeyPatch) -> None:
         served: list[AgentProtocolRouter] = []
@@ -2281,20 +2310,37 @@ class TestEntryPoints:
 
     def test_run_acp_stdio_sync_serves_the_agent(self, monkeypatch: pytest.MonkeyPatch) -> None:
         served: list[AgentProtocolRouter] = []
+        seen_v2: list[ACPv2Session] = []
 
         async def fake_run(router: AgentProtocolRouter, **kwargs: object) -> None:
             served.append(router)
 
+        def v2_cfg(session: ACPv2Session) -> ACPSessionConfig[None]:
+            seen_v2.append(session)
+            return ACPSessionConfig(deps=None)
+
         with monkeypatch.context() as mp:
             mp.setattr(AgentProtocolRouter, 'run', fake_run)
-            run_acp_stdio_sync(Agent(TestModel()))
+            run_acp_stdio_sync(
+                Agent(TestModel()),
+                session_config=lambda _s: ACPSessionConfig(deps=None),
+                v2_session_config=v2_cfg,
+            )
 
-        async def check() -> int:
+        async def check() -> tuple[int, int]:
             async with wire_router_v1(served[0]) as (conn, _client):
-                init = await conn.initialize(protocol_version=1)
-                return init.protocol_version
+                init1 = await conn.initialize(protocol_version=1)
+            async with wire_router_v2(served[0]) as (conn2, _client2):
+                init2 = await conn2.initialize(
+                    protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+                )
+                await conn2.new_session(cwd='/sync-v2', mcp_servers=[])
+            return init1.protocol_version, init2.protocol_version
 
-        assert asyncio.run(check()) == 1
+        assert asyncio.run(check()) == (1, 2)
+        assert len(seen_v2) == 1
+        assert isinstance(seen_v2[0], ACPv2Session)
+        assert seen_v2[0].cwd == '/sync-v2'
 
     def test_run_acp_stdio_sync_forwards_model_resolver_and_usage_limits(self, monkeypatch: pytest.MonkeyPatch) -> None:
         served: list[AgentProtocolRouter] = []
