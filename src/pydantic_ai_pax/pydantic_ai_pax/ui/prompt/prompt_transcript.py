@@ -703,7 +703,7 @@ class TranscriptBuffer:
 
     def part(self, item: int) -> TextPart | None:
         """The assistant text part `item` shows, if it shows a finished one."""
-        if item == self.end:
+        if not self._first <= item < self.end:
             return None
         entry = self._items[item - self._first]
         return entry.part if isinstance(entry, MarkdownBlock) else None
