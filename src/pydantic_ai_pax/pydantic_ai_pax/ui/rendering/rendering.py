@@ -517,6 +517,8 @@ class StreamRenderer:
             case PartStartEvent():
                 await self._end_non_text_part()
             case PartEndEvent():
+                if event.index == self._index and isinstance(event.part, TextPart) and self._block is not None:
+                    self._block.part = event.part
                 await self._end_part(event.index)
             case FunctionToolCallEvent() | FunctionToolResultEvent():
                 await self._render_tool(event)
