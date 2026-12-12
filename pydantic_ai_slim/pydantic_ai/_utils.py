@@ -48,7 +48,7 @@ from typing import (
     get_origin,
     overload,
 )
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import anyio
 from anyio.to_thread import run_sync
@@ -1180,6 +1180,11 @@ def get_function_type_hints(
     return _typing_extra.get_function_type_hints(func, include_keys=include_keys, globalns=globalns)
 
 
+def _decode_json_pointer_token(token: str) -> str:
+    """A URI-fragment JSON Pointer token with its percent escapes decoded before its `~1` and `~0` escapes."""
+    return unquote(token).replace('~1', '/').replace('~0', '~')
+
+
 def _update_mapped_json_schema_refs(s: dict[str, Any] | bool, name_mapping: dict[str, str]) -> None:
     """Update $refs in a schema to use the new names from name_mapping."""
     if isinstance(s, bool):
@@ -1187,9 +1192,11 @@ def _update_mapped_json_schema_refs(s: dict[str, Any] | bool, name_mapping: dict
     if '$ref' in s:
         ref = s['$ref']
         if ref.startswith('#/$defs/'):  # pragma: no branch
-            original_name = ref[8:]  # Remove '#/$defs/'
-            new_name = name_mapping.get(original_name, original_name)
-            s['$ref'] = f'#/$defs/{new_name}'
+            original_name = _decode_json_pointer_token(ref[8:])
+            if original_name in name_mapping:
+                new_name = name_mapping[original_name]
+                encoded_name = quote(new_name.replace('~', '~0').replace('/', '~1'), safe='~')
+                s['$ref'] = f'#/$defs/{encoded_name}'
 
     for subschema in iter_subschemas(s):
         _update_mapped_json_schema_refs(subschema, name_mapping)
