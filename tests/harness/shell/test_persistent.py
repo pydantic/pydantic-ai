@@ -587,9 +587,18 @@ class TimesOutAfterLaunch(LocalWorkspaceBackend):
 
     timed_out = False
 
-    async def run(self, command: WorkspaceCommand, **kwargs: Any) -> CommandResult:
-        result = await super().run(command, **kwargs)
-        if self.timed_out:
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        result = await super().run(command, shell=shell, env=env, timeout=timeout)
+        # Only the launcher waits on a `USR1` timer; the output reads that run beside it must not take the failure.
+        script = command if isinstance(command, str) else ' '.join(command)
+        if self.timed_out or 'USR1' not in script:
             return result
         self.timed_out = True
         raise WorkspaceTimeoutError('command timed out')
