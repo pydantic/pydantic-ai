@@ -991,6 +991,40 @@ def _build_dynamic_retry(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability)
 
 
+class _PerRunInstructions(AbstractCapability[Any]):
+    def get_instructions(self) -> str:
+        return 'Be brief.'
+
+
+class _PerRunOperation(AbstractCapability[Any]):
+    id = 'per_run_operation'
+
+    @durable_operation('fetch')
+    async def fetch(self, ctx: RunContext[Any]) -> str:  # pragma: no cover
+        return 'fetched'
+
+
+def _build_per_run(hatchet: Hatchet, name: str, capability: AbstractCapability[Any]) -> Scenario:
+    """A capability added for the run, inside the durable task."""
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(TestModel(custom_output_text='done'), name=name, capabilities=[durability])
+    return _scenario(hatchet, agent, durability, capabilities=[capability])
+
+
+def _build_registered_model(hatchet: Hatchet) -> Scenario:
+    """A test model registered after the agent was built, selected by key for the run."""
+    calls: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(type(hatchet.current_context).__name__)
+        return ModelResponse(parts=[TextPart('from the registered model')])
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(TestModel(), name='registered_model', capabilities=[durability])
+    durability.register_model('test', FunctionModel(respond))
+    return _scenario(hatchet, agent, durability, calls, model='test')
+
+
 def _fail_once(calls: list[str], error: Exception) -> FunctionModel:
     """A model whose first request fails with `error`, and whose next one answers."""
 
@@ -1165,6 +1199,9 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'continuation': continuation,
         'construct_in_task': _build_construct_in_task(hatchet),
         'dynamic_retry': _build_dynamic_retry(hatchet),
+        'per_run_instructions': _build_per_run(hatchet, 'per_run_instructions', _PerRunInstructions()),
+        'per_run_operation': _build_per_run(hatchet, 'per_run_operation', _PerRunOperation()),
+        'registered_model': _build_registered_model(hatchet),
         'retry_after': _build_retry_after(hatchet),
         'durable_sleep': _build_durable_sleep(hatchet),
         'anonymous_capability': _build_anonymous_capability(hatchet),
@@ -1793,6 +1830,21 @@ async def test_retry_on_model_errors_added_for_the_run_is_refused(app: App):
     output = await _run(app, 'dynamic_retry')
     assert output['error'] == 'UserError'
     assert 'must be one of the capabilities the agent is built with' in output['message']
+
+
+async def test_per_run_capability_adding_only_instructions_is_allowed(app: App):
+    assert await _run(app, 'per_run_instructions') == {'output': 'done'}
+
+
+async def test_per_run_capability_with_durable_operation_is_refused(app: App):
+    output = await _run(app, 'per_run_operation')
+    assert output['error'] == 'UserError'
+    assert 'not supported: _PerRunOperation' in output['message']
+
+
+async def test_model_registered_after_construction_runs_in_the_model_task(app: App):
+    assert await _run(app, 'registered_model') == {'output': 'from the registered model'}
+    assert app.scenarios['registered_model'].calls == ['Context']
 
 
 async def test_tool_with_false_metadata_runs_in_the_durable_task(app: App):

@@ -906,11 +906,19 @@ class _OverrideExtra(AbstractCapability[object]):
         return 'extra'
 
 
+class _OverrideOperation(AbstractCapability[object]):
+    id = 'override_operation'
+
+    @durable_operation('fetch')
+    async def fetch(self, ctx: RunContext[object]) -> str:  # pragma: no cover
+        return 'fetched'
+
+
 @workflow.defn
 class StackedOverrideDurableAgentWorkflow:
     @workflow.run
-    async def run(self, prompt: str, added: Literal['extra', 'instrumentation']) -> str:
-        extra = _OverrideExtra() if added == 'extra' else Instrumentation(InstrumentationSettings())
+    async def run(self, prompt: str, added: Literal['operation', 'instrumentation']) -> str:
+        extra = _OverrideOperation() if added == 'operation' else Instrumentation(InstrumentationSettings())
         with simple_durable_agent.override(capabilities=[*simple_durable_agent.root_capability.capabilities, extra]):
             return (await simple_durable_agent.run(prompt)).output
 
@@ -919,8 +927,8 @@ async def test_durability_override_capabilities_in_workflow(client: Client):
     """Inside a workflow, stacking onto `root_capability.capabilities` keeps the bound `TemporalDurability`.
 
     Re-binding it there would raise, as it cannot register activities once the workflow runs. What the override
-    adds follows the per-run rules: `Instrumentation` is allowed, and a capability with no registered activities
-    fails the workflow.
+    adds follows the per-run rules: `Instrumentation` is allowed, and a capability with `@durable_operation` methods,
+    which have no registered activities, fails the workflow.
     """
     async with Worker(
         client,
@@ -939,12 +947,12 @@ async def test_durability_override_capabilities_in_workflow(client: Client):
         with pytest.raises(WorkflowFailureError) as exc_info:
             await client.execute_workflow(
                 StackedOverrideDurableAgentWorkflow.run,
-                args=['What is the capital of Mexico?', 'extra'],
-                id=f'{StackedOverrideDurableAgentWorkflow.__name__}_extra',
+                args=['What is the capital of Mexico?', 'operation'],
+                id=f'{StackedOverrideDurableAgentWorkflow.__name__}_operation',
                 task_queue=TASK_QUEUE,
             )
 
-    assert 'Capabilities added per-run inside a Temporal workflow are not supported: _OverrideExtra.' in str(
+    assert 'Capabilities added per-run inside a Temporal workflow are not supported: _OverrideOperation.' in str(
         exc_info.value.cause
     )
 
@@ -4971,6 +4979,89 @@ async def test_durability_outer_capability_model_swap_rejected(client: Client):
             )
 
 
+# --- `register_model()` after construction ---
+
+
+_register_later_durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)
+_register_later_agent = Agent(_rt_primary_model, name='register_model_later', capabilities=[_register_later_durability])
+
+
+@workflow.defn
+class RegisterModelLaterWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[str]:
+        # `agent.override` is a context variable, so it has to be entered where `agent.run` is: in the workflow.
+        with _register_later_agent.override(model='test'):
+            by_key = await _register_later_agent.run(prompt)
+        with _register_later_agent.override(model=_rt_alt_model):
+            by_instance = await _register_later_agent.run(prompt)
+        return [by_key.output, by_instance.output]
+
+
+async def test_durability_register_model_after_construction(client: Client):
+    """A model registered with `register_model` after the agent was built is selected by key or instance.
+
+    The workflow runs unsandboxed so it shares the test's agent and registry: a sandboxed workflow re-imports
+    the agent's module, so a registration made in test setup wouldn't reach it.
+    """
+    _register_later_durability.register_model('test', _rt_alt_model)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RegisterModelLaterWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        plugins=[AgentPlugin(_register_later_agent)],
+    ):
+        output = await client.execute_workflow(
+            RegisterModelLaterWorkflow.run,
+            args=['hello'],
+            id='RegisterModelLaterWorkflow',
+            task_queue=TASK_QUEUE,
+        )
+    assert output == ['alt-response', 'alt-response']
+
+
+# --- Per-run capabilities in a real workflow ---
+
+
+@dataclass
+class _PerRunInstructions(AbstractCapability[object]):
+    def get_instructions(self) -> str:
+        return 'Answer in French.'
+
+
+_per_run_instructions_agent = Agent(
+    FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(info.instructions or '')])),
+    name='per_run_instructions',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class PerRunInstructionsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await _per_run_instructions_agent.run(prompt, capabilities=[_PerRunInstructions()])
+        return result.output
+
+
+async def test_per_run_instructions_reach_the_model_activity(client: Client):
+    """A per-run capability that adds only instructions runs in a real workflow, and the model activity sees them."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PerRunInstructionsWorkflow],
+        plugins=[AgentPlugin(_per_run_instructions_agent)],
+    ):
+        output = await client.execute_workflow(
+            PerRunInstructionsWorkflow.run,
+            args=['hello'],
+            id='PerRunInstructionsWorkflow',
+            task_queue=TASK_QUEUE,
+        )
+    assert output == 'Answer in French.'
+
+
 # --- Unregistered `Model` instances are rejected ---
 
 
@@ -5029,8 +5120,11 @@ async def test_durability_unregistered_model_instance_errors(client: Client):
 # --- Runtime capability validation ---
 
 
-async def test_durability_validates_only_resolved_runtime_capability_layers():
-    """Temporal accepts resolved and safe per-run layers but rejects per-run dynamic layers."""
+async def test_per_run_hooks_only_capability_allowed_inside_workflow():
+    """Temporal permits hooks-only per-run capabilities but rejects executing toolsets.
+
+    Not a VCR test: the workflow context is faked to reach the guard, which makes no provider request.
+    """
 
     @dataclass
     class _BaseOne(AbstractCapability[None]):
@@ -5046,7 +5140,8 @@ async def test_durability_validates_only_resolved_runtime_capability_layers():
 
     @dataclass
     class _ExtraTwo(AbstractCapability[None]):
-        pass
+        def get_toolset(self) -> FunctionToolset[None]:
+            return FunctionToolset()
 
     @dataclass
     class _SkipRequest(AbstractCapability[None]):
@@ -5068,12 +5163,6 @@ async def test_durability_validates_only_resolved_runtime_capability_layers():
         capabilities=[base_factory, WrapperCapability(wrapped=TemporalDurability())],
     )
 
-    # The patch replaces `in_workflow` on `temporalio.workflow` itself. A replay-safe tracer provider that an
-    # earlier test's `LogfirePlugin` left in Logfire's proxy asks Temporal's id generator for workflow
-    # randomness, which reads the patched `in_workflow` and raises outside a workflow event loop, so the run
-    # gets a tracer provider of its own.
-    from opentelemetry.sdk.trace import TracerProvider
-
     # Only `in_workflow` is faked, so keep the default-ID hook and replay telemetry off the real workflow APIs.
     with (
         patch('pydantic_ai.durable_exec.temporal._durability.workflow.in_workflow', return_value=True),
@@ -5083,13 +5172,190 @@ async def test_durability_validates_only_resolved_runtime_capability_layers():
             return_value=False,
         ),
     ):
-        result = await agent.run(
-            'hello', capabilities=[Instrumentation(InstrumentationSettings(tracer_provider=TracerProvider()))]
-        )
+        result = await agent.run('hello', capabilities=[_ExtraOne()])
         assert result.output == 'skipped'
 
         with pytest.raises(UserError, match='Capabilities added per-run inside a Temporal workflow'):
             await agent.run('hello', capabilities=[extra_factory])
+
+
+@dataclass
+class _SkipEveryModelRequest(AbstractCapability[None]):
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        raise SkipModelRequest(ModelResponse(parts=[TextPart(content='skipped')]))
+
+
+@dataclass
+class _PerRunExternalToolset(AbstractCapability[None]):
+    def get_toolset(self) -> ExternalToolset[None]:
+        return ExternalToolset(tool_defs=[ToolDefinition(name='per_run_external')], id='per_run_external')
+
+
+@dataclass
+class _PerRunFunctionToolset(AbstractCapability[None]):
+    opt_out: Literal['metadata', 'durable'] | None = None
+
+    def get_toolset(self) -> FunctionToolset[None]:
+        toolset = FunctionToolset[None](id='per_run_function')
+
+        @toolset.tool_plain(
+            metadata={'temporal': False} if self.opt_out == 'metadata' else None, durable=self.opt_out != 'durable'
+        )
+        async def per_run_tool() -> str:  # pragma: no cover
+            return 'ran'
+
+        return toolset
+
+
+@dataclass
+class _PerRunDynamicToolset(AbstractCapability[None]):
+    def get_toolset(self) -> Callable[[RunContext[None]], FunctionToolset[None]]:
+        def factory(ctx: RunContext[None]) -> FunctionToolset[None]:  # pragma: no cover
+            return FunctionToolset()
+
+        return factory
+
+
+@dataclass
+class _PerRunDurableOperation(AbstractCapability[None]):
+    id: str | None = 'per_run_operation'
+
+    @durable_operation('fetch')
+    async def fetch(self, ctx: RunContext[None]) -> str:  # pragma: no cover
+        return 'fetched'
+
+
+@dataclass
+class _PerRunModelResolver(AbstractCapability[None]):
+    async def resolve_model_id(
+        self, ctx: ModelResolutionContext[None], *, model_id: str
+    ) -> Model | None:  # pragma: no cover
+        return None
+
+
+@dataclass
+class _PerRunModelSupplier(AbstractCapability[None]):
+    def get_model(self) -> Model:
+        return TestModel()
+
+
+@dataclass
+class _PerRunModelWrapper(AbstractCapability[None]):
+    def get_wrapper_model(self, model: Model) -> Model | None:  # pragma: no cover
+        return None
+
+
+@dataclass
+class _HooksOnlyWrapper(WrapperCapability[None]):
+    pass
+
+
+@dataclass
+class _PerRunToolsetWrapper(AbstractCapability[None]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:  # pragma: no cover
+        return None
+
+
+class _ToolsetWrappingCombined(CombinedCapability[None]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:  # pragma: no cover
+        return None
+
+
+@dataclass
+class _PerRunWorkspace(AbstractCapability[None]):
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        return None
+
+
+@dataclass
+class _ModelWrappingWrapper(WrapperCapability[None]):
+    def get_wrapper_model(self, model: Model) -> Model | None:  # pragma: no cover
+        return None
+
+
+@dataclass
+class _ToolsetWrappingWrapper(WrapperCapability[None]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:  # pragma: no cover
+        return None
+
+
+class _ModelWrappingCombined(CombinedCapability[None]):
+    def get_wrapper_model(self, model: Model) -> Model | None:  # pragma: no cover
+        return None
+
+
+@pytest.mark.parametrize(
+    ('capability', 'allowed'),
+    [
+        pytest.param(_PerRunExternalToolset(), True, id='non-executing-toolset'),
+        pytest.param(_PerRunFunctionToolset(opt_out='metadata'), True, id='opted-out-function-toolset'),
+        pytest.param(_PerRunFunctionToolset(opt_out='durable'), True, id='non-durable-function-toolset'),
+        pytest.param(_PerRunFunctionToolset(), False, id='function-toolset'),
+        pytest.param(_HooksOnlyWrapper(wrapped=_SkipEveryModelRequest()), True, id='hooks-only-wrapper'),
+        pytest.param(_PerRunDynamicToolset(), False, id='dynamic-toolset'),
+        pytest.param(_PerRunDurableOperation(), False, id='durable-operation'),
+        pytest.param(_HooksOnlyWrapper(wrapped=_PerRunDurableOperation()), False, id='wrapper-over-durable-operation'),
+        pytest.param(_PerRunModelResolver(), False, id='resolve-model-id'),
+        pytest.param(_PerRunModelSupplier(), False, id='supplies-model'),
+        pytest.param(_PerRunModelWrapper(), False, id='wraps-model'),
+        pytest.param(
+            _HooksOnlyWrapper(wrapped=CombinedCapability([_PerRunModelWrapper()])),
+            False,
+            id='wrapper-over-combined-wraps-model',
+        ),
+        pytest.param(
+            _HooksOnlyWrapper(wrapped=_ModelWrappingCombined([_SkipEveryModelRequest()])),
+            False,
+            id='wrapper-over-model-wrapping-combined',
+        ),
+        pytest.param(_PerRunToolsetWrapper(), False, id='wraps-toolsets'),
+        pytest.param(
+            _HooksOnlyWrapper(wrapped=_ToolsetWrappingCombined([_SkipEveryModelRequest()])),
+            False,
+            id='toolset-wrapping-combined',
+        ),
+        pytest.param(
+            _HooksOnlyWrapper(wrapped=CombinedCapability([_PerRunToolsetWrapper()])),
+            False,
+            id='wrapper-over-combined-wraps-toolsets',
+        ),
+        pytest.param(_ModelWrappingWrapper(wrapped=_SkipEveryModelRequest()), False, id='model-wrapping-wrapper'),
+        pytest.param(_ToolsetWrappingWrapper(wrapped=_SkipEveryModelRequest()), False, id='toolset-wrapping-wrapper'),
+        pytest.param(_PerRunWorkspace(), False, id='supplies-workspace'),
+    ],
+)
+async def test_per_run_capability_needing_registration_rejected_inside_workflow(
+    capability: AbstractCapability[None], allowed: bool
+):
+    """A per-run capability is only allowed when nothing it adds needs registering when the agent is built.
+
+    Durable operations are registered for construction-time capabilities only, and only the model ID crosses into
+    the model request activity, so per-run capabilities that choose the model are refused too. Not a VCR test: the
+    workflow context is faked to reach the guard, which makes no provider request.
+    """
+    agent = Agent(
+        TestModel(),
+        name='runtime_capability_registration',
+        deps_type=type(None),
+        capabilities=[_SkipEveryModelRequest(), TemporalDurability()],
+    )
+
+    with (
+        patch('pydantic_ai.durable_exec.temporal._durability.workflow.in_workflow', return_value=True),
+        patch('pydantic_ai.durable_exec.temporal._durability.workflow.patched', return_value=False),
+        patch(
+            'pydantic_ai.durable_exec.temporal._durability.workflow.unsafe.is_replaying_history_events',
+            return_value=False,
+        ),
+    ):
+        if allowed:
+            result = await agent.run('hello', capabilities=[capability])
+            assert result.output == 'skipped'
+        else:
+            with pytest.raises(UserError, match='Capabilities added per-run inside a Temporal workflow'):
+                await agent.run('hello', capabilities=[capability])
 
 
 # --- get_serialization_name returns None ---

@@ -144,6 +144,7 @@ from ._operation_backend import (
     RegisteredOperationBackend,
 )
 from ._runtime_toolsets import (
+    all_tools_opt_out,
     cancellation_token_unsupported_error,
     realtime_in_container_error,
     reject_unsupported_runtime_toolsets,
@@ -877,6 +878,37 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             f'{type(self).__name__}_request_model_scope', default=None
         )
 
+    def register_model(self, model_id: str, model: Model) -> None:
+        """Register a model instance under `model_id`, like an entry in `models=`.
+
+        Use this to make a model instance available to a durable agent after it was built, typically
+        a test model in test setup, so production code doesn't have to construct it:
+
+        ```python {test="skip" lint="skip"}
+        durability.register_model('test', FunctionModel(my_model_function))
+        with agent.override(model='test'):
+            ...
+        ```
+
+        The registration applies to every agent this capability is attached to, and it lives in this
+        process only: a worker in another process must register the same ID before it handles the run.
+        Registering an ID again replaces the earlier model.
+
+        Args:
+            model_id: The ID to select the model by, with `agent.run(model=...)` or `agent.override(model=...)`.
+                `'default'` is reserved for the agent's own model.
+            model: The model instance.
+        """
+        if model_id == 'default':
+            raise UserError("Model ID 'default' is reserved for the agent's primary model.")
+        # Bound copies share this dict with the capability they were copied from.
+        self._extra_models[model_id] = model
+
+    @property
+    def _registered_models(self) -> dict[str, Model]:
+        """The models bound at construction, plus any registered later with `register_model`."""
+        return {**self._models_by_id, **self._extra_models}
+
     def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> AbstractCapability[AgentDepsT]:
         """Return the capability to use with the agent: the bound copy, with any `_companion_capabilities` outside it."""
         bound = self._bind_for_agent(agent)
@@ -1380,25 +1412,84 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool_config_key=self.engine_spec.tool_config_key,
         )
 
+    def _needs_registration(self, capability: AbstractCapability[AgentDepsT]) -> bool:
+        """Whether a per-run capability needs durable units registered when the agent is built."""
+        toolset = capability.get_toolset()
+        # Durable operations are only registered at construction, so a wrapper's wrapped capability counts too.
+        holders = leaf_capabilities(capability)
+        for holder in holders[:]:
+            while isinstance(holder, WrapperCapability):
+                holder = holder.wrapped
+                holders.append(holder)
+        # A dynamic toolset is unknown until runtime; other leaves count only if known not to execute tools,
+        # trusting wrapper toolsets to delegate as `_reject_runtime_toolsets` does. A per-run
+        # `get_wrapper_toolset` wraps outside the durable wrapping, units rebuild the workspace from the agent's
+        # own capabilities, and only the model ID crosses into the model request unit.
+        return (
+            callable(toolset)
+            or (
+                toolset is not None
+                and any(
+                    leaf._executes_tools  # pyright: ignore[reportPrivateUsage]
+                    and not (
+                        isinstance(leaf, FunctionToolset) and all_tools_opt_out(leaf, self.engine_spec.tool_config_key)
+                    )
+                    for leaf in _toolset_leaves(toolset)
+                )
+            )
+            or any(collect_capability_operations(holder) for holder in holders)
+            or capability._can_wrap_toolset
+            or capability._has_get_workspace
+            or capability.has_resolve_model_id
+            or capability._can_supply_model
+            or capability._can_wrap_model
+        )
+
     def _validate_runtime_capabilities(
         self, ctx: RunContext[AgentDepsT], capabilities: Sequence[AbstractCapability[AgentDepsT]]
     ) -> None:
-        """Reject capabilities added per-run inside a durable workflow or flow."""
+        """Reject per-run capabilities that need registering when the agent is built.
+
+        That's any capability contributing an executing toolset (directly or through `get_wrapper_toolset`) or
+        `@durable_operation` methods, supplying a workspace, or choosing or wrapping the model through
+        `resolve_model_id`, `get_model` or `get_wrapper_model`.
+        """
         if not self.in_durable_context or not isinstance(
             self.get_durable_operation_backend(), RegisteredOperationBackend
         ):
             return
-        unsafe_capabilities = [capability for capability in capabilities if not capability._safe_at_runtime]
+
+        # A run capability replaces its agent-level namesake, so one sharing an `id` with the branch holding this
+        # durability capability would drop durability from the run.
+        assert self._agent is not None
+        durable_ids = {leaf.id for leaf in leaf_capabilities(self._agent.root_capability) if _holds_durability(leaf)}
+        if colliding := sorted({c.id for c in capabilities if c.id is not None and c.id in durable_ids}):
+            raise UserError(
+                f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} would replace '
+                f'the agent capability holding `{type(self).__name__}` under the same `id`: '
+                f'{", ".join(map(repr, colliding))}. Give them another `id`.'
+            )
+        unsafe_capabilities = [
+            capability
+            for capability in capabilities
+            if not capability._safe_at_runtime and self._needs_registration(capability)
+        ]
         if not unsafe_capabilities:
             return
         names = ', '.join(sorted(type(capability).__name__ for capability in unsafe_capabilities))
         raise UserError(
-            f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} are not '
-            f'supported: {names}. {self.engine_name} registers durable {self.durable_unit_plural} when a '
-            f'capability is bound to the agent, before the {self.durable_container_noun} starts. A capability '
-            f'added per-run therefore has no registered durable {self.durable_unit_plural} for the toolsets it '
-            f'contributes or its own `@durable_operation` methods. Attach all capabilities at agent construction '
-            f'time so `{type(self).__name__}.for_agent()` can register their durable {self.durable_unit_plural}.'
+            f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} are not supported: '
+            f'{names}. {self.engine_name} registers durable {self.durable_unit_plural} when a capability is bound to the '
+            f'agent, before the {self.durable_container_noun} starts. A capability added per-run therefore has no '
+            f'registered durable {self.durable_unit_plural} for the toolsets it contributes or its own '
+            "`@durable_operation` methods. A per-run capability that wraps the run's toolsets "
+            '(`get_wrapper_toolset`) is refused because its wrapper runs outside the durable wrapping, and one that '
+            "supplies a workspace (`get_workspace`) because units rebuild it from the agent's own capabilities. One "
+            'that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`) is refused too, '
+            f'because only the model ID reaches the model request {self.durable_unit_noun}, so it would be bypassed '
+            'there. Only capabilities that need nothing registered (hooks, instructions, settings or non-executing '
+            'toolsets) can be added per-run; attach the rest at agent construction time so '
+            f'`{type(self).__name__}.for_agent()` can register their durable {self.durable_unit_plural}.'
         )
 
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
@@ -3001,7 +3092,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         [`ResolveModelId`][pydantic_ai.capabilities.ResolveModelId] capability -- its
         position relative to this one doesn't matter for non-registry strings.
         """
-        return self._models_by_id.get(model_id)
+        return self._registered_models.get(model_id)
 
     def _model_id_for_request(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> str | None:
         """The cross-boundary identifier for this request's model.
@@ -3019,7 +3110,6 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         # A durable run always targets a regular `Model`, never a realtime model, so `ctx.model`
         # (typed as the wider `AbstractModel`) is a `Model` here; the guard narrows it for `unwrap_model`.
         run_model = ctx.model
-        request_model = unwrap_model(request_context.model)
         # Set when `provenance` is a `RetryModelRequest`'s string, to the model that string was resolved to.
         resolved_to = request_context._model_id_resolved_to  # pyright: ignore[reportPrivateUsage]
         if (
@@ -3033,7 +3123,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if (
             run_provenance is not None
             and isinstance(run_model, Model)
-            and request_model is unwrap_model(cast('Model[Any]', run_model))
+            and any(
+                self._still_targets(request_context.model, model)
+                for model in (cast('Model[Any]', run_model), unwrap_model(cast('Model[Any]', run_model)))
+            )
         ):
             return run_provenance
         resolved = self._resolved_request_model(request_context.model)
@@ -3118,7 +3211,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         )
 
     def _registered_model_id(self, model: Model) -> tuple[bool, str | None]:
-        for model_id, registered in self._models_by_id.items():
+        for model_id, registered in self._registered_models.items():
             if registered is model:
                 return True, None if model_id == 'default' else model_id
         return False, None
