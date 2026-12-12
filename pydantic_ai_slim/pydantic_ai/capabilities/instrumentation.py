@@ -71,6 +71,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from .abstract import (
+    _ARGUMENT_CHANGING_HOOKS,  # pyright: ignore[reportPrivateUsage]
     AbstractCapability,
     CapabilityOrdering,
     RawToolArgs,
@@ -256,9 +257,10 @@ class Instrumentation(AbstractCapability[Any]):
     @property
     def _can_change_executed_args(self) -> bool:
         # Its own `wrap_tool_execute` only observes the call.
-        return (
-            type(self).before_tool_execute is not AbstractCapability.before_tool_execute
-            or type(self).wrap_tool_execute is not Instrumentation.wrap_tool_execute
+        return any(
+            getattr(type(self), hook)
+            is not getattr(Instrumentation if hook == 'wrap_tool_execute' else AbstractCapability, hook)
+            for hook in _ARGUMENT_CHANGING_HOOKS
         )
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:

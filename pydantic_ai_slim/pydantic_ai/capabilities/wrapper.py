@@ -31,6 +31,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from ._on_event import collect_on_event_methods, marked_listens_to
 from .abstract import (
+    _ARGUMENT_CHANGING_HOOKS,  # pyright: ignore[reportPrivateUsage]
     AbstractCapability,
     AgentModel,
     AgentNode,
@@ -364,8 +365,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     @property
     def _can_change_executed_args(self) -> bool:
         return (
-            type(self).before_tool_execute is not WrapperCapability.before_tool_execute
-            or type(self).wrap_tool_execute is not WrapperCapability.wrap_tool_execute
+            any(getattr(type(self), hook) is not getattr(WrapperCapability, hook) for hook in _ARGUMENT_CHANGING_HOOKS)
             or self.wrapped._can_change_executed_args
         )
 

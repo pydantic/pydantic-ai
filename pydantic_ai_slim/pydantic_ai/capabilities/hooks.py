@@ -39,6 +39,7 @@ from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResu
 
 from ._on_event import collect_on_event_methods, marked_listens_to
 from .abstract import (
+    _ARGUMENT_CHANGING_HOOKS,  # pyright: ignore[reportPrivateUsage]
     AbstractCapability,
     AgentNode,
     CapabilityOrdering,
@@ -947,11 +948,9 @@ class Hooks(AbstractCapability[AgentDepsT]):
 
     @property
     def _can_change_executed_args(self) -> bool:
-        return (
-            type(self).before_tool_execute is not Hooks.before_tool_execute
-            or type(self).wrap_tool_execute is not Hooks.wrap_tool_execute
-            or bool(self._get('before_tool_execute'))
-            or bool(self._get('wrap_tool_execute'))
+        return any(
+            getattr(type(self), hook) is not getattr(Hooks, hook) or bool(self._get(hook))
+            for hook in _ARGUMENT_CHANGING_HOOKS
         )
 
     @property

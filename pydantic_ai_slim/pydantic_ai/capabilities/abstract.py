@@ -290,6 +290,16 @@ class _CapabilityAuthority:
     """
 
 
+_ARGUMENT_CHANGING_HOOKS = (
+    'before_tool_validate',
+    'wrap_tool_validate',
+    'after_tool_validate',
+    'before_tool_execute',
+    'wrap_tool_execute',
+)
+"""The hooks that can change the arguments a tool runs with, read by `_can_change_executed_args`."""
+
+
 @dataclass(init=False)
 class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     """Abstract base class for agent capabilities.
@@ -558,7 +568,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
     @property
     def _can_change_executed_args(self) -> bool:
-        """Whether this capability overrides `before_tool_execute` or `wrap_tool_execute`, the hooks that can change the arguments a tool runs with.
+        """Whether this capability overrides a tool validation or execution hook, which can change the arguments a tool runs with.
 
         It does not see a toolset from `get_wrapper_toolset` whose `call_tool` rewrites them.
 
@@ -566,9 +576,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         is true for the run's capabilities: a value such a hook removes must not be on a span that is already
         exported while the call runs.
         """
-        return (
-            type(self).before_tool_execute is not AbstractCapability.before_tool_execute
-            or type(self).wrap_tool_execute is not AbstractCapability.wrap_tool_execute
+        return any(
+            getattr(type(self), hook) is not getattr(AbstractCapability, hook) for hook in _ARGUMENT_CHANGING_HOOKS
         )
 
     @property

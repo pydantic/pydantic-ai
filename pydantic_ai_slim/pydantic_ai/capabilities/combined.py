@@ -38,6 +38,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves, is_innermost, sort_capabilities
 from .abstract import (
+    _ARGUMENT_CHANGING_HOOKS,  # pyright: ignore[reportPrivateUsage]
     AbstractCapability,
     AgentModel,
     RawOutput,
@@ -338,11 +339,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     @property
     def _can_change_executed_args(self) -> bool:
-        return (
-            type(self).before_tool_execute is not CombinedCapability.before_tool_execute
-            or type(self).wrap_tool_execute is not CombinedCapability.wrap_tool_execute
-            or any(c._can_change_executed_args for c in self._dispatch)
-        )
+        return any(
+            getattr(type(self), hook) is not getattr(CombinedCapability, hook) for hook in _ARGUMENT_CHANGING_HOOKS
+        ) or any(c._can_change_executed_args for c in self._dispatch)
 
     @property
     def has_wrap_run_event_stream(self) -> bool:
