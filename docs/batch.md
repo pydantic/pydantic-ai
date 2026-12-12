@@ -438,7 +438,7 @@ async def main():
 
 [`batch_results`][pydantic_ai.models.Model.batch_results] returns every result in one list. To handle the results of a large batch without holding them all in memory, for example to decode each one and write it to a database, iterate [`batch_results_iter`][pydantic_ai.models.Model.batch_results_iter] instead. It yields the same results one at a time, in no particular order, so look each one up by its `custom_id`:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: model and batch come from the example above" lint="skip"}
 from contextlib import aclosing
 
 async with aclosing(model.batch_results_iter(batch)) as results:  # (1)!
