@@ -1585,6 +1585,11 @@ class InstrumentationNames:
     # Set on tool spans for calls that failed before execution; absent on execution failures
     tool_failure_stage_attr: ClassVar[str] = 'pydantic_ai.tool.failure_stage'
 
+    # Set on a tool span whose argument validation raised a `ValidationError`: the failure's coarse shape, and the
+    # unexpected key names when content is captured
+    tool_validation_failure_kind_attr: ClassVar[str] = 'pydantic_ai.tool.validation_failure.kind'
+    tool_validation_failure_unknown_keys_attr: ClassVar[str] = 'pydantic_ai.tool.validation_failure.unknown_keys'
+
     # Set on a tool span whose call has to be made again, from the retried return's `retry`
     tool_retry_cause_attr: ClassVar[str] = 'pydantic_ai.tool.retry.cause'
     tool_retry_attempt_attr: ClassVar[str] = 'pydantic_ai.tool.retry.attempt'

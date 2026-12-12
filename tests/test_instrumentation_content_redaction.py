@@ -131,6 +131,7 @@ SECRETS = {
     'system_prompt': 'SENTINEL-system-prompt',
     'message_history': 'SENTINEL-message-history',
     'tool_args': 'SENTINEL-tool-args',
+    'unknown_arg_key': 'SENTINEL-unknown-arg-key',
     'validated_args': 'SENTINEL-validated-args',
     'tool_return': 'SENTINEL-tool-return',
     'tool_retry': 'SENTINEL-tool-retry',
@@ -997,6 +998,42 @@ async def test_no_content_reaches_telemetry_on_a_successful_run(include_content:
             'final_output',
         },
     )
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_an_unexpected_tool_argument_key(include_content: bool) -> None:
+    """The name of an argument key the tool's schema doesn't have, which the failed validation's span classifies."""
+    settings, exporter = redacted_setup(include_content)
+
+    requests = 0
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'query': 'q', SECRETS['unknown_arg_key']: 1})])
+        return ModelResponse(parts=[TextPart(SECRETS['model_text'])])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)])
+
+    # The model never sends valid arguments, so the tool body never runs.
+    @agent.tool_plain
+    def lookup(query: str) -> str:  # pragma: no cover
+        return query
+
+    await agent.run(SECRETS['user_prompt'])
+
+    # The call has to have failed validation, or the key sentinel proves nothing about the attribute.
+    [failure_span] = [
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('pydantic_ai.tool.failure_stage') == 'validation'
+    ]
+    assert failure_span.attributes is not None
+    unknown_keys = failure_span.attributes.get('pydantic_ai.tool.validation_failure.unknown_keys')
+    assert unknown_keys == ((SECRETS['unknown_arg_key'],) if include_content else None)
+
+    check(exporter, include_content, {'user_prompt', 'model_text', 'unknown_arg_key'})
 
 
 @pytest.mark.parametrize('include_content', [True, False])

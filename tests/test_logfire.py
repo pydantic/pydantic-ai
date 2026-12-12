@@ -17,7 +17,8 @@ from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import attach, detach
 from opentelemetry.trace import StatusCode
-from pydantic import BaseModel, TypeAdapter, ValidationError, model_serializer
+from pydantic import BaseModel, ConfigDict, Json, TypeAdapter, ValidationError, model_serializer
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -2092,6 +2093,187 @@ def test_tool_argument_validation_failure_emits_span(
     else:
         assert all('gen_ai.tool.call.result' not in span for span in tool_spans)
         assert 'private-invalid-value' not in str(capfire.exporter.exported_spans_as_dict())
+
+
+class _ToolArgsEntry(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    a: int
+
+
+@pydantic_dataclass(config=ConfigDict(extra='forbid'))
+class _ToolArgsDataclassEntry:
+    a: int
+
+
+def _raise_missing(error_type: str) -> Callable[..., None]:
+    # A hand-built error, as an args validator using `validate_call` might raise for a missing argument: a tool's own
+    # schema reports a missing key as `missing`, so only a validator produces these types.
+    def validator(ctx: RunContext[Any], x: int, **_: Any) -> None:
+        raise ValidationError.from_exception_data('args', [{'type': error_type, 'loc': ('y',), 'input': {}}])
+
+    return validator
+
+
+def _raise_extra_key_without_location(ctx: RunContext[Any], x: int, **_: Any) -> None:
+    # A hand-built error, as an args validator might raise: it names no location, so there is no key to record.
+    raise ValidationError.from_exception_data('args', [{'type': 'extra_forbidden', 'loc': (), 'input': 1}])
+
+
+_KIND = 'pydantic_ai.tool.validation_failure.kind'
+_UNKNOWN_KEYS = 'pydantic_ai.tool.validation_failure.unknown_keys'
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize(
+    ('args', 'include_content', 'args_validator', 'expected'),
+    [
+        pytest.param(
+            {'x': 1, 'requireUnique': True, 'oldText2': 'a'},
+            True,
+            None,
+            {_KIND: 'unknown_keys_only', _UNKNOWN_KEYS: ('requireUnique', 'oldText2')},
+            id='unknown-keys',
+        ),
+        pytest.param(
+            {'x': 1, 'requireUnique': True},
+            False,
+            None,
+            {_KIND: 'unknown_keys_only'},
+            id='unknown-keys-without-content',
+        ),
+        pytest.param(
+            {'x': 1, **{f'k{i}': i for i in range(9)}},
+            True,
+            None,
+            {_KIND: 'unknown_keys_only', _UNKNOWN_KEYS: ('k0', 'k1', 'k2', 'k3', 'k4')},
+            id='unknown-keys-bounded-to-five',
+        ),
+        pytest.param(
+            {'x': 1, 'entries': {'e1': {'a': 1, 'bogus': 2}, 'e2': {'a': 1, 'bogus': 3}}},
+            True,
+            None,
+            {_KIND: 'unknown_keys_only', _UNKNOWN_KEYS: ('bogus',)},
+            id='nested-unknown-key-by-leaf-name-once',
+        ),
+        pytest.param(
+            {'x': 1, 'dataclass_entries': {'e1': {'a': 1, 'bogus': 2}}},
+            True,
+            None,
+            {_KIND: 'unknown_keys_only', _UNKNOWN_KEYS: ('bogus',)},
+            id='nested-dataclass-unknown-key',
+        ),
+        pytest.param(
+            {'x': 1},
+            True,
+            _raise_extra_key_without_location,
+            {_KIND: 'unknown_keys_only'},
+            id='args-validator-unknown-key-without-location',
+        ),
+        *(
+            pytest.param(
+                {'x': 1},
+                True,
+                _raise_missing(error_type),
+                {_KIND: 'missing_required_only'},
+                id=f'args-validator-{error_type}',
+            )
+            for error_type in ('missing_argument', 'missing_keyword_only_argument', 'missing_positional_only_argument')
+        ),
+        pytest.param({'x': 'not-an-int'}, True, None, {_KIND: 'type_mismatch_only'}, id='type-mismatch'),
+        pytest.param({}, True, None, {_KIND: 'missing_required_only'}, id='missing-required'),
+        pytest.param({'bogus': 1}, True, None, {_KIND: 'mixed'}, id='mixed-missing-and-unknown'),
+        pytest.param({'x': 'not-an-int', 'bogus': 1}, True, None, {_KIND: 'mixed'}, id='mixed-type-and-unknown'),
+        pytest.param('{not valid json', True, None, {_KIND: 'not_json'}, id='not-json'),
+        pytest.param(
+            '{"x": 1, "payload": "{not valid json"}',
+            True,
+            None,
+            {_KIND: 'type_mismatch_only'},
+            id='json-field-not-json-is-a-type-mismatch',
+        ),
+    ],
+)
+def test_tool_argument_validation_failure_span_classifies_the_failure(
+    capfire: CaptureLogfire,
+    args: dict[str, Any] | str,
+    include_content: bool,
+    args_validator: Callable[..., None] | None,
+    expected: dict[str, Any],
+) -> None:
+    """The span of a call whose arguments raised a `ValidationError` records the failure's shape; key names need content capture.
+
+    A scripted `FunctionModel` rather than a cassette: no provider can be made to return each of these argument shapes
+    on demand, and the assertion is on span attributes, which a recording doesn't capture.
+    """
+    model_calls = 0
+
+    def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        nonlocal model_calls
+        model_calls += 1
+        if model_calls == 1:
+            return ModelResponse(parts=[ToolCallPart('double', args)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(call_tool),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
+    )
+
+    # The model never sends arguments that pass validation, so the tool body never runs.
+    @agent.tool_plain(args_validator=args_validator)
+    def double(  # pragma: no cover
+        x: int,
+        entries: dict[str, _ToolArgsEntry] | None = None,
+        dataclass_entries: dict[str, _ToolArgsDataclassEntry] | None = None,
+        payload: Json[int] | None = None,
+    ) -> int:
+        return x * 2
+
+    agent.run_sync('Use the tool')
+
+    [failure_span] = [
+        span['attributes']
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['attributes'].get('pydantic_ai.tool.failure_stage') == 'validation'
+    ]
+    assert {key: value for key, value in failure_span.items() if '.validation_failure.' in key} == expected
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_argument_validator_rejection_is_not_classified(capfire: CaptureLogfire) -> None:
+    """A `ModelRetry` from an args validator has no schema shape, so its span carries no classification.
+
+    A scripted `FunctionModel` rather than a cassette: the call only has to reach the validator, and the assertion is on
+    span attributes, which a recording doesn't capture.
+    """
+    model_calls = 0
+
+    def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        nonlocal model_calls
+        model_calls += 1
+        if model_calls == 1:
+            return ModelResponse(parts=[ToolCallPart('double', {'x': 1})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def reject(ctx: RunContext[Any], x: int) -> None:
+        raise ModelRetry('try again')
+
+    agent = Agent(FunctionModel(call_tool), capabilities=[Instrumentation()])
+
+    # The validator rejects every call, so the tool body never runs.
+    @agent.tool_plain(args_validator=reject)
+    def double(x: int) -> int:  # pragma: no cover
+        return x * 2
+
+    agent.run_sync('Use the tool')
+
+    [failure_span] = [
+        span['attributes']
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['attributes'].get('pydantic_ai.tool.failure_stage') == 'validation'
+    ]
+    assert not [key for key in failure_span if '.validation_failure.' in key]
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

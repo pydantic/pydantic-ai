@@ -673,6 +673,11 @@ class Instrumentation(AbstractCapability[Any]):
         `pydantic_ai.tool.failure_stage: 'validation'` to distinguish it from execution
         failures.
 
+        A `ValidationError`, from the tool's schema or an args validator, is also classified by its shape, as
+        `pydantic_ai.tool.validation_failure.kind`, so the rate of near-miss calls (for example a correct
+        payload with invented extra keys) can be measured per model and tool. The unexpected key names are
+        model output, so they are recorded only with content capture enabled.
+
         The span also carries the retry the failure becomes, as the `pydantic_ai.tool.retry.*`
         attributes: its cause, and its attempt against the tool's budget unless that budget is
         exhausted, in which case the run ends instead and only the cause is recorded.
@@ -702,6 +707,11 @@ class Instrumentation(AbstractCapability[Any]):
                 record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
             # Like any retry, recorded whether or not content is captured: why and which attempt, never what.
             _record_retry(span, names, error, ctx)
+            if isinstance(error, ValidationError) and span.is_recording():
+                kind, unknown_keys = _classify_validation_failure(error)
+                span.set_attribute(names.tool_validation_failure_kind_attr, kind)
+                if unknown_keys and self.settings.include_content:
+                    span.set_attribute(names.tool_validation_failure_unknown_keys_attr, list(unknown_keys))
             if self.settings.include_content and span.is_recording():
                 retry = build_retried_tool_return(
                     error, tool_name=call.tool_name, tool_call_id=call.tool_call_id, tool_kind=call.tool_kind
@@ -969,6 +979,49 @@ class Instrumentation(AbstractCapability[Any]):
             ).decode(),
             run_context=ctx,
         )
+
+
+_ValidationFailureKind = Literal[
+    'not_json', 'unknown_keys_only', 'type_mismatch_only', 'missing_required_only', 'mixed'
+]
+
+
+def _classify_validation_failure(error: ValidationError) -> tuple[_ValidationFailureKind, tuple[str, ...]]:
+    """Classify a tool call's argument `ValidationError` by its shape, for the validation span.
+
+    The kind is `not_json` when the arguments string didn't parse; `unknown_keys_only`, `type_mismatch_only` or
+    `missing_required_only` when every error is of that one category (an `unknown_keys_only` payload is otherwise
+    correct but has keys the schema doesn't define); and `mixed` otherwise. The unexpected key names come back only
+    for `unknown_keys_only`, deduplicated in first-seen order.
+    """
+    errors = error.errors(include_url=False, include_context=False)
+    if any(err['type'] == 'json_invalid' and not err['loc'] for err in errors):
+        # The whole arguments string was unparsable; no field-level errors are meaningful. A `Json` field whose own
+        # string doesn't parse names its field, and counts as a type mismatch below.
+        return 'not_json', ()
+
+    # Models and typed dicts report extra and missing keys as `extra_forbidden` and `missing`; dataclasses and
+    # `validate_call` signatures use the `*_argument` types. Anything else (int_parsing, string_type, ...) is a type
+    # mismatch.
+    kind_by_error_type: dict[str, _ValidationFailureKind] = {
+        'extra_forbidden': 'unknown_keys_only',
+        'unexpected_keyword_argument': 'unknown_keys_only',
+        'missing': 'missing_required_only',
+        'missing_argument': 'missing_required_only',
+        'missing_keyword_only_argument': 'missing_required_only',
+        'missing_positional_only_argument': 'missing_required_only',
+    }
+    kinds: set[_ValidationFailureKind] = {kind_by_error_type.get(err['type'], 'type_mismatch_only') for err in errors}
+    if len(kinds) != 1:
+        return 'mixed', ()
+    [kind] = kinds
+    if kind != 'unknown_keys_only':
+        return kind, ()
+
+    # Bounded to keep the telemetry small: the first few invented keys identify the pattern.
+    max_unknown_keys = 5
+    unknown_keys = tuple(dict.fromkeys(str(err['loc'][-1]) for err in errors if err['loc']))
+    return kind, unknown_keys[:max_unknown_keys]
 
 
 def _record_retry(span: Span, names: InstrumentationNames, error: BaseException, run_context: RunContext[Any]) -> None:
