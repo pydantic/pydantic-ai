@@ -598,10 +598,10 @@ def resolve_redirect_url(current_url: str, location: str) -> str:
     return urljoin(current_url, location)
 
 
-# Characters the IDNA codec turns into a label separator: the three RFC 3490 section 3.1 forms
-# (ideographic, fullwidth and halfwidth ideographic full stop) plus the two more the codec's NFKC
-# pass maps to `.` (one dot leader, small full stop). This list only has to cover the spellings the
-# codec rejects outright, since `_domain_key` strips the root label again after encoding.
+# Characters read as a label separator: the three RFC 3490 section 3.1 forms (ideographic, fullwidth and
+# halfwidth ideographic full stop) plus the dot leader and small full stop, which the stdlib codec's NFKC pass
+# turned into `.` and UTS 46 leaves unmapped. `_idna_ascii` folds them to `.` before encoding, so a repeated one
+# does not make the host unencodable.
 _IDNA_LABEL_SEPARATORS = ('\u3002', '\uff0e', '\uff61', '\u2024', '\ufe52')
 
 
@@ -636,9 +636,9 @@ def _domain_key(host: str) -> str:
     The root label is stripped again *after* encoding, because a non-ASCII separator is only
     turned into a `.` by the codec, i.e. after the first strip has already run: `evil.com\u2024`
     would otherwise key as `evil.com.` and miss an `evil.com` entry. Stripping afterwards covers
-    every character the codec maps to a separator without this having to enumerate them.
+    every character that maps to a separator without this having to enumerate them.
 
-    A label the codec rejects (empty, or longer than 63 characters) is left as-is: it names a
+    A label `idna` rejects (empty, or longer than 63 characters) is left as-is: it names a
     host DNS cannot resolve, so the raw string is the only key it can have. The separators are
     folded before encoding as well, so that a repeated one does not push the host onto that path.
     """

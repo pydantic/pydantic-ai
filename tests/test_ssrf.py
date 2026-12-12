@@ -2159,7 +2159,7 @@ class TestSafeDownload:
             ('fass.de', 'http://fass.de/', 'http://fa\u00df.de/'),
             ('fass.de', 'http://fass.de/', 'http://xn--fa-hia.de/'),
             ('\u03b1\u03c2.gr', 'http://xn--mxa8a.gr/', 'http://xn--mxa0b.gr/'),  # final sigma
-            ('\u03b1\u03c2.gr', 'http://\u03b1\u03c2.gr/', '\u03b1\u03c3.gr'),
+            ('\u03b1\u03c2.gr', 'http://\u03b1\u03c2.gr/', 'http://\u03b1\u03c3.gr/'),
             ('\u03b1\u03c3.gr', 'http://xn--mxa0b.gr/', 'http://\u03b1\u03c2.gr/'),
         ],
     )
@@ -2180,7 +2180,6 @@ class TestSafeDownload:
         mock_client = AsyncMock()
         mock_client.get.return_value = AsyncMock(is_redirect=False, raise_for_status=lambda: None)
         mock_ssrf_client.return_value = mock_client
-        other_url = other_url if other_url.startswith('http') else f'http://{other_url}/'
 
         with pytest.raises(ValueError, match='is blocked'):
             await safe_download(blocked_url, blocked_domains=[entry])
