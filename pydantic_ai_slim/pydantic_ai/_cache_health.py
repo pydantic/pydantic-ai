@@ -80,6 +80,10 @@ class CacheMark:
     alerts once rather than on every request."""
     not_enabled_alerted: bool = False
     """Whether a request on this key was already reported as having no caching enabled, so it's reported once."""
+    retention: timedelta | None = None
+    """How long the provider was asked to keep the cache as of `last_seen`, which a later request's own retention
+    doesn't change: a prefix cached for 5 minutes has expired after 6, even if the next request asks for an hour.
+    `None` when unknown, and then a collapse is judged against the later request's retention."""
 
 
 CacheMarks: TypeAlias = dict[CacheKey, CacheMark]
@@ -224,11 +228,12 @@ def _sums_cache_usage(response: ModelResponse) -> bool:
     )
 
 
-def _cache_retention(request_context: ModelRequestContext) -> timedelta | None:
+def _cache_retention(request_context: ModelRequestContext, response: ModelResponse | None = None) -> timedelta | None:
     """How long the provider is expected to keep this request's cached prefix, or `None` when unknown.
 
     The retention the request's settings ask for, else the provider's documented default, extended by any
-    cache points in the history -- the same boundary `prompt_cache_outlook` predicts with.
+    cache points in the history -- the same boundary `prompt_cache_outlook` predicts with. With `response`, the
+    request it answers counts as served, so its own cache points count too.
     """
     model = request_context.model
     profile: ModelProfile | None
@@ -241,7 +246,7 @@ def _cache_retention(request_context: ModelRequestContext) -> timedelta | None:
         # collapse is classified `unknown` rather than failing an otherwise successful run.
         profile = None
     return _expected_cache_retention(
-        request_context.messages,
+        [*request_context.messages, response] if response is not None else request_context.messages,
         profile=profile,
         retention=model.resolve_cache_retention(request_context.model_settings),
     )
@@ -359,6 +364,7 @@ class CacheHealthDetector:
                 now,
                 compactions=compactions,
                 latest_compaction=latest_compaction,
+                retention=_cache_retention(request_context, response),
             )
         )
 
@@ -378,8 +384,12 @@ class CacheHealthDetector:
         *,
         compactions: int,
         latest_compaction: str | None,
+        retention: timedelta | None,
     ) -> int:
-        """Advance `key`'s mark from a response that reported cache usage, and return the tokens it now establishes."""
+        """Advance `key`'s mark from a response that reported cache usage, and return the tokens it now establishes.
+
+        `retention` is how long this request asked the provider to keep the cache, which restarts its clock.
+        """
         read = measured.usage.cache_read_tokens
         write = measured.usage.cache_write_tokens
         established = mark.established_tokens if mark else 0
@@ -390,7 +400,7 @@ class CacheHealthDetector:
             # did read the cache.
             if mark is not None:
                 alerted = mark.alerted or (collapse is not None and collapse.alert)
-                self.marks[key] = replace(mark, last_seen=now, alerted=alerted)
+                self.marks[key] = replace(mark, last_seen=now, alerted=alerted, retention=retention)
                 self.marks = self.store.update(self.conversation_id, self.marks, now)
             return established
         if collapse is None:
@@ -409,6 +419,7 @@ class CacheHealthDetector:
             latest_compaction,
             alerted,
             not_enabled_alerted=mark is not None and mark.not_enabled_alerted,
+            retention=retention,
         )
         self.marks = self.store.update(self.conversation_id, self.marks, now)
         return updated_established
@@ -440,7 +451,9 @@ class CacheHealthDetector:
             # prefix shrinks by design. A later summary can replace an earlier one without changing
             # the count, which the newest part's digest catches.
             reason = 'compacted'
-        elif (retention := _cache_retention(request_context)) is None:
+        # Judged against the retention the cache was kept for as of the mark, not this request's: a request
+        # asking for longer can't bring back a cache that already expired.
+        elif (retention := mark.retention if mark.retention is not None else _cache_retention(request_context)) is None:
             reason = 'unknown'
         else:
             reason = 'ttl_expired' if idle > retention else 'unexpected'

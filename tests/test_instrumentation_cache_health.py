@@ -864,7 +864,7 @@ def test_continuation_after_cache_expiry_is_ttl_expired(mocker: MockerFixture) -
 def test_collapse_classified_with_resolved_retention(
     mocker: MockerFixture, retention: timedelta | None, requested: timedelta | None, reason: str
 ) -> None:
-    """Classification uses `Model.resolve_cache_retention()` for the request's settings, falling back to
+    """Classification uses `Model.resolve_cache_retention()` for the requests' settings, falling back to
     the profile's `default_cache_retention`."""
     t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
     _patch_cache_health_clock(mocker, [t0, t0 + timedelta(minutes=30)])
@@ -879,6 +879,36 @@ def test_collapse_classified_with_resolved_retention(
     assert chat_cache_attributes(exporter)[-1]['pydantic_ai.cache.collapse_reason'] == reason
     # The resolver sees the settings the collapsing request was made with.
     assert model.resolved_settings[-1] == {'temperature': 0.5}
+
+
+@pytest.mark.parametrize(
+    ('written', 'requested', 'idle', 'reason'),
+    [
+        # A 5-minute cache has expired after 6 minutes, even though the next request asks for an hour.
+        (timedelta(minutes=5), timedelta(hours=1), timedelta(minutes=6), 'ttl_expired'),
+        # Within the 5 minutes it was kept for, the miss is unexpected whatever the next request asks for.
+        (timedelta(minutes=5), timedelta(hours=1), timedelta(minutes=4), 'unexpected'),
+        # An hour-long cache is still there after 6 minutes, even if the next request asks for 5.
+        (timedelta(hours=1), timedelta(minutes=5), timedelta(minutes=6), 'unexpected'),
+    ],
+)
+def test_collapse_classified_with_the_retention_the_cache_was_kept_for(
+    mocker: MockerFixture, written: timedelta, requested: timedelta, idle: timedelta, reason: str
+) -> None:
+    """A collapse is judged against the retention the cache was kept for as of the last request, not the next one's."""
+    t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    _patch_cache_health_clock(mocker, [t0, t0 + idle])
+    model = ConversationModel(retention=None, requested=written)
+    agent, exporter = conversation_agent(model)
+
+    model.usages = [CacheUsage(write=14000)]
+    first = agent.run_sync('first turn')
+    model.requested = requested
+    model.usages = [CacheUsage(read=1000)]
+    agent.run_sync('second turn', message_history=first.all_messages())
+
+    attributes = chat_cache_attributes(exporter)[-1]
+    assert attributes['pydantic_ai.cache.collapse_reason'] == reason
 
 
 def test_idle_conversations_are_forgotten(mocker: MockerFixture) -> None:
