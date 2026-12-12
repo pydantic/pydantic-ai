@@ -12,7 +12,10 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
+    ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -25,6 +28,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tool_manager import ToolManager
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeReplStore, CodeModeToolset
@@ -91,6 +95,17 @@ def foreign(state: bytes) -> bytes:
     return b'not a monty dump'
 
 
+def with_record(record: bytes | None) -> Callable[[bytes], bytes]:
+    """Replace a saved state's file record line with `record`, or cut the state off before it when `None`."""
+
+    def damage(state: bytes) -> bytes:
+        header, limits, _record, dump = state.split(b'\n', 3)
+        prefix = header + b'\n' + limits + b'\n'
+        return prefix + b'[]' if record is None else prefix + record + b'\n' + dump
+
+    return damage
+
+
 def agent_with(
     store: CodeModeReplStore[None], scripts: Mapping[str, Mapping[str, object]] = SCRIPTS, *, eager: bool = False
 ) -> Agent[None, str]:
@@ -113,6 +128,30 @@ def snippet_agent(store: CodeModeReplStore[None], snippets: Sequence[Mapping[str
     return agent
 
 
+def picture() -> ImageUrl:
+    """Return a picture."""
+    return ImageUrl('https://example.com/picture.png', media_type='image/png')
+
+
+def kept_file_agent(store: CodeModeReplStore[None]) -> tuple[Agent[None, str], list[object]]:
+    """An agent whose `keep` run keeps a tool's file in the REPL and whose `return` run returns it.
+
+    Also returns the `run_code` results the model was sent.
+    """
+    seen: list[object] = []
+    scripts = {'keep': {'code': 'p = await picture()'}, 'return': {'code': 'p'}}
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = messages[-1].parts[-1]
+        if isinstance(part, ToolReturnPart):
+            seen.append(part.content)
+        return _reply(messages, scripts)
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[CodeMode[None](repl_store=store)])
+    agent.tool_plain(picture)
+    return agent, seen
+
+
 class TestCodeModeReplStore:
     @pytest.mark.parametrize('eager', [False, True])
     async def test_state_carries_over_to_the_next_run(self, eager: bool) -> None:
@@ -126,6 +165,28 @@ class TestCodeModeReplStore:
         fresh = (await agent.run('get', conversation_id='c2')).output
         assert fresh.startswith('retry: Type error') and '`x` used when not defined' in fresh
         assert store.loads == ['c1', 'c1', 'c2']
+
+    async def test_a_file_kept_in_the_repl_is_returned_as_a_file_in_the_next_run(self) -> None:
+        store = MemoryReplStore()
+        agent, seen = kept_file_agent(store)
+
+        await agent.run('keep', conversation_id='c1')
+        await agent.run('return', conversation_id='c1')
+
+        assert seen[-1] == ImageUrl('https://example.com/picture.png', media_type='image/png')
+
+    async def test_a_state_saved_without_a_file_record_returns_its_files_as_data(self) -> None:
+        store = MemoryReplStore()
+        agent, seen = kept_file_agent(store)
+        await agent.run('keep', conversation_id='c1')
+        # A state saved before the file record was kept: the v1 header, and no record line.
+        header, limits, _record, dump = store.states['c1'].split(b'\n', 3)
+        assert header + b'\n' == b'pydantic-ai-harness code-mode REPL v2\n'
+        store.states['c1'] = b'pydantic-ai-harness code-mode REPL v1\n' + limits + b'\n' + dump
+
+        await agent.run('return', conversation_id='c1')
+
+        assert isinstance(seen[-1], dict) and seen[-1]['kind'] == 'image-url'
 
     async def test_streamed_statements_run_in_the_restored_repl(self) -> None:
         store = MemoryReplStore()
@@ -175,6 +236,10 @@ class TestCodeModeReplStore:
         [
             pytest.param(truncated, 'could not restore the saved REPL state', id='truncated'),
             pytest.param(foreign, 'saved in another format', id='foreign'),
+            pytest.param(with_record(b'['), 'saved in another format', id='record_not_json'),
+            pytest.param(with_record(b'{}'), 'saved in another format', id='record_not_a_list'),
+            pytest.param(with_record(b'[1]'), 'saved in another format', id='record_not_digests'),
+            pytest.param(with_record(None), 'saved in another format', id='record_without_dump'),
         ],
     )
     async def test_unloadable_state_starts_a_fresh_repl(
@@ -351,7 +416,9 @@ class TestCodeModeReplStore:
         capability = CodeMode[None](eager=True, repl_store=store)
         root = capability.get_wrapper_toolset(ReleasingToolset(tools=[Tool(stubborn)]))
         assert isinstance(root, CodeModeToolset)
-        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), conversation_id='c1')
+        ctx = RunContext[None](
+            deps=None, model=TestModel(), usage=RunUsage(), conversation_id='c1', _in_flight=InFlightRegistry([])
+        )
         async with root:
             ctx.tool_manager = await ToolManager(toolset=root).for_run_step(ctx)
             code = 'x = await stubborn()\nx\n'
@@ -363,7 +430,63 @@ class TestCodeModeReplStore:
             async for _ in capability.wrap_run_event_stream(ctx, stream=events()):
                 pass
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # A run closes its registry before its toolsets exit, which cancels the pump. Releasing the tool only once
+            # teardown gave up on it needs a hand-built run, so close the registry the way the run does.
+            await ctx.in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
 
         await asyncio.wait_for(finished.wait(), timeout=READINESS_WAIT_TIMEOUT)
         assert store.loads == ['c1']
         assert store.saves == []
+
+    async def test_a_pump_abandoned_but_finished_before_exit_is_saved(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A pump given up on after a late restart doesn't block the save once its tool has finished."""
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._eager.CANCEL_TIMEOUT_SECONDS', 0)
+        started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        calls: list[str] = []
+
+        async def stubborn() -> str:
+            calls.append('stubborn')
+            if len(calls) > 1:
+                return 'again'
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # Swallow the cancellation and keep working until the test releases the tool.
+                await release.wait()
+            finished.set()
+            return 'late'
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                yield 'done'
+                return
+            args = json.dumps({'code': 'await stubborn()\nx = 1\nx', 'restart': True})
+            code_end = args.index(', "restart"')
+            yield {0: DeltaToolCall(name='run_code', json_args=args[:code_end])}
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # The late restart discards the running pump, which ignores the cancellation and is abandoned.
+            yield {0: DeltaToolCall(json_args=args[code_end:])}
+
+        class ReleaseOnDispatch(AbstractCapability[None]):
+            """Lets the stubborn tool go once the streamed call is dispatched, after its pump was abandoned."""
+
+            async def before_tool_execute(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if tool_def.name == 'run_code':
+                    release.set()
+                return args
+
+        store = MemoryReplStore()
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[CodeMode[None](eager=True, repl_store=store), ReleaseOnDispatch()],
+        )
+        agent.tool_plain(stubborn)
+
+        assert (await agent.run('go', conversation_id='c1')).output == 'done'
+        assert finished.is_set()
+        assert calls == ['stubborn', 'stubborn']
+        assert store.saves == [('c1', True)]

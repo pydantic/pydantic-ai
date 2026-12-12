@@ -10,7 +10,14 @@ from pydantic_ai_pax.plugins.menus import CloseMenu, Dialogs, FieldRow, Option, 
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 
 INPUT_SETTINGS = ('input.keyboard_labels', 'input.questions', 'input.question_submit', 'input.busy_delivery')
-_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline')
+_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline', 'question', 'queue')
+_ACTION_DESCRIPTIONS: dict[InputAction, str] = {
+    'send': 'Choose a decoded key; test it on this client.',
+    'steer': 'Choose a decoded key; test it on this client.',
+    'newline': 'Choose a decoded key; test it on this client.',
+    'question': 'Focus a waiting question or approval in composer mode (F2 by default; Fn+F2 on MacBooks). Test on this client.',
+    'queue': 'Open queue actions and busy delivery controls (F4 by default; Fn+F4 on MacBooks). Test on this client.',
+}
 
 
 class InputSource(SettingsSource):
@@ -27,7 +34,7 @@ class InputSource(SettingsSource):
                 FieldRow(
                     key=action,
                     label=action.capitalize(),
-                    description='Choose a decoded key; test it on this client.',
+                    description=_ACTION_DESCRIPTIONS[action],
                     default='',
                 )
                 for action in _ACTIONS
@@ -62,10 +69,7 @@ def _rebind(context: CommandContext, action: InputAction, key: str) -> tuple[str
     values[action] = key
     if holder is not None:
         values[holder] = replaced
-    try:
-        saved = context.set_setting(['input.bindings', json.dumps(values)])
-    except ValueError as exc:
-        return (str(exc),)
+    saved = context.set_setting(['input.bindings', json.dumps(values)])
     if holder is None:
         return (saved,)
     return (saved, f'{action.capitalize()} is now {key}; {holder.capitalize()} moved to {replaced}.')

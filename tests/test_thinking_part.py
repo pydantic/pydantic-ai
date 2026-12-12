@@ -41,6 +41,31 @@ from ._inline_snapshot import snapshot
             'foo bar<custom>thinking</custom>baz',
             [TextPart(content='foo bar<custom>thinking</custom>baz')],
         ),
+        (
+            ('<think>', '</think>'),
+            '<think>a</think><think></think>b<think>c</think>',
+            [ThinkingPart(content='a'), ThinkingPart(content=''), TextPart(content='b'), ThinkingPart(content='c')],
+        ),
+        (
+            ('<think>', '</think>'),
+            'foo<think>',
+            [TextPart(content='foo')],
+        ),
+        (
+            ('<think>', '</think>'),
+            '<think>',
+            [],
+        ),
+        (
+            ('<think>', '</think>'),
+            'a <thin<think>b</think> c</thin',
+            [TextPart(content='a <thin'), ThinkingPart(content='b'), TextPart(content=' c</thin')],
+        ),
+        (
+            ('<think>', '</think>'),
+            'hello <thi',
+            [TextPart(content='hello <thi')],
+        ),
         # custom <custom>…</custom> cases
         (
             ('<custom>', '</custom>'),

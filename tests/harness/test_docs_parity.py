@@ -123,6 +123,7 @@ _EXPERIMENTAL_MARKERS = ('HarnessExperimentalWarning', 'removed in any release',
 _LEAD_HOOK_NAMES = ('before_model_request', 'after_model_request', 'before_tool_execute', 'after_tool_execute')
 # ClassName-style headings are a smell, except where the class name IS the name.
 _ALLOWED_CLASSNAME_HEADINGS = {
+    'AgentCore',
     'BoxLite',
     'FileSystem',
     'GitHub',
@@ -147,6 +148,7 @@ _CAPABILITY_DOC_PAGES = _capability_doc_pages()
 # checks page-specific: a page that links the wrong module, or carries a generic
 # or empty heading, fails instead of passing on a substring match.
 _CAPABILITY_PAGE_META = {
+    'adaptive-reasoning.md': ('adaptive_reasoning', 'Adaptive Reasoning'),
     'advisor.md': ('advisor', 'Advisor'),
     'ask-user.md': ('ask_user', 'Ask User'),
     'deny-unanswered.md': ('deny_unanswered', 'Deny Unanswered'),
@@ -176,6 +178,7 @@ _CAPABILITY_PAGE_META = {
     'model-router.md': ('model_router', 'Model Router'),
     'daytona-sandbox.md': ('daytona_sandbox', 'Daytona Sandbox'),
     'boxd-sandbox.md': ('boxd_sandbox', 'boxd Sandbox'),
+    'bedrock-agentcore-sandbox.md': ('bedrock_agentcore_sandbox', 'Bedrock AgentCore Sandbox'),
     'smol-sandbox.md': ('smol_sandbox', 'Smol Sandbox'),
     'boxlite-sandbox.md': ('boxlite_sandbox', 'BoxLite Sandbox'),
     'ssh-workspace.md': ('ssh_workspace', 'SSH Workspace'),
@@ -192,6 +195,7 @@ _CAPABILITY_PAGE_META = {
     'computer-use.md': ('computer_use', 'Computer Use'),
     'youdotcom.md': ('youdotcom', 'You.com'),
     'keenable-search.md': ('keenable', 'Keenable Search'),
+    'firecrawl-search.md': ('firecrawl', 'Firecrawl Search'),
     'macroscope.md': ('macroscope', 'Macroscope'),
     'browser-use.md': ('browser_use', 'Browser Use'),
     'cdp-browser.md': ('cdp_browser', 'CDP Browser'),
@@ -431,6 +435,78 @@ def test_capability_readme_links_source(package: Path) -> None:
     assert any(expected in t for t in targets), (
         f'{package.relative_to(_ROOT) / "README.md"} must link its own source module '
         f'(a Markdown link containing `{expected}`), so parity tooling can find the implementation.'
+    )
+
+
+# --- Telemetry sections ------------------------------------------------------
+#
+# Every capability README and its `docs/harness/` page has a `## Telemetry` section that lists what the capability
+# adds to a trace (spans, span attributes, decisions, `execute_tool` attributes), the events and callbacks it offers,
+# and any extra model or network calls, or says that it adds nothing and why (#9366).
+
+_TELEMETRY_HEADING = re.compile(r'^## Telemetry[ \t]*$', re.MULTILINE)
+
+# Capabilities whose README or docs page has no `## Telemetry` section yet. Each one's telemetry docs change in an open
+# PR; remove the entry when that PR merges, which `test_telemetry_allowlist_entries_are_still_missing` enforces: it fails
+# as soon as either document gains the section, so both surfaces are documented in the same change.
+_TELEMETRY_PENDING = {
+    'ask_user': '#13153',
+    'code_mode': '#13154',
+    'compaction': '#13585',
+    'approval_reviewer': '#13585',
+    'dynamic_workflow': '#13154',
+    'guardrails': '#14249',
+    'playwright': '#13585',
+    'spend_limits': '#14250',
+    'tool_call_judge': '#13585',
+    'tool_output_limits': '#13151',
+}
+
+_PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}
+
+
+def _telemetry_documents(package: Path) -> dict[str, Path]:
+    """The README and docs page of `package`, keyed by their path relative to the repository."""
+    readme = package / 'README.md'
+    documents = {str(readme.relative_to(_ROOT)): readme}
+    page_name = _PAGE_OF_PACKAGE.get(package.relative_to(_PACKAGE).as_posix())
+    # The durability engines that re-export core's integrations (`dbos`, `prefect`, `temporal`) have no docs page here.
+    if page_name is not None:
+        documents[f'docs/harness/{page_name}'] = _DOCS_DIR / page_name
+    return documents
+
+
+def _missing_telemetry(package: Path) -> list[str]:
+    """The README and docs page of `package` that lack a `## Telemetry` heading."""
+    return [
+        name
+        for name, path in _telemetry_documents(package).items()
+        if not _TELEMETRY_HEADING.search(path.read_text(encoding='utf-8'))
+    ]
+
+
+@pytest.mark.parametrize('package', _CAPABILITY_PACKAGES, ids=lambda p: str(p.relative_to(_ROOT)))
+def test_capability_documents_its_telemetry(package: Path) -> None:
+    if package.name in _TELEMETRY_PENDING:
+        pytest.skip(f'telemetry docs change in an open PR: {_TELEMETRY_PENDING[package.name]}')
+    missing = _missing_telemetry(package)
+    assert not missing, (
+        f'{", ".join(missing)} must have a `## Telemetry` section listing the spans, span attributes, decisions, '
+        '`execute_tool` attributes, events, callbacks and extra model or network calls the capability adds, or saying '
+        'that it adds nothing and why. See "Telemetry" in src/pydantic_ai_harness/agent_docs/review-checklist.md.'
+    )
+
+
+@pytest.mark.parametrize('name', sorted(_TELEMETRY_PENDING))
+def test_telemetry_allowlist_entries_are_still_missing(name: str) -> None:
+    package = next((p for p in _CAPABILITY_PACKAGES if p.name == name), None)
+    assert package is not None, f'`{name}` is not a capability package: remove it from `_TELEMETRY_PENDING`.'
+    # Both documents stay pending together: one that gains the section while the other doesn't fails here, so the entry
+    # can't keep skipping a surface that is still undocumented.
+    documented = sorted(set(_telemetry_documents(package)) - set(_missing_telemetry(package)))
+    assert not documented, (
+        f'{", ".join(documented)} now documents its telemetry: add the `## Telemetry` section to the README and the '
+        f'docs page alike, then remove `{name}` from `_TELEMETRY_PENDING` ({_TELEMETRY_PENDING[name]}).'
     )
 
 

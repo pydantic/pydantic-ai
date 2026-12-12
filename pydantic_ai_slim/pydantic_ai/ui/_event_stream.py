@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
@@ -15,7 +16,7 @@ from pydantic_ai import _utils
 
 from .._approval_tickets import ApprovalTickets
 from .._instrumentation import record_exception
-from ..exceptions import RunCancelled
+from ..exceptions import RunCancelled, UserError
 from ..messages import (
     _OUTPUT_TOOL_PART_KIND,  # pyright: ignore[reportPrivateUsage]
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -24,6 +25,8 @@ from ..messages import (
     CapabilityLoadDeltaEvent,
     CompactionPart,
     CustomEvent,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     EnqueuedMessagesEvent,
@@ -82,6 +85,9 @@ if TYPE_CHECKING:
 
 SSE_CONTENT_TYPE = 'text/event-stream'
 """Content type header value for Server-Sent Events (SSE)."""
+
+DEFAULT_KEEPALIVE_INTERVAL = 15
+"""Default seconds of silence before a UI event stream sends a `: keepalive` SSE comment."""
 
 
 class _PendingToolCall(NamedTuple):
@@ -172,6 +178,11 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
     accept: str | None = None
     """The `Accept` header value of the request, used to determine how to encode the protocol-specific events for the streaming response."""
+
+    keepalive_interval: float | None = field(default=DEFAULT_KEEPALIVE_INTERVAL, kw_only=True)
+    """Seconds without an event after which the SSE stream sends a `: keepalive` comment, so proxies and load balancers
+    don't close a quiet connection. `None` sends none. Only applies when
+    [`content_type`][pydantic_ai.ui.UIEventStream.content_type] is SSE."""
 
     message_id: str = field(default_factory=lambda: str(uuid4()))
     """The message ID to use for the next event."""
@@ -293,10 +304,74 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         """Encode a protocol-specific event as a string."""
         raise NotImplementedError
 
-    async def encode_stream(self, stream: AsyncIterator[EventT]) -> AsyncIterator[str]:
-        """Encode a stream of protocol-specific events as strings according to the `Accept` header value."""
-        async for event in stream:
-            yield self.encode_event(event)
+    def encode_stream(self, stream: AsyncIterator[EventT]) -> AsyncGenerator[str, None]:
+        """Encode a stream of protocol-specific events as strings according to the `Accept` header value.
+
+        While the stream is quiet, an SSE stream also yields a `: keepalive` comment every
+        [`keepalive_interval`][pydantic_ai.ui.UIEventStream.keepalive_interval] seconds.
+
+        With keepalives on:
+
+        - If you stop iterating early, `aclose()` the returned stream, so `stream` and the keepalive task shut down.
+        - `stream` is iterated in the keepalive task. If you've already started iterating it and it holds a cancel
+          scope across its `yield`s, set `keepalive_interval=None`.
+        """
+        keepalive_interval = self.keepalive_interval
+        if keepalive_interval is not None and keepalive_interval <= 0:
+            raise UserError(f'`keepalive_interval` must be positive or `None`, got {keepalive_interval!r}.')
+        if keepalive_interval is None or self.content_type != SSE_CONTENT_TYPE:
+            return (self.encode_event(event) async for event in stream)
+        return self._encode_with_keepalive(stream, keepalive_interval)
+
+    async def _encode_with_keepalive(self, stream: AsyncIterator[EventT], interval: float) -> AsyncGenerator[str, None]:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # Not on asyncio (e.g. Trio): the pump below needs an asyncio task, so encode without keepalives.
+            async for event in stream:
+                yield self.encode_event(event)
+            return
+        # One task pulls `stream` for its whole life, so the idle timeout never cancels a pull halfway, and the
+        # source's cancel scopes are always entered and exited by the same task. This assumes the source wasn't
+        # started before it was passed here. A cancelled `Queue.get()` leaves its item queued, so a timeout racing a
+        # new event doesn't lose it.
+        queue: asyncio.Queue[EventT | _utils.Unset] = asyncio.Queue()  # noqa: TID251  (asyncio-only path; needs `join()`)
+
+        async def pump() -> None:
+            try:
+                async for event in stream:
+                    queue.put_nowait(event)
+                    await queue.join()  # pull the next event only when the consumer asks, as a plain `async for` does
+            finally:
+                try:
+                    # A cancel can land in `join()`, outside `stream`, so close it here to run its cleanup.
+                    await _utils.aclose_if_supported(stream)
+                finally:
+                    queue.put_nowait(_utils.UNSET)  # end of stream; `None` can be an event
+
+        pump_task = _utils.ScopedTask(pump())
+        pump_task.task.set_name('pydantic-ai-ui-keepalive-pump')
+        try:
+            while True:
+                event: EventT | _utils.Unset = _utils.UNSET
+                with anyio.move_on_after(interval) as idle:
+                    event = await queue.get()
+                # Yield outside the cancel scope, which must not span a `yield`.
+                if idle.cancelled_caught:
+                    yield ': keepalive\n\n'
+                    continue
+                if isinstance(event, _utils.Unset):
+                    break
+                yield self.encode_event(event)
+                queue.task_done()
+        finally:
+            # In a cancelled `anyio` scope (a client disconnect), `wait()` passes that cancellation on as a cancel of the
+            # pump's own scope, so shielded cleanup in the run finishes as it did when the run was iterated in this
+            # task. Every other exit cancels the pump natively, once.
+            if not _utils.in_cancelled_anyio_scope():
+                pump_task.task.cancel()
+            await pump_task.wait()
+        pump_task.task.result()  # re-raise an error from `stream`
 
     def streaming_response(self, stream: AsyncIterator[EventT]) -> StreamingResponse:
         """Generate a streaming response from a stream of protocol-specific events."""
@@ -685,6 +760,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         - [`OutputToolResultEvent`][pydantic_ai.messages.OutputToolResultEvent] -> `handle_output_tool_result`
         - [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] -> `handle_deferred_tool_requests`
         - [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] -> `handle_deferred_tool_results`
+        - [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] -> `handle_deferred_tool_calls_wait_start`
+        - [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] -> `handle_deferred_tool_calls_wait_end`
         - [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] -> `handle_model_response_rejected`
         - [`CustomEvent`][pydantic_ai.messages.CustomEvent] -> `handle_custom_event`
         - [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] -> `handle_capability_event`
@@ -801,6 +878,10 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 return self.handle_deferred_tool_requests(event)
             case DeferredToolResultsEvent():
                 return self.handle_deferred_tool_results(event)
+            case DeferredToolCallsWaitStartEvent():
+                return self.handle_deferred_tool_calls_wait_start(event)
+            case DeferredToolCallsWaitEndEvent():
+                return self.handle_deferred_tool_calls_wait_end(event)
             case ModelResponseRejectedEvent():
                 return self.handle_model_response_rejected(event)
             case CustomEvent():
@@ -1274,7 +1355,10 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         via its [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output instead.
         Override this to notify the frontend mid-stream, e.g. when a
         [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler
-        resolves the calls without ending the run.
+        resolves the calls without ending the run. This event fires before any handler runs, so it doesn't
+        say the calls are actually waiting: override
+        [`handle_deferred_tool_calls_wait_start`][pydantic_ai.ui.UIEventStream.handle_deferred_tool_calls_wait_start]
+        to show the calls that are.
 
         Args:
             event: The deferred tool requests event.
@@ -1290,6 +1374,34 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
         Args:
             event: The deferred tool results event.
+        """
+        return
+        yield  # Make this an async generator
+
+    async def handle_deferred_tool_calls_wait_start(
+        self, event: DeferredToolCallsWaitStartEvent
+    ) -> AsyncIterator[EventT]:
+        """Handle a `DeferredToolCallsWaitStartEvent` (deferred tool calls are waiting inside the run for an answer).
+
+        By default no protocol events are emitted. Override this to show the waiting calls to the frontend.
+        The event carries no resume token: the handler receives it, so keep it on the server under an ID of your
+        own for the pending request (tool call IDs can repeat across runs), and have the client answer by that ID.
+
+        Args:
+            event: The wait start event.
+        """
+        return
+        yield  # Make this an async generator
+
+    async def handle_deferred_tool_calls_wait_end(self, event: DeferredToolCallsWaitEndEvent) -> AsyncIterator[EventT]:
+        """Handle a `DeferredToolCallsWaitEndEvent` (a wait that was announced has ended).
+
+        By default no protocol events are emitted. Override this to clear the calls
+        [`handle_deferred_tool_calls_wait_start`][pydantic_ai.ui.UIEventStream.handle_deferred_tool_calls_wait_start]
+        showed, by `event.name` and `event.tool_call_ids`.
+
+        Args:
+            event: The wait end event.
         """
         return
         yield  # Make this an async generator

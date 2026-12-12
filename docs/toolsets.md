@@ -610,7 +610,7 @@ _(This example is complete, it can be run "as is")_
 
 [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] also accepts `defer_loading=True` in its constructor to mark all tools for deferred loading. It applies to `Tool` instances too; only a function added with `defer_loading=False` opts out. For other toolsets, call [`.defer_loading()`][pydantic_ai.toolsets.AbstractToolset.defer_loading] — pass a list of tool names to hide only specific tools, or `None` (the default) to hide all.
 
-```python {title="deferred_loading_toolset.py" lint="skip" test="skip"}
+```python {title="deferred_loading_toolset.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 
@@ -1066,7 +1066,7 @@ If you'd like to use tools or a [toolkit](https://python.langchain.com/docs/conc
 
 You will need to install the `langchain-community` package and any others required by the tools in question.
 
-```python {test="skip" typecheck="skip - langchain-community is not installed in the test environment"}
+```python {test="skip - needs langchain-community, which the docs tests do not install" typecheck="skip - langchain-community is not installed in the test environment"}
 from langchain_community.agent_toolkits import SlackToolkit
 
 from pydantic_ai import Agent
@@ -1085,7 +1085,7 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 
 You will need to install the `pydantic-ai-ejentum` package and set your Ejentum API key in the `EJENTUM_API_KEY` environment variable (free and paid tiers at <https://ejentum.com/pricing>), or pass `api_key=` to the constructor.
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs pydantic-ai-ejentum, which the docs tests do not install" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_ejentum import EjentumToolset
 

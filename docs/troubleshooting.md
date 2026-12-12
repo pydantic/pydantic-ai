@@ -15,7 +15,7 @@ Many agent problems don't raise an error at all. The run finishes, but the agent
 ### Look at what the model saw
 
 1. **Reproduce it in one run.** Use the same prompt, `message_history`, dependencies, model and settings. A problem that only shows up in a long conversation usually needs that history.
-2. **Record the run.** With [Pydantic Logfire](logfire.md), `logfire.configure()` and `logfire.instrument_pydantic_ai()` record every run as a trace. Each model request span carries the instructions (`gen_ai.system_instructions`), the messages as sent (`gen_ai.input.messages`), the tool definitions with their descriptions and schemas (`gen_ai.tool.definitions`), the response and its token usage. Message and tool content depends on `include_content`, and prepared request parameters depend on `include_model_request_parameters`. Each tool call gets a span with its arguments and result, and the agent run span has the whole history (`pydantic_ai.all_messages`). Your coding agent can query these traces itself through the [Logfire MCP server](https://pydantic.dev/docs/logfire/guides/mcp-server/), and the [free tier](logfire.md#local-development) is enough for local debugging. The instrumentation is plain OpenTelemetry, so the same spans can go to [any OpenTelemetry backend](logfire.md#using-opentelemetry) instead.
+2. **Record the run.** With [Pydantic Logfire](logfire.md), `logfire.configure()` and `logfire.instrument_pydantic_ai()` record every run as a trace. Each model request span carries the instructions (`gen_ai.system_instructions`), the messages as sent (`gen_ai.input.messages`, only the current request with `include_message_history=False`), the tool definitions with their descriptions and schemas (`gen_ai.tool.definitions`), the response and its token usage. Message and tool content depends on `include_content`, and prepared request parameters depend on `include_model_request_parameters`. Each tool call gets a span with its arguments and result, and the agent run span has the whole history (`pydantic_ai.all_messages`). Your coding agent can query these traces itself through the [Logfire MCP server](https://pydantic.dev/docs/logfire/guides/mcp-server/), and the [free tier](logfire.md#local-development) is enough for local debugging. The instrumentation is plain OpenTelemetry, so the same spans can go to [any OpenTelemetry backend](logfire.md#using-opentelemetry) instead.
 3. **Without a backend**, read the messages: [`result.all_messages()`][pydantic_ai.agent.AgentRunResult.all_messages] after the run, or [`capture_run_messages()`][pydantic_ai.capture_run_messages] when the run raises (see [Model errors](agent.md#model-errors)). Each [`ModelRequest`][pydantic_ai.messages.ModelRequest] carries the instructions it was sent with, but not the tool definitions.
 4. **Read the run in order.** Check the instructions and tool descriptions first: are they what you meant, and do they mention the tool you expected? Then, for each response, check which tools the model called and with what arguments, what each tool returned, and whether any tool retry ([`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] with `outcome='retried'`) or [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] sent an error back to the model. Last, check [`model_name`][pydantic_ai.messages.ModelResponse.model_name] on each response, the usage, and where the run stopped.
 5. **Pin it down in a test.** Write the responses you recorded into a test function and use it with [`FunctionModel`][pydantic_ai.models.function.FunctionModel]. This checks your tools, validators and history processing without calling a model. [`Agent.override()`][pydantic_ai.agent.Agent.override] swaps the model, dependencies or toolsets for the test. See [Unit testing](testing.md). To check that a prompt or tool description change helps across many inputs, not just the one you looked at, use [Pydantic Evals](evals.md).
@@ -51,7 +51,7 @@ These conditions do not raise an exception. Each appears in a different place: a
 
 **Modern Jupyter/IPython (7.0+)**: This environment supports top-level `await` natively. You can use [`Agent.run()`][pydantic_ai.agent.Agent.run] directly in notebook cells without additional setup:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: awaits at the top level, as in a Jupyter notebook" lint="skip"}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}')
@@ -60,7 +60,7 @@ result = await agent.run('Who let the dogs out?')
 
 **Legacy environments or specific integrations**: If you encounter event loop conflicts, use [`nest-asyncio`](https://pypi.org/project/nest-asyncio/):
 
-```python {test="skip"}
+```python {test="skip - nest_asyncio.apply() patches asyncio for the whole process"}
 import nest_asyncio
 
 from pydantic_ai import Agent
@@ -143,7 +143,7 @@ To inspect the provider request and response, pass a custom `httpx2` or legacy `
 
 ### [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded]: `The next request would exceed the request_limit of 50`
 
-Every run has a default [`request_limit`][pydantic_ai.usage.UsageLimits.request_limit] of 50 model requests, which stops a model that loops on tool calls from running forever. Long agentic runs can reach it legitimately. Raise it with `usage_limits=UsageLimits(request_limit=200)` on `run()`, `run_sync()` or `run_stream()`, or pass `request_limit=None` to remove it.
+Every run has a default [`request_limit`][pydantic_ai.usage.UsageLimits.request_limit] of 50 model requests, which stops a model that loops on tool calls from running forever. Long agentic runs can reach it legitimately. Raise it with `usage_limits=UsageLimits(request_limit=200)` on `run()`, `run_sync()` or `run_stream()`, or pass `request_limit=None` to remove it. A run on the default limit warns with [`RequestLimitApproachingWarning`][pydantic_ai.exceptions.RequestLimitApproachingWarning] at its 40th request; see [Raising the request limit](agent.md#raising-the-request-limit).
 
 An agent run from inside a tool or capability with `usage=ctx.usage` counts its requests against the parent run's usage, but without `usage_limits` it applies the default limit of 50 to that shared count. Pass `usage_limits=ctx.usage_limits` along with `usage=ctx.usage`, or limits of its own. See [Usage Limits](agent.md#usage-limits) and [Agent delegation](multi-agent-applications.md#agent-delegation).
 

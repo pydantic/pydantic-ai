@@ -37,7 +37,7 @@ pip/uv-add "pydantic-ai-harness[anthropic]"
 
 Use your model provider's extra instead of `anthropic`. Set `ANTHROPIC_API_KEY`, and have Docker running.
 
-```python {title="computer_use.py" test="skip"}
+```python {title="computer_use.py" test="skip - starts a Docker desktop container"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import ComputerUse, DockerContainer
 
@@ -102,7 +102,7 @@ The model controls a real screen, and anything it clicks or types happens. Run i
 the task needs. To approve each call that does more than look at the screen, raise `ApprovalRequired` from a
 [`before_tool_execute` hook](../hooks.md):
 
-```python {title="computer_use_ask_before_acting.py" test="skip" lint="skip"}
+```python {title="computer_use_ask_before_acting.py" lint="skip"}
 from pydantic_ai import ApprovalRequired
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.computer_use import COMPUTER_KIND
@@ -193,6 +193,14 @@ For the `zoom` and `cursor_position` actions, also implement
 - When one `computer` call in a model response fails, the response's later `computer` calls don't run, and the model
   is told so.
 - A drag must finish within one run, approvals included: when a run ends, held mouse buttons are released.
+
+## Telemetry
+
+`ComputerUse` emits no spans of its own. Core's tool-call spans record each `computer` call.
+
+- **Events.** `ActionsPerformedEvent` and `DisplayRestartedEvent`, in the `computer_use` namespace, as listed under [Events](#events). They are sent from workflow code, so a retried durable step doesn't send them twice.
+- **Display setup.** The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes. It happens while the tool is prepared, outside any tool call, and is not traced.
+- **Logging.** If releasing a pressed mouse button at the end of a run fails, a warning is logged through `logging`.
 
 ## API reference
 

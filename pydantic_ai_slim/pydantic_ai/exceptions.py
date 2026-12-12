@@ -74,6 +74,7 @@ __all__ = (
     'MessageHistoryMutatedWarning',
     'UnsupportedSettingWarning',
     'DeprecatedModelWarning',
+    'RequestLimitApproachingWarning',
     'PartialRubricWarning',
     'EnumDocstringsUnavailableWarning',
     'CostCalculationFailedWarning',
@@ -958,10 +959,13 @@ class ModelSchemaTooComplexError(ModelRequestRejectedError):
     """
 
 
-ModelFeature: TypeAlias = Literal['tool_output', 'native_output', 'text_output', 'image_output', 'tool_choice']
+ModelFeature: TypeAlias = Literal[
+    'function_tools', 'tool_output', 'native_output', 'text_output', 'image_output', 'tool_choice'
+]
 """A feature a request can ask of a model, which the model may not support; see
 [`ModelFeatureUnsupportedError.feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature].
 
+- `'function_tools'`: [function tools](../tools.md).
 - `'tool_output'`: [Tool Output](../output.md#tool-output).
 - `'native_output'`: [Native Output](../output.md#native-output), which needs JSON schema output.
 - `'text_output'`: plain text output.
@@ -1618,13 +1622,39 @@ class DeprecatedModelWarning(UserWarning):
     """
 
 
+class RequestLimitApproachingWarning(UserWarning):
+    """Warning emitted once per run that is about to make its 40th model request under the default usage limits.
+
+    A run that is given no `usage_limits` gets the default [`UsageLimits`][pydantic_ai.usage.UsageLimits], whose
+    [`request_limit`][pydantic_ai.usage.UsageLimits.request_limit] of 50 raises
+    [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] instead of making a 51st request. This warns,
+    once, when the run reaches 80% of that limit, so the limit is no surprise to a long agentic run. It's never
+    emitted for a run that is passed `usage_limits`, whatever its `request_limit`, or for a run below 40 requests.
+
+    For a long agentic run, pass a higher limit, e.g. `usage_limits=UsageLimits(request_limit=200)`. To silence the
+    warning and keep the default limit, use a warnings filter:
+
+    ```python
+    import warnings
+
+    from pydantic_ai import RequestLimitApproachingWarning
+
+    warnings.filterwarnings('ignore', category=RequestLimitApproachingWarning)
+    ```
+    """
+
+
 class PartialRubricWarning(UserWarning):
     """Warning emitted when a [decision model](../models/decision.md) asks a field that was likely meant as a rubric as a pick-one.
 
     A field whose options are the whole numbers from 0 upwards is scored as a rubric only when every level is
-    described. When some levels are described and others are not, such as an `IntEnum` mixing in
+    described, and only as a deprecated inference: spell a rubric with [`Rubric()`][pydantic_ai.output.Rubric] or
+    [`UseAsRubric`][pydantic_ai.UseAsRubric] instead, which refuse a level left undescribed rather than warn. When
+    some levels are described and others are not, such as an `IntEnum` mixing in
     [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] with a docstring missing under one member, the
-    field is asked as a pick-one instead, and this warning names it. Describe every level to have it scored.
+    field is asked as a pick-one instead, and this warning names it. To have it scored, replace
+    `UseEnumMemberDocstrings` with [`UseAsRubric`][pydantic_ai.UseAsRubric], or use
+    [`Rubric()`][pydantic_ai.output.Rubric].
 
     If the pick-one is what you want, silence it with a warnings filter:
 

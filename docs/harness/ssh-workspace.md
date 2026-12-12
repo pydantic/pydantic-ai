@@ -45,7 +45,7 @@ The capability runs the `ssh` client already on your machine, so it needs no ext
 
 ## Quick start
 
-```python {test="skip"}
+```python {test="skip - connects to an SSH host"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import Coder, SSHWorkspace
 
