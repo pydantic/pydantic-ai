@@ -9,7 +9,7 @@ driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 | `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `refuseless/deepseek-v4.1-flash-fast` and its [OpenCode Go fallback](#opencode-falls-back-from-refuseless-to-opencode-go). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
 | `douwebot:review-agent-config` | `bots.yml` | one explicit review request for one PR head; the labeling sender must be a `User` with current `write` or `admin` permission. The label is not standing approval. |
 
-`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
+`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them, unless a maintainer dismissed that review and it left no inline findings; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
 
 `.github/scripts/douwebot_opencode_result.py` unwraps a Markdown code fence that ends the OpenCode answer.
 It then validates the JSON object that ends the answer, so prose before the object passes, even prose that holds a `{`.
@@ -282,15 +282,25 @@ queue counts as judged only when its group commit is in `main`, read fresh: it r
 whose gate judged it. Otherwise the gate fails. A run for a group commit that `main` already holds and the queue no
 longer lists reports success on all three `Gate:` statuses with the description "Already in `main`; merge-group
 evaluation skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from
-the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch. The
-other two `Gate:` statuses report success on the group commit, because their requirements are enforced before
-admission.
+the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch.
+
+The other two `Gate:` statuses are judged live too, for each carried pull request that is still open, because a status
+from admission can be stale by the time the pull request enters the queue: a wake-up cancelled by a newer event never
+re-evaluates it. As at admission, the run reads each pull request's reviews, review comments and resolved threads, and
+re-reads them with the pull request after evaluating, retrying up to three times and failing every gate when they keep
+changing. It applies the admission rules to the pull request's current head: the size label checks and the clean
+douwebot approval below, and the finding dispositions. A lookup that fails fails the status. `Gate: review findings
+dispositioned` is not a required check, so its merge-group status only reports. A carried pull request that merged or
+closed adds nothing to these two statuses.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
 `Optional:` prefix: it stops blocking once its review thread is resolved. Blocking findings, unresolved optional ones
 and review-body findings still block, resolved or not. A clean retry may
-supersede an empty incomplete review, but cannot erase earlier findings. PR Bots uses a read-only
+supersede an empty incomplete review, but cannot erase earlier findings. A maintainer can set aside a review's
+body findings by dismissing that review. Dismissal doesn't set aside its inline findings: they still block, and a
+dismissed approval's `Optional:` findings no longer stop blocking when resolved, because the review is no longer an
+approval. The head still needs a clean approval of its own. PR Bots uses a read-only
 reviewer and a trusted publisher that binds the result to its run and head. The gate verifies that
 receipt, so `CI Review` cannot stand in for douwebot even though both can use the same bot account.
 Maintainer-authorized protected-configuration reviews satisfy the same rule.
@@ -335,7 +345,10 @@ groups, whatever its conclusion, reports the merge group's statuses on that run'
 
 The `Gate: …` commit statuses carry the review verdict. The publisher job succeeds after publishing
 those statuses, including a failing verdict for an unmet requirement. The job fails on publisher errors.
-Publication is serialized per PR or merge group and marks the `Gate:` statuses pending before setup. API errors or
+Publication is serialized per PR or merge group and marks the `Gate:` statuses pending before setup. A status POST
+retries twice on a transient failure (an empty reply, a 5xx, a dropped connection or a timeout), and a final
+step that runs on failure or cancellation sets any gate this run left pending to `error`, so a failed run never
+leaves a gate pending. API errors or
 incomplete data fail closed. After the requirements are met, a new evaluation replaces the previous
 failure through GitHub's latest-per-context commit statuses. Rerun an existing current-head,
 default-branch `PR Review Gates` run to recover from an API failure or delayed observer; do not add
@@ -494,9 +507,8 @@ the message sets. When the execution file is missing or unreadable, the error sa
 
 douwebot's OpenCode fallback and `Category Classify`'s OpenCode fallback start every
 OpenCode run on `refuseless/deepseek-v4.1-flash-fast` with `REFUSELESS_API_KEY`.
-`PR Review Checks`, `Community Demand`, and `Feature Digest` start on the same model unless
-[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain. OpenCode
-threat detection holds no Refuseless key, so its default chain is `opencode-go/deepseek-v4.1-flash` alone.
+`PR Review Checks`, `Community Demand`, `Feature Digest`, and OpenCode threat detection start on the same model unless
+[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain.
 Every one of them requires `OPENCODE_API_KEY`, a Console key for the Go workspace.
 `run_with_fallback` in `.github/scripts/douwebot_opencode_run.py` hands a refused run down this chain:
 
@@ -687,8 +699,7 @@ the `PR Review Checks` cases included:
   `provider.rate-limit`, its 429 codes, before the run's first step, and after `provider.transport`,
   `provider.internal` or `provider.auth` there, so an outage or a rejected key does not fail the run. It restarts it after a `provider.rate-limit` once
   it took steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
-  mid-run included. Its string error codes do not print in the job log. Threat detection does not pass
-  `REFUSELESS_API_KEY`, so it leaves a Refuseless link out, and its default chain is OpenCode Go alone. A Refuseless run sends Refuseless the same content a Go run
+  mid-run included. Its string error codes do not print in the job log. A Refuseless run sends Refuseless the same content a Go run
   sends Go, and Refuseless's [docs](https://docs.refuseless.com) say nothing about data retention or training.
 - A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
   entry's `secret` names. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
@@ -906,7 +917,7 @@ The agent job runs every setup step before a step that checks out a PR:
 
 gh-aw runs threat detection only on its Copilot, Claude and Codex engines.
 `shared/engine-refuseless.md` sets `safe-outputs.threat-detection.engine: false` and runs our own detector as detection post-steps.
-`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain, of which it has only the key for `opencode-go/deepseek-v4.1-flash`).
+`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain).
 The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`.
 
 - Keep the detector step's id `detection_agentic_execution`. gh-aw's conclusion step reads that step's outcome.
