@@ -735,12 +735,11 @@ class Instrumentation(AbstractCapability[Any]):
     def _tool_span_attributes(
         self, ctx: RunContext[Any], call: ToolCallPart, *, arguments: str | None, declare_arguments: bool
     ) -> dict[str, Any]:
-        """Build the span attributes shared by `wrap_tool_execute` and `wrap_output_process`.
+        """Build the span attributes shared by `wrap_tool_execute` and `on_tool_validate_error`.
 
         Both spans use `gen_ai.operation.name='execute_tool'` and the same `gen_ai.tool.*`
-        attributes — they only differ in how the result is serialized and which exceptions
-        are special-cased, which stays in the call-site `try/except`. `declare_arguments` says whether the span
-        will carry the arguments, at start or when it ends, so its schema declares them only then.
+        attributes. `arguments` is the JSON the span records, if any, and `declare_arguments` says whether the
+        span will carry the arguments, at start or when it ends, so its schema declares them only then.
         """
         names = self._instrumentation_names
         include_content = self.settings.include_content
