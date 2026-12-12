@@ -4393,6 +4393,54 @@ def test_skip_tool_execution_records_replacement_result_without_error(
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('in_place', [False, True])
+@pytest.mark.parametrize('include_content', [True, False])
+def test_tool_span_records_the_arguments_a_before_tool_execute_hook_left_for_the_tool(
+    capfire: CaptureLogfire, include_content: bool, in_place: bool
+) -> None:
+    """The span's arguments are the ones the tool ran with, so a redaction by the hook holds (#17254)."""
+
+    class RedactSecret(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            if in_place:
+                args['url'] = 'https://example.com/[redacted]'
+                return args
+            return {**args, 'url': 'https://example.com/[redacted]'}
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[ToolCallPart('fetch', {'url': 'https://example.com/ghp_SECRET'}, tool_call_id='call-1')]
+        )
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(version=5, include_content=include_content)),
+            RedactSecret(),
+        ],
+    )
+    ran_with: list[str] = []
+
+    @agent.tool_plain
+    def fetch(url: str) -> str:
+        ran_with.append(url)
+        return 'ok'
+
+    agent.run_sync('Hello')
+
+    assert ran_with == ['https://example.com/[redacted]']
+    attributes = _get_tool_span(capfire)['attributes']
+    if include_content:
+        assert attributes['gen_ai.tool.call.arguments'] == {'url': 'https://example.com/[redacted]'}
+    else:
+        assert 'gen_ai.tool.call.arguments' not in attributes
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_deferral_call_deferred_v2(capfire: CaptureLogfire) -> None:
     """Test that CallDeferred on v2 marks span as ERROR with deferral attributes."""
     agent = Agent(
