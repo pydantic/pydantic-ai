@@ -33,7 +33,7 @@ from pydantic_ai_harness.playwright import (
     RequestKind,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.harness._socks_client import dial_public_on_loopback
+from tests.harness._socks_client import PUBLIC_ADDRESS, dial_public_on_loopback
 
 _installed: dict[str, bool] = {}
 
@@ -146,9 +146,12 @@ async def _browser(
     # Under the default policy Chromium sends `.test` names to the launch proxy, which skips that rule and dials what
     # the `no_real_dns` stub answers. The proxy's policy check keeps the stub's public address, and only the dial
     # goes to loopback, as the rule does for the other policies.
-    dial_public_on_loopback(monkeypatch)
+    dialed = dial_public_on_loopback(monkeypatch)
     async with PlaywrightBrowserSession(policy=policy, chromium_sandbox=False) as session:
         yield PlaywrightBrowserToolset[None](session=session)
+    # Chromium took the launch proxy: only the address block launches one, and only the stub's address is dialed.
+    if policy.block_private_addresses:
+        assert dialed and set(dialed) == {PUBLIC_ADDRESS}
 
 
 def _urls(server: _Server, status: int) -> tuple[str, str]:
