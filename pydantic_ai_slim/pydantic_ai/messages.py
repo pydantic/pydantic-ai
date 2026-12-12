@@ -10033,7 +10033,8 @@ class CapabilityEvent:
     """A typed event emitted by a capability into the agent's event stream.
 
     Capability authors define dataclass subclasses with a namespace shared by their event family.
-    The emitting capability's run id is stamped by [`RunContext.emit`][pydantic_ai.tools.RunContext.emit].
+    When unset, [`RunContext.emit`][pydantic_ai.tools.RunContext.emit] stamps `capability_id` with the emitting
+    capability's run id; it records attribution, not a verified emitter.
 
     Events dispatch at their stream position by default. Decision events can instead pass
     `dispatch='immediate'` as a class argument so listeners run before
@@ -10065,10 +10066,12 @@ class CapabilityEvent:
     """The namespaced event kind, injected as the default on registered subclasses."""
 
     capability_id: str | None = None
-    """The run id of the capability that emitted this event.
+    """The run id of the capability this event is attributed to.
 
     Stamped at emission when unset; a pre-set value is preserved, so a capability re-emitting an
-    event on behalf of another instance can keep the original attribution.
+    event on behalf of another instance can keep the original attribution. That also means any
+    capability can name another one here: it says who the event is on behalf of, not who emitted it, so
+    don't use it to decide what an event is allowed to do.
     """
 
     tool_call_id: str | None = None
