@@ -44,9 +44,9 @@ pip/uv-add "pydantic-ai-harness[prompt-injection-defender]"
 ```
 
 The capability requires Python 3.11 or newer. The base extra provides pattern
-detection over recognized text fields, bare string results, and `ToolReturn`
-content. To classify text under other fields, install the ML extra and enable
-`semantic_detection`:
+detection over recognized text fields, bare string results, the strings in a
+list result, and `ToolReturn` content. To classify text under other fields,
+install the ML extra and enable `semantic_detection`:
 
 ```bash
 pip/uv-add "pydantic-ai-harness[prompt-injection-defender-ml]"
@@ -151,10 +151,11 @@ The tool result text is not recorded. Clean results emit no span.
 - For `ToolReturn`, both `return_value` and model-visible `content` are classified.
   `ToolReturn.metadata` and metadata on additional content items are not. A
   rejected result drops the original value, content, and metadata.
-- The default pattern detector checks common text fields. Bare string results and
-  strings in `ToolReturn.content` are treated as content fields. Other strings not
-  under recognized text fields require `semantic_detection=True`. Strings used as
-  mapping keys are not classified, even with `semantic_detection=True`.
+- The default pattern detector checks common text fields. Bare string results, the
+  strings in a list result, and strings in `ToolReturn.content` are treated as
+  content fields. Other strings not under recognized text fields require
+  `semantic_detection=True`. Strings used as mapping keys are not classified, even
+  with `semantic_detection=True`.
 - Referenced media is not fetched or decoded, so instructions inside images,
   audio, video, or documents are not inspected.
 
