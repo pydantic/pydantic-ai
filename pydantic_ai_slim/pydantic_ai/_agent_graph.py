@@ -398,36 +398,24 @@ def _wrapper_stopped_handler(stream_error: BaseException | None, stream_done: an
     return stream_error is None and not stream_done.is_set()
 
 
-def _signal_done_unless_cancelling_first(
-    stream_done: anyio.Event,
-    stream_error: BaseException | None,
-    handler_task: asyncio.Task[Any] | None,
-    wrap_task: asyncio.Task[Any],
-) -> bool:
-    """Signal the handler that the consumer is done with the stream, unless its request is to be cancelled first.
-
-    A `wrap_model_request` that runs the handler in a task of its own passes the graph's cancel on to it. If the
-    handler had already resumed from `stream_done`, that cancel would land while it closes the model stream and cut
-    the close short. So when the consumer stopped the stream and the handler isn't in `wrap_task`, the request is
-    cancelled first and `stream_done` is set after. Returns whether it was left unset.
-    """
-    cancel_first = stream_error is not None and handler_task is not wrap_task and not wrap_task.done()
-    if not cancel_first:
-        stream_done.set()
-    return cancel_first
-
-
 async def _cancel_stopped_request(
-    wrap_task: asyncio.Task[Any], cancel_first: bool, handler_left_wait: anyio.Event, stream_done: anyio.Event
+    wrap_task: asyncio.Task[Any],
+    handler_task: asyncio.Task[Any] | None,
+    handler_left_wait: anyio.Event,
+    stream_done: anyio.Event,
 ) -> None:
-    """Cancel the request of a stream its consumer stopped, and wait for it to end.
+    """Cancel the request of a stream its consumer stopped, signal the handler the stream is done, and wait for the end.
 
-    With `cancel_first`, the cancel gets up to `_CANCEL_DELIVERY_PASSES` passes of the event loop to reach the handler
-    where it waits on `stream_done`. The wait is bounded, so a handler whose wrapper doesn't pass the cancel on, such as
-    one that shields it, is released as it is when the stream is done, rather than never. The drain doesn't cancel
-    again, since a second cancel would cut the cleanup the first one started.
+    A `wrap_model_request` that runs the handler in a task of its own passes the graph's cancel on to it. If the handler
+    had already resumed from `stream_done`, that cancel would land while it closes the model stream and cut the close
+    short. So when the handler isn't in `wrap_task`, the cancel gets up to `_CANCEL_DELIVERY_PASSES` passes of the event
+    loop to reach the handler where it waits on `stream_done`, and `stream_done` is set after. The wait is bounded, so a
+    handler whose wrapper doesn't pass the cancel on, such as one that shields it, is released as it is when the stream
+    is done, rather than never. The drain doesn't cancel again, since a second cancel would cut the cleanup the first
+    one started.
     """
-    if not cancel_first:
+    if handler_task is wrap_task or wrap_task.done():
+        stream_done.set()
         await cancel_and_drain(wrap_task)
         return
     wrap_task.cancel()
@@ -3925,13 +3913,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             if isinstance(raw_stream, _ContinuationStreamedResponse):
                 # Close a primed segment the consumer never iterated here, in the task that opened it.
                 await raw_stream.release_primed_segment()
-            cancel_first = _signal_done_unless_cancelling_first(stream_done, stream_error, handler_task, wrap.task)
-
             try:
                 if stream_error is not None:
                     # Graph teardown may already be under cancellation. Drain the wrapper task so its model
                     # stream cleanup finishes before the event iterator is closed below.
-                    await _cancel_stopped_request(wrap.task, cancel_first, handler_left_wait, stream_done)
+                    await _cancel_stopped_request(wrap.task, handler_task, handler_left_wait, stream_done)
                     # Capture the partial response so `capture_run_messages` and `all_messages()`
                     # include what was streamed before the interruption.
                     # We append directly rather than via `_append_response` to skip the usage-limit
@@ -3954,6 +3940,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                             record_billed_usage=not _handler_usage_recorded,
                         )
                 else:
+                    stream_done.set()
                     try:
                         try:
                             model_response = await wrap.result()

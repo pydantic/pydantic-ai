@@ -6,8 +6,7 @@ import asyncio
 import dataclasses
 import functools
 import inspect
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Any, ForwardRef, Literal, Optional
 
@@ -39,13 +38,11 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.run import AgentRunResultEvent
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import (
@@ -77,7 +74,7 @@ from pydantic_ai_harness.sub_agents import (
 from pydantic_ai_harness.system_reminders import Reminder, SystemReminders
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
-from tests.harness.conftest import IsDatetime
+from tests.harness.conftest import IsDatetime, StreamCountingModel
 
 TASK_REPORT_ORIGIN = 'pydantic-ai-harness.subagents.report.v1'
 TASK_QUESTION_ORIGIN = 'pydantic-ai-harness.subagents.question.v1'
@@ -1424,27 +1421,6 @@ class TestInputGuardrailParallelStreamTeardown:
         guard_case: Literal['slow allow', 'fast allow with DetectLoops'],
         interrupt: Literal['cancelled run', 'failing event handler'],
     ):
-        open_streams = 0
-
-        class TrackedModel(WrapperModel):
-            @asynccontextmanager
-            async def request_stream(
-                self,
-                messages: list[ModelMessage],
-                model_settings: ModelSettings | None,
-                model_request_parameters: ModelRequestParameters,
-                run_context: RunContext[object] | None = None,
-            ) -> AsyncGenerator[StreamedResponse]:
-                nonlocal open_streams
-                async with super().request_stream(
-                    messages, model_settings, model_request_parameters, run_context
-                ) as stream:
-                    open_streams += 1
-                    try:
-                        yield stream
-                    finally:
-                        open_streams -= 1
-
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             yield 'partial'
 
@@ -1465,7 +1441,8 @@ class TestInputGuardrailParallelStreamTeardown:
                 raise RuntimeError('consumer failed')
             await asyncio.Event().wait()
 
-        agent = Agent(TrackedModel(FunctionModel(stream_function=stream)), capabilities=capabilities)
+        model = StreamCountingModel(FunctionModel(stream_function=stream))
+        agent = Agent(model, capabilities=capabilities)
         with no_leaked_tasks():
             run = asyncio.create_task(agent.run('hi', event_stream_handler=handle_events))
             await asyncio.wait_for(streaming.wait(), timeout=READINESS_WAIT_TIMEOUT)
@@ -1474,7 +1451,7 @@ class TestInputGuardrailParallelStreamTeardown:
             with pytest.raises(asyncio.CancelledError if interrupt == 'cancelled run' else RuntimeError):
                 await run
 
-        assert open_streams == 0
+        assert model.open_streams == 0
 
 
 class TestInputGuardrailTracing:

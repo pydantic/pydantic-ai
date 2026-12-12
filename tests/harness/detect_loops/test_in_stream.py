@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import json
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, SupportsIndex
 
@@ -31,7 +31,6 @@ from pydantic_ai.messages import (
     ThinkingPart,
     ToolCallPart,
 )
-from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import (
     AgentInfo,
     DeltaThinkingCalls,
@@ -41,8 +40,6 @@ from pydantic_ai.models.function import (
     FunctionModel,
 )
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.models.wrapper import WrapperModel
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import DetectLoops, GuardrailResult, InputGuardrail
 from pydantic_ai_harness.detect_loops import (
@@ -58,7 +55,7 @@ from pydantic_ai_harness.detect_loops import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
-from tests.harness.conftest import agent_run_names
+from tests.harness.conftest import StreamCountingModel, agent_run_names
 
 Chunk = str | DeltaToolCalls | DeltaThinkingCalls
 
@@ -580,28 +577,6 @@ class TestDetectLoops:
     async def test_the_model_stream_is_closed_when_the_run_stops_mid_stream(
         self, interrupt: Literal['handler raises', 'run cancelled'], in_response_checks: bool
     ):
-        open_streams = 0
-
-        @dataclass
-        class TrackedModel(WrapperModel):
-            @contextlib.asynccontextmanager
-            async def request_stream(
-                self,
-                messages: list[ModelMessage],
-                model_settings: ModelSettings | None,
-                model_request_parameters: ModelRequestParameters,
-                run_context: RunContext[object] | None = None,
-            ) -> AsyncGenerator[StreamedResponse]:
-                nonlocal open_streams
-                async with super().request_stream(
-                    messages, model_settings, model_request_parameters, run_context
-                ) as stream:
-                    open_streams += 1
-                    try:
-                        yield stream
-                    finally:
-                        open_streams -= 1
-
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             yield 'hello'
 
@@ -610,7 +585,8 @@ class TestDetectLoops:
             if in_response_checks
             else DetectLoops[object](stream_detector=None, repeated_parallel_call_threshold=None)
         )
-        agent = Agent(TrackedModel(FunctionModel(stream_function=stream)), capabilities=[detector])
+        model = StreamCountingModel(FunctionModel(stream_function=stream))
+        agent = Agent(model, capabilities=[detector])
         entered = asyncio.Event()
 
         async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
@@ -628,7 +604,7 @@ class TestDetectLoops:
             with pytest.raises(RuntimeError if interrupt == 'handler raises' else asyncio.CancelledError):
                 await run
 
-        assert open_streams == 0
+        assert model.open_streams == 0
 
     async def test_a_part_is_checked_when_it_ends(self):
         loops: list[DetectedLoop] = []
