@@ -107,8 +107,9 @@ from pydantic_ai.models.function import (
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RequestUsage, UsageLimits
 
 from .._inline_snapshot import snapshot
 from ..conftest import IsDatetime, sse_data, try_import
@@ -1930,4 +1931,78 @@ async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_drive
                 ),
             ]
         )
+    )
+
+
+async def test_vercel_usage_of_a_message_continued_after_an_approval_keeps_each_run(js_driver: JSDriver) -> None:
+    """With `include_usage`, an assistant message a tool approval continued holds an entry for each run that wrote it.
+
+    The run that answers the approval continues the message the approval is on, and the AI SDK merges that run's
+    message metadata into the message's. `run_usage` keys each run's entry apart, so the merge keeps the first run's
+    entry beside the second's instead of replacing it, and the message's entries add up to both runs.
+    """
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        answered = {
+            part.tool_name for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+        }
+        if 'lookup' not in answered:
+            yield {0: DeltaToolCall(name='lookup', json_args='{}', tool_call_id='lookup-1')}
+        elif 'send_email' not in answered:
+            yield {0: DeltaToolCall(name='send_email', json_args='{}', tool_call_id='email-1')}
+        else:
+            yield 'Sent.'
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests]
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'Sunny'
+
+    @agent.tool_plain(requires_approval=True)
+    def send_email() -> str:
+        return 'Email sent'
+
+    usages = iter(
+        [
+            RequestUsage(input_tokens=10, output_tokens=2),
+            RequestUsage(input_tokens=15, output_tokens=3),
+            RequestUsage(input_tokens=30, output_tokens=4),
+        ]
+    )
+
+    def set_usage(result: AgentRunResult[Any]) -> None:
+        # Runs before the stream sends the run's message metadata, which then reports these instead of estimates.
+        for message in result.new_messages():
+            if isinstance(message, ModelResponse):
+                message.usage = next(usages)
+
+    async def turn(request: dict[str, Any]) -> dict[str, Any]:
+        run_input = VercelAIAdapter.build_run_input(json.dumps(request).encode())
+        adapter = VercelAIAdapter(agent, run_input, sdk_version=6, include_usage=True)
+        encoded = [chunk async for chunk in adapter.encode_stream(adapter.run_stream(on_complete=set_usage))]
+        held = js_driver.request('vercel.receive', session='usage-after-approval', chunks=sse_data(encoded))
+        assert held.get('error') is None, held['error']
+        return held
+
+    held = await turn(
+        js_driver.request('vercel.submit', session='usage-after-approval', message={'text': 'Email the forecast'})
+    )
+    [first_run] = held['messages'][-1]['metadata']['pydantic_ai']['run_usage']
+
+    held = await turn(
+        js_driver.request(
+            'vercel.approve', session='usage-after-approval', approvals=[{'id': 'email-1', 'approved': True}]
+        )
+    )
+
+    assert [message['role'] for message in held['messages']] == ['user', 'assistant']
+    run_usage = held['messages'][-1]['metadata']['pydantic_ai']['run_usage']
+    assert run_usage.pop(first_run) == snapshot(
+        {'input_tokens': 25, 'output_tokens': 5, 'total_tokens': 30, 'requests': 2}
+    )
+    assert list(run_usage.values()) == snapshot(
+        [{'input_tokens': 30, 'output_tokens': 4, 'total_tokens': 34, 'requests': 1}]
     )

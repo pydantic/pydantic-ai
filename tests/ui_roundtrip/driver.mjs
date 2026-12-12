@@ -8,6 +8,8 @@
 //   Passing `messages` first replaces the client's state, the way an app hydrates it from storage.
 // - `<protocol>.regenerate` does the same for the client's retry of its last response, instead of a new message,
 //   and takes `messages` the same way, for a retry from a client hydrated after a reload.
+// - `vercel.approve` answers the tool approvals in `approvals` (`{id, approved}`), as a user's clicks do, and
+//   returns the request that continues the assistant message they are on.
 // - `<protocol>.receive` feeds the server's stream to the pending request and returns the client's messages, and
 //   `data`: what it handed the app besides them, the transient data parts or custom events. For Vercel AI it also
 //   returns `toolCalls`, the ids of the tool calls the client handed `onToolCall` to run on the frontend.
@@ -114,6 +116,16 @@ class VercelSession {
     return await this.start(() => this.chat.regenerate());
   }
 
+  // `sendMessage()` with no message is how an app sends the approvals on without a `sendAutomaticallyWhen`.
+  async approve({ approvals }) {
+    return await this.start(async () => {
+      for (const { id, approved } of approvals) {
+        await this.chat.addToolApprovalResponse({ id, approved });
+      }
+      await this.chat.sendMessage();
+    });
+  }
+
   async start(send) {
     this.turn = { sent: deferred(), data: [], toolCalls: [] };
     // `AbstractChat` keeps a failed request's error rather than rejecting.
@@ -198,9 +210,14 @@ function session(protocol, id) {
   return sessions.get(key);
 }
 
+const ACTIONS = {
+  vercel: ['submit', 'regenerate', 'approve', 'receive'],
+  agui: ['submit', 'regenerate', 'receive'],
+};
+
 async function handle({ op, session: id, ...request }) {
   const [protocol, action] = op.split('.');
-  if (!['vercel', 'agui'].includes(protocol) || !['submit', 'regenerate', 'receive'].includes(action)) {
+  if (!ACTIONS[protocol]?.includes(action)) {
     throw new Error(`unknown op ${op}`);
   }
   return await session(protocol, id)[action](request);
