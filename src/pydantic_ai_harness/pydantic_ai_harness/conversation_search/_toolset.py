@@ -60,23 +60,31 @@ from pydantic_ai_harness.conversation_search._source import (
 _DESCRIPTION_INTRO = """\
 Search persisted conversation history: earlier turns of this conversation \
 (including messages that context compaction dropped from the live context) and \
-past runs reachable under the configured scope.
+past runs and saved conversations reachable under the configured scope.
 
 When the conversation is compacted, older messages are replaced by a summary in \
 the active context, but the persisted step history keeps the originals. Use this \
 tool to find specific details the live context no longer carries.
 
+Past runs can hold what was asked of the agent, its tool calls and their results, \
+its final answers, and any feedback it received.
+
 """
 
-_DESCRIPTION_WHEN = """\
+_IN_CONTEXT_BULLET = '- The information is still in the current conversation context\n'
+
+_DESCRIPTION_WHEN = (
+    """\
 When to use:
 - You need to recall exact details from earlier in the conversation
 - The conversation summary or a compaction receipt lacks a detail you need
 - You need specific code, file paths, or decisions from a past run
 
 When NOT to use:
-- The information is still in the current conversation context
-- You need external or real-time information (use web tools instead)"""
+"""
+    + _IN_CONTEXT_BULLET
+    + '- You need external or real-time information (use web tools instead)'
+)
 
 SEARCH_HISTORY_DESCRIPTION = (
     _DESCRIPTION_INTRO
@@ -115,6 +123,15 @@ is already isolated to one principal; otherwise, a run can retrieve verbatim exc
 from other conversations in the store.
 """
 
+SearchWhen = Literal['when_needed', 'always']
+"""How readily the model is told to search earlier turns and past runs.
+
+`when_needed` tells it to search when the task depends on earlier work, and, even when the task looks fully
+specified, to check first if it names someone or something there's history with. `always` tells it to search
+before acting, which costs more per task, and the tool description then drops its "information is still in
+the current conversation context" reason not to search.
+"""
+
 SCOPE_DEFAULT_CHANGE_IMPACT = (
     "Searches are now limited to the calling run's conversation instead of every run in the store, "
     'so a caller relying on the old default stops seeing other conversations without an error. '
@@ -143,6 +160,12 @@ def check_scope(scope: SearchScope) -> None:
     """Reject an unknown `scope`: only `conversation` filters, so any other value would search every run."""
     if scope not in get_args(SearchScope):
         raise ValueError(f"`scope` must be 'all' or 'conversation', got {scope!r}.")
+
+
+def check_search_when(search_when: SearchWhen) -> None:
+    """Reject an unknown `search_when`: any other value would silently get the `when_needed` text."""
+    if search_when not in get_args(SearchWhen):
+        raise ValueError(f"`search_when` must be 'when_needed' or 'always', got {search_when!r}.")
 
 
 def _echo_query(query: str) -> str:
@@ -378,6 +401,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         bm25_b: float = DEFAULT_BM25_B,
         scope: SearchScope | None = None,
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
+        search_when: SearchWhen = 'when_needed',
     ) -> None:
         # `None` means the caller did not choose. It resolves to `conversation` and warns once
         # here, for the same reason `ConversationSearch` does: this default was `all`, and the
@@ -395,6 +419,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             scope = 'conversation'
         super().__init__(id=tool_id)
         check_scope(scope)
+        check_search_when(search_when)
         if max_matches < 0:
             raise ValueError(f'max_matches must be non-negative, got {max_matches!r}.')
         if context_lines < 0:
@@ -423,6 +448,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         self._params = Bm25Params(k1=bm25_k1, b=bm25_b)
         self._scope: SearchScope = scope
         description = _SEARCHABLE_DESCRIPTION if searchable else SEARCH_HISTORY_DESCRIPTION
+        if search_when == 'always':
+            description = description.replace(_IN_CONTEXT_BULLET, '')
         if scope == 'conversation':
             description += _CONVERSATION_SCOPE_NOTE
         self.add_function(
