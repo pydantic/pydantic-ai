@@ -32,7 +32,7 @@ from pydantic_ai.capabilities import (
     NativeTool,
     durable_operation,
 )
-from pydantic_ai.capabilities._dynamic import PerStepDynamicCapability
+from pydantic_ai.capabilities._dynamic import PerStepDynamicCapability, pinned_per_step_capabilities
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -1288,6 +1288,37 @@ async def test_per_step_factory_that_raised_is_called_again_on_the_same_step() -
         await capability.for_run_step(step_two)
     await capability.for_run_step(step_two)
     assert calls == [1, 2, 2]
+
+
+async def test_per_step_capability_reports_the_hooks_of_the_step_it_pins() -> None:
+    """Whether a call's arguments can change follows the capabilities the call is pinned to, not the current step's.
+
+    Not a VCR test: no request is made, and it pins the predicate `Instrumentation` reads before a call runs.
+    """
+
+    @dataclass
+    class ChangesArgs(AbstractCapability[object]):
+        async def before_tool_execute(
+            self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return args  # pragma: no cover
+
+    returned: list[AbstractCapability[object] | None] = [None]
+
+    def factory(ctx: RunContext[object]) -> AbstractCapability[object] | None:
+        return returned[0]
+
+    agent = Agent(TestModel(), capabilities=[DynamicCapability(factory, per_run_step=True)])
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), agent=agent, run_id='run', run_step=1)
+    capability = await DynamicCapability(factory, per_run_step=True).for_run(ctx)
+    assert isinstance(capability, PerStepDynamicCapability)
+    assert not capability._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+
+    with pinned_per_step_capabilities([capability]):
+        returned[0] = ChangesArgs(id='changes', description='Changes arguments.', defer_loading=True)
+        await capability.for_run_step(replace(ctx, run_step=2))
+        assert not capability._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+    assert capability._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.moves_cache_prefix(reason='capabilities that leave mid-run take their hidden tools out of the request')
