@@ -17,9 +17,12 @@ from ..._utils import is_str_dict as _is_str_dict
 from ...messages import STANDING_PROMPT_PLANTED_KEY, CompactionPart, FinishReason, ModelResponseState
 
 RESPONSES_FINISH_REASON_MAP: dict[
-    Literal['max_output_tokens', 'max_messages', 'content_filter', 'steered'] | ResponseStatus, FinishReason
+    Literal['max_output_tokens', 'max_messages', 'content_filter', 'steered', 'reasoning_deadline_exceeded']
+    | ResponseStatus,
+    FinishReason,
 ] = {
     'max_output_tokens': 'length',
+    'reasoning_deadline_exceeded': 'length',
     'content_filter': 'content_filter',
     'completed': 'stop',
     'cancelled': 'error',
@@ -59,7 +62,7 @@ def response_refusal(response: responses.Response) -> str | None:
     refusals = [
         content.refusal
         for item in response.output
-        if isinstance(item, responses.ResponseOutputMessage)
+        if isinstance(item, responses.ResponseOutputMessage) and item.type == 'message'
         for content in item.content
         if isinstance(content, responses.ResponseOutputRefusal)
     ]

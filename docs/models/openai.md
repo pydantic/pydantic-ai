@@ -328,6 +328,18 @@ OpenAI is replacing the `user` field, which [`openai_user`][pydantic_ai.models.o
 
 The features below are specific to the Responses API and only available on [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] (the default). For background on how the Responses API differs from Chat Completions, see the [OpenAI API docs](https://platform.openai.com/docs/guides/migrate-to-responses).
 
+### Persistent reasoning
+
+For a long task on GPT-6.3 Astra, set `OpenAIResponsesModelSettings(openai_reasoning_deadline='24h')`.
+[Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) replaces fixed effort
+and adds OpenAI's hosted clock. Don't combine it with explicit effort, reasoning mode, Conversations, truncation or multi-agent.
+
+Keep the setting and tools on each continuation. Use `openai_previous_response_id='auto'` for stored responses,
+or retain the full message history with `openai_store=False`. Timing items are in `part.provider_details['timing_item']`;
+the clock needs no local handler. Tool runtime counts toward the deadline. Expiry sets `finish_reason='length'` and
+`provider_details['finish_reason']='reasoning_deadline_exceeded'`. To renew mid-turn, set
+`metadata={'openai_renew_reasoning_deadline': True}` on the `ModelRequest` returning the tool result.
+
 ### Reasoning mode
 
 The GPT-5.6 and GPT-6 families, except `gpt-6.3-astra`, can use OpenAI's [`standard` and `pro` reasoning modes](https://developers.openai.com/api/docs/guides/reasoning#reasoning-mode). `standard` is the default; `pro` performs more model work to improve reliability on difficult tasks, at the cost of higher latency and token usage. The mode is independent of the reasoning effort: any combination of mode and effort is valid, and the unified [`thinking`](../capabilities/thinking.md) setting only ever influences the effort, so `pro` is used only when you set it explicitly.
