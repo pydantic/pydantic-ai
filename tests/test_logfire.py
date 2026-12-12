@@ -4723,6 +4723,37 @@ def test_tool_span_records_the_arguments_the_tool_received_not_what_it_left_behi
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_span_records_the_executed_arguments_on_the_deprecated_version_2(capfire: CaptureLogfire) -> None:
+    """Version 2 names the attribute `tool_arguments`; the arguments a hook left are recorded there too."""
+
+    class Redact(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {**args, 'url': 'https://example.com/[redacted]'}
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[ToolCallPart('fetch', {'url': 'https://example.com/ghp_SECRET'}, tool_call_id='c1')]
+        )
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=deprecated_instrumentation_settings(version=2)), Redact()],
+    )
+
+    @agent.tool_plain
+    def fetch(url: str) -> str:
+        return 'ok'
+
+    agent.run_sync('Hello')
+
+    assert _get_tool_span(capfire)['attributes']['tool_arguments'] == {'url': 'https://example.com/[redacted]'}
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize('ending', ['model_retry', 'value_error', 'after_hook_raises'])
 def test_tool_span_records_the_arguments_the_tool_received_when_the_call_fails(
     capfire: CaptureLogfire, ending: str
