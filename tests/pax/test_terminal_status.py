@@ -478,9 +478,12 @@ async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan(monk
         capabilities={'planning': Planning[None](store=own), 'decoy': Planning[None](store=decoy, id='decoy')},
     )
 
-    for capability in plugin.capabilities:
-        if isinstance(capability, AbstractCapability):
-            await capability.on_event(ctx, event=PlanUpdatedEvent(item=forged, capability_id='decoy'))
+    capabilities: list[AbstractCapability[None]] = [
+        cap for cap in plugin.capabilities if isinstance(cap, AbstractCapability)
+    ]
+    assert len(capabilities) == len(plugin.capabilities)
+    for capability in capabilities:
+        await capability.on_event(ctx, event=PlanUpdatedEvent(item=forged, capability_id='decoy'))
 
     assert titles(output)[-1] == 'Real step'
 
