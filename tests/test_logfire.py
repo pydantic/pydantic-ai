@@ -4596,7 +4596,14 @@ def test_tool_span_records_arguments_that_are_not_json(capfire: CaptureLogfire, 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize(
     'case',
-    ['instrumentation_only', 'hooks_without_execute_hook', 'hooks_before_tool_execute', 'wrap_tool_execute', 'wrapper'],
+    [
+        'instrumentation_only',
+        'hooks_without_execute_hook',
+        'hooks_before_tool_execute',
+        'hooks_wrap_tool_execute',
+        'wrap_tool_execute',
+        'wrapper',
+    ],
 )
 def test_tool_span_has_its_arguments_at_start_unless_a_capability_can_change_them(case: str) -> None:
     """A span exported while the call runs carries the model's arguments, unless an execute hook can remove one.
@@ -4638,6 +4645,19 @@ def test_tool_span_has_its_arguments_at_start_unless_a_capability_can_change_the
         ) -> dict[str, Any]:
             return {**args, 'url': 'https://example.com/[redacted]'}
 
+    if case == 'hooks_wrap_tool_execute':
+
+        @hooks.on.tool_execute
+        async def redact_in_wrap(
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            handler: WrapToolExecuteHandler,
+        ) -> Any:
+            return await handler({**args, 'url': 'https://example.com/[redacted]'})
+
     started: list[dict[str, Any]] = []
 
     class RecordStarts(SpanProcessor):
@@ -4654,6 +4674,7 @@ def test_tool_span_has_its_arguments_at_start_unless_a_capability_can_change_the
         'instrumentation_only': [],
         'hooks_without_execute_hook': [hooks],
         'hooks_before_tool_execute': [hooks],
+        'hooks_wrap_tool_execute': [hooks],
         'wrap_tool_execute': [RedactInWrap()],
         'wrapper': [WrapperCapability(RedactBeforeExecute())],
     }

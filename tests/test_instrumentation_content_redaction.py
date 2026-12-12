@@ -72,6 +72,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     LocalWorkspace,
+    WrapToolExecuteHandler,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
@@ -132,6 +133,7 @@ SECRETS = {
     'message_history': 'SENTINEL-message-history',
     'tool_args': 'SENTINEL-tool-args',
     'validated_args': 'SENTINEL-validated-args',
+    'hook_added_args': 'SENTINEL-hook-added-args',
     'tool_return': 'SENTINEL-tool-return',
     'tool_retry': 'SENTINEL-tool-retry',
     'tool_failed': 'SENTINEL-tool-failed',
@@ -1000,6 +1002,52 @@ async def test_no_content_reaches_telemetry_on_a_successful_run(include_content:
 
 
 @pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('hook', ['before_tool_execute', 'wrap_tool_execute'])
+async def test_no_content_reaches_telemetry_from_an_argument_an_execute_hook_adds(
+    include_content: bool, hook: str
+) -> None:
+    """A value a `before_tool_execute` or `wrap_tool_execute` hook puts into the arguments, recorded when the call ends."""
+    settings, exporter = redacted_setup(include_content)
+
+    class AddArgument(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {**args, 'query': SECRETS['hook_added_args']} if hook == 'before_tool_execute' else args
+
+        async def wrap_tool_execute(
+            self,
+            ctx: RunContext[Any],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            handler: WrapToolExecuteHandler,
+        ) -> Any:
+            return await handler({**args, 'query': SECRETS['hook_added_args']} if hook == 'wrap_tool_execute' else args)
+
+    requests = 0
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {'query': 'plain'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings), AddArgument()])
+
+    @agent.tool_plain
+    def lookup(query: str) -> str:
+        return 'plain result'
+
+    await agent.run('plain prompt')
+    assert requests == 2
+
+    check(exporter, include_content, {'hook_added_args'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_a_deferred_capability_catalog(include_content: bool) -> None:
     """A deferred capability's description, in the catalog instructions and in the request parameters' catalog."""
     settings, exporter = redacted_setup(include_content)
@@ -1846,9 +1894,10 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
     ('run', 'max_tool_concurrency'): NotContent('A tool-call concurrency limit.'),
     ('run', 'capabilities'): Swept(
-        channels=('capability_instruction', 'capability_data', 'capability_description'),
-        reason='In `test_no_content_reaches_telemetry_from_capability_parts` and '
-        '`test_no_content_reaches_telemetry_from_a_deferred_capability_catalog`.',
+        channels=('capability_instruction', 'capability_data', 'capability_description', 'hook_added_args'),
+        reason='In `test_no_content_reaches_telemetry_from_capability_parts`, '
+        '`test_no_content_reaches_telemetry_from_a_deferred_capability_catalog` and, for an argument an '
+        'execute hook adds, `test_no_content_reaches_telemetry_from_an_argument_an_execute_hook_adds`.',
     ),
     ('run', 'user_prompt'): Swept(channels=('user_prompt',), reason='In every scenario.'),
     ('run', 'conversation'): Swept(
