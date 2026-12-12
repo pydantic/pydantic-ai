@@ -882,13 +882,16 @@ class Instrumentation(AbstractCapability[Any]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        root_capability = ctx.root_capability
+        # The hooks are the ones of the `ToolManager` running the call, the source `_build_tool_context` decides the
+        # trace from, so the two cannot disagree on a context whose own `root_capability` was dropped.
+        manager = ctx.tool_manager
+        root_capability = manager.root_capability if manager is not None else ctx.root_capability
         trace = ctx._tool_args_trace  # pyright: ignore[reportPrivateUsage]
         include_content = self.settings.include_content
         # An execute hook's change is known only when the call ends, so the span carries no arguments until then:
         # a span exported while the call runs never holds a value that hook removes. Without a trace nothing was
-        # compared, so the model's arguments are recorded only when no hook can change them. A context with no root
-        # capability, such as a durable unit's, cannot say which hooks ran, so it counts as one where they can change.
+        # compared, so the model's arguments are recorded only when no hook can change them. Without a root
+        # capability, such as a durable unit's context, nothing says which hooks ran, so any may have.
         can_change_executed = root_capability is None or root_capability._can_change_executed_args
         can_change = can_change_executed or root_capability is None or root_capability._can_change_validated_args
         arguments_at_start: str | None = None

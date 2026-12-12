@@ -82,7 +82,7 @@ from pydantic_ai.tools import (
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.toolsets.wrapper import WrapperToolset
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from tests.function_model_prefix import HOOK_REWRITES_REQUEST, INSTRUCTIONS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
@@ -4804,6 +4804,47 @@ def test_a_changed_value_marks_only_itself_beside_conversions_and_an_alias() -> 
         'when': '2026-01-02T03:04:05+00:00',
         'opts': {'Region': 'eu', 'junk': 1},
     }
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_a_manager_with_hooks_on_a_context_without_a_root_capability_still_marks_the_changed_value() -> None:
+    """The hooks are the manager's: a context that lost its own `root_capability` does not hide them from the span."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ran: list[str] = []
+
+    def fetch(url: str) -> str:
+        ran.append(url)
+        return 'ok'
+
+    toolset = FunctionToolset[None]([fetch])
+    root = CombinedCapability(
+        [
+            Instrumentation(
+                settings=InstrumentationSettings(version=5, include_content=True, tracer_provider=provider)
+            ),
+            ChangeUrlBefore(),
+        ]
+    )
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        prompt=None,
+        messages=[],
+        tracer=provider.get_tracer('test'),
+        trace_include_content=True,
+    )
+    manager = await ToolManager[None](toolset=toolset, root_capability=root).for_run_step(ctx)
+    assert manager.ctx is not None and manager.ctx.root_capability is None
+
+    await manager.handle_call(ToolCallPart('fetch', {'url': SECRET_URL}, tool_call_id='n2'))
+
+    [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool fetch']
+    assert ran == [REPLACEMENT_URL]
+    assert (span.attributes or {})['gen_ai.tool.call.arguments'] == '{"url":"[REDACTED]"}'
+    assert SECRET_URL not in str(span.attributes)
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
