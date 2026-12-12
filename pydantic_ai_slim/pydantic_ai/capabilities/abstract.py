@@ -557,6 +557,19 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return type(self).get_model is not AbstractCapability.get_model
 
     @property
+    def _can_change_executed_args(self) -> bool:
+        """Whether this capability can change the arguments a tool runs with: whether it overrides `before_tool_execute` or `wrap_tool_execute`.
+
+        `Instrumentation` puts a call's arguments on its `execute_tool` span when the span starts, unless this
+        is true for the run's capabilities: a value such a hook removes must not be on a span that is already
+        exported while the call runs.
+        """
+        return (
+            type(self).before_tool_execute is not AbstractCapability.before_tool_execute
+            or type(self).wrap_tool_execute is not AbstractCapability.wrap_tool_execute
+        )
+
+    @property
     def _has_prepare_model_request(self) -> bool:
         return type(self).prepare_model_request is not AbstractCapability.prepare_model_request
 

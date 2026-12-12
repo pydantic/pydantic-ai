@@ -44,7 +44,9 @@ from pydantic_ai.capabilities import (
     Hooks,
     ProcessHistory,
     WrapModelRequestHandler,
+    WrapperCapability,
     WrapRunHandler,
+    WrapToolExecuteHandler,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.conversation import Conversation
@@ -4563,6 +4565,102 @@ def test_tool_span_records_arguments_that_are_not_json(capfire: CaptureLogfire, 
         assert recorded == {'url': 'u'}
     else:
         assert '<opaque>' in str(recorded)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize(
+    'case',
+    ['instrumentation_only', 'hooks_without_execute_hook', 'hooks_before_tool_execute', 'wrap_tool_execute', 'wrapper'],
+)
+def test_tool_span_has_its_arguments_at_start_unless_a_capability_can_change_them(case: str) -> None:
+    """A span exported while the call runs carries the model's arguments, unless an execute hook can remove one.
+
+    The processor reads the span as it starts: what Logfire's pending span copies.
+    """
+
+    class RedactBeforeExecute(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {**args, 'url': 'https://example.com/[redacted]'}
+
+    class RedactInWrap(AbstractCapability[Any]):
+        async def wrap_tool_execute(
+            self,
+            ctx: RunContext[Any],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            handler: WrapToolExecuteHandler,
+        ) -> Any:
+            return await handler({**args, 'url': 'https://example.com/[redacted]'})
+
+    hooks = Hooks()
+
+    if case == 'hooks_without_execute_hook':
+
+        @hooks.on.run
+        async def observe_run(ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+            return await handler()
+
+    if case == 'hooks_before_tool_execute':
+
+        @hooks.on.before_tool_execute
+        async def redact(
+            ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {**args, 'url': 'https://example.com/[redacted]'}
+
+    started: list[dict[str, Any]] = []
+
+    class RecordStarts(SpanProcessor):
+        def on_start(self, span: Any, parent_context: Any = None) -> None:
+            attributes: dict[str, Any] = dict(span.attributes or {})
+            if attributes.get('gen_ai.operation.name') == 'execute_tool':
+                started.append(attributes)
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(RecordStarts())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    capabilities: dict[str, list[AbstractCapability[Any]]] = {
+        'instrumentation_only': [],
+        'hooks_without_execute_hook': [hooks],
+        'hooks_before_tool_execute': [hooks],
+        'wrap_tool_execute': [RedactInWrap()],
+        'wrapper': [WrapperCapability(RedactBeforeExecute())],
+    }
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[ToolCallPart('fetch', {'url': 'https://example.com/ghp_SECRET'}, tool_call_id='c1')]
+        )
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(version=5, tracer_provider=provider)),
+            *capabilities[case],
+        ],
+    )
+
+    @agent.tool_plain
+    def fetch(url: str) -> str:
+        return 'ok'
+
+    agent.run_sync('Hello')
+
+    [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool fetch']
+    [start] = started
+    if case in ('instrumentation_only', 'hooks_without_execute_hook'):
+        assert start['gen_ai.tool.call.arguments'] == '{"url":"https://example.com/ghp_SECRET"}'
+        assert (span.attributes or {})['gen_ai.tool.call.arguments'] == '{"url":"https://example.com/ghp_SECRET"}'
+    else:
+        assert 'gen_ai.tool.call.arguments' not in start
+        assert (span.attributes or {})['gen_ai.tool.call.arguments'] == '{"url":"https://example.com/[redacted]"}'
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

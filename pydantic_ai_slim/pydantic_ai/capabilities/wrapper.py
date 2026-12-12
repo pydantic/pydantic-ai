@@ -361,6 +361,14 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _can_supply_model(self) -> bool:
         return type(self).get_model is not WrapperCapability.get_model or self.wrapped._can_supply_model
 
+    @property
+    def _can_change_executed_args(self) -> bool:
+        return (
+            type(self).before_tool_execute is not WrapperCapability.before_tool_execute
+            or type(self).wrap_tool_execute is not WrapperCapability.wrap_tool_execute
+            or self.wrapped._can_change_executed_args
+        )
+
     def _model_is_default(self) -> bool:
         # A subclass that supplies its own model makes a selection of its own, not a stand-in.
         return type(self).get_model is WrapperCapability.get_model and self.wrapped._model_is_default()

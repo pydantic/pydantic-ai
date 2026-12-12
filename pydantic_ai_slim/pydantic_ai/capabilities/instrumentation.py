@@ -253,6 +253,14 @@ class Instrumentation(AbstractCapability[Any]):
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
 
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # Its own `wrap_tool_execute` only observes the call.
+        return (
+            type(self).before_tool_execute is not AbstractCapability.before_tool_execute
+            or type(self).wrap_tool_execute is not Instrumentation.wrap_tool_execute
+        )
+
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # A realtime session builds its own session and response spans from these settings.
         # Measured against this class, so a subclass that adds its own hooks still warns.
@@ -868,9 +876,12 @@ class Instrumentation(AbstractCapability[Any]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        # The arguments are recorded once the hooks have run, so a span exported while the call runs never holds
-        # a value a hook removed.
-        attributes = self._tool_span_attributes(ctx, call, include_arguments=False)
+        root_capability = ctx.root_capability
+        # Unless a capability can change the arguments the tool runs with, they go on the span when it starts.
+        # Otherwise they are recorded when the call ends, so a span exported while the call runs never holds a
+        # value a hook removed.
+        arguments_at_start = root_capability is not None and not root_capability._can_change_executed_args
+        attributes = self._tool_span_attributes(ctx, call, include_arguments=arguments_at_start)
         if ctx.realtime:
             # Realtime spans all carry this marker (see `docs/realtime/observability.md`) so
             # backends can recognize the session tree; the tool span is shared with classic runs,
@@ -891,7 +902,8 @@ class Instrumentation(AbstractCapability[Any]):
                 # is recorded by the tool-execution path when the batch's results are applied.)
                 record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
             executed_args = args
-            validated_args_json = serialize_args(args) if self.settings.include_content and span.is_recording() else ''
+            record_arguments = not arguments_at_start and self.settings.include_content and span.is_recording()
+            validated_args_json = serialize_args(args) if record_arguments else ''
 
             def record_executed_args(final_args: dict[str, Any]) -> None:
                 nonlocal executed_args
@@ -905,7 +917,7 @@ class Instrumentation(AbstractCapability[Any]):
                 ):
                     return await handler(args)
             finally:
-                if self.settings.include_content and span.is_recording():
+                if record_arguments:
                     # The model's own JSON unless a `before_tool_execute` hook changed what the tool ran with.
                     executed_args_json = serialize_args(executed_args)
                     span.set_attribute(

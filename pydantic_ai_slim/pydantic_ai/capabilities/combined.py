@@ -337,6 +337,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return any(c.defer_loading is not True and c._can_supply_model for c in self._dispatch)
 
     @property
+    def _can_change_executed_args(self) -> bool:
+        return any(c._can_change_executed_args for c in self._dispatch)
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         return any(c.has_wrap_run_event_stream for c in self._dispatch)
 

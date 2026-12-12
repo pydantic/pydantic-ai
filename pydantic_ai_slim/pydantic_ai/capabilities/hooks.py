@@ -946,6 +946,15 @@ class Hooks(AbstractCapability[AgentDepsT]):
         return type(self).wrap_model_request is not Hooks.wrap_model_request or bool(self._get('wrap_model_request'))
 
     @property
+    def _can_change_executed_args(self) -> bool:
+        return (
+            type(self).before_tool_execute is not Hooks.before_tool_execute
+            or type(self).wrap_tool_execute is not Hooks.wrap_tool_execute
+            or bool(self._get('before_tool_execute'))
+            or bool(self._get('wrap_tool_execute'))
+        )
+
+    @property
     def _has_on_model_request_error(self) -> bool:
         return type(self).on_model_request_error is not Hooks.on_model_request_error or bool(
             self._get('on_model_request_error')
