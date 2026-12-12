@@ -13,9 +13,9 @@ from typing import Any, NamedTuple
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr
-from pytest_mock import MockerFixture
 
 from pydantic_ai import _tool_args_trace
+from pydantic_ai._instrumentation import serialize_any
 from pydantic_ai._tool_args_trace import REDACTED, ToolArgsTrace
 from pydantic_ai.messages import ToolCallPart
 
@@ -425,14 +425,20 @@ def test_a_container_subclass_handed_on_unchanged_is_not_a_change():
     assert masked(executed({'v': value}, {'v': value}), {'v': 'MODEL'}) == {'v': 'MODEL'}
 
 
-def test_a_bytes_argument_is_never_encoded_while_tracing(mocker: MockerFixture):
+def test_a_bytes_argument_is_never_encoded_while_tracing(monkeypatch: pytest.MonkeyPatch):
     """A large payload costs milliseconds to encode, and a call is snapshotted several times."""
-    encode = mocker.spy(_tool_args_trace, 'serialize_any')
+    encoded: list[object] = []
+
+    def encode(value: Any) -> str:
+        encoded.append(value)
+        return serialize_any(value)
+
+    monkeypatch.setattr(_tool_args_trace, 'serialize_any', encode)
     payload = b'\xff' * 1024
     trace = executed({'v': payload, 'content': Box('a', [])}, {'v': payload, 'content': Box('a', [])})
 
     assert masked(trace, {'v': 'MODEL', 'content': 'MODEL'}) == {'v': 'MODEL', 'content': 'MODEL'}
-    assert encode.call_count == 0
+    assert encoded == []
 
 
 def test_a_bytes_argument_replaced_by_other_bytes_shows_the_marker():
