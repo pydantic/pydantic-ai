@@ -149,14 +149,14 @@ A run can wait for an approval or an answer without ending, through a [`HandleDe
 | [AWS Lambda](../harness/aws-lambda.md) | Yes, until a callback resolves it | No: waiting ends the invocation |
 | [Absurd](../harness/absurd.md#waiting-for-approvals-and-answers) | Yes, until an Absurd event resolves it | No: waiting ends the run |
 | [pgtask](../harness/pgtask.md#waiting-for-approvals-and-answers) | Yes, until a pgtask signal resolves it | No: waiting ends the run |
-| [Azure Durable Task](../harness/azure-durable-task.md) | No: refused with a `UserError`; wait in your own orchestrator instead | Yes |
+| [Azure Durable Task](../harness/azure-durable-task.md#waiting-for-approvals-and-answers) | Yes, until an Azure Durable Task external event resolves it | Yes |
 | [Render Workflows](../harness/render-workflows.md) | No: refused with a `UserError` | Yes |
 
 Where the wait is refused, end the run with [`DeferredToolRequests`](../deferred-tools.md) output and start a new run with the results, which works on every engine.
 
 On AWS Lambda, Absurd and pgtask, a wait can't be combined with background work. AWS Lambda and, by default, Absurd and pgtask run tool calls one at a time, so `BackgroundTools` runs them in the foreground. On all three, `ctx.in_flight` raises a [`UserError`][pydantic_ai.exceptions.UserError] ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)), and on Absurd and pgtask `BackgroundTools` refuses `parallel_execution_mode='parallel_ordered_events'` with one. Once `ctx.in_flight` is available on Absurd and pgtask ([#16537](https://github.com/pydantic/pydantic-ai/issues/16537)), work the run waits for will finish before the run parks, each within its tool's timeout, as parking ends the run.
 
-While a run waits, a stream consumer sees a [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent], and a [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] once the wait ends, outside durable execution and on Temporal. On DBOS, AWS Lambda, Absurd and pgtask, the run waits without them ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)).
+While a run waits, a stream consumer sees a [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent], and a [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] once the wait ends, outside durable execution and on Temporal. On DBOS, AWS Lambda, Absurd, pgtask and Azure Durable Task, the run waits without them ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)).
 
 ## Secrets in tool arguments
 

@@ -263,7 +263,7 @@ value, a set, or a list that a serializer of your own may reorder, the tool gets
 
 ## Approvals and deferred calls
 
-Approvals belong to your orchestrator. Include [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests]
+Approvals can belong to your orchestrator, as here, or to a wait inside the run (see [Waiting for approvals and answers](#waiting-for-approvals-and-answers)). Include [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests]
 in the output type, wait for an external event, then resume with the message history, usage and
 [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults]. No activity runs while the orchestration waits.
 
@@ -335,6 +335,63 @@ For argument overrides, denial messages and externally executed calls, see
 [Deferred Tools](../deferred-tools.md#human-in-the-loop-tool-approval) and
 [external tool execution](../deferred-tools.md#external-tool-execution).
 
+## Waiting for approvals and answers
+
+A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token)
+handler that takes a resume token, and [`AskUser`](ask-user.md), can get an answer on a deferred tool call
+without ending the run, through
+[`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Inside an orchestration, the wait
+is an SDK external event, so the history records it and a person can take days to answer.
+
+- **The token names the orchestration**: it's `<instance ID>:<event key>`, where the event key is a UUID the
+  orchestration draws for each wait, so a token for an earlier wait never resolves a later one.
+- **The handler runs as the capability's own activity**, which the history records, so a replay doesn't call it
+  again, and an answer it returns in place is used without waiting. It has to be a durable operation: `AskUser`
+  with its default `id`, or a `HandleDeferredToolCalls` given an `id`. Without one the wait raises a `UserError`,
+  because orchestrator code can't do I/O. A crash before the activity completes runs it again: keep it quick and
+  idempotent, for example by keying the message it sends on the token.
+- **The answer is an external event**: `resolve_external_event(client, token, payload)` from
+  `pydantic_ai_harness.azure_durable_task` raises it on the orchestration with an `AsyncTaskHubGrpcClient`, and
+  `fail_external_event(client, token, reason)` ends the wait without an answer. Durable Task buffers an event
+  raised before the orchestration waits for it, so it doesn't matter whether the handler or the person answers
+  first. An event that `resolve_external_event` didn't raise ends the wait with an
+  [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError] instead of an answer.
+- **A `timeout` is a durable timer**: when it fires, the wait raises `ExternalEventError`, and
+  `HandleDeferredToolCalls` denies the pending calls. Without a `timeout`, the orchestration waits until the event
+  arrives.
+
+```python {test="skip" title="azure_durable_task_wait.py"}
+from durabletask.client import AsyncTaskHubGrpcClient
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability, resolve_external_event
+
+
+async def ask_reviewer(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+    ...  # Send `token` to the reviewer, for example in a message. Return `None` to wait for it.
+
+
+agent = Agent(
+    'openai:gpt-5',
+    name='review',
+    capabilities=[AzureDurableTaskDurability(), HandleDeferredToolCalls(ask_reviewer, id='review')],
+)
+
+
+async def approve(client: AsyncTaskHubGrpcClient, token: str, tool_call_id: str) -> None:
+    await resolve_external_event(client, token, DeferredToolResults(approvals={tool_call_id: True}))
+```
+
+The event key is in the orchestration's history and isn't a secret: anyone who can raise events on the
+orchestration can resolve the wait without going through your approval endpoint, so authorize the caller of
+`resolve_external_event` yourself. Durable Task matches event names case-insensitively, and the waiter's events
+share a prefix, so keep your own orchestrator's event names clear of it.
+
+Waiting in your own orchestrator, as [Approvals and deferred calls](#approvals-and-deferred-calls) shows, works as
+before.
+
 ## Retries and inline tools
 
 Pass native `durabletask.task.RetryPolicy` values to set activity retries per role:
@@ -404,3 +461,7 @@ In addition to the retry and inline-tool options in [Retries and inline tools](#
 ::: pydantic_ai_harness.azure_durable_task.AzureDurableTaskDurability
 
 ::: pydantic_ai_harness.azure_durable_task.run_durable
+
+::: pydantic_ai_harness.azure_durable_task.resolve_external_event
+
+::: pydantic_ai_harness.azure_durable_task.fail_external_event

@@ -257,8 +257,8 @@ class _UnsupportedWaiter(ExternalEventWaiter):
             'already acted on, diverging from the recorded history, and a restart would lose the wait. End the '
             'run with `DeferredToolRequests` output and start a new run with the results, or use an engine that '
             'supports it, such as Temporal with `TemporalDurability`, DBOS with `DBOSDurability`, or AWS Lambda '
-            'durable functions with `AWSLambdaDurability` or Absurd with `AbsurdDurability`, both from '
-            '`pydantic-ai-harness`.'
+            'durable functions with `AWSLambdaDurability`, Absurd with `AbsurdDurability` or Azure Durable Task '
+            'with `AzureDurableTaskDurability`, all from `pydantic-ai-harness`.'
         )
 
 
@@ -298,7 +298,8 @@ async def wait_for_external_event(
     Inside a durable run on an engine that supports it, currently Temporal through
     [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability], DBOS through
     [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability], and AWS Lambda durable
-    functions and Absurd through Pydantic AI Harness's `AWSLambdaDurability` and `AbsurdDurability`,
+    functions, Absurd and Azure Durable Task through Pydantic AI Harness's `AWSLambdaDurability`,
+    `AbsurdDurability` and `AzureDurableTaskDurability`,
     the engine records the token, the answer `ask` returns and the payload, and suspends the run while
     it waits, so the wait survives restarts and a replay doesn't ask again.
     The token is then resolved through the engine's API.
@@ -357,7 +358,8 @@ async def _wait_for_external_event(
             '`handle_deferred_tool_calls` capability hook only outside '
             'durable runs or on an engine that supports waiting for external events, such as Temporal with '
             '`TemporalDurability`, DBOS with `DBOSDurability`, AWS Lambda durable functions with '
-            '`AWSLambdaDurability` or Absurd with `AbsurdDurability`.'
+            '`AWSLambdaDurability`, Absurd with `AbsurdDurability` or Azure Durable Task with '
+            '`AzureDurableTaskDurability`.'
         )
     # A durable engine installs its waiter, or one that refuses, for its runs; elsewhere, wait in process.
     durable_waiter = _current_waiter.get()
@@ -404,7 +406,8 @@ def resolve_external_event(token: str, payload: object) -> None:
     instead, such as [`resolve_external_event`][pydantic_ai.durable_exec.temporal.resolve_external_event]
     from `pydantic_ai.durable_exec.temporal`, [`resolve_external_event`][pydantic_ai.durable_exec.dbos.resolve_external_event]
     from `pydantic_ai.durable_exec.dbos`, AWS Lambda's `SendDurableExecutionCallbackSuccess` or
-    `pydantic_ai_harness.absurd.resolve_external_event` for Absurd.
+    `pydantic_ai_harness.absurd.resolve_external_event` for Absurd, or
+    `pydantic_ai_harness.azure_durable_task.resolve_external_event` for Azure Durable Task.
 
     `payload` is converted to its JSON form, as it would be on its way through a durable engine, so the
     wait gets the same value in process as on an engine.
