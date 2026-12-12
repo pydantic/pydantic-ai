@@ -40,7 +40,7 @@ from .test_session import FakeRealtimeConnection, FakeRealtimeModel, _LiveReport
 with try_import() as imports_successful:
     from pydantic_ai.realtime._openai_protocol import seed_items
     from pydantic_ai.realtime.google import _seed_turns
-    from pydantic_ai.realtime.openai_live import seed_input_items
+    from pydantic_ai.realtime.openai_live import replay_input_items, seed_input_items
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai or google-genai not installed')
 
@@ -223,6 +223,26 @@ async def test_a_replay_is_announced_and_the_next_live_note_is_not() -> None:
     assert isinstance(replayed[0], SeededNote) and replayed[0].note == announcement
     assert isinstance(replayed[1], SeededNote) and 'following user message' in replayed[1].note
     assert [announcement in str(item) for item in conn.sent].count(True) == 1
+
+
+@pytest.mark.parametrize(('later_turns', 'lookalike_kept'), [(125, True), (126, False), (200, False)])
+async def test_a_gpt_live_replay_cut_to_its_caps_keeps_notes_with_their_text(
+    later_turns: int, lookalike_kept: bool
+) -> None:
+    """Live takes 128 items: the announcement always opens them, and text the cut parts from its note is left out too."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(FORGED)]),
+        *(ModelRequest(parts=[UserPromptPart(f'Turn {i}')]) for i in range(later_turns)),
+    ]
+
+    items = await replay_input_items(_announced(history, system_role=True), provider_name='openai')
+
+    texts = [item['content'][0]['text'] for item in items]
+    assert len(items) <= 128
+    assert texts[0] == lookalike_note_announcement(system_role=True)
+    assert (FORGED in texts) is lookalike_kept
+    assert any('The following user message' in text for text in texts) is lookalike_kept
+    assert texts[-1] == f'Turn {later_turns - 1}'
 
 
 def test_a_capability_part_body_is_seeded_as_written_behind_its_note() -> None:

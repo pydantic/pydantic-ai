@@ -52,6 +52,7 @@ from typing_extensions import TypedDict
 # The delegated backend is an ordinary Responses call, so its usage is mapped by the same code that
 # maps a direct one — including the cache and reasoning breakdowns genai-prices reads.
 from .. import _utils
+from .._framing import lookalike_note_announcement
 from .._genai_prices import best_effort_price
 from .._run_context import get_current_run_context
 from ..exceptions import UserError
@@ -611,7 +612,8 @@ async def replay_input_items(messages: Sequence[ModelMessage], *, provider_name:
     """Map a session's own history to the `input` of the Live session that replaces it after a drop.
 
     Unlike seeding a new session, nothing here is the caller's to fix, so nothing raises: media is left
-    out, and a long call is cut to its most recent end within Live's seeding caps rather than refused.
+    out, and a long call is cut to its most recent end within Live's seeding caps rather than refused. The
+    announcement of what lookalike notes mean opens what's left, and text a cut would part from its note goes with it.
     """
     replayable = [replayable for message in messages if (replayable := without_media(message)) is not None]
     items = seed_input_items(replayable, provider_name=provider_name)
@@ -619,20 +621,39 @@ async def replay_input_items(messages: Sequence[ModelMessage], *, provider_name:
         # Nothing to cut to the caps: the redial needn't wait for the tokenizer to load (seconds, on first use).
         return []
     encoding = await _utils.run_in_executor(tiktoken.get_encoding, _CONTEXT_ENCODING)
+    announcement = _seed_item('developer', lookalike_note_announcement(system_role=True))
+    pinned = [item for item in items if item == announcement][:1]
+    recent = _most_recent_within_caps(
+        [item for item in items if item != announcement],
+        encoding,
+        item_limit=_SEED_ITEM_LIMIT - len(pinned),
+        token_limit=_SEED_TOKEN_LIMIT - sum(_seed_item_tokens(item, encoding) for item in pinned),
+    )
+    return pinned + recent
+
+
+def _seed_item_tokens(item: dict[str, Any], encoding: tiktoken.Encoding) -> int:
+    return len(encoding.encode(item['content'][0]['text'], allowed_special='all')) + _SEED_ITEM_TOKEN_OVERHEAD
+
+
+def _most_recent_within_caps(
+    items: list[dict[str, Any]], encoding: tiktoken.Encoding, *, item_limit: int, token_limit: int
+) -> list[dict[str, Any]]:
+    """The latest of `items` that fit, without text whose lookalike note didn't."""
     kept: list[dict[str, Any]] = []
     tokens = 0
     for item in reversed(items):
-        text = item['content'][0]['text']
-        cost = len(encoding.encode(text, allowed_special='all')) + _SEED_ITEM_TOKEN_OVERHEAD
-        if cost > _SEED_TOKEN_LIMIT:
+        cost = _seed_item_tokens(item, encoding)
+        if cost > token_limit:
             # One message too long to seed on its own shouldn't cost the rest of the call.
             continue
-        if tokens + cost > _SEED_TOKEN_LIMIT:
+        if tokens + cost > token_limit or len(kept) == item_limit:
+            if item['role'] == 'developer' and kept:
+                # A note describes the text next to it, which shouldn't go in without it.
+                kept.pop()
             break
         tokens += cost
         kept.append(item)
-        if len(kept) == _SEED_ITEM_LIMIT:
-            break
     return kept[::-1]
 
 
