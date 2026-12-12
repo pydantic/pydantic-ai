@@ -153,6 +153,10 @@ def pytest_runtest_setup() -> None:
 
 
 os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
+# The built-in engines' conformance suites skip a case whose optional dependency isn't installed before the suite
+# would (the case's `requires`), and the CI jobs that run them install every extra, so a case the suite itself skips
+# for a missing module is a broken install: fail it instead.
+os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -797,6 +801,8 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     ('pydantic_ai_pax/builtin_plugins/logfire.py', '__init__'),
     ('pydantic_ai_pax/ui/telemetry.py', 'log_error'),
     ('pydantic_ai_pax/ui/rendering/branding.py', 'print_banner'),
+    # The welcome banner's first launch records that it announced the version check, in the check's small cache file.
+    ('pydantic_ai/_version_check.py', 'announce'),
     # Tests' stand-ins, and the plugins tests write, set up or record what happened in small files.
     ('tests/pax/test_live_runtimes.py', 'folder'),
     ('tests/pax/test_shell_passthrough.py', 'hold'),

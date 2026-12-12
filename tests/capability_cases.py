@@ -10,7 +10,10 @@ whose `calls` run its tools is also run by the `CONTRACTS` at the end of this mo
 `tests/harness/test_capability_contracts.py` checks, and under each durable engine, by
 `tests/harness/test_durable_tool_io.py` (DBOS) and `tests/harness/test_durable_temporal_replay.py` (Temporal),
 which check the units its calls record against its `durable_steps`. A case whose capability contributes a toolset
-or a tool hook declares `calls`, or an exemption from `DECLARES_CALLS` with its reason.
+or a tool hook declares `calls`, or an exemption from `DECLARES_CALLS` with its reason. A public capability's calls
+are defined once, in `pydantic_ai.capabilities.conformance.CALLS` (`pydantic_ai_harness.conformance.CALLS` for
+Pydantic AI Harness), which a third-party durable engine's suite runs, and its case refers to them; only a case
+whose calls need a stand-in from the tests defines its calls here.
 `agent_docs/capability-conformance.md` lists what each area's contracts require of a capability.
 
 This module imports nothing from Pydantic AI Harness: `tests/conftest.py` leaves `tests/harness` out of a
@@ -26,12 +29,10 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property
-from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, TypeGuard, get_args
 from unittest.mock import patch
 
-from pydantic_ai import CapabilityEvent, CustomEvent, RunContext
 from pydantic_ai.capabilities import (
     MCP,
     Caching,
@@ -42,7 +43,6 @@ from pydantic_ai.capabilities import (
     FileUnderstanding,
     HandleDeferredToolCalls,
     ImageGeneration,
-    IncludeToolReturnSchemas,
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
@@ -58,7 +58,6 @@ from pydantic_ai.capabilities import (
     ReinjectSystemPrompt,
     ResolveModelId,
     SelectModel,
-    SetToolMetadata,
     Thinking,
     ToolSearch,
     Toolset,
@@ -68,20 +67,19 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
     XSearch,
-    durable_operation,
+    conformance,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
+from pydantic_ai.capabilities.conformance import CALLS
 from pydantic_ai.durable_exec.conformance import Recovery, Support
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
-from pydantic_ai.models import Model, ModelRequestContext, ModelSelectionContext
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models import Model, ModelSelectionContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
-from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets import FunctionToolset
 
-from .append_only import Fixture, ToolCall, drain_events
+from .append_only import Fixture, drain_events
 from .conftest import try_import
 from .manifests import Exempt
 
@@ -211,40 +209,6 @@ class DurableSteps:
 
 
 @dataclass(frozen=True)
-class Calls:
-    """Tool calls that run a capability's tools offline, in order, for the suites that call its tools."""
-
-    made: tuple[ToolCall, ...]
-    build: Fixture
-    """What the calls run against, offline: stand-ins for any client its tools send requests through. It must
-    not need a test's state beyond the directory it is given: the DBOS suite builds it at import, as DBOS
-    registers a workflow before launch. A toolset it builds has an `id`, which Temporal names its activities by."""
-    durable_steps: DurableSteps = DurableSteps()
-    """What the calls record under each durable engine, run one per response."""
-    follow_ups: int = 0
-    """How many extra model requests the calls cause in all, one per result that arrives as a follow-up message
-    (`BackgroundTools` delivers each backgrounded call's result in a later request). `DurableEngineSuite` adds it once to
-    the model requests it expects."""
-    foreground_under: tuple[Engine, ...] = ()
-    """The durable engines that run the calls in the foreground, with a `UserWarning` saying so: their results
-    arrive inline, so the calls cause no follow-up there, whatever `follow_ups` says."""
-    moves_cache_prefix: str | None = None
-    """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
-    that runs them one per response marks the run `moves_cache_prefix` with it."""
-    launches_python: str | None = None
-    """Why running the calls launches a Python interpreter, such as a kernel process: a suite that runs them marks
-    the test `subprocess` with it, as `conditional`, since a durable engine may refuse the case before it launches.
-    A contract whose test only builds the case launches nothing, so its test isn't marked."""
-    model_profile: ModelProfile | None = None
-    """The profile of the model that makes the calls in the durable suites, for a capability that reads it, such as
-    the image media types a model accepts."""
-
-    def follow_ups_under(self, engine: Engine) -> int:
-        """How many follow-up requests the calls cause under `engine`."""
-        return 0 if engine in self.foreground_under else self.follow_ups
-
-
-@dataclass(frozen=True)
 class CapabilityCase:
     """One capability: what two of it on one agent mean, and how the suites build it."""
 
@@ -256,13 +220,31 @@ class CapabilityCase:
     """The module its optional dependency group provides, when its module needs one; a test skips it without."""
     env: Mapping[str, str] = field(default_factory=dict[str, str])
     """Credentials it checks when it's built; nothing is sent, as the scripted model never calls its tools."""
-    calls: Calls | None = None
-    """Calls that run its tools, for the contracts and suites that call them."""
+    calls: conformance.Calls | None = None
+    """Calls that run its tools, for the contracts and suites that call them: the public ones, from `CALLS`, unless
+    they need a stand-in from the tests."""
+    durable_steps: DurableSteps = DurableSteps()
+    """What the calls record under each durable engine, run one per response."""
+    foreground_under: tuple[Engine, ...] = ()
+    """The durable engines that run the calls in the foreground, with a `UserWarning` saying so: their results
+    arrive inline, so the calls cause no follow-up there, whatever `calls.follow_ups` says."""
+    moves_cache_prefix: str | None = None
+    """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
+    that runs them one per response marks the run `moves_cache_prefix` with it."""
+    launches_python: str | None = None
+    """Why running the calls launches a Python interpreter, such as a kernel process: a suite that runs them marks
+    the test `subprocess` with it, as `conditional`, since a durable engine may refuse the case before it launches.
+    A contract whose test only builds the case launches nothing, so its test isn't marked."""
 
     @property
     def reason(self) -> str:
         """Why two of it mean what `combine` says, which is what classifies the capability."""
         return self.combine.reason
+
+    def follow_ups_under(self, engine: Engine) -> int:
+        """How many follow-up requests the calls cause under `engine`."""
+        assert self.calls is not None, 'only a case with calls causes follow-ups'
+        return 0 if engine in self.foreground_under else self.calls.follow_ups
 
     @property
     def fixture(self) -> Fixture | None:
@@ -346,6 +328,9 @@ def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[Ab
     classes: set[type[AbstractCapability[None]]] = set()
     skipped: list[str] = []
     for module_name, module in import_package_modules(packages):
+        # A `conformance` module's classes are stand-ins its suites build, not capabilities the package ships.
+        if module_name.rsplit('.', 1)[-1] == 'conformance':
+            continue
         if module is None:
             skipped.append(module_name)
             continue
@@ -367,7 +352,8 @@ def _mcp_server() -> FastMCP[None]:
 
     @server.tool()
     def extra_tool() -> str:
-        return 'extra'
+        # The contracts only list this server's tool; the public `CALLS['MCP']` calls one on its own server.
+        return 'extra'  # pragma: no cover
 
     return server
 
@@ -377,39 +363,9 @@ def _no_op_tool() -> str:
     return 'ok'  # pragma: no cover
 
 
-def echo(text: str) -> str:
-    """Return `text`."""
-    return text
-
-
-ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed back unchanged'}),)
-"""A call to the `echo` tool `with_echo` adds.
-
-Its text is long enough that the voice wire suite finds it on the wire only where it was sent: a short one such as
-`'hi'` also matches inside words of the system prompt."""
-
-
 ECHO_STEPS = DurableSteps(temporal=('toolset__echo__call_tool',))
-"""What `ECHO` records under each durable engine: `echo` does no I/O, so only Temporal's activity for it."""
-
-
-def echo_toolset() -> FunctionToolset[None]:
-    """A toolset with one `echo` tool, and the `id` a durable engine names its units after."""
-    return FunctionToolset([echo], id='echo')
-
-
-def with_echo(build: Callable[[], AbstractCapability[None]]) -> Fixture:
-    """The capability beside a toolset with one `echo` tool, for a capability whose hooks run around other tools."""
-    return lambda _: [build(), Toolset(echo_toolset())]
-
-
-def _approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
-    return requests.build_results(approve_all=True)
-
-
-def _approve_echo(_: Path) -> list[AbstractCapability[None]]:
-    """An approving `HandleDeferredToolCalls` beside an `echo` tool that needs approval, so the handler answers it."""
-    return [HandleDeferredToolCalls(_approve_all), Toolset(FunctionToolset([echo], id='echo', requires_approval=True))]
+"""What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only Temporal's activity
+for it."""
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -579,7 +535,8 @@ CASES: dict[str, CapabilityCase] = {
             ),
             _check_instrumentation,
         ),
-        calls=Calls(ECHO, with_echo(Instrumentation), durable_steps=ECHO_STEPS),
+        calls=CALLS['Instrumentation'],
+        durable_steps=ECHO_STEPS,
     ),
     'ReinjectSystemPrompt': CapabilityCase(
         Combines(
@@ -672,11 +629,8 @@ CASES: dict[str, CapabilityCase] = {
     'PrefixTools': CapabilityCase(
         Anonymous('structural wrapper, applied once per wrapped capability'),
         build=lambda _: PrefixTools(Toolset(FunctionToolset([_no_op_tool])), prefix='extra'),
-        calls=Calls(
-            (('extra_echo', {'text': 'hi'}),),
-            lambda _: PrefixTools(Toolset(echo_toolset()), prefix='extra'),
-            durable_steps=ECHO_STEPS,
-        ),
+        calls=CALLS['PrefixTools'],
+        durable_steps=ECHO_STEPS,
     ),
     'DynamicCapability': CapabilityCase(
         Anonymous('one per capability function'),
@@ -702,26 +656,25 @@ CASES: dict[str, CapabilityCase] = {
         ),
         build=lambda _: MCP(local=MCPToolset(_mcp_server())),
         requires='fastmcp',
-        calls=Calls(
-            (('extra_tool', {}),),
-            lambda _: MCP(local=MCPToolset(_mcp_server(), id='extra')),
-            # The server's instructions are left out, as `include_instructions` is off by default.
-            durable_steps=DurableSteps(
-                dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
-                temporal=('mcp_server__extra__get_tools', 'mcp_server__extra__call_tool'),
-            ),
+        calls=CALLS['MCP'],
+        # The server's instructions are left out, as `include_instructions` is off by default.
+        durable_steps=DurableSteps(
+            dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
+            temporal=('mcp_server__extra__get_tools', 'mcp_server__extra__call_tool'),
         ),
     ),
     'Toolset': CapabilityCase(
         Anonymous('one per toolset'),
         build=lambda _: Toolset(FunctionToolset([_no_op_tool])),
-        calls=Calls(ECHO, lambda _: Toolset(echo_toolset()), durable_steps=ECHO_STEPS),
+        calls=CALLS['Toolset'],
+        durable_steps=ECHO_STEPS,
     ),
     'Hooks': CapabilityCase(Anonymous('several hook bundles compose')),
     'HandleDeferredToolCalls': CapabilityCase(
         Anonymous('`CombinedCapability` chains handlers via `remaining`'),
         build=lambda _: HandleDeferredToolCalls(lambda ctx, requests: requests.build_results()),
-        calls=Calls(ECHO, _approve_echo, durable_steps=ECHO_STEPS),
+        calls=CALLS['HandleDeferredToolCalls'],
+        durable_steps=ECHO_STEPS,
     ),
     'RequestInput': CapabilityCase(
         Anonymous('deprecated alias of `HandleDeferredToolCalls`, chained the same way'),
@@ -774,11 +727,13 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'SetToolMetadata': CapabilityCase(
         Anonymous('one per `ToolSelector`; several selectors compose'),
-        calls=Calls(ECHO, with_echo(lambda: SetToolMetadata(source='case')), durable_steps=ECHO_STEPS),
+        calls=CALLS['SetToolMetadata'],
+        durable_steps=ECHO_STEPS,
     ),
     'IncludeToolReturnSchemas': CapabilityCase(
         Anonymous('one per `ToolSelector`; several selectors compose'),
-        calls=Calls(ECHO, with_echo(IncludeToolReturnSchemas), durable_steps=ECHO_STEPS),
+        calls=CALLS['IncludeToolReturnSchemas'],
+        durable_steps=ECHO_STEPS,
     ),
     'DeferredCapabilityLoader': CapabilityCase(Anonymous('auto-injected only when absent')),
     'PendingMessageDrainCapability': CapabilityCase(Anonymous('auto-injected only when absent')),
@@ -1081,112 +1036,11 @@ table has a cell for each that it doesn't support. What each scenario checks:
   running across the wait, without the run suspending, and its result arrives.
 - `RunContext.*`: `ctx.emit` and `ctx.enqueue` from a function tool, from inside a durable unit (a
   `@durable_operation`), and from a hook. What the run observes, its custom and capability events and enqueued
-  messages, must be the same after recovery or replay, each once. `SCENARIO_RUNS` scripts them, and the built-in
-  engines' `DurableEngineSuite` subclasses run them.
+  messages, must be the same after recovery or replay, each once. The public `SCENARIO_RUNS`
+  (`pydantic_ai.capabilities.conformance`) scripts them, and every `DurableEngineSuite` subclass runs them.
 """
 
 SCENARIOS: tuple[Scenario, ...] = get_args(Scenario)
-
-
-@dataclass(kw_only=True)
-class ScenarioNote(CustomEvent):
-    """What a scenario's function tool emits: an application event."""
-
-    text: str
-
-
-@dataclass(kw_only=True)
-class ScenarioCapabilityNote(CapabilityEvent, namespace='scenario'):
-    """What a scenario's capability emits, from a hook or a durable unit."""
-
-    text: str
-
-
-def _scenario_tool(*, emit: bool = False, enqueue: bool = False) -> FunctionToolset[None]:
-    """A toolset with one `work` tool, which emits or enqueues from where a function tool runs."""
-    toolset = FunctionToolset[None](id='scenario')
-
-    @toolset.tool
-    async def work(ctx: RunContext[None]) -> str:
-        if emit:
-            await ctx.emit(ScenarioNote(text='tool'))
-        if enqueue:
-            ctx.enqueue('note from the tool')
-        return 'worked'
-
-    return toolset
-
-
-def _after_the_tool(ctx: RunContext[None]) -> bool:
-    """Whether the request about to be made is the one after `work` returned: true once per run, deterministically."""
-    last = ctx.messages[-1] if ctx.messages else None
-    return isinstance(last, ModelRequest) and any(
-        isinstance(part, ToolReturnPart) and part.tool_name == 'work' for part in last.parts
-    )
-
-
-@dataclass
-class _InUnit(AbstractCapability[None]):
-    """Emits or enqueues inside a `@durable_operation`, before the request after `work`."""
-
-    emit: bool = False
-    enqueue: bool = False
-    id: str | None = 'in_unit'
-
-    async def before_model_request(
-        self, ctx: RunContext[None], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        if _after_the_tool(ctx):
-            await self.act(ctx)
-        return request_context
-
-    @durable_operation('act')
-    async def act(self, ctx: RunContext[None]) -> None:
-        if self.emit:
-            await ctx.emit(ScenarioCapabilityNote(text='unit'))
-        if self.enqueue:
-            ctx.enqueue('note from the unit')
-
-
-@dataclass
-class _FromHook(AbstractCapability[None]):
-    """Emits and enqueues from a hook, in workflow code, before the request after `work`."""
-
-    async def before_model_request(
-        self, ctx: RunContext[None], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        if _after_the_tool(ctx):
-            await ctx.emit(ScenarioCapabilityNote(text='hook'))
-            ctx.enqueue('note from the hook')
-        return request_context
-
-
-@dataclass(frozen=True)
-class ScenarioRun:
-    """A scenario the D1 suites run under each engine they cover: one `work` call, then an answer."""
-
-    build: Callable[[], Sequence[AbstractCapability[None] | FunctionToolset[None]]]
-    """The toolset and capabilities the scenario's agent has, besides the engine's durability capability."""
-    observed: tuple[str, ...]
-    """What a correct run observes, each once: `event:<text>` per custom or capability event, `enqueued:<text>`
-    per enqueued message's event, and `message:<text>` per enqueued message in the history."""
-
-
-SCENARIO_RUNS: Mapping[Scenario, ScenarioRun] = {
-    'RunContext.emit_from_tool': ScenarioRun(lambda: [_scenario_tool(emit=True)], ('event:tool',)),
-    'RunContext.enqueue_from_tool': ScenarioRun(
-        lambda: [_scenario_tool(enqueue=True)], ('enqueued:note from the tool', 'message:note from the tool')
-    ),
-    'RunContext.emit_in_unit': ScenarioRun(lambda: [_scenario_tool(), _InUnit(emit=True)], ('event:unit',)),
-    'RunContext.enqueue_in_unit': ScenarioRun(
-        lambda: [_scenario_tool(), _InUnit(enqueue=True)], ('enqueued:note from the unit', 'message:note from the unit')
-    ),
-    'RunContext.emit_enqueue_from_hook': ScenarioRun(
-        lambda: [_scenario_tool(), _FromHook()],
-        ('event:hook', 'enqueued:note from the hook', 'message:note from the hook'),
-    ),
-}
-"""The scenarios the D1 suites run, and what each must observe; the others are run by their capability's tests."""
 
 
 @dataclass(frozen=True)

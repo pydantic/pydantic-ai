@@ -6,7 +6,7 @@ driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 
 | Name | Where | Runs when |
 |------|-------|-----------|
-| `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `opencode-go/deepseek-v4.1-flash` and its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
+| `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `refuseless/deepseek-v4.1-flash-fast` and its [OpenCode Go fallback](#opencode-falls-back-from-refuseless-to-opencode-go). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
 | `douwebot:review-agent-config` | `bots.yml` | one explicit review request for one PR head; the labeling sender must be a `User` with current `write` or `admin` permission. The label is not standing approval. |
 
 `douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
@@ -282,9 +282,16 @@ queue counts as judged only when its group commit is in `main`, read fresh: it r
 whose gate judged it. Otherwise the gate fails. A run for a group commit that `main` already holds and the queue no
 longer lists reports success on all three `Gate:` statuses with the description "Already in `main`; merge-group
 evaluation skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from
-the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch. The
-other two `Gate:` statuses report success on the group commit, because their requirements are enforced before
-admission.
+the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch.
+
+The other two `Gate:` statuses are judged live too, for each carried pull request that is still open, because a status
+from admission can be stale by the time the pull request enters the queue: a wake-up cancelled by a newer event never
+re-evaluates it. As at admission, the run reads each pull request's reviews, review comments and resolved threads, and
+re-reads them with the pull request after evaluating, retrying up to three times and failing every gate when they keep
+changing. It applies the admission rules to the pull request's current head: the size label checks and the clean
+douwebot approval below, and the finding dispositions. A lookup that fails fails the status. `Gate: review findings
+dispositioned` is not a required check, so its merge-group status only reports. A carried pull request that merged or
+closed adds nothing to these two statuses.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
@@ -294,7 +301,7 @@ supersede an empty incomplete review, but cannot erase earlier findings. PR Bots
 reviewer and a trusted publisher that binds the result to its run and head. The gate verifies that
 receipt, so `CI Review` cannot stand in for douwebot even though both can use the same bot account.
 Maintainer-authorized protected-configuration reviews satisfy the same rule.
-A clean OpenCode fallback approval satisfies the same gate as a Claude approval. The review body and receipt identify the engine that served the review: `engine=claude`, `engine=opencode` for OpenCode Go, or `engine=opencode-zai` for OpenCode on the GLM Coding Plan. Reviews from before the Coding Plan replaced DeepInfra carry `engine=opencode-deepinfra`, which the gate still reads.
+A clean OpenCode fallback approval satisfies the same gate as a Claude approval. The review body and receipt identify the engine that served the review: `engine=claude`, `engine=opencode` for OpenCode Go, or `engine=opencode-refuseless` for OpenCode on Refuseless. Older reviews carry `engine=opencode-zai`, from the GLM Coding Plan, or `engine=opencode-deepinfra`, from before the Coding Plan replaced DeepInfra. The gate still reads both.
 An `engine=opencode-zai` review from before the Coding Plan moved to `glm-5.4` names `glm-5.3-flash` in its attribution.
 The gate and the `prior-findings` job read both attributions; `EARLIER_REVIEW_ATTRIBUTIONS` in `publish_douwebot_review.py` lists the earlier ones.
 
@@ -335,7 +342,10 @@ groups, whatever its conclusion, reports the merge group's statuses on that run'
 
 The `Gate: …` commit statuses carry the review verdict. The publisher job succeeds after publishing
 those statuses, including a failing verdict for an unmet requirement. The job fails on publisher errors.
-Publication is serialized per PR or merge group and marks the `Gate:` statuses pending before setup. API errors or
+Publication is serialized per PR or merge group and marks the `Gate:` statuses pending before setup. A status POST
+retries twice on a transient failure (an empty reply, a 5xx, a dropped connection or a timeout), and a final
+step that runs on failure or cancellation sets any gate this run left pending to `error`, so a failed run never
+leaves a gate pending. API errors or
 incomplete data fail closed. After the requirements are met, a new evaluation replaces the previous
 failure through GitHub's latest-per-context commit statuses. Rerun an existing current-head,
 default-branch `PR Review Gates` run to recover from an API failure or delayed observer; do not add
@@ -386,21 +396,21 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   head. A change only to the documentation `is_content` lists selects no security check and passes, but still gets the `area-labeler`. Files
   under `.github/` always get a review, a generated `*.lock.yml` included: Actions runs the lock,
   and nothing checks that it matches its `.md` source.
-- Each review job runs OpenCode with `opencode-go/deepseek-v4.1-flash`, its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan), or the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names, and only read, grep and glob,
+- Each review job runs OpenCode with `refuseless/deepseek-v4.1-flash-fast`, its [OpenCode Go fallback](#opencode-falls-back-from-refuseless-to-opencode-go), or the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names, and only read, grep and glob,
   or a Mistral link of that chain on Mistral's Vibe CLI with only `read_file`, in the douwebot layout: the head is
   confined to `pr-head/` and its agent instruction files are deleted. The prompt lists and diffs only its check's files; the read tools reach both checkouts
   and the gathered PR context, so the model can trace callers. The job validates the model's answer
   against its schema. As in douwebot, the job unwraps a Markdown code fence that ends the answer, then
   validates the JSON object that ends the answer, so prose before the object passes; text after the
   object or the fence still fails. On a link other than the last, an answer that fails the schema first gets one
-  [correction turn](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan) in its own session. A rejected
+  [correction turn](#opencode-falls-back-from-refuseless-to-opencode-go) in its own session. A rejected
   answer reruns the review on the next link of its chain, from scratch; on the last link it fails the review. The
   check's `max_steps` and
   `max_minutes` end a review as `INCOMPLETE`; the defaults are permissive starting values, to be
   tuned down from recorded runs. Token totals are recorded and never capped. With `LOGFIRE_TOKEN`
   set, OpenCode exports its own spans and logs over OTLP, and the runner exports one span per review
   on every outcome, a failed, rejected or cancelled review included. The span names the provider,
-  model and plan of the review's last OpenCode run, such as `the Coding Plan`, and how many runs the
+  model and plan of the review's last OpenCode run, such as `Refuseless`, and how many runs the
   review took. When the review's run completes or reaches its time budget, the span adds its steps,
   tokens, its input, output and cache-read tokens, and its duration. A validated answer adds the
   outcome, the number of findings, and how many findings the review dropped as outside its files or
@@ -410,7 +420,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   run's process failed, the span adds the type, status and provider code of its stream's last
   `error` event, and whether the stream holds a `step_finish`. As each OpenCode run of the review
   ends, a run the chain moved past included, it exports a child
-  [`OpenCode run` span](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan) with the same
+  [`OpenCode run` span](#opencode-falls-back-from-refuseless-to-opencode-go) with the same
   failure fields, a Go limit's window and retry-after, and its own steps and tokens. When Actions
   cancels a job, it sends SIGINT to the step's entry process and SIGTERM 7.5 s later, then kills
   the process tree 2.5 s after that; see
@@ -469,7 +479,7 @@ copy of this workflow but the default branch's scripts, so it cannot test its ow
 
 `category-classify` in `bots.yml` asks Claude Code for the PR's category, and `category-apply` applies it.
 When the Claude subscription rejects a five-hour or seven-day window, `category-classify-opencode` reruns the
-classification with OpenCode and its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan).
+classification with OpenCode on Refuseless and its [OpenCode Go fallback](#opencode-falls-back-from-refuseless-to-opencode-go).
 `category-classify` detects that rejection with douwebot's step, `Detect Claude subscription limit`, which runs
 `.github/scripts/douwebot_usage_limit.py`. Every other Claude failure fails `category-classify`, a revoked or expired
 credential included. On such a failure, the script's job-log error names each of `api_error_status`, `api_error` and
@@ -490,27 +500,27 @@ the message sets. When the execution file is missing or unreadable, the error sa
   and so does a Markdown code fence that wraps the object and ends the answer, as in `PR Review Checks`. Any other
   answer fails the job, and no label is applied. `category-apply` applies the category from whichever job set it.
 
-# OpenCode falls back from OpenCode Go to the GLM Coding Plan
+# OpenCode falls back from Refuseless to OpenCode Go
 
 douwebot's OpenCode fallback and `Category Classify`'s OpenCode fallback start every
-OpenCode run on `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`, a Console key for the Go workspace.
+OpenCode run on `refuseless/deepseek-v4.1-flash-fast` with `REFUSELESS_API_KEY`.
 `PR Review Checks`, `Community Demand`, `Feature Digest`, and OpenCode threat detection start on the same model unless
 [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain.
+Every one of them requires `OPENCODE_API_KEY`, a Console key for the Go workspace.
 `run_with_fallback` in `.github/scripts/douwebot_opencode_run.py` hands a refused run down this chain:
 
-1. `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`.
-2. `zai-coding-plan/glm-5.4` on the Z.AI Coding Plan, with `ZAI_API_KEY`.
-
-OpenCode 2.2.5's bundled catalog lacks `glm-5.4`, so each Coding Plan run's config declares the model with its
-`MODEL_DECLARATIONS` entry. The entry sets the 1,000,000-token context and 131,072-token output limit that
-[models.dev](https://models.dev/api.json) lists, and Z.AI's low reasoning effort (`reasoning_effort: "low"`).
+1. `refuseless/deepseek-v4.1-flash-fast` on Refuseless, with `REFUSELESS_API_KEY`.
+2. `opencode-go/deepseek-v4.1-flash` with `OPENCODE_API_KEY`.
 
 A run moves to the next link when OpenCode exited non-zero and one of these holds:
 
 - The provider refused the run before its first step: the event stream has no `step_finish` event, and its last
   `error` event has a type the refusing provider hands over. That is `provider.go-limit` or `provider.quota` from Go,
-  and `provider.quota` or `provider.rate-limit` from the Coding Plan. OpenCode 2.2.5 retries a rate
-  limit within the run before it writes `provider.rate-limit`, and does not retry the other types; see `isRetryable`
+  and `provider.quota`, `provider.rate-limit`, `provider.transport`, `provider.internal` or `provider.auth` from
+  Refuseless, so the next link also takes a run Refuseless cannot serve. OpenCode 2.2.5 retries within
+  the run before it writes `provider.rate-limit`, `provider.internal` or, as it did for a refused connection,
+  `provider.transport`, so a Refuseless outage reaches the next link only after those retries. It does not
+  retry `provider.go-limit`, `provider.quota` or `provider.auth`; see `isRetryable`
   in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts) and
   `toSessionError` in
   [`to-session-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts).
@@ -520,9 +530,11 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   of that type.
 - The OpenCode Zen free link, which runs with no key, refused the run before its first step with `provider.auth`. Zen
   answers 403 `RegionError` for a model it does not serve in the runner's country, and OpenCode 2.2.5 types any 401 or
-  403 `provider.auth`. No key of the link's own is at fault, so the next link takes the run. A keyed link's
-  `provider.auth` still fails the run: it means a wrong or missing key.
-- The Coding Plan rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
+  403 `provider.auth`. No key of the link's own is at fault, so the next link takes the run. A Refuseless link hands
+  its `provider.auth` over too, and the job log adds a warning annotation that names the plan, never the key,
+  so a rejected `REFUSELESS_API_KEY` shows in the run summary. The keyless Zen link adds none. A Go or Mistral link's `provider.auth` still fails the run: it means a wrong or
+  missing key.
+- A Mistral or Refuseless link rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
 
@@ -561,27 +573,21 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
     normally, hands the run on without a turn. The job log says the turn started.
 
 The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once.
-`douwebot` and `Category Classify` pass no `restart_errors`, so on their chain Go hands a run on only before its
-first step, and a `provider.quota` after a step fails the job. The Coding Plan, the last link there, never restarts
-a run. The chain leaves out a link without its key.
+`douwebot` and `Category Classify` pass no `restart_errors`, so on their chain Refuseless hands a run on before its
+first step, or restarts it after a `provider.rate-limit`, and a `provider.quota` after a step fails the job. Go,
+the last link there, never restarts a run. The chain leaves out a link without its key.
 
-OpenCode 2.2.5 types any HTTP 402, and a Z.AI HTTP 429 whose message names a plan, quota or balance limit,
-`provider.quota`. Those 429s include the 5-hour, weekly and monthly windows (`1308`, `1310`, `1316` to `1321`), an
-expired plan (`1309`), a plan without the model (`1311`) and an empty balance (`1113`). OpenCode types every other 429
-`provider.rate-limit` and retries it within the run, such as `1302` request-rate limits and `1305` overload; see
-`classify` in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts).
-A configured chain's next link takes a run the Coding Plan refused either way, or rate-limited after steps.
+OpenCode 2.2.5 types any HTTP 402, and a 429 whose message names a quota, balance, usage or budget limit,
+`provider.quota`. It types any other 429 `provider.rate-limit` and retries it within the run; see `classify` in [`provider-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts).
 
-Every other failure fails the job, including a rejected key, a provider outage, a time-budget stop, a timeout and an
-invalid answer that no case above hands on, and a refusal or rate limit on the last link. A fallback run, a restart
-included, gets only the rest of the time budget. OpenCode 2.2.5 reads the Coding Plan key from `ZHIPU_API_KEY` only, so
-each Z.AI run sets that variable to the key `ZAI_API_KEY` holds. Each run's config allows only its provider and pins
+Every other failure fails the job, including a time-budget stop, a timeout, a refusal or rate limit on the last link,
+and a rejected key, a provider outage or an invalid answer that no case above hands on. A fallback run, a restart
+included, gets only the rest of the time budget. Each run's config allows only its provider and pins
 the `title`,
 `compaction` and `summary` agents to its model. Its environment holds no provider key but that account's. The job log names the
 model and the plan that served the run. When a run's process fails, the job log names that run's model, its plan, and the
 `type` and `status` of its stream's last `error` event. It also names the provider's `error.code` from that event's
-response body, such as Z.AI's `1302` request-rate limit or `1305` overload, both of which OpenCode types
-`provider.rate-limit`. A body without an `error` object gives its top-level `code` instead. A Vibe run's failure is named
+response body, such as Mistral's `1300` rate limit. A body without an `error` object gives its top-level `code` instead. A Vibe run's failure is named
 from Vibe's own records instead; see [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain).
 For a `provider.go-limit`, it also names the OpenCode Go usage window that refused the run,
 from the response body's `metadata.limitName`, such as `5 hour`, `weekly` or `monthly`, and the event's `retryAfterMs`,
@@ -595,7 +601,7 @@ stream or answer, the job log names the reason: a fixed message from `final_text
 `.github/scripts/douwebot_opencode_result.py`, the sorted validation error types, or the exception's class name. A
 `json_invalid` type adds the JSON parser's message, such as `trailing characters at line 40 column 1`, only when it is
 shaped like fixed text and a line and column. It never prints model text, because the answer can hold a private
-report. A Z.AI run sends Z.AI the same content a Go run sends Go. Start any new CI OpenCode run through
+report. Start any new CI OpenCode run through
 `run_with_fallback`.
 
 With `LOGFIRE_TOKEN` set, `run_with_fallback` makes each run export OpenCode's spans and logs to Logfire over OTLP.
@@ -630,10 +636,6 @@ Threat detection's `gh-aw.detector.result` span also records each detection's ag
 Vibe attempts via `gh-aw-opencode-detector-usage.json`, falling back to OpenCode streams) and outcome, plus the
 provider and plan of its last run, which the detector step writes as its `provider` and `plan` outputs.
 
-The Coding Plan runs draw on the same account as Pydanty; see
-[Shared Z.AI account limits](#shared-zai-account-limits). `PR Review Checks` starts several reviews per pull request
-in parallel, so one Go limit can move all of them onto the Coding Plan at once.
-
 ## `PR_REVIEW_MODEL_CHAIN` replaces the `PR Review Checks` chain
 
 `PR Review Checks`, `Community Demand` (`community-demand.yml`), `Feature Digest` (`feature-digest.yml`), and gh-aw
@@ -654,13 +656,13 @@ The value is a JSON list of entries, tried in order. Each entry holds exactly tw
 - `secret`: the name of the repository secret the link runs with, or `null` for a provider that serves without a key.
 
 `CHAIN_LINKS` in `.github/scripts/douwebot_opencode_run.py` pairs each provider with the secrets it accepts. An entry
-outside this table makes the whole value invalid:
+outside this table makes the whole value invalid, and the caller runs the default chain above, which starts with
+Refuseless. The retired `zai-coding-plan` provider (`ZAI_API_KEY`) is one such entry: rewrite a value that names it.
 
 | Provider | `secret` | Plan the job log names |
 |---|---|---|
 | `opencode-go`, OpenCode Go | `OPENCODE_API_KEY` | `OpenCode Go` |
 | `opencode-go`, a second OpenCode Go subscription | `OPENCODE_API_KEY_2` | `OpenCode Go 2` |
-| `zai-coding-plan`, the GLM Coding Plan | `ZAI_API_KEY` | `the Coding Plan` |
 | `opencode`, OpenCode Zen | `null` | `the OpenCode Zen free tier` |
 | `mistral`, Mistral's API through Mistral's Vibe CLI | `MISTRAL_API_KEY` | `Mistral Vibe` |
 | `mistral`, a second Mistral subscription | `MISTRAL_API_KEY_2` | `Mistral Vibe 2` |
@@ -679,8 +681,7 @@ the `PR Review Checks` cases included:
 - Consecutive entries on one model rotate by the run number plus the check's place in the `detect` matrix, so they
   take turns being tried first.
 - The config of each configured link's run declares the link's model, so OpenCode 2.2.5 runs a model its bundled
-  catalog lacks, such as `hy4-flash-free`. The declaration is the model's `MODEL_DECLARATIONS` entry, or empty for a
-  model without one. An empty declaration leaves a model the catalog has unchanged.
+  catalog lacks, such as `hy4-flash-free`. The declaration is empty, which leaves a model the catalog has unchanged.
 - Without a key, OpenCode 2.2.5 sends Zen the key `public` and runs only Zen's free models. A keyless link to a paid
   Zen model, such as `opencode/gemini-3.1-pro`, fails with `provider.no-route` and fails the review. Zen's free usage
   is limited. Zen reports a spent allowance as `FreeUsageLimitError`, which OpenCode 2.2.5 types `provider.free-limit`.
@@ -692,11 +693,11 @@ the `PR Review Checks` cases included:
 - A Refuseless link's run config also declares the provider: its package, endpoint and key variable
   (`PROVIDER_DECLARATIONS`), so the run does not depend on the catalog OpenCode 2.2.5 fetches while it runs. It hands a
   run on after `provider.quota`, its [402 codes](https://docs.refuseless.com/guides/errors.md), or
-  `provider.rate-limit`, its 429 codes, before the run's first step, and restarts it after a `provider.rate-limit` once
+  `provider.rate-limit`, its 429 codes, before the run's first step, and after `provider.transport`,
+  `provider.internal` or `provider.auth` there, so an outage or a rejected key does not fail the run. It restarts it after a `provider.rate-limit` once
   it took steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
-  mid-run included. Its string error codes do not print in the job log. Threat detection does not pass
-  `REFUSELESS_API_KEY`, so it leaves a Refuseless link out. A Refuseless run sends Refuseless the same content a Go run
-  sends Go, and Refuseless's [docs](https://docs.refuseless.com) state no data retention or training terms.
+  mid-run included. Its string error codes do not print in the job log. A Refuseless run sends Refuseless the same content a Go run
+  sends Go, and Refuseless's [docs](https://docs.refuseless.com) say nothing about data retention or training.
 - A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
   entry's `secret` names. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
   declares. Mistral bills usage through Vibe to the subscription's Vibe allowance, and the same key's usage through any
@@ -727,19 +728,20 @@ the `PR Review Checks` cases included:
     failure, for up to 5 minutes before it gives up, and never retries a 402. The job log leaves out Vibe's own stderr,
     which repeats the provider's response body. A Mistral link hands a run on after `provider.quota` or
     `provider.rate-limit` before the run's first step, and restarts it after a `provider.rate-limit` once it took steps,
-    as the Coding Plan does. It also restarts a run after the `PR Review Checks` failures that restart a Go link. Vibe
+    as a Refuseless link does. It also restarts a run after the `PR Review Checks` failures that restart a Go link. Vibe
     exports no telemetry of its own; the runner's spans record its runs.
   - Mistral's per-minute token limit does not count cached prompt tokens. A Mistral run sends Mistral the same content
     a Go run sends Go. Before a chain names a Mistral link, turn model training off in the key's Mistral org, in both
     its Vibe toggle (Admin panel → Manage → Vibe → Privacy) and its API toggle (Admin panel → Privacy), which are
     [separate](https://help.mistral.ai/en/articles/455207).
 
-This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free tier:
+This value runs DeepSeek on Go, then on Refuseless, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free
+tier:
 
 ```json
 [
   {"model": "opencode-go/deepseek-v4.1-flash", "secret": "OPENCODE_API_KEY"},
-  {"model": "zai-coding-plan/glm-5.4", "secret": "ZAI_API_KEY"},
+  {"model": "refuseless/deepseek-v4.1-flash-fast", "secret": "REFUSELESS_API_KEY"},
   {"model": "opencode-go/hy4-flash-free", "secret": "OPENCODE_API_KEY"},
   {"model": "opencode/hy4-flash-free", "secret": null}
 ]
@@ -912,7 +914,7 @@ The agent job runs every setup step before a step that checks out a PR:
 
 gh-aw runs threat detection only on its Copilot, Claude and Codex engines.
 `shared/engine-refuseless.md` sets `safe-outputs.threat-detection.engine: false` and runs our own detector as detection post-steps.
-`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or the default `opencode-go/deepseek-v4.1-flash` → Z.AI Coding Plan fallback when unset).
+`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain).
 The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`.
 
 - Keep the detector step's id `detection_agentic_execution`. gh-aw's conclusion step reads that step's outcome.
@@ -920,7 +922,7 @@ The post-steps check the script out from the default branch and install OpenCode
 - OpenCode runs with douwebot's read-only lockdown in `/tmp/gh-aw/threat-detection`. It cannot read the repository workspace.
 - A valid verdict writes `detection_result.json` without reasons and `detection_result_full.json` with them.
 - An invalid verdict writes `THREAT_DETECTION_STATUS: reason=invalid_report_exhausted` to `detection.log`, which concludes as `parse_error`.
-  An OpenCode failure is retried `GH_AW_HARNESS_MAX_RETRIES` times. A Coding Plan fallback runs inside its attempt and does not count as a retry.
+  An OpenCode failure is retried `GH_AW_HARNESS_MAX_RETRIES` times. A fallback run runs inside its attempt and does not count as a retry.
   After the last retry fails, the detector writes `reason=engine_error`, which concludes as `agent_failure`.
   An invalid verdict is not retried.
   A run that reaches the script's deadline, two minutes before the step's 15, writes `reason=engine_timeout`, which concludes as `agent_failure`, and stops.
@@ -947,26 +949,6 @@ Local Task evidence is an execution check, not attestation against a compromised
 
 The separate PR publication job uses the existing Docs app and retains protected-file review.
 The validator's regressions live in `.github/scripts/test_weekly_ce_audit.py`; use the compilation rules above when changing the workflow source.
-
-## Shared Z.AI account limits
-
-Treat Pydanty and the [OpenCode fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan)
-as consumers of one Z.AI account. The GitHub `ZAI_API_KEY` and Pydanty's production credential use that account.
-Correlate overlapping workflow and Pydanty requests when investigating rate-limit failures.
-Include delegates and SDK retries in the request timeline.
-
-Record the endpoint, model, HTTP status, provider `error.code`, and any `Retry-After` or quota reset time.
-For abnormal streaming termination without an error code, record `finish_reason`.
-Use [Z.AI's error codes](https://docs.z.ai/api-reference/api-code) to distinguish
-`1302` request rate limits, `1305` temporary overload, and quota exhaustion such as `1308` or `1310`.
-HTTP 429 alone does not identify the failure.
-
-Check the [Coding Plan usage policy](https://docs.z.ai/devpack/usage-policy) for concurrency.
-Check the [usage credit allowance](https://docs.z.ai/devpack/overview#usage-credit-allowance) for 5-hour and weekly quotas.
-Concurrency changes with plan tier and resource availability.
-Read account-specific values from the [rate-limit console](https://z.ai/manage-apikey/rate-limits).
-Do not infer an account limit from Pydanty's observed concurrency or the provider's project-count recommendations.
-A healthy usage-quota check does not establish spare request concurrency.
 
 ## Policy guard
 

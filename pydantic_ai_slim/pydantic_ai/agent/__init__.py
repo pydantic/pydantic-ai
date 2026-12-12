@@ -1502,6 +1502,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """Construct an Agent from a spec dict or `AgentSpec`.
 
         This allows defining agents declaratively in YAML/JSON/dict form.
+        It constructs the class it's called on, so a subclass gets an instance of itself.
+        The subclass's `__init__` must accept the keyword arguments passed to it, or the call raises `TypeError`.
         Keyword arguments supplement the spec: scalar spec fields (like `name`,
         `retries`) are used as defaults that explicit arguments override, while
         `capabilities` from both sources are merged.
@@ -1568,7 +1570,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             model_from_spec(validated_spec.model, custom_provider_types) if validated_spec.model is not None else None
         )
 
-        agent = Agent(
+        agent = cls(
             model=effective_model,
             output_type=effective_output_type,
             instructions=merged_instructions or None,
@@ -1746,7 +1748,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """Construct an Agent from a YAML or JSON spec file.
 
         This is a convenience method equivalent to
-        `Agent.from_spec(AgentSpec.from_file(path), ...)`.
+        `Agent.from_spec(AgentSpec.from_file(path), ...)`. Like `from_spec`, it constructs the class it's called on.
 
         The file format is inferred from the extension (`.yaml`/`.yml` or `.json`)
         unless overridden with the `fmt` argument.
@@ -4142,6 +4144,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         skipping it uses a capability that overrides `for_agent` (e.g. the durability capabilities)
         unbound, a silent divergence. KEEP the two call sites in sync.
         """
+        # Combined before they bind, as the agent's own are at construction, so `for_run` resolves one of each `id`.
+        extra_capabilities = _combine_layer_duplicates(extra_capabilities)
         root = self._effective_root_capability()
         _reject_second_of_a_kind([root, *extra_capabilities])
         _reject_under_a_new_engine([root, *extra_capabilities], unbound=extra_capabilities)
@@ -6061,6 +6065,21 @@ def _run_instrumentation_settings(
             if isinstance(inner := _innermost_capability(leaf), InstrumentationCap):
                 instrumentations.append(inner)
     return instrumentations[-1].settings if instrumentations else default
+
+
+def _combine_layer_duplicates(
+    layer: list[AbstractCapability[AgentDepsT]],
+) -> list[AbstractCapability[AgentDepsT]]:
+    """`layer` with the capabilities that share an `id` combined into one, so `for_run` resolves that one.
+
+    `for_run` resolves each of a layer's capabilities on its own, so two that share an `id` would each build what they
+    contribute to the run, such as the capability `Skills` builds for each skill, before `combine` could make them one.
+    The agent's own capabilities were combined when it was constructed.
+    """
+    ids = [leaf.id for capability in layer for leaf in leaf_capabilities(capability) if leaf.id is not None]
+    if len(ids) == len(set(ids)):
+        return layer
+    return [_combine_duplicate_capabilities(CombinedCapability(list(layer)), [layer])]
 
 
 def _compose_run_capabilities(

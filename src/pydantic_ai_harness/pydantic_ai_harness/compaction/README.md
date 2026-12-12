@@ -65,6 +65,17 @@ flowchart TB
 discarding earlier request-only edits even when it has nothing to shorten. List request-only
 injectors such as `Memory` after it so they apply to the clamped request.
 
+## Searching compacted history
+
+Compaction drops or rewrites older turns, so exact details can end up only in a summary's
+paraphrase. To keep the original turns findable, add [`StepPersistence`](../step_persistence/) and
+[`ConversationSearch`](../conversation_search/) on the same store alongside the compaction
+capability: search writes nothing itself, and reads the snapshots `StepPersistence` saved, which
+still hold the original turns. Over a plain `HistorySource` it scores only the newest
+`max_scanned_messages` in-scope messages and warns when it cuts the corpus, so pass a
+`SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay
+searchable.
+
 ## Triggers
 
 The strategies decide how to compact, not when. Pydantic AI [compacts when something on the run
@@ -1512,17 +1523,22 @@ SlidingWindowCompaction(keep_messages=40, receipts=True)
   capability parts out of the dump, so history the client sends back has no receipts.
 - **Transcript handle.** Attach a capability exposing `compaction_transcript_handle() -> str | None`
   (the `TranscriptHandleProvider` protocol), such as `StepPersistence`, which returns its `run_id`,
-  and the receipt gains a `Persisted run handle: <handle>` line. The handle points to the persisted
-  *run*, not a pristine transcript: compaction's edits persist, so the run's latest snapshot holds
-  the **compacted** history and does not recover what was dropped. A store keeping per-step
-  snapshots may still hold pre-compaction steps, subject to its retention (`max_snapshots_per_run`
-  on the shipped stores); check it before promising an agent it can read the original.
+  and the receipt gains a `Persisted run handle: <handle>` line, from a provider with `'operator'`
+  authority and for an identifier-shaped handle (letters, digits and `._:/-`, up to 200 characters)
+  only: the receipt is in the application's voice, so any other handle is left out of its text. Only
+  the shape is checked, not where the handle came from: an identifier-shaped handle, such as a
+  client's thread ID used as the `run_id`, is stated as is. A handle is recorded on the span event
+  only when trace content capture is on. The handle points to the persisted *run*, not a pristine
+  transcript: compaction's edits persist, so the run's latest snapshot holds the **compacted**
+  history and does not recover what was dropped. A store keeping per-step snapshots may still hold
+  pre-compaction steps, subject to its retention (`max_snapshots_per_run` on the shipped stores); check
+  it before promising an agent it can read the original.
 - **Attribution.** The receipt's `by` attribution uses the bridge prefix's coarse family heuristic,
   with [the same approximations](#anchored-incremental-summarization-and-the-cross-model-bridge).
 - **Observability.** Each receipt is also a `compaction.receipt` event on the `compact_messages`
   span, with `compaction.receipt.strategy`, `compaction.receipt.messages_dropped`,
-  `compaction.receipt.tokens_dropped`, `compaction.receipt.by`, and `compaction.receipt.handle` when
-  a handle was found.
+  `compaction.receipt.tokens_dropped`, `compaction.receipt.by`, and, when a handle was found and trace
+  content capture is on, `compaction.receipt.handle`.
 
 Receipts are opt-in (`receipts=False` by default) because they add a message the model reads.
 

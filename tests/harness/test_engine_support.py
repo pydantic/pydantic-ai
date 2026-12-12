@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import re
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -18,9 +19,12 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.conformance import CALLS as CORE_CALLS, SCENARIO_RUNS
 from pydantic_ai.durable_exec.conformance import DurableEngineSuite, EngineRun, Recovery, Support
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
 
+from .. import capability_cases as core
 from .._inline_snapshot import snapshot
 from ..append_only import discover_capabilities
 from ..capability_cases import (
@@ -30,7 +34,6 @@ from ..capability_cases import (
     ENGINE_SUPPORT_MODULES,
     ENGINES,
     PENDING_ENGINES,
-    SCENARIO_RUNS,
     SCENARIOS,
     UNTESTED_ISSUE,
     Contract,
@@ -39,9 +42,9 @@ from ..capability_cases import (
     engine_table,
 )
 from ._contracts import CASES, PUBLIC
-from ._durable_cases import BuiltInEngineSuite, build_case
+from ._durable_cases import BuiltInEngineSuite, build_case, suite_cases
 from ._recording_durability import RecordingDurability
-from .capability_cases import HARNESS_CAPABILITY_PACKAGES
+from .capability_cases import CASES as HARNESS_CASES, HARNESS_CAPABILITY_PACKAGES
 
 REPO_ROOT = Path(__file__).parents[2]
 
@@ -321,7 +324,59 @@ def test_the_suites_run_every_run_context_scenario() -> None:
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
     run_context = {scenario for scenario in SCENARIOS if scenario.startswith('RunContext.')}
-    assert run_context == set(SCENARIO_RUNS)
+    assert run_context == {scenario for scenario in SCENARIO_RUNS if scenario.startswith('RunContext.')}
+    assert set(SCENARIO_RUNS) <= set(SCENARIOS)
+    assert not any(scenario.startswith('BackgroundTools.') for scenario in SCENARIO_RUNS), sorted(SCENARIO_RUNS)
+
+
+def test_the_cases_refer_to_the_public_calls() -> None:
+    """A public `Calls` is defined once, in its package's `conformance` module, and its case refers to it.
+
+    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    for public, cases in ((CORE_CALLS, core.CASES), (HARNESS_CALLS, HARNESS_CASES)):
+        for name, calls in public.items():
+            case = cases[name].calls
+            assert name in PUBLIC and case is not None, f'{name} has public calls but no case that refers to them'
+            assert case is calls, f'{name} defines its calls again instead of referring to `CALLS[{name!r}]`'
+
+
+def test_test_only_cases_only_shrink() -> None:
+    """The cases whose calls need a stand-in from the tests, which only the built-in engines run.
+
+    A third-party engine's `HarnessDurableEngineSuite` runs every other case the built-in ones do. A case leaves
+    this list when its stand-in goes public and its calls move to `CALLS`; none joins it.
+
+    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    built_in = suite_cases(DURABLE_DBOS, 'dbos')
+    assert set(HarnessDurableEngineSuite.cases) <= set(built_in)
+    assert sorted(set(built_in) - set(HarnessDurableEngineSuite.cases)) == snapshot(
+        [
+            'Advisor',
+            'BrowserUse',
+            'ComputerUse',
+            'DayAI',
+            'ExaAgent',
+            'ExaSearch',
+            'FirecrawlSearch',
+            'GitHub',
+            'Grain',
+            'KeenableSearch',
+            'Linear',
+            'LocalStack',
+            'LogfireMCP',
+            'Notion',
+            'Ordinal',
+            'PostHog',
+            'Pylon',
+            'Slack',
+            'SmartSearch',
+            'StackOne',
+            'YouResearch',
+            'YouSearch',
+        ]
+    )
 
 
 def test_the_compatibility_page_is_current(capsys: pytest.CaptureFixture[str]) -> None:
@@ -332,3 +387,55 @@ def test_the_compatibility_page_is_current(capsys: pytest.CaptureFixture[str]) -
     for engine in ENGINES:
         _table(engine)
     assert durable_exec_support.main([]) == 0, capsys.readouterr().err
+
+
+def _harness_modules_needing(extra: str) -> set[str]:
+    """The imported Harness modules that import `extra`, directly or through another Harness module."""
+    harness = {name: module for name, module in sys.modules.items() if name.split('.')[0] == 'pydantic_ai_harness'}
+
+    def references(module: ModuleType) -> set[str]:
+        names = (
+            value.__name__ if isinstance(value, ModuleType) else getattr(value, '__module__', None)
+            for value in vars(module).values()
+        )
+        return {name for name in names if isinstance(name, str)}
+
+    needing = {
+        name for name, module in harness.items() if any(ref.split('.')[0] == extra for ref in references(module))
+    }
+    while added := {name for name, module in harness.items() if name not in needing and references(module) & needing}:
+        needing |= added
+    return needing
+
+
+@pytest.mark.parametrize(
+    'extra', ['pydantic_monty', 'yaml', 'json_repair', 'PIL', 'jupyter_client', 'stackone_defender']
+)
+def test_the_harness_conformance_module_imports_without_an_extra(extra: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing extra skips only the cases that need it, so `pydantic_ai_harness.conformance` imports without it.
+
+    The module is imported again with the extra unavailable, and every Harness module that needs it forgotten, so a
+    top-level import of one of them fails here. Nothing else is imported again, which would register its event types
+    twice. It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    for name in {'pydantic_ai_harness.conformance', *_harness_modules_needing(extra)}:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    # `None` in `sys.modules` makes importing the module raise `ModuleNotFoundError`, as when it isn't installed.
+    monkeypatch.setitem(sys.modules, extra, None)
+    importlib.import_module('pydantic_ai_harness.conformance')
+
+
+def test_the_docs_name_every_extra_a_public_harness_case_needs() -> None:
+    """The extras table in "Checking an engine" names each extra a public Harness case's builder imports from.
+
+    Each such import names its extra in a trailing comment, as `[coder]`. A third-party engine's CI job that sets
+    `PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS` installs what the table lists, so a case the table misses fails there.
+
+    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    builders = (REPO_ROOT / 'src/pydantic_ai_harness/pydantic_ai_harness/conformance.py').read_text()
+    docs = (REPO_ROOT / 'docs/durable_execution/backends.md').read_text()
+    table = docs[docs.index('The cases that need one are:') :].split('\n\n')[1]
+    assert set(re.findall(r'`pydantic-ai-harness\[([a-z-]+)\]`', table)) == set(
+        re.findall(r'# `\[([a-z-]+)\]`', builders)
+    )
