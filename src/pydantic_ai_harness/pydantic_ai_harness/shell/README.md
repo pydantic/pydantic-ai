@@ -305,7 +305,8 @@ file tools and stops the command with the `kill` command the result names.
   by the handles, even if the command is still running. Its exit code comes
   from the launcher's wait on the process, as `run_command`'s does, so a write
   to the status file does not change it. A command still running when the wait
-  ends reports `exit_code` null, even if it exits a moment later, and so does a call a durable retry attached to a job an earlier attempt launched: no launcher of that call waited on the command.
+  ends reports `exit_code` null, even if it exits a moment later. So does a call that a durable retry attached to a
+  job launched by an earlier attempt, since no launcher in that call waited on the command.
 - **Background** returns the handles at once.
 
 The exit code of a background command, and the one `check_command` and
@@ -366,7 +367,7 @@ text. Hooks (`after_tool_execute`, `wrap_tool_execute`) and result guards see th
 [`for_tool_result_text`](../guardrails/#tool-calls) so `metadata` survives redaction.
 
 A result `max_output_chars` cut without leaving room for the `[... output truncated` marker is a bare tail that reads as
-the command\'s own output, so it comes back as a `ToolReturn` with `truncated: True` added to its `metadata` (alone, for the
+the command's own output, so it comes back as a `ToolReturn` with `truncated: True` added to its `metadata` (alone, for the
 tools that return text). It is not the `truncated` of `CommandFinishedEvent`.
 
 ## Working directory
