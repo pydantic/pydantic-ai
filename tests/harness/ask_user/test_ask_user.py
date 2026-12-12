@@ -1674,6 +1674,10 @@ class TestAnswerNotes:
                     'https://private-bucket.storage.googleapis.com/note.txt',
                 )
             ],
+            *[
+                ((VideoUrl(url),), 'provider-uploaded file references')
+                for url in ('https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'https://youtu.be/dQw4w9WgXcQ')
+            ],
         ],
     )
     def test_invalid_note_content(self, note: tuple[UserContent, ...], message: str) -> None:

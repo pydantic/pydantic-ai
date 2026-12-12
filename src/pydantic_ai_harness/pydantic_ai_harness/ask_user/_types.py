@@ -11,7 +11,7 @@ from uuid import uuid4
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from typing_extensions import TypedDict
 
-from pydantic_ai._utils import is_provider_file_url
+from pydantic_ai._utils import is_provider_file_url, is_youtube_url
 from pydantic_ai.messages import (
     CachePoint,
     FileUrl,
@@ -248,7 +248,7 @@ def _check_note_file(item: UserContent) -> None:
         if item.force_download is not False:
             raise ValueError('file URLs must use `force_download=False`')
         # Some models pass these on for their provider to resolve with the application's credentials.
-        if is_provider_file_url(item.url):
+        if is_provider_file_url(item.url) or is_youtube_url(item.url):
             raise ValueError('must not contain provider-uploaded file references')
     elif isinstance(item, UploadedFile):
         raise ValueError('must not contain provider-uploaded file references')
