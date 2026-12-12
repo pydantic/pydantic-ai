@@ -4802,7 +4802,10 @@ def test_model_response_provider_url_digests_equal_values_alike():
 
 
 def test_model_response_provider_url_is_redacted_when_history_is_loaded():
-    """Unit test: a recording never holds a raw credential URL, which only history stored before this change does. History stored before URLs were redacted still holds the credential: loading it removes it."""
+    """Unit test: only history stored before redaction holds a raw credential URL, which no recording does.
+
+    Loading it redacts it.
+    """
     stored = ModelMessagesTypeAdapter.dump_json([ModelResponse(parts=[TextPart('hi')], provider_url=REDACTED_URL)])
     raw_history = stored.replace(REDACTED_URL.encode(), CREDENTIAL_URL.encode())
     assert CREDENTIAL_URL.encode() in raw_history

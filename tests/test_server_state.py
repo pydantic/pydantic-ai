@@ -109,6 +109,7 @@ def test_accepts_server_state_compares_query_values_by_digest(base_url: str, sto
 
 
 def test_configured_digest_shaped_value_is_shown_and_recorded_as_is():
+    """Unit test: the subject is how a configured URL is recorded and printed, which no provider response varies."""
     provider = OpenAIProvider(base_url='https://proxy.example/v1?key=REDACTED-0123abcd', api_key='k')
     recorded = response(provider_url=provider.base_url).provider_url
     assert recorded == provider.base_url == 'https://proxy.example/v1/?key=REDACTED-0123abcd'
