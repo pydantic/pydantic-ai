@@ -4685,7 +4685,7 @@ def test_masked_arguments_compare_a_single_dict_argument_with_the_models_argumen
 def test_an_execute_hook_that_changes_nothing_leaves_a_converted_value_as_the_model_sent_it(
     capfire: CaptureLogfire,
 ) -> None:
-    """A date the model sends as a string is a date to the tool: the span still shows the string, as on main.
+    """A number the model sends as a string is an int to the tool: the span still shows the string, as on main.
 
     Harness capabilities such as `Permissions` and `ToolBudgets` override an execute hook without changing any
     argument, so marking every converted value would change what their users' spans show.
@@ -4700,7 +4700,7 @@ def test_an_execute_hook_that_changes_nothing_leaves_a_converted_value_as_the_mo
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
             return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(parts=[ToolCallPart('book', '{"when": "2024-01-01",  "count": 2}', tool_call_id='c1')])
+        return ModelResponse(parts=[ToolCallPart('book', '{"when": "2024-01-01",  "count": "5"}', tool_call_id='c1')])
 
     agent = Agent(
         FunctionModel(model_fn),
@@ -4719,7 +4719,7 @@ def test_an_execute_hook_that_changes_nothing_leaves_a_converted_value_as_the_mo
     agent.run_sync('Hello')
 
     assert booked == [datetime.date(2024, 1, 1)]
-    assert _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments'] == {'when': '2024-01-01', 'count': 2}
+    assert _get_tool_span(capfire)['attributes']['gen_ai.tool.call.arguments'] == {'when': '2024-01-01', 'count': '5'}
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
