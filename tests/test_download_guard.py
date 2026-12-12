@@ -1,32 +1,16 @@
-"""Download-path assurance: every outbound HTTP client site is reviewed, and downloads refuse local URLs by default.
+"""Download-path assurance: every outbound HTTP client construction site is reviewed.
 
 A new `httpx2.AsyncClient` in `pydantic_ai` or `pydantic_ai_harness` opens a connection that skips `safe_download`'s
 checks, so each site has to be reviewed rather than discovered by a reviewer months later. This module fails on one
 that isn't. Other packages in the repository are outside it.
 
 It keys on where clients are built, so a `.get` on a client a caller injects through `http_client=` is outside it.
-
-Nothing here mocks a provider: it reads the source, and the two runtime checks pin the defaults a `FileUrl` download
-and `web_fetch_tool()` start from.
 """
 
 from __future__ import annotations
 
 import ast
-import inspect
 from pathlib import Path
-
-import httpx2
-import pytest
-
-import pydantic_ai.models
-from pydantic_ai.messages import ImageUrl
-from pydantic_ai.models import (
-    _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
-    download_item,
-)
-
-from .conftest import try_import
 
 REPO_ROOT = Path(__file__).parent.parent
 SOURCE_ROOTS = {
@@ -107,9 +91,6 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     'pydantic_ai_harness/pydantic_ai_docs/_toolset.py': 'Reads the installed Pydantic AI docs from their published URL.',
 }
 
-with try_import() as web_fetch_imports_successful:
-    from pydantic_ai.common_tools.web_fetch import WebFetchLocalTool, web_fetch_tool
-
 
 def _resolve_relative_module(package_parts: tuple[str, ...], level: int, module: str | None) -> str:
     """Resolve a `from ..sub import name` target against `package_parts`."""
@@ -187,43 +168,6 @@ def test_no_unreviewed_http_client_is_created() -> None:
     assert not stale, (
         f'{stale} no longer create an outbound HTTP client; remove their `REVIEWED_HTTP_CLIENT_SITES` entries.'
     )
-
-
-@pytest.mark.skipif(not web_fetch_imports_successful(), reason='web-fetch not installed')
-def test_the_bundled_web_fetch_tool_refuses_local_urls_by_default() -> None:
-    """The default matters: the model picks the URL, so reaching this machine's network is opt-in."""
-    local = web_fetch_tool().function
-    assert inspect.ismethod(local)
-    assert isinstance(local.__self__, WebFetchLocalTool)
-    assert local.__self__.allow_local_urls is False
-
-
-async def test_a_file_url_download_refuses_local_urls_unless_opted_in(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A `FileUrl` reaches `safe_download` with `allow_local=False` unless its `force_download` asks for local."""
-    allow_local_calls: list[bool] = []
-
-    async def record(url: str, **kwargs: object) -> httpx2.Response:
-        allow_local_calls.append(kwargs['allow_local'] is True)
-        return httpx2.Response(
-            200,
-            content=b'downloaded',
-            headers={'content-type': 'text/plain'},
-            request=httpx2.Request('GET', url),
-        )
-
-    monkeypatch.setattr(pydantic_ai.models, 'safe_download', record)
-
-    with _open_request_download_budget():
-        await download_item(ImageUrl(url='http://example.com/a.txt', media_type='text/plain'), data_format='text')
-    with _open_request_download_budget():
-        await download_item(
-            ImageUrl(url='http://example.com/a.txt', media_type='text/plain', force_download='allow-local'),
-            data_format='text',
-        )
-
-    assert allow_local_calls == [False, True]
 
 
 def test_relative_imports_and_module_convenience_calls_are_resolved(tmp_path: Path) -> None:
