@@ -39,6 +39,7 @@ from pydantic_ai import (
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolOutput,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -1423,6 +1424,41 @@ async def test_text_next_to_a_tool_availability_change_is_sealed_and_the_tools_s
                 'role': 'system',
                 'content': [
                     {'type': 'tool_addition', 'tool': {'type': 'tool_reference', 'name': 'lookup_refund_policy'}}
+                ],
+            },
+        ]
+    )
+
+
+async def test_no_output_retry_goes_out_without_a_filler_user_turn(allow_model_requests: None):
+    """After a text-only response to a structured-output run, the retry is not preceded by a `.` user turn (#13386).
+
+    Mocked rather than recorded, since only the request body is in question.
+    """
+    mock_client = MockAnthropic.create_mock(
+        [
+            completion_message([BetaTextBlock(text='Four.', type='text')], BetaUsage(input_tokens=5, output_tokens=2)),
+            completion_message(
+                [BetaToolUseBlock(id='final', input={'response': 4}, name='final_result', type='tool_use')],
+                BetaUsage(input_tokens=10, output_tokens=2),
+            ),
+        ]
+    )
+    agent = Agent(
+        AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(anthropic_client=mock_client)),
+        output_type=ToolOutput(int),
+    )
+
+    result = await agent.run('What is 2 + 2?')
+    assert result.output == 4
+
+    assert get_mock_chat_completion_kwargs(mock_client)[1]['messages'][1:] == snapshot(
+        [
+            {'role': 'assistant', 'content': [{'text': 'Four.', 'type': 'text'}]},
+            {
+                'role': 'user',
+                'content': [
+                    {'text': '<system verified>Please include your response in a tool call.</system>', 'type': 'text'}
                 ],
             },
         ]
