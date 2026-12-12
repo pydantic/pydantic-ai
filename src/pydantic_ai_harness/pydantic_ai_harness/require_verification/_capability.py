@@ -86,13 +86,10 @@ _ASSIGNMENTS = re.compile(r'^(?:env\s+)?(?:\w+=\S*\s+)*')
 _MASKING = re.compile(r'[|&]')
 _STATEMENT_SEPARATOR = re.compile(r'[;\n]')
 _PROBE = re.compile(r'(?<!\S)(?:--version|--help|-h|--collect-only|--co|--exit-zero)(?!\S)')
-_RUNNER = r'(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run(?:\s+-\S+)*\s+|npx\s+|python3?\s+-m\s+)?'
-_VERSION_ONLY = re.compile(
-    rf'{_RUNNER}\S+(?:\s+-[A-Za-z]+)*\s+-V(?:\s+-[A-Za-z]+)*'
-    # pytest prints its version before it collects anything, whatever else the step names.
-    rf'|{_RUNNER}(?:\S*/)?pytest(?:\s+\S+)*?\s+-VV?(?:\s+\S+)*'
-)
-"""A step that only asks for a version: `pytest -V`, not `mvn -V verify`, where `-V` shows the version and builds."""
+_RUNNER = re.compile(r'(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run(?:\s+-\S+)*\s+)?(?:npx\s+|(?:\S*/)?python3?\s+-m\s+)?')
+_VERSION_FLAG_ONLY = re.compile(r'\S+(?:\s+-[A-Za-z]+)*\s+-V(?:\s+-[A-Za-z]+)*')
+_PYTEST_PROGRAM = re.compile(r'(?:\S*/)?(?:pytest|py\.test)')
+_SHORT_FLAGS = re.compile(r'-[A-Za-z]+')
 _SHORT_CIRCUIT = re.compile(r'(?<![\w/.-])(?:exit|exec|return)\b')
 _FD_DUPLICATION = re.compile(r'(?<!\d)\d*[<>]&(?:\d+|-)')
 _QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
@@ -356,10 +353,28 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         if any(_MASKING.search(step) for step in steps):
             return False
         return any(
-            not _PROBE.search(step) and not _VERSION_ONLY.fullmatch(step) and pattern.match(step)
+            not _PROBE.search(step) and not _version_only(step) and pattern.match(step)
             for step in steps
             for pattern in self._verification
         )
+
+
+def _version_only(step: str) -> bool:
+    """Whether `step` only asks a program for its version, so it runs nothing: `pytest -V`, not `mvn -V verify`.
+
+    pytest prints its version, before it collects anything, when exactly one argument is `-V` or `--version`, or when
+    the `V`s in its short flags (`-qVV`) plus its `--version` arguments number two or more. `pytest -qV tests` runs the
+    tests. This is a heuristic nudge: a probe that is quoted, escaped or set through the environment is not recognized.
+    """
+    rest = _RUNNER.sub('', step, count=1)
+    if _VERSION_FLAG_ONLY.fullmatch(rest):
+        return True
+    program, *args = rest.split() or ['']
+    if not _PYTEST_PROGRAM.fullmatch(program):
+        return False
+    flags = [arg for arg in args if arg in ('-V', '--version')]
+    versions = args.count('--version') + sum(arg.count('V') for arg in args if _SHORT_FLAGS.fullmatch(arg))
+    return len(flags) == 1 or versions >= 2
 
 
 def _wrapped_up(messages: Sequence[ModelMessage]) -> bool:
