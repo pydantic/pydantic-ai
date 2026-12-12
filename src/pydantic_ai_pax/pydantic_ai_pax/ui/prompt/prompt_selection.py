@@ -125,11 +125,10 @@ class Selection:
         start, end = (index(cell) for cell in sorted((self.anchor, self.head)))
         if start % width and frame.chars[start] == WIDE_TAIL:
             start -= 1  # The right half of a double-width character holds no text; its left half does.
+        span = range(start, end + 1)
         if self.clicks > 1:
-            within = _in_word if self.clicks == 2 else _any_cell
-            start = _reach(frame, start, -1, rows=rows, joins=joins, within=within)
-            end = _reach(frame, end, 1, rows=rows, joins=joins, within=within)
-        return range(start, end + 1)
+            return widen(frame, span, rows=rows, joins=joins, within=in_word if self.clicks == 2 else lambda _: True)
+        return span
 
     def highlight(
         self, frame: ScreenBuffer, *, rows: int, joins: Sequence[bool], previous: ScreenBuffer | None
@@ -154,18 +153,30 @@ class Selection:
 
         Each row ends its line unless the next one wraps on from it, as `joins` says.
         """
-        span = self.span(frame, rows=rows, joins=joins)
-        width = frame.width
-        last = (span.stop - 1) // width
-        text = line = ''
-        for row in range(span.start // width, last + 1):
-            cells = ''.join(frame.chars[max(span.start, row * width) : min(span.stop, (row + 1) * width)])
-            if row < last and _joined(joins, row + 1):
-                line += cells[:-1] if _padding(frame, (row + 1) * width - 1, joins) else cells
-            else:
-                text += (line + cells).rstrip() + '\n'
-                line = ''
-        return text.rstrip('\n')
+        return cells_text(frame, self.span(frame, rows=rows, joins=joins), joins=joins)
+
+
+def widen(
+    frame: ScreenBuffer, span: range, *, rows: int, joins: Sequence[bool], within: Callable[[str], bool]
+) -> range:
+    """`span` with each end moved out over the cells `within` accepts, staying in its line."""
+    start = _reach(frame, span.start, -1, rows=rows, joins=joins, within=within)
+    return range(start, _reach(frame, span.stop - 1, 1, rows=rows, joins=joins, within=within) + 1)
+
+
+def cells_text(frame: ScreenBuffer, span: range, *, joins: Sequence[bool]) -> str:
+    """The characters at `span`, one line per row unless the next row wraps on from it, as `joins` says."""
+    width = frame.width
+    last = (span.stop - 1) // width
+    text = line = ''
+    for row in range(span.start // width, last + 1):
+        cells = ''.join(frame.chars[max(span.start, row * width) : min(span.stop, (row + 1) * width)])
+        if row < last and _joined(joins, row + 1):
+            line += cells[:-1] if _padding(frame, (row + 1) * width - 1, joins) else cells
+        else:
+            text += (line + cells).rstrip() + '\n'
+            line = ''
+    return text.rstrip('\n')
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -257,13 +268,20 @@ def _joined(joins: Sequence[bool], index: int) -> bool:
     return index < len(joins) and joins[index]
 
 
-def _in_word(char: str) -> bool:
+def in_word(char: str) -> bool:
     """Whether a cell belongs to a double-click's word; a double-width character's tail cell does."""
     return not char.isspace() and char not in WORD_BOUNDARIES
 
 
-def _any_cell(char: str) -> bool:
-    return True
+def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
+    """The rendering's rows as text: a row that wraps on mid-word joins the row above without a break."""
+    text = ''
+    for row, wraps in zip(rows, continued):
+        if text and wraps and not text[-1:].isspace() and not row[:1].isspace():
+            text += row
+        else:
+            text += ('\n' if text else '') + row
+    return text
 
 
 def _reach(

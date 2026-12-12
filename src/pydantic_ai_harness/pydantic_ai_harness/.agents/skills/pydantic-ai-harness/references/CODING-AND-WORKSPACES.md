@@ -272,7 +272,7 @@ descendants; denied and read-only patterns ignore case), `read_only=False` (`Tru
 - Veto writes with `@agent.on_event(FileChangeRequestedEvent)` (not `FileChangeRequestEvent`) +
   `event.cancel(reason)` (from `pydantic_ai_harness.file_system`); the event carries a unified `diff`.
 - Recognize the file tools by kind, never by name: each declares `tool_kind` `file_system.<tool>`
-  (`READ_FILE_KIND`, `WRITE_FILE_KIND`, ... from `pydantic_ai_harness.file_system`), and its calls
+  (`READ_FILE_KIND`, `WRITE_FILE_KIND`, ... from `pydantic_ai_harness.file_system`; the ACP editor's `write_file` carries `WRITE_FILE_KIND` too), and its calls
   become typed parts (`isinstance(part, ReadFileCallPart)`; `part.typed_args` is `None` until the
   arguments validate). Only `read_file` has a typed return part (`ReadFileReturnPart`, successful
   returns only).

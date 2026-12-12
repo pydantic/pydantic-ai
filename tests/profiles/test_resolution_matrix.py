@@ -20,7 +20,7 @@ The `_normalize` helper strips canonical default values (everything in `DEFAULT_
 plus the subclass defaults), so each snapshot shows only the deltas the provider/gateway
 is opinionating about. Snapshots stay scannable — a real diff stands out.
 
-To regenerate after an intentional change: `pytest tests/profiles/test_resolution_lockin.py --inline-snapshot=fix`.
+To regenerate after an intentional change: `pytest tests/profiles/test_resolution_matrix.py --inline-snapshot=fix`.
 """
 
 from __future__ import annotations
@@ -793,6 +793,19 @@ def test_openai_gpt_6_2(model_name: str):
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_openai_gpt_6_3_astra():
+    """GPT-6.3 Astra resolves GPT-6.2 Astra's profile except `reasoning.mode`, which it rejects."""
+
+    profile = OpenAIProvider.model_profile('gpt-6.3-astra')
+    assert profile is not None
+    assert profile.get('openai_responses_stable_instructions_as_input') is True
+    assert profile.get('openai_responses_supports_reasoning_mode') is False
+    assert _normalize(profile) == _normalize(
+        {**(OpenAIProvider.model_profile('gpt-6.2-astra') or {}), 'openai_responses_supports_reasoning_mode': False}
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize(
     ('model_name', 'expected'),
     [
@@ -1084,6 +1097,7 @@ def test_google_gemini_3_pro():
                     'image/heif',
                     'image/jpeg',
                     'image/png',
+                    'image/tiff',
                     'image/webp',
                 }
             ),
@@ -1212,6 +1226,7 @@ def test_google_gemini_3_7_flash_thinking_levels():
                     'image/heif',
                     'image/jpeg',
                     'image/png',
+                    'image/tiff',
                     'image/webp',
                 }
             ),

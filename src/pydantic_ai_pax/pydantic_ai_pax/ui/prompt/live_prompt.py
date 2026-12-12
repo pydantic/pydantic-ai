@@ -48,6 +48,7 @@ from pydantic_ai_pax.ui.prompt.prompt_resize import resize_notifications
 from pydantic_ai_pax.ui.prompt.prompt_selection import LINK_END, LINK_START, hyperlink
 from pydantic_ai_pax.ui.prompt.prompt_surface import TRANSCRIPT_KEYS, PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
+from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS, DEFAULT_SPINNER, Spinner
@@ -102,6 +103,7 @@ class LivePrompt:
         input_changed: Callable[[], bool] = lambda: False,
         queue_in_toolbar: Callable[[], bool] | None = None,
         full_screen: bool = False,
+        selected: Callable[[Callable[[], Sequence[SelectedSpan]]], None] = lambda _: None,
     ) -> None:
         """Bind editing state, terminal ownership and per-session services.
 
@@ -125,6 +127,7 @@ class LivePrompt:
         self.steer = steer
         self.run_now = run_now
         self.clock = clock
+        self.selected = selected
         self.chords = {'ctrl-o': self.toggle_details, **(chords or {})}
         self.toggle_plan_mode = toggle_plan_mode
         self.pinned = pinned
@@ -455,6 +458,7 @@ class LivePrompt:
             # Leave the draft alone, and the notice unless a drag copied text.
             if self.output.transcript_key(key, data):
                 self.notice = 'Copied the selection to the clipboard.'
+                self.selected(self.output.selected_spans)
                 self.paint()
             return
         if self.delivery.feed(key, data, draft=self.buffer):

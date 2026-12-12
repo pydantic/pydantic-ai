@@ -62,6 +62,10 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 
 `ClampOversizedMessages` updates the persisted run history and replaces the current request view, discarding earlier request-only edits even when it has nothing to shorten. List request-only injectors such as `Memory` after it so they apply to the clamped request.
 
+## Searching compacted history
+
+Compaction drops or rewrites older turns, so exact details can end up only in a summary's paraphrase. To keep the original turns findable, add [`StepPersistence`](step-persistence.md) and [`ConversationSearch`](conversation-search.md) on the same store alongside the compaction capability: search writes nothing itself, and reads the snapshots `StepPersistence` saved, which still hold the original turns. Over a plain `HistorySource` it scores only the newest `max_scanned_messages` in-scope messages and warns when it cuts the corpus, so pass a `SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay searchable.
+
 ## Triggers
 
 The strategies decide how to compact, not when. Pydantic AI [compacts when something on the run asks](../capabilities/compaction.md#requesting-compaction), and then calls the agent's compaction capabilities' [`compact_history`](../capabilities/compaction.md#the-compaction-hook) hooks in capability order until one compacts; a strategy with nothing to compact leaves the request to the next. Compaction is requested, with a reason the strategy sees:
@@ -230,6 +234,10 @@ It returns the `history` it was given when nothing was compacted. A `'manual'` c
 Pass `deps=` for a strategy that declares a deps type, `usage=` to bill a summary call to your own counter, and `conversation_id=` so the summary run is recorded under that conversation (its messages and `gen_ai.conversation.id` span attribute) instead of a fresh id. Inside a run, it takes the run's `conversation_id`.
 
 ## The recommended default: `TieredCompaction`
+
+Compacting early isn't free on a model with prompt caching. A stable history prefix is read from the cache at a fraction of the input price, and every compaction rewrites that prefix, so the next request pays for it in full, on top of any summary call. Until the context window actually fills, keeping the full history is usually cheaper than compacting it. So compact near the limit, which is what `CompactionThreshold`'s default of 85% of the model's context window does. Run the zero-LLM tiers first, and give `SummarizingCompaction` a cheaper `model=` than the conversation's own.
+
+A summary keeps the gist of what it replaces, not the details: exact paths, values and quoted output are often gone after it, and the model can't get them back. Prefer the zero-LLM strategies, which keep recent messages verbatim, and keep `SummarizingCompaction` as the last tier of a `TieredCompaction`, for when they aren't enough.
 
 Summarization turns input tokens into output tokens, which cost more and are generated serially; the zero-LLM strategies touch only the cheaper input side. `TieredCompaction` runs its tiers in order, re-measures after each, and stops once the history fits `target_tokens`, so order tiers cheap to expensive:
 

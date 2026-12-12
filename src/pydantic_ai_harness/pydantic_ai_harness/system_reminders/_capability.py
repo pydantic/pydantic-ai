@@ -16,6 +16,7 @@ from pydantic_ai._capability_parts import check_operator_text, render_capability
 from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.messages import (
     CompactionPart,
     DataCapabilityPart,
@@ -640,6 +641,7 @@ class LLMReminder(Generic[AgentDepsT]):
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
                 usage_limits=reserved_usage_limits(ctx.usage_limits),
+                capabilities=parent_instrumentation(ctx),
             )
         text = result.output.strip()
         return text or None

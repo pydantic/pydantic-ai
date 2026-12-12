@@ -56,7 +56,7 @@ Compaction keeps the live history inside the context window, so an exact detail 
 
 - Over a `HistorySource`, ranking is BM25, implemented in pure Python with no extra dependencies. Rare terms score higher, and each word of a multi-word query is scored independently.
 - A query over 1,000 characters or 32 unique terms goes back to the model to retry, and the result repeats at most 200 characters of the query.
-- Over a `HistorySource`, ranking runs on the event loop, so only the newest `max_scanned_messages` in-scope messages (2,000 by default) are scored. When older messages fall outside that window the result says so (`in the newest 2000 of 5000 persisted messages; older messages were not searched`). A `run_id` search scores the newest messages of that one run, so it still reaches an older run.
+- Over a `HistorySource`, ranking runs on the event loop, so only the newest `max_scanned_messages` in-scope messages (2,000 by default) are scored. When older messages fall outside that window the result says so (`in the newest 2000 of 5000 persisted messages; older messages were not searched`). The toolset also raises one `UserWarning`, once per `ConversationSearch`, naming `max_scanned_messages` and the in-scope message count, so a long session does not silently stop finding its own older turns. For a long session, use `SqliteIndexedHistorySource`, which has no scan limit (see [Indexed search](#indexed-search)). A `run_id` search scores the newest messages of that one run, so it still reaches an older run.
 - Over a `HistorySource`, each result names its run (`run: ... | conversation: ...`). The tool's optional `run_id` argument searches one run's full record, so a run a compaction receipt references is directly resolvable.
 - Over a `HistorySource`, the tool reads the store when called, so it sees everything persisted so far, including earlier steps of the current run.
 - Over a `HistorySource`, history a run inherits through `message_history` is indexed under the run that first persisted it, so threaded runs do not return the same message once per run, even after a compaction (with the exceptions under [Limitations](#limitations)).
@@ -162,6 +162,46 @@ The search still rejects over-long queries, refuses a conversation-scoped search
 
 A source counts as searchable when it has a `search` method, even if it also implements `HistorySource`.
 
+## When the model searches
+
+The instruction `ConversationSearch` adds follows `search_when`:
+
+- `'when_needed'` (default): search when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with. This can start a search on a task that looks fully specified.
+- `'always'`: search before acting. It costs more per task. `domain` names what the past runs are about, as in `domain='customer support'`.
+
+For models your evals show under-search, such as `gpt-*` or small models, ask only those models to search before acting; [#17043](https://github.com/pydantic/pydantic-ai/issues/17043) measured the trade-off. Turn off `ConversationSearch`'s own instruction and send both of its lines through [ModelInstructions](https://pydantic.dev/docs/ai/capabilities/model-instructions/), where the first matching pattern wins and `'*'` covers the other models:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import ModelInstructions
+from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
+from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
+
+store = InMemoryStepStore()
+when_needed = (
+    'The `search_conversation_history` tool searches earlier turns and past runs of this conversation, '
+    'including what compaction dropped from your context. Search them when the task depends on earlier work. '
+    "Even when a task looks fully specified, check first if it names someone or something there's history with."
+)
+always = (
+    'Before acting, use `search_conversation_history` to search earlier turns and past runs of this conversation, '
+    'including what compaction dropped from your context, for what earlier work taught you.'
+)
+
+agent = Agent(
+    'test',
+    capabilities=[
+        StepPersistence(store=store),
+        ConversationSearch(
+            SnapshotHistorySource(store), scope='conversation', add_instructions=False, search_when='always'
+        ),
+        ModelInstructions({'gpt-*': always, '*haiku*': always, '*': when_needed}),
+    ],
+)
+```
+
+`search_when='always'` here gives every model a tool description that fits either line.
+
 ## Scope
 
 `scope='conversation'` restricts the corpus to runs whose `conversation_id` matches the calling run's. The tool description tells the model so, and the `run_id` argument cannot reach past it: over a `HistorySource`, an out-of-scope run gets the same "no persisted history" answer as one that does not exist.
@@ -204,7 +244,9 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |
 | `bm25_b` | `0.75` | `HistorySource` only. BM25 length normalization (Lucene default). |
-| `add_instructions` | `True` | Emit a short note telling the model the recall tool exists. |
+| `add_instructions` | `True` | Emit a short instruction telling the model [when to search](#when-the-model-searches) past runs. |
+| `search_when` | `'when_needed'` | How readily the model is told to search: `'when_needed'` or `'always'`. |
+| `domain` | `None` | What the past runs are about, named in the `'always'` instruction. Raises `UserError` with `'when_needed'`, or when blank. |
 | `max_scanned_messages` | `2000` | `HistorySource` only. How many of the newest in-scope messages one search scores. Raise it to search further back; each search then holds the event loop longer. |
 | `tool_id` | `conversation-search` | Toolset id for the search tool. |
 

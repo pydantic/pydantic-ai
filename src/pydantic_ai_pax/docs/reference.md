@@ -162,7 +162,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
-| `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take its program from absolute `PATH` directories other than Pax's working directory. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when the first browser is a program named without a folder and its file is in the folder Pax runs in |
+| `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
@@ -327,8 +327,9 @@ servers), from the folder up to the repository root. Only names are checked, nev
 - **No** (the default):
   the agent still reads, edits, and runs code there, as before. Pax gives the folder's files
   no authority (`authority='none'` on its `LocalWorkspace`), so capabilities that check it send
-  their text as the repository's data, not as yours, and prints a one-line notice. Use it to
-  look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
+  their text as the repository's data, not as yours. `SubAgents` doesn't load the folder's agent
+  definitions at all, and Pax prints a one-line notice.
+  Use it to look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
   <kbd>Ctrl</kbd>+<kbd>C</kbd> keeps the folder untrusted for this session without saving the
   answer, so Pax asks again next time.
 
@@ -461,9 +462,10 @@ which loads no plugins.
 Install with `uv tool install --compile-bytecode pydantic-ai-pax` and Pax can update itself.
 `updates.channel` picks where it looks:
 
-- `stable` (default): the newest release on PyPI. Once a day, after Pydantic AI's
-  banner has announced its [version check](https://pydantic.dev/docs/ai/production/network-requests/#the-version-check),
-  a `uv tool` install's update status (the status row and **About Pax**) makes that check instead,
+- `stable` (default): the newest release on PyPI. Pax's first launch announces Pydantic AI's
+  [version check](https://pydantic.dev/docs/ai/production/network-requests/#the-version-check) under its banner,
+  if no Pydantic AI banner has already announced it and neither `PYDANTIC_AI_NO_VERSION_CHECK` nor `DO_NOT_TRACK` is set.
+  After that, at most once a day, a `uv tool` install's update status (the status row and **About Pax**) makes that check instead,
   adding Pax's version to its `User-Agent`;
   every other lookup, `/update` included, and one the check can't answer, asks PyPI directly.
 - `main`: the newest build from the `main` branch. For each `main` commit that changes
@@ -2157,6 +2159,12 @@ nothing. The command, output, and status are saved for the next prompt as on thi
 With [bubblewrap](#bubblewrap-workspace-bubblewrap) on, a `!` line runs the same way in the bubblewrap wrapper,
 in the folder the agent's commands run in and with their environment, which holds back LLM API keys.
 
+When your own agent (`pax -a`) registers a workspace capability that isn't on this machine, such as
+`SSHWorkspace` or `DaytonaSandbox`, Pax can't run a `!` line there, so it refuses it and saves nothing,
+rather than run it here, where the agent's commands don't. A workspace that only a capability function
+returns isn't known until a run starts, so Pax doesn't check it: a `!` line runs on this machine unless
+another workspace capability is registered after the function.
+
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
 
@@ -3778,15 +3786,22 @@ in the old calls belong to the other agent; the model sees them as history, and
 Pax's own tools handle what comes next.
 
 Pax also keeps what the other agent's harness added to the conversation. From
-Claude Code: messages you typed while the model worked, attached files,
-reminders, skill bodies, and task notifications. From Codex: its developer
+Claude Code: attached files, reminders, skill bodies, task notifications, and
+slash commands and `!` lines with their output. From Codex: its developer
 instructions, environment, `AGENTS.md` and other context, and messages between
-its agents. They are marked as the harness's, so the transcript doesn't show
-them as your prompts and compaction doesn't treat them as your requests. A note
-opens the history saying it ran in the other agent, and another closes it saying
-it continues in Pax, whose tools and instructions now apply. A Claude Code
-session keeps the name you or Claude Code gave it, and a Codex session the name
-in Codex's index. The built-in `label_cross_model_history` plugin also tells the
+its agents. Each reaches the model as data from Claude Code or Codex, with no
+authority: the model is told which harness added it, and it isn't sent as
+instructions. The transcript doesn't show it as your prompts, compaction doesn't
+treat it as your requests, `/rewind` doesn't count it as a turn, and session
+search doesn't index it. What you typed stays your prompt, including messages
+you typed while the model worked and text that starts with one of the harness's
+tags. A prompt Codex's compaction kept reaches the model as yours too, but as a
+copy of one already in the history, so `/rewind` doesn't count it as a turn. Pax's own note opens the history
+saying it ran in the other agent, and another closes it saying it continues in
+Pax, whose tools and instructions now apply. These notes name the session or
+sub-agent only when its ID is a plain identifier. A Claude Code session keeps
+the name you or Claude Code gave it, and a Codex session the name in Codex's
+index. The built-in `label_cross_model_history` plugin also tells the
 model that the imported answers are not its own, whichever model continues the session.
 
 A compaction summary Claude Code or Codex wrote is imported as a summary like
@@ -4656,8 +4671,8 @@ when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-pl
 status dashboard. `/mcp install` opens a form where you name the server, pick
 `stdio`, `http`, or `sse`, type its URL or command, edit the rest of its JSON
 configuration in your editor, and switch on OAuth sign-in for remote servers.
-On Windows, a stdio server's command and the editor's program come from absolute
-`PATH` directories other than Pax's working directory, as for
+On Windows, a stdio server's command and the editor's program, when named without a
+folder, such as `npx` or `C:npx`, come from absolute `PATH` directories other than Pax's working directory, as for
 [hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings). A server's command
 is looked up with each `PATHEXT` extension, which keeps `npx` and other `.cmd`
 servers working. A `.cmd` server runs through `cmd.exe`, which looks for the

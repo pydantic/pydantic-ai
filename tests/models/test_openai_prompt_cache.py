@@ -1757,6 +1757,28 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             id='gpt-6.2-sol',
         ),
         pytest.param(
+            'gpt-6.3-astra',
+            snapshot(
+                {
+                    'instructions': 'Today is 2026-08-18.',
+                    'input': [
+                        {'role': 'system', 'content': 'Support policies.'},
+                        {
+                            'role': 'system',
+                            'content': """\
+<pyai:context id="agent:queue">
+Queue: open.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""",
+                        },
+                        {'role': 'user', 'content': 'Where is order 1234?'},
+                    ],
+                }
+            ),
+            id='gpt-6.3-astra',
+        ),
+        pytest.param(
             'gpt-6.1-sol',
             snapshot(
                 {
@@ -1847,9 +1869,9 @@ async def _run_rewrite_change(model: Model, stable: str = 'Support policies.') -
     return [first, second, third]
 
 
-@pytest.mark.parametrize('model_name', ['gpt-6.2-sol', 'gpt-6.2-astra'])
+@pytest.mark.parametrize('model_name', ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'])
 async def test_openai_responses_rewrite_change_keeps_leading_instructions(allow_model_requests: None, model_name: str):
-    """On GPT-6.2 a rewrite-mode change only moves the top-level field, after the input."""
+    """On GPT-6.2 and GPT-6.3 Astra a rewrite-mode change only moves the top-level field, after the input."""
     mock_client = MockOpenAIResponses.create_mock(responses_completion())
     model = OpenAIResponsesModel(model_name, provider=OpenAIProvider(openai_client=mock_client))
 
@@ -3149,7 +3171,7 @@ async def test_openai_responses_stable_instructions_as_input_e2e(
 
 
 @pytest.mark.vcr
-@pytest.mark.parametrize('model_name', ['gpt-6.2-sol', 'gpt-6.2-astra'])
+@pytest.mark.parametrize('model_name', ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'])
 async def test_openai_responses_rewrite_change_keeps_cache_e2e(
     allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture, model_name: str
 ):
