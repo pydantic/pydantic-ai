@@ -1441,8 +1441,12 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(max_retries=1), cls(max_retries=2)),
         ),
         calls=CALLS['CodeMode'],
-        # Runs non-eager, as every durable engine turns eager execution off, so #14498 isn't measured here.
-        durable_steps=ECHO_STEPS,
+        # Runs non-eager, as every durable engine turns eager execution off, so #14498 isn't measured here. DBOS
+        # records the marker that gates the `async def` rendering of `sequential` tools.
+        durable_steps=DurableSteps(
+            dbos=('DBOS.patch-pydantic_ai_harness.code_mode.async_sequential_tools',),
+            temporal=ECHO_STEPS.temporal,
+        ),
     ),
     'IPythonCodeMode': CapabilityCase(
         Collides('`run_code` is reserved, so a second one is rejected by name'),
