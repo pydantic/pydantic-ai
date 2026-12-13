@@ -430,7 +430,7 @@ _ENFORCED_POLICY_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketS
 """Chromium switches a browser the session launches always gets under an enforced policy."""
 
 _PLAYWRIGHT_BUNDLE = anyio.Path(playwright.__file__).parent / 'driver' / 'package' / 'lib' / 'coreBundle.js'
-_PLAYWRIGHT_FEATURE = re.compile(r'^ *"([^"]+)",?$', re.MULTILINE)
+_PLAYWRIGHT_FEATURE = re.compile(r'"(\w+)",?')
 
 
 async def _enforced_policy_launch_args() -> tuple[str, ...]:
@@ -438,16 +438,20 @@ async def _enforced_policy_launch_args() -> tuple[str, ...]:
 
     Chromium keeps only the last `--disable-features`, so the one added here repeats the list in Playwright's
     driver bundle before turning off the Reporting API and Network Error Logging, whose reports skip the route
-    guard. A bundle where that list can't be read leaves Playwright's switch, and those reports, in place.
+    guard. A bundle whose list isn't exactly one quoted name per line leaves Playwright's switch, and those
+    reports, in place.
     """
     try:
         source = await _PLAYWRIGHT_BUNDLE.read_text('utf-8')
     except OSError:
         return _ENFORCED_POLICY_ARGS
-    listed = source.partition('disabledFeatures = [')[2].partition('].filter')[0]
-    if not (features := _PLAYWRIGHT_FEATURE.findall(listed)):
+    listed, _, rest = source.partition('disabledFeatures = [')[2].partition(']')
+    lines = [line for raw in listed.splitlines() if (line := raw.strip()) and not line.startswith('//')]
+    matches = [_PLAYWRIGHT_FEATURE.fullmatch(line) for line in lines]
+    if not rest.startswith('.filter(') or not matches or not all(matches):
         return _ENFORCED_POLICY_ARGS
-    return (*_ENFORCED_POLICY_ARGS, f'--disable-features={",".join(features)},Reporting,NetworkErrorLogging')
+    features = ','.join(match.group(1) for match in matches if match)
+    return (*_ENFORCED_POLICY_ARGS, f'--disable-features={features},Reporting,NetworkErrorLogging')
 
 
 _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'

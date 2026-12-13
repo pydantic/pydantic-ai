@@ -593,7 +593,8 @@ These paths stay outside the policy:
   method-manifest requests bypass DevTools `Fetch` interception, and so do
   `Reporting API` and Network Error Logging (NEL) reports in a browser reached
   over `cdp_url`. A browser the session launches under an enforced policy sends
-  no such reports.
+  no such reports, unless the session cannot read Playwright's own
+  `--disable-features` list from its installed driver.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.
