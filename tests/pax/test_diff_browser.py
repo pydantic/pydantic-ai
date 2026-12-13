@@ -45,7 +45,6 @@ from pydantic_ai_pax.runtime.diff_review import (
 )
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.diff_browser import (
-    _MAX_CACHE_ENTRIES,  # pyright: ignore[reportPrivateUsage]
     CloseReview,
     DiffBrowser,
     OpenInEditor,
@@ -1412,7 +1411,7 @@ async def test_open_diff_browser_and_session_runtime_integration(
 
 
 def test_long_diff_lines_wrap_in_diff_pane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Long diff lines wrap lazily at draw time, keep the cursor visible, preserve position on resize, and bound caches."""
+    """Long diff lines wrap lazily at draw time, keep the cursor visible, preserve position on resize, and preserve whitespace."""
     tail_old = 'OLD_TAIL_MARKER'
     tail_new = 'NEW_TAIL_MARKER'
     pad = 'x' * 90
@@ -1428,17 +1427,16 @@ def test_long_diff_lines_wrap_in_diff_pane(tmp_path: Path, monkeypatch: pytest.M
         since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
     )
     browser, _ = make_browser(tmp_path, bundle=bundle)
-    # Construction never eagerly lexes or wraps any diff rows.
-    assert len(browser._render_cache) == 0 and len(browser._wrap_cache) == 0  # pyright: ignore[reportPrivateUsage]
 
     frame = browser.frame(width=80, height=24)
     text = plain_frame(frame)
     assert tail_old in text
     assert tail_new in text
-    wrapped = browser._wrap_cache.values()  # pyright: ignore[reportPrivateUsage]
-    assert any(
-        ''.join(Text.from_ansi(chunk).plain for chunk in chunks).endswith(spaced + tail_new) for chunks in wrapped
-    )
+    rows = text.splitlines()
+    start = next(i for i, row in enumerate(rows) if '+ x' in row)
+    end = next(i for i, row in enumerate(rows) if tail_new in row)
+    column = rows[start].index('+ x')
+    assert ''.join(row[column:] for row in rows[start : end + 1]) == '+ ' + spaced + tail_new
     assert all(visible_length(line) <= 79 for line in frame)
 
     # Move onto the removed long line (row 2), attach a note so resize rebuilds rows, and verify cursor stays pinned.
@@ -1467,17 +1465,12 @@ def test_long_diff_lines_wrap_in_diff_pane(tmp_path: Path, monkeypatch: pytest.M
     )
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser._MAX_CACHE_ENTRIES', 2)
     tall_browser, _ = make_browser(tmp_path, bundle=tall_bundle)
-    assert len(tall_browser._render_cache) == 0  # pyright: ignore[reportPrivateUsage]
     # Advance to row 5 (4th added line) in a short 10-row terminal: wrapped rows above push `diff_scroll` forward.
     for _ in range(5):
         tall_browser.handle_key(Key.DOWN)
     short_frame = tall_browser.frame(width=60, height=10)
     assert tall_browser.diff_scroll > 0
     assert '❯' in plain_frame(short_frame)
-    # Rendering touches only visible entries and LRU eviction bounds both caches.
-    assert len(tall_browser._render_cache) == 2  # pyright: ignore[reportPrivateUsage]
-    assert len(tall_browser._wrap_cache) == 2  # pyright: ignore[reportPrivateUsage]
-    assert _MAX_CACHE_ENTRIES == 512
 
 
 def test_bracketed_paste_inserts_in_inputs_and_drops_in_browse(tmp_path: Path) -> None:

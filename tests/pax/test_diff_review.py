@@ -1049,10 +1049,6 @@ async def test_content_and_mode_changes_and_symlink_modes(repo: Path) -> None:
     del_link = {f.path: f for f in del_bundle.uncommitted.files}['link.py']
     assert (del_link.lines[0].kind, del_link.lines[0].text) == ('meta', 'deleted file mode 120000')
 
-    # Synthetic mode-changed entry with no mode metadata falls back to `'Mode changed.'`.
-    fallback = module._build_reviewed_file(git_diff.GitDiffFile(path='x.py', status='M'))  # pyright: ignore[reportPrivateUsage]
-    assert fallback.note == 'Mode changed.'
-
 
 def test_parse_unified_diff_shows_cr_only_differences() -> None:
     """CR-only pairs set `trailing_cr=True` without polluting `entry.text` or context lines; mixed-EOL edits stay clean."""
@@ -1531,15 +1527,29 @@ async def test_dirty_file_removed_after_listing(repo: Path, monkeypatch: pytest.
     assert [(f.path, f.status) for f in bundle.uncommitted.files] == [('a.py', 'D')]
 
 
-async def test_conversion_check_skips_missing_and_nonregular_files(repo: Path) -> None:
-    index = repo / '.git' / 'index'
-    oids, *_ = await module._inspect_index(repo, index)
-    (repo / 'a.py').unlink()
-    (repo / 'keep.py').unlink()
-    (repo / 'keep.py').mkdir()
-    assert (
-        await module._converted_placeholders(
-            repo, index=index, filter_args=(), staged=[b'a.py', b'keep.py'], prev_oids=oids
-        )
-        == {}
-    )
+async def test_conversion_check_skips_missing_and_nonregular_files(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = repo / 'a.py'
+    other = repo / 'keep.py'
+    for path in (target, other):
+        os.utime(path, (1, 1))
+    original = git_diff.run_git
+
+    async def change_after_staging(
+        workspace: Path,
+        *args: str,
+        input: bytes | None = None,
+        index: Path | None = None,
+        timeout: float | None = None,
+        isolated: bool = False,
+    ) -> bytes:
+        result = await original(workspace, *args, input=input, index=index, timeout=timeout, isolated=isolated)
+        if 'update-index' in args and '--add' in args:
+            await to_thread.run_sync(target.unlink)
+            await to_thread.run_sync(other.unlink)
+            await to_thread.run_sync(other.mkdir)
+        return result
+
+    monkeypatch.setattr(git_diff, 'run_git', change_after_staging)
+    bundle = await load_review_bundle(repo, conversation_id='changed-after-staging', persistent=True)
+    assert not target.exists() and other.is_dir()
+    assert bundle.uncommitted.files == ()

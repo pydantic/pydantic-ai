@@ -1222,7 +1222,6 @@ def _build_reviewed_file(entry: GitDiffFile) -> ReviewedFile:
             added=entry.added,
             removed=entry.removed,
             lines=mode_rows,
-            note=None if mode_rows else 'Mode changed.',
         )
     clipped, char_truncated = git_diff.clip_diff_chars(entry.diff, max_chars=git_diff.MAX_DIFF_CHARS)
     entries, line_truncated = parse_unified_diff(clipped, max_lines=max(1, MAX_DIFF_LINES - len(mode_rows)))
