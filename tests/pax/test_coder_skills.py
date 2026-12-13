@@ -559,7 +559,7 @@ class TestSkillCatalog:
         expected = [Coder, WarnOnCacheBusts] if settings else [Coder, WarnOnCacheBusts, Skills, CoderPlugin]
         named = [(kind.__module__, kind.__qualname__) for kind in expected]
         if not settings:
-            named[-1] = (CoderPlugin.__module__, '_SkillCommands')
+            named[-1] = ('pydantic_ai_pax.builtin_plugins.coder_skill_commands', 'SkillCommands')
         assert [(kind.__module__, kind.__qualname__) for kind in bound_types(loaded)] == named
         assert list(loaded.commands) == []
         assert 'load_capability' not in seen.tools
