@@ -1113,6 +1113,7 @@ class TestIPythonCodeModeKernelLifecycle:
             ('1', {}, [], [False, False, '1', 0]),
             (None, {'PYTHONSAFEPATH': '1'}, [], [False, False, '1', 0]),
             (None, {}, ['-IB'], [False, False, None, 0]),
+            (None, {}, ['-X', 'utf8', '-P'], [False, False, None, 0]),
         ],
     )
     async def test_the_kernel_ignores_an_ipykernel_launcher_in_its_working_directory(

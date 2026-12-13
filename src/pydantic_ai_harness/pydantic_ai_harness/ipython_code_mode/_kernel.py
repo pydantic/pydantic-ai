@@ -13,7 +13,6 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from functools import cached_property
-from itertools import takewhile
 from pathlib import Path
 from typing import Any, Literal, Protocol, Self
 
@@ -70,7 +69,13 @@ _SAFE_PATH_FLAG = re.compile(r'-[A-Za-z]*[IP][A-Za-z]*')
 
 def _interpreter_options(argv: list[str]) -> Iterator[str]:
     """The interpreter's own options in a kernelspec's `argv`, before `-m`, `-c` or the script."""
-    return takewhile(lambda arg: arg.startswith('-') and arg not in ('-m', '-c'), argv[1:])
+    args = iter(argv[1:])
+    for arg in args:  # pragma: no branch - a kernelspec runs a module or script after its options
+        if not arg.startswith('-') or arg in ('-m', '-c'):
+            return
+        yield arg
+        if arg in ('-W', '-X', '--check-hash-based-pycs'):
+            next(args, None)
 
 
 _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
