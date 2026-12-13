@@ -4,7 +4,9 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import errno
+import ntpath
 import os
+import re
 import shutil
 import stat as stat_module
 import tempfile
@@ -135,6 +137,40 @@ def _raise_command_timeout(
     ) from error
 
 
+_MAX_SYMLINKS = 40
+"""Symlinks `_share_target` follows; past them the rest is kept as written, so a long chain can't hide a share."""
+_LOCAL_DRIVE = re.compile(r'(\\\\[?.]\\)?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGNORECASE)
+"""A drive on this machine: a letter or volume, maybe with the extended-length prefix, or none (a relative path)."""
+
+
+def _realpath(path: str) -> str:
+    """`os.path.realpath`, except that on Windows a symlink to a network share is not followed past its target.
+
+    Following it would make Windows connect to the share, which can send the user's credentials to its host.
+    """
+    return (os.name == 'nt' and _share_target(path)) or os.path.realpath(path)
+
+
+def _share_target(path: str) -> str | None:
+    """Where the Windows `path` leads when a symlink on the way points at a network share or the chain is too long."""
+    drive, rest = ntpath.splitdrive(ntpath.normpath(path))
+    location, parts, links = drive + '\\', rest.split('\\')[1:], 0
+    while parts:
+        location = ntpath.join(location, parts.pop(0))
+        try:
+            target = os.readlink(location)
+        except OSError:
+            continue
+        links += 1
+        if links > _MAX_SYMLINKS:
+            return ntpath.join(location, *parts)
+        if not _LOCAL_DRIVE.fullmatch(ntpath.splitdrive(target)[0]):
+            return ntpath.normpath(ntpath.join(target, *parts))
+        drive, rest = ntpath.splitdrive(ntpath.normpath(ntpath.join(ntpath.dirname(location), target)))
+        location, parts = drive + '\\', rest.split('\\')[1:] + parts
+    return None
+
+
 @dataclass
 class _FileLock:
     lock: anyio.Lock = field(default_factory=anyio.Lock)
@@ -213,7 +249,7 @@ class HostWorkspaceBackend(
         path so aliases share a lock; an entry lives only while someone holds or waits on it.
         Several files are locked in order of their keys, so two calls on the same files can't deadlock.
         """
-        keys = sorted({await run_in_executor(os.path.realpath, path) for path in paths})
+        keys = sorted({await run_in_executor(_realpath, path) for path in paths})
         entries = [self._file_locks.setdefault(key, _FileLock()) for key in keys]
         for entry in entries:
             entry.users += 1
@@ -389,7 +425,7 @@ class HostWorkspaceBackend(
     async def realpath(self, path: str) -> str:
         def resolve() -> str:
             self._ensure_alive()
-            return os.path.realpath(self._path(path))
+            return _realpath(str(self._path(path)))
 
         return await run_in_executor(resolve)
 

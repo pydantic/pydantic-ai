@@ -14,6 +14,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -30,6 +31,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceTimeoutError,
 )
+from pydantic_ai.workspaces._host import _realpath  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai.workspaces.windows import (
     _job_objects,  # pyright: ignore[reportPrivateUsage]
@@ -266,3 +268,31 @@ class TestPowerShellLaunch:
             await WindowsWorkspaceBackend(tmp_path, powershell=_POWERSHELL).run('Write-Output \ud800', shell=True)
         assert launches == []
         assert list(temp.iterdir()) == []
+
+
+def test_realpath_does_not_follow_a_link_to_a_network_share(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolving past a link to a network share would connect to the share and can send the user's credentials."""
+    links = {
+        r'C:\repo\vendor': r'\\attacker\share',
+        r'C:\repo\docs': 'vendor',
+        r'C:\repo\lib': r'\\?\C:\real',
+        r'\\?\C:\real\deep': '//host/s/d',
+        r'C:\repo\unc': r'\\?\UNC\host\s',
+        r'C:\loop': r'C:\loop',
+    }
+
+    def readlink(path: str) -> str:
+        if path not in links:
+            raise OSError(path)
+        return links[path]
+
+    resolved: list[str] = []
+    fake_os = SimpleNamespace(name='nt', readlink=readlink, path=SimpleNamespace(realpath=resolved.append))
+    monkeypatch.setattr('pydantic_ai.workspaces._host.os', fake_os)
+    assert _realpath(r'C:\repo\docs\x\..\y') == r'\\attacker\share\y'
+    assert _realpath(r'C:\repo\lib\deep\z') == r'\\host\s\d\z'
+    assert _realpath(r'C:\repo\unc\z') == r'\\?\UNC\host\s\z'
+    assert _realpath(r'C:\loop\z') == r'C:\loop\z'
+    assert resolved == []
+    _realpath(r'C:\repo\lib\file')
+    assert resolved == [r'C:\repo\lib\file']
