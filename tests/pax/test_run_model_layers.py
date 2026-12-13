@@ -46,9 +46,12 @@ class Recorder:
     """
 
     calls: list[tuple[str, ModelSettings]] = field(default_factory=list[tuple[str, ModelSettings]])
+    caches: list[object] = field(default_factory=list[object])
+    """The `cache` each request got, which core moves out of the settings into the request parameters."""
 
     def resolve(self, name: str) -> Model:
         def record(info: AgentInfo) -> None:
+            self.caches.append(info.model_request_parameters.cache)
             settings = ModelSettings(**(info.model_settings or {}))
             if (thinking := info.model_request_parameters.thinking) is not None:
                 settings['thinking'] = thinking
@@ -63,7 +66,10 @@ class Recorder:
             yield 'done'
 
         return FunctionModel(
-            respond, stream_function=stream, model_name=name, profile=ModelProfile(supports_thinking=True)
+            respond,
+            stream_function=stream,
+            model_name=name,
+            profile=ModelProfile(supports_thinking=True, supports_cache=True),
         )
 
 
@@ -574,7 +580,7 @@ async def test_settings_saved_mid_turn_match_the_merged_settings(tmp_path: Path)
         respond,
         stream_function=stream,
         model_name=name,
-        profile=ModelProfile(supports_thinking=True, supports_cache=True),
+        profile=ModelProfile(supports_thinking=True),
     )
     tool = Capability[None](tools=[Tool(lambda: 'ok', name='noop', takes_ctx=False)])
     await run_turn(tmp_path, settings=resolve_settings({'model': name}), plugins=(tool,), resolve=lambda _: model)
@@ -606,6 +612,7 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
             'openai:gpt-6': {
                 'temperature': 0.3,
                 'openai_reasoning_effort': 'high',
+                'anthropic_cache': True,
                 'custom_params': {
                     'store': True,
                     'reasoning.effort': 'high',
@@ -618,6 +625,7 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
         recorder=recorder,
     )
     assert calls == 1
+    assert recorder.caches == [False]
     assert recorder.calls == snapshot(
         [
             (
@@ -651,3 +659,16 @@ async def test_supplied_agent_settings_win_without_family_defaults(tmp_path: Pat
     await session.prompt('hello')
     await session.close_models()
     assert recorder.calls == [('openai:gpt-6', {'temperature': 0.1, 'max_tokens': 7, 'extra_body': {'route': 'a'}})]
+
+
+async def test_supplied_agent_service_tier_covers_codex_speed(tmp_path: Path) -> None:
+    """A supplied agent's `service_tier` wins over the Codex speed Pax's defaults send as `openai_service_tier`."""
+    recorder = Recorder()
+    name = 'openai-codex:gpt-6-astra'
+    agent = Agent(recorder.resolve(name), deps_type=type(None), model_settings=ModelSettings(service_tier='flex'))
+    _, session = await run_turn(tmp_path, settings=Settings(model=None), agent=agent, recorder=recorder)
+    assert session.model_defaults is not None
+    assert dict(session.model_defaults(name) or {}).get('openai_service_tier') == 'ultrafast'
+    [(_, settings)] = recorder.calls
+    assert settings.get('service_tier') == 'flex'
+    assert 'openai_service_tier' not in settings
