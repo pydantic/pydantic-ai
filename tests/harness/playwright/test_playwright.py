@@ -4967,14 +4967,14 @@ class TestEnforcedPolicyPageApis:
         switches = [_BLINK_SWITCH, '--disable-features=First,Second,Reporting,NetworkErrorLogging']
         assert cm.driver.chromium.launch_args == [switches if block_private_addresses else []]
 
-    async def test_the_installed_bundle_lists_playwrights_features(self) -> None:
-        args = await toolset_module._enforced_policy_launch_args()  # pyright: ignore[reportPrivateUsage]
-        assert args == (
-            _BLINK_SWITCH,
-            IsStr(
-                regex=r'--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,(\w+,)+Reporting,NetworkErrorLogging'
-            ),
+    async def test_the_installed_bundle_lists_playwrights_features(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser()])
+        await agent.run('screenshot the page')
+        features = IsStr(
+            regex=r'--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,(\w+,)+Reporting,NetworkErrorLogging'
         )
+        assert cm.driver.chromium.launch_args == [[_BLINK_SWITCH, features]]
 
     @pytest.mark.parametrize(
         'bundle',
