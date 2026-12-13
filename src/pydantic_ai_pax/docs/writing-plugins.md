@@ -310,6 +310,9 @@ class Greet(Plugin):
 ```
 
 The handler gets the arguments as a list of strings and returns the text to show.
+Pax displays results and errors as plain text. It escapes control characters except for
+newlines (`\n`) and tabs (`\t`), so ANSI colours appear as literal escape sequences.
+This only affects display: `CommandEnd.output` and `CommandEnd.error` keep the original values.
 Return `''` when there is nothing to report, such as a menu closed without
 changes: the shell prints nothing rather than blank lines. A one-line result
 ending in ` unchanged.` (for example `GitHub settings unchanged.`) is treated
@@ -729,7 +732,7 @@ Markdown after the `Thinking` heading on the same row. Plugins do not need their
 above the editor in execution order (`Follow-up:` for messages, `Command:` for
 slash commands), and disappear when consumed. The preview is read-only; clipping
 and flattening multiline text for display do not change the submitted text.
-Control bytes are escaped in completion labels, queued previews, and prompt echoes
+Control bytes are escaped in command results and errors, completion labels, queued previews, and prompt echoes
 rather than being executed as terminal commands.
 Esc in the live editor cancels active work, including turn lifecycle hooks,
 without clearing the draft or requesting exit. While a plugin owns the screen,

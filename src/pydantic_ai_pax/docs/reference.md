@@ -5152,10 +5152,12 @@ after one of them needs `--` or `-p`: `pax -w "fix the bug"` takes `fix the bug`
 worktree name and opens the interactive shell. `-p` with no text, or the prompt `-`
 before any `--`, reads the prompt from stdin instead, and fails if stdin is a terminal. Only the final answer is printed
 to stdout, without Markdown rendering, wrapping, banners, thinking, or tool output.
-A string output prints as it is; any other output, such as an agent's
+A string prints as text; any other output, such as an agent's
 `output_type=City` model, prints as JSON. `--output-format json` prints a JSON object
 with an `output` key for any output, string or not.
 Errors go to stderr with a nonzero exit status; Ctrl+C exits with status 130.
+On a terminal, Pax escapes control characters in answers and errors (for example, `\x1b` for Esc),
+except for newlines and tabs. Redirect either stream to a pipe or file to keep its original text.
 The turn is saved and can be resumed. With a prompt, `--resume` requires an explicit
 session ID; the browser cannot open. When the resumed session was interrupted, or Pax resumed a fork of it,
 the warning goes to stderr; stdout still holds only the answer. `--continue`, `--session-id`, and `--fork-session` work as
