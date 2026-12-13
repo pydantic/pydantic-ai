@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import threading
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager, nullcontext
@@ -1535,10 +1536,14 @@ def test_escaped_characters_render_distinctly_from_literal_text(tmp_path: Path) 
     assert len(zwsp_rows) == 2
     assert len(cr_marker_rows) == 1
     assert len(cr_literal_rows) == 1
-    # Substituted escapes and CR markers carry reverse-video SGR (`\x1b[7m`); literal text does not.
-    assert '\x1b[7m' not in nbsp_rows[0] and '\x1b[7m' in nbsp_rows[1]
-    assert '\x1b[7m' not in zwsp_rows[0] and '\x1b[7m' in zwsp_rows[1]
-    assert '\x1b[7m' in cr_marker_rows[0] and '\x1b[7m' not in cr_literal_rows[0]
+
+    def reversed_text(row: str) -> str:
+        return ''.join(re.findall(r'\x1b\[7m(.*?)\x1b\[27m', row))
+
+    assert [reversed_text(row) for row in nbsp_rows] == ['', r'\xa0']
+    assert [reversed_text(row) for row in zwsp_rows] == ['', r'\u{200b}']
+    assert reversed_text(cr_marker_rows[0]) == '\u240d'
+    assert reversed_text(cr_literal_rows[0]) == ''
 
 
 async def test_cross_repo_session_delete_removes_checkpoint_ref(tmp_path: Path) -> None:
