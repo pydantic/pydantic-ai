@@ -1465,7 +1465,7 @@ class TestPermission:
         client = FakeClient(decider=lambda _call: answer)
         session_id = await _start(adapter, client)
         for path in ('secret/a', 'normal', 'secret/b'):
-            await adapter.prompt(prompt=[acp.text_block(path)], session_id=session_id)
+            await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text=path)], session_id=session_id)
 
         assert len(client.permission_requests) == 3
         assert client.permission_options[0] == client.permission_options[2] == ['allow_once', 'reject_once']

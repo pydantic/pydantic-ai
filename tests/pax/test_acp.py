@@ -10,13 +10,13 @@ import json
 import os
 import sys
 from collections.abc import AsyncIterator
-from contextvars import ContextVar
 from pathlib import Path
 
 import acp
 import anyio
 import pytest
 from acp import schema
+from acp.agent.connection import AgentSideConnection as V1AgentSideConnection
 from acp.experimental.negotiation import AgentProtocolRouter
 from acp.experimental.v2 import schema as v2_schema
 from anyio import to_thread
@@ -682,10 +682,24 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
         usage_limits=UsageLimits(),
         launch_plugins=('launch_note',),
     ) as router:
-        with pytest.raises(RuntimeError, match='outside an active prompt'):
-            _ = pax_acp._SessionAgent(ContextVar('unbound', default=None)).output_type  # pyright: ignore[reportPrivateUsage]
+        served_v1: list[acp.Agent] = []
+        orig_v1 = router._v1  # pyright: ignore[reportPrivateUsage]
+        assert orig_v1 is not None
+
+        def capture_v1(conn: V1AgentSideConnection) -> acp.Agent:
+            adapter = orig_v1(conn)
+            served_v1.append(adapter)
+            return adapter
+
+        router._v1 = capture_v1  # pyright: ignore[reportPrivateUsage]
         async with wire_router_v1(router, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            assert len(served_v1) == 1
+            assert isinstance(served_v1[0], pax_acp._ManagedPaxACPAgent)  # pyright: ignore[reportPrivateUsage]
+            served_agent = served_v1[0]._agent  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(served_agent, pax_acp._SessionAgent)  # pyright: ignore[reportPrivateUsage]
+            with pytest.raises(RuntimeError, match='outside an active prompt'):
+                _ = served_agent.output_type
             with pytest.raises(acp.RequestError):
                 await conn.prompt(
                     session_id='unknown-session', prompt=[schema.TextContentBlock(type='text', text='hi')]

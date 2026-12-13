@@ -959,9 +959,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             decision = (
                 None
                 if person_only
-                else cached_approval_decision(
-                    scope, always_allow=state.always_allow, always_reject=state.always_reject
-                )
+                else cached_approval_decision(scope, always_allow=state.always_allow, always_reject=state.always_reject)
             )
             if decision is None:
                 decision = await self._request_permission(turn, state, call, scope, person_only=person_only)
