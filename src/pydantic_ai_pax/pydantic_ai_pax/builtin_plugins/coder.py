@@ -68,6 +68,7 @@ from pydantic_ai_pax.runtime.session import (
     SessionModels,
     folder_lowered_paths,
     resolve_model_name,
+    run_folder_authority,
     supports_local_workspace,
 )
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
@@ -483,7 +484,7 @@ class _SkillCommands(AbstractCapability[DepsT]):
     The skill is read when that prompt's run starts. One outside the repository, such as your personal skills, is
     yours unless `workspace.untrusted_paths` lowers it. A run in the project directory gives one in the repository the
     authority its `SKILL.md` has there, as `Skills` does for the model's own loads. A run in another workspace, such as
-    a sandbox, says nothing about the project's files, so there such a skill is the repository's data.
+    a sandbox, judges it in the project directory with the session folder's trust and lowered paths.
     """
 
     project: Path
@@ -516,11 +517,15 @@ class _SkillCommands(AbstractCapability[DepsT]):
         here = isinstance(ctx.workspace.backend, LocalWorkspaceBackend) and (
             await anyio.Path(await ctx.workspace.working_dir()).resolve() == anyio.Path(self.project)
         )
-        # Elsewhere the skill path is not the run's, so the project directory names it, without authority.
+        # Elsewhere the skill path is not the run's: the project directory names it, with the folder's trust.
         workspace = (
             ctx.workspace
             if here
-            else AuthorityWorkspace(Workspace(LocalWorkspaceBackend(self.project)), authority='none')
+            else AuthorityWorkspace(
+                Workspace(LocalWorkspaceBackend(self.project)),
+                authority=run_folder_authority(),
+                path_authority=folder_lowered_paths(),
+            )
         )
         # As `Skills`: a library is the operator's, so the skill's directory gets the level of what covers it.
         directory = workspace.paths.dirname(await workspace.resolve(skill.path))

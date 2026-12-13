@@ -1012,7 +1012,8 @@ class TestSkillCommands:
             ('images', 'user'),
             ('untrusted', 'none'),
             ('vendored', 'none'),
-            ('sandbox', 'none'),
+            ('sandbox', 'user'),
+            ('sandbox-untrusted', 'none'),
             ('personal', 'user'),
             ('personal-lowered', 'none'),
         ],
@@ -1040,14 +1041,14 @@ class TestSkillCommands:
             workspace=project,
             plugins=[
                 *loaded.capabilities,
-                *(per_run_plugin(tmp_path / 'sandbox').capabilities if case == 'sandbox' else ()),
+                *(per_run_plugin(tmp_path / 'sandbox').capabilities if case.startswith('sandbox') else ()),
             ],
         )
         trust = WorkspaceTrust(scope=trust_scope(project))
         if case == 'personal-lowered':
             # A trusted folder, but `workspace.untrusted_paths` names the personal library.
             session.untrusted_paths = lambda: [str(home / '.agents' / 'skills')]
-        if case not in ('untrusted', 'personal'):
+        if case not in ('untrusted', 'personal', 'sandbox-untrusted'):
             trust.decide(SettingsStore(tmp_path / 'config.db'), trusted=True)
         session.trust = trust
         # Another prompt first, such as a background task's, leaves the skill for its command's.

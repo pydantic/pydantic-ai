@@ -3494,7 +3494,7 @@ Each skill is also a command: `/code-review src/app.py` sends that line as your
 next prompt, followed by the `code-review` skill, with `src/app.py` in place of
 `$ARGUMENTS`, or appended as `ARGUMENTS: src/app.py` when the skill has no
 `$ARGUMENTS`. The skill speaks as you, or as the repository's data where its
-`SKILL.md` has no authority, as in an untrusted folder or a sandbox. A skill
+`SKILL.md` has no authority, as in an untrusted folder, also in a sandbox. A skill
 outside the repository, such as a personal one, stays yours unless
 `workspace.untrusted_paths` covers it. The command
 reads the skill's `SKILL.md` again each time, so it sends your latest edits, and

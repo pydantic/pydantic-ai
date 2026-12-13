@@ -1580,7 +1580,8 @@ the repository (the git root above the launch directory), such as a personal one
 unless a `workspace.untrusted_paths` entry covers it. For one inside, the source is
 `UserSource`, or, where the run's workspace gives the `SKILL.md` less than `'operator'` authority,
 its `WorkspaceSource`, so it reaches the model with that authority, as data at `'none'`. A run in
-another workspace, such as a sandbox's, sends it at `'none'`.
+another workspace, such as a sandbox's, judges the `SKILL.md` in the launch directory with the
+folder's trust (`run_folder_authority`) and lowered paths.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
 harness leaves skills with `disable-model-invocation: true` out of the model's
 catalog. Frontmatter fields harness ignores, such as `allowed-tools`, belong to
