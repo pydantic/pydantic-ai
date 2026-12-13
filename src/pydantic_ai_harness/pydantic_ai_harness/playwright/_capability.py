@@ -12,7 +12,13 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, RawToolArgs, ValidatedToolArgs, WrapRunHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    RawToolArgs,
+    ValidatedToolArgs,
+    WrapperCapability,
+    WrapRunHandler,
+)
 from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai_harness._combine import one_per_id
@@ -379,15 +385,27 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         async with self._session:
             return await handler()
 
-    def _binds(self, tool_def: ToolDefinition) -> bool:
-        """Whether this is a browser call, whose approval is bound to the open tabs (`navigate` runs regardless)."""
-        return tool_def.toolset_id == self._toolset.id
+    def _binds(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
+        """Whether this browser contributed the call's tool, directly or through a wrapper such as `PrefixTools`.
+
+        Its approval is then bound to this browser's open tabs; `navigate` runs regardless.
+        """
+        owner = None if tool_def.capability_id is None else ctx.capabilities.get(tool_def.capability_id)
+        return owner is not None and self._within(owner)
+
+    def _within(self, capability: AbstractCapability[AgentDepsT]) -> bool:
+        """Whether this browser is `capability` or sits in its tree, wrappers included."""
+        found: list[AbstractCapability[AgentDepsT]] = []
+        capability.apply(found.append)
+        return any(
+            node is self or (isinstance(node, WrapperCapability) and self._within(node.wrapped)) for node in found
+        )
 
     async def before_tool_validate(
         self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
     ) -> RawToolArgs:
         """Note the page a browser call would act on, before any hook or `requires_approval` can hold it."""
-        if self._binds(tool_def) and not ctx.tool_call_approved:
+        if self._binds(ctx, tool_def) and not ctx.tool_call_approved:
             self._held[call.tool_call_id] = self._session.approval_target()
         return args
 
@@ -405,7 +423,7 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         A call held here gets `browser_target` in its metadata for the approval prompt: the active `tab` index and
         the origin of each open tab, as `tabs`.
         """
-        if not self._binds(tool_def):
+        if not self._binds(ctx, tool_def):
             return await handler(args)
         if ctx.tool_call_approved:
             token = approved_target.set(self._held.pop(call.tool_call_id, None))

@@ -4371,6 +4371,54 @@ class TestApprovalBinding:
         assert page.goto_calls == ['https://example.com/']
         assert result.output.startswith('URL: https://example.com/')
 
+    @pytest.mark.parametrize('prefixed', ['first', 'second'])
+    async def test_only_the_browser_that_owns_the_call_binds_it(
+        self, monkeypatch: pytest.MonkeyPatch, prefixed: str
+    ) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        held: list[dict[str, dict[str, object]]] = []
+        name = 'web_' if prefixed == 'second' else ''
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+            if not returns:
+                return ModelResponse(parts=[ToolCallPart(f'{name}navigate', {'url': 'https://example.com/'})])
+            if returns[0].tool_name.endswith('navigate'):
+                return ModelResponse(
+                    parts=[ToolCallPart(f'{name}type_text', {'selector': '#q', 'text': 'secret'}, 'held')]
+                )
+            return ModelResponse(parts=[TextPart(str(returns[0].content))])
+
+        hooks: Hooks[None] = Hooks()
+
+        @hooks.on.before_tool_execute
+        async def hold(
+            ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if call.tool_name.endswith('type_text') and not ctx.tool_call_approved:
+                raise ApprovalRequired()
+            return args
+
+        async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            held.append(requests.metadata)
+            return requests.build_results(approve_all=True)
+
+        browsers = [PlaywrightBrowser[None](id='a'), PlaywrightBrowser[None](id='b', block_private_addresses=False)]
+        other, used = browsers if prefixed == 'second' else browsers[::-1]
+        result = await Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[
+                other.prefix_tools('other'),
+                used.prefix_tools('web') if prefixed == 'second' else used,
+                hooks,
+                HandleDeferredToolCalls[None](handler=approve),
+            ],
+        ).run('type')
+        assert held == [{'held': {'browser_target': {'tab': 0, 'tabs': ['https://example.com']}}}]
+        assert page.filled == [('#q', 'secret')], result.output
+
     def test_a_change_to_any_open_tab_moves_the_target(self) -> None:
         session = PlaywrightBrowserSession()
         active, other = _FakePage(), _FakePage(url='https://other.example/')
