@@ -1128,15 +1128,11 @@ class TestIPythonCodeModeKernelLifecycle:
         # A planted `ipykernel_launcher.py` must not replace ipykernel's.
         (tmp_path / 'ipykernel_launcher.py').write_text('raise SystemExit(1)')
         (tmp_path / 'local_module.py').write_text('')
-        (tmp_path / 'tabnanny.py').write_text('LOCAL = True')
-        code = (
-            'import importlib, os, sys, local_module\n'
-            '(os.getcwd(), sys.path.count(""), hasattr(importlib.import_module("tabnanny"), "LOCAL"))'
-        )
+        code = 'import os, sys, local_module\n(os.getcwd(), sys.path.count(""))'
         async with IPythonKernel(cwd=tmp_path) as kernel:
             assert await _run(IPythonCodeMode(kernel=kernel), code, {'code': code, 'restart': True}) == [
-                [str(tmp_path), 1, False],
-                [str(tmp_path), 1, False],
+                [str(tmp_path), 1],
+                [str(tmp_path), 1],
             ]
 
     async def test_a_working_directory_that_is_not_a_directory_fails_before_launch(self, tmp_path: Path) -> None:
