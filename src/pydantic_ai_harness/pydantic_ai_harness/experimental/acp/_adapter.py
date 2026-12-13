@@ -80,6 +80,7 @@ from pydantic_ai_harness.experimental.acp._session import (
     SessionUpdate,
 )
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
+from pydantic_ai_harness.permissions._capability import person_only_request
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
 from pydantic_ai_harness.shell._limits import parse_exit_code
 
@@ -1122,7 +1123,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             scope = self._permission_policy(
                 ToolCallPermission(tool_name=call.tool_name, tool_call_id=call.tool_call_id, args=call.args_as_dict())
             )
-            if scope in state.always_allow:
+            person_only = person_only_request(requests.metadata.get(call.tool_call_id))
+            if not person_only and scope in state.always_allow:
                 results.approvals[call.tool_call_id] = True
                 await self._update_status(turn, call.tool_call_id, 'in_progress')
                 continue
@@ -1132,7 +1134,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 continue
             # Only an approved call is promoted to `in_progress`; a rejected one stays `pending`
             # until its `failed` result, never shown as running.
-            decision = await self._request_permission(turn, state, call, scope)
+            decision = await self._request_permission(turn, state, call, scope, person_only=person_only)
             results.approvals[call.tool_call_id] = decision
             if isinstance(decision, ToolDenied):
                 turn.denied.add(call.tool_call_id)
@@ -1177,10 +1179,24 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         return frozenset(approval), frozenset(non_approval)
 
     async def _request_permission(
-        self, turn: _TurnState, state: SessionState[AgentDepsT], call: ToolCallPart, scope: Hashable
+        self,
+        turn: _TurnState,
+        state: SessionState[AgentDepsT],
+        call: ToolCallPart,
+        scope: Hashable,
+        *,
+        person_only: bool,
     ) -> bool | ToolDenied:
         """Ask the client to approve a single tool call, remembering "always" decisions by `scope`."""
         fields = self._tool_call_fields(call, turn.cwd, default_kind='execute')
+        options = [
+            schema.PermissionOption(kind='allow_once', name='Allow', option_id='allow_once'),
+            schema.PermissionOption(kind='allow_always', name='Always allow', option_id='allow_always'),
+            schema.PermissionOption(kind='reject_once', name='Reject', option_id='reject_once'),
+            schema.PermissionOption(kind='reject_always', name='Always reject', option_id='reject_always'),
+        ]
+        if person_only:
+            options = [option for option in options if option.kind in ('allow_once', 'reject_once')]
         response = await turn.conn.request_permission(
             session_id=turn.session_id,
             tool_call=schema.ToolCallUpdate(
@@ -1192,18 +1208,13 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 locations=fields.locations,
                 raw_input=bounded_jsonable(_raw_input(call)),
             ),
-            options=[
-                schema.PermissionOption(kind='allow_once', name='Allow', option_id='allow_once'),
-                schema.PermissionOption(kind='allow_always', name='Always allow', option_id='allow_always'),
-                schema.PermissionOption(kind='reject_once', name='Reject', option_id='reject_once'),
-                schema.PermissionOption(kind='reject_always', name='Always reject', option_id='reject_always'),
-            ],
+            options=options,
         )
         outcome = response.outcome
         if isinstance(outcome, schema.DeniedOutcome):
             # ACP signals a cancelled turn via a "cancelled" permission outcome.
             raise _TurnCancelled
-        if outcome.option_id == 'allow_always':
+        if not person_only and outcome.option_id == 'allow_always':
             state.always_allow.add(scope)
         elif outcome.option_id == 'reject_always':
             state.always_reject.add(scope)
