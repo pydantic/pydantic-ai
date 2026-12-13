@@ -34,6 +34,8 @@ NoteSide = Literal['file', 'new', 'old', 'hunk']
 
 MAX_DIFF_LINES = 2_000
 """Parsed diff entries kept per file before clipping."""
+MAX_COMPARISON_BYTES = 20_000_000
+"""Separate read budget for identifying unchanged tracked files before staging."""
 MAX_UNTRACKED_BYTES = 2_000_000
 """Files larger than this (tracked edits or untracked) become placeholders without hashing into `.git/objects`."""
 MAX_SNAPSHOT_BYTES = 20_000_000
@@ -228,7 +230,7 @@ def _cr_only_diff_indices(body: Sequence[str]) -> frozenset[int]:
             block_start += 1
             continue
         block_end = block_start
-        while block_end < len(body) and body[block_end].startswith(('+', '-')):
+        while block_end < len(body) and body[block_end].startswith(('+', '-', '\\ No newline at end of file')):
             block_end += 1
         _mark_cr_block(body, block_start, block_end, marked)
         block_start = block_end
@@ -242,12 +244,17 @@ def _mark_cr_block(body: Sequence[str], start: int, end: int, marked: set[int]) 
     add_cr: list[tuple[int, str]] = []
     for idx in range(start, end):
         raw = body[idx]
-        has_cr = raw.endswith('\r')
         text = raw.removesuffix('\r')[1:]
         if raw.startswith('-'):
-            (rem_cr.append((idx, text)) if has_cr else rem_lf.add(text))
+            lf, cr = rem_lf, rem_cr
+        elif raw.startswith('+'):
+            lf, cr = add_lf, add_cr
         else:
-            (add_cr.append((idx, text)) if has_cr else add_lf.add(text))
+            continue
+        if raw.endswith('\r'):
+            cr.append((idx, text))
+        else:
+            lf.add(text)
     marked.update(idx for idx, text in rem_cr if text in add_lf)
     marked.update(idx for idx, text in add_cr if text in rem_lf)
 
@@ -465,18 +472,19 @@ def _unchanged_files(
 ) -> set[bytes]:
     """Ignore stat-only changes without applying Git conversions or writing blobs."""
     unchanged: set[bytes] = set()
-    for rel in paths.intersection(oids):
+    remaining = MAX_COMPARISON_BYTES
+    for rel in sorted(paths.intersection(oids)):
         path = root / os.fsdecode(rel)
         with suppress(FileNotFoundError):
             st = path.lstat()
             mode = b'100755' if st.st_mode & stat.S_IXUSR else b'100644'
-            if not stat.S_ISREG(st.st_mode) or modes[rel] != mode:
+            if not stat.S_ISREG(st.st_mode) or modes[rel] != mode or st.st_size > remaining:
                 continue
+            remaining -= st.st_size
             digest = hashlib.sha256() if len(oids[rel]) == 64 else hashlib.sha1()
             digest.update(f'blob {st.st_size}\0'.encode())
             with path.open('rb') as stream:
-                while chunk := stream.read(65536):
-                    digest.update(chunk)
+                digest.update(stream.read(st.st_size))
             if digest.hexdigest() == oids[rel]:
                 unchanged.add(rel)
     return unchanged

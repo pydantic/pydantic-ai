@@ -1513,16 +1513,22 @@ async def test_ignored_attributes_do_not_lift_head_filter(repo: Path) -> None:
 async def test_dirty_file_removed_after_listing(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = repo / 'a.py'
     target.write_text('edited')
-    original = module._dirty_tracked_statuses
+    original = git_diff.run_git
 
     async def remove_after_listing(
-        root: Path, filter_args: Sequence[str], *, index: Path | None = None
-    ) -> dict[bytes, git_diff.FileStatus]:
-        statuses = await original(root, filter_args, index=index)
-        await to_thread.run_sync(target.unlink)
-        return statuses
+        workspace: Path,
+        *args: str,
+        input: bytes | None = None,
+        index: Path | None = None,
+        timeout: float | None = None,
+        isolated: bool = False,
+    ) -> bytes:
+        result = await original(workspace, *args, input=input, index=index, timeout=timeout, isolated=isolated)
+        if 'diff-files' in args:
+            await to_thread.run_sync(target.unlink)
+        return result
 
-    monkeypatch.setattr(module, '_dirty_tracked_statuses', remove_after_listing)
+    monkeypatch.setattr(git_diff, 'run_git', remove_after_listing)
     bundle = await load_review_bundle(repo, conversation_id='vanished', persistent=True)
     assert [(f.path, f.status) for f in bundle.uncommitted.files] == [('a.py', 'D')]
 
@@ -1553,3 +1559,25 @@ async def test_conversion_check_skips_missing_and_nonregular_files(repo: Path, m
     bundle = await load_review_bundle(repo, conversation_id='changed-after-staging', persistent=True)
     assert not target.exists() and other.is_dir()
     assert bundle.uncommitted.files == ()
+
+
+def test_cr_only_edit_without_final_newline() -> None:
+    patch = '--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+old\r\n\\ No newline at end of file\n'
+    rows, _ = parse_unified_diff(patch)
+    assert [row.kind for row in rows if row.trailing_cr] == ['add']
+
+
+async def test_oversized_replacement_is_not_read(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = repo / 'a.py'
+    target.write_bytes(b'x' * 256)
+    monkeypatch.setattr(module, 'MAX_COMPARISON_BYTES', 128)
+    monkeypatch.setattr(module, 'MAX_UNTRACKED_BYTES', 64)
+    original = Path.open
+
+    def guard(path: Path, mode: str = 'r') -> object:
+        assert path != target
+        return original(path, mode)
+
+    monkeypatch.setattr(Path, 'open', guard)
+    bundle = await load_review_bundle(repo, conversation_id='large-replacement', persistent=True)
+    assert bundle.uncommitted.files[0].note == 'Too large to diff.'
