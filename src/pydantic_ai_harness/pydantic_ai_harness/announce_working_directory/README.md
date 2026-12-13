@@ -55,3 +55,7 @@ The line asks the workspace for its directory with `working_dir()`. A sandbox th
 ## Composition
 
 `AnnounceWorkingDirectory` has a fixed `id`, so any number of them on one agent, including the ones `FileSystem` and `Shell` bring, merge into one line. A `FileSystem` or `Shell` with `defer_loading=True` doesn't bring it, so a sandbox isn't started for tools the model may never load; add `AnnounceWorkingDirectory()` yourself to name the directory anyway.
+
+## Telemetry
+
+`AnnounceWorkingDirectory` emits no spans, events, or callbacks. It adds one line to the model's instructions, which the `chat` span records. To state the directory it asks the workspace, which starts a sandbox that isn't running yet (see [Starting a sandbox](#starting-a-sandbox)); that work happens before the first request, outside any tool call.

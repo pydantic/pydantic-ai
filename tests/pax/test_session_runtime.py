@@ -10,30 +10,49 @@ from typing import ClassVar
 
 import anyio
 import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.color import ColorSystem
 from rich.console import Console
 from rich.style import Style
 
-from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.messages import ModelMessage, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import DeferredToolRequests
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.ask_user import (
+    AskUserAnsweredEvent,
+    AskUserRequest,
+    AskUserRequestedEvent,
+    AskUserResponse,
+    Question,
+    QuestionOption,
+)
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
     DelegationStartedEvent,
     DelegationTask,
     DelegationTaskEvent,
 )
+from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, SessionEnd, SessionEndReason, TaskProgress
 from pydantic_ai_pax.runtime import memory as runtime_memory
 from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import resolve_model_name
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
+from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.test_tasks import task
 
@@ -418,3 +437,75 @@ async def test_close_still_closes_plugins_when_saving_an_unsaved_turn_raises(
     assert process.live.runtime(runtime.session.summary.id) is None
     assert runtime.sessions.named not in process.namer.listeners
     assert runtime.tasks not in process.tasks.views
+
+
+async def test_reload_takes_no_arguments(tmp_path: Path) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    with pytest.raises(ValueError, match='Usage: /reload'):
+        runtime.request_reload(['now'])
+
+
+async def test_every_run_binds_the_same_terminal_plan_approval(tmp_path: Path) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    runtime.console = Console(file=io.StringIO(), force_terminal=True)
+    runtime.plan_mode.set_active(True)
+    handlers: list[HandleDeferredToolCalls[None]] = [
+        capability for capability in runtime.run_plugins() if isinstance(capability, HandleDeferredToolCalls)
+    ]
+    assert len(handlers) == 1
+    [handler] = handlers
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
+    # An unrelated approval is left for later handlers without asking, which pins this handler
+    # without reaching for its identity.
+    requests = DeferredToolRequests(approvals=[ToolCallPart('other', {}, tool_call_id='x')])
+    results = await handler.handle_deferred_tool_calls(ctx, requests=requests)
+    assert results is not None and results.approvals == {} and results.calls == {}
+    second_handlers: list[HandleDeferredToolCalls[None]] = [
+        capability for capability in runtime.run_plugins() if isinstance(capability, HandleDeferredToolCalls)
+    ]
+    assert len(second_handlers) == 1
+    assert id(second_handlers[0]) == id(handler)
+
+
+async def test_wake_reaches_the_editor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    woken: list[bool] = []
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        editor = LivePrompt(
+            console=Console(file=io.StringIO()),
+            commands=Commands(),
+            history=InMemoryHistory(),
+            images=ImageInput(),
+            interrupts=Interrupts(),
+            toolbar=lambda: [('', 'ready')],
+        )
+    monkeypatch.setattr(editor, 'wake', lambda: woken.append(True))
+    runtime.editor = editor
+    assert runtime.wake() and woken == [True]
+
+
+async def test_fork_without_saved_conversations_has_no_repl_states(tmp_path: Path) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    runtime.session.conversations = None
+    assert (await runtime.fork_session(None, [])).repl_states is None
+
+
+async def test_run_returns_the_exit_reason(tmp_path: Path) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    runtime.send_input('/exit')
+    assert await runtime.run() == 'exit'
+
+
+async def test_an_answer_to_a_question_not_waited_on_ends_no_wait(tmp_path: Path) -> None:
+    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    status = QuestionStatus[None](session=runtime.live_session)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
+    question = Question(
+        header='Pick', question='Which?', options=(QuestionOption(label='A'), QuestionOption(label='B'))
+    )
+    await status.on_event(ctx, event=AskUserRequestedEvent(request=AskUserRequest(id='asked', questions=(question,))))
+    cancelled = AskUserResponse(cancelled=True)
+    await status.on_event(ctx, event=AskUserAnsweredEvent(request_id='unknown', response=cancelled))
+    assert list(status.waits['run']) == ['asked']
+    await status.on_event(ctx, event=AskUserAnsweredEvent(request_id='asked', response=cancelled))
+    assert status.waits['run'] == {}

@@ -11,13 +11,14 @@ from typing import Literal
 
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.direct import model_request
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import (
     CapabilityPart,
     CompactionPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestAttempt,
     ModelResponse,
     RetryFeedbackPart,
     SystemPromptPart,
@@ -27,12 +28,22 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness.compaction._pinning import reinject_pinned
-from pydantic_ai_harness.compaction._shared import (
-    SPAN_NAME,
-    keep_standing_system_prompt,
-    record_failed_compaction,
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness.compaction._handler import (
+    current_standing,
+    declines_for_request_limit,
+    handler_result,
+    is_manual,
+    is_smaller,
+    latest_compaction,
+    nested_usage,
+    split_standing_prompt,
+    traced_compaction,
+    with_part,
 )
+from pydantic_ai_harness.compaction._pinning import reinject_pinned
+from pydantic_ai_harness.compaction._shared import record_failed_compaction, record_span_attributes
 
 __all__ = ('InContextCompaction',)
 
@@ -208,10 +219,14 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     the request beyond the instruction: under tool output it no longer forces a tool call, which Anthropic counts as
     a `tool_choice` change that leaves the history uncached; a `tool_choice` setting that forces a call is relaxed
     to allow text, keeping its tools; and native or prompted output is dropped.
-    Pinned parts are kept after the summary. When the record can't be parsed, a
-    `'manual'` compaction raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], and
-    any other leaves the request to the next capability that compacts. A `'context_overflow'` is always left to
-    it, since this request carries the whole history.
+    Pinned parts are kept after the summary. When the record request fails or its record can't be parsed, a
+    `'manual'` compaction raises the error, an
+    [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] for an unparsable record, and any
+    other reason leaves the request to the next capability that compacts, as it does a compacted history that isn't
+    estimated smaller. A `'context_overflow'` is always left to it, since this request carries the whole history.
+    The record request counts as a request of the run, against its `request_limit` too, and on a compaction asked for
+    automatically (any reason but `'manual'` or `'context_overflow'`) it's not made when it would leave no request after
+    the one being compacted for.
 
     ```python
     from pydantic_ai import Agent
@@ -224,6 +239,8 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     )
     ```
     """
+
+    strategy_id = 'in_context'
 
     _: KW_ONLY
 
@@ -248,10 +265,61 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         if request.reason == 'context_overflow':
             return None
+        return await traced_compaction(
+            ctx, strategy=self.strategy_id, request=request, compact=lambda: self._compact(ctx, request)
+        )
+
+    async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         messages = request.messages
         kept_from = _turn_start(messages)
-        if kept_from == 0:
+        standing, earlier = split_standing_prompt(messages[:kept_from])
+        if not earlier:
             return None
+        if (latest := latest_compaction(messages)) is not None and latest[0] >= kept_from:
+            # Every model is sent the history from the latest compaction on, so the record can't go ahead of one in
+            # the turn being answered, such as a provider's: it would be left out.
+            return None
+        if declines_for_request_limit(ctx, self.strategy_id, request, None):
+            return None
+        if (answered := await self._request_record(ctx, request, kept_from)) is None:
+            return None
+        response, record = answered
+        if record is None:
+            _count_unused(ctx, response)
+            model_name = request.conversation_request.model.model_name
+            error = UnexpectedModelBehavior(f'{model_name!r} returned no compaction record with a `<summary>`.')
+            if is_manual(request.reason):
+                raise error
+            record_failed_compaction(
+                ctx, strategy=self.strategy_id, skipped='no_record', error=error, messages=messages
+            )
+            return None
+        part = CompactionPart(content=record.render())
+        tail = messages[kept_from:]
+        compacted = [with_part(current_standing(standing, messages, tail), part), *tail]
+        compacted = reinject_pinned(messages, compacted, protected_tail=len(tail))
+        result = handler_result(self.strategy_id, request, compacted, part, usage=response.usage)
+        if not (is_manual(request.reason) or is_smaller(ctx, self.strategy_id, messages, result, None)):
+            _count_unused(ctx, response)
+            return None
+        record_span_attributes(
+            {
+                'compaction.input_tokens': response.usage.input_tokens,
+                'compaction.cache_read_tokens': response.usage.cache_read_tokens,
+                'compaction.output_tokens': response.usage.output_tokens,
+            }
+        )
+        return result
+
+    async def _request_record(
+        self, ctx: RunContext[AgentDepsT], request: CompactionRequest, kept_from: int
+    ) -> tuple[ModelResponse, _Record | None] | None:
+        """Ask the conversation's model for the record of the history before *kept_from*.
+
+        Returns the response and the record parsed from it (`None` when it holds none), or `None` when the request
+        failed on a reason but `'manual'`, recorded on a `compact_messages` span. The request counts as one of the run.
+        """
+        messages = request.messages
         conversation = request.conversation_request
         instruction = self.instruction.replace('{max_quotes}', str(self.max_quotes)).replace(
             '{max_quote_chars}', str(self.max_quote_chars)
@@ -263,65 +331,74 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         parameters = _current_instructions(_text_parameters(conversation.parameters, model), messages[-1])
         # Prepared like the conversation's own request, so the prefix goes out as the bytes the provider cached.
         sent = model.prepare_messages(_with_instruction(prefix, instruction, ctx.conversation_id), parameters)
-        response = await model_request(
-            model,
-            sent,
-            model_settings=_text_settings(conversation.settings, parameters),
-            model_request_parameters=parameters,
-            instrument=False,
-        )
-        if suspended := response.state == 'suspended':
+        # A request of the run, like a summary's, so it's checked against the request limit too.
+        if (limits := reserved_usage_limits(ctx.usage_limits)) is not None:  # pragma: no branch
+            limits.check_before_request(nested_usage(ctx).usage)
+        try:
+            response = await model_request(
+                model,
+                sent,
+                model_settings=_text_settings(conversation.settings, parameters),
+                model_request_parameters=parameters,
+                instrument=False,
+            )
+        except (ModelAPIError, FallbackExceptionGroup) as error:
+            if isinstance(error, FallbackExceptionGroup):
+                _count_attempts(ctx, error.attempts)
+            if is_manual(request.reason):
+                raise
+            record_failed_compaction(
+                ctx, strategy=self.strategy_id, skipped='summary_failed', error=error, messages=messages
+            )
+            return None
+        ctx.usage.requests += 1
+        _count_attempts(ctx, response.failed_attempts)
+        if response.state == 'suspended':
             # A background job this handler won't wait for.
             await model.cancel_suspended_response(response)
-        record = (
-            None
-            if suspended or response.finish_reason == 'content_filter'
-            else _parse_record(
-                response.text or '',
-                tool_names=_tool_names(prefix, conversation.parameters),
-                max_quotes=self.max_quotes,
-                max_quote_chars=self.max_quote_chars,
-            )
+            return response, None
+        if response.finish_reason == 'content_filter':
+            return response, None
+        record = _parse_record(
+            response.text or '',
+            tool_names=_tool_names(prefix, conversation.parameters),
+            max_quotes=self.max_quotes,
+            max_quote_chars=self.max_quote_chars,
         )
-        if record is None:
-            # No result carries this request's usage, so the run counts it here, priced if the response wasn't.
-            if response.usage.cost is None:
-                with suppress(LookupError):
-                    response.usage.cost = response.cost().total_price
-            ctx.usage.incr(response.usage)
-            # An agent run always has usage limits.
-            if ctx.usage_limits is not None:  # pragma: no branch
-                ctx.usage_limits.check_tokens(ctx.usage)
-                ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
-            error = UnexpectedModelBehavior(f'{model.model_name!r} returned no compaction record with a `<summary>`.')
-            if request.reason == 'manual':
-                raise error
-            record_failed_compaction(ctx, strategy='in_context', skipped='no_record', error=error, messages=messages)
-            return None
-        part = CompactionPart(content=record.render())
-        tail = messages[kept_from:]
-        compacted = keep_standing_system_prompt(
-            prefix, tail, reinject_pinned(prefix, [ModelRequest(parts=[part]), *tail], insert_at=1)
-        )
-        with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
-            span.set_attributes(
-                {
-                    'compaction.strategy': 'in_context',
-                    'compaction.reason': request.reason,
-                    'compaction.messages_before': len(messages),
-                    'compaction.messages_after': len(compacted),
-                    'compaction.input_tokens': response.usage.input_tokens,
-                    'compaction.cache_read_tokens': response.usage.cache_read_tokens,
-                    'compaction.output_tokens': response.usage.output_tokens,
-                }
-            )
-        return CompactionResult(
-            messages=compacted,
-            part=part,
-            handler='in_context',
-            usage=response.usage,
-            kept_from=len(compacted) - len(tail),
-        )
+        return response, record
+
+
+def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
+    """Count the tokens of a record request whose record isn't used in the run, priced if the response wasn't.
+
+    No `CompactionResult` carries them, so they're counted here, and checked against the run's usage limits.
+    """
+    usage: RequestUsage = response.usage
+    if usage.cost is None:
+        with suppress(LookupError):
+            usage.cost = response.cost().total_price
+    ctx.usage.incr(usage)
+    # An agent run always has usage limits.
+    if ctx.usage_limits is not None:  # pragma: no branch
+        ctx.usage_limits.check_tokens(ctx.usage)
+        ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
+
+
+def _count_attempts(ctx: RunContext[AgentDepsT], attempts: Sequence[ModelRequestAttempt] | None) -> None:
+    """Count the tokens and cost of the attempts a fallback model moved on from, as core does for a run's request.
+
+    A response a `FallbackModel` rejected was billed, so it counts, and is checked against the run's usage limits
+    before the next handler or request runs. Like core, it isn't counted as a request.
+    """
+    billed = [attempt.usage for attempt in attempts or () if attempt.usage is not None]
+    if not billed:
+        return
+    for usage in billed:
+        ctx.usage.incr(usage)
+    # An agent run always has usage limits.
+    if ctx.usage_limits is not None:  # pragma: no branch
+        ctx.usage_limits.check_tokens(ctx.usage)
+        ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
 
 
 def _turn_start(messages: Sequence[ModelMessage]) -> int:

@@ -23,7 +23,7 @@ from pydantic_ai_harness.cdp_browser import (
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionEnd
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
-from pydantic_ai_pax.runtime.permissions import BrowserGuard, host_permission_mode
+from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 CAPABILITY_ID = 'cdp_browser'
@@ -153,9 +153,10 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (
             self._browser,
-            BrowserGuard[DepsT](
+            ToolHoldGuard[DepsT](
                 capability_id=CAPABILITY_ID,
                 permission_mode=self._permission_mode,
+                reason='Browser access can reach external hosts.',
                 check_available=self._check_available,
                 outside_uploads=self._outside_uploads,
             ),
