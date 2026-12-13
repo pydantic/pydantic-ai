@@ -236,7 +236,11 @@ FamilyDefaults = Callable[[str], ModelSettings | None]
 
 
 _AGENT_SETTINGS: ContextVar[ModelSettings | None] = ContextVar('_AGENT_SETTINGS', default=None)
-"""A supplied agent's own settings for the request being merged, as `ModelDefaults` found them."""
+"""A supplied agent's own settings for the request being merged, as `ModelDefaults` found them.
+
+Read by the run-level settings of the same request: core resolves every settings layer inline in one context,
+capabilities' before the run's, so this holds the current request's value whenever `ModelDefaults` is in the run.
+"""
 
 _ANTHROPIC_CACHE = ('anthropic_cache', 'anthropic_cache_instructions', 'anthropic_cache_tool_definitions')
 
@@ -251,6 +255,8 @@ def _covered(own: ModelSettings) -> set[str]:
         covered |= {'openai_reasoning_effort', 'anthropic_thinking'}
         if isinstance(own['thinking'], str):
             covered.add('anthropic_effort')
+    if 'thinking_summary' in own:
+        covered |= {'openai_reasoning_summary', 'anthropic_thinking', 'anthropic_thinking_display'}
     if 'cache' in own:
         covered.update(_ANTHROPIC_CACHE)
     if 'service_tier' in own:
@@ -270,6 +276,7 @@ _BODY_PATHS: dict[str, tuple[str, ...]] = {
     'openai_service_tier': ('service_tier',),
     'openai_store': ('store',),
     'thinking': ('reasoning.effort', 'reasoning_effort', 'thinking'),
+    'thinking_summary': ('reasoning.summary',),
     'openai_reasoning_effort': ('reasoning.effort', 'reasoning_effort'),
     'openai_reasoning_summary': ('reasoning.summary',),
     'openai_text_verbosity': ('text.verbosity', 'verbosity'),

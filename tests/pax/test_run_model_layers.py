@@ -719,3 +719,21 @@ async def test_supplied_agent_keeps_saved_body_fields_it_does_not_send(tmp_path:
     await run_turn(tmp_path, settings=Settings(model=None), saved=saved, agent=agent, recorder=recorder)
     [(_, settings)] = recorder.calls
     assert settings.get('extra_body') == {'reasoning': {'effort': 'high'}}
+
+
+async def test_supplied_agent_thinking_summary_covers_reasoning_summary(tmp_path: Path) -> None:
+    """An agent's `thinking_summary` drops the reasoning summary Pax's defaults and saved settings would send instead."""
+    recorder = Recorder()
+    agent = Agent(
+        recorder.resolve('openai:gpt-6'), deps_type=type(None), model_settings=ModelSettings(thinking_summary=False)
+    )
+    saved: dict[str, dict[str, JsonValue]] = {
+        'openai:gpt-6': {'anthropic_thinking_display': 'summarized', 'custom_params': {'reasoning.summary': 'auto'}}
+    }
+    await run_turn(tmp_path, settings=Settings(model=None), saved=saved, agent=agent, recorder=recorder)
+    [(_, settings)] = recorder.calls
+    assert (
+        not {'openai_reasoning_summary', 'anthropic_thinking', 'anthropic_thinking_display', 'extra_body'}
+        & settings.keys()
+    )
+    assert settings.get('openai_reasoning_context') == 'all_turns'
