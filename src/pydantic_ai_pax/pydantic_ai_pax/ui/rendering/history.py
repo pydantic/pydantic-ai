@@ -96,7 +96,7 @@ async def _render_request(request: ModelRequest, *, steered: bool, console: Cons
                 print_prompt(console, prompt_text(part))
             case ToolReturnPart():
                 await renderer.on_stream_event(FunctionToolResultEvent(part))
-            case ShellOutputPart() if not steered:
+            case ShellOutputPart():
                 console.print(terminal_text(part.content), markup=False, highlight=False)
             case _:
                 pass
