@@ -770,3 +770,13 @@ def test_saved_body_field_yields_to_the_setting_sent_as_it(key: str, path: str) 
     saved: dict[str, object] = {head: {rest: 1, 'other': 2} if rest else 1, 'route': 'a'}
     kept = _beneath(cast(ModelSettings, {'extra_body': saved}), cast(ModelSettings, {key: 1}))
     assert kept.get('extra_body') == ({head: {'other': 2}, 'route': 'a'} if rest else {'route': 'a'})
+
+
+@pytest.mark.parametrize(('thinking', 'kept'), [('high', {}), (True, {'output_config': {'effort': 'max'}})])
+def test_saved_anthropic_effort_body_yields_to_effort_level_thinking(thinking: object, kept: dict[str, object]) -> None:
+    """Only an effort-level `thinking` is sent as Anthropic's `output_config.effort`, so only it drops a saved one.
+
+    Not a VCR test: it pins the `_beneath` rule beside the `_BODY_PATHS` walk above.
+    """
+    saved = ModelSettings(extra_body={'output_config': {'effort': 'max'}})
+    assert _beneath(saved, cast(ModelSettings, {'thinking': thinking})).get('extra_body', {}) == kept

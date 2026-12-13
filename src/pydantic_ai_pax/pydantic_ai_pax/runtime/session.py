@@ -283,7 +283,7 @@ _BODY_PATHS: dict[str, tuple[str, ...]] = {
     'openai_service_tier': ('service_tier',),
     'openai_store': ('store',),
     'thinking': ('reasoning.effort', 'reasoning_effort', 'thinking'),
-    'thinking_summary': ('reasoning.summary',),
+    'thinking_summary': ('reasoning.summary', 'thinking.display'),
     'openai_reasoning_effort': ('reasoning.effort', 'reasoning_effort'),
     'openai_reasoning_summary': ('reasoning.summary',),
     'openai_text_verbosity': ('text.verbosity', 'verbosity'),
@@ -292,12 +292,19 @@ _BODY_PATHS: dict[str, tuple[str, ...]] = {
     'openai_truncation': ('truncation',),
     'anthropic_metadata': ('metadata',),
     'anthropic_thinking': ('thinking',),
+    'anthropic_thinking_display': ('thinking.display',),
     'anthropic_effort': ('output_config.effort',),
 }
 """The request-body fields, dotted when nested, that each setting is sent as.
 
 Every unified setting sent in the body, and the provider-specific ones Pax users save or set most.
 """
+
+
+def _body_paths(own: ModelSettings) -> list[str]:
+    """The request-body fields `own` is sent as; an effort-level `thinking` also as Anthropic's `output_config.effort`."""
+    paths = [path for key in own for path in _BODY_PATHS.get(key, ())]
+    return [*paths, 'output_config.effort'] if isinstance(own.get('thinking'), str) else paths
 
 
 def _without(body: dict[str, object], path: str) -> dict[str, object]:
@@ -327,7 +334,7 @@ def _beneath(settings: ModelSettings | None, own: ModelSettings | None) -> Model
     body = settings.get('extra_body')
     if isinstance(body, dict):
         saved = cast(dict[str, object], body)
-        for path in (path for key in own for path in _BODY_PATHS.get(key, ())):
+        for path in _body_paths(own):
             saved = _without(saved, path)
         own_body = own.get('extra_body')
         if merged := saved | cast(dict[str, object], own_body) if isinstance(own_body, dict) else saved:
