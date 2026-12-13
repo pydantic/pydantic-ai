@@ -12,18 +12,20 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapRunHandler
+from pydantic_ai.exceptions import ApprovalRequired, UserError
+from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.playwright._toolset import (
     DEFAULT_ACTION_TIMEOUT_MS,
     DEFAULT_MAX_CONTENT_TOKENS,
     DEFAULT_NAVIGATION_TIMEOUT_MS,
+    ApprovalTarget,
     CdpContextMode,
     EgressPolicy,
     PlaywrightBrowserSession,
     PlaywrightBrowserToolset,
+    approved_target,
 )
 
 if TYPE_CHECKING:
@@ -31,7 +33,9 @@ if TYPE_CHECKING:
 
     from playwright.async_api import StorageState
 
+    from pydantic_ai.capabilities import WrapToolExecuteHandler
     from pydantic_ai.durable_exec import DurabilityEngineSpec
+    from pydantic_ai.messages import ToolCallPart
 
 _INSTRUCTIONS = """\
 You have a real web browser powered by Playwright. Use it for pages the lighter tools cannot handle:
@@ -295,6 +299,9 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     _toolset: PlaywrightBrowserToolset[AgentDepsT] = field(init=False, repr=False, compare=False)
     _policy: EgressPolicy = field(init=False, repr=False, compare=False)
     _run_ctx: RunContext[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    _held: dict[str, ApprovalTarget] = field(
+        default_factory=dict[str, ApprovalTarget], init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.policy is not None and (self.allowed_domains is not None or not self.block_private_addresses):
@@ -371,6 +378,35 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         self._run_ctx = ctx
         async with self._session:
             return await handler()
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        """Bind a held browser call to the tab and origin it would act on, and refuse it once approved if they moved.
+
+        The held call's metadata gets `browser_target`, its `tab` index and `origin`, for the approval prompt.
+        `navigate` names its own target, so it is not bound.
+        """
+        if tool_def.toolset_id != self._toolset.id or tool_def.name == 'navigate':
+            return await handler(args)
+        if ctx.tool_call_approved:
+            token = approved_target.set(self._held.pop(call.tool_call_id, None))
+            try:
+                return await handler(args)
+            finally:
+                approved_target.reset(token)
+        try:
+            return await handler(args)
+        except ApprovalRequired as held:
+            target = self._held[call.tool_call_id] = self._session.approval_target()
+            held.metadata = {**(held.metadata or {}), 'browser_target': {'tab': target.tab, 'origin': target.origin}}
+            raise
 
     @classmethod
     def from_spec(

@@ -747,6 +747,46 @@ async def test_a_change_to_paxs_settings_offers_no_approval_for_the_session(
 
 
 @pytest.mark.parametrize(
+    ('target', 'reason'),
+    [
+        ({'tab': 1, 'origin': 'https://example.com'}, 'Types text. It acts on tab 1 at https://example.com.'),
+        ({'tab': None, 'origin': None}, 'Types text.'),
+    ],
+)
+async def test_approval_handler_names_the_page_a_held_browser_call_acts_on(
+    target: dict[str, object], reason: str
+) -> None:
+    seen: list[PermissionRequest] = []
+
+    async def approver(request: PermissionRequest) -> PermissionDecision:
+        seen.append(request)
+        return PermissionDecision(approved=True)
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(
+            lambda messages, _info: (
+                ModelResponse(parts=[ToolCallPart('type_text', {'text': 'hi'})])
+                if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+        deps_type=type(None),
+        capabilities=[approval_handler(approver)],
+    )
+
+    @agent.tool(name='type_text')
+    def type_text(ctx: RunContext[None], text: str) -> str:
+        if not ctx.tool_call_approved:
+            held = require_tool_approval('Types text.')
+            held.metadata = {**(held.metadata or {}), 'browser_target': target}
+            raise held
+        return text
+
+    assert (await agent.run('go')).output == 'done'
+    assert [request.reason for request in seen] == [reason]
+
+
+@pytest.mark.parametrize(
     ('approved', 'denial_reason'),
     [(True, None), (False, 'not now'), (False, None)],
 )

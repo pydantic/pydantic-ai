@@ -44,9 +44,9 @@ import pydantic_ai_harness._browser_egress as egress_module
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, Hooks, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -59,7 +59,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.playwright import (
     DEFAULT_ACTION_TIMEOUT_MS,
@@ -4204,6 +4204,119 @@ class TestPlaywrightBrowserLifecycle:
         chromium = cm._driver.chromium  # pyright: ignore[reportPrivateUsage]
         assert chromium.browser is not None and chromium.browser.closed is True
         assert cm.exited is True
+
+
+class TestApprovalBinding:
+    """A held browser call runs only on the tab and origin it was held on."""
+
+    @pytest.mark.parametrize('moved_to', [None, 'https://elsewhere.example/'])
+    async def test_approved_call_runs_only_on_the_page_it_was_held_on(
+        self, monkeypatch: pytest.MonkeyPatch, moved_to: str | None
+    ) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        held: list[dict[str, dict[str, object]]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+            if not returns:
+                return ModelResponse(parts=[ToolCallPart('navigate', {'url': 'https://example.com/'})])
+            if returns[0].tool_name == 'navigate':
+                return ModelResponse(parts=[ToolCallPart('type_text', {'selector': '#q', 'text': 'secret'}, 'held')])
+            return ModelResponse(parts=[TextPart(str(returns[0].content))])
+
+        hooks: Hooks[None] = Hooks()
+
+        @hooks.on.before_tool_execute
+        async def hold(
+            ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if call.tool_name == 'type_text' and not ctx.tool_call_approved:
+                raise ApprovalRequired({'reason': 'types text'})
+            return args
+
+        async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            held.append(requests.metadata)
+            if moved_to is not None:
+                page.url = moved_to
+            return requests.build_results(approve_all=True)
+
+        result = await Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[
+                PlaywrightBrowser[None](block_private_addresses=False),
+                hooks,
+                HandleDeferredToolCalls[None](handler=approve),
+            ],
+        ).run('type')
+        assert held == [
+            {'held': {'reason': 'types text', 'browser_target': {'tab': 0, 'origin': 'https://example.com'}}}
+        ]
+        if moved_to is None:
+            assert page.filled == [('#q', 'secret')]
+        else:
+            assert page.filled == []
+            assert result.output == (
+                'Error: the browser moved since this call was approved, from tab 0 at https://example.com '
+                'to tab 0 at https://elsewhere.example. Call it again to approve it for this page.'
+            )
+
+    async def test_a_call_held_before_the_browser_starts_is_refused_once_a_page_opened(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        held: list[dict[str, dict[str, object]]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+            if not returns:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('type_text', {'selector': '#q', 'text': 'secret'}, 'typed'),
+                        ToolCallPart('echo', {'text': 'hi'}, 'echoed'),
+                        ToolCallPart('navigate', {'url': 'https://example.com/'}, 'navigated'),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('\n'.join(f'{part.tool_name}: {part.content}' for part in returns))])
+
+        hooks: Hooks[None] = Hooks()
+
+        @hooks.on.before_tool_execute
+        async def hold(
+            ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if call.tool_name != 'navigate' and not ctx.tool_call_approved:
+                raise ApprovalRequired()
+            return args
+
+        async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            held.append(requests.metadata)
+            return requests.build_results(approve_all=True)
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[
+                PlaywrightBrowser[None](block_private_addresses=False),
+                hooks,
+                HandleDeferredToolCalls[None](handler=approve),
+            ],
+        )
+
+        @agent.tool_plain
+        def echo(text: str) -> str:
+            return text
+
+        result = await agent.run('type')
+        assert held == [{'typed': {'browser_target': {'tab': None, 'origin': None}}}]
+        assert page.filled == []
+        assert (
+            'type_text: Error: the browser moved since this call was approved, from no page to tab 0 at '
+            'https://example.com. Call it again to approve it for this page.'
+        ) in result.output
+        assert 'echo: hi' in result.output
 
 
 # --- Package surface --------------------------------------------------------

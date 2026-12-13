@@ -282,6 +282,13 @@ class _ToolApprovalMetadata(BaseModel):
     reason: str
 
 
+class _BrowserTarget(BaseModel):
+    """The page a held `PlaywrightBrowser` call would act on, from its `browser_target` metadata."""
+
+    tab: int | None
+    origin: str | None
+
+
 class _ToolCallRequest(PermissionRequest):
     """A Pax plugin tool call held via `require_tool_approval` and answered through `approval_handler`."""
 
@@ -369,12 +376,15 @@ def _tool_call_requests(requests: DeferredToolRequests) -> list[_ToolCallRequest
             parsed = _ToolApprovalMetadata.model_validate(meta[_TOOL_APPROVAL_KEY])
         except ValidationError:  # pragma: no cover -- only `require_tool_approval` writes this key.
             continue
+        reason = parsed.reason
+        if 'browser_target' in meta and (target := _BrowserTarget.model_validate(meta['browser_target'])).origin:
+            reason = f'{reason} It acts on tab {target.tab} at {target.origin}.'
         found.append(
             _ToolCallRequest(
                 call=call,
                 action='command',
                 subject=f'{call.tool_name}({call.args_as_json_str()})',
-                reason=parsed.reason,
+                reason=reason,
             )
         )
     return found

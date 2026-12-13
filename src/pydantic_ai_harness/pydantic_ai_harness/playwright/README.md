@@ -716,6 +716,13 @@ an egress firewall, or front it with a proxy, and pair it with the harness's
 tool-approval hooks for consequential actions, to cover what the policy
 doesn't.
 
+A browser call other than `navigate` that a hook holds for approval is bound to
+the tab and origin it would act on: the held call's metadata carries them as
+`browser_target` (`tab` index and `origin`), and if the active tab or its origin
+changed by the time the approved call runs, it returns an error instead of
+acting. The binding lives in the run, so an approval answered in a later run is
+not bound.
+
 ## Further reading
 
 - [Browser automation with Pydantic-AI + Playwright](https://techcommunity.microsoft.com/blog/azuredevcommunityblog/browser-automation-with-pydantic-ai--playwright/4547971) (Microsoft): this

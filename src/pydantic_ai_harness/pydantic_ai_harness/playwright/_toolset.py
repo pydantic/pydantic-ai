@@ -167,6 +167,7 @@ import warnings
 from collections import deque
 from collections.abc import Awaitable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
@@ -1058,6 +1059,23 @@ class _Blocked:
     """Policy refusal error returned by `_capture_checked`."""
 
     error: str
+
+
+@dataclass(frozen=True)
+class ApprovalTarget:
+    """The tab and top-level origin a browser call acts on, bound when the call is held for approval."""
+
+    page: _Page | None
+    """The active tab, or `None` before the browser starts."""
+    tab: int | None
+    origin: str | None
+
+    def describe(self) -> str:
+        return 'no page' if self.tab is None else f'tab {self.tab} at {self.origin}'
+
+
+approved_target: ContextVar[ApprovalTarget | None] = ContextVar('approved_target', default=None)
+"""The target the running call was approved for, or `None` when it carries no approval binding."""
 
 
 CdpContextMode = Literal['new', 'default']
@@ -2163,6 +2181,13 @@ class PlaywrightBrowserSession:
         except PlaywrightError:
             pass
 
+    def approval_target(self) -> ApprovalTarget:
+        """The tab and origin a call made now would act on."""
+        page = self.page
+        if page is None:
+            return ApprovalTarget(None, None, None)
+        return ApprovalTarget(page, self.pages.index(page), _url_origin(page.url))
+
     async def open_tab(self) -> _Page:
         """Open a blank tab in the same context, wire it, and make it active."""
         assert self._context is not None
@@ -2613,6 +2638,13 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         async with self._operation_lock:
             if (error := self._timeout_error(timeout_ms)) is not None:
                 return error
+            if (approved := approved_target.get()) is not None and approved != (
+                current := self._session.approval_target()
+            ):
+                return self._truncate_output(
+                    f'Error: the browser moved since this call was approved, from {approved.describe()} '
+                    f'to {current.describe()}. Call it again to approve it for this page.'
+                )
             deadlines = self._deadlines(timeout_ms)
             # The configured budget, not what is left of it: the error copy tells the
             # model how long the call was allowed, which a countdown would understate.
