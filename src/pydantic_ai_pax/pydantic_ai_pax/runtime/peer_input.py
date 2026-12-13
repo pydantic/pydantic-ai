@@ -1,7 +1,6 @@
 """Messages another local process sends a live session, delivered as peer data with no user authority."""
 
 from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Self
@@ -40,10 +39,9 @@ class PeerInput(AbstractCapability[AgentDepsT]):
     """Enqueue a session's waiting peer messages into its runs, before and after each model request.
 
     Messages waiting when a run starts enter its first request; later ones enter when the run would end, or at the
-    next request when steered. Messages a run never delivered wait for the next, which `wake` starts.
+    next request when steered. Messages a run never delivered wait for the next.
     """
 
-    wake: Callable[[], object] = lambda: None
     pending: deque[tuple[PeerMessagePart, bool]] = field(default_factory=deque[tuple[PeerMessagePart, bool]])
     _started: bool = field(default=False, repr=False)
     _delivering: dict[str, tuple[PeerMessagePart, bool]] = field(
@@ -57,23 +55,19 @@ class PeerInput(AbstractCapability[AgentDepsT]):
 
     def put(self, part: PeerMessagePart, *, steer: bool) -> None:
         """Hold `part` for the session's run; a steered one enters at its next request rather than at its end."""
-        if len(self.pending) >= MAX_PENDING:
+        if len(self.pending) + len(self._delivering) >= MAX_PENDING:
             raise ValueError(f'This session already holds {MAX_PENDING} unread messages.')
         self.pending.append((part, steer))
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
-        return replace(self, _started=False, _delivering={})
+        return replace(self, _started=False)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         try:
-            result = await handler()
+            return await handler()
         finally:
             self.pending.extendleft(reversed(self._delivering.values()))
             self._delivering.clear()
-        # An interrupted or failed run leaves them for your next turn instead of starting one.
-        if self.pending:
-            self.wake()
-        return result
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext

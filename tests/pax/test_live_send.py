@@ -12,6 +12,7 @@ from rich.console import Console
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.peers import MAX_MESSAGE_BYTES, MAX_PENDING, PeerMessagePart
 from pydantic_ai_pax.builtin_plugins.web.host_session import HostSession
 from pydantic_ai_pax.cli import cli
@@ -196,10 +197,9 @@ def test_a_full_queue_refuses_more() -> None:
         peers.put(peer_message('hi', sender='bob', recipient='x'), steer=False)
 
 
-async def test_undelivered_messages_wait_and_late_ones_wake_the_session() -> None:
-    """A failed run keeps what it took but never delivered, without waking; one that came too late wakes."""
-    woken: list[bool] = []
-    peers = PeerInput[None](wake=lambda: woken.append(True))
+async def test_a_failed_run_keeps_undelivered_messages() -> None:
+    """A message taken after a request but never delivered waits for the next run, which delivers it first."""
+    peers = PeerInput[None]()
     seen: list[list[ModelMessage]] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -218,15 +218,31 @@ async def test_undelivered_messages_wait_and_late_ones_wake_the_session() -> Non
 
     with pytest.raises(RuntimeError, match='boom'):
         await agent.run('go')
-    assert woken == [] and len(peers.pending) == 1
+    assert len(peers.pending) == 1
     result = await agent.run('again')
     assert peer_parts(result.all_messages()) == [('bob', 'late')]
-    assert woken == [] and not peers.pending
+    assert not peers.pending
+
+
+async def test_a_message_too_late_for_a_completed_run_starts_the_next(tmp_path: Path) -> None:
+    """One sent after the run's last request, before its turn ends, reports `queued` and runs a turn of its own."""
+    fleet = Fleet(tmp_path)
+    replies: list[str] = []
+    agent = Agent(TestModel(custom_output_text='ok'), instructions='Be brief.')
 
     @agent.output_validator
-    def arrives_after_the_last_request(output: str) -> str:
-        peers.put(peer_message('after', sender='bob', recipient='x'), steer=False)
+    def too_late(output: str) -> str:
+        if not replies:
+            live = next(iter(fleet.runtimes.values()))
+            replies.append(live.send_message('after', sender='bob'))
         return output
 
-    await agent.run('once more')
-    assert woken == [True] and len(peers.pending) == 1, 'what came after the last request wakes the session'
+    fleet.agents['home'] = agent
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(workspace=fleet.folder('home'))
+            runtime = fleet.runtimes[home.id]
+            home.send_input('go')
+            await until(fleet.live, lambda: peer_parts(runtime.session.messages) != [] and runtime.idle)
+    assert replies == ['queued']
+    assert peer_parts(runtime.session.messages) == [('bob', 'after')]

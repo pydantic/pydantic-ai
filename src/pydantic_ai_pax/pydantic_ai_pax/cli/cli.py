@@ -105,9 +105,30 @@ def _list_live_sessions() -> None:
         print('No live sessions.')
 
 
+async def _live_target(target: str) -> tuple[Path, str]:
+    """The socket of the one live session `target` names by ID prefix or conversation ID, and the ID to send to.
+
+    A conversation ID stays the target, so a session that resumed another conversation meanwhile refuses it.
+    """
+    from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, listing
+
+    matches = [
+        (record, session)
+        for record in await listing()
+        for session in record.sessions
+        if target and (session.id.startswith(target) or session.conversation_id == target)
+    ]
+    if len(matches) != 1:
+        raise ControlProtocolError(
+            f'{"Several live sessions match" if matches else "No live session matches"} {target!r}'
+        )
+    record, session = matches[0]
+    return Path(record.socket), target if target == session.conversation_id else session.id
+
+
 def _send_to_live_session(arguments: list[str]) -> None:
     """`pax sessions send TARGET TEXT`: message a live session, whose model reads it as a peer's words."""
-    from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, SendRequest, listing, request
+    from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, SendRequest, request
     from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
     parser = argparse.ArgumentParser(
@@ -124,19 +145,9 @@ def _send_to_live_session(arguments: list[str]) -> None:
     text = sys.stdin.read().rstrip('\n') if args.text == '-' else args.text
 
     async def send() -> str:
-        matches = [
-            (record, session)
-            for record in await listing()
-            for session in record.sessions
-            if args.target and (session.id.startswith(args.target) or session.conversation_id == args.target)
-        ]
-        if len(matches) != 1:
-            raise ControlProtocolError(
-                f'{"Several live sessions match" if matches else "No live session matches"} {args.target!r}'
-            )
-        record, session = matches[0]
-        frame = SendRequest(session=session.id, text=text, sender=args.sender, steer=args.steer)
-        reply = await request(Path(record.socket), frame)
+        socket, target = await _live_target(args.target)
+        frame = SendRequest(session=target, text=text, sender=args.sender, steer=args.steer)
+        reply = await request(socket, frame)
         return reply.delivered if reply.waiting_for is None else f'{reply.delivered}, waiting for {reply.waiting_for}'
 
     try:

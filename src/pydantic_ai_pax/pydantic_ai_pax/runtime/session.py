@@ -1266,7 +1266,7 @@ class Session(Generic[DepsT, OutputT]):
         self.delegations: DelegationTasks | None = None
         self.peer_input = PeerInput[DepsT]()
         """Messages other local processes sent this session, which its runs read as peer data."""
-        self.reads_peer_input = True
+        self.reads_peer_input = not _would_flatten_group(plugins)
         """Whether its last run read `peer_input`; one with a sole group capability cannot (#16708)."""
         self.agent_folder: Path | None = None
         """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
@@ -2363,6 +2363,7 @@ class Session(Generic[DepsT, OutputT]):
                     priority='asap' if text is None else 'when_idle',
                 )
             )
+        before_workspace = len(capabilities)
         workspace: Literal['new'] | None = None
         roots: set[str] | None = None
         if await self._add_local_workspace(capabilities):
@@ -2375,7 +2376,8 @@ class Session(Generic[DepsT, OutputT]):
         # Beside a sole group, an append makes core flatten it (#16708): such a session takes no peer messages.
         self.reads_peer_input = not _would_flatten_group(capabilities)
         if self.reads_peer_input:
-            capabilities.append(self.peer_input)
+            # Before the workspace, so a sandbox plugin listed earlier still supplies it.
+            capabilities.insert(before_workspace, self.peer_input)
             if self.usage_limits is not None:
                 capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace

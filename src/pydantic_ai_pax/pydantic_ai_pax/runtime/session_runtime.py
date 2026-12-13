@@ -845,7 +845,6 @@ def create_shell(
         spinners=spinners,
         updates=updates,
     )
-    session.peer_input.wake = shell.wake
 
     async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
@@ -1602,7 +1601,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
         Typed input, its queue, and an open question or approval are never touched: the run reads it as peer data.
         """
-        if not (self.context.settings.session_accept_messages and self.can_wake and self.session.reads_peer_input):
+        accepts = self.context.settings.session_accept_messages and self.can_wake and not self._closing
+        if not (accepts and self.session.reads_peer_input):
             raise RuntimeError(NO_MESSAGES)
         running = self.turning
         self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
@@ -2235,10 +2235,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.turning = True
         self.live_session.changed()
         try:
-            return await self._run_turn(start, images=images, headless=headless, automated=automated)
+            ended = await self._run_turn(start, images=images, headless=headless, automated=automated)
         finally:
             self.turning = False
             self.live_session.changed()
+        # Messages that came too late for a completed run start the next; after a failed or interrupted one they wait.
+        if ended.outcome == 'completed' and self.session.peer_input.pending and self.session.reads_peer_input:
+            self.wake()
+        return ended
 
     async def _run_turn(
         self, start: TurnStart, *, images: Sequence[BinaryContent], headless: bool, automated: bool
