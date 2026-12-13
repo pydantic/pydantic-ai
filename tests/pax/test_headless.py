@@ -506,7 +506,9 @@ def test_pax_model_env_prefers_pax_and_falls_back_to_clai(tmp_path: Path, monkey
 async def test_headless_sanitizes_stdout_only_on_tty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tty: bool
 ) -> None:
-    payload = 'ok \x1b]52;c;cHJvYmU=\x1b\\ \x1b]0;title\x07 \x1b[31mred\x1b[0m \x07 \x1b\n\tkept'
+    payload = (
+        '10\u202fkm\xa0👨\u200d👩 \x9b \x1b]52;c;cHJvYmU=\x1b\\ \x1b]0;title\x07 \x1b[31mred\x1b[0m \x07 \x1b\n\tkept'
+    )
     model = TestModel(call_tools=[], custom_output_text=payload)
     monkeypatch.setattr(sys.stdout, 'isatty', lambda: tty)
     code = await headless.run_headless(
@@ -521,7 +523,7 @@ async def test_headless_sanitizes_stdout_only_on_tty(
     if tty:
         assert '\x1b' not in captured.out
         assert '\x07' not in captured.out
-        assert captured.out == terminal_text(payload) + '\n'
+        assert captured.out == '10\u202fkm\xa0👨\u200d👩 ' + terminal_text(payload.split(' ', 1)[1]) + '\n'
     else:
         assert captured.out == payload + '\n'
 
@@ -554,3 +556,22 @@ async def test_headless_sanitizes_stderr_error_only_on_tty(
     else:
         assert '\x1b]52;c;a\x1b\\' in captured.err
         assert '\x1b[31m' in captured.err
+
+
+async def test_headless_tty_json_preserves_unicode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    payload = '10\u202fkm\xa0👨\u200d👩 \x9b'
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
+    code = await headless.run_headless(
+        text='go',
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        project=ProjectSettings(),
+        agent=Agent(TestModel(call_tools=[], custom_output_text=payload), deps_type=type(None)),
+        output_format='json',
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert '\x9b' not in out
+    assert json.loads(out) == {'output': payload}

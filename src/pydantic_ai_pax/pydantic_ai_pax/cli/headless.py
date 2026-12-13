@@ -1,11 +1,12 @@
 """One-shot CLI execution without terminal input or stream rendering."""
 
 import os
+import re
 import sys
 from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import IO, TypeVar, cast
+from typing import TypeVar, cast
 
 from anyio import CancelScope
 from pydantic_core import to_json
@@ -27,7 +28,7 @@ from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 DepsT = TypeVar('DepsT')
 
@@ -148,28 +149,32 @@ async def run_headless(
                             raise ended.error
                         raise RuntimeError(start.cancel_reason or 'Turn cancelled by a plugin')
                     assert ended.result is not None
-                    answer = _answer(ended.result.output, output_format)
+                    answer = _answer(ended.result.output, output_format, tty=sys.stdout.isatty())
                     reason = 'exit'
                 except Exception as exc:  # noqa: BLE001 -- CLI boundary, stdout must remain answer-only.
-                    Console(stderr=True).print(_tty_text(error_message(exc), sys.stderr), markup=False, highlight=False)
+                    Console(stderr=True).print(
+                        _tty_text(error_message(exc), tty=sys.stderr.isatty()), markup=False, highlight=False
+                    )
                     return 1
                 finally:
                     with CancelScope(shield=True):  # pragma: no branch -- this scope is never cancelled.
                         await shell.close(reason)
-    print(_tty_text(answer, sys.stdout))
+    print(answer)
     return 0
 
 
-def _tty_text(text: str, stream: IO[str]) -> str:
-    """Escape control characters only when `stream` is a terminal, keeping raw output for pipes."""
-    return terminal_text(text) if stream.isatty() else text
+def _tty_text(text: str, *, tty: bool) -> str:
+    """Escape control characters only when writing to a terminal, keeping raw output for pipes."""
+    return terminal_plain_text(text) if tty else text
 
 
-def _answer(output: object, output_format: OutputFormat) -> str:
+def _answer(output: object, output_format: OutputFormat, *, tty: bool) -> str:
     """What stdout holds: scripts can parse a structured output, where `str()` would print its repr."""
-    if output_format == 'json':
-        return to_json({'output': output}, fallback=str).decode()
-    return output if isinstance(output, str) else to_json(output, fallback=str).decode()
+    if output_format == 'text' and isinstance(output, str):
+        return _tty_text(output, tty=tty)
+    answer = to_json({'output': output} if output_format == 'json' else output, fallback=str).decode()
+    # JSON already escapes C0. Use JSON escapes for DEL and C1 too, so the value round-trips.
+    return re.sub(r'[\x7f-\x9f]', lambda m: f'\\u{ord(m[0]):04x}', answer) if tty else answer
 
 
 async def _load_plugins(loader: SessionPlugins[DepsT]) -> None:

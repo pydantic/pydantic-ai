@@ -111,6 +111,9 @@ async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) 
     process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, output = runtime_over(process, tmp_path / 'project', colored=True)
 
+    result = '10\u202fkm\xa0ok'
+    runtime.commands.register(Command(name='distance', description='Distance', handler=lambda _: result))
+    runtime.send_input('/distance')
     runtime.send_input('/set display.thinking')
     runtime.send_input('/set nope 1')
     runtime.send_input('/exit')
@@ -118,6 +121,7 @@ async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) 
     assert await runtime.run() == 'exit'
     lines = output.getvalue().splitlines()
     # The result has no escape codes, and the error only the error colour around the whole line.
+    assert result in lines
     assert 'True' in lines
     usage = 'Usage: /set SETTING VALUE. Press Tab for suggestions.'
     assert Style.parse(theme.color(theme.ERROR)).render(usage, color_system=ColorSystem.TRUECOLOR) in lines
