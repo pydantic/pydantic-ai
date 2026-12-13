@@ -1583,6 +1583,9 @@ data. A skill outside the repository (the git root above the launch directory), 
 one, is yours unless a `workspace.untrusted_paths` entry covers it. A run in another workspace, such
 as a sandbox's, judges the `SKILL.md` in the launch directory with the folder's trust
 (`run_folder_authority`) and lowered paths. A cancelled turn sends nothing later.
+`TurnStart.text` is the command line (`/review app.py`), not the rendered `SKILL.md`, so `on_turn_start`
+hooks see what you typed. Text a plugin adds after the line stays after the skill. Only the turn's own run
+sends the skill, never another run of the agent already going, such as a background delegate's.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
 harness leaves skills with `disable-model-invocation: true` out of the model's
 catalog. Frontmatter fields harness ignores, such as `allowed-tools`, belong to

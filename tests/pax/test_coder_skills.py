@@ -1,5 +1,6 @@
 """Agent Skills in the built-in `coder` plugin: folders, the model's catalog, `/skill-name` commands, notices, and turning skills off."""
 
+import asyncio
 import io
 import os
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -31,6 +32,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextContent,
     TextPart,
+    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -1148,6 +1150,66 @@ Review src/app.py "quoted" carefully.\
 
         [sent] = skill_command_parts(await turn(loaded, session, text))
         assert str(sent.model_content()).endswith(f'Review {arguments}.')
+
+    async def test_a_trusted_skill_keeps_text_a_plugin_added_after_the_line(self, project: Path) -> None:
+        write_skill(project / '.agents' / 'skills', 'review', body='Review $ARGUMENTS.')
+        loaded, _ = await load_coder(submitted=[])
+        await commands_of(loaded).execute_async('/review app.py')
+        session = Session(
+            create_stock_agent(TestModel(call_tools=[], custom_output_text='done')),
+            deps=None,
+            workspace=project,
+            plugins=[*loaded.capabilities],
+        )
+
+        messages = await turn(loaded, session, '/review app.py\n\nContext: x')
+
+        prompt = [
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        assert isinstance(prompt[0], str)
+        assert prompt[0].endswith('Review app.py.\n\nContext: x')
+
+    async def test_a_run_already_going_leaves_the_skill_for_its_commands_turn(self, project: Path) -> None:
+        write_skill(project / '.agents' / 'skills', 'review', body='Review $ARGUMENTS.')
+        loaded, _ = await load_coder(submitted=[])
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def wait() -> str:
+            """Wait for the test."""
+            entered.set()
+            await release.wait()
+            return 'ok'
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('wait', {})] if len(messages) == 1 else [TextPart('done')])
+
+        # A background delegate's run, started before the command, makes a request while the turn is armed.
+        background = Agent(FunctionModel(respond), deps_type=type(None), tools=[wait])
+        going = asyncio.create_task(
+            background.run('bg', capabilities=[*loaded.capabilities, LocalWorkspace[None](project)])
+        )
+        await entered.wait()
+        await commands_of(loaded).execute_async('/review app.py')
+        await loaded.dispatch(TurnStart(text='/review app.py'))
+        release.set()
+        assert skill_command_parts((await going).all_messages()) == []
+
+        session = Session(
+            create_stock_agent(TestModel(call_tools=[], custom_output_text='done')),
+            deps=None,
+            workspace=project,
+            plugins=[*loaded.capabilities],
+        )
+        result = await session.prompt('/review app.py')
+        request = result.new_messages()[0]
+        assert isinstance(request, ModelRequest)
+        [prompt] = [part.content for part in request.parts if isinstance(part, UserPromptPart)]
+        assert isinstance(prompt, str) and prompt.endswith('Review app.py.')
 
     async def test_a_cancelled_skill_command_turn_sends_nothing_later(self, project: Path) -> None:
         write_skill(project / '.agents' / 'skills', 'review')

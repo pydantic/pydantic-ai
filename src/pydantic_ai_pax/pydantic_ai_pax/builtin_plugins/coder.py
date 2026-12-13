@@ -512,14 +512,25 @@ class _SkillCommands(AbstractCapability[DepsT]):
     """The skill whose command submitted a prompt and the command's arguments, until the next turn a person starts."""
 
     armed: tuple[str, str] | None = None
-    """`pending` once its turn starts, until that turn's run sends it or the turn ends."""
+    """`pending` once its turn starts, until that turn's run starts or the turn ends."""
+
+    sending: tuple[str, str] | None = None
+    """`armed`, in the copy `for_run` gives the turn's run, until its first request sends it."""
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        # The first run to start once the turn is armed is the turn's, and only its own copy sends the skill: a run
+        # already going, such as a background delegate's, shares this instance and never takes it.
+        if self.armed is None:
+            return self
+        run, self.armed = replace(self, armed=None, sending=self.armed), None
+        return run
 
     async def before_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if self.armed is None or ctx.prompt is None:
+        if self.sending is None or ctx.prompt is None:
             return request_context
-        (name, recorded), self.armed = self.armed, None
+        (name, recorded), self.sending = self.sending, None
         skill = next(
             (skill for skill in (await self.load()).skills if skill.name == name and skill.user_invocable), None
         )
@@ -532,12 +543,14 @@ class _SkillCommands(AbstractCapability[DepsT]):
         text = skill.render(arguments)
         source = await self._source(ctx, skill.path)
         if source is None and line is not None:
-            # The user ran a skill that is theirs: it takes the command line's place, as their prompt.
-            prompt, index, _ = line
+            # The user ran a skill that is theirs: it takes the command line's place, as their prompt, before any
+            # text a plugin added after it.
+            prompt, index, _, after = line
+            item = text + after
             prompt.content = (
-                text
+                item
                 if isinstance(prompt.content, str)
-                else [*prompt.content[:index], text, *prompt.content[index + 1 :]]
+                else [*prompt.content[:index], item, *prompt.content[index + 1 :]]
             )
             return request_context
         ctx.enqueue(SkillCommandPart(content=OperatorText(text), source=source or UserSource()))
@@ -583,18 +596,24 @@ class _SkillCommands(AbstractCapability[DepsT]):
         return True
 
 
-def _command_line(messages: Sequence[ModelMessage], name: str) -> tuple[UserPromptPart, int, str] | None:
-    """The prompt part of the run's request holding the `/name` line, the line's place in it, and what follows `/name`.
+def _command_line(messages: Sequence[ModelMessage], name: str) -> tuple[UserPromptPart, int, str, str] | None:
+    """The run's prompt part holding the `/name` line, its place there, what follows `/name`, and text after the line.
 
     `None` when another plugin rewrote the line. With Monty notes or images the prompt is a list that holds it.
     """
     request = messages[-1]
-    for part in request.parts if isinstance(request, ModelRequest) else ():
-        if isinstance(part, UserPromptPart):
-            items = [part.content] if isinstance(part.content, str) else part.content
-            for index, item in enumerate(items):
-                if isinstance(item, str) and item.split(maxsplit=1)[:1] == [f'/{name}']:
-                    return part, index, item.strip().removeprefix(f'/{name}').strip()
+    parts = request.parts if isinstance(request, ModelRequest) else ()
+    lines = [
+        (part, index, item.strip())
+        for part in parts
+        if isinstance(part, UserPromptPart)
+        for index, item in enumerate([part.content] if isinstance(part.content, str) else part.content)
+        if isinstance(item, str)
+    ]
+    for part, index, item in lines:
+        first, newline, rest = item.partition('\n')
+        if first.split(maxsplit=1)[:1] == [f'/{name}']:
+            return part, index, first.removeprefix(f'/{name}').strip(), newline + rest
     return None
 
 
