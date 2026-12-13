@@ -951,9 +951,12 @@ class TestSkillCommands:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             for part in messages[-1].parts:
                 content: object = getattr(part, 'content', None)
-                for item in content if isinstance(content, list) else [content]:  # pyright: ignore[reportUnknownVariableType]
-                    if isinstance(item, str | TextContent):
-                        texts.append(item if isinstance(item, str) else item.content)
+                items: list[object] = content if isinstance(content, list) else [content]  # pyright: ignore[reportUnknownVariableType]
+                texts.extend(
+                    item if isinstance(item, str) else item.content
+                    for item in items
+                    if isinstance(item, str | TextContent)
+                )
             yield 'reviewed'
 
         output = io.StringIO()
