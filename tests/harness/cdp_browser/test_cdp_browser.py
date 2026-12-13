@@ -2252,6 +2252,10 @@ async def test_uploads_outside(tmp_path: Path):
         OutsideUpload(str(root / 'link'), secret.resolve()),
         OutsideUpload(str(secret), secret.resolve()),
     ]
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': files[:2]}, root=None) == [
+        OutsideUpload(str(root / 'cover.png'), (root / 'cover.png').resolve()),
+        OutsideUpload(str(root / 'link'), secret.resolve()),
+    ]
     # Code Mode passes a tuple, which Chrome receives as a JSON array.
     assert await uploads_outside('DOM.setFileInputFiles', {'files': (str(secret),)}, root=root) == [
         OutsideUpload(str(secret), secret.resolve())
