@@ -40,12 +40,12 @@ def _get_score(
     score_key: str,
     score_from: Literal['scores', 'metrics'],
 ) -> float | None:
+    # Converting to float before ranking can collapse distinct integers above 2**53.
     if score_from == 'scores':
         result = case.scores.get(score_key)
-        return float(result.value) if result else None
+        return result.value if result else None
     elif score_from == 'metrics':
-        val = case.metrics.get(score_key)
-        return float(val) if val is not None else None
+        return case.metrics.get(score_key)
     assert_never(score_from)
 
 
