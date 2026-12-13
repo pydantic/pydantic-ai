@@ -459,7 +459,7 @@ async def test_no_instruction_file_sentences_without_the_repo_context_plugin(
 
 
 async def test_stock_agent_closes_codex_providers_on_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`open_configured_stock_agent` (used by `open_stock_agent` and `pax acp`) closes cached Codex providers on exit.
+    """`open_configured_stock_agent` (used by `open_stock_agent` and `pax acp --stock`) closes cached Codex providers on exit.
 
     Not a VCR test: loading missing credentials fails before any wire request; we assert the HTTP client closes on exit.
     """
