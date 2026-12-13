@@ -1100,7 +1100,13 @@ async def test_builtin_git_conversions_flag_hidden_working_tree_edits(repo: Path
     git(repo, 'commit', '-q', '-m', 'add converted files')
 
     # Edit inside $Id$ expansion and change LF -> CRLF: update-index normalizes both back to HEAD.
-    (repo / 'tag.id').write_text('$Id: edited payload $\n')
+    tag = repo / 'tag.id'
+    tag.unlink()
+    git(repo, 'checkout', '--', 'tag.id')
+    expanded = tag.read_bytes()
+    assert expanded.startswith(b'$Id: ')
+    tag.write_bytes(expanded[:5] + b'x' + expanded[6:])
+    os.utime(tag, (1, 1))
     (repo / 'line.eol').write_bytes(b'hello\r\n')
 
     bundle = await load_review_bundle(repo, conversation_id='conv-hide-1', persistent=True)
@@ -1406,6 +1412,12 @@ async def test_head_gitattributes_keeps_filter_protection_when_worktree_lifts_it
     with monkeypatch.context() as mp:
         mp.setattr(git_diff, 'run_git', old_git_no_source)
         old_bundle = await load_review_bundle(repo, conversation_id='lift-old-git', persistent=True)
+        git(repo, 'checkout', '--', '.gitattributes')
+        (repo / 'ordinary.txt').write_text('plain text')
+        ordinary = await load_review_bundle(repo, conversation_id='ordinary', persistent=True)
+        files = {f.path: f for f in ordinary.uncommitted.files}
+        assert not files['ordinary.txt'].hides_content
+        assert files['secret.enc'].hides_content
     old_by_path = {f.path: f for f in old_bundle.uncommitted.files}
     assert old_by_path['secret.enc'].note == 'Filtered file, not diffed.'
     assert old_by_path['secret.enc'].hides_content

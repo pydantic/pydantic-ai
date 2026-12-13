@@ -451,6 +451,27 @@ def _oversized_candidates(
     return frozenset(oversized)
 
 
+def _unchanged_large_files(
+    root: Path, paths: frozenset[bytes], oids: dict[bytes, str], modes: dict[bytes, bytes]
+) -> set[bytes]:
+    """Ignore stat-only changes without applying Git conversions or writing blobs."""
+    unchanged: set[bytes] = set()
+    for rel in paths.intersection(oids):
+        path = root / os.fsdecode(rel)
+        st = path.lstat()
+        mode = b'100755' if st.st_mode & stat.S_IXUSR else b'100644'
+        if not stat.S_ISREG(st.st_mode) or modes[rel] != mode:
+            continue
+        digest = hashlib.sha256() if len(oids[rel]) == 64 else hashlib.sha1()
+        digest.update(f'blob {st.st_size}\0'.encode())
+        with path.open('rb') as stream:
+            while chunk := stream.read(65536):
+                digest.update(chunk)
+        if digest.hexdigest() == oids[rel]:
+            unchanged.add(rel)
+    return unchanged
+
+
 def _stat_times(path: Path) -> tuple[int, int]:
     st = path.stat()
     return st.st_atime_ns, st.st_mtime_ns
@@ -516,7 +537,9 @@ def _nul_split(raw: bytes) -> list[bytes]:
     return raw.rstrip(b'\0').split(b'\0') if raw else []
 
 
-async def _inspect_index(root: Path, index: Path) -> tuple[dict[bytes, str], list[bytes], list[bytes], list[bytes]]:
+async def _inspect_index(
+    root: Path, index: Path, *, modes: dict[bytes, bytes] | None = None
+) -> tuple[dict[bytes, str], list[bytes], list[bytes], list[bytes]]:
     """Read stage-0 blob OIDs plus `assume-unchanged`, `skip-worktree`, and dual-flagged paths from `index`."""
     entries = _nul_split(await git_diff.run_git(root, 'ls-files', '-v', '--stage', '-z', index=index, isolated=True))
     blob_oids: dict[bytes, str] = {}
@@ -529,6 +552,8 @@ async def _inspect_index(root: Path, index: Path) -> tuple[dict[bytes, str], lis
         tag = parts[0]
         if len(parts) >= 4 and parts[3] == b'0':
             blob_oids[path] = parts[2].decode()
+            if modes is not None:
+                modes[path] = parts[1]
         if tag == b'S':
             skip_only.append(path)
         elif tag == b's':
@@ -580,26 +605,6 @@ async def _clear_index_flags(
         await to_thread.run_sync(partial(os.utime, index, ns=times))
 
 
-async def _refresh_index(root: Path, filter_args: Sequence[str], *, index: Path, has_entries: bool) -> None:
-    """Refresh stat cache on temporary `index` without running filters, preserving its mtime for racy-git checks."""
-    if not has_entries:
-        return
-    times = await to_thread.run_sync(_stat_times, index)
-    await git_diff.run_git(
-        root,
-        *filter_args,
-        'update-index',
-        '-q',
-        '--ignore-submodules',
-        '--unmerged',
-        '--ignore-missing',
-        '--refresh',
-        index=index,
-        isolated=True,
-    )
-    await to_thread.run_sync(partial(os.utime, index, ns=times))
-
-
 async def _dirty_tracked_statuses(
     root: Path, filter_args: Sequence[str], *, index: Path | None = None
 ) -> dict[bytes, FileStatus]:
@@ -620,16 +625,27 @@ async def _dirty_tracked_statuses(
     return {parts[idx + 1]: ('D' if parts[idx] == b'D' else 'M') for idx in range(0, len(parts) - 1, 2)}
 
 
+async def _attributes_changed(root: Path, candidates: Sequence[bytes]) -> bool:
+    return bool(
+        any(p == b'.gitattributes' or p.endswith(b'/.gitattributes') for p in candidates)
+        or await git_diff.run_git(
+            root, 'diff-index', '--cached', '--name-only', 'HEAD', '--', ':(glob)**/.gitattributes', isolated=True
+        )
+    )
+
+
 async def _filtered_paths(
     root: Path, candidates: Sequence[bytes], clean_drivers: frozenset[str], *, has_head: bool
 ) -> frozenset[bytes]:
     """Return paths in `candidates` whose `HEAD` or working-tree `filter` attribute names a configured clean/process driver.
 
-    If Git is too old to support `check-attr --source=HEAD` (< 2.40), fails closed by treating all `candidates` as filtered.
+    On older Git, fail closed only if attributes may differ from HEAD.
     """
     payload = b''.join(c + b'\0' for c in candidates)
     drivers = {name.encode() for name in clean_drivers}
-    sources: tuple[tuple[str, ...], ...] = ((), ('--source=HEAD',)) if has_head else ((),)
+    sources: list[tuple[str, ...]] = [()]
+    if has_head and await _attributes_changed(root, candidates):
+        sources.append(('--source=HEAD',))
     matched: set[bytes] = set()
     for source in sources:
         try:
@@ -782,15 +798,16 @@ async def _snapshot_working_tree(
     untracked = [p for p in raw_untracked if not p.endswith(b'/')]
     filter_args, clean_drivers = await _configured_filters(root)
     async with git_diff.temp_index(root, intent_to_add=False, isolated=True) as index:
-        prev_oids, assume_only, skip_only, both_flagged = await _inspect_index(root, index)
+        modes: dict[bytes, bytes] = {}
+        prev_oids, assume_only, skip_only, both_flagged = await _inspect_index(root, index, modes=modes)
         await _clear_index_flags(root, index, assume_only=assume_only, skip_only=skip_only, both_flagged=both_flagged)
-        await _refresh_index(root, filter_args, index=index, has_entries=bool(prev_oids))
+        # Refreshing first can mark same-size edits clean after built-in Git conversions.
         candidates: dict[bytes, FileStatus] = {
             **(await _dirty_tracked_statuses(root, filter_args, index=index)),
             **dict.fromkeys(untracked, 'A'),
             **dict.fromkeys(nested, 'A'),
         }
-        filter_targets = [p for p in candidates if p not in nested]
+        filter_targets = sorted(candidates.keys() - nested)
         filtered: frozenset[bytes] = (
             await _filtered_paths(root, filter_targets, clean_drivers, has_head=has_head)
             if clean_drivers and filter_targets
@@ -808,6 +825,10 @@ async def _snapshot_working_tree(
                 max_total_bytes=MAX_SNAPSHOT_BYTES,
             )
         )
+        unchanged = await to_thread.run_sync(_unchanged_large_files, root, oversized, prev_oids, modes)
+        oversized -= unchanged
+        for path in unchanged:
+            del candidates[path]
         unstaged = filtered | oversized | nested
         placeholders = await to_thread.run_sync(_placeholders, root, unstaged)
         # A skipped path is never staged from the working tree, even if it reappears; one that vanished is removed.

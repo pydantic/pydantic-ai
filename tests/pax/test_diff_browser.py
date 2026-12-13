@@ -1694,6 +1694,8 @@ def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -
     )
     ran: list[list[str]] = []
     browser, _ = make_browser(tmp_path, bundle=bundle, keys=['ctrl-e', 'q'], editor_cmd=['hx'], ran_editors=ran)
-    browser.run()
+    action = browser.run_once()
+    assert isinstance(action, OpenInEditor)
+    browser.launch_editor(action)
     assert ran == []
     assert "hx would read the ':' in a:1.py as a line number." == browser.notice
