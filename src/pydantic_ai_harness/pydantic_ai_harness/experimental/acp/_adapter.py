@@ -88,6 +88,7 @@ from pydantic_ai_harness.experimental.acp._session import (
     SessionUpdate,
 )
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
+from pydantic_ai_harness.permissions._capability import person_only_request
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
 from pydantic_ai_harness.shell._limits import parse_exit_code
 
@@ -954,14 +955,19 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             if needs_pending_downgrade(turn.announced_status, turn.known_non_approval_names, call):
                 await self._update_status(turn, call.tool_call_id, 'pending')
             scope = approval_scope(self._permission_policy, call)
-            decision = cached_approval_decision(
-                scope, always_allow=state.always_allow, always_reject=state.always_reject
+            person_only = person_only_request(requests.metadata.get(call.tool_call_id))
+            decision = (
+                None
+                if person_only
+                else cached_approval_decision(
+                    scope, always_allow=state.always_allow, always_reject=state.always_reject
+                )
             )
             if decision is None:
-                decision = await self._request_permission(turn, state, call, scope)
-            results.approvals[call.tool_call_id] = decision
+                decision = await self._request_permission(turn, state, call, scope, person_only=person_only)
             # Only an approved call is promoted to `in_progress`; a rejected one stays `pending`
             # until its `failed` result, never shown as running.
+            results.approvals[call.tool_call_id] = decision
             if isinstance(decision, ToolDenied):
                 turn.denied.add(call.tool_call_id)
             else:
@@ -984,10 +990,24 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         return scan_approval_names(self._agent, config)
 
     async def _request_permission(
-        self, turn: _TurnState, state: SessionState[AgentDepsT], call: ToolCallPart, scope: Hashable
+        self,
+        turn: _TurnState,
+        state: SessionState[AgentDepsT],
+        call: ToolCallPart,
+        scope: Hashable,
+        *,
+        person_only: bool,
     ) -> bool | ToolDenied:
         """Ask the client to approve a single tool call, remembering "always" decisions by `scope`."""
         fields = self._tool_call_fields(call, turn.cwd, default_kind='execute')
+        options = [
+            schema.PermissionOption(kind='allow_once', name='Allow', option_id='allow_once'),
+            schema.PermissionOption(kind='allow_always', name='Always allow', option_id='allow_always'),
+            schema.PermissionOption(kind='reject_once', name='Reject', option_id='reject_once'),
+            schema.PermissionOption(kind='reject_always', name='Always reject', option_id='reject_always'),
+        ]
+        if person_only:
+            options = [option for option in options if option.kind in ('allow_once', 'reject_once')]
         response = await turn.conn.request_permission(
             session_id=turn.session_id,
             tool_call=schema.ToolCallUpdate(
@@ -999,19 +1019,18 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 locations=fields.locations,
                 raw_input=bounded_jsonable(_raw_input(call)),
             ),
-            options=[
-                schema.PermissionOption(kind='allow_once', name='Allow', option_id='allow_once'),
-                schema.PermissionOption(kind='allow_always', name='Always allow', option_id='allow_always'),
-                schema.PermissionOption(kind='reject_once', name='Reject', option_id='reject_once'),
-                schema.PermissionOption(kind='reject_always', name='Always reject', option_id='reject_always'),
-            ],
+            options=options,
         )
         outcome = response.outcome
         if isinstance(outcome, schema.DeniedOutcome):
             # ACP signals a cancelled turn via a "cancelled" permission outcome.
             raise _TurnCancelled
         return apply_permission_option(
-            outcome.option_id, scope, always_allow=state.always_allow, always_reject=state.always_reject
+            outcome.option_id,
+            scope,
+            always_allow=state.always_allow,
+            always_reject=state.always_reject,
+            remember=not person_only,
         )
 
     def _resolve_run_model(self, model_id: str | None) -> Model | str | None:

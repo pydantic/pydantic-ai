@@ -99,6 +99,7 @@ from pydantic_ai_harness.experimental.acp._v2_session import (
     V2SessionConfigFunc,
     V2SessionState,
 )
+from pydantic_ai_harness.permissions._capability import person_only_request
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_harness.shell._limits import parse_exit_code
 
@@ -1008,7 +1009,10 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         results = DeferredToolResults()
         asked_client = False
         for call in requests.approvals:
-            decision, asked_client = await self._resolve_one_approval(turn, state, call, asked_client)
+            person_only = person_only_request(requests.metadata.get(call.tool_call_id))
+            decision, asked_client = await self._resolve_one_approval(
+                turn, state, call, asked_client, person_only=person_only
+            )
             results.approvals[call.tool_call_id] = decision
         if asked_client:
             running = v2_schema.RunningSessionStateUpdate()
@@ -1022,18 +1026,24 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         state: V2SessionState[AgentDepsT],
         call: ToolCallPart,
         asked_client: bool,
+        *,
+        person_only: bool,
     ) -> tuple[bool | ToolDenied, bool]:
         if needs_pending_downgrade(turn.announced_status, turn.known_non_approval_names, call):
             await self._update_status(turn, call.tool_call_id, 'pending')
         scope = approval_scope(self._permission_policy, call)
-        decision = cached_approval_decision(scope, always_allow=state.always_allow, always_reject=state.always_reject)
+        decision = (
+            None
+            if person_only
+            else cached_approval_decision(scope, always_allow=state.always_allow, always_reject=state.always_reject)
+        )
         if decision is None:
             if not asked_client:
                 asked_client = True
                 requires_action = v2_schema.RequiresActionSessionStateUpdate()
                 state.current_state = requires_action
                 await turn.conn.session_update(session_id=turn.session_id, update=requires_action)
-            decision = await self._request_permission(turn, state, call, scope)
+            decision = await self._request_permission(turn, state, call, scope, person_only=person_only)
         if isinstance(decision, ToolDenied):
             turn.denied.add(call.tool_call_id)
         else:
@@ -1049,7 +1059,13 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         await self._send_update(turn, _make_tool_call_update(tool_call_id, status=status))
 
     async def _request_permission(
-        self, turn: _V2TurnState, state: V2SessionState[AgentDepsT], call: ToolCallPart, scope: Hashable
+        self,
+        turn: _V2TurnState,
+        state: V2SessionState[AgentDepsT],
+        call: ToolCallPart,
+        scope: Hashable,
+        *,
+        person_only: bool,
     ) -> bool | ToolDenied:
         fields = self._tool_call_fields(call, turn.cwd)
         args = call.args_as_dict()
@@ -1070,16 +1086,19 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                     raw_input=bounded_jsonable(_raw_input(call)),
                 )
             )
+        options = [
+            v2_schema.PermissionOption(kind='allow_once', name='Allow', option_id='allow_once'),
+            v2_schema.PermissionOption(kind='allow_always', name='Always allow', option_id='allow_always'),
+            v2_schema.PermissionOption(kind='reject_once', name='Reject', option_id='reject_once'),
+            v2_schema.PermissionOption(kind='reject_always', name='Always reject', option_id='reject_always'),
+        ]
+        if person_only:
+            options = [option for option in options if option.kind in ('allow_once', 'reject_once')]
         response = await turn.conn.request_permission(
             session_id=turn.session_id,
             title=fields.title,
             subject=subject,
-            options=[
-                v2_schema.PermissionOption(kind='allow_once', name='Allow', option_id='allow_once'),
-                v2_schema.PermissionOption(kind='allow_always', name='Always allow', option_id='allow_always'),
-                v2_schema.PermissionOption(kind='reject_once', name='Reject', option_id='reject_once'),
-                v2_schema.PermissionOption(kind='reject_always', name='Always reject', option_id='reject_always'),
-            ],
+            options=options,
         )
         outcome = response.outcome
         if isinstance(outcome, v2_schema.CancelledPermissionOutcome):
@@ -1087,14 +1106,14 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         if not isinstance(outcome, v2_schema.SelectedPermissionOutcomeVariant):
             return ToolDenied('Rejected by the client.')
         # Ignore `*_always` persistence when the session was resumed into a new config/workspace
-        # while this permission request was still pending, so grants from the old workspace do not
-        # leak into the resumed workspace.
+        # while this permission request was still pending, or when the request is `person_only`.
         same_gen = state.config_generation == turn.config_generation
         return apply_permission_option(
             outcome.option_id,
             scope,
-            always_allow=state.always_allow if same_gen else set(),
-            always_reject=state.always_reject if same_gen else set(),
+            always_allow=state.always_allow,
+            always_reject=state.always_reject,
+            remember=same_gen and not person_only,
         )
 
     async def _build_config(self, session_id: str, cwd: str, mcp_servers: V2McpServers) -> ACPSessionConfig[AgentDepsT]:

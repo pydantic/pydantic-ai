@@ -197,7 +197,7 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text, terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
@@ -2453,11 +2453,11 @@ async def _execute_command(commands: Commands, text: str, *, console: Console) -
         # The echoed command already ends in a blank line; a menu closed without changes adds nothing.
         if not is_silent(result):
             ended.output = result
-            console.print(result, markup=False, highlight=False)
+            console.print(terminal_plain_text(result), markup=False, highlight=False)
             console.print()
     except Exception as exc:  # noqa: BLE001 -- command failures must not exit the interactive shell.
         ended.error = exc
-        console.print(str(exc), style=theme.color(theme.ERROR), markup=False, highlight=False)
+        console.print(terminal_plain_text(str(exc)), style=theme.color(theme.ERROR), markup=False, highlight=False)
         console.print()
     return ended
 

@@ -295,13 +295,19 @@ def cached_approval_decision(
 
 
 def apply_permission_option(
-    option_id: str, scope: Hashable, *, always_allow: set[Hashable], always_reject: set[Hashable]
+    option_id: str,
+    scope: Hashable,
+    *,
+    always_allow: set[Hashable],
+    always_reject: set[Hashable],
+    remember: bool = True,
 ) -> bool | ToolDenied:
     """Record any `*_always` permission option on the session and translate `option_id` to a run decision."""
-    if option_id == 'allow_always':
-        always_allow.add(scope)
-    elif option_id == 'reject_always':
-        always_reject.add(scope)
+    if remember:
+        if option_id == 'allow_always':
+            always_allow.add(scope)
+        elif option_id == 'reject_always':
+            always_reject.add(scope)
     if option_id in ('allow_once', 'allow_always'):
         return True
     return ToolDenied('Rejected by the client.')

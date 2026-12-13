@@ -43,6 +43,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness import Permissions
 from pydantic_ai_harness.experimental.acp import (
     ACPRouter,
     ACPSession,
@@ -60,6 +61,7 @@ from pydantic_ai_harness.experimental.acp import (
     default_coding_presenter,
     run_acp_stdio,
 )
+from pydantic_ai_harness.file_system import WRITE_FILE_KIND
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
@@ -977,6 +979,56 @@ class TestV2ApprovalsAndCancellation:
         dyn_statuses = [u.status for u in approve_client.updates if isinstance(u, v2_schema.SessionToolCallUpdate)]
         assert dyn_statuses == ['in_progress', 'pending', 'in_progress', 'completed']
         assert 'ran' in approve_client.texts()
+
+    @pytest.mark.parametrize('answer', ['allow_always', 'reject_always'])
+    async def test_person_only_is_never_remembered(self, answer: str) -> None:
+        written: list[str] = []
+
+        def write_file(path: str, content: str) -> str:
+            written.append(path)
+            return f'wrote {path}'
+
+        toolset: FunctionToolset[object] = FunctionToolset()
+        toolset.add_function(write_file, name='write_file', tool_kind=WRITE_FILE_KIND)
+
+        async def stream(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if any(isinstance(p, ToolReturnPart) for p in messages[-1].parts):
+                yield 'done'
+                return
+            user_texts = [
+                item
+                for m in messages
+                for p in m.parts
+                if isinstance(p, UserPromptPart)
+                for item in ([p.content] if isinstance(p.content, str) else p.content)
+                if isinstance(item, str)
+            ]
+            args = {'path': user_texts[-1], 'content': 'x'}
+            yield {0: DeltaToolCall(name='write_file', json_args=json.dumps(args))}
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            toolsets=[toolset],
+            capabilities=[Permissions('read-only', protected_paths=('secret',))],
+        )
+        adapter = PydanticAIACPv2Agent(agent, permission_policy=lambda call: call.tool_name)
+        client = V2WireClient(
+            decider=lambda _req: v2_schema.RequestPermissionResponse(
+                outcome=v2_schema.SelectedPermissionOutcomeVariant(option_id=answer)
+            )
+        )
+        sid = await _start_v2(adapter, client)
+        for index, path in enumerate(('secret/a', 'normal', 'secret/b'), start=1):
+            await adapter.prompt(session_id=sid, prompt=[_v2_text(path)])
+            await client.wait_for_idle(count=index)
+
+        assert len(client.permission_requests) == 3
+        assert [[o.option_id for o in req.options] for req in client.permission_requests] == [
+            ['allow_once', 'reject_once'],
+            ['allow_once', 'allow_always', 'reject_once', 'reject_always'],
+            ['allow_once', 'reject_once'],
+        ]
+        assert ('secret/b' in written) is (answer == 'allow_always')
 
     async def test_concurrent_turns_on_one_session_are_serialized(self) -> None:
         first_entered = asyncio.Event()
