@@ -769,6 +769,7 @@ class TestIPythonCodeModeKernelLifecycle:
         async def capture(manager: AsyncKernelManager, **kwargs: object) -> None:
             directory = Path(manager.ip).parent
             directories.append(directory)
+            assert Path(manager.connection_file).parent == directory
             assert (await anyio.Path(directory).stat()).st_mode & 0o777 == 0o700
             if fail_start:
                 raise RuntimeError('launch failed')

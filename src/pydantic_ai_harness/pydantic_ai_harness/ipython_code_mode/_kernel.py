@@ -247,7 +247,7 @@ def _decode_result(data: Mapping[str, Any]) -> Any:
 
 
 def _kernel_manager(kernel_name: str, context: zmq.asyncio.Context, directory: str | None) -> _KernelManager:
-    """A manager for a new kernel, talking to it over Unix sockets in private `directory` where the platform has them.
+    """A manager for a new kernel with its Unix sockets and connection file in `directory`, where the platform has them.
 
     A TCP kernel listens on local ports that other users of the machine can reach, and ipykernel
     warns about it on every start. Windows has no IPC transport, so it keeps Jupyter's TCP default.
@@ -255,8 +255,13 @@ def _kernel_manager(kernel_name: str, context: zmq.asyncio.Context, directory: s
     """
     if directory is None:  # pragma: no cover
         return AsyncKernelManager(kernel_name=kernel_name, context=context)
-    ip = os.path.join(directory, 'kernel')
-    return AsyncKernelManager(kernel_name=kernel_name, transport='ipc', ip=ip, context=context)
+    return AsyncKernelManager(
+        kernel_name=kernel_name,
+        transport='ipc',
+        ip=os.path.join(directory, 'kernel'),
+        connection_file=os.path.join(directory, 'kernel.json'),
+        context=context,
+    )
 
 
 @dataclass
