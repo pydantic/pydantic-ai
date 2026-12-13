@@ -37,15 +37,20 @@ def credential(auth: str | None, *, env: str | None, service: str) -> str:
 
 def check_url(url: str, *, owner: str, secret: str) -> None:
     """Require an `https://` `url`, warning for a plain `http://` one, since `secret` travels in a header."""
-    parts = urlsplit(url)
-    if parts.scheme not in ('https', 'http') or not parts.hostname:
-        raise UserError(f'`url` must be an `https://` URL; got {url!r}. Pass `client` to connect another way.')
-    if parts.scheme == 'http':
+    # The URL is left out of both messages, as it may carry credentials.
+    try:
+        parts = urlsplit(url)
+        scheme, hostname = parts.scheme, parts.hostname
+    except ValueError:
+        scheme = hostname = None
+    if scheme not in ('https', 'http') or not hostname:
+        raise UserError('`url` must be an `https://` URL. Pass `client` to connect another way.')
+    if scheme == 'http':
         # Plain `http://` sends the secret unencrypted, even to a loopback host when an `HTTP_PROXY` is set.
         # It worked before, so it warns now and is to raise in a future release.
         warnings.warn(
-            f'`{owner}(url={url!r})` sends the {secret} unencrypted. Use an `https://` URL, or pass `client` to '
-            'connect another way; a plain `http://` URL will raise in a future release.',
+            f'`{owner}` sends the {secret} unencrypted to a plain `http://` `url`. Use an `https://` URL, or pass '
+            '`client` to connect another way; a plain `http://` URL will raise in a future release.',
             HarnessDeprecationWarning,
             stacklevel=4,
         )

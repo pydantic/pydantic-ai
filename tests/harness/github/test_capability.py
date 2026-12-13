@@ -228,15 +228,15 @@ class TestGitHub:
 
     @pytest.mark.parametrize(
         'url',
-        ['https:///mcp', 'api.githubcopilot.com/mcp', 'ftp://api.githubcopilot.com/mcp/'],
+        ['https:///mcp', 'api.githubcopilot.com/mcp', 'ftp://api.githubcopilot.com/mcp/', 'https://[::1/mcp'],
     )
     def test_url_must_be_https(self, url: str) -> None:
-        with pytest.raises(UserError, match=r"`url` must be an `https://` URL; got '"):
+        with pytest.raises(UserError, match='`url` must be an `https://` URL'):
             GitHub(auth='token', url=url)
 
     @pytest.mark.parametrize('url', ['http://api.githubcopilot.com/mcp/', 'http://127.0.0.1:8082/mcp'])
     def test_plain_http_url_is_deprecated(self, url: str) -> None:
-        with pytest.warns(HarnessDeprecationWarning, match='sends the GitHub token unencrypted') as record:
+        with pytest.warns(HarnessDeprecationWarning, match='sends the GitHub token unencrypted to a plain') as record:
             capability = GitHub(auth='token', url=url)
         assert record[0].filename == __file__
         assert transport(capability.get_toolset()).url == url

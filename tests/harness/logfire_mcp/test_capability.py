@@ -238,15 +238,17 @@ class TestLogfireMCP:
         assert transport(capability).url == expected
 
     @pytest.mark.parametrize(
-        'url', ['https:///mcp', 'logfire-us.pydantic.dev/mcp', 'ftp://logfire-us.pydantic.dev/mcp']
+        'url', ['https:///mcp', 'logfire-us.pydantic.dev/mcp', 'ftp://logfire-us.pydantic.dev/mcp', 'https://[::1/mcp']
     )
     def test_url_must_be_https(self, url: str) -> None:
-        with pytest.raises(UserError, match=r"`url` must be an `https://` URL; got '"):
+        with pytest.raises(UserError, match='`url` must be an `https://` URL'):
             LogfireMCP(auth='key', url=url)
 
     @pytest.mark.parametrize('url', ['http://logfire-us.pydantic.dev/mcp', 'http://127.0.0.1:8000/mcp'])
     def test_plain_http_url_is_deprecated(self, url: str) -> None:
-        with pytest.warns(HarnessDeprecationWarning, match='sends the Logfire API key unencrypted') as record:
+        with pytest.warns(
+            HarnessDeprecationWarning, match='sends the Logfire API key unencrypted to a plain'
+        ) as record:
             capability = LogfireMCP(auth='key', url=url)
         assert record[0].filename == __file__
         assert transport(capability).url == url
