@@ -60,7 +60,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef, host_realpath
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -933,10 +933,10 @@ def _submodule_paths(working_dir: Path) -> list[str]:
 
 
 def _resolved(path: Path) -> Path | None:
-    """`path` resolved; `None` when it cannot be, as for a symlink loop before Python 3.13."""
+    """`path` resolved without following Windows symlinks to network shares; `None` when it cannot be."""
     resolved = None
     with suppress(OSError, RuntimeError):
-        resolved = path.resolve()
+        resolved = Path(host_realpath(path))
     return resolved
 
 

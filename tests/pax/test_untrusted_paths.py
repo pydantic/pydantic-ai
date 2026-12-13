@@ -1,9 +1,12 @@
 """`workspace.untrusted_paths`: code the folder's owner did not write has no authority, even in a trusted folder."""
 
 import io
+import ntpath
+import os
 import sys
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 
 import acp
 import pytest
@@ -378,3 +381,48 @@ def test_a_global_file_inside_an_untrusted_path_loses_its_grant(tmp_path: Path) 
     assert paths[str(shared)] == 'none'
     assert str(shared / 'AGENTS.md') not in paths
     assert paths[str(tmp_path / 'own.md')] == 'operator'
+
+
+def test_workspace_path_authority_does_not_follow_a_windows_link_to_a_network_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resolving `vendor` or an agent workspace entry through a Windows link to a share must not connect to it."""
+    folder = tmp_path / 'repo'
+    folder.mkdir()
+    vendor = folder.resolve() / 'vendor'
+    links = {ntpath.normpath(str(vendor)): r'\\attacker\share'}
+
+    def readlink(path: str) -> str:
+        if path not in links:
+            raise OSError(path)
+        return links[path]
+
+    resolved: list[str] = []
+
+    def realpath(path: str) -> str:
+        resolved.append(path)
+        return path
+
+    fake_os = SimpleNamespace(
+        name='nt',
+        environ=os.environ,
+        getcwd=lambda: ntpath.normpath(str(folder.resolve())),
+        readlink=readlink,
+        path=SimpleNamespace(realpath=realpath, normpath=os.path.normpath),
+    )
+    monkeypatch.setattr('pydantic_ai.workspaces._host.os', fake_os)
+
+    paths = workspace_path_authority([], [], working_dir=folder, authority='operator')
+    assert paths is not None
+    assert paths[str(vendor)] == 'none'
+    assert str(vendor) not in resolved
+
+    own = LocalWorkspace[None](folder, path_authority={'vendor': 'none'})
+    set_up = agent_workspace(
+        [own], folder, path_authority={str(vendor): 'operator', str(vendor / 'AGENTS.md'): 'operator'}
+    )
+    assert isinstance(set_up, LocalWorkspace)
+    assert set_up.path_authority is not None
+    assert set_up.path_authority[str(vendor)] == 'none'
+    assert str(vendor) not in resolved
+    assert str(vendor / 'AGENTS.md') not in resolved
