@@ -225,7 +225,9 @@ class TestModel(InMemoryBatchModel):
 
     def _get_output(self, model_request_parameters: ModelRequestParameters) -> _WrappedTextOutput | _WrappedToolOutput:
         if self.custom_output_text is not None:
-            assert model_request_parameters.output_mode != 'tool', (
+            # A text-accepting union (e.g. `[str, Out]`) reaches the model as `output_mode='tool'` with
+            # `allow_text_output=True`, so the mode alone doesn't tell whether a plain response is allowed.
+            assert model_request_parameters.output_mode != 'tool' or model_request_parameters.allow_text_output, (
                 'Plain response not allowed, but `custom_output_text` is set.'
             )
             assert self.custom_output_args is None, 'Cannot set both `custom_output_text` and `custom_output_args`.'
