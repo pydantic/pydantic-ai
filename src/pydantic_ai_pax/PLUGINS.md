@@ -1575,7 +1575,19 @@ earlier of two skills with one name wins. It reads the folders once when it
 loads, in `prepare`, from the launch directory, for the `/skill-name` commands
 and the startup notices, and harness reads them again at the start of every turn for the model's catalog. A
 `/skill-name` command reads them again when it runs, so it sends the current
-`SKILL.md`, and fails with a message when the skill is gone.
+`SKILL.md`, and fails with a message when the skill is gone. It submits the command
+line as the prompt; the next turn you start, whatever an `on_turn_start` makes of its text, reads
+the skill once more when its run starts, with the line's arguments as the shell left them (`+high`
+and image markers out), or the command's own if a plugin rewrote the line. A skill that is yours
+takes the line's place in the prompt, as before. One whose `SKILL.md` has less than `'operator'`
+authority leaves the line and follows it as a `SkillCommandPart` with its `WorkspaceSource`, as
+data. A skill outside the repository (the git root above the launch directory), such as a personal
+one, is yours unless a `workspace.untrusted_paths` entry covers it. A run in another workspace, such
+as a sandbox's, judges the `SKILL.md` in the launch directory with the folder's trust
+(`run_folder_authority`) and lowered paths. A cancelled turn sends nothing later.
+`TurnStart.text` is the command line (`/review app.py`), not the rendered `SKILL.md`, so `on_turn_start`
+hooks see what you typed. Text a plugin adds after the line stays after the skill. Only the turn's own run
+sends the skill, never another run of the agent already going, such as a background delegate's.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
 harness leaves skills with `disable-model-invocation: true` out of the model's
 catalog. Frontmatter fields harness ignores, such as `allowed-tools`, belong to

@@ -395,7 +395,8 @@ instructions: it names the folder's own file there for the model to read with it
 sends the ones above it as the repository's data, and marks the ones it surfaces as the agent
 works in a subfolder. Agent Skills, your own skill
 folders included, stay out of the skill catalog: the model lists them with `list_skills` and
-reads one with `load_skill`, as tool output. The read-only Review specialist keeps the authority
+reads one with `load_skill`, as tool output, and a skill's `/command` sends it after your command
+line as the repository's data. The read-only Review specialist keeps the authority
 for the directory it is sent to. Agent folders do not check it yet, and load as before in both
 cases. A `/workspace` conversation works in the sandbox's own workspace, which does not take the
 decision yet.
@@ -3505,8 +3506,12 @@ any skills, nothing is added to the prompt and the model gets no extra tool.
 Each skill is also a command: `/code-review src/app.py` sends the
 `code-review` skill as your next prompt, with `src/app.py` in place of
 `$ARGUMENTS`, or appended as `ARGUMENTS: src/app.py` when the skill has no
-`$ARGUMENTS`. The command reads the skill's `SKILL.md` again each time, so it
-sends your latest edits, and says so if the skill is gone. A skill named like a
+`$ARGUMENTS`. Where its `SKILL.md` has no authority, such as in an untrusted
+folder (a sandbox included), your prompt is the command line and the skill follows it as the
+repository's data. A skill outside the repository, such as a personal one, stays
+yours unless `workspace.untrusted_paths` covers it. The command
+reads the skill's `SKILL.md` again each time, so it sends your latest edits, and
+says so if the skill is gone. A skill named like a
 Pax or plugin command, such as `model`, leaves that command alone and stays
 available to the model.
 
