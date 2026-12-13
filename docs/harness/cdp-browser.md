@@ -270,8 +270,10 @@ browser = CDPBrowser(policy=EgressPolicy(allowed_domains=['example.com'], blocke
 The guard sits in Chrome itself. Every target Chrome opens, the tab and its out-of-process frames, popups and
 workers, is held until CDP's `Fetch` interception is on for it, and each request it makes is paused until the
 policy allows or refuses it. That covers navigations a page script starts and requests the page makes on its own,
-not only `Page.navigate`. A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`, and pages cannot register
-service workers. A target whose requests cannot be intercepted is never resumed, so it makes none.
+not only `Page.navigate`. A `Page.navigate` the egress policy's check refuses returns the policy's refusal before
+Chrome sees it. A request the guard refuses, such as a redirect, fails with `net::ERR_BLOCKED_BY_CLIENT`, and a
+connection the proxy below refuses fails with `net::ERR_SOCKS_CONNECTION_FAILED`. Pages cannot register service
+workers. A target whose requests cannot be intercepted is never resumed, so it makes none.
 
 With the private-address block on, Chrome also sends its `http` and `https` connections through a local SOCKS5
 proxy, so it does not resolve names itself. The proxy resolves each name, reusing the answer the guard looked up,
@@ -327,16 +329,6 @@ otherwise resume without the egress guard.
 An agent with a durability capability (such as [Temporal](../durable_execution/temporal.md)'s `TemporalDurability`) is
 rejected at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live
 browser cannot survive activity replay or a worker restart.
-
-`browser_cdp` adds no spans: Core's tool-call spans record each call's arguments and result under the usual content
-settings. Refused egress requests get no span (Chrome reports them outside any tool call, and a refused navigation shows
-`net::ERR_BLOCKED_BY_CLIENT` in its tool result).
-
-Each `browser_drive` call emits a `cdp_browser.drive` span recording `cdp_browser.drive.status`,
-`cdp_browser.drive.steps`, `cdp_browser.drive.max_steps`, and `cdp_browser.drive.goal` (when the run includes content).
-Its nested model runs (`cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak`, `cdp_driver_dialog`) run inside that span
-using the calling run's instrumentation settings (tracer provider and `include_content`), since they read page text and
-write field values. An uninstrumented run leaves them untraced regardless of `Agent.instrument_all()`.
 
 ## Session reuse
 
@@ -432,6 +424,14 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - A process that dies without its cleanup (killed, or out of memory) leaves the Chrome it launched running on a
   kept profile, without the egress guard. Later runs on that profile fail with a `RuntimeError` naming its PIDs
   until you stop that Chrome.
+
+## Telemetry
+
+`browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its event stream outside any tool call, and a refused `Page.navigate` already shows in its tool result, as the policy's refusal or as a network error.
+
+Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal (`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`, since they read page text and write field values. A run without instrumentation leaves them untraced, whatever `Agent.instrument_all()` says.
+
+Launching Chrome, or attaching to one a run shares through `user_data_dir`, is not traced, whenever it happens (see [Lifecycle](#lifecycle)): at run start by default, even when the run never calls its tools.
 
 ## API reference
 

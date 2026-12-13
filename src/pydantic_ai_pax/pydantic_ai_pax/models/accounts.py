@@ -17,6 +17,7 @@ from pydantic_ai_pax.config import AccountSettings
 from pydantic_ai_pax.config.api_keys import forget_connection
 from pydantic_ai_pax.config.credential_store import has_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
+from pydantic_ai_pax.models import hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, provider_of, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
 
@@ -107,8 +108,9 @@ def _environment(row: StoredAccount) -> bool:
 
 
 def _found() -> list[tuple[str, str | None]]:
+    defaults = (*SUBSCRIPTIONS, *CONNECTIONS, *hosted.ENDPOINTS)
     found: list[tuple[str, str | None]] = [
-        (provider, None) for provider in (*SUBSCRIPTIONS, *CONNECTIONS) if has_credentials(account=provider)
+        (provider, None) for provider in defaults if has_credentials(account=provider)
     ]
     for name in profile_accounts():
         provider, _, profile = name.rpartition('@')
@@ -195,14 +197,14 @@ class LoginChoice:
     provider: str
     """The model prefix the account runs."""
     kind: str
-    """`subscription`, `connection`, `plugin`, or `api key`; an API-key provider's default is the environment."""
+    """`subscription`, `connection`, `plugin`, or `api key`; a core API-key provider's default is the environment."""
     profiles: bool
     """Whether it can have more than the default account."""
 
     @property
     def has_default(self) -> bool:
         """Whether the account without a profile is one Pax signs in, rather than the environment's key."""
-        return self.kind != 'api key'
+        return self.kind != 'api key' or self.provider in hosted.ENDPOINTS
 
 
 def login_choices(plugins: Mapping[str, PluginLogin]) -> list[LoginChoice]:

@@ -2,7 +2,7 @@
 
 import io
 import re
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -15,10 +15,12 @@ from rich.style import Style
 from rich.text import Text
 from termflow.ansi.utils import ANSI_ESCAPE_RE, visible_length
 
+from pydantic_ai.messages import TextPart
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.recolor import recolor
+from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
 
-# Rich does not recognize palette OSC commands and renders their payload as text.
+# Rich does not recognize OSC commands and renders their payload as text.
 _OSC = re.compile(r'\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)')
 PREVIEW, DROP = '\ufdd2', '\ufdd3'
 """Marks in a Markdown part's stream: what follows `PREVIEW` shows until `DROP` removes it.
@@ -38,6 +40,12 @@ def replay_osc(match: re.Match[str]) -> str:
         if separator and (not url or url.isprintable()):
             return f'\x1b]8;;{url}\x1b\\'
     return ''
+
+
+def _strip_terminal_controls(text: str) -> str:
+    """Drop terminal-only DCS/CSI/OSC controls while keeping safe OSC 8 hyperlinks."""
+    _, content, tail = scan_terminal_controls(text)
+    return _OSC.sub(replay_osc, content) + tail
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -243,7 +251,7 @@ class _Lines:
 
     def _write(self, text: str) -> None:
         started = self.pending_theme if self.pending else theme.painted_in()
-        self.pending = _OSC.sub(replay_osc, self.pending + text)
+        self.pending = _strip_terminal_controls(self.pending + text)
         *done, self.pending = self.pending.split('\n')
         for line in done:
             decoded = self._decoder.decode_line(line.removesuffix('\r'))[-self.max_chars :]
@@ -316,6 +324,8 @@ class MarkdownBlock(io.StringIO):
         self._render = render
         self.expanded = expanded
         self.details = False
+        self.part: TextPart | None = None
+        """The assistant text part this block shows, set once the part ends."""
         self._key = (width, theme.name())
         self._stream = _Lines(max_chars=max_chars, max_lines=max_lines)
         self.changed: Callable[[], None] = _ignore
@@ -342,10 +352,11 @@ class MarkdownBlock(io.StringIO):
         vars(block).setdefault('_resized_while_streaming', False)
         vars(block).setdefault('expanded', None)
         vars(block).setdefault('details', False)
+        vars(block).setdefault('part', None)
         vars(block).setdefault('_revision', 0)
         vars(block).setdefault('_extra_chars', 0)
         # Blocks from before a reload have no wrap flags, so render their rows again.
-        block._rows, block._continued = ((), ()), ()
+        block.drop_rows()
         return block
 
     def extend(self, markdown: str) -> None:
@@ -403,13 +414,18 @@ class MarkdownBlock(io.StringIO):
     def clear(self) -> None:
         """Drop this block's rows, e.g. when provisional text folds into a compact process block."""
         self.source = None
+        self.part = None
         self._stream = _Lines(max_chars=self._stream.max_chars, max_lines=self._stream.max_lines)
         self.streaming = False
         self._resized_while_streaming = False
         self.expanded = None
         self._extra_chars = 0
-        self._rows, self._continued = ((), ()), ()
+        self.drop_rows()
         self.changed()
+
+    def drop_rows(self) -> None:
+        """Drop cached rows and wrap flags; the next read renders them again."""
+        self._rows, self._continued = ((), ()), ()
 
     def _lines(self, *, width: int) -> list[_Line]:
         key = (width, theme.name())
@@ -479,6 +495,12 @@ class TranscriptBuffer:
         """Whether blocks with an expanded rendering show it; see `toggle_details`."""
         self._chars = 0
         self._lines = 0
+        self._row_cache: OrderedDict[MarkdownBlock, int] = OrderedDict()
+        self._cached_rows = 0
+        self._paint_depth = 0
+        """Paint scopes in progress; nested scopes share the outermost paint's reads."""
+        self._paint_reads: set[MarkdownBlock] = set()
+        """Blocks read since the outermost paint opened; not evicted until it closes."""
         self.changed: Callable[[], None] = _ignore
         """Asks for a frame once a Markdown part changes; the surface showing the transcript sets it."""
         self._pending = ''
@@ -511,6 +533,10 @@ class TranscriptBuffer:
         vars(transcript).setdefault('_pending_theme', theme.name())
         vars(transcript).setdefault('details', False)
         vars(transcript).setdefault('changed', _ignore)
+        transcript._row_cache = OrderedDict()
+        transcript._cached_rows = 0
+        transcript._paint_depth = 0
+        transcript._paint_reads = set()
         for index, item in enumerate(transcript._items):
             # StringIO is a stable dependency type across Pax reloads.
             if isinstance(item, io.StringIO):
@@ -536,9 +562,63 @@ class TranscriptBuffer:
         self._lines += sign * size[1]
         while self._lines > self.max_lines or self._chars > self.max_chars:
             self._first += 1
-            dropped = _size(self._items.popleft())
+            item = self._items.popleft()
+            self._evict_cache(item)
+            dropped = _size(item)
             self._chars -= dropped[0]
             self._lines -= dropped[1]
+
+    def _cache_rows(self, block: MarkdownBlock, count: int) -> None:
+        self._cached_rows -= self._row_cache.pop(block, 0)
+        if count > 0:
+            self._row_cache[block] = count
+            self._cached_rows += count
+        if self._paint_depth:
+            self._paint_reads.add(block)
+            return
+        # Keep the block just read even if it alone exceeds the budget (its source already
+        # bounds its rows), so repeated paints don't re-render it; evict everything older.
+        while self._cached_rows > self.max_lines and len(self._row_cache) > 1:
+            evicted, evicted_count = self._row_cache.popitem(last=False)
+            self._cached_rows -= evicted_count
+            evicted.drop_rows()
+
+    @contextmanager
+    def painting(self) -> Generator[None]:
+        """One paint: blocks it reads are not evicted until the outermost scope closes.
+
+        Nested scopes share the outermost paint's reads, so a read inside `window()` or
+        `joins()` still protects the block when `PromptSurface._paint` trims. Trimming
+        runs when the depth returns to zero, and only drops blocks no paint read, so the
+        visible blocks stay cached across the `rows()`/`continued()` pair and the next
+        paint. Outside a paint, the last-read block alone may exceed the budget. Inside
+        one, the blocks just read may: the panel is bounded by its height, so at most a
+        frame's worth of oversized blocks is retained.
+        """
+        self._paint_depth += 1
+        try:
+            yield
+        finally:
+            self._paint_depth -= 1
+            if self._paint_depth == 0:
+                self._trim_paint_cache()
+
+    def _trim_paint_cache(self) -> None:
+        """Drop blocks no paint read until the budget holds or only just-read blocks remain."""
+        for block in list(self._row_cache):
+            if self._cached_rows <= self.max_lines:
+                break
+            if block in self._paint_reads:
+                continue
+            self._cached_rows -= self._row_cache.pop(block)
+            block.drop_rows()
+        self._paint_reads = set()
+
+    def _evict_cache(self, item: _Item) -> None:
+        if isinstance(item, MarkdownBlock):
+            self._cached_rows -= self._row_cache.pop(item, 0)
+            self._paint_reads.discard(item)
+            item.drop_rows()
 
     def _watch(self, block: MarkdownBlock, *, item: int) -> Callable[[], None]:
         """Keep the limits' counts current as the block with id `item` changes, then ask for a frame."""
@@ -547,6 +627,7 @@ class TranscriptBuffer:
         def changed() -> None:
             nonlocal size
             if item >= self._first:
+                self._evict_cache(block)
                 self._count(size, -1)
                 size = _size(block)
                 self._count(size)
@@ -563,7 +644,7 @@ class TranscriptBuffer:
             text = '\n' + text
             self._discard_until_newline = False
         started = self._pending_theme if self._pending else theme.painted_in()
-        self._pending = _OSC.sub(replay_osc, self._pending + text)
+        self._pending = _strip_terminal_controls(self._pending + text)
         lines = self._pending.split('\n')
         self._pending = lines.pop()
         for line in lines:
@@ -620,6 +701,18 @@ class TranscriptBuffer:
         self._append(block)
         return block
 
+    def part(self, item: int) -> TextPart | None:
+        """The assistant text part `item` shows, if it shows a finished one."""
+        if not self._first <= item < self.end:
+            return None
+        entry = self._items[item - self._first]
+        return entry.part if isinstance(entry, MarkdownBlock) else None
+
+    def parts(self) -> list[TextPart]:
+        """The finished assistant text parts retained, oldest first."""
+        parts = {id(part): part for item in self.ids() if (part := self.part(item)) is not None}
+        return list(parts.values())
+
     def toggle_details(self) -> bool:
         """Switch every retained block, and those started later, between its expanded and usual rendering.
 
@@ -629,6 +722,8 @@ class TranscriptBuffer:
         for item in self._items:
             if isinstance(item, MarkdownBlock):
                 item.details = self.details
+                if item.expanded is not None:
+                    self._evict_cache(item)
         return self.details
 
     def printed_details(self) -> bool:
@@ -646,6 +741,11 @@ class TranscriptBuffer:
         """
         current = self._items[-1] if keep_current and self._items and not self._pending else None
         kept = current if isinstance(current, MarkdownBlock) else None
+        for block in list(self._row_cache):
+            if block is not kept:
+                self._evict_cache(block)
+        if kept is not None:
+            self._paint_reads.discard(kept)
         self._first = self.end - (kept is not None)
         self._items.clear()
         self._chars = self._lines = 0
@@ -682,13 +782,21 @@ class TranscriptBuffer:
         """One item's rows; the unfinished line always has one, the writer's position."""
         if item == self.end:
             return _Line(self._tail(), theme_name=self._pending_theme).rows(width=width)
-        return self._items[item - self._first].rows(width=width)
+        entry = self._items[item - self._first]
+        rows = entry.rows(width=width)
+        if isinstance(entry, MarkdownBlock):
+            self._cache_rows(entry, len(rows))
+        return rows
 
     def continued(self, item: int, *, width: int) -> tuple[bool, ...]:
         """Per row of one item, whether it wraps on from the row above rather than starting a line."""
         if item == self.end:
             return _Line(self._tail(), theme_name=self._pending_theme).continued(width=width)
-        return self._items[item - self._first].continued(width=width)
+        entry = self._items[item - self._first]
+        flags = entry.continued(width=width)
+        if isinstance(entry, MarkdownBlock):
+            self._cache_rows(entry, len(flags))
+        return flags
 
     def _tail(self) -> Text:
         decoder = TranscriptDecoder()
@@ -706,9 +814,17 @@ class TranscriptBuffer:
 
     def frame(self, *, width: int, height: int) -> TranscriptFrame:
         """The last `height` rows, wrapped without performing any terminal IO."""
-        rows: deque[str] = deque(maxlen=max(1, height))
-        for item in self.ids():
-            rows.extend(self.rows(item, width=width))
+        limit = max(1, height)
+        rows: list[str] = []
+        with self.painting():
+            for item in reversed(self.ids()):
+                item_rows = self.rows(item, width=width)
+                need = limit - len(rows)
+                if len(item_rows) >= need:
+                    rows.extend(reversed(item_rows[-need:]))
+                    break
+                rows.extend(reversed(item_rows))
+        rows.reverse()
         decoder = TranscriptDecoder()
         decoder.style = self._decoder.style
         complete = self._pending

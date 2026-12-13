@@ -65,6 +65,7 @@ def _captured_parts(header: str, *, command: str, status: str, stdout: str, stde
         UserPromptPart(f'{header}:\n$ {command}'),
         ShellOutputPart(
             content=f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}',
+            # `user_shell` is a label for a directly run shell command, not a registered tool; its source keeps lookalike-frame notes active without user authority.
             source=ToolResultSource(tool_name='user_shell'),
         ),
     ]

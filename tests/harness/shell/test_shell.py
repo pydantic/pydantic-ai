@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturn,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -1472,6 +1473,33 @@ class TestBackgroundCommands:
         ctx = _ctx(shell_dir)
         tools = await ts.get_tools(ctx)
         assert await ts.call_tool('number', {}, ctx, tools['number']) == 42
+
+    async def test_tool_return_dispatch_handles_string_and_non_string_values(self, shell_dir: Path) -> None:
+        ts = _secret_toolset(max_output_chars=40)
+        non_string = ToolReturn(123, metadata={'exit_code': 9})
+
+        def structured() -> ToolReturn[int]:
+            return non_string
+
+        def masked() -> ToolReturn[str]:
+            return ToolReturn(f'{"x" * 50}{_SECRET}-tail', metadata={'exit_code': 3})
+
+        ts.add_function(structured)
+        ts.add_function(masked)
+        ctx = _ctx(shell_dir)
+        tools = await ts.get_tools(ctx)
+
+        passthrough = await ts.call_tool('structured', {}, ctx, tools['structured'])
+        assert passthrough is non_string
+        assert passthrough == ToolReturn(123, metadata={'exit_code': 9})
+
+        result = await ts.call_tool('masked', {}, ctx, tools['masked'])
+        assert isinstance(result, ToolReturn)
+        assert isinstance(result.return_value, str)
+        assert len(result.return_value) <= 40
+        assert result.return_value.endswith('[REDACTED:TMP_TOKEN]-tail')
+        assert _SECRET not in result.return_value
+        assert result.metadata == {'exit_code': 3}
 
     async def test_start_and_check_finished(self, shell_dir: Path) -> None:
         ts = ShellToolset(

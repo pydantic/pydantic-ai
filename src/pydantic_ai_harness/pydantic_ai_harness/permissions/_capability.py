@@ -24,7 +24,6 @@ from pydantic_ai.tools import (
     ToolDenied,
     matches_tool_selector,
 )
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions._protected import command_locations, matches_any, working_dir, write_locations
@@ -191,8 +190,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     holds it, and `'deny'` refuses it with a `ToolReturnPart` whose `outcome` is `'denied'`, even when it was
     approved. Calls no rule matches follow the mode.
 
-    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`,
-    recognized by their tool kind whatever they are named, and commands, the tools whose metadata declares
+    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`
+    and the ACP editor's `write_file`, recognized by their tool kind whatever they are named, and commands, the tools whose metadata declares
     `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do. Sub-agents'
     runs this capability does not reach are not checked: pass it in `SubAgents(shared_capabilities=[...])`.
 
@@ -341,7 +340,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             if (
                 asked is not None
                 and not person_only
-                and not in_durable_context(ctx)
+                and not ctx.durability.active
                 and _remember(ctx.tool_call_metadata)
             ):
                 self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, asked.subject))
@@ -352,7 +351,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         return decision
 
     def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, subject: str) -> bool:
-        if in_durable_context(ctx):
+        if ctx.durability.active:
             # In-process memory would not survive a replay or a move to another worker; history does.
             return _remembered_in(
                 ctx.messages, _Remembered(conversation_id=ctx.conversation_id, subject=subject), tool_name
@@ -369,7 +368,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Inside a durable run, record a call approved with `remember=True` in its `ToolReturnPart`'s metadata."""
-        if not (ctx.tool_call_approved and in_durable_context(ctx) and _remember(ctx.tool_call_metadata)):
+        if not (ctx.tool_call_approved and ctx.durability.active and _remember(ctx.tool_call_metadata)):
             return result
         asked = (await self._decide(ctx, self.mode_for(ctx), tool_def=tool_def, args=args)).asked
         if asked is None or asked.person_only or _nests_tool_return(result):
@@ -443,7 +442,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return True
         if not self.protected_paths:
             return False
-        durable = in_durable_context(ctx)
+        durable = ctx.durability.active
         if action == 'write':
             return matches_any(await write_locations(ctx.workspace, text), self.protected_paths, posix=posix)
         cwd = await working_dir(ctx.workspace)
@@ -467,7 +466,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if mode == 'full':
             return None
         if tool_def.tool_kind in WRITE_TOOL_KINDS:
-            # The file tools only reach files inside their root, so `'auto'` lets them write.
+            # The `FileSystem` tools only reach files inside their root, so `'auto'` lets them write. The ACP editor's
+            # `write_file` has the same kind but its reach is the client's, and `'auto'` lets it write too.
             path = args.get('path')
             if mode == 'read-only' and not allowed and isinstance(path, str):
                 return _Asked(action='write', subject=path, reason='Read-only mode asks before every file write.')

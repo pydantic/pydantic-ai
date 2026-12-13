@@ -4870,16 +4870,6 @@ class TestWebSocketEgress:
         ]
 
 
-@pytest.fixture(autouse=True)
-def no_proxy_set(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A launched browser keeps a proxy the host already sets, so a test of the relay needs none set."""
-    for name in ('http_proxy', 'https_proxy', 'all_proxy', 'socks_proxy'):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.upper(), raising=False)
-    for reader in ('getproxies_macosx_sysconf', 'getproxies_registry'):
-        monkeypatch.setattr(urllib.request, reader, dict, raising=False)
-
-
 class TestEnforcedPolicyPageApis:
     """An enforced policy limits the page APIs of every browser the session uses."""
 

@@ -321,7 +321,8 @@ from pathlib import Path
 
 import httpx2
 from pydantic_ai import Agent
-from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail, ToolResultInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
+from pydantic_ai_harness.guardrails.detectors import for_tool_result_text
 
 WORKSPACE = Path('/workspace')
 SECRET_RE = re.compile(r'\bsk-[A-Za-z0-9_-]{20,}')
@@ -336,17 +337,20 @@ def stay_in_the_workspace(call: ToolCallInfo) -> GuardrailResult:
     return GuardrailResult.allow()
 
 
-def scrub_secrets(info: ToolResultInfo) -> GuardrailResult:
-    # Text only: replacing a structured result or `ToolReturn` with a string changes its type.
-    if not isinstance(info.result, str):
-        return GuardrailResult.allow()
-    cleaned = SECRET_RE.sub('[redacted]', info.result)
-    return GuardrailResult.replace(cleaned) if cleaned != info.result else GuardrailResult.allow()
+def scrub_secrets(text: str) -> GuardrailResult:
+    cleaned = SECRET_RE.sub('[redacted]', text)
+    return GuardrailResult.replace(cleaned) if cleaned != text else GuardrailResult.allow()
 
 
 agent = Agent(
     'openai:gpt-5.4',
-    capabilities=[ToolGuardrail(guard=stay_in_the_workspace, result_guard=scrub_secrets)],
+    capabilities=[
+        ToolGuardrail(
+            guard=stay_in_the_workspace,
+            # Scrubs plain strings and `ToolReturn[str]` (such as `shell`), keeping `metadata`.
+            result_guard=for_tool_result_text(scrub_secrets, on_other='allow'),
+        )
+    ],
 )
 
 
@@ -360,6 +364,8 @@ def write_file(path: str, content: str) -> str:
 def fetch_page(url: str) -> str:
     return httpx2.get(url).text
 ```
+
+`for_tool_result_text` scrubs plain strings and the text channels of a `ToolReturn` (such as [`Shell`](../shell/)'s `shell` tool), keeping `metadata` like `exit_code`. A custom `result_guard` that inspects `ToolResultInfo` directly should handle `ToolReturn` alongside `str` and rebuild it with `dataclasses.replace(result, return_value=...)` rather than returning a bare string.
 
 The outcomes map onto Pydantic AI control flow:
 

@@ -4,7 +4,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
 from textwrap import dedent
-from typing import Any, Literal, get_args
+from typing import Any, Literal, cast, get_args
 
 from pydantic import AliasChoices, BaseModel, Field, RootModel
 from pydantic.dataclasses import is_pydantic_dataclass
@@ -16,8 +16,10 @@ from pydantic_ai import Agent, StructuredDict, UserContent, models
 from pydantic_ai._utils import is_model_like, is_str_dict
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import MULTI_MODAL_CONTENT_TYPES, ModelResponse
+from pydantic_ai.models.decision import DecisionModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles.decision import DecisionModelProfile
 from pydantic_ai.settings import ModelSettings
 
 __all__ = (
@@ -96,6 +98,17 @@ def _resolve_judge_model(model: models.Model | models.KnownModelName | str | Non
     if isinstance(model, models.Model):
         return model
     return models.infer_model(model)
+
+
+def _judge_score_levels(model: models.Model) -> int | None:
+    """The most rubric levels every model that may handle the request can score, `None` for no limit."""
+    if isinstance(model, FallbackModel):
+        limits = [limit for candidate in model.models if (limit := _judge_score_levels(candidate)) is not None]
+        return min(limits, default=None)
+    if isinstance(model, WrapperModel):
+        return _judge_score_levels(model.wrapped)
+    default = model.max_score_levels if isinstance(model, DecisionModel) else None
+    return cast(DecisionModelProfile, model.profile).get('decision_max_score_levels', default)
 
 
 def _model_supports_text_output(model: models.Model) -> bool:
@@ -661,8 +674,12 @@ class _GEvalResult:
     score: int
 
 
-def _g_eval_output_type(score_range: tuple[int, int]) -> type[JsonSchemaValue]:
-    """A normalized integer rubric for a judge that cannot write the reasoning trace."""
+def _g_eval_output_type(score_range: tuple[int, int], *, rubric: bool) -> type[JsonSchemaValue]:
+    """A normalized integer rubric for a judge that cannot write the reasoning trace.
+
+    With `rubric=False`, the levels are left unmarked, which a decision model asks as a pick-one: for a range with
+    more levels than the judge can score as a rubric.
+    """
     minimum, maximum = score_range
     levels: list[dict[str, int | str]] = []
     for score in range(minimum, maximum + 1):
@@ -673,15 +690,17 @@ def _g_eval_output_type(score_range: tuple[int, int]) -> type[JsonSchemaValue]:
         else:
             description = f'{score}: an intermediate score between the worst and best.'
         levels.append({'const': score - minimum, 'description': description})
+    score_schema: JsonSchemaValue = {
+        'description': 'What score does the output earn according to the criteria and evaluation steps?',
+        'anyOf': levels,
+    }
+    if rubric:
+        # The bounds mark the levels as an ordered rubric rather than a pick-one.
+        score_schema |= {'minimum': 0, 'maximum': maximum - minimum}
     return StructuredDict(
         {
             'type': 'object',
-            'properties': {
-                'score': {
-                    'description': 'What score does the output earn according to the criteria and evaluation steps?',
-                    'anyOf': levels,
-                }
-            },
+            'properties': {'score': score_schema},
             'required': ['score'],
             'additionalProperties': False,
         },
@@ -756,7 +775,11 @@ async def _judge_g_eval(
                 user_prompt,
                 model=resolved_model,
                 model_settings=model_settings,
-                output_type=_g_eval_output_type(score_range),
+                # A range with more levels than the judge scores as a rubric is asked as a pick-one, as it was
+                # before rubrics were marked, rather than refused.
+                output_type=_g_eval_output_type(
+                    score_range, rubric=(limit := _judge_score_levels(resolved_model)) is None or score_levels <= limit
+                ),
             )
         ).output.get('score')
         if not isinstance(normalized, int) or isinstance(normalized, bool):
