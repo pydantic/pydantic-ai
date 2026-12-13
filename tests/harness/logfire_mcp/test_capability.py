@@ -20,6 +20,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.logfire_mcp import LOGFIRE_EU_MCP_URL, LOGFIRE_US_MCP_URL, LogfireMCP
 from tests.harness._hosted_mcp import mcp_connection, only_leaf
 
@@ -236,6 +237,20 @@ class TestLogfireMCP:
     def test_endpoint(self, capability: LogfireMCP[None], expected: str) -> None:
         assert transport(capability).url == expected
 
+    @pytest.mark.parametrize(
+        'url', ['https:///mcp', 'logfire-us.pydantic.dev/mcp', 'ftp://logfire-us.pydantic.dev/mcp']
+    )
+    def test_url_must_be_https(self, url: str) -> None:
+        with pytest.raises(UserError, match=r"`url` must be an `https://` URL; got '"):
+            LogfireMCP(auth='key', url=url)
+
+    @pytest.mark.parametrize('url', ['http://logfire-us.pydantic.dev/mcp', 'http://127.0.0.1:8000/mcp'])
+    def test_plain_http_url_is_deprecated(self, url: str) -> None:
+        with pytest.warns(HarnessDeprecationWarning, match='sends the Logfire API key unencrypted') as record:
+            capability = LogfireMCP(auth='key', url=url)
+        assert record[0].filename == __file__
+        assert transport(capability).url == url
+
     def test_missing_key_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv('LOGFIRE_API_KEY', raising=False)
         with pytest.raises(UserError, match='Set `LOGFIRE_API_KEY`'):
@@ -282,7 +297,9 @@ class TestLogfireMCP:
 class TestPerRunAuth:
     @pytest.mark.subprocess(reason='uses the `whoami_url` MCP server, which runs in its own process')
     async def test_concurrent_runs_use_their_own_credentials(self, whoami_url: str) -> None:
-        agent = Agent(TestModel(), deps_type=str, capabilities=[LogfireMCP[str](url=whoami_url, auth=per_user_token)])
+        with pytest.warns(HarnessDeprecationWarning):
+            capability = LogfireMCP[str](url=whoami_url, auth=per_user_token)
+        agent = Agent(TestModel(), deps_type=str, capabilities=[capability])
         alice, bob = await asyncio.gather(
             agent.run('Who am I?', deps='alice-token'), agent.run('Who am I?', deps='bob-token')
         )

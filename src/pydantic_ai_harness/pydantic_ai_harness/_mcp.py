@@ -7,12 +7,13 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from os import environ
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, PreparedToolset
 from pydantic_ai_harness._combine import CapabilityT, one_per_id
-from pydantic_ai_harness._warn import MCPReadOnlyNoToolsWarning
+from pydantic_ai_harness._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 
 if TYPE_CHECKING:
     from pydantic_ai.mcp import MCPToolsetClient
@@ -32,6 +33,22 @@ def credential(auth: str | None, *, env: str | None, service: str) -> str:
             f'Set `{env}` or pass `auth` to connect to {service}.' if env else f'Pass `auth` to connect to {service}.'
         )
     return auth
+
+
+def check_url(url: str, *, owner: str, secret: str) -> None:
+    """Require an `https://` `url`, warning for a plain `http://` one, since `secret` travels in a header."""
+    parts = urlsplit(url)
+    if parts.scheme not in ('https', 'http') or not parts.hostname:
+        raise UserError(f'`url` must be an `https://` URL; got {url!r}. Pass `client` to connect another way.')
+    if parts.scheme == 'http':
+        # Plain `http://` sends the secret unencrypted, even to a loopback host when an `HTTP_PROXY` is set.
+        # It worked before, so it warns now and is to raise in a future release.
+        warnings.warn(
+            f'`{owner}(url={url!r})` sends the {secret} unencrypted. Use an `https://` URL, or pass `client` to '
+            'connect another way; a plain `http://` URL will raise in a future release.',
+            HarnessDeprecationWarning,
+            stacklevel=4,
+        )
 
 
 def per_run_connection(
