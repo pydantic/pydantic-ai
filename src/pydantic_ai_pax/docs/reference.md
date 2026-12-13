@@ -4120,6 +4120,12 @@ views inside the browser with **Ctrl+V** (or `v`):
   checkpoint exists and has new changes, `/diffs` opens here directly so you read only new work.
   Committing reviewed files without editing them does not count as new.
 
+Tabs appear as `→`. Reverse video marks escapes such as `\xa0` (a non-breaking space) and
+`\u{200b}` (a zero-width space), so you can distinguish them from literal text. When two lines
+differ only by a trailing carriage return, the line with it ends in a reversed `␍`.
+Long lines wrap with a blank line-number gutter. Mode changes show `old mode` and `new mode`;
+added or deleted executables and symlinks show `new file mode` or `deleted file mode`.
+
 Loading or refreshing `/diffs` hashes tracked changes and untracked non-ignored files up to 2 MB
 per file (and 20 MB total per snapshot) into an immutable Git tree in `.git/objects` via a
 temporary index (files past either limit are listed as `Too large to diff.`, and untracked nested
