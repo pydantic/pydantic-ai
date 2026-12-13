@@ -243,6 +243,17 @@ async def test_a_sole_group_session_reads_no_peer_messages(tmp_path: Path) -> No
     assert plain.reads_peer_input and plain.peer_input in run.call_args.kwargs['capabilities']
 
 
+@pytest.mark.parametrize('sender', ['', 'x' * 65])
+def test_cli_refuses_a_sender_name_out_of_bounds(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], sender: str
+) -> None:
+    """Not a VCR test: the CLI refuses the name before any socket or model request."""
+    monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', '--as', sender, 'abc', 'hi'])
+    with pytest.raises(SystemExit):
+        cli.run()
+    assert 'a sender name is 1-64 characters' in capsys.readouterr().err
+
+
 def test_cli_send_requires_unix_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
     """Not a VCR test: the CLI stops before any socket or model request."""
     monkeypatch.setattr(sys, 'platform', 'win32')

@@ -126,6 +126,12 @@ async def _live_target(target: str) -> tuple[Path, str]:
     return Path(record.socket), target if target == session.conversation_id else session.id
 
 
+def _sender(name: str) -> str:
+    if not 1 <= len(name) <= 64:
+        raise argparse.ArgumentTypeError('a sender name is 1-64 characters')
+    return name
+
+
 def _send_to_live_session(arguments: list[str]) -> None:
     """`pax sessions send TARGET TEXT`: message a live session, whose model reads it as a peer's words."""
     from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, SendRequest, request
@@ -138,7 +144,13 @@ def _send_to_live_session(arguments: list[str]) -> None:
     parser.add_argument('target', help='A session ID prefix, as `pax sessions` lists it, or its conversation ID')
     parser.add_argument('text', help='The message; - reads it from stdin')
     parser.add_argument('--steer', action='store_true', help='Deliver it to a running turn at its next model request')
-    parser.add_argument('--as', dest='sender', default='cli', help='The name the message is from (default: cli)')
+    parser.add_argument(
+        '--as',
+        dest='sender',
+        default='cli',
+        type=_sender,
+        help='The name the message is from, 1-64 characters (default: cli)',
+    )
     args = parser.parse_args(arguments)
     if sys.platform == 'win32':
         raise SystemExit('`pax sessions` requires Unix sockets.')
