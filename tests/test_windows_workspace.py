@@ -114,6 +114,31 @@ class TestWindowsCommands:
         # On `PATH`, a batch file is passed over, as if it weren't there.
         assert (await backend.run(['tool', 'x&whoami'])).exit_code == 127
 
+    async def test_which_resolves_dotted_names_and_quoted_path_entries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Dotted names like `python3.12` still append `PATHEXT`, and quoted `PATH` directories are searched."""
+        bin_dir = tmp_path / 'my tools'
+        bin_dir.mkdir()
+        findstr = Path(os.environ['SYSTEMROOT'], 'System32', 'findstr.exe')
+        shutil.copy(findstr, bin_dir / 'tool1.2.exe')
+        shutil.copy(findstr, bin_dir / 'plaintool.exe')
+        shutil.copy(findstr, tmp_path / 'cwdtool.exe')
+        monkeypatch.chdir(tmp_path)
+
+        backend = WindowsWorkspaceBackend(tmp_path, env={'PATH': f'"{bin_dir}"', 'PATHEXT': '.COM;.EXE;'})
+        assert (await backend.run(['tool1.2', '/?'])).exit_code == 0
+        assert (await backend.run(['plaintool', '/?'])).exit_code == 0
+        assert (await backend.run(['plaintool.exe', '/?'])).exit_code == 0
+
+        # Explicit extension outside `PATHEXT` still resolves via the trailing empty-extension fallback.
+        narrow = WindowsWorkspaceBackend(tmp_path, env={'PATH': str(bin_dir), 'PATHEXT': '.COM'})
+        assert (await narrow.run(['plaintool.exe', '/?'])).exit_code == 0
+
+        # Quoted relative entries such as `"."` remain ignored, so the current directory is never searched.
+        quoted_cwd = WindowsWorkspaceBackend(tmp_path, env={'PATH': '"."', 'PATHEXT': '.COM;.EXE'})
+        assert (await quoted_cwd.run(['cwdtool', '/?'])).exit_code == 127
+
     @pytest.mark.parametrize(
         ('path', 'written', 'error'),
         [
