@@ -753,12 +753,19 @@ _NOT_IN_BODY = {
 
 
 def test_body_paths_cover_every_unified_body_setting() -> None:
+    """Every unified setting sent in the body has its fields in `_BODY_PATHS`.
+
+    Not a VCR test: it guards the internal mapping against a new `ModelSettings` field, which no recorded request covers.
+    """
     assert ModelSettings.__annotations__.keys() - _NOT_IN_BODY <= _BODY_PATHS.keys()
 
 
 @pytest.mark.parametrize(('key', 'path'), [(key, path) for key, paths in _BODY_PATHS.items() for path in paths])
 def test_saved_body_field_yields_to_the_setting_sent_as_it(key: str, path: str) -> None:
-    """A saved body field an agent's setting is sent as is dropped, nested or not; the rest of the body stays."""
+    """A saved body field an agent's setting is sent as is dropped, nested or not; the rest of the body stays.
+
+    Not a VCR test: it walks every `_BODY_PATHS` entry through `_beneath`, more providers than any recording covers.
+    """
     head, _, rest = path.partition('.')
     saved: dict[str, object] = {head: {rest: 1, 'other': 2} if rest else 1, 'route': 'a'}
     kept = _beneath(cast(ModelSettings, {'extra_body': saved}), cast(ModelSettings, {key: 1}))
