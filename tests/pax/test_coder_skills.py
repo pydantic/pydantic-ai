@@ -555,10 +555,12 @@ class TestSkillCatalog:
         seen = await run_once(loaded, project)
 
         # A `Skills` that found nothing stays bound, so a skill added mid-session reaches the next turn's catalog.
-        # By name: Pax's `/reload` in an earlier test imports `coder` anew.
-        assert [kind.__name__ for kind in bound_types(loaded)] == (
-            ['Coder', 'WarnOnCacheBusts'] if settings else ['Coder', 'WarnOnCacheBusts', 'Skills', '_SkillCommands']
-        )
+        # By module and name: Pax's `/reload` in an earlier test imports `coder` anew.
+        expected = [Coder, WarnOnCacheBusts] if settings else [Coder, WarnOnCacheBusts, Skills, CoderPlugin]
+        named = [(kind.__module__, kind.__qualname__) for kind in expected]
+        if not settings:
+            named[-1] = (CoderPlugin.__module__, '_SkillCommands')
+        assert [(kind.__module__, kind.__qualname__) for kind in bound_types(loaded)] == named
         assert list(loaded.commands) == []
         assert 'load_capability' not in seen.tools
         assert 'deferred' not in seen.instructions
@@ -1049,6 +1051,8 @@ Review src/app.py "quoted" carefully.\
             ('personal', 'user'),
             ('personal-lowered', 'none'),
             ('personal-lowered-linked', 'none'),
+            ('personal-lowered-target', 'none'),
+            ('personal-lowered-sandbox', 'none'),
             ('linked', 'none'),
         ],
     )
@@ -1065,8 +1069,8 @@ Review src/app.py "quoted" carefully.\
             skill = write_skill(tmp_path / 'shared', 'review', body='Old steps.')
             (project / library).mkdir(parents=True)
             (project / library / 'review').symlink_to(skill)
-        elif case == 'personal-lowered-linked':
-            # A dotfiles setup: the personal library is a link the entry names as written.
+        elif case in ('personal-lowered-linked', 'personal-lowered-target'):
+            # A dotfiles setup: the personal library is a link; the entry names it as written, or its target.
             skill = write_skill(tmp_path / 'dotfiles' / 'skills', 'review', body='Old steps.')
             (home / '.agents').mkdir()
             (home / '.agents' / 'skills').symlink_to(tmp_path / 'dotfiles' / 'skills')
@@ -1078,6 +1082,7 @@ Review src/app.py "quoted" carefully.\
         found = {
             'linked': project.resolve() / library / 'review',
             'personal-lowered-linked': home / '.agents' / 'skills' / 'review',
+            'personal-lowered-target': home / '.agents' / 'skills' / 'review',
         }.get(case, skill.resolve())
         submitted: list[str] = []
         loaded, _ = await load_coder({'skill_folders': [library]}, submitted=submitted)
@@ -1093,13 +1098,16 @@ Review src/app.py "quoted" carefully.\
             workspace=project,
             plugins=[
                 *loaded.capabilities,
-                *(per_run_plugin(tmp_path / 'sandbox').capabilities if case.startswith('sandbox') else ()),
+                *(per_run_plugin(tmp_path / 'sandbox').capabilities if 'sandbox' in case else ()),
             ],
         )
         trust = WorkspaceTrust(scope=trust_scope(project))
         if case.startswith('personal-lowered'):
             # A trusted folder, but `workspace.untrusted_paths` names the personal library.
-            session.untrusted_paths = lambda: [str(home / '.agents' / 'skills')]
+            lowered = (
+                tmp_path / 'dotfiles' / 'skills' if case == 'personal-lowered-target' else home / '.agents' / 'skills'
+            )
+            session.untrusted_paths = lambda: [str(lowered)]
         if case not in ('untrusted', 'personal', 'sandbox-untrusted', 'linked', 'images-untrusted'):
             trust.decide(SettingsStore(tmp_path / 'config.db'), trusted=True)
         session.trust = trust
