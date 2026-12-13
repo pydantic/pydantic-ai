@@ -30,7 +30,7 @@ def peer_message(text: str, *, sender: str, recipient: str) -> PeerMessagePart:
         sent_at=datetime.now(UTC),
     )
     return PeerMessagePart(
-        content=text, source=ModelSource(f'local process `{sender}`'), sender=sender, id=message.id, message=message
+        content=text, source=ModelSource(f'peer `{sender}`'), sender=sender, id=message.id, message=message
     )
 
 

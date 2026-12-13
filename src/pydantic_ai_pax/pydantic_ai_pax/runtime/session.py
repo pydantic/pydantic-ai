@@ -2379,6 +2379,10 @@ class Session(Generic[DepsT, OutputT]):
             workspace = 'new'
         # Beside a sole group, an append makes core flatten it (#16708): such a session takes no peer messages.
         self.reads_peer_input = not _would_flatten_group(capabilities)
+        if not self.reads_peer_input and (unread := len(self.peer_input.pending)):
+            # Taken while the last run could read them; this one never will, so they are dropped, not held.
+            self.peer_input.pending.clear()
+            logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
         if self.reads_peer_input:
             # Before the workspace, so a sandbox plugin listed earlier still supplies it.
             capabilities.insert(before_workspace, self.peer_input)

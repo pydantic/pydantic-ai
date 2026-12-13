@@ -4,6 +4,7 @@ Not VCR tests: `FunctionModel` and `TestModel` drive the runs, and what is pinne
 """
 
 import io
+import logging
 import sys
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -221,7 +222,7 @@ async def test_a_line_mode_session_refuses_messages(tmp_path: Path) -> None:
     await shell.loader.close('exit')
 
 
-async def test_a_sole_group_session_reads_no_peer_messages(tmp_path: Path) -> None:
+async def test_a_sole_group_session_reads_no_peer_messages(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """A run whose only capability is a group core would flatten under an append (#16708) gets no `PeerInput`,
     so its session refuses messages.
 
@@ -253,8 +254,11 @@ async def test_a_sole_group_session_reads_no_peer_messages(tmp_path: Path) -> No
     await shell.close('exit')
     session = Session(agent, deps=None, workspace=tmp_path, plugins=[SandboxGroup([AbstractCapability[None]()])])
     assert not session.reads_peer_input
-    with patch.object(agent, 'run', wraps=agent.run) as run:
+    # One taken while an earlier run with other plugins could read it is dropped, never held for a run that won't.
+    session.peer_input.put(peer_message('late', sender='bob', recipient='x'), steer=False)
+    with patch.object(agent, 'run', wraps=agent.run) as run, caplog.at_level(logging.WARNING):
         await session.prompt('hi')
+    assert not session.peer_input.pending and 'Dropped 1 peer message(s)' in caplog.text
     assert not session.reads_peer_input
     assert session.peer_input not in run.call_args.kwargs['capabilities']
     plain = Session(agent, deps=None, workspace=tmp_path)
