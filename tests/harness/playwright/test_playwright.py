@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import re
 import socket
 import sys
 import urllib.request
@@ -29,7 +28,6 @@ from unittest.mock import Mock
 
 import anyio
 import anyio.lowlevel
-import playwright
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -104,9 +102,10 @@ _HISTORY_RESPONSE = object()
 
 _ENFORCED_SWITCHES = [
     '--disable-blink-features=FedCm,SharedWorker,WebSocketStream',
-    IsStr(regex=r'--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,.+,Reporting,NetworkErrorLogging'),
+    IsStr(
+        regex=r'--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,(\w+,)*HttpsUpgrades,(\w+,)*Reporting,NetworkErrorLogging'
+    ),
 ]
-_FEATURES_MARKER = 'disabledFeatures = ['
 
 
 # --- Doubles for the Playwright API surface ---------------------------------
@@ -4962,12 +4961,20 @@ class TestEnforcedPolicyPageApis:
         await agent.run('screenshot the page')
         assert cm.driver.chromium.launch_args == [_ENFORCED_SWITCHES if block_private_addresses else []]
 
-    def test_enforced_switches_keep_playwrights_disabled_features(self) -> None:
-        lib = Path(playwright.__file__).parent / 'driver' / 'package' / 'lib'
-        source = next(text for path in lib.rglob('*.js') if _FEATURES_MARKER in (text := path.read_text('utf-8')))
-        listed = source.split(_FEATURES_MARKER, 1)[1].split('].filter', 1)[0]
-        features = toolset_module._PLAYWRIGHT_DISABLED_FEATURES  # pyright: ignore[reportPrivateUsage]
-        assert tuple(re.findall(r'^ *"([^"]+)",?$', listed, re.MULTILINE)) == features
+    @pytest.mark.parametrize(
+        'bundle', ['', 'disabledFeatures = [].filter(Boolean)', None], ids=['empty', 'no-list', 'missing']
+    )
+    async def test_an_unreadable_bundle_keeps_playwrights_features(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bundle: str | None
+    ) -> None:
+        path = anyio.Path(tmp_path / 'coreBundle.js')
+        if bundle is not None:
+            await path.write_text(bundle)
+        monkeypatch.setattr(toolset_module, '_PLAYWRIGHT_BUNDLE', path)
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser()])
+        await agent.run('screenshot the page')
+        assert cm.driver.chromium.launch_args == [['--disable-blink-features=FedCm,SharedWorker,WebSocketStream']]
 
     async def test_a_browser_installed_on_demand_gets_the_launch_switches(
         self, monkeypatch: pytest.MonkeyPatch

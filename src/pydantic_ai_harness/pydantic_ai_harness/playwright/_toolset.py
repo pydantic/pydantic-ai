@@ -199,6 +199,7 @@ from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
 try:
     # `TargetClosedError` is not re-exported from `playwright.async_api`; see the module docstring.
+    import playwright
     from playwright._impl._errors import TargetClosedError as TargetClosedError
     from playwright.async_api import (
         Error as PlaywrightError,
@@ -425,35 +426,29 @@ and hands the original only that copy. Like the original, it reports an error as
 promise.
 """
 
-_PLAYWRIGHT_DISABLED_FEATURES = (
-    'AvoidUnnecessaryBeforeUnloadCheckSync',
-    'DestroyProfileOnBrowserClose',
-    'HttpsUpgrades',
-    'HttpsFirstBalancedModeAutoEnable',
-    'LensOverlay',
-    'MediaRouter',
-    'PaintHolding',
-    'ThirdPartyStoragePartitioning',
-    'AvoidCorsURLLoaderRestartOnRedirect',
-    'TcpPortRandomizationWin',
-    'OptimizationHints',
-    'NetworkTimeServiceQuerying',
-    'AimEnabled',
-    'PreconnectToSearch',
-    'msForceBrowserSignIn',
-    'msEdgeUpdateLaunchServicesPreferredVersion',
-)
-"""The features Playwright passes under `--disable-features`."""
+_ENFORCED_POLICY_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketStream',)
+"""Chromium switches a browser the session launches always gets under an enforced policy."""
 
-_ENFORCED_POLICY_LAUNCH_ARGS = (
-    '--disable-blink-features=FedCm,SharedWorker,WebSocketStream',
-    f'--disable-features={",".join((*_PLAYWRIGHT_DISABLED_FEATURES, "Reporting", "NetworkErrorLogging"))}',
-)
-"""Chromium switches a browser the session launches gets under an enforced policy.
+_PLAYWRIGHT_BUNDLE = anyio.Path(playwright.__file__).parent / 'driver' / 'package' / 'lib' / 'coreBundle.js'
+_PLAYWRIGHT_FEATURE = re.compile(r'^ *"([^"]+)",?$', re.MULTILINE)
 
-Chromium keeps only the last `--disable-features`, so this one repeats Playwright's list before
-turning off the Reporting API and Network Error Logging, whose reports skip the route guard.
-"""
+
+async def _enforced_policy_launch_args() -> tuple[str, ...]:
+    """Chromium switches a browser the session launches gets under an enforced policy.
+
+    Chromium keeps only the last `--disable-features`, so the one added here repeats the list in Playwright's
+    driver bundle before turning off the Reporting API and Network Error Logging, whose reports skip the route
+    guard. A bundle where that list can't be read leaves Playwright's switch, and those reports, in place.
+    """
+    try:
+        source = await _PLAYWRIGHT_BUNDLE.read_text('utf-8')
+    except OSError:
+        return _ENFORCED_POLICY_ARGS
+    listed = source.partition('disabledFeatures = [')[2].partition('].filter')[0]
+    if not (features := _PLAYWRIGHT_FEATURE.findall(listed)):
+        return _ENFORCED_POLICY_ARGS
+    return (*_ENFORCED_POLICY_ARGS, f'--disable-features={",".join(features)},Reporting,NetworkErrorLogging')
+
 
 _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'
 """Run in each dedicated script context, nested ones included, under an enforced policy.
@@ -1898,7 +1893,7 @@ class PlaywrightBrowserSession:
         and the sandbox is what keeps a compromised renderer inside the browser.
         A browser reached over `cdp_url` is already running, so its own
         configuration decides this. Under an enforced policy, a launched browser also
-        gets `_ENFORCED_POLICY_LAUNCH_ARGS`, and `_launch_proxy` decides what it
+        gets `_enforced_policy_launch_args`, and `_launch_proxy` decides what it
         connects through.
         """
         if self._cdp_url is None and self._cdp_url_function is not None:
@@ -1918,7 +1913,7 @@ class PlaywrightBrowserSession:
                 headless=self._headless,
                 chromium_sandbox=self._chromium_sandbox,
                 timeout=self._launch_timeout_ms,
-                args=_ENFORCED_POLICY_LAUNCH_ARGS if self.policy.enforced() else (),
+                args=await _enforced_policy_launch_args() if self.policy.enforced() else (),
                 proxy=await self._launch_proxy(),
             )
         # Binary genuinely absent: raise a clear install hint, or fetch it when
@@ -1983,7 +1978,7 @@ class PlaywrightBrowserSession:
                 headless=self._headless,
                 chromium_sandbox=self._chromium_sandbox,
                 timeout=self._launch_timeout_ms,
-                args=_ENFORCED_POLICY_LAUNCH_ARGS if self.policy.enforced() else (),
+                args=await _enforced_policy_launch_args() if self.policy.enforced() else (),
                 proxy=await self._launch_proxy(),
             )
         self.launch_error = f'{_CHROMIUM_MISSING_MESSAGE}\nAuto-install failed:\n{install_output[-300:]}'

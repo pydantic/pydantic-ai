@@ -137,10 +137,10 @@ async def _browser(
 ) -> AsyncGenerator[PlaywrightBrowserToolset[None]]:
     # `.test` names need a resolver rule inside Chromium, and the session takes no launch arguments,
     # so the rule joins the switches it launches with.
-    launch_args = toolset_module._ENFORCED_POLICY_LAUNCH_ARGS  # pyright: ignore[reportPrivateUsage]
+    launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(
         toolset_module,
-        '_ENFORCED_POLICY_LAUNCH_ARGS',
+        '_ENFORCED_POLICY_ARGS',
         (*launch_args, '--host-resolver-rules=MAP *.test 127.0.0.1'),
     )
     # Under the default policy Chromium sends `.test` names to the launch proxy, which skips that rule and dials what
