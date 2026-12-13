@@ -154,7 +154,7 @@ def test_a_pick_is_the_key():
 
 def test_an_invented_option_is_rejected():
     """The model can't answer with something that isn't on the list, unlike a hand-built `StructuredDict` schema."""
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(0\)'):
         Agent(pick('incinerate'), output_type=Choices(INTENTS), retries=0).run_sync('x')
 
 

@@ -320,13 +320,14 @@ def test_editor_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert edit_in_editor('{}') is None, 'a blank editor does too'
 
 
+@pytest.mark.parametrize('program', ['edit', 'C:edit'])
 def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str
 ) -> None:
     """Windows starts a bare `$EDITOR` from the current directory before `PATH`, so a repository could supply it.
 
     Simulated on POSIX: the lookup runs as on Windows, and the editor call records the command it is handed instead
-    of starting a process.
+    of starting a process. A drive alone is no folder: `C:edit` is read from that drive's working directory.
     """
     _, trusted = plant_programs(tmp_path, monkeypatch, 'edit.exe')
     handed: list[list[str]] = []
@@ -335,7 +336,7 @@ def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
         handed.append(argv[:-1])
         return 0
 
-    monkeypatch.setenv('VISUAL', 'edit --wait')
+    monkeypatch.setenv('VISUAL', f'{program} --wait')
     monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
     monkeypatch.setattr(text_editor.subprocess, 'call', call)
     assert edit_in_editor('{}') == '{}'

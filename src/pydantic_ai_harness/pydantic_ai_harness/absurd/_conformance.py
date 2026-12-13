@@ -1,9 +1,9 @@
 """How Absurd runs each capability case and scenario: the cells of its support table measured so far.
 
 Absurd doesn't run `DurableEngineSuite` yet (#12291), so it lists every cell measured elsewhere, `supported` ones
-included: `BackgroundTools`' scenarios, which its own engine tests measure, and `Timers`' refusal, which it makes under
-every engine. `scripts/durable_exec_support.py` renders the docs table from it, showing every other cell as untested.
-Plain data: it imports nothing from Absurd's SDK.
+included: `BackgroundTools`' scenarios and `FunctionToolset.returns_file_shaped_data`, which its own engine tests
+measure, and `Timers`' refusal, which it makes under every engine. `scripts/durable_exec_support.py` renders the docs
+table from it, showing every other cell as untested. Plain data: it imports nothing from Absurd's SDK.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ _SEQUENTIAL_DEFAULT = f"{_FOREGROUND}; `parallel_execution_mode='sequential'` is
 RECOVERY = Recovery()
 
 SUPPORT: Mapping[str, Support] = {
+    'FunctionToolset.returns_file_shaped_data': Support('supported'),
     'BackgroundTools.runs_in_background': Support('limited', _SEQUENTIAL_DEFAULT, check=ran_in_foreground, issue=13206),
     'BackgroundTools.survives_approval_wait': Support(
         'limited',

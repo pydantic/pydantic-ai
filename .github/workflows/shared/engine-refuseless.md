@@ -176,8 +176,7 @@ safe-outputs:
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           OPENCODE_API_KEY_2: ${{ secrets.OPENCODE_API_KEY_2 }}
-          # Serve detection on the Coding Plan when the chain falls back to it.
-          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+          REFUSELESS_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
           MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
           MISTRAL_API_KEY_2: ${{ secrets.MISTRAL_API_KEY_2 }}
           PR_REVIEW_MODEL_CHAIN: ${{ vars.PR_REVIEW_MODEL_CHAIN }}

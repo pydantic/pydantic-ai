@@ -2246,6 +2246,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         _request_initial_compaction(state, compact)
 
         run_clock, deadline = await _run_clock_and_deadline(bootstrap_capability, resolved_run_id, timeout)
+        warn_near_request_limit = usage_limits is None
         usage_limits = usage_limits or _usage.UsageLimits()
 
         # `model_id` is the string the run's model was selected from, if any — carried through to
@@ -2560,6 +2561,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             enter_model=model_resources.enter_selected_model,
             get_model_settings=model_settings_resolver.resolve,
             usage_limits=usage_limits,
+            warn_near_request_limit=warn_near_request_limit,
             max_output_retries=effective_output_toolset_max_retries,
             end_strategy=self.end_strategy,
             output_schema=output_schema,
@@ -4144,6 +4146,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         skipping it uses a capability that overrides `for_agent` (e.g. the durability capabilities)
         unbound, a silent divergence. KEEP the two call sites in sync.
         """
+        # Combined before they bind, as the agent's own are at construction, so `for_run` resolves one of each `id`.
+        extra_capabilities = _combine_layer_duplicates(extra_capabilities)
         root = self._effective_root_capability()
         _reject_second_of_a_kind([root, *extra_capabilities])
         _reject_under_a_new_engine([root, *extra_capabilities], unbound=extra_capabilities)
@@ -6063,6 +6067,21 @@ def _run_instrumentation_settings(
             if isinstance(inner := _innermost_capability(leaf), InstrumentationCap):
                 instrumentations.append(inner)
     return instrumentations[-1].settings if instrumentations else default
+
+
+def _combine_layer_duplicates(
+    layer: list[AbstractCapability[AgentDepsT]],
+) -> list[AbstractCapability[AgentDepsT]]:
+    """`layer` with the capabilities that share an `id` combined into one, so `for_run` resolves that one.
+
+    `for_run` resolves each of a layer's capabilities on its own, so two that share an `id` would each build what they
+    contribute to the run, such as the capability `Skills` builds for each skill, before `combine` could make them one.
+    The agent's own capabilities were combined when it was constructed.
+    """
+    ids = [leaf.id for capability in layer for leaf in leaf_capabilities(capability) if leaf.id is not None]
+    if len(ids) == len(set(ids)):
+        return layer
+    return [_combine_duplicate_capabilities(CombinedCapability(list(layer)), [layer])]
 
 
 def _compose_run_capabilities(

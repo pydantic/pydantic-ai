@@ -253,17 +253,22 @@ def _decode_result(data: Mapping[str, Any]) -> Any:
     return data.get('text/plain')
 
 
-def _kernel_manager(kernel_name: str, context: zmq.asyncio.Context) -> _KernelManager:
-    """A manager for a new kernel, talking to it over Unix sockets in the temp directory where the platform has them.
+def _kernel_manager(kernel_name: str, context: zmq.asyncio.Context, directory: str | None) -> _KernelManager:
+    """A manager for a new kernel with its Unix sockets and connection file in `directory`, where the platform has them.
 
     A TCP kernel listens on local ports that other users of the machine can reach, and ipykernel
     warns about it on every start. Windows has no IPC transport, so it keeps Jupyter's TCP default.
     The caller owns `context`: not every supported jupyter-client closes one it creates itself.
     """
-    if sys.platform == 'win32':  # pragma: no cover
+    if directory is None:  # pragma: no cover
         return AsyncKernelManager(kernel_name=kernel_name, context=context)
-    ip = os.path.join(tempfile.gettempdir(), f'pydantic-ai-kernel-{secrets.token_hex(6)}')
-    return AsyncKernelManager(kernel_name=kernel_name, transport='ipc', ip=ip, context=context)
+    return AsyncKernelManager(
+        kernel_name=kernel_name,
+        transport='ipc',
+        ip=os.path.join(directory, 'kernel'),
+        connection_file=os.path.join(directory, 'kernel.json'),
+        context=context,
+    )
 
 
 @dataclass
@@ -315,6 +320,7 @@ class IPythonKernel:
     _manager: _KernelManager | None = field(default=None, init=False, repr=False)
     _client: AsyncKernelClient | None = field(default=None, init=False, repr=False)
     _context: zmq.asyncio.Context | None = field(default=None, init=False, repr=False)
+    _ipc_dir: tempfile.TemporaryDirectory[str] | None = field(default=None, init=False, repr=False)
     _token: str = field(default='', init=False, repr=False)
 
     async def __aenter__(self) -> Self:
@@ -412,23 +418,25 @@ class IPythonKernel:
         return cwd, os.path.realpath(tempfile.mkdtemp(prefix='pydantic-ai-kernel-launch-'))
 
     async def _start(self, launch_dir: str, cwd: str) -> None:
-        context = zmq.asyncio.Context()
-        manager = _kernel_manager(self.kernel_name, context)
         try:
+            context = self._context = zmq.asyncio.Context()
+            directory = None
+            if sys.platform != 'win32':  # pragma: no branch
+                # Restrict access to all sockets independently of the process umask.
+                self._ipc_dir = await anyio.to_thread.run_sync(
+                    lambda: tempfile.TemporaryDirectory(prefix='pydantic-ai-kernel-')
+                )
+                directory = self._ipc_dir.name
+            manager = _kernel_manager(self.kernel_name, context, directory)
             if self.env is not None:
                 await manager.start_kernel(cwd=launch_dir, env=dict(self.env))
             else:
                 await manager.start_kernel(cwd=launch_dir)
-        except BaseException:
-            context.destroy(linger=0)
-            raise
-        # Given the same context, as a client left to create its own keeps it open after `stop_channels()`
-        # on jupyter-client before 8.7, until the garbage collector finds it.
-        client = manager.client(context=context)
-        client.start_channels()
-        self._manager, self._client, self._context = manager, client, context
-        self._token = f'\x00pydantic-ai-tool-call:{secrets.token_hex(16)}\x00'
-        try:
+            self._manager = manager
+            # Share the context: before jupyter-client 8.7 the client leaves its own open.
+            client = self._client = manager.client(context=context)
+            client.start_channels()
+            self._token = f'\x00pydantic-ai-tool-call:{secrets.token_hex(16)}\x00'
             await client.wait_for_ready(timeout=self.startup_timeout)
             bootstrap = await self._run_cell(
                 _BOOTSTRAP.format(token=self._token, mime=_RESULT_MIME, launch_dir=launch_dir, cwd=cwd), silent=True
@@ -445,6 +453,7 @@ class IPythonKernel:
 
     async def _stop(self) -> None:
         manager, client, context = self._manager, self._client, self._context
+        ipc_dir, self._ipc_dir = self._ipc_dir, None
         self._manager = self._client = self._context = None
         try:
             if client is not None:
@@ -456,6 +465,9 @@ class IPythonKernel:
             # collector would find it unclosed later, in unrelated code.
             if context is not None:
                 context.destroy(linger=0)
+            if ipc_dir is not None:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(ipc_dir.cleanup)
 
     async def _execute(
         self,
