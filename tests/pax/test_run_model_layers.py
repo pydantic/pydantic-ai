@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from io import StringIO
 from pathlib import Path
+from typing import cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -32,7 +33,7 @@ from pydantic_ai_pax.config import Settings, resolve_settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
-from pydantic_ai_pax.runtime.session import Session, StockAgent
+from pydantic_ai_pax.runtime.session import _BODY_PATHS, Session, StockAgent, _beneath  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests.pax.menu_script import make_context
 
@@ -673,9 +674,7 @@ async def test_supplied_agent_settings_win_without_family_defaults(tmp_path: Pat
     )
     await session.prompt('hello')
     await session.close_models()
-    expected = ModelSettings(
-        temperature=0.1, top_p=0.2, max_tokens=7, extra_body={'route': 'a', 'reasoning': 'flat'}, thinking=False
-    )
+    expected = ModelSettings(temperature=0.1, top_p=0.2, max_tokens=7, extra_body={'route': 'a'}, thinking=False)
     assert recorder.calls == [('openai:gpt-6', expected)]
 
 
@@ -737,3 +736,30 @@ async def test_supplied_agent_thinking_summary_covers_reasoning_summary(tmp_path
         & settings.keys()
     )
     assert settings.get('openai_reasoning_context') == 'all_turns'
+
+
+_NOT_IN_BODY = {
+    'cache',
+    'citations',
+    'extra_body',
+    'extra_headers',
+    'first_event_timeout',
+    'framing_announcement',
+    'max_retries',
+    'request_timeout',
+    'timeout',
+}
+"""Unified settings that are not sent as a request-body field of their own."""
+
+
+def test_body_paths_cover_every_unified_body_setting() -> None:
+    assert ModelSettings.__annotations__.keys() - _NOT_IN_BODY <= _BODY_PATHS.keys()
+
+
+@pytest.mark.parametrize(('key', 'path'), [(key, path) for key, paths in _BODY_PATHS.items() for path in paths])
+def test_saved_body_field_yields_to_the_setting_sent_as_it(key: str, path: str) -> None:
+    """A saved body field an agent's setting is sent as is dropped, nested or not; the rest of the body stays."""
+    head, _, rest = path.partition('.')
+    saved: dict[str, object] = {head: {rest: 1, 'other': 2} if rest else 1, 'route': 'a'}
+    kept = _beneath(cast(ModelSettings, {'extra_body': saved}), cast(ModelSettings, {key: 1}))
+    assert kept.get('extra_body') == ({head: {'other': 2}, 'route': 'a'} if rest else {'route': 'a'})

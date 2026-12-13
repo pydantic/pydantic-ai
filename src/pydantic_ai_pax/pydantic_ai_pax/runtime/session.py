@@ -248,7 +248,8 @@ _ANTHROPIC_CACHE = ('anthropic_cache', 'anthropic_cache_instructions', 'anthropi
 def _covered(own: ModelSettings) -> set[str]:
     """The provider-specific settings that would take precedence over a unified setting `own` sets.
 
-    As each model's `_settings_overriding_thinking` and provider cache settings name them.
+    As each model's `_settings_overriding_thinking` and provider cache settings name them, for only the
+    provider-specific settings Pax's defaults and saved settings produce: extend it when Pax saves another.
     """
     covered: set[str] = set()
     if 'thinking' in own:
@@ -270,7 +271,13 @@ _BODY_PATHS: dict[str, tuple[str, ...]] = {
     'max_tokens': ('max_output_tokens', 'max_completion_tokens', 'max_tokens'),
     'temperature': ('temperature',),
     'top_p': ('top_p',),
+    'top_k': ('top_k',),
     'seed': ('seed',),
+    'stop_sequences': ('stop', 'stop_sequences'),
+    'presence_penalty': ('presence_penalty',),
+    'frequency_penalty': ('frequency_penalty',),
+    'logit_bias': ('logit_bias',),
+    'tool_choice': ('tool_choice',),
     'parallel_tool_calls': ('parallel_tool_calls',),
     'service_tier': ('service_tier',),
     'openai_service_tier': ('service_tier',),
@@ -281,20 +288,29 @@ _BODY_PATHS: dict[str, tuple[str, ...]] = {
     'openai_reasoning_summary': ('reasoning.summary',),
     'openai_text_verbosity': ('text.verbosity', 'verbosity'),
     'openai_prompt_cache_key': ('prompt_cache_key',),
+    'openai_user': ('user',),
+    'openai_truncation': ('truncation',),
+    'anthropic_metadata': ('metadata',),
     'anthropic_thinking': ('thinking',),
     'anthropic_effort': ('output_config.effort',),
 }
-"""The request-body fields, dotted when nested, that each setting is sent as."""
+"""The request-body fields, dotted when nested, that each setting is sent as.
+
+Every unified setting sent in the body, and the provider-specific ones Pax users save or set most.
+"""
 
 
 def _without(body: dict[str, object], path: str) -> dict[str, object]:
-    """`body` without the field at the dotted `path`, and without an object that leaves empty."""
+    """`body` without the field at the dotted `path`, and without an object that leaves empty.
+
+    A scalar or null on the way is dropped too: the request body merges it over the whole object `path` is in.
+    """
     head, _, rest = path.partition('.')
-    inner = body.get(head)
+    if head not in body:
+        return body
+    inner = body[head]
     if rest and isinstance(inner, dict) and (pruned := _without(cast(dict[str, object], inner), rest)):
         return {**body, head: pruned}
-    if head not in body or (rest and not isinstance(inner, dict)):
-        return body
     return {key: value for key, value in body.items() if key != head}
 
 

@@ -3393,7 +3393,9 @@ capability selected instead gets only that model's family defaults. An agent you
 supply (`pax --agent`, `Agent.to_cli()`) keeps its own `model_settings`: the family
 defaults and saved values only fill what it leaves unset, including the provider-specific
 settings that would override its unified `thinking`, `cache` or `service_tier`, and
-the request-body fields of saved custom parameters its settings are sent as. Provider-specific
+the request-body fields of saved custom parameters its unified settings, and the
+provider-specific ones most often set, are sent as. `/model settings` and `/fast` then
+change only what the agent leaves unset. Provider-specific
 fields are consumed only by APIs that support them; this does not add Responses
 controls to Chat Completions or other protocols.
 
