@@ -1762,11 +1762,17 @@ def test_a_chat_model_that_carries_no_reasoning_adds_nothing(reasoning: str, mim
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 @pytest.mark.parametrize(
-    ('provider_name', 'noted'),
-    [pytest.param('openrouter', False, id='own'), pytest.param('other', True, id='other')],
+    ('provider_name', 'provider_details', 'noted'),
+    [
+        pytest.param('openrouter', {'type': 'reasoning.text', 'format': 'anthropic-claude-v1'}, False, id='own'),
+        pytest.param('openrouter', None, True, id='own-without-details'),
+        pytest.param('other', {'type': 'reasoning.text', 'format': 'anthropic-claude-v1'}, True, id='other'),
+    ],
 )
-def test_openrouter_notes_reasoning_only_when_it_cant_replay_it_natively(provider_name: str, noted: bool):
-    """OpenRouter's own reasoning goes back in `reasoning_details`; another provider's falls back to the send-back mode."""
+def test_openrouter_notes_reasoning_only_when_it_cant_replay_it_natively(
+    provider_name: str, provider_details: dict[str, Any] | None, noted: bool
+):
+    """OpenRouter's own reasoning detail goes back in `reasoning_details`; other shapes fall back to the send-back mode."""
     model = OpenRouterModel(
         'anthropic/claude-sonnet-4-5',
         provider=OpenRouterProvider(api_key='x'),
@@ -1774,12 +1780,15 @@ def test_openrouter_notes_reasoning_only_when_it_cant_replay_it_natively(provide
             openai_chat_send_back_thinking_parts='tags', mimics_assistant_message_formatting=True
         ),
     )
+    reasoning = ThinkingPart(
+        _QUOTED_LOOKALIKE,
+        provider_name=provider_name,
+        provider_details=provider_details,
+        signature='sig',
+    )
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Hi')]),
-        ModelResponse(
-            parts=[ThinkingPart(_QUOTED_LOOKALIKE, provider_name=provider_name), TextPart('ok')],
-            provider_name=provider_name,
-        ),
+        ModelResponse(parts=[reasoning, TextPart('ok')], provider_name=provider_name),
     ]
 
     texts = request_texts(model.prepare_messages(messages, ModelRequestParameters()))

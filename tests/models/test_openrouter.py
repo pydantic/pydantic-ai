@@ -55,6 +55,7 @@ from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.native_tools import AdvisorTool, WebSearchTool
 from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.profiles.openai import OpenAIModelProfile
 
 from .._inline_snapshot import snapshot
 from ..cassette_utils import single_request_body
@@ -67,6 +68,7 @@ with try_import() as imports_successful:
     from openai.types.chat.chat_completion import Choice
     from openai.types.chat.chat_completion_message import ChatCompletionMessage
 
+    from pydantic_ai.models._reasoning_details import into_reasoning_detail
     from pydantic_ai.models.anthropic import AnthropicModelSettings
     from pydantic_ai.models.fallback import FallbackModel
     from pydantic_ai.models.function import FunctionModel
@@ -372,6 +374,89 @@ async def test_openrouter_thinking_only_response_mapping() -> None:
             'summary': 'thinking summary text',
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ('part_id', 'content', 'provider_details'),
+    [
+        ('reasoning', 'Thinking', None),
+        ('rs_tmp_123', 'Thinking', {'raw_content': ['Raw reasoning']}),
+        (None, '', {'type': 'reasoning.encrypted'}),
+    ],
+    ids=['missing-details', 'responses-details', 'missing-signature'],
+)
+async def test_openrouter_reasoning_falls_back_to_chat_field(
+    part_id: str | None, content: str, provider_details: dict[str, Any] | None
+) -> None:
+    model = OpenRouterModel('openai/gpt-5-mini', provider=OpenRouterProvider(api_key='test-key'))
+    part = ThinkingPart(content=content, id=part_id, provider_name='openrouter', provider_details=provider_details)
+    assert into_reasoning_detail(part) is None
+
+    messages = [ModelResponse(parts=[part, TextPart('Answer')], provider_name='openrouter')]
+    mapped = await model._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+
+    assert len(mapped) == 1
+    assistant = dict(mapped[0])
+    assert assistant['role'] == 'assistant'
+    assert assistant['reasoning'] == content
+    assert 'reasoning_details' not in assistant
+
+
+async def test_openrouter_native_reasoning_details_mapping() -> None:
+    model = OpenRouterModel('openai/gpt-5-mini', provider=OpenRouterProvider(api_key='test-key'))
+    parts = [
+        ThinkingPart(
+            content='Thinking',
+            signature='text-signature',
+            provider_name='openrouter',
+            provider_details={'type': 'reasoning.text'},
+        ),
+        ThinkingPart(content='Summary', provider_name='openrouter', provider_details={'type': 'reasoning.summary'}),
+        ThinkingPart(
+            content='',
+            signature='encrypted-data',
+            provider_name='openrouter',
+            provider_details={'type': 'reasoning.encrypted'},
+        ),
+    ]
+    messages = [ModelResponse(parts=parts, provider_name='openrouter')]
+    mapped = await model._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+
+    assert len(mapped) == 1
+    assistant = dict(mapped[0])
+    assert assistant['role'] == 'assistant'
+    assert 'reasoning' not in assistant
+    common = {'id': None, 'format': None, 'index': None}
+    assert assistant['reasoning_details'] == [
+        {**common, 'type': 'reasoning.text', 'text': 'Thinking', 'signature': 'text-signature'},
+        {**common, 'type': 'reasoning.summary', 'summary': 'Summary'},
+        {**common, 'type': 'reasoning.encrypted', 'data': 'encrypted-data'},
+    ]
+
+
+@pytest.mark.parametrize(
+    ('provider_details', 'carries_thinking'),
+    [
+        ({'type': 'reasoning.text'}, False),
+        (None, True),
+        ({'raw_content': [{'type': 'reasoning_text', 'text': 'Thinking'}]}, True),
+        ({'type': 'reasoning.encrypted'}, True),
+    ],
+)
+def test_openrouter_carries_thinking_in_user_turn(
+    provider_details: dict[str, Any] | None, carries_thinking: bool
+) -> None:
+    model = OpenRouterModel(
+        'openai/gpt-5-mini',
+        provider=OpenRouterProvider(api_key='test-key'),
+        profile=OpenAIModelProfile(
+            openai_chat_send_back_thinking_parts='tags', mimics_assistant_message_formatting=True
+        ),
+    )
+    part = ThinkingPart(content='Thinking', provider_name='openrouter', provider_details=provider_details)
+    message = ModelResponse(parts=[part], provider_name='openrouter')
+    actual = model._carries_thinking_in_user_turn(message, part)  # pyright: ignore[reportPrivateUsage]
+    assert actual is carries_thinking
 
 
 async def test_openrouter_video_url_mapping() -> None:
