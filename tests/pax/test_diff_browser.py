@@ -1084,6 +1084,7 @@ def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(
         mark_reviewed=lambda: many_bundle,
         output=StringIO(),
     )
+    assert isinstance(default_browser.run_once(), CloseReview)
     assert default_browser.handle_key('ctrl-e') is None
     assert 'Set $VISUAL or $EDITOR' in default_browser.notice
     monkeypatch.setenv('EDITOR', 'nvim')

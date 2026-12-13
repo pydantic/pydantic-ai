@@ -144,7 +144,8 @@ never for a background `/fork`, and a name from background naming waits until no
 command is running.
 
 `on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id`,
-`reason`, and `workspace` (the deleted conversation's `Path` when known, else `None`): `'deleted'`
+`reason`, and `workspace`. The workspace is the deleted conversation's `Path` for `'deleted'`,
+the claiming session's for `'reused'`, or `None` if unknown. Pax sends `'deleted'`
 after a saved conversation is deleted in `/resume` (once the browser closes) or through
 `host.sessions.delete`, and `'reused'` when `--session-id`, `Session.clear(id)`, or a fork with an
 explicit ID claims an unused ID (after startup plugins load when `--session-id` ran before them),

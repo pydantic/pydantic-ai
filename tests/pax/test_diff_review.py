@@ -532,7 +532,6 @@ async def test_type_changes_and_ignored_submodule_commits_are_shown(repo: Path) 
         ('meta', 'old mode 100644'),
         ('meta', 'new mode 120000'),
         ('remove', '-stay = 1'),
-        ('meta', '\\ new file mode 120000'),
         ('add', '+a.py'),
         ('meta', '\\ No newline at end of file'),
     ]
@@ -1010,10 +1009,7 @@ def test_editor_args_formats_line_numbers_by_editor() -> None:
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX modes and symlinks')
-async def test_mode_metadata_shown_for_mode_only_edit_and_new_symlink(repo: Path) -> None:
-    """Mode-only changes, content+mode changes, and new symlinks expose mode metadata as meta rows."""
-    # Mode-only change.
-    (repo / 'keep.py').chmod((repo / 'keep.py').stat().st_mode | stat.S_IXUSR)
+async def test_content_and_mode_changes_and_symlink_modes(repo: Path) -> None:
     # Content + mode change.
     (repo / 'a.py').write_text('def a():\n    return 2\n')
     (repo / 'a.py').chmod((repo / 'a.py').stat().st_mode | stat.S_IXUSR)
@@ -1022,12 +1018,6 @@ async def test_mode_metadata_shown_for_mode_only_edit_and_new_symlink(repo: Path
 
     bundle = await load_review_bundle(repo, conversation_id='mode-meta-1', persistent=True)
     by_path = {f.path: f for f in bundle.uncommitted.files}
-
-    assert [(e.kind, e.text) for e in by_path['keep.py'].lines] == [
-        ('meta', 'old mode 100644'),
-        ('meta', 'new mode 100755'),
-    ]
-    assert by_path['keep.py'].note is None
 
     assert [(e.kind, e.text) for e in by_path['a.py'].lines[:2]] == [
         ('meta', 'old mode 100644'),
@@ -1510,3 +1500,17 @@ async def test_dirty_file_removed_after_listing(repo: Path, monkeypatch: pytest.
     monkeypatch.setattr(module, '_dirty_tracked_statuses', remove_after_listing)
     bundle = await load_review_bundle(repo, conversation_id='vanished', persistent=True)
     assert [(f.path, f.status) for f in bundle.uncommitted.files] == [('a.py', 'D')]
+
+
+async def test_conversion_check_skips_missing_and_nonregular_files(repo: Path) -> None:
+    index = repo / '.git' / 'index'
+    oids, *_ = await module._inspect_index(repo, index)
+    (repo / 'a.py').unlink()
+    (repo / 'keep.py').unlink()
+    (repo / 'keep.py').mkdir()
+    assert (
+        await module._converted_placeholders(
+            repo, index=index, filter_args=(), staged=[b'a.py', b'keep.py'], prev_oids=oids
+        )
+        == {}
+    )

@@ -1225,6 +1225,9 @@ def _build_reviewed_file(entry: GitDiffFile) -> ReviewedFile:
         )
     clipped, char_truncated = git_diff.clip_diff_chars(entry.diff, max_chars=git_diff.MAX_DIFF_CHARS)
     entries, line_truncated = parse_unified_diff(clipped, max_lines=max(1, MAX_DIFF_LINES - len(mode_rows)))
+    # Git splits a type change into two patches. The mode header already describes the new type.
+    if mode_rows:
+        entries = tuple(e for e in entries if e.raw != f'\\ new file mode {entry.new_mode}')
     return ReviewedFile(
         path=entry.path,
         status=entry.status,
