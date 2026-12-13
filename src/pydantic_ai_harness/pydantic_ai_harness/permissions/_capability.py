@@ -81,7 +81,7 @@ class _Asked(BaseModel):
     subject: str
     reason: str
     person_only: bool = False
-    matched: tuple[ProtectedMatch, ...] = ()
+    protected_matches: tuple[ProtectedMatch, ...] = ()
 
 
 class _Decision(NamedTuple):
@@ -441,7 +441,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if subject is None or (matched := await self._protects(ctx, subject, posix=posix)) is None:
             return None
         action, text = subject
-        return _Asked(action=action, subject=text, reason=_PROTECTED_REASONS[action], person_only=True, matched=matched)
+        return _Asked(
+            action=action, subject=text, reason=_PROTECTED_REASONS[action], person_only=True, protected_matches=matched
+        )
 
     async def _protects(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str], *, posix: bool
@@ -476,7 +478,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
                     locations, self.protected_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
                 )
             )
-            if found and names_variable(text, posix=posix):
+            # This process's `os.path.expandvars` reads `%X%` on a Windows host, whatever the workspace.
+            if found and names_variable(text, posix=False):
                 return ()
         return () if found is None else tuple(found) or None
 
@@ -638,7 +641,7 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
                 subject=asked.subject,
                 reason=asked.reason,
                 person_only=asked.person_only,
-                protected_matches=asked.matched,
+                protected_matches=asked.protected_matches,
             )
         )
     return found

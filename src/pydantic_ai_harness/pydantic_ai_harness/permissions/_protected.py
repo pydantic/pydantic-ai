@@ -112,7 +112,11 @@ class ProtectedMatch(NamedTuple):
     """The glob, as given in `protected_paths`."""
 
     location: str
-    """The path it matched, resolved against the working directory; for a command, a pattern the shell may expand."""
+    """The path it matched, resolved against the working directory.
+
+    For a command, it may be a pattern the shell expands, the folder holding a protected path, as `.git` for
+    `.git/hooks`, or where a file the command copies would land in the working directory or home folder.
+    """
 
 
 class _Char(NamedTuple):
@@ -227,12 +231,12 @@ def _absolute(glob: str, *, posix: bool) -> bool:
 
 
 def _home(*, posix: bool) -> str:
-    """The user's home folder, as `~` expands, compared as `matches` compares locations."""
+    """The user's home folder, as `~` expands, compared as `matched_globs` compares locations."""
     return _folded(os.path.expanduser('~'), posix=posix)
 
 
 def _folded(location: str, *, posix: bool) -> str:
-    """`location` as `matches` compares locations."""
+    """`location` as `matched_globs` compares locations."""
     return (location if posix else _windows_path(location)).lower()
 
 
@@ -588,7 +592,7 @@ def _names_a_dot(location: str, *, posix: bool) -> bool:
         return True
     parts = _shell_pattern(location, posix=posix)
     if parts is None:
-        # A pattern that can't be read: `matches` counts it as protected.
+        # A pattern that can't be read: `matched_globs` counts it as protected.
         return False
     names: list[list[_Char]] = [[]]
     for part in parts:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import importlib.util
+import ntpath
 import re
 from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
@@ -1082,6 +1083,8 @@ class TestProtectedPaths:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv('PAX_TEST_SECRET', 'secret')
+        # As on a Windows host, which expands `%X%` for a POSIX workspace too.
+        monkeypatch.setattr('os.path.expandvars', ntpath.expandvars)
         (tmp_path / '.pax').mkdir()
         (tmp_path / 'link').symlink_to('.pax')
         person = await _protected_run(
@@ -1091,6 +1094,8 @@ class TestProtectedPaths:
             ('run_command', {'command': 'settings set model x'}),
             ('run_command', {'command': 'touch .*'}),
             ('run_command', {'command': 'touch .pax/$PAX_TEST_SECRET'}),
+            ('run_command', {'command': 'touch .pax/%PAX_TEST_SECRET%'}),
+            ('run_command', {'command': 'cp hook .git/'}),
             protected_paths=('.pax/', '.git/hooks', '*/hooks'),
             protected_commands=['settings set'],
         )
@@ -1105,6 +1110,8 @@ class TestProtectedPaths:
             (),
             (),
             (),
+            (),
+            (ProtectedMatch('.git/hooks', str(tmp_path / '.git')),),
         ]
 
     def test_from_spec_takes_the_protected_fields(self) -> None:
