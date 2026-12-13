@@ -154,6 +154,16 @@ together when it changed. Pinned in the `[playwright]` extra as
   Re-check: run `test_page_content_loads_no_refused_url` and
   `test_another_contexts_document_is_passed_on_unchanged` in
   `tests/harness/playwright/test_playwright_chromium.py`.
+- Playwright's Chromium switches sit in its driver bundle
+  `driver/package/lib/coreBundle.js` as `disabledFeatures = [` with one quoted name
+  per line (comments between) up to `].filter(`, it appends a launch's own `args`
+  after its `--disable-features`, and Chromium keeps only the last
+  `--disable-features`. `Reporting` and `NetworkErrorLogging` are the feature names
+  that turn off Reporting API and NEL uploads. Verified 2026-12-12 against 1.61.0
+  through 1.66.0 and Chromium 159. Source:
+  <https://source.chromium.org/chromium/chromium/src/+/main:services/network/public/cpp/features.cc>.
+  Re-check: run `test_the_installed_bundle_lists_playwrights_features` and the
+  real-Chromium suite, or grep the bundle for `disabledFeatures = [`.
 """
 
 from __future__ import annotations
@@ -433,25 +443,38 @@ _PLAYWRIGHT_BUNDLE = anyio.Path(playwright.__file__).parent / 'driver' / 'packag
 _PLAYWRIGHT_FEATURE = re.compile(r'"(\w+)",?')
 
 
+_FEATURE_SWITCHES: dict[anyio.Path, tuple[str, ...]] = {}
+"""The `--disable-features` switch read from each driver bundle, which cannot change within a process."""
+
+
 async def _enforced_policy_launch_args() -> tuple[str, ...]:
     """Chromium switches a browser the session launches gets under an enforced policy.
 
     Chromium keeps only the last `--disable-features`, so the one added here repeats the list in Playwright's
     driver bundle before turning off the Reporting API and Network Error Logging, whose reports skip the route
     guard. A bundle whose list isn't exactly one quoted name per line leaves Playwright's switch, and those
-    reports, in place.
+    reports, in place, with a warning.
     """
-    try:
-        source = await _PLAYWRIGHT_BUNDLE.read_text('utf-8')
-    except OSError:
-        return _ENFORCED_POLICY_ARGS
-    listed, _, rest = source.partition('disabledFeatures = [')[2].partition(']')
-    lines = [line for raw in listed.splitlines() if (line := raw.strip()) and not line.startswith('//')]
-    matches = [_PLAYWRIGHT_FEATURE.fullmatch(line) for line in lines]
-    if not rest.startswith('.filter(') or not matches or not all(matches):
-        return _ENFORCED_POLICY_ARGS
-    features = ','.join(match.group(1) for match in matches if match)
-    return (*_ENFORCED_POLICY_ARGS, f'--disable-features={features},Reporting,NetworkErrorLogging')
+    if (switches := _FEATURE_SWITCHES.get(_PLAYWRIGHT_BUNDLE)) is None:
+        try:
+            source = await _PLAYWRIGHT_BUNDLE.read_text('utf-8')
+        except OSError:
+            source = ''
+        listed, _, rest = source.partition('disabledFeatures = [')[2].partition(']')
+        lines = [line for raw in listed.splitlines() if (line := raw.strip()) and not line.startswith('//')]
+        matches = [_PLAYWRIGHT_FEATURE.fullmatch(line) for line in lines]
+        if rest.startswith('.filter(') and matches and all(matches):
+            features = ','.join(match.group(1) for match in matches if match)
+            switches = (f'--disable-features={features},Reporting,NetworkErrorLogging',)
+        else:
+            warnings.warn(
+                f"Playwright's disabled features could not be read from {_PLAYWRIGHT_BUNDLE}, so the browser keeps "
+                'the Reporting API and Network Error Logging, whose reports skip the egress policy.',
+                stacklevel=2,
+            )
+            switches = ()
+        _FEATURE_SWITCHES[_PLAYWRIGHT_BUNDLE] = switches
+    return (*_ENFORCED_POLICY_ARGS, *switches)
 
 
 _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'

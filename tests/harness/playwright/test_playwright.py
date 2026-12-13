@@ -4992,8 +4992,11 @@ class TestEnforcedPolicyPageApis:
         _use_bundle(monkeypatch, tmp_path, bundle)
         cm = _install_fake_driver(monkeypatch, _FakePage())
         agent = Agent(TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser()])
-        await agent.run('screenshot the page')
-        assert cm.driver.chromium.launch_args == [[_BLINK_SWITCH]]
+        with pytest.warns(UserWarning, match="Playwright's disabled features could not be read") as record:
+            await agent.run('screenshot the page')
+            await agent.run('screenshot the page')
+        assert len(record) == 1
+        assert cm.driver.chromium.launch_args == [[_BLINK_SWITCH], [_BLINK_SWITCH]]
 
     async def test_a_browser_installed_on_demand_gets_the_launch_switches(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
