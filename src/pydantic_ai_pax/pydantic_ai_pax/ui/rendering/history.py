@@ -19,8 +19,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai_pax.cli.shell_passthrough import ShellOutputPart
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt

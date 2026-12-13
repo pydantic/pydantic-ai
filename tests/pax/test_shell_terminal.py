@@ -15,8 +15,9 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai.messages import ModelRequestPart, ToolResultSource, UserPromptPart
-from pydantic_ai_pax.cli.shell_passthrough import ShellOutputPart, run_shell_command
+from pydantic_ai_pax.cli.shell_passthrough import run_shell_command
 from pydantic_ai_pax.cli.shell_terminal import PtyRun, Terminal, TerminalText, attached_terminal, ctrl_c_as_key
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from tests._timeouts import READINESS_WAIT_TIMEOUT

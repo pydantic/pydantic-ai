@@ -110,7 +110,6 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 from pydantic_ai_pax.builtin_plugins.web.server import WebServer
 from pydantic_ai_pax.builtin_plugins.web.service import Observer
 from pydantic_ai_pax.cli import cli, web as web_module
-from pydantic_ai_pax.cli.shell_passthrough import ShellOutputPart
 from pydantic_ai_pax.cli.web import run_web
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -121,6 +120,7 @@ from pydantic_ai_pax.runtime.monty_cells import MontyCell
 from pydantic_ai_pax.runtime.permissions import call_approval_question
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
@@ -338,7 +338,7 @@ def test_history_items() -> None:
 
 
 def test_shell_output_is_a_history_item() -> None:
-    content = 'Exit code 1\n\nstdout:\nchanged\n\nstderr:\n'
+    content = 'Exit code 1\n\nstdout:\nchanged\n\nstderr:\n' + 'x' * RESULT_CHARS
     items = history_items(
         [
             ModelRequest(
@@ -356,7 +356,7 @@ def test_shell_output_is_a_history_item() -> None:
     )
     assert [(item.kind, item.name, item.text) for item in items] == [
         ('user', '', 'The user ran a local shell command (not an agent tool call):\n$ git status'),
-        ('tool', 'shell', content),
+        ('tool', 'shell', content[:RESULT_CHARS] + f'\n… {len(content) - RESULT_CHARS} more characters'),
     ]
     assert json.loads(items[1].args) == {'command': 'git status'}
     assert items[1].exit_code == 1

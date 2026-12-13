@@ -102,7 +102,6 @@ from pydantic_ai_pax.builtin_plugins.sandbox.seed import (
     snapshot,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.trust_store import SandboxTrustStore
-from pydantic_ai_pax.cli.shell_passthrough import ShellOutputPart
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings
 from pydantic_ai_pax.config.api_keys import load_keys, save_key
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -122,6 +121,7 @@ from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type

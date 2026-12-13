@@ -1209,7 +1209,7 @@ Resuming the conversation already held only shows its history again. An in-memor
 A captured `!command` runs locally or in the conversation's `/workspace` sandbox. It appends a
 `ModelRequest` with two parts: a `UserPromptPart` with the header and `$ command`, and a
 `ShellOutputPart` (`pax.shell_output`) with the completion status, stdout and stderr. Match
-`ShellOutputPart` to read the output from `host.conversation`. Its `command` and `exit_code`
+`ShellOutputPart` from `pydantic_ai_pax.runtime.shell_parts` to read the output from `host.conversation`. Its `command` and `exit_code`
 fields identify the run, and its source is `ToolResultSource(tool_name='user_shell')`.
 On the next prompt the model receives the output as framed, untrusted data, not user text.
 

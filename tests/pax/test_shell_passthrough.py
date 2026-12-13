@@ -32,7 +32,6 @@ from pydantic_ai.workspaces import CommandResult, LocalWorkspaceBackend, Workspa
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.cli.shell_passthrough import (
-    ShellOutputPart,
     _ctrl_c_ignored,  # pyright: ignore[reportPrivateUsage]
     _ShellOutput,  # pyright: ignore[reportPrivateUsage]
     run_in_terminal,
@@ -48,6 +47,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.processes import taskkill_path
 from pydantic_ai_pax.runtime.session import ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -401,23 +401,22 @@ async def test_shell_context_survives_exit_and_resume(tmp_path: Path, monkeypatc
         tmp_path, monkeypatch, ['explain', '/exit'], agent_turns=1, requests=requests, resume=summary.id
     )
     resumed = await conversations.get(conversation_id=summary.id)
+    headers = [
+        'The user ran a local shell command (not an agent tool call):\n$ printf once >> marker; printf output',
+        'The user ran a local shell command (not an agent tool call):\n$ printf error >&2; exit 2',
+    ]
     assert [
         part.content
         for message in resumed.messages
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, UserPromptPart)
-    ] == [
-        part.content
-        for message in saved.messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, UserPromptPart)
-    ] + ['explain']
+    ] == [*headers, 'explain']
     assert [(part.content, part.source) for part in _shell_outputs(resumed.messages)] == [
         (part.content, part.source) for part in outputs
     ]
     sent = _sent_prompts(requests[0])
+    assert all(prompt in sent for prompt in [*headers, 'explain'])
     assert all(f'<shell_output>\n{part.content}\n</shell_output>' in sent for part in outputs)
     assert (tmp_path / 'marker').read_text() == 'once'
 

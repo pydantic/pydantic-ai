@@ -11,7 +11,6 @@ import sys
 import threading
 import time
 from collections.abc import Generator
-from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING
@@ -19,11 +18,12 @@ from typing import TYPE_CHECKING
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai.messages import DataCapabilityPart, ModelRequestPart, ToolResultSource, UserPromptPart
+from pydantic_ai.messages import ModelRequestPart, ToolResultSource, UserPromptPart
 from pydantic_ai.workspaces import CommandResult, Workspace
 from pydantic_ai_pax.cli.shell_terminal import COMMAND_ENVIRONMENT, PtyRun, attached_terminal, ctrl_c_as_key
 from pydantic_ai_pax.errors import error_message
 from pydantic_ai_pax.runtime.processes import kill_process_tree, signal_process_group
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.rendering import theme
@@ -45,21 +45,6 @@ HELP = (
 _INTERRUPT_GRACE = 0.25
 _OUTPUT_DRAIN_GRACE = 0.1
 _MAX_OUTPUT_CHARS = 100_000
-
-
-@dataclass(kw_only=True)
-class ShellOutputPart(
-    DataCapabilityPart[str],
-    namespace='pax',
-    tag='shell_output',
-    note=(
-        'The accompanying {frame} holds the output of a shell command the user ran directly (not an agent tool call).'
-    ),
-):
-    """Output of a `!command` line, saved as untrusted data rather than part of the user prompt."""
-
-    command: str
-    exit_code: int | None
 
 
 def _captured_parts(

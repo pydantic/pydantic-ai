@@ -34,7 +34,6 @@ from pydantic_ai_pax import DEFAULT_PLUGINS, Session
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins import sandbox
 from pydantic_ai_pax.builtin_plugins.sandbox import BUBBLEWRAP_INSTRUCTIONS, SandboxPlugin, bubblewrap
-from pydantic_ai_pax.cli.shell_passthrough import ShellOutputPart
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings, features
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
@@ -51,6 +50,7 @@ from pydantic_ai_pax.runtime.session import (
     wrapped_shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.rendering.status import Status
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='bubblewrap and its launcher need a POSIX shell')
