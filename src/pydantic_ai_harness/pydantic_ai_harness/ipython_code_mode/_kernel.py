@@ -10,7 +10,7 @@ import secrets
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -63,19 +63,37 @@ _INTERRUPT_GRACE_SECONDS = 5.0
 _SHUTDOWN_WAIT_SECONDS = 5.0
 """How long `shutdown()` waits for a running cell, before interrupting it and again before killing its kernel."""
 
-_SAFE_PATH_FLAG = re.compile(r'-[A-Za-z]*[IP][A-Za-z]*')
-"""A Python option, alone or combined, that keeps the working directory off `sys.path`: `-P` or `-I`."""
+
+_SHORT_OPTIONS = re.compile(r'-(?=[^-])(?P<flags>[^-WXcm]*)(?:(?P<valued>[WXcm])(?P<value>.*))?', re.DOTALL)
+"""A cluster of Python's short options, the last of which may take a value: attached, or the next argument."""
 
 
-def _interpreter_options(argv: list[str]) -> Iterator[str]:
-    """The interpreter's own options in a kernelspec's `argv`, before `-m`, `-c` or the script."""
+def _isolates_cwd(argv: list[str]) -> bool:
+    """Whether a kernelspec's interpreter options include `-I` or `-P`, which keep the working directory off `sys.path`."""
     args = iter(argv[1:])
-    for arg in args:  # pragma: no branch - a kernelspec runs a module or script after its options
-        if not arg.startswith('-') or arg in ('-m', '-c'):
-            return
-        yield arg
-        if arg in ('-W', '-X', '--check-hash-based-pycs'):
+    for arg in args:
+        option = _SHORT_OPTIONS.fullmatch(arg)
+        if option is None:
+            # A long option, or the module, script or `-`/`--` that ends the interpreter's options.
+            if not arg.startswith('--') or arg == '--':
+                return False
+            takes_next = arg == '--check-hash-based-pycs'
+        elif {'I', 'P'} & set(option['flags']) or option['valued'] in ('c', 'm'):
+            return bool({'I', 'P'} & set(option['flags']))
+        else:
+            takes_next = option['valued'] is not None and not option['value']
+        if takes_next:
             next(args, None)
+    return False
+
+
+def _safe_path_restore(spec: KernelSpec, safe_path: str | None) -> tuple[bool, bool]:
+    """Whether the bootstrap restores `PYTHONSAFEPATH`, and the working directory on `sys.path`, after launching with it.
+
+    Neither is restored where the caller or the kernelspec asked for safe-path mode itself.
+    """
+    restore_env = 'PYTHONSAFEPATH' not in spec.env
+    return restore_env, restore_env and not safe_path and not _isolates_cwd(spec.argv)
 
 
 _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
@@ -426,12 +444,7 @@ class IPythonKernel:
             env = dict(os.environ if self.env is None else self.env)
             safe_path = env.get('PYTHONSAFEPATH')
             env['PYTHONSAFEPATH'] = '1'
-            restore_env = 'PYTHONSAFEPATH' not in spec.env
-            add_cwd = (
-                restore_env
-                and not safe_path
-                and not any(_SAFE_PATH_FLAG.fullmatch(arg) for arg in _interpreter_options(spec.argv))
-            )
+            restore_env, add_cwd = _safe_path_restore(spec, safe_path)
             await manager.start_kernel(cwd=cwd, env=env)
         except BaseException:
             context.destroy(linger=0)
