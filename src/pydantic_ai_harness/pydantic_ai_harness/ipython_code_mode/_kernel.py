@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import re
@@ -403,9 +404,12 @@ class IPythonKernel:
 
     def _launch_dirs(self) -> tuple[str, str]:
         cwd = os.path.abspath(os.getcwd() if self.cwd is None else self.cwd)
+        # The errors starting a process in `cwd` would raise, here, as the kernel no longer starts there.
+        if not os.path.exists(cwd):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), cwd)
         if not os.path.isdir(cwd):
-            raise NotADirectoryError(cwd)
-        return cwd, tempfile.mkdtemp(prefix='pydantic-ai-kernel-launch-')
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), cwd)
+        return cwd, os.path.realpath(tempfile.mkdtemp(prefix='pydantic-ai-kernel-launch-'))
 
     async def _start(self, launch_dir: str, cwd: str) -> None:
         context = zmq.asyncio.Context()

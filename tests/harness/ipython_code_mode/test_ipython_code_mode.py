@@ -1114,8 +1114,11 @@ class TestIPythonCodeModeKernelLifecycle:
             ]
 
     async def test_a_working_directory_that_is_not_a_directory_fails_before_launch(self, tmp_path: Path) -> None:
-        with pytest.raises(NotADirectoryError, match='missing'):
+        (tmp_path / 'file').write_text('')
+        with pytest.raises(FileNotFoundError, match='missing'):
             await IPythonKernel(cwd=tmp_path / 'missing').start()
+        with pytest.raises(NotADirectoryError, match='file'):
+            await IPythonKernel(cwd=tmp_path / 'file').start()
 
     async def test_the_kernel_gets_only_the_environment_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
