@@ -411,6 +411,14 @@ async def test_shell_context_survives_exit_and_resume(tmp_path: Path, monkeypatc
     assert [(part.content, part.source) for part in _shell_outputs(resumed.messages)] == [
         (part.content, part.source) for part in outputs
     ]
+    sent = [
+        _prompt_text(part)
+        for message in requests[0].messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    assert all(f'<shell_output>\n{part.content}\n</shell_output>' in sent for part in outputs)
     assert (tmp_path / 'marker').read_text() == 'once'
 
 
