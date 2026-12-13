@@ -105,6 +105,16 @@ _BRACE_LIMIT = 64
 """How many words a word's brace expansion is followed to; a word expanding to more counts as protected."""
 
 
+class ProtectedMatch(NamedTuple):
+    """One of `Permissions.protected_paths` a held call matched, and the location it matched."""
+
+    glob: str
+    """The glob, as given in `protected_paths`."""
+
+    location: str
+    """The path it matched, resolved against the working directory; for a command, a pattern the shell may expand."""
+
+
 class _Char(NamedTuple):
     """One part of a pattern: a character, or a wildcard for any one or, with `star`, any number of them."""
 
@@ -117,7 +127,7 @@ class _Char(NamedTuple):
     """Whether this part may stand for a `.` that starts a name, which a shell's pattern matches only explicitly."""
 
 
-def matches_any(
+def protected_matches(
     locations: Sequence[str],
     globs: Sequence[str],
     *,
@@ -125,20 +135,26 @@ def matches_any(
     pattern: bool = False,
     home: bool = True,
     cwd: str | None = None,
-) -> bool:
-    """Whether `matches` holds for one of `locations`; with `pattern`, also past the limits on words with a wildcard.
+) -> list[ProtectedMatch] | None:
+    """Each of `globs` that one of `locations` matches by `matched_globs`; `None` when one can't be checked.
 
-    Those words cost a walk per glob, so their number and size are bounded: past `_PATTERN_LIMIT` or
-    `_PATTERN_SIZE_LIMIT` the command isn't checked, and counts as protected.
+    With `pattern`, words with a wildcard cost a walk per glob, so their number and size are bounded: past
+    `_PATTERN_LIMIT` or `_PATTERN_SIZE_LIMIT` the command isn't checked. One that isn't counts as protected.
     """
     if pattern:
         wildcards = [location for location in locations if any(char in location for char in '*?[(')]
         if len(wildcards) > _PATTERN_LIMIT or sum(map(len, wildcards)) > _PATTERN_SIZE_LIMIT:
-            return True
-    return any(matches(location, globs, posix=posix, pattern=pattern, home=home, cwd=cwd) for location in locations)
+            return None
+    found: dict[ProtectedMatch, None] = {}
+    for location in locations:
+        matched = matched_globs(location, globs, posix=posix, pattern=pattern, home=home, cwd=cwd)
+        if matched is None:
+            return None
+        found.update(dict.fromkeys(ProtectedMatch(glob, location) for glob in matched))
+    return list(found)
 
 
-def matches(
+def matched_globs(
     location: str,
     globs: Sequence[str],
     *,
@@ -146,8 +162,10 @@ def matches(
     pattern: bool = False,
     home: bool = True,
     cwd: str | None = None,
-) -> bool:
-    """Whether `location`, or a folder it is in, matches one of `globs`, or a relative glob matches its end.
+) -> list[str] | None:
+    """The `globs` that `location`, or a folder it is in, matches, or a relative one its end; `None` if unchecked.
+
+    A `location` too long, or as a pattern with too many wildcards, to check in reasonable time counts as protected.
 
     Paths are compared case-insensitively, as macOS and Windows file systems do by default, and on Windows with
     `/` for separators. This only adds asks: on a case-sensitive file system, `.PAX/x` asks like `.pax/x`.
@@ -158,34 +176,39 @@ def matches(
     home folder unless `home` is off, as inside a durable run, where this process's home may differ on replay.
     """
     if _too_long(location, pattern=pattern):
-        return True
+        return None
     location = (location if posix else _windows_path(location)).lower()
     shell = _shell_pattern(location, posix=posix) if pattern else []
     if shell is None or sum(part.char is None for part in shell) > _WILDCARD_LIMIT:
-        return True
+        return None
     wildcards = shell if any(part.char is None for part in shell) else []
-    # A trailing `/` names a folder, as in `.gitignore`; locations never end in one, so it is dropped.
-    folded = [(glob if posix else glob.replace('\\', '/')).lower().rstrip('/') or '/' for glob in globs]
-    # `*` crosses `/` in a glob, so `{glob}/*` covers everything in a matching folder, as `.gitignore` does.
-    # Only a relative glob also matches the end of a path.
-    forms = [_forms(glob, glob, f'{glob.rstrip("/")}/*', posix=posix) for glob in folded]
-    if pattern:
-        forms += _parent_forms(folded, posix=posix, home=home, cwd=cwd)
-    return any(_matches_glob(location, wildcards, form) for group in forms for form in group)
-
-
-def _parent_forms(folded: list[str], *, posix: bool, home: bool, cwd: str | None) -> list[tuple[str, ...]]:
-    """The folders holding `folded`, as a command naming one, as `cp x .git/` does, may put a file there.
-
-    Not `cwd`, nor with `home` the home folder, which so many commands name that asking about each would make `auto`
-    unusable; `_into` checks what lands there instead.
-    """
     skipped = [_folded(folder, posix=posix) for folder in (_home(posix=posix) if home else None, cwd) if folder]
     return [
-        _forms(parent, parent, posix=posix)
-        for glob in folded
-        if (parent := glob.rpartition('/')[0].rstrip('/')) and not any(fnmatchcase(s, parent) for s in skipped)
+        glob
+        for glob in globs
+        if any(
+            _matches_glob(location, wildcards, form)
+            for form in _glob_forms(glob, posix=posix, parents=pattern, skipped=skipped)
+        )
     ]
+
+
+def _glob_forms(glob: str, *, posix: bool, parents: bool, skipped: list[str]) -> tuple[str, ...]:
+    """The `fnmatch` patterns a location matches `glob` by; with `parents`, also the folder holding it.
+
+    `parents` is for a command's word, as `cp x .git/` may put a file in that folder, but not for `skipped`, the
+    working directory and home folder, which so many commands name that asking about each would make `auto`
+    unusable; `_into` checks what lands there instead.
+    """
+    # A trailing `/` names a folder, as in `.gitignore`; locations never end in one, so it is dropped.
+    folded = (glob if posix else glob.replace('\\', '/')).lower().rstrip('/') or '/'
+    # `*` crosses `/` in a glob, so `{glob}/*` covers everything in a matching folder, as `.gitignore` does.
+    # Only a relative glob also matches the end of a path.
+    forms = _forms(folded, folded, f'{folded.rstrip("/")}/*', posix=posix)
+    parent = folded.rpartition('/')[0].rstrip('/')
+    if parents and parent and not any(fnmatchcase(s, parent) for s in skipped):
+        forms += _forms(parent, parent, posix=posix)
+    return forms
 
 
 def _too_long(location: str, *, pattern: bool) -> bool:
@@ -426,8 +449,8 @@ async def command_locations(
     Windows backslashes are separators. `~` and environment variables are expanded as in this process, and on POSIX
     brace expansions, as `a{b,c}`, too. Every word counts, redirection targets, `--option=value` values and what
     follows each letter of a short option such as `-o.pax/x` included. The paths may be patterns the shell expands,
-    to match with `matches(..., pattern=True)`. A command made only of programs that read the files they name, such
-    as `cat` or `grep`, run by name rather than path and without redirection, names none.
+    to match with `matched_globs(..., pattern=True)`. A command made only of programs that read the files they name,
+    such as `cat` or `grep`, run by name rather than path and without redirection, names none.
 
     `None` when the paths can't be known, which counts as protected: with a word whose braces expand to more than
     `_BRACE_LIMIT` words, words that expand to more than `_EXPANSION_LIMIT` characters in all, a pattern that could

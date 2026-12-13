@@ -448,6 +448,7 @@ argument. `Bash(cmd)` without `:*` raises in `'allow'`, and Claude Code tool nam
 such as the agent's own settings: outside `'full'`, a file write to a matching path, a command naming one in a word
 (unless it only runs reading programs such as `cat`), or a matching command always asks, whatever the rules allow,
 and the request is `person_only`: `ApprovalReviewer` never reviews it and `remember=True` doesn't cover later calls.
+`PermissionRequest.protected_matches` names each glob matched and where, as `ProtectedMatch(glob, location)`.
 A deny rule still refuses it. It is checked best effort, by the command's
 text.
 

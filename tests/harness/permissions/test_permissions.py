@@ -58,6 +58,7 @@ from pydantic_ai_harness.permissions import (
     PermissionRule,
     Permissions,
     PermissionVerdict,
+    ProtectedMatch,
     RememberedApproval,
     approval_ask,
     ask_permissions,
@@ -1076,6 +1077,30 @@ class TestProtectedPaths:
         result = await agent.run('go')
         assert isinstance(result.output, DeferredToolRequests)
         assert [request.person_only for request in permission_requests(result.output)] == [True]
+
+    async def test_the_request_says_which_protected_paths_matched(self, tmp_path: Path) -> None:
+        (tmp_path / '.pax').mkdir()
+        (tmp_path / 'link').symlink_to('.pax')
+        person = await _protected_run(
+            tmp_path,
+            ('write_file', {'path': 'link/settings.json', 'content': 'x'}),
+            ('run_command', {'command': 'cp hook .git/hooks/pre-commit .pax/x'}),
+            ('run_command', {'command': 'settings set model x'}),
+            ('run_command', {'command': 'touch .*'}),
+            protected_paths=('.pax/', '.git/hooks', '*/hooks'),
+            protected_commands=['settings set'],
+        )
+        pax, hooks = tmp_path / '.pax', tmp_path / '.git/hooks'
+        assert [asked.protected_matches for asked in person.asked] == [
+            (ProtectedMatch('.pax/', str(pax / 'settings.json')),),
+            (
+                ProtectedMatch('.git/hooks', str(hooks / 'pre-commit')),
+                ProtectedMatch('*/hooks', str(hooks / 'pre-commit')),
+                ProtectedMatch('.pax/', str(pax / 'x')),
+            ),
+            (),
+            (),
+        ]
 
     def test_from_spec_takes_the_protected_fields(self) -> None:
         permissions = Permissions[None].from_spec('auto', protected_paths=['.pax/*'], protected_commands=['pax config'])

@@ -26,7 +26,13 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
-from pydantic_ai_harness.permissions._protected import command_locations, matches_any, working_dir, write_locations
+from pydantic_ai_harness.permissions._protected import (
+    ProtectedMatch,
+    command_locations,
+    protected_matches,
+    working_dir,
+    write_locations,
+)
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
     PermissionRule,
@@ -74,6 +80,7 @@ class _Asked(BaseModel):
     subject: str
     reason: str
     person_only: bool = False
+    matched: tuple[ProtectedMatch, ...] = ()
 
 
 class _Decision(NamedTuple):
@@ -155,6 +162,13 @@ class PermissionRequest:
     """Only a person may approve this call: an `ApprovalReviewer` skips it and no session approval covers it.
 
     `Permissions` sets it for a call that changes one of its `protected_paths` or runs one of its `protected_commands`.
+    """
+
+    protected_matches: tuple[ProtectedMatch, ...] = ()
+    """The `protected_paths` this call matched, each with the location it matched, in the order found.
+
+    Empty for a call held for another reason, for one of `protected_commands`, or for a command whose paths can't be
+    checked, which counts as protected.
     """
 
 
@@ -423,35 +437,44 @@ class Permissions(AbstractCapability[AgentDepsT]):
     async def _protected(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str] | None, *, posix: bool
     ) -> _Asked | None:
-        if subject is None or not await self._protects(ctx, subject, posix=posix):
+        if subject is None or (matched := await self._protects(ctx, subject, posix=posix)) is None:
             return None
         action, text = subject
-        return _Asked(action=action, subject=text, reason=_PROTECTED_REASONS[action], person_only=True)
+        return _Asked(action=action, subject=text, reason=_PROTECTED_REASONS[action], person_only=True, matched=matched)
 
     async def _protects(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str], *, posix: bool
-    ) -> bool:
-        """Whether a file write or command changes one of `protected_paths` or runs one of `protected_commands`."""
+    ) -> tuple[ProtectedMatch, ...] | None:
+        """The `protected_paths` a protected file write or command matched, `None` when it isn't protected.
+
+        Empty for one of `protected_commands`, or a command that can't be checked and so counts as protected.
+        """
         action, text = subject
         if not (self.protected_paths or self.protected_commands):
-            return False
+            return None
         if action == 'command' and (
             # Too long to check in reasonable time: it counts as protected.
             len(text) > COMMAND_LIMIT or command_matches(self._protected_rules, text, posix=posix)
         ):
-            return True
+            return ()
         if not self.protected_paths:
-            return False
+            return None
         durable = ctx.durability.active
         if action == 'write':
-            return matches_any(await write_locations(ctx.workspace, text), self.protected_paths, posix=posix)
-        cwd = await working_dir(ctx.workspace)
-        # Inside a durable run, expanding `~` or a variable from this process's environment could decide
-        # differently on replay: such a command counts as protected.
-        locations = await command_locations(ctx.workspace, text, cwd=cwd, posix=posix, expand=not durable)
-        return locations is None or matches_any(
-            locations, self.protected_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
-        )
+            found = protected_matches(await write_locations(ctx.workspace, text), self.protected_paths, posix=posix)
+        else:
+            cwd = await working_dir(ctx.workspace)
+            # Inside a durable run, expanding `~` or a variable from this process's environment could decide
+            # differently on replay: such a command counts as protected.
+            locations = await command_locations(ctx.workspace, text, cwd=cwd, posix=posix, expand=not durable)
+            found = (
+                None
+                if locations is None
+                else protected_matches(
+                    locations, self.protected_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
+                )
+            )
+        return () if found is None else tuple(found) or None
 
     def _mode_asks(
         self,
@@ -611,6 +634,7 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
                 subject=asked.subject,
                 reason=asked.reason,
                 person_only=asked.person_only,
+                protected_matches=asked.matched,
             )
         )
     return found
