@@ -40,6 +40,7 @@ from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 
+import pydantic_ai_harness
 import pydantic_ai_harness._browser_egress as egress_module
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai import Agent, AgentRunResult
@@ -4223,6 +4224,11 @@ def test_public_exports() -> None:
     assert DEFAULT_ALLOWLIST_REACH == frozenset({'navigation', 'data'})
     assert DEFAULT_RESOLVED_KINDS == frozenset(get_args(RequestKind))
     assert set(get_args(RequestKind)) == {'navigation', 'subframe', 'data', 'subresource'}
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS is DEFAULT_ACTION_TIMEOUT_MS
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS is DEFAULT_MAX_CONTENT_TOKENS
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS is DEFAULT_NAVIGATION_TIMEOUT_MS
+    assert pydantic_ai_harness.DEFAULT_ALLOWLIST_REACH is DEFAULT_ALLOWLIST_REACH
+    assert pydantic_ai_harness.DEFAULT_RESOLVED_KINDS is DEFAULT_RESOLVED_KINDS
 
 
 # --- Embedded frames --------------------------------------------------------
@@ -4868,16 +4874,6 @@ class TestWebSocketEgress:
         assert [event.describe() for event in session.events] == [
             '[warning] request_blocked ws://169.254.169.254/ blocked private or link-local address'
         ]
-
-
-@pytest.fixture(autouse=True)
-def no_proxy_set(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A launched browser keeps a proxy the host already sets, so a test of the relay needs none set."""
-    for name in ('http_proxy', 'https_proxy', 'all_proxy', 'socks_proxy'):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.upper(), raising=False)
-    for reader in ('getproxies_macosx_sysconf', 'getproxies_registry'):
-        monkeypatch.setattr(urllib.request, reader, dict, raising=False)
 
 
 class TestEnforcedPolicyPageApis:

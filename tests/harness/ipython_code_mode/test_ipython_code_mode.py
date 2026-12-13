@@ -831,6 +831,32 @@ class TestIPythonCodeModeKernelLifecycle:
         _assert_process_gone(first[0])
         _assert_process_gone(second[0])
 
+    @pytest.mark.skipif(os.name == 'nt', reason='Windows uses TCP')
+    @pytest.mark.parametrize('fail_start', [True, False])
+    async def test_private_ipc_directory(self, monkeypatch: pytest.MonkeyPatch, fail_start: bool) -> None:
+        directories: list[Path] = []
+        start = AsyncKernelManager.start_kernel  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+
+        async def capture(manager: AsyncKernelManager, **kwargs: object) -> None:
+            directory = Path(manager.ip).parent
+            directories.append(directory)
+            assert Path(manager.connection_file).parent == directory
+            assert (await anyio.Path(directory).stat()).st_mode & 0o777 == 0o700
+            if fail_start:
+                raise RuntimeError('launch failed')
+            await start(manager, **kwargs)
+
+        monkeypatch.setattr(AsyncKernelManager, 'start_kernel', capture)
+        if fail_start:
+            with pytest.raises(RuntimeError, match='launch failed'):
+                await IPythonKernel().start()
+        else:
+            async with IPythonKernel():
+                assert await anyio.to_thread.run_sync(
+                    lambda: any(path.is_socket() for path in directories[0].iterdir())
+                )
+        assert not await anyio.Path(directories[0]).exists()
+
     async def test_shutdown_closes_the_clients_zmq_context(self) -> None:
         # Held here, so a client that owns its context can't close it from `__del__` before the assertion.
         async with IPythonKernel() as kernel:

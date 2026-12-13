@@ -590,6 +590,8 @@ This is effectively a durable [`run_stream_events()`][pydantic_ai.agent.Abstract
 
 Leaving the `async with` block is what makes that work. A Workflow Stream is served by the workflow itself, so once the workflow returns, its stream can no longer be read and anything a subscriber hadn't polled yet is gone. The block holds the workflow open until a subscriber acknowledges the terminal event — automatically, from inside `stream_agent_events()`. Nobody watching is not an error: the wait is bounded by `drain_timeout` (30 seconds by default), and the workflow's result stays authoritative either way.
 
+A model can stream a [`ThinkingPartDelta`][pydantic_ai.messages.ThinkingPartDelta] whose `provider_details` is a function that updates the part's details, rather than the details themselves. A function can't cross the workflow boundary, so that delta is published with `provider_details` set to `None`, and the part's final `provider_details` reach the consumer on its [`PartEndEvent`][pydantic_ai.messages.PartEndEvent].
+
 ##### Driving a UI protocol
 
 Because the stream ends in an `AgentRunResultEvent`, it is exactly what a [`UIAdapter`][pydantic_ai.ui.UIAdapter] consumes, so an HTTP handler can start the workflow and serve a [UI event stream protocol](../ui/overview.md) straight off the topic — including `on_complete`, which receives the run result the same way it would for an in-process run.
@@ -922,7 +924,7 @@ async def main():
 
 The continuation passes `None` as the prompt: the carried-over history already ends with the request the model was about to receive (such as the latest tool results), so the new run sends it as is instead of adding a new user message.
 
-Carrying `usage` and `usage_limits` across the boundary keeps [usage limits](../agent.md#usage-limits) like `request_limit` bounding the whole logical run rather than resetting on each continuation. `message_history`, `usage`, and `usage_limits` are ordinary workflow arguments here, not a feature of `TemporalDurability` itself. The function and the `@workflow.run` signature that receives them are yours to shape.
+Carrying `usage` and `usage_limits` across the boundary keeps [usage limits](../agent.md#usage-limits) like `request_limit` bounding the whole logical run rather than resetting on each continuation. A continuation passes `usage_limits` explicitly, even when the first run used the defaults, so it never emits the [`RequestLimitApproachingWarning`][pydantic_ai.exceptions.RequestLimitApproachingWarning] a default-limit run gives near its `request_limit`. `message_history`, `usage`, and `usage_limits` are ordinary workflow arguments here, not a feature of `TemporalDurability` itself. The function and the `@workflow.run` signature that receives them are yours to shape.
 
 #### Workflows that run the agent many times
 
