@@ -96,6 +96,7 @@ from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
     InstallProgress,
+    MessageDelivery,
     QueuedInput,
     Renderer,
     SessionEndReason,
@@ -118,6 +119,7 @@ from pydantic_ai_pax.runtime.forks import Forks
 from pydantic_ai_pax.runtime.git_actions import git_commands
 from pydantic_ai_pax.runtime.imported_sessions import IMPORT_SOURCES
 from pydantic_ai_pax.runtime.live_runtimes import Served
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, peer_message
 from pydantic_ai_pax.runtime.permissions import (
     has_approval_handler,
     permissions_command,
@@ -843,6 +845,7 @@ def create_shell(
         spinners=spinners,
         updates=updates,
     )
+    session.peer_input.wake = shell.wake
 
     async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
@@ -1593,6 +1596,20 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         else:
             self._inbox.put(QueuedPrompt(text), runs_ahead=self.commands.runs_ahead)
         self.live_session.changed()
+
+    def send_message(self, text: str, *, sender: str, steer: bool = False) -> MessageDelivery:
+        """Hold `text` from the peer `sender` for this session's run, starting one when it is idle.
+
+        Typed input, its queue, and an open question or approval are never touched: the run reads it as peer data.
+        """
+        if not (self.context.settings.session_accept_messages and self.can_wake and self.session.reads_peer_input):
+            raise RuntimeError(NO_MESSAGES)
+        running = self.turning
+        self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
+        if not running:
+            self.wake()
+        self.live_session.changed()
+        return 'started' if not running else 'steered' if steer else 'queued'
 
     @property
     def can_wake(self) -> bool:

@@ -384,7 +384,8 @@ left keeps running in the browser.
 
 On Unix, `pax sessions` lists live sessions across your terminal tabs and processes,
 including idle sessions and those waiting for an answer. It shows unique session-ID
-prefixes and folder names without opening a session or starting a turn. See
+prefixes and folder names without opening a session or starting a turn.
+`pax sessions send TARGET TEXT` messages one as a peer, never as you. See
 [Sessions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sessions).
 
 ### Forking a conversation: `/fork`

@@ -98,6 +98,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
+| `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -141,6 +142,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
+| `sessions.accept_messages` | `true` | User-only: let other local processes, such as `pax sessions send` or another agent, message your live sessions. Their messages reach the model as a named peer's words, never as yours. |
 | `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
@@ -3606,13 +3608,28 @@ including idle sessions and those waiting for an answer.
 | `Title` | The saved conversation's title |
 | `Workspace` | The folder the session works in |
 
-The command never opens, resumes, messages, or controls a session, and never starts a turn.
+Listing never opens, resumes, messages, or controls a session, and never starts a turn.
 It prints `No live sessions.` when none are reachable. If a process has too much session
 data to list, it reports an error instead of omitting that process silently; close some idle
 sessions and try again. On Windows, it reports that Unix sockets are required and exits
 unsuccessfully.
 
 Saved conversations that are not open remain available through `/resume`.
+
+`pax sessions send TARGET TEXT` messages a live session from another terminal, script, or
+agent. `TARGET` is an ID prefix from `pax sessions` or a conversation ID, and `-` as `TEXT`
+reads the message from stdin. The model reads it as a `<peer_message>` from the name `--as`
+gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
+an open question or approval, or carry your approvals. It prints how the session took it:
+
+- `started`: the session was idle, and starts a turn on it.
+- `queued`: a turn runs, and reads it before it ends, without touching your queued input
+  or draft. While the turn waits for you, it adds what it waits for.
+- `steered`: with `--steer`, the running turn reads it at its next model request.
+
+A session that reads line by line, and every session while the user-only
+`sessions.accept_messages` is off, refuses messages. Any process running as you can send one,
+as it can type into your terminal.
 
 ### Saved sessions and `/resume`
 

@@ -94,6 +94,7 @@ from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raise
 from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
+from pydantic_ai_pax.runtime.peer_input import PeerInput
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
@@ -1263,6 +1264,10 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.peer_input = PeerInput[DepsT]()
+        """Messages other local processes sent this session, which its runs read as peer data."""
+        self.reads_peer_input = True
+        """Whether its last run read `peer_input`; one with a sole group capability cannot (#16708)."""
         self.agent_folder: Path | None = None
         """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
 
@@ -2335,7 +2340,7 @@ class Session(Generic[DepsT, OutputT]):
         model: str | None = None,
         override_active: bool = False,
     ) -> tuple[str | None, Sequence[str], list[AgentCapability[DepsT]], Literal['new'] | None]:
-        """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
+        """`_bind` for a prompt, plus its task reports, peer messages and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
         has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
@@ -2367,8 +2372,12 @@ class Session(Generic[DepsT, OutputT]):
         if roots is not None and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
-        if self.usage_limits is not None and not _would_flatten_group(capabilities):
-            capabilities.append(_FallbackWrapUp[DepsT]())
+        # Beside a sole group, an append makes core flatten it (#16708): such a session takes no peer messages.
+        self.reads_peer_input = not _would_flatten_group(capabilities)
+        if self.reads_peer_input:
+            capabilities.append(self.peer_input)
+            if self.usage_limits is not None:
+                capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace
 
     async def prompt(
