@@ -431,15 +431,18 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
                 return await handler(args)
             finally:
                 approved_target.reset(token)
+        held = False
         try:
-            result = await handler(args)
-        except ApprovalRequired as held:
+            return await handler(args)
+        except ApprovalRequired as approval:
+            held = True
             target = self._held[call.tool_call_id] = self._session.approval_target()
             shown = {'tab': target.tab, 'tabs': [origin for _, origin in target.tabs]}
-            held.metadata = {**(held.metadata or {}), 'browser_target': shown}
+            approval.metadata = {**(approval.metadata or {}), 'browser_target': shown}
             raise
-        self._held.pop(call.tool_call_id, None)
-        return result
+        finally:
+            if not held:
+                self._held.pop(call.tool_call_id, None)
 
     @classmethod
     def from_spec(
