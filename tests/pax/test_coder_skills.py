@@ -1016,6 +1016,7 @@ class TestSkillCommands:
             ('sandbox-untrusted', 'none'),
             ('personal', 'user'),
             ('personal-lowered', 'none'),
+            ('personal-lowered-linked', 'none'),
             ('linked', 'none'),
         ],
     )
@@ -1032,12 +1033,20 @@ class TestSkillCommands:
             skill = write_skill(tmp_path / 'shared', 'review', body='Old steps.')
             (project / library).mkdir(parents=True)
             (project / library / 'review').symlink_to(skill)
+        elif case == 'personal-lowered-linked':
+            # A dotfiles setup: the personal library is a link the entry names as written.
+            skill = write_skill(tmp_path / 'dotfiles' / 'skills', 'review', body='Old steps.')
+            (home / '.agents').mkdir()
+            (home / '.agents' / 'skills').symlink_to(tmp_path / 'dotfiles' / 'skills')
         else:
             skill = write_skill(
                 home / '.agents' / 'skills' if personal else project / library, 'review', body='Old steps.'
             )
         # Where it was found: a link keeps its own location.
-        found = project.resolve() / library / 'review' if case == 'linked' else skill.resolve()
+        found = {
+            'linked': project.resolve() / library / 'review',
+            'personal-lowered-linked': home / '.agents' / 'skills' / 'review',
+        }.get(case, skill.resolve())
         submitted: list[str] = []
         loaded, _ = await load_coder({'skill_folders': [library]}, submitted=submitted)
         (skill / 'SKILL.md').write_text('---\ndescription: Help.\n---\n\nNew steps.\n', encoding='utf-8')
@@ -1056,7 +1065,7 @@ class TestSkillCommands:
             ],
         )
         trust = WorkspaceTrust(scope=trust_scope(project))
-        if case == 'personal-lowered':
+        if case.startswith('personal-lowered'):
             # A trusted folder, but `workspace.untrusted_paths` names the personal library.
             session.untrusted_paths = lambda: [str(home / '.agents' / 'skills')]
         if case not in ('untrusted', 'personal', 'sandbox-untrusted', 'linked'):
