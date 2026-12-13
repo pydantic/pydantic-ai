@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, cast
+from unittest.mock import AsyncMock, patch
 
 import httpx2
 import pytest
@@ -21,6 +22,7 @@ from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
+    AudioUrl,
     BinaryContent,
     BinaryImage,
     Citation,
@@ -59,6 +61,7 @@ from pydantic_ai import (
     ToolReturn,
     ToolReturnPart,
     UnexpectedModelBehavior,
+    UploadedFile,
     UsageLimitExceeded,
     UsageLimitUnavailableWarning,
     UserError,
@@ -174,6 +177,7 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.models.openai import (
+        OpenAIChatModel,
         OpenAIResponsesModel,
         OpenAIResponsesModelSettings,
     )
@@ -1744,8 +1748,134 @@ async def test_openai_responses_audio_as_binary_content_input(
     m = OpenAIResponsesModel('gpt-4o', provider=OpenAIProvider(api_key=openai_api_key))
     agent = Agent(m)
 
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(UserError, match=r"OpenAI Responses model 'gpt-4o' cannot read audio files\."):
         await agent.run(['Whose name is mentioned in the audio?', audio_content])
+
+
+async def test_openai_responses_audio_input_maps_to_input_audio(allow_model_requests: None):
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
+    wav = BinaryContent(b'RIFF', media_type='audio/wav')
+    uploaded = UploadedFile(file_id='file-abc', provider_name='openai', media_type='audio/mpeg')
+    with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as download:
+        download.return_value = {'data': 'data:audio/mpeg;base64,SUQz', 'data_type': 'audio/mpeg'}
+        await model.request(
+            [
+                ModelRequest(parts=[UserPromptPart(['Listen', wav, AudioUrl('https://example.com/a.mp3'), uploaded])]),
+                ModelResponse(parts=[ToolCallPart('record', {}, tool_call_id='call_1')]),
+                ModelRequest(parts=[ToolReturnPart('record', wav, tool_call_id='call_1')]),
+            ],
+            None,
+            ModelRequestParameters(),
+        )
+
+    request_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    assert request_input[0]['content'] == snapshot(
+        [
+            {'text': 'Listen', 'type': 'input_text'},
+            {'type': 'input_audio', 'audio_url': 'data:audio/wav;base64,UklGRg=='},
+            {'type': 'input_audio', 'audio_url': 'data:audio/mpeg;base64,SUQz'},
+            {'type': 'input_audio', 'file_id': 'file-abc'},
+        ]
+    )
+    assert request_input[-1]['output'] == snapshot(
+        [
+            {'type': 'input_audio', 'audio_url': 'data:audio/wav;base64,UklGRg=='},
+        ]
+    )
+
+
+async def test_openai_responses_audio_input_refused_before_download(allow_model_requests: None):
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
+
+    with pytest.raises(UserError, match=r"OpenAI Responses model 'gpt-6\.3-astra' cannot read audio/flac files\."):
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart(['Listen', AudioUrl('https://example.com/a.flac')])])],
+            None,
+            ModelRequestParameters(),
+        )
+
+
+async def test_openai_responses_audio_url_checked_after_download(allow_model_requests: None):
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
+
+    with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as download:
+        download.return_value = {'data': 'data:audio/flac;base64,ZkxhQw==', 'data_type': 'audio/flac'}
+        with pytest.raises(
+            UserError, match=r'cannot read audio/flac audio, downloaded from https://example\.com/a\.mp3'
+        ):
+            await model.request(
+                [ModelRequest(parts=[UserPromptPart(['Listen', AudioUrl('https://example.com/a.mp3')])])],
+                None,
+                ModelRequestParameters(),
+            )
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'media_type', 'unsupported'),
+    [('gpt-4o', 'audio/mpeg', 'audio files'), ('gpt-6.3-astra', 'audio/flac', 'audio/flac files')],
+)
+async def test_openai_responses_uploaded_audio_refused(
+    allow_model_requests: None, model_name: str, media_type: str, unsupported: str
+):
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel(model_name, provider=OpenAIProvider(openai_client=mock_client))
+    uploaded = UploadedFile(file_id='file-abc', provider_name='openai', media_type=media_type)
+
+    with pytest.raises(UserError, match=f'cannot read {unsupported}'):
+        await model.request(
+            [
+                ModelRequest(parts=[UserPromptPart('Record it')]),
+                ModelResponse(parts=[ToolCallPart('record', {}, tool_call_id='call_1')]),
+                ModelRequest(parts=[ToolReturnPart('record', uploaded, tool_call_id='call_1')]),
+            ],
+            None,
+            ModelRequestParameters(),
+        )
+
+
+async def test_openai_responses_audio_tool_return_noted_without_audio_input(allow_model_requests: None):
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-6.2-astra', provider=OpenAIProvider(openai_client=mock_client))
+
+    params = ModelRequestParameters()
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Record it')]),
+        ModelResponse(parts=[ToolCallPart('record', {}, tool_call_id='call_1')]),
+        ModelRequest(
+            parts=[ToolReturnPart('record', BinaryContent(b'RIFF', media_type='audio/wav'), tool_call_id='call_1')]
+        ),
+    ]
+    await model.request(model.prepare_messages(messages, params), None, params)
+
+    assert get_mock_responses_kwargs(mock_client)[0]['input'][-1]['output'] == snapshot(
+        'File 6ca0a1 (audio/wav, 4 bytes) was not sent: this model cannot read audio files.'
+    )
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'expected'),
+    [('gpt-6.3-astra', True), ('gpt-6.2-astra', False), ('gpt-5.6', False), ('gpt-audio', False)],
+)
+def test_openai_responses_audio_input_profile(model_name: str, expected: bool):
+    provider = OpenAIProvider(api_key='test')
+    profile = OpenAIResponsesModel(model_name, provider=provider).profile
+    assert profile.get('supports_audio_file_input') is expected
+    assert OpenAIChatModel(model_name, provider=provider).profile.get('supports_audio_file_input') is (
+        model_name == 'gpt-audio'
+    )
+
+
+@pytest.mark.parametrize(('model_name', 'opt_in'), [('gpt-5.6', True), ('gpt-6.3-astra', False)])
+def test_openai_responses_audio_input_user_profile(model_name: str, opt_in: bool):
+    model = OpenAIResponsesModel(
+        model_name,
+        provider=OpenAIProvider(api_key='test'),
+        profile=OpenAIModelProfile(openai_responses_supports_audio_input=opt_in),
+    )
+    assert model.profile.get('supports_audio_file_input') is opt_in
 
 
 async def test_openai_responses_document_as_binary_content_input(

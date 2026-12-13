@@ -1645,12 +1645,12 @@ async def test_document_url_no_force_download_responses() -> None:
 
 async def test_audio_url_force_download_responses() -> None:
     """Test that force_download=True calls _download_item for AudioUrl in OpenAIResponsesModel."""
-    m = OpenAIResponsesModel('gpt-4.5-nano', provider=OpenAIProvider(api_key='test-key'))
+    m = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(api_key='test-key'))
 
     with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2',
-            'data_type': 'mp3',
+            'data_type': 'audio/mp3',
         }
 
         messages = [
