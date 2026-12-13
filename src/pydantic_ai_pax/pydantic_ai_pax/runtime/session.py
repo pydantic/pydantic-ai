@@ -235,6 +235,39 @@ FamilyDefaults = Callable[[str], ModelSettings | None]
 """Pax's family default settings for a model, given its name."""
 
 
+_AGENT_SETTINGS: ContextVar[ModelSettings | None] = ContextVar('_AGENT_SETTINGS', default=None)
+"""A supplied agent's own settings for the request being merged, as `ModelDefaults` found them."""
+
+_COVERED = {'thinking': ('openai_reasoning_',), 'cache': ('anthropic_cache',), 'service_tier': ('openai_service_tier',)}
+"""Provider-specific settings that take precedence over a unified one, so an agent's unified setting covers them."""
+
+
+def _beneath(settings: ModelSettings | None, own: ModelSettings | None) -> ModelSettings:
+    """Pax's `settings` that only fill what an agent's `own` leave unset.
+
+    A saved `extra_body` is dropped: its fields cannot be told apart from the ones `own` sets.
+    """
+    if not settings or not own:
+        return settings or ModelSettings()
+    covered = tuple(prefix for key, prefixes in _COVERED.items() if key in own for prefix in prefixes)
+    return cast(
+        ModelSettings,
+        {
+            key: value
+            for key, value in settings.items()
+            if key not in own and key != 'extra_body' and not key.startswith(covered)
+        },
+    )
+
+
+def _saved_beneath_agent(
+    saved: AgentModelSettings[DepsT], own: AgentModelSettings[DepsT] | None, ctx: RunContext[DepsT]
+) -> ModelSettings:
+    """`saved` beneath the agent's `own`; without `own`, beneath what `ModelDefaults` found for this request."""
+    agent = _AGENT_SETTINGS.get() if own is None else own(ctx) if callable(own) else own
+    return _beneath(saved(ctx) if callable(saved) else saved, agent)
+
+
 def supports_local_workspace() -> bool:
     """Whether Pax can give runs a `LocalWorkspace` on this platform; on Windows, it gives them a `WindowsWorkspace`."""
     return sys.platform != 'win32'
@@ -643,18 +676,30 @@ class ModelDefaults(AbstractCapability[DepsT]):
 
     Merged first among capabilities, wrapping every other one, even another `outermost` one, so
     another capability's settings and the run's own take precedence. An agent's own `model_settings`
-    merge before any capability's, so these defaults still override them, as they did when Pax
-    passed them to the run. Resolved per request, so the defaults follow a model a capability selects.
+    merge before any capability's, so these defaults override them unless `supplied`. Resolved per
+    request, so the defaults follow a model a capability selects.
     """
 
     defaults: FamilyDefaults
     """The defaults for a model, given its name: the run's model name when the run selected it by name."""
 
+    supplied: bool = False
+    """Whether the agent is one Pax was given, whose own settings these defaults, and saved settings, only fill."""
+
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost', wraps=[AbstractCapability])
 
     def get_model_settings(self) -> Callable[[RunContext[DepsT]], ModelSettings]:
-        return lambda ctx: self.defaults(requested_model(ctx)) or ModelSettings()
+        def resolve(ctx: RunContext[DepsT]) -> ModelSettings:
+            defaults = self.defaults(requested_model(ctx))
+            if not self.supplied:
+                return defaults or ModelSettings()
+            # Merged first among capabilities, so these are the agent's own, resolved once by core.
+            own = cast(ModelSettings | None, ctx.model_settings)
+            _AGENT_SETTINGS.set(own)
+            return _beneath(defaults, own)
+
+        return resolve
 
 
 @dataclass
@@ -1275,8 +1320,9 @@ class Session(Generic[DepsT, OutputT]):
         so a capability that selects a model takes precedence over it; a chosen model is passed to each run."""
         self.model_settings: AgentModelSettings[DepsT] | None = None
         """Settings the user chose for this session's model, passed to each run, where they take precedence
-        over all others. A request on another model, which a capability selected, does not get them. A
-        callable is resolved before every model request, so it can change mid-run."""
+        over all others but a supplied agent's own `model_settings`. A request on another model, which a
+        capability selected, does not get them. A callable is resolved before every model request, so it
+        can change mid-run."""
         self.model_defaults: FamilyDefaults | None = None
         """Pax's default settings for a model name, beneath the agent's capabilities' settings."""
         self._running: bool = False
@@ -1880,9 +1926,15 @@ class Session(Generic[DepsT, OutputT]):
         `saved_model_settings`), keyed on `turn_model` (the name the user typed, a chain or pool
         included), with this turn's `model_settings` over them. On the session model, this turn's
         `model_settings` ride over the session's instead of replacing them, so a bare `+EFFORT`
-        turn keeps the session model's other saved fields.
+        turn keeps the session model's other saved fields. Saved settings fill only what a supplied
+        agent's own `model_settings` leave unset.
         """
         base = self._turn_base_settings(models, override_active=override_active, turn_model=turn_model)
+        if base is not None and self._supplied:
+            # With `ModelDefaults` in the run, take the agent's settings as it found them, not resolve them again.
+            has_defaults = self._run_defaults(override_active=override_active, turn_model=turn_model) is not None
+            own = self._base_agent.model_settings if isinstance(self._base_agent, Agent) else None
+            base = partial(_saved_beneath_agent, base, None if has_defaults else own)
         settings = base if model_settings is None else _merge_settings_over(base, model_settings)
         own = self.agent.model
         names = set(models) or ({own if isinstance(own, str) else own.model_name} if own is not None else set())
@@ -1895,6 +1947,20 @@ class Session(Generic[DepsT, OutputT]):
             return settings(ctx) if callable(settings) else settings
 
         return for_own_model
+
+    @property
+    def _supplied(self) -> bool:
+        """Whether the agent is one Pax was given, not its stock agent."""
+        return not isinstance(self._base_agent, StockAgent)
+
+    def _run_defaults(self, *, override_active: bool, turn_model: str | None) -> FamilyDefaults | None:
+        """The session's family defaults, or on a one-turn override, `turn_model`'s own."""
+        # Passed per run, not kept on the session, so runs beside a turn keep the session defaults.
+        if not override_active:
+            return self.model_defaults
+        if self.saved_model_defaults is None or turn_model is None:
+            return None
+        return self.saved_model_defaults(turn_model)
 
     def _turn_base_settings(
         self, models: Sequence[str], *, override_active: bool, turn_model: str | None
@@ -2008,17 +2074,8 @@ class Session(Generic[DepsT, OutputT]):
     ) -> list[AgentCapability[DepsT]]:
         """What each run adds whether or not the agent is rebound: model defaults and windows, project instructions."""
         capabilities: list[AgentCapability[DepsT]] = []
-        # `override_active` is passed per run, not kept on the session, so runs beside a turn keep the session defaults.
-        # A turn on another model gets that model's own family defaults through `saved_model_defaults`.
-        defaults: FamilyDefaults | None = self.model_defaults
-        if override_active:
-            defaults = (
-                self.saved_model_defaults(turn_model)
-                if self.saved_model_defaults is not None and turn_model is not None
-                else None
-            )
-        if defaults is not None:
-            capabilities.append(ModelDefaults[DepsT](defaults))
+        if (defaults := self._run_defaults(override_active=override_active, turn_model=turn_model)) is not None:
+            capabilities.append(ModelDefaults[DepsT](defaults, supplied=self._supplied))
         if self.saved_context_window is not None:
             capabilities.append(SavedContextWindows[DepsT](self.saved_context_window))
         if (project_instructions := self.project_instructions()) is not None:

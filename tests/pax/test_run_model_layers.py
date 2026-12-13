@@ -17,6 +17,7 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability, Capability, CapabilityOrdering, ResolveModelId, Thinking
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelResolutionContext
@@ -381,7 +382,7 @@ async def test_agent_capability_settings_beat_family_defaults(tmp_path: Path) ->
     """A capability on a supplied agent, such as `Thinking`, now takes effect over Pax's family defaults.
 
     Pax used to pass the family defaults to `agent.run`, where they overrode it. Agent-level
-    `model_settings` still sit beneath them, as before.
+    `model_settings` win over them too.
     """
     recorder = Recorder()
     agent = Agent(
@@ -395,7 +396,7 @@ async def test_agent_capability_settings_beat_family_defaults(tmp_path: Path) ->
             (
                 'openai:gpt-6',
                 {
-                    'openai_text_verbosity': 'low',
+                    'openai_text_verbosity': 'high',
                     'max_tokens': 100,
                     'service_tier': 'default',
                     'openai_reasoning_effort': 'medium',
@@ -579,3 +580,65 @@ async def test_settings_saved_mid_turn_match_the_merged_settings(tmp_path: Path)
     await run_turn(tmp_path, settings=resolve_settings({'model': name}), plugins=(tool,), resolve=lambda _: model)
     assert recorded[1:] == expected
     assert [dict(settings).get('openai_reasoning_effort') for settings in recorded] == ['high', 'medium', 'low']
+
+
+async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> None:
+    """A supplied agent's own settings win over Pax's family defaults and saved settings, which fill the rest.
+
+    The agent's unified settings cover the provider-specific defaults that would take precedence over them, and
+    saved request-body fields, which could set the same fields under any name, are left out.
+    """
+    recorder = Recorder()
+    calls = 0
+
+    def own(ctx: RunContext[None]) -> ModelSettings:
+        nonlocal calls
+        calls += 1
+        return OpenAIResponsesModelSettings(
+            thinking=False, service_tier='flex', cache=False, openai_store=False, extra_body={'mine': 1}
+        )
+
+    agent = Agent(recorder.resolve('openai:gpt-6'), deps_type=type(None), model_settings=own)
+    await run_turn(
+        tmp_path,
+        settings=Settings(model=None),
+        saved={
+            'openai:gpt-6': {'temperature': 0.3, 'openai_reasoning_effort': 'high', 'custom_params': {'store': True}}
+        },
+        agent=agent,
+        recorder=recorder,
+    )
+    assert calls == 1
+    assert recorder.calls == snapshot(
+        [
+            (
+                'openai:gpt-6',
+                {
+                    'service_tier': 'flex',
+                    'openai_store': False,
+                    'extra_body': {'mine': 1},
+                    'openai_text_verbosity': 'low',
+                    'temperature': 0.3,
+                    'thinking': False,
+                },
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize('kind', ['static', 'callable', 'wrapped'])
+async def test_supplied_agent_settings_win_without_family_defaults(tmp_path: Path, kind: str) -> None:
+    """Without family defaults, the session's saved settings still fill only what a plain `Agent` leaves unset."""
+    recorder = Recorder()
+    own = ModelSettings(temperature=0.1)
+    agent = Agent(
+        recorder.resolve('openai:gpt-6'),
+        deps_type=type(None),
+        model_settings=(lambda _: own) if kind == 'callable' else own,
+    )
+    session = Session(WrapperAgent(agent) if kind == 'wrapped' else agent, deps=None, workspace=tmp_path)
+    session.model_settings = ModelSettings(temperature=0.5, max_tokens=7)
+    await session.prompt('hello')
+    await session.close_models()
+    # A wrapper's own settings are not known to Pax, so the saved ones override them.
+    assert recorder.calls == [('openai:gpt-6', {'temperature': 0.5 if kind == 'wrapped' else 0.1, 'max_tokens': 7})]
