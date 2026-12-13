@@ -1140,9 +1140,9 @@ Review src/app.py "quoted" carefully.\
             # The shell took `+high` out of the line before the run.
             ('/review app.py', 'app.py', False),
             # Another plugin's `on_turn_start` prepended a ticket ID, so the command's own arguments go.
-            ('[T-1] /review app.py +high', 'app.py +high', False),
+            ('[T-1]\n/review app.py +high', 'app.py +high', False),
             # A trusted skill whose line was rewritten follows the prompt as the user's.
-            ('[T-1] /review app.py +high', 'app.py +high', True),
+            ('[T-1]\n/review app.py +high', 'app.py +high', True),
         ],
     )
     async def test_a_skill_command_sends_the_skill_with_its_turn_whatever_a_plugin_makes_of_the_text(
@@ -1258,7 +1258,8 @@ Review src/app.py "quoted" carefully.\
             await loaded.dispatch(TurnEnd(text='/review', outcome='cancelled'))
         # Otherwise the shell dropped the command's prompt before its turn, such as with no model chosen yet.
 
-        messages = await turn(loaded, session, 'hello')
+        # A prompt that only mentions the command isn't its turn.
+        messages = await turn(loaded, session, 'why did /review fail?')
         assert skill_command_parts(messages) == []
         prompt = [
             part.content
@@ -1267,7 +1268,7 @@ Review src/app.py "quoted" carefully.\
             for part in message.parts
             if isinstance(part, UserPromptPart)
         ]
-        assert prompt == ['hello']
+        assert prompt == ['why did /review fail?']
 
     @pytest.mark.parametrize('change', ['unlinked', 'not-invocable'])
     async def test_a_skill_gone_before_its_commands_turn_sends_the_line_alone(self, project: Path, change: str) -> None:

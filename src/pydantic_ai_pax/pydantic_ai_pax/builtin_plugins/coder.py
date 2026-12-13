@@ -745,9 +745,11 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if not event.automated:
             self._cache_notice = ''
             if (commands := self._skill_commands) is not None:
-                # A command's prompt runs before input queued in the editor, so a turn holding its line is its own.
+                # A command's prompt runs before input queued in the editor, so a turn with a line starting `/name` is its own.
                 # One without it means the shell dropped that prompt, such as with no model chosen yet.
-                ours = commands.pending is not None and f'/{commands.pending[0]}' in event.text.split()
+                ours = commands.pending is not None and any(
+                    line.split(maxsplit=1)[:1] == [f'/{commands.pending[0]}'] for line in event.text.splitlines()
+                )
                 commands.armed, commands.pending = commands.pending if ours else None, None
 
     async def on_turn_end(self, event: TurnEnd) -> None:
