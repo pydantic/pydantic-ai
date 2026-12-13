@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import socket
 import sys
 import urllib.request
@@ -22,11 +23,13 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from typing import Literal, Protocol, get_args
 from unittest.mock import Mock
 
 import anyio
 import anyio.lowlevel
+import playwright
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -98,6 +101,12 @@ from tests.harness._socks_client import (
 _STORAGE_STATE: StorageState = {'cookies': [{'name': 'session', 'value': 'abc', 'domain': 'example.com', 'path': '/'}]}
 
 _HISTORY_RESPONSE = object()
+
+_ENFORCED_SWITCHES = [
+    '--disable-blink-features=FedCm,SharedWorker,WebSocketStream',
+    IsStr(regex=r'--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,.+,Reporting,NetworkErrorLogging'),
+]
+_FEATURES_MARKER = 'disabledFeatures = ['
 
 
 # --- Doubles for the Playwright API surface ---------------------------------
@@ -4951,10 +4960,14 @@ class TestEnforcedPolicyPageApis:
             capabilities=[PlaywrightBrowser(block_private_addresses=block_private_addresses)],
         )
         await agent.run('screenshot the page')
-        switches: list[str] = (
-            ['--disable-blink-features=FedCm,SharedWorker,WebSocketStream'] if block_private_addresses else []
-        )
-        assert cm.driver.chromium.launch_args == [switches]
+        assert cm.driver.chromium.launch_args == [_ENFORCED_SWITCHES if block_private_addresses else []]
+
+    def test_enforced_switches_keep_playwrights_disabled_features(self) -> None:
+        lib = Path(playwright.__file__).parent / 'driver' / 'package' / 'lib'
+        source = next(text for path in lib.rglob('*.js') if _FEATURES_MARKER in (text := path.read_text('utf-8')))
+        listed = source.split(_FEATURES_MARKER, 1)[1].split('].filter', 1)[0]
+        features = toolset_module._PLAYWRIGHT_DISABLED_FEATURES  # pyright: ignore[reportPrivateUsage]
+        assert tuple(re.findall(r'^ *"([^"]+)",?$', listed, re.MULTILINE)) == features
 
     async def test_a_browser_installed_on_demand_gets_the_launch_switches(
         self, monkeypatch: pytest.MonkeyPatch
@@ -4969,7 +4982,7 @@ class TestEnforcedPolicyPageApis:
             TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser(auto_install_chromium=True)]
         )
         await agent.run('screenshot the page')
-        assert cm.driver.chromium.launch_args == [['--disable-blink-features=FedCm,SharedWorker,WebSocketStream']]
+        assert cm.driver.chromium.launch_args == [_ENFORCED_SWITCHES]
         proxy = {'server': IsStr(regex=r'socks5://127\.0\.0\.1:\d+'), 'bypass': '<-loopback>'}
         assert cm.driver.chromium.proxies == [proxy]
 

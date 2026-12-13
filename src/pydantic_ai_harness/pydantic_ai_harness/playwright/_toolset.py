@@ -425,11 +425,34 @@ and hands the original only that copy. Like the original, it reports an error as
 promise.
 """
 
-_ENFORCED_POLICY_LAUNCH_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketStream',)
+_PLAYWRIGHT_DISABLED_FEATURES = (
+    'AvoidUnnecessaryBeforeUnloadCheckSync',
+    'DestroyProfileOnBrowserClose',
+    'HttpsUpgrades',
+    'HttpsFirstBalancedModeAutoEnable',
+    'LensOverlay',
+    'MediaRouter',
+    'PaintHolding',
+    'ThirdPartyStoragePartitioning',
+    'AvoidCorsURLLoaderRestartOnRedirect',
+    'TcpPortRandomizationWin',
+    'OptimizationHints',
+    'NetworkTimeServiceQuerying',
+    'AimEnabled',
+    'PreconnectToSearch',
+    'msForceBrowserSignIn',
+    'msEdgeUpdateLaunchServicesPreferredVersion',
+)
+"""The features Playwright passes under `--disable-features`."""
+
+_ENFORCED_POLICY_LAUNCH_ARGS = (
+    '--disable-blink-features=FedCm,SharedWorker,WebSocketStream',
+    f'--disable-features={",".join((*_PLAYWRIGHT_DISABLED_FEATURES, "Reporting", "NetworkErrorLogging"))}',
+)
 """Chromium switches a browser the session launches gets under an enforced policy.
 
-Not `--disable-features`: Playwright passes its own list under that switch, and Chromium
-keeps only the last one, so a second list would replace Playwright's.
+Chromium keeps only the last `--disable-features`, so this one repeats Playwright's list before
+turning off the Reporting API and Network Error Logging, whose reports skip the route guard.
 """
 
 _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'

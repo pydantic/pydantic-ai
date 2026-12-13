@@ -2998,9 +2998,8 @@ sandbox is out of the browser's reach. Chromium's own renderer sandbox stays on
 unless you set `chromium_sandbox: false`.
 
 Besides `allowed_domains`, the built-in accepts `headless` (for a visible window;
-note that a visible window lets the model paste from your desktop clipboard,
-lets `mailto:` and other app links open desktop apps, and lets Chromium send
-Reporting API reports outside `allowed_domains`, see
+note that a visible window lets the model paste from your desktop clipboard
+and lets `mailto:` and other app links open desktop apps, see
 [#16822](https://github.com/pydantic/pydantic-ai/issues/16822)),
 `block_private_addresses` (set `false` to reach a local dev server; that lifts
 the check for every private address, cloud metadata included, so pair it with
