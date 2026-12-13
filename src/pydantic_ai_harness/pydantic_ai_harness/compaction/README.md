@@ -1123,8 +1123,8 @@ With `model=None`, the summary request inherits allowlisted data-handling settin
 being compacted, scoped to the originating model so a summary fallback capability such as
 `ModelFallback` does not receive them:
 
-- **Storage and retention:** `openai_store`, `openai_prompt_cache_retention`, `xai_store_messages`,
-  `openrouter_provider`
+- **Storage, retention, and cache routing:** `openai_store`, `openai_prompt_cache_key`,
+  `openai_prompt_cache_retention`, `xai_store_messages`, `openrouter_provider`
 - **Identifiers and metadata:** `openai_user`, `openai_safety_identifier`, `openai_moderation`,
   `xai_user`, `anthropic_metadata`, `google_labels`, `bedrock_request_metadata`
 - **Residency, routing, and guardrails:** `anthropic_inference_geo`, `bedrock_guardrail_config`,

@@ -20,8 +20,9 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 class _InheritedRunSettings(ModelSettings, total=False):
     """`ModelSettings` extended with the allowlisted provider-specific keys a nested request inherits."""
 
-    # Storage opt-outs, retention limits, and provider data-handling policy.
+    # Storage opt-outs, cache routing/retention, and provider data-handling policy.
     openai_store: object
+    openai_prompt_cache_key: object
     openai_prompt_cache_retention: object
     xai_store_messages: object
     openrouter_provider: object

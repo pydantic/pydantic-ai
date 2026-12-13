@@ -1235,6 +1235,7 @@ _EXPECTED_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'google_model_armor_config',
         'google_safety_settings',
         'openai_moderation',
+        'openai_prompt_cache_key',
         'openai_prompt_cache_retention',
         'openai_safety_identifier',
         'openai_store',
@@ -1325,7 +1326,6 @@ _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'openai_prediction',
         'openai_previous_response_id',
         'openai_prompt_cache_diagnostics',
-        'openai_prompt_cache_key',
         'openai_prompt_cache_options',
         'openai_reasoning_context',
         'openai_reasoning_effort',
@@ -1570,6 +1570,7 @@ class TestCompaction:
         """OpenAI/OpenRouter storage opt-outs and identifiers inherit while conversation, tool, and reasoning settings do not."""
         openai_run = OpenAIResponsesModelSettings(
             openai_store=False,
+            openai_prompt_cache_key='cache-key-1',
             openai_prompt_cache_retention='in_memory',
             openai_user='user-1',
             openai_safety_identifier='safe-1',
@@ -1584,12 +1585,25 @@ class TestCompaction:
         )
         openai_expected = OpenAIResponsesModelSettings(
             openai_store=False,
+            openai_prompt_cache_key='cache-key-1',
             openai_prompt_cache_retention='in_memory',
             openai_user='user-1',
             openai_safety_identifier='safe-1',
             openai_moderation={'model': 'omni-moderation-latest'},
         )
         assert await _run_summary_settings(openai_run) == [openai_expected, openai_run]
+        summary_settings = OpenAIResponsesModelSettings(openai_prompt_cache_key='summary-cache-key')
+        assert await _run_summary_settings(openai_run, summary_settings=summary_settings) == [
+            OpenAIResponsesModelSettings(
+                openai_store=False,
+                openai_prompt_cache_key='summary-cache-key',
+                openai_prompt_cache_retention='in_memory',
+                openai_user='user-1',
+                openai_safety_identifier='safe-1',
+                openai_moderation={'model': 'omni-moderation-latest'},
+            ),
+            openai_run,
+        ]
 
         # When `model.settings` carries native tools and the run disables tools, the summary keeps them off.
         model_observed: list[ModelSettings | None] = []
@@ -1887,6 +1901,7 @@ class TestCompaction:
         model, observed_settings = _settings_recorder()
         run_settings = OpenAIResponsesModelSettings(
             openai_store=False,
+            openai_prompt_cache_key='cache-key-1',
             openai_user='user-1',
             openai_reasoning_effort='high',
         )
@@ -1904,7 +1919,9 @@ class TestCompaction:
         )
 
         assert observed_settings == [
-            OpenAIResponsesModelSettings(openai_store=False, openai_user='user-1'),
+            OpenAIResponsesModelSettings(
+                openai_store=False, openai_prompt_cache_key='cache-key-1', openai_user='user-1'
+            ),
             run_settings,
         ]
 

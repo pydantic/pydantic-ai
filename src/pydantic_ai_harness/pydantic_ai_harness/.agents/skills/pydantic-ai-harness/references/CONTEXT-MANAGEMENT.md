@@ -222,7 +222,7 @@ message is dropped: an oversized message has its tool output cut instead. The sp
 `compaction.summary_calls`. More than 32 chunks raises `ModelContextWindowExceededError`, which
 `FallbackCompaction` falls back on.
 `model=None` inherits the run's model and allowlisted data-handling, safety, metadata, residency,
-and header settings from the request being compacted (such as `openai_store`,
+and header settings from the request being compacted (such as `openai_store`, `openai_prompt_cache_key`,
 `openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`, and
 `extra_headers`, plus explicit tools-off `tool_choice` normalized to `'none'`; output, timeout,
 retry, reasoning, enabled tool, and conversation-state settings are not inherited); a non-text model
