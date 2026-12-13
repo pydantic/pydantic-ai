@@ -12,6 +12,7 @@ import gc
 import json
 import math
 import os
+import re
 import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
@@ -247,6 +248,76 @@ class TestIPythonCodeMode:
         assert await _run(
             IPythonCodeMode(kernel=kernel), "import sys\nprint('a' * 25, flush=True)\nprint('b', file=sys.stderr)"
         ) == snapshot([{'output': 'aaaaaaaaaa\n[output truncated: 18 more characters were dropped]'}])
+
+    async def test_long_last_expression_is_truncated(
+        self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_OUTPUT_CHARS', 10)
+        serialized = json.dumps(list(range(100)))
+        expected_list = f'{serialized[:10]}\n[output truncated: {len(serialized) - 10} more characters were dropped]'
+        assert await _run(
+            IPythonCodeMode(kernel=kernel),
+            "'a' * 25",
+            "print('12345')\n'a' * 25",
+            "print('1234567890', end='')\n'a' * 25",
+            "class _Big:\n    def __repr__(self) -> str:\n        return 'a' * 25\n_Big()",
+            'list(range(100))',
+            "'ab'",
+        ) == [
+            'aaaaaaaaaa\n[output truncated: 15 more characters were dropped]',
+            {'output': '12345\n', 'result': 'aaaa\n[output truncated: 21 more characters were dropped]'},
+            {'output': '1234567890', 'result': '[output truncated: 25 more characters were dropped]'},
+            'aaaaaaaaaa\n[output truncated: 15 more characters were dropped]',
+            expected_list,
+            'ab',
+        ]
+
+    async def test_long_traceback_keeps_its_end(self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_OUTPUT_CHARS', 10)
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MIN_TRACEBACK_CHARS', 40)
+        (huge_message, after_output) = await _run(
+            IPythonCodeMode(kernel=kernel), "raise ValueError('a' * 100)", "print('x' * 20)\nraise ValueError('boom')"
+        )
+        assert re.fullmatch(
+            r'Runtime error:\n\[output truncated: \d+ more characters were dropped\]\nValueError: a{28}', huge_message
+        )
+        assert after_output.startswith(
+            'Runtime error:\nxxxxxxxxxx\n[output truncated: 11 more characters were dropped]'
+        )
+        assert re.search(
+            r'(?s)\n\[output truncated: \d+ more characters were dropped\]\n.{23}\nValueError: boom$', after_output
+        )
+        assert '\x1b[' not in huge_message + after_output
+
+    async def test_images_past_the_count_and_size_limits_are_dropped(
+        self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        png = repr(_PNG)
+        image = BinaryImage(data=_PNG, media_type='image/png')
+        image_note = '[output truncated: 1 more image was dropped]'
+        two_images_note = '[output truncated: 2 more images were dropped]'
+
+        with monkeypatch.context() as m:
+            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_IMAGE_BYTES', len(_PNG) + 10)
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                f'from IPython.display import Image, display\ndisplay(Image(data={png}))\ndisplay(Image(data={png}))',
+            ) == [[image_note, image]]
+
+        with monkeypatch.context() as m:
+            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_IMAGE_BYTES', 10)
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                f'from IPython.display import Image, display\nImage(data={png})',
+                f'display(Image(data={png}))\nImage(data={png})',
+            ) == [{'output': image_note}, {'output': two_images_note}]
+
+        with monkeypatch.context() as m:
+            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_IMAGE_COUNT', 2)
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                f'from IPython.display import Image, display\nfor _ in range(3):\n    display(Image(data={png}))',
+            ) == [[image_note, image, image]]
 
     async def test_an_exception_becomes_a_retry_with_the_traceback(self, kernel: IPythonKernel) -> None:
         (retry, after) = await _run(
