@@ -1753,6 +1753,8 @@ async def test_openai_responses_audio_as_binary_content_input(
 
 
 async def test_openai_responses_audio_input_maps_to_input_audio(allow_model_requests: None):
+    """Not a VCR test: cassette matching ignores the `input` body, so only the sent kwargs pin the `input_audio` parts."""
+
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
     wav = BinaryContent(b'RIFF', media_type='audio/wav')
@@ -1786,6 +1788,8 @@ async def test_openai_responses_audio_input_maps_to_input_audio(allow_model_requ
 
 
 async def test_openai_responses_audio_input_refused_before_download(allow_model_requests: None):
+    """Not a VCR test: a pre-request guard, raised before anything is sent."""
+
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
 
@@ -1798,6 +1802,8 @@ async def test_openai_responses_audio_input_refused_before_download(allow_model_
 
 
 async def test_openai_responses_audio_url_checked_after_download(allow_model_requests: None):
+    """Not a VCR test: a pre-request guard on the downloaded content type, raised before the model request."""
+
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
 
@@ -1814,17 +1820,22 @@ async def test_openai_responses_audio_url_checked_after_download(allow_model_req
 
 
 @pytest.mark.parametrize(
-    ('model_name', 'media_type', 'unsupported'),
-    [('gpt-4o', 'audio/mpeg', 'audio files'), ('gpt-6.3-astra', 'audio/flac', 'audio/flac files')],
+    ('model_name', 'media_type', 'error'),
+    [
+        ('gpt-4o', 'audio/mpeg', r"model 'gpt-4o' cannot read audio files"),
+        ('gpt-6.3-astra', 'audio/flac', r"model 'gpt-6\.3-astra' cannot read audio/flac files"),
+    ],
 )
 async def test_openai_responses_uploaded_audio_refused(
-    allow_model_requests: None, model_name: str, media_type: str, unsupported: str
+    allow_model_requests: None, model_name: str, media_type: str, error: str
 ):
+    """Not a VCR test: a pre-request guard, raised before anything is sent."""
+
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel(model_name, provider=OpenAIProvider(openai_client=mock_client))
     uploaded = UploadedFile(file_id='file-abc', provider_name='openai', media_type=media_type)
 
-    with pytest.raises(UserError, match=f'cannot read {unsupported}'):
+    with pytest.raises(UserError, match=error):
         await model.request(
             [
                 ModelRequest(parts=[UserPromptPart('Record it')]),
@@ -1837,6 +1848,8 @@ async def test_openai_responses_uploaded_audio_refused(
 
 
 async def test_openai_responses_audio_tool_return_noted_without_audio_input(allow_model_requests: None):
+    """Not a VCR test: cassette matching ignores the `input` body, so only the sent kwargs pin the note."""
+
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-6.2-astra', provider=OpenAIProvider(openai_client=mock_client))
 
@@ -1860,6 +1873,8 @@ async def test_openai_responses_audio_tool_return_noted_without_audio_input(allo
     [('gpt-6.3-astra', True), ('gpt-6.2-astra', False), ('gpt-5.6', False), ('gpt-audio', False)],
 )
 def test_openai_responses_audio_input_profile(model_name: str, expected: bool):
+    """Not a VCR test: profile resolution makes no request."""
+
     provider = OpenAIProvider(api_key='test')
     profile = OpenAIResponsesModel(model_name, provider=provider).profile
     assert profile.get('supports_audio_file_input') is expected
@@ -1870,6 +1885,8 @@ def test_openai_responses_audio_input_profile(model_name: str, expected: bool):
 
 @pytest.mark.parametrize(('model_name', 'opt_in'), [('gpt-5.6', True), ('gpt-6.3-astra', False)])
 def test_openai_responses_audio_input_user_profile(model_name: str, opt_in: bool):
+    """Not a VCR test: profile resolution makes no request."""
+
     model = OpenAIResponsesModel(
         model_name,
         provider=OpenAIProvider(api_key='test'),
