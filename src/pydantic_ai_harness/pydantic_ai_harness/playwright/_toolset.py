@@ -1063,15 +1063,21 @@ class _Blocked:
 
 @dataclass(frozen=True)
 class ApprovalTarget:
-    """The tab and top-level origin a browser call acts on, bound when the call is held for approval."""
+    """The open tabs and their top-level origins when a browser call was held for approval."""
 
-    page: _Page | None
-    """The active tab, or `None` before the browser starts."""
+    tabs: tuple[tuple[_Page, str], ...]
     tab: int | None
-    origin: str | None
+    """Index of the active tab in `tabs`, or `None` when no open tab is active."""
+
+    @property
+    def origin(self) -> str | None:
+        return None if self.tab is None else self.tabs[self.tab][1]
 
     def describe(self) -> str:
-        return 'no page' if self.tab is None else f'tab {self.tab} at {self.origin}'
+        if self.tab is None:
+            return 'no page'
+        others = ', '.join(origin for index, (_, origin) in enumerate(self.tabs) if index != self.tab)
+        return f'tab {self.tab} at {self.origin}' + (f' (other tabs: {others})' if others else '')
 
 
 approved_target: ContextVar[ApprovalTarget | None] = ContextVar('approved_target', default=None)
@@ -2182,11 +2188,9 @@ class PlaywrightBrowserSession:
             pass
 
     def approval_target(self) -> ApprovalTarget:
-        """The tab and origin a call made now would act on."""
-        page = self.page
-        if page is None:
-            return ApprovalTarget(None, None, None)
-        return ApprovalTarget(page, self.pages.index(page), _url_origin(page.url))
+        """The tabs a call made now could act on, and which is active."""
+        tab = self.pages.index(self.page) if self.page in self.pages else None
+        return ApprovalTarget(tuple((page, _url_origin(page.url)) for page in self.pages), tab)
 
     async def open_tab(self) -> _Page:
         """Open a blank tab in the same context, wire it, and make it active."""
@@ -2638,13 +2642,6 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         async with self._operation_lock:
             if (error := self._timeout_error(timeout_ms)) is not None:
                 return error
-            if (approved := approved_target.get()) is not None and approved != (
-                current := self._session.approval_target()
-            ):
-                return self._truncate_output(
-                    f'Error: the browser moved since this call was approved, from {approved.describe()} '
-                    f'to {current.describe()}. Call it again to approve it for this page.'
-                )
             deadlines = self._deadlines(timeout_ms)
             # The configured budget, not what is left of it: the error copy tells the
             # model how long the call was allowed, which a countdown would understate.
@@ -2660,6 +2657,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 page: _Page | None = None
                 try:
                     page = await self._session.ensure_page()
+                    if (moved := self._moved_since_approval()) is not None:
+                        return self._error(moved)
                     return await body(page, deadlines)
                 except PlaywrightError as exc:
                     return self._error(self._playwright_error(action, exc, reported))
@@ -3540,7 +3539,19 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             with self._session.tracer.start_as_current_span(
                 f'browser {action}', attributes={'browser.action': action, 'browser.outcome': 'ok'}
             ):
+                if (moved := self._moved_since_approval()) is not None:
+                    return self._error(moved)
                 return body()
+
+    def _moved_since_approval(self) -> str | None:
+        """The refusal for an approved call whose tabs changed since it was held, else `None`."""
+        approved = approved_target.get()
+        if approved is None or approved == (current := self._session.approval_target()):
+            return None
+        return (
+            f'Error: the browser moved since this call was approved, from {approved.describe()} '
+            f'to {current.describe()}. Call it again to approve it for this page.'
+        )
 
     def _render_events(self, events: list[BrowserEvent], label: str) -> str:
         """Render browser events as bounded, model-facing lines, keeping the recent ones.

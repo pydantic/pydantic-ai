@@ -4211,8 +4211,20 @@ class TestApprovalBinding:
 
     @pytest.mark.parametrize('moved_to', [None, 'https://elsewhere.example/'])
     @pytest.mark.parametrize('stage', ['after_tool_validate', 'before_tool_execute'])
+    @pytest.mark.parametrize(
+        ('tool', 'tool_args'),
+        [
+            ('type_text', {'selector': '#q', 'text': 'secret'}),
+            ('handle_next_dialog', {'accept': True, 'prompt_text': 'secret'}),
+        ],
+    )
     async def test_approved_call_runs_only_on_the_page_it_was_held_on(
-        self, monkeypatch: pytest.MonkeyPatch, moved_to: str | None, stage: str
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        moved_to: str | None,
+        stage: str,
+        tool: str,
+        tool_args: dict[str, object],
     ) -> None:
         page = _FakePage()
         _install_fake_driver(monkeypatch, page)
@@ -4223,7 +4235,7 @@ class TestApprovalBinding:
             if not returns:
                 return ModelResponse(parts=[ToolCallPart('navigate', {'url': 'https://example.com/'})])
             if returns[0].tool_name == 'navigate':
-                return ModelResponse(parts=[ToolCallPart('type_text', {'selector': '#q', 'text': 'secret'}, 'held')])
+                return ModelResponse(parts=[ToolCallPart(tool, tool_args, 'held')])
             return ModelResponse(parts=[TextPart(str(returns[0].content))])
 
         hooks: Hooks[None] = Hooks()
@@ -4231,7 +4243,7 @@ class TestApprovalBinding:
         async def hold(
             ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
         ) -> ValidatedToolArgs:
-            if call.tool_name == 'type_text' and not ctx.tool_call_approved:
+            if call.tool_name == tool and not ctx.tool_call_approved:
                 raise ApprovalRequired({'reason': 'types text'})
             return args
 
@@ -4258,7 +4270,8 @@ class TestApprovalBinding:
         )
         assert held == [{'held': {'reason': 'types text', **target}}]
         if moved_to is None:
-            assert page.filled == [('#q', 'secret')]
+            assert not result.output.startswith('Error')
+            assert page.filled == ([('#q', 'secret')] if tool == 'type_text' else [])
         else:
             assert page.filled == []
             assert result.output == (
@@ -4321,6 +4334,18 @@ class TestApprovalBinding:
             'https://example.com. Call it again to approve it for this page.'
         ) in result.output
         assert 'echo: hi' in result.output
+
+    def test_a_change_to_any_open_tab_moves_the_target(self) -> None:
+        session = PlaywrightBrowserSession()
+        active, other = _FakePage(), _FakePage(url='https://other.example/')
+        session.page, session.pages = active, [active, other]
+        held = session.approval_target()
+        assert held == session.approval_target()
+        other.url = 'https://elsewhere.example/'
+        assert held != session.approval_target()
+        assert held.describe() == 'tab 0 at https://example.com (other tabs: https://other.example)'
+        session.pages = []
+        assert session.approval_target().describe() == 'no page'
 
 
 # --- Package surface --------------------------------------------------------
