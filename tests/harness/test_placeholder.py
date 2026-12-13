@@ -137,6 +137,26 @@ def test_root_exports_guardrail_types_and_constants():
         assert getattr(pydantic_ai_harness, name) is getattr(module, name)
 
 
+@pytest.mark.parametrize(
+    'root_name,module_name,name',
+    [
+        ('CDP_BROWSER_DEFAULT_ALLOWED_METHODS', 'cdp_browser', 'DEFAULT_ALLOWED_CDP_METHODS'),
+        ('DEFAULT_ALLOWLIST_REACH', 'cdp_browser', 'DEFAULT_ALLOWLIST_REACH'),
+        ('DEFAULT_RESOLVED_KINDS', 'cdp_browser', 'DEFAULT_RESOLVED_KINDS'),
+        ('DEFAULT_ALLOWLIST_REACH', 'playwright', 'DEFAULT_ALLOWLIST_REACH'),
+        ('DEFAULT_RESOLVED_KINDS', 'playwright', 'DEFAULT_RESOLVED_KINDS'),
+        ('FILE_SYSTEM_DEFAULT_TOOL_NAMES', 'file_system', 'DEFAULT_TOOL_NAMES'),
+        ('PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS', 'playwright', 'DEFAULT_ACTION_TIMEOUT_MS'),
+        ('PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS', 'playwright', 'DEFAULT_MAX_CONTENT_TOKENS'),
+        ('PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS', 'playwright', 'DEFAULT_NAVIGATION_TIMEOUT_MS'),
+    ],
+)
+def test_root_exports_subpackage_defaults(root_name: str, module_name: str, name: str):
+    module = importlib.import_module(f'pydantic_ai_harness.{module_name}')
+    assert root_name in pydantic_ai_harness.__all__
+    assert getattr(pydantic_ai_harness, root_name) is getattr(module, name)
+
+
 def test_lazy_import_unknown():
     with pytest.raises(AttributeError, match='has no attribute'):
         pydantic_ai_harness.__getattr__('Nonexistent')
