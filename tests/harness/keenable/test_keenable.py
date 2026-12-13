@@ -290,6 +290,12 @@ class TestKeenableSearchToolset:
     cannot be relied on to produce.
     """
 
+    async def test_only_absolute_web_citations(self) -> None:
+        rows = [_result(url) for url in ('javascript:void(0)', 'https:///missing', 'https://[bad', 'HTTP://a.dev')]
+        client = FakeClient(results=rows)
+        output = await _toolset(client).web_search('q')
+        assert [source['url'] for source in output.metadata['sources']] == ['HTTP://a.dev']
+
     async def test_web_search_requests_max_results_and_trims_to_it(self):
         client = FakeClient(results=[_result(f'https://example.com/{i}') for i in range(10)])
 
