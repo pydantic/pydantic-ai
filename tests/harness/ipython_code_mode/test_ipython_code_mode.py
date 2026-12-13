@@ -285,7 +285,7 @@ class TestIPythonCodeMode:
             'Runtime error:\nxxxxxxxxxx\n[output truncated: 11 more characters were dropped]'
         )
         assert re.search(
-            r'(?s)\n\[output truncated: \d+ more characters were dropped\]\n.{24}\nValueError: boom$', after_output
+            r'(?s)\n\[output truncated: \d+ more characters were dropped\]\n.{23}\nValueError: boom$', after_output
         )
         assert '\x1b[' not in huge_message + after_output
 

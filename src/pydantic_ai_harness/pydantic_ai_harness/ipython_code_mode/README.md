@@ -129,7 +129,7 @@ The last expression of the code is returned without a `print()`, following Code 
 | Displayed images | A list: the printed text if any, the images, then the result if any |
 | Printed output and an image result | A list: the printed text, then the image |
 
-Printed output combines `stdout`, `stderr`, and the text of non-image displays, in order. Together with the last expression and any traceback, it is capped at 10,485,760 characters per call. Images are capped at 16 per call and 10 MiB in total. What doesn't fit is dropped, and the output says how much. A long traceback keeps its end, at least 2,000 characters, so the exception line is always there.
+Printed output combines `stdout`, `stderr`, and the text of non-image displays, in order. Together with the last expression and any traceback, it is capped at 10,485,760 characters per call. Images are capped at 16 per call and 10 MiB in total. What doesn't fit is dropped, and the output says how much. A long traceback keeps its end, at least 2,000 characters, so the exception message is usually there.
 
 ## Errors, timeouts, and restarts
 

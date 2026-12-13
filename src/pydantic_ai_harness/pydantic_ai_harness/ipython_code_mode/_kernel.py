@@ -229,9 +229,8 @@ class _Collector:
         if len(text) <= budget:
             self.size += len(text)
             return text
-        frames, _, last = text.rpartition('\n')
-        last = last[:budget]
-        kept = f'{frames[len(frames) - budget + len(last) :]}\n{last}' if len(last) < budget else last
+        last = text.rpartition('\n')[2]
+        kept = text[-budget:] if len(last) < budget else last[:budget]
         self.size += len(kept)
         return f'{self._char_notice(len(text) - len(kept))}\n{kept}'
 
