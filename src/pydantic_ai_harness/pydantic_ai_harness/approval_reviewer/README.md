@@ -206,7 +206,7 @@ Either way, what the reviewer is shown leaves the process: a call's arguments go
 
 ## Learning from the person's decisions
 
-A fixed question answers for everyone. To have the reviewer decide the way one person does, pass that person's earlier approve and deny decisions as `past_decisions`: a sequence of `ApprovalDecision`s, oldest first, or a function that loads them, called for each review.
+A fixed question answers for everyone. To have the reviewer decide the way one person does, pass that person's earlier approve and deny decisions as `past_decisions`: a sequence of `ApprovalDecision`s, oldest first, or a function that loads them. A scored review calls the function twice (once to choose the path, once when scoring), so keep it cheap and free of side effects.
 
 With at least one decision on record, the reviewer stops answering `question`. It is shown the person's most recent `examples` (default 200; `0` turns the record off) decisions, on every tool, in a `<past_decisions>` block: each call's tool and arguments, the reviewer's score when it had one, and the person's decision and reason. Then it scores the call with two questions:
 

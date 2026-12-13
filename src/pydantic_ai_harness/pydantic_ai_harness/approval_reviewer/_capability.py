@@ -214,7 +214,10 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     past_decisions: Sequence[ApprovalDecision] | Callable[[], Sequence[ApprovalDecision]] = field(
         default=(), repr=False
     )
-    """The person's own earlier approve and deny decisions, oldest first, or a function that loads them for each review.
+    """The person's own earlier approve and deny decisions, oldest first, or a function that loads them.
+
+    A scored review calls the function twice, once to choose the path and once inside the `score` operation, so keep it
+    cheap and free of side effects.
 
     When there are any, the reviewer stops answering `question`: it is shown the most recent `examples` of them, on
     every tool, and scores the call with `approve_question` and `harm_question` instead. Record only decisions the
