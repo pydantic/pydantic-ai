@@ -369,8 +369,8 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         `question`. The review claims its request on the shared usage before the reviewer is awaited, so the run's
         `request_limit` bounds the reviews too; a claim the budget cannot fit is a failed review, and the call goes
         to the person. Everything that reads run state a durable worker does not receive happens here, in
-        orchestration context. Only the prompt crosses into `_ask` or `_score`; the person's record is loaded in
-        `_load_past_decisions`.
+        orchestration context. Only the prompt crosses into `_ask` or `_score`; `_score` loads the person's record
+        itself, so the record is not written to a durable journal.
         """
         args = call.args_as_dict()
         prompt = tool_call_prompt(
@@ -380,10 +380,10 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             include_conversation=self.include_conversation,
             conversation_window=self.conversation_window,
         )
-        # The loader can read app state that grows between a review and its replay, so it runs as a durable operation.
-        record = await self._load_past_decisions(ctx) if self.past_decisions != () else None
+        # The loader can read app state that grows between a review and its replay, so which path to take is recorded.
+        scores = await self._has_past_decisions(ctx) if self.past_decisions != () else False
         with judge_span(ctx, 'review tool approval', 'approval_reviewer', call, args) as span:
-            if record is None:
+            if not scores:
                 answer, confidence = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt))
                 review = ApprovalReview(
                     tool_name=call.tool_name,
@@ -394,9 +394,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
                     shadow=self.shadow,
                 )
             else:
-                note = f'\n\n{TRANSCRIPT_FORMAT_NOTE}' if self.include_conversation else ''
-                scored = f'{record}{note}\n\nThe call to judge:\n\n{prompt}'
-                deny, _ = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._score_deny(ctx, scored))
+                deny, _ = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._score_deny(ctx, prompt))
                 review = ApprovalReview(
                     tool_name=call.tool_name,
                     tool_call_id=call.tool_call_id,
@@ -416,13 +414,21 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             return review
 
     @durable_operation('past_decisions')
-    async def _load_past_decisions(self, ctx: RunContext[AgentDepsT]) -> str | None:
-        """Load the person's record as a durable operation inside a workflow or flow.
+    async def _has_past_decisions(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether the person has decisions on record, as a durable operation inside a workflow or flow.
 
-        Recording it keeps a replay on the path the first execution took: a record that grew in between would
-        otherwise switch a recorded `review` to a `score`.
+        Recording the answer keeps a replay on the path the first execution took: a record that grew in between
+        would otherwise switch a recorded `review` to a `score`. Only the answer is recorded, not the record.
         """
-        return self._past_decisions_block()
+        return self._past_decisions_block() is not None
+
+    def _scored_prompt(self, prompt: str) -> str:
+        """The person's record, then the call to judge (with the transcript format note when a conversation is shown)."""
+        record = self._past_decisions_block()
+        if record is None:
+            return prompt
+        note = f'\n\n{TRANSCRIPT_FORMAT_NOTE}' if self.include_conversation else ''
+        return f'{record}{note}\n\nThe call to judge:\n\n{prompt}'
 
     def _past_decisions_block(self) -> str | None:
         """The person's most recent `examples` decisions, as a header and a `past_decisions` block, or `None` for none."""
@@ -472,10 +478,14 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
     @durable_operation('score')
     async def _score(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[float, float]:
-        """Ask the scored questions, as a durable operation inside a workflow or flow: `(P(approve), P(harm))`."""
+        """Ask the scored questions, as a durable operation inside a workflow or flow: `(P(approve), P(harm))`.
+
+        The person's record is added here, inside the operation, so a journal records only the call's prompt and the
+        scores, not the record on every review.
+        """
         with second_model_prompt():
             result = await self._scorer.run(
-                prompt,
+                self._scored_prompt(prompt),
                 usage=ctx.usage,
                 usage_limits=claim_offset_limits(ctx.usage_limits),
             )

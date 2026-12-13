@@ -742,6 +742,9 @@ class TestDurableExecution:
             'scored__capability__shell-reviewer.score',
         } <= names
         assert 'scored__capability__shell-reviewer.review' not in names
+        [score_key] = [key for name, key in bound.calls if name == 'scored__capability__shell-reviewer.score']
+        assert '<tool_call>' in str(score_key)
+        assert 'past_decisions' not in str(score_key), 'the record stays out of the journal'
 
     async def test_a_reviewer_without_an_id_cannot_bind_to_a_durable_agent(self) -> None:
         with pytest.raises(UserError, match='needs an explicit `id`'):
@@ -1013,6 +1016,17 @@ class TestLearningFromThePerson:
         loaded.append(ApprovalDecision(tool_name='danger', args={'x': 1}, approved=True))
         await agent.run('go')
         assert ran == ['danger:1'], 'the scored review approved'
+
+    async def test_a_record_emptied_before_scoring_scores_the_call_alone(self) -> None:
+        prompts: list[str] = []
+        loads = [[ApprovalDecision(tool_name='danger', args={'x': 2}, approved=True)], []]
+        agent = _agent(
+            _reviewer(_scoring_model(1.0, 0.0, prompts=prompts), past_decisions=lambda: loads.pop(0)),
+            outer=_outer_model(_danger()),
+            ran=[],
+        )
+        await agent.run('go')
+        assert prompts == ['<tool_call>\n{"tool_name": "danger", "arguments": {"x": 1}}\n</tool_call>']
 
     async def test_a_past_decision_cannot_close_its_block(self) -> None:
         prompts: list[str] = []

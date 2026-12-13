@@ -350,7 +350,7 @@ Each review's model usage is added to the outer run's usage and respects its usa
 
 ## Durable execution
 
-Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.review`, or `.score` for a review scored against the person's past decisions, so a replay reuses the recorded answer instead of asking the model again: a call approved on the first execution is approved on every replay, and the reviewer is billed once. With `past_decisions` set, the record each review is shown is loaded as its own operation, `<agent>__capability__<id>.past_decisions`, so a record that grew before a replay does not change the recorded path.
+Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.review`, or `.score` for a review scored against the person's past decisions, so a replay reuses the recorded answer instead of asking the model again: a call approved on the first execution is approved on every replay, and the reviewer is billed once. With `past_decisions` set, whether the person has decisions on record is recorded as its own operation, `<agent>__capability__<id>.past_decisions`, so a record that grew before a replay does not change the recorded path. The record itself is read inside the `score` operation and is not written to the journal.
 
 `on_review` is not part of the durable operation, so a replay calls it again with the recorded review. Deduplicate on `ApprovalReview.tool_call_id` when the callback writes to an external system.
 
