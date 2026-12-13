@@ -52,7 +52,7 @@ _RESULT_MIME = 'application/vnd.pydantic-ai.result+json'
 _IMAGE_MIMES = ('image/png', 'image/jpeg', 'image/gif', 'image/webp')
 
 MAX_OUTPUT_CHARS = 10 * 1024 * 1024
-"""Characters and image bytes kept per cell across output, result, images, and traceback; the rest is dropped."""
+"""Characters of output, result, and traceback kept per cell, and separately image bytes; the rest is dropped."""
 
 MAX_IMAGE_COUNT = 16
 """Maximum images kept per cell across displays and the last expression; the rest are dropped."""
@@ -129,7 +129,7 @@ CellOutcome = Literal['ok', 'error', 'interrupted', 'restarted', 'died']
 
 @dataclass
 class CellResult:
-    """What one cell produced, capped together at `MAX_OUTPUT_CHARS` and `MAX_IMAGE_COUNT`."""
+    """What one cell produced, capped by `MAX_OUTPUT_CHARS` and `MAX_IMAGE_COUNT`."""
 
     outcome: CellOutcome = 'ok'
     output: str = ''
@@ -150,6 +150,7 @@ class _Collector:
     chunks: list[str] = field(default_factory=list[str])
     size: int = 0
     dropped: int = 0
+    image_bytes: int = 0
     kept_images: int = 0
     dropped_images: int = 0
     idle: bool = False
@@ -190,18 +191,16 @@ class _Collector:
         value = json.loads(encoded) if isinstance(encoded, str) else data.get('text/plain')
         if isinstance(value, str):
             self.cell.result = self._truncate(value)
-            return
-        serialized = json.dumps(value)
-        if self.size + len(serialized) <= MAX_OUTPUT_CHARS:
-            self.size += len(serialized)
-            self.cell.result = value
+        elif isinstance(encoded, str) and self.size + len(encoded) > MAX_OUTPUT_CHARS:
+            self.cell.result = self._truncate(encoded)
         else:
-            self.cell.result = self._truncate(serialized)
+            self.size += len(encoded or '')
+            self.cell.result = value
 
     def _keep_image(self, image: BinaryImage) -> bool:
-        if self.kept_images < MAX_IMAGE_COUNT and self.size + len(image.data) <= MAX_OUTPUT_CHARS:
+        if self.kept_images < MAX_IMAGE_COUNT and self.image_bytes + len(image.data) <= MAX_OUTPUT_CHARS:
             self.kept_images += 1
-            self.size += len(image.data)
+            self.image_bytes += len(image.data)
             return True
         self.dropped_images += 1
         return False

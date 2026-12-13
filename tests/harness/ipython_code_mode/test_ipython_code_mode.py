@@ -280,6 +280,17 @@ class TestIPythonCodeMode:
         assert 'a' * 25 not in retry
         assert '\x1b[' not in retry
 
+    async def test_images_do_not_use_the_traceback_budget(
+        self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_OUTPUT_CHARS', 1000)
+        (_, retry) = await _run(
+            IPythonCodeMode(kernel=kernel),
+            f'from IPython.display import Image, display\nbig = {_PNG * 14!r}',
+            "display(Image(data=big))\nraise ValueError('boom')",
+        )
+        assert 'ValueError: boom' in retry
+
     async def test_images_past_the_count_and_size_limits_are_dropped(
         self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
     ) -> None:
