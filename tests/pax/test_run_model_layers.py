@@ -614,6 +614,7 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
                 'openai_reasoning_effort': 'high',
                 'anthropic_cache': True,
                 'anthropic_thinking_mode': 'adaptive',
+                'anthropic_effort': 'max',
                 'custom_params': {
                     'store': True,
                     'reasoning.effort': 'high',
@@ -641,6 +642,7 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
                     'openai_reasoning_summary': 'detailed',
                     'openai_text_verbosity': 'low',
                     'temperature': 0.3,
+                    'anthropic_effort': 'max',
                     'thinking': False,
                 },
             )
@@ -679,11 +681,13 @@ async def test_supplied_agent_service_tier_covers_codex_speed(tmp_path: Path) ->
 
 
 async def test_supplied_agent_thinking_keeps_reasoning_defaults_it_does_not_override(tmp_path: Path) -> None:
-    """An agent's `thinking` drops only the effort Pax would send in its place, not the summary or context defaults."""
+    """An effort-level `thinking` drops only the efforts sent in its place, not the summary or context defaults."""
     recorder = Recorder()
     agent = Agent(recorder.resolve('openai:gpt-6'), deps_type=type(None), model_settings=ModelSettings(thinking='high'))
-    await run_turn(tmp_path, settings=Settings(model=None), agent=agent, recorder=recorder)
+    saved: dict[str, dict[str, JsonValue]] = {'openai:gpt-6': {'anthropic_effort': 'max'}}
+    await run_turn(tmp_path, settings=Settings(model=None), saved=saved, agent=agent, recorder=recorder)
     [(_, settings)] = recorder.calls
     assert 'openai_reasoning_effort' not in settings
+    assert 'anthropic_effort' not in settings
     assert settings.get('openai_reasoning_summary') == 'detailed'
     assert settings.get('openai_reasoning_context') == 'all_turns'
