@@ -162,8 +162,9 @@ together when it changed. Pinned in the `[playwright]` extra as
   that turn off Reporting API and NEL uploads. Verified 2026-12-12 against 1.61.0
   through 1.66.0 and Chromium 159. Source:
   <https://source.chromium.org/chromium/chromium/src/+/main:services/network/public/cpp/features.cc>.
-  Re-check: run `test_the_installed_bundle_lists_playwrights_features` and the
-  real-Chromium suite, or grep the bundle for `disabledFeatures = [`.
+  Re-check: run `test_the_installed_bundle_lists_playwrights_features` and
+  `test_a_launched_browser_queues_no_report`, or grep the bundle for
+  `disabledFeatures = [`.
 """
 
 from __future__ import annotations
@@ -208,8 +209,9 @@ from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
 try:
+    import playwright  # only to find the driver bundle
+
     # `TargetClosedError` is not re-exported from `playwright.async_api`; see the module docstring.
-    import playwright
     from playwright._impl._errors import TargetClosedError as TargetClosedError
     from playwright.async_api import (
         Error as PlaywrightError,
@@ -447,6 +449,17 @@ _FEATURE_SWITCHES: dict[anyio.Path, tuple[str, ...]] = {}
 """The `--disable-features` switch read from each driver bundle, which cannot change within a process."""
 
 
+def _feature_switches(bundle: str) -> tuple[str, ...] | None:
+    """Playwright's `--disable-features` from its driver `bundle` plus Reporting and NEL, or `None` if not read exactly."""
+    listed, _, rest = bundle.partition('disabledFeatures = [')[2].partition(']')
+    lines = [line for raw in listed.splitlines() if (line := raw.strip()) and not line.startswith('//')]
+    matches = [_PLAYWRIGHT_FEATURE.fullmatch(line) for line in lines]
+    if not rest.startswith('.filter(') or not matches or not all(matches):
+        return None
+    features = ','.join(match.group(1) for match in matches if match)
+    return (f'--disable-features={features},Reporting,NetworkErrorLogging',)
+
+
 async def _enforced_policy_launch_args() -> tuple[str, ...]:
     """Chromium switches a browser the session launches gets under an enforced policy.
 
@@ -457,16 +470,10 @@ async def _enforced_policy_launch_args() -> tuple[str, ...]:
     """
     if (switches := _FEATURE_SWITCHES.get(_PLAYWRIGHT_BUNDLE)) is None:
         try:
-            source = await _PLAYWRIGHT_BUNDLE.read_text('utf-8')
+            switches = _feature_switches(await _PLAYWRIGHT_BUNDLE.read_text('utf-8'))
         except OSError:
-            source = ''
-        listed, _, rest = source.partition('disabledFeatures = [')[2].partition(']')
-        lines = [line for raw in listed.splitlines() if (line := raw.strip()) and not line.startswith('//')]
-        matches = [_PLAYWRIGHT_FEATURE.fullmatch(line) for line in lines]
-        if rest.startswith('.filter(') and matches and all(matches):
-            features = ','.join(match.group(1) for match in matches if match)
-            switches = (f'--disable-features={features},Reporting,NetworkErrorLogging',)
-        else:
+            switches = None
+        if switches is None:
             warnings.warn(
                 f"Playwright's disabled features could not be read from {_PLAYWRIGHT_BUNDLE}, so the browser keeps "
                 'the Reporting API and Network Error Logging, whose reports skip the egress policy.',
