@@ -2740,8 +2740,8 @@ def test_settings_store_creates_owner_only_directory_and_database(
         if not checked:
             checked = True
             assert database == path
-            assert path.is_file() and path.stat().st_size == 0
             if os.name != 'nt':  # pragma: no branch
+                assert path.is_file() and path.stat().st_size == 0
                 assert path.parent.stat().st_mode & 0o777 == 0o700
                 assert path.stat().st_mode & 0o777 == 0o600
         return real_connect(database, timeout=timeout)
@@ -2787,7 +2787,7 @@ def test_settings_store_tightens_existing_permissions_without_losing_data(
         assert path.stat().st_mode & 0o777 == 0o600
 
 
-def test_settings_store_preserves_explicit_parent_directory_permissions(tmp_path: Path) -> None:
+def test_settings_store_preserves_existing_custom_database_permissions(tmp_path: Path) -> None:
     shared = tmp_path / 'shared'
     shared.mkdir(mode=0o755)
     shared.chmod(0o755)
@@ -2807,7 +2807,7 @@ def test_settings_store_preserves_explicit_parent_directory_permissions(tmp_path
     assert reopened.load().model == 'test'
     if os.name != 'nt':  # pragma: no branch
         assert shared.stat().st_mode & 0o777 == 0o755
-        assert path.stat().st_mode & 0o777 == 0o600
+        assert path.stat().st_mode & 0o777 == 0o644
 
 
 def test_settings_store_uses_sqlite_creation_without_chmod_on_windows(

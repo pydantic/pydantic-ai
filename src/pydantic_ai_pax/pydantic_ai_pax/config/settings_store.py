@@ -6,7 +6,7 @@ import re
 import sqlite3
 import stat
 from collections.abc import Collection, Generator, Iterable, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -147,15 +147,15 @@ class SettingsStore:
         if os.name == 'nt':
             self.path.parent.mkdir(parents=True, exist_ok=True)
         else:
-            tighten_parent = path is None or (
-                self.path.parent.exists() and self.path.parent.resolve() == config_dir().resolve()
-            )
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if tighten_parent:
+            own = path is None or self.path.parent.resolve() == config_dir().resolve()
+            if own:
                 self.path.parent.chmod(0o700)
-            with suppress(FileExistsError):
+            try:
                 os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            self.path.chmod(0o600)
+            except FileExistsError:
+                if own:
+                    self.path.chmod(0o600)
         with self._connect() as connection:
             version = connection.execute('PRAGMA user_version').fetchone()[0]
             if version not in (0, 1):
