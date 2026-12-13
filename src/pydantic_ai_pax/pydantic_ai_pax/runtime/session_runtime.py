@@ -35,9 +35,11 @@ from rich.console import Console, RenderableType
 
 from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
+from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
@@ -92,6 +94,8 @@ from pydantic_ai_pax.plugins import (
     SessionEndReason,
     SessionStart,
     TaskProgress,
+    TranscriptBlock,
+    TranscriptSelection,
     TurnEnd,
     TurnStart,
     bare_screen,
@@ -137,6 +141,7 @@ from pydantic_ai_pax.runtime.session import (
     runs_unwrapped,
     shell_line_workspace,
     supplies_workspace,
+    unreachable_workspace,
     wrapped_shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
@@ -180,8 +185,10 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import (
     find_queued,
     input_kind,
 )
+from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
+from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
@@ -749,6 +756,7 @@ def create_shell(
         model_settings=context.model_settings,
         composer=ask_in_composer,
         append_to_draft=lambda text: shell.append_to_draft(text),
+        transcript_blocks=lambda: shell.transcript_blocks(),
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
         title_state=lambda: shell.terminal.title_state if shell.terminal is not None else None,
@@ -1073,6 +1081,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
     _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
+    _closing: bool = field(default=False, init=False, repr=False)
+    _selections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
@@ -1184,7 +1194,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.process.live.add(self)
 
     async def close(self, reason: SessionEndReason) -> None:
-        """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
+        """Name the input this drops, end this session's plugins, and leave the process's live sessions.
+
+        A new selection is refused from here on, and a plugin's selection handler still running is cancelled and
+        awaited first: a handler that swallows its cancellation holds `close` up.
+        """
+        self._closing = True
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),
             *((entry.text, '') for entry in self._queued_prompts()),
@@ -1207,6 +1222,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             try:
                 try:
                     try:
+                        await cancel_and_drain(*self._selections)
                         await self.session.save_unsaved_turn()
                     finally:
                         await self.session.close_models()
@@ -1798,6 +1814,44 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._mid_turn_commands.send_nowait(text)
         return True
 
+    def select(self, spans: Callable[[], Sequence[SelectedSpan]]) -> None:
+        """Tell plugins which assistant text the user selected; see `Plugin.on_transcript_selection`.
+
+        `spans` is only called when a plugin handles the selection.
+
+        Called from the input reader callback, so it spawns a task, with or without a turn running.
+        """
+        if self._closing or not self.loader.handles(TranscriptSelection):
+            return
+        events = [
+            TranscriptSelection(block=block, start=start, end=end)
+            for part, start, end in spans()
+            if (block := self._block_of(part))
+        ]
+        if events:
+            # One task per selection, so a drag over several answers reaches the plugin in transcript order.
+            task = asyncio.create_task(self._fire_in_order(events))
+            self._selections.add(task)
+            task.add_done_callback(self._selections.discard)
+
+    async def _fire_in_order(self, events: Sequence[TranscriptSelection]) -> None:
+        async with self.loader.hold():
+            for event in events:
+                if self._closing:
+                    return
+                await self.loader.fire(event)
+
+    def _block_of(self, part: TextPart) -> TranscriptBlock | None:
+        located = self.session.locate_part(part)
+        return None if located is None else TranscriptBlock(response=located[0], part_index=located[1])
+
+    def transcript_blocks(self) -> Sequence[TranscriptBlock]:
+        """The finished assistant text parts this session's live transcript shows, oldest first; none without one."""
+        surface = self.console.file
+        if not isinstance(surface, PromptSurface):
+            return ()
+        return [block for part in surface.transcript.parts() if (block := self._block_of(part))]
+
     async def _serve_mid_turn(self, commands: MemoryObjectReceiveStream[str]) -> None:
         async with commands, create_task_group() as menus:
             async for text in commands:
@@ -2003,7 +2057,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         run_level=run_level,
                     )
                 )
-        except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
+            if place is None and (supplier := unreachable_workspace(configured, session.messages)) is not None:
+                raise UserError(
+                    f"This conversation's commands run in {type(supplier).__name__}, "
+                    'which `!` lines cannot reach. Nothing ran.'
+                )
+        except Exception as exc:  # noqa: BLE001 -- a refused line, or a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
         if place is not None:

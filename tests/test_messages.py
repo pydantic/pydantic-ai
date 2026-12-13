@@ -2298,7 +2298,8 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
     """History saved before records existed can't tell its files from mappings shaped like them.
 
     A mapping is rebuilt only into what `sanitize_messages` would let a client submit: an HTTP(S) URL with
-    `force_download` reset. A provider file URL or an uploaded file stays a mapping, even one a tool returned.
+    `force_download` reset. A provider file URL, a YouTube URL or an uploaded file stays a mapping, even one a tool
+    returned.
     """
     items: list[FileUrl | UploadedFile] = [
         DocumentUrl('https://example.com/report.txt', force_download='allow-local'),
@@ -2307,6 +2308,7 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
         UploadedFile('file-1', 'openai'),
         DocumentUrl('https://storage.googleapis.com/bucket/report.pdf'),
         DocumentUrl('https://generativelanguage.googleapis.com/v1beta/files/report', media_type='application/pdf'),
+        VideoUrl('https://www.youtube.com/watch?v=lCdaVNyHtjU'),
     ]
     messages: list[ModelMessage] = [
         ModelRequest(parts=[ToolReturnPart(tool_name='t', content=items, tool_call_id='c')])
@@ -2325,6 +2327,7 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
             dumped[3],
             dumped[4],
             dumped[5],
+            dumped[6],
         ]
     )
 

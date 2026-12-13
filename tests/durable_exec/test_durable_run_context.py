@@ -36,7 +36,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._instrumentation import record_denied_tool_call
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     BaseDurabilityCapability,
@@ -116,6 +116,42 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
     assert [pending.enqueue_id for pending in effects.enqueued] == [enqueue_id]
     assert effects.emitted == [progress]
     assert progress.tool_name == 'capture'
+
+
+async def test_tool_call_payload_carries_the_tools_capability():
+    """A tool call's payload says which capability the tool belongs to, `None` for the application's, so `attributed_to`
+    answers inside the unit as it does in-process. A payload without a tool to name carries nothing, and fails closed.
+
+    A unit test: what it pins is the payload an engine carries, which no provider response shows.
+    """
+    payloads: dict[str, dict[str, Any]] = {}
+
+    def application(ctx: RunContext[None]) -> str:
+        payloads['application'] = _round_trip(ctx)
+        return 'ok'
+
+    def owned(ctx: RunContext[None]) -> str:
+        payloads['owned'] = _round_trip(ctx)
+        return 'ok'
+
+    owner = Capability[None](id='owner')
+    owner.tool(owned)
+    agent = Agent(TestModel(), name='example', deps_type=type(None), tools=[application], capabilities=[owner])
+    await agent.run('hello')
+    payloads['no-tool'] = _round_trip(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
+
+    assert {name: payload.get('_tool_capability_id', 'absent') for name, payload in payloads.items()} == snapshot(
+        {'application': None, 'owned': 'owner', 'no-tool': 'absent'}
+    )
+    borrowed = Capability[None](id='borrowed')
+    application_ctx = DurableRunContext.restore(payloads['application'], deps=None, agent=agent, engine_spec=SPEC)
+    assert application_ctx.attributed_to(borrowed)._own_capability() is borrowed  # pyright: ignore[reportPrivateUsage]
+    owned_ctx = DurableRunContext.restore(payloads['owned'], deps=None, agent=agent, engine_spec=SPEC)
+    with pytest.raises(UserError, match="already belongs to capability 'owner'"):
+        owned_ctx.attributed_to(borrowed)
+    no_tool_ctx = DurableRunContext.restore(payloads['no-tool'], deps=None, agent=agent, engine_spec=SPEC)
+    with pytest.raises(UserError, match="can't tell whether its tool belongs to a capability"):
+        no_tool_ctx.attributed_to(borrowed)
 
 
 async def test_restore_carries_user_id():
