@@ -15,7 +15,7 @@ import os
 import re
 import stat
 from collections.abc import AsyncGenerator, Iterable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -452,7 +452,12 @@ def _oversized_candidates(
 
 
 def _above_file_limit(root: Path, paths: set[bytes]) -> set[bytes]:
-    return {p for p in paths if (root / os.fsdecode(p)).lstat().st_size > MAX_UNTRACKED_BYTES}
+    large: set[bytes] = set()
+    for p in paths:
+        with suppress(FileNotFoundError):
+            if (root / os.fsdecode(p)).lstat().st_size > MAX_UNTRACKED_BYTES:
+                large.add(p)
+    return large
 
 
 def _unchanged_files(
@@ -462,17 +467,18 @@ def _unchanged_files(
     unchanged: set[bytes] = set()
     for rel in paths.intersection(oids):
         path = root / os.fsdecode(rel)
-        st = path.lstat()
-        mode = b'100755' if st.st_mode & stat.S_IXUSR else b'100644'
-        if not stat.S_ISREG(st.st_mode) or modes[rel] != mode:
-            continue
-        digest = hashlib.sha256() if len(oids[rel]) == 64 else hashlib.sha1()
-        digest.update(f'blob {st.st_size}\0'.encode())
-        with path.open('rb') as stream:
-            while chunk := stream.read(65536):
-                digest.update(chunk)
-        if digest.hexdigest() == oids[rel]:
-            unchanged.add(rel)
+        with suppress(FileNotFoundError):
+            st = path.lstat()
+            mode = b'100755' if st.st_mode & stat.S_IXUSR else b'100644'
+            if not stat.S_ISREG(st.st_mode) or modes[rel] != mode:
+                continue
+            digest = hashlib.sha256() if len(oids[rel]) == 64 else hashlib.sha1()
+            digest.update(f'blob {st.st_size}\0'.encode())
+            with path.open('rb') as stream:
+                while chunk := stream.read(65536):
+                    digest.update(chunk)
+            if digest.hexdigest() == oids[rel]:
+                unchanged.add(rel)
     return unchanged
 
 
@@ -629,27 +635,25 @@ async def _dirty_tracked_statuses(
     return {parts[idx + 1]: ('D' if parts[idx] == b'D' else 'M') for idx in range(0, len(parts) - 1, 2)}
 
 
-async def _attributes_changed(root: Path, candidates: Sequence[bytes]) -> bool:
+def _untracked_attributes(root: Path, candidates: Sequence[bytes], tracked: dict[bytes, str]) -> bool:
+    parents = {parent for p in candidates for parent in Path(os.fsdecode(p)).parents}
+    return any(
+        os.fsencode(path) not in tracked and (root / path).is_file() for path in (d / '.gitattributes' for d in parents)
+    )
+
+
+async def _attributes_changed(root: Path, candidates: Sequence[bytes], tracked: dict[bytes, str]) -> bool:
     return bool(
         any(p == b'.gitattributes' or p.endswith(b'/.gitattributes') for p in candidates)
         or await git_diff.run_git(
             root, 'diff-index', '--cached', '--name-only', 'HEAD', '--', ':(glob)**/.gitattributes', isolated=True
         )
-        or await git_diff.run_git(
-            root,
-            'ls-files',
-            '--others',
-            '--ignored',
-            '--exclude-standard',
-            '--',
-            ':(glob)**/.gitattributes',
-            isolated=True,
-        )
+        or await to_thread.run_sync(_untracked_attributes, root, candidates, tracked)
     )
 
 
 async def _filtered_paths(
-    root: Path, candidates: Sequence[bytes], clean_drivers: frozenset[str], *, has_head: bool
+    root: Path, candidates: Sequence[bytes], clean_drivers: frozenset[str], *, tracked: dict[bytes, str], has_head: bool
 ) -> frozenset[bytes]:
     """Return paths in `candidates` whose `HEAD` or working-tree `filter` attribute names a configured clean/process driver.
 
@@ -658,7 +662,7 @@ async def _filtered_paths(
     payload = b''.join(c + b'\0' for c in candidates)
     drivers = {name.encode() for name in clean_drivers}
     sources: list[tuple[str, ...]] = [()]
-    if has_head and await _attributes_changed(root, candidates):
+    if has_head and await _attributes_changed(root, candidates, tracked):
         sources.append(('--source=HEAD',))
     matched: set[bytes] = set()
     for source in sources:
@@ -692,10 +696,12 @@ async def _converted_placeholders(
     unchanged = [rel for rel in staged if rel in staged_oids and prev_oids.get(rel) == staged_oids[rel]]
     if not unchanged:
         return {}
-    disk_bytes = await to_thread.run_sync(_read_regular_files, root, unchanged)
     sha256 = len(next(iter(staged_oids.values()))) == 64
     hidden: dict[bytes, bytes] = {}
-    for rel, actual in disk_bytes.items():
+    for rel in unchanged:
+        actual = (await to_thread.run_sync(_read_regular_files, root, [rel])).get(rel)
+        if actual is None:
+            continue
         expected = await git_diff.run_git(
             root,
             *filter_args,
@@ -823,7 +829,7 @@ async def _snapshot_working_tree(
         }
         filter_targets = sorted(candidates.keys() - nested)
         filtered: frozenset[bytes] = (
-            await _filtered_paths(root, filter_targets, clean_drivers, has_head=has_head)
+            await _filtered_paths(root, filter_targets, clean_drivers, tracked=prev_oids, has_head=has_head)
             if clean_drivers and filter_targets
             else frozenset()
         )

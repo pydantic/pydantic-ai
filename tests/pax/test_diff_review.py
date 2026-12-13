@@ -1413,6 +1413,10 @@ async def test_head_gitattributes_keeps_filter_protection_when_worktree_lifts_it
         mp.setattr(git_diff, 'run_git', old_git_no_source)
         old_bundle = await load_review_bundle(repo, conversation_id='lift-old-git', persistent=True)
         git(repo, 'checkout', '--', '.gitattributes')
+        (repo / '.gitignore').write_text('vendor/\n')
+        vendor = repo / 'vendor' / 'x'
+        vendor.mkdir(parents=True)
+        (vendor / '.gitattributes').write_text('*.enc -filter\n')
         (repo / 'ordinary.txt').write_text('plain text')
         ordinary = await load_review_bundle(repo, conversation_id='ordinary', persistent=True)
         files = {f.path: f for f in ordinary.uncommitted.files}
@@ -1491,3 +1495,18 @@ async def test_ignored_attributes_do_not_lift_head_filter(repo: Path) -> None:
     (sub / 'sample.enc').write_text('test fixture')
     bundle = await load_review_bundle(repo, conversation_id='ignored-attrs', persistent=True)
     assert [(f.path, f.note) for f in bundle.uncommitted.files] == [('sub/sample.enc', 'Filtered file, not diffed.')]
+
+
+async def test_dirty_file_removed_after_listing(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = repo / 'a.py'
+    target.write_text('edited')
+    original = module._dirty_tracked_statuses
+
+    async def remove_after_listing(*args: Any, **kwargs: Any) -> dict[bytes, module.FileStatus]:
+        statuses = await original(*args, **kwargs)
+        await to_thread.run_sync(target.unlink)
+        return statuses
+
+    monkeypatch.setattr(module, '_dirty_tracked_statuses', remove_after_listing)
+    bundle = await load_review_bundle(repo, conversation_id='vanished', persistent=True)
+    assert [(f.path, f.status) for f in bundle.uncommitted.files] == [('a.py', 'D')]
