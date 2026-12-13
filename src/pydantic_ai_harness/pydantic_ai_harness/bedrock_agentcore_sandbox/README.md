@@ -24,7 +24,7 @@ pip install "pydantic-ai-harness[coder,bedrock-agentcore,anthropic]"
 
 The `bedrock-agentcore` extra installs `boto3`. The `coder` extra is there because the examples use `Coder`; the sandbox itself doesn't need it. The `anthropic` extra is there because the examples use an Anthropic model; swap it for your model provider's extra, and set `ANTHROPIC_API_KEY` for the examples.
 
-AWS credentials and the region come from boto3's usual configuration: environment variables, `~/.aws`, or an instance role. They need the `bedrock-agentcore:StartCodeInterpreterSession`, `bedrock-agentcore:InvokeCodeInterpreter` and `bedrock-agentcore:StopCodeInterpreterSession` permissions.
+AWS credentials and the region come from boto3's usual configuration: environment variables, `~/.aws`, or an instance role. Pass `session=` a `boto3.Session` to use its credentials and region instead. They need the `bedrock-agentcore:StartCodeInterpreterSession`, `bedrock-agentcore:InvokeCodeInterpreter` and `bedrock-agentcore:StopCodeInterpreterSession` permissions.
 
 ## Quick start
 
@@ -190,11 +190,47 @@ async def stop_failed_run(ctx: RunContext[None], *, error: BaseException) -> Age
 agent = Agent('anthropic:claude-opus-5-5', capabilities=[sandbox, Coder(), hooks])
 ```
 
+## Use different credentials for each user
+
+`BedrockAgentCoreSandbox(session=boto3.Session(profile_name='tenant-a'))` uses one `boto3.Session` for the capability, instead of boto3's default credential chain, which the whole process shares. When each user brings their own AWS role, supply the workspace from a capability of your own that builds the session from the run's `deps`:
+
+```python {names="defined"}
+from dataclasses import dataclass
+
+import boto3
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandboxBackend
+from pydantic_ai_harness.coder import Coder
+
+
+@dataclass
+class User:
+    aws_profile: str
+
+
+@dataclass
+class UsersAgentCore(AbstractCapability[User]):
+    def get_workspace(self, ctx: RunContext[User], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        if ref is not None and ref.provider != 'bedrock-agentcore':
+            return None
+        session = boto3.Session(profile_name=ctx.deps.aws_profile, region_name='us-east-1')
+        return BedrockAgentCoreSandboxBackend(session=session, ref=ref)
+
+
+agent = Agent('anthropic:claude-opus-5-5', deps_type=User, capabilities=[UsersAgentCore(), Coder()])
+```
+
+- Stop a user's session with that user's credentials: `await BedrockAgentCoreSandbox(session=session).destroy(ref)`.
+- Under [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/), `deps` are stored in the workflow's history. Put a user ID there, and build the session in `get_workspace` on the worker.
+
 ## Configuration
 
 | Option | What it does |
 | --- | --- |
-| `region_name` | AWS region of the code interpreter. Default: `None`, boto3's configured region. A ref does not record its region, so reattach with the region the session was started in. |
+| `session` | A `boto3.Session` whose credentials and region to use. Default: `None`, boto3's default credential chain. Code only: an agent spec cannot set it. |
+| `region_name` | AWS region of the code interpreter. Default: `None`, the region of `session`, or boto3's configured one. A ref does not record its region, so reattach with the region the session was started in. |
 | `code_interpreter` | The code interpreter a new session runs in: `aws.codeinterpreter.v1`, or the id of one you created, for example with public or VPC network mode. Default: `'aws.codeinterpreter.v1'`. An unknown one fails on first use. |
 | `session_timeout` | Seconds a new session lives, counted from its start. Default: `900` (15 minutes); at most `28800` (8 hours). |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `None`, the session's own (`/opt/amazon/genesis1p-tools/var` on `aws.codeinterpreter.v1`). Created in a new session; in an attached session it must already exist. |
@@ -202,7 +238,7 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[sandbox, Coder(), hooks
 | `authority` | Who wrote the session's files. A capability that puts a file's text in the prompt gives it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. |
 | `path_authority` | Levels for some directories and files, overriding `authority` under them. The longest matching path wins. Paths are in the session, relative to the working directory or absolute, and `~` isn't expanded. Default: `None`. |
 
-`code_interpreter` and `session_timeout` only shape a new session. The other options also apply when you reattach, and `destroy` uses `region_name`.
+`code_interpreter` and `session_timeout` only shape a new session. The other options also apply when you reattach, and `destroy` uses `session` and `region_name`.
 
 `BedrockAgentCoreSandbox` works under asyncio and Trio: boto3 calls run in worker threads.
 

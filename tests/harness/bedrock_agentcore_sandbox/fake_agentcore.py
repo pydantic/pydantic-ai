@@ -14,6 +14,7 @@ the real service only produces on its own schedule.
 from __future__ import annotations
 
 import builtins
+import functools
 import itertools
 import os
 import re
@@ -25,13 +26,14 @@ import types
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from typing_extensions import TypedDict
 
 if TYPE_CHECKING:
+    import boto3
     from mypy_boto3_bedrock_agentcore.literals import TaskStatusType
     from mypy_boto3_bedrock_agentcore.type_defs import (
         CodeInterpreterStreamOutputTypeDef,
@@ -44,8 +46,9 @@ Outcome = BaseException | Sequence[Mapping[str, object]]
 
 
 class ClientSettings(TypedDict):
-    """What `boto3.client` was given besides the service name."""
+    """What `boto3.client` was given besides the service name, and the `aws_session` it was built from."""
 
+    session: str | None
     region_name: str | None
     config: Config
 
@@ -261,11 +264,17 @@ class FakeAgentCore:
         self._lock = threading.Lock()
         self.module = types.SimpleNamespace(client=self.client)
 
-    def client(self, service_name: str, *, region_name: str | None, config: Config) -> FakeClient:
+    def client(
+        self, service_name: str, *, region_name: str | None, config: Config, session: str | None = None
+    ) -> FakeClient:
         assert service_name == 'bedrock-agentcore'
-        self.clients.append({'region_name': region_name, 'config': config})
+        self.clients.append({'session': session, 'region_name': region_name, 'config': config})
         # `Config` sets its options as instance attributes, which botocore's type stubs do not declare.
         return FakeClient(self, single_attempt=vars(config)['retries'] == {'total_max_attempts': 1})
+
+    def aws_session(self, name: str) -> boto3.Session:
+        """A `boto3.Session` stand-in whose clients record `name`."""
+        return cast('boto3.Session', types.SimpleNamespace(client=functools.partial(self.client, session=name)))
 
     def queue(self, name: str, outcome: Outcome) -> None:
         """Replace the next `name` call with `outcome`: an exception to raise, or stream events to return."""
