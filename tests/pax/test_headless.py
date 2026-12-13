@@ -558,11 +558,12 @@ async def test_headless_sanitizes_stderr_error_only_on_tty(
         assert '\x1b[31m' in captured.err
 
 
-async def test_headless_tty_json_preserves_unicode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize('tty', [False, True])
+async def test_headless_json_preserves_unicode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tty: bool
 ) -> None:
     payload = '10\u202fkm\xa0👨\u200d👩 \x9b'
-    monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: tty)
     code = await headless.run_headless(
         text='go',
         settings=Settings(model=None),
@@ -573,5 +574,8 @@ async def test_headless_tty_json_preserves_unicode(
     )
     assert code == 0
     out = capsys.readouterr().out
-    assert '\x9b' not in out
+    if tty:
+        assert '\x9b' not in out
+    else:
+        assert '\x9b' in out
     assert json.loads(out) == {'output': payload}
