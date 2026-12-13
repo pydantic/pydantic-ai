@@ -306,7 +306,7 @@ class SpanNode:
         )
 
     def _name_matches(self, query: SpanQuery) -> bool:
-        if (name_equals := query.get('name_equals')) and self.name != name_equals:
+        if (name_equals := query.get('name_equals')) is not None and self.name != name_equals:
             return False
         if (name_contains := query.get('name_contains')) and name_contains not in self.name:
             return False

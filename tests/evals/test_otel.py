@@ -264,6 +264,7 @@ async def test_span_node_matches(span_tree: SpanTree):
     # Test matches by name
     assert child1_node.matches(SpanQuery(name_equals='child1'))
     assert not child1_node.matches(SpanQuery(name_equals='child2'))
+    assert not child1_node.matches(SpanQuery(name_equals=''))
 
     # Test matches by attributes
     assert child1_node.matches(SpanQuery(has_attributes={'level': '1', 'type': 'important'}))
