@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import pytest
 from rich.console import Console
 from rich.style import Style
-from rich.text import Text
+from rich.text import Span, Text
 from termflow.ansi.utils import visible_length
 
 from pydantic_ai import (
@@ -30,7 +30,7 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileEdited
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.rendering import linkify_text
+from pydantic_ai_pax.ui.rendering.rendering import MAX_LINK, linkify_text
 from tests.conftest import no_leaked_tasks
 
 
@@ -367,7 +367,14 @@ def test_linkify_text_emits_osc8_on_tty_and_plain_when_piped() -> None:
     assert visible_length(tty_line) == len(sample)
     assert piped_output.getvalue() == f'{sample}\n'
 
-    # Edge cases: URL at start with no trailing text, plain text without URLs, and empty string.
-    assert linkify_text('https://example.com').spans[0].style == Style(link='https://example.com')
-    assert linkify_text('no links here').plain == 'no links here'
+    assert linkify_text('https://example.com').spans == [Span(0, 19, Style(link='https://example.com'))]
+    assert linkify_text('no links here').spans == []
     assert linkify_text('').plain == ''
+
+
+@pytest.mark.parametrize(
+    'url', ['https://example.com/\x07x', 'https://example.com/\x1b]8;;x', f'https://example.com/{"a" * MAX_LINK}']
+)
+def test_linkify_text_leaves_unsafe_urls_unlinked(url: str) -> None:
+    """A URL with terminal controls, or too long to repeat per row, stays plain text."""
+    assert linkify_text(f'see {url}').spans == []
