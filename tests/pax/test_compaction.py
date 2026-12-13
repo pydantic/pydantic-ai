@@ -28,7 +28,6 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
-    NativeCompaction,
     ResolveModelId,
 )
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
@@ -73,6 +72,7 @@ from pydantic_ai_pax.builtin_plugins.compaction import (
     CompactionPlugin,
     CompactionSettings,
     CompactionSource,
+    NativeFirst,
     build_chain,
     build_threshold,
 )
@@ -851,14 +851,6 @@ class NativeModel(FunctionModel):
         )
 
 
-def strategy_kinds(chain: FallbackCompaction[None]) -> list[type[object]]:
-    """The chain's strategies' types, any `NativeCompaction` as that."""
-    return [
-        NativeCompaction if isinstance(strategy, NativeCompaction) else type(strategy)
-        for strategy in chain.fallback_chain
-    ]
-
-
 def compaction_contents(messages: Sequence[ModelMessage]) -> list[str | None]:
     return [part.content for message in messages for part in message.parts if isinstance(part, CompactionPart)]
 
@@ -955,7 +947,7 @@ async def test_compact_falls_to_the_chain_when_native_compaction_has_nothing_to_
 @pytest.mark.parametrize(
     ('settings', 'explicit', 'chain'),
     [
-        ({}, False, [NativeCompaction, SummarizingCompaction, SlidingWindowCompaction]),
+        ({}, False, [NativeFirst, SummarizingCompaction, SlidingWindowCompaction]),
         ({}, True, [SummarizingCompaction, SlidingWindowCompaction]),
         ({'native': False}, False, [SummarizingCompaction, SlidingWindowCompaction]),
         ({'strategy': 'truncation'}, False, [SlidingWindowCompaction]),
@@ -967,14 +959,14 @@ def test_native_compaction_leads_only_the_automatic_summarizing_chain(
 ) -> None:
     """`/compact` asks the conversation for it instead, so the request reads the conversation's prompt cache."""
     built = build_chain(CompactionSettings.model_validate(settings), explicit=explicit)
-    assert strategy_kinds(built) == chain
+    assert [type(strategy) for strategy in built.fallback_chain] == chain
 
 
 def protected_tails(chain: FallbackCompaction[None]) -> list[int | None]:
     """The `keep_tokens` of each strategy in the chain that keeps a tail, in fallback order."""
     tails: list[int | None] = []
     for strategy in chain.fallback_chain:
-        if isinstance(strategy, NativeCompaction):  # The provider decides what it keeps.
+        if isinstance(strategy, NativeFirst):  # The provider decides what it keeps.
             continue
         assert isinstance(strategy, SummarizingCompaction | SlidingWindowCompaction)
         tails.append(strategy.keep_tokens)
@@ -2125,8 +2117,8 @@ async def test_the_chain_without_a_decision_model_is_unchanged(
     plugin_host = decision_host('compaction', decision_model=decision_model, judge=NAME, console=console)
     compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
     assert isinstance(compaction, CompactionPlugin)
-    assert strategy_kinds(compaction.chain) == [
-        NativeCompaction,
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [
+        NativeFirst,
         SummarizingCompaction,
         SlidingWindowCompaction,
     ]
@@ -2138,7 +2130,7 @@ async def test_the_chain_without_a_decision_model_is_unchanged(
 @pytest.mark.parametrize(
     ('strategy', 'chain'),
     [
-        ('summarization', [NativeCompaction, RelevanceCompaction, SummarizingCompaction, SlidingWindowCompaction]),
+        ('summarization', [NativeFirst, RelevanceCompaction, SummarizingCompaction, SlidingWindowCompaction]),
         ('truncation', [RelevanceCompaction, SlidingWindowCompaction]),
     ],
 )
@@ -2152,7 +2144,7 @@ async def test_a_decision_model_puts_relevance_compaction_ahead_of_the_strategy(
     )
     compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
     assert isinstance(compaction, CompactionPlugin)
-    assert strategy_kinds(compaction.chain) == chain
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == chain
     relevance = compaction.chain.fallback_chain[chain.index(RelevanceCompaction)]
     assert isinstance(relevance, RelevanceCompaction)
     assert relevance.model is judge and relevance.keep_tokens == 9000

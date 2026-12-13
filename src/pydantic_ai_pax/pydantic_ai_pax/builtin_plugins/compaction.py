@@ -19,11 +19,11 @@ import shutil
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Literal, Self
 
 import anyio.to_thread
 from pydantic import (
@@ -433,7 +433,7 @@ def build_chain(
             )
             chain = [relevance, *chain]
     if _native(config) and not explicit:
-        chain = [_NativeFirst(), *chain]
+        chain = [NativeFirst(), *chain]
     background = config.background_compaction and summarizer is not None
     return FallbackCompaction(
         fallback_chain=chain,
@@ -454,18 +454,21 @@ class _NotNative(Exception):
     """`/compact`'s provider compaction declined, failed or saved nothing: its explicit chain compacts instead."""
 
 
-class _NativeFirst(NativeCompaction):
-    """`NativeCompaction` leading the automatic chain, which ends the compaction instead under `_NATIVE_ONLY`.
+@dataclass
+class NativeFirst(AbstractCapability[object]):
+    """Core `NativeCompaction` leading the automatic chain, which ends the compaction instead under `_NATIVE_ONLY`.
 
     The conversation's agent holds the automatic chain, so `/compact` would otherwise fall through to it rather than
     to its own explicit chain.
     """
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    native: NativeCompaction = field(default_factory=NativeCompaction)
+
+    async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
         if not _NATIVE_ONLY.get():
-            return await super().compact_history(ctx, request)
+            return await self.native.compact_history(ctx, request)
         try:
-            result = await super().compact_history(ctx, request)
+            result = await self.native.compact_history(ctx, request)
         except (ModelAPIError, UnexpectedModelBehavior) as exc:
             raise _NotNative from exc
         if result is None or sum(estimate_message_tokens(result.messages)) >= sum(
@@ -774,7 +777,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         token = _NATIVE_ONLY.set(True)
         try:
             # An agent without this plugin's chain, such as a `Transcript`'s, gets it from `capabilities`.
-            await conversation.compact_history(capabilities=[_NativeFirst()])
+            await conversation.compact_history(capabilities=[NativeFirst()])
         except _NotNative:
             return None
         finally:
