@@ -537,7 +537,7 @@ class _SkillCommands(AbstractCapability[DepsT]):
         if skill is None:
             # Gone, or no longer a command, since the command checked it: the command line goes alone.
             return request_context
-        line = _command_line(ctx.messages, name)
+        line = _command_line(ctx.messages, name, recorded)
         # The line as the shell left it has `+high` and image markers out; another plugin may have rewritten it.
         arguments = recorded if line is None else line[2]
         text = skill.render(arguments)
@@ -596,10 +596,14 @@ class _SkillCommands(AbstractCapability[DepsT]):
         return True
 
 
-def _command_line(messages: Sequence[ModelMessage], name: str) -> tuple[UserPromptPart, int, str, str] | None:
-    """The run's prompt part holding the `/name` line, its place there, what follows `/name`, and text after the line.
+def _command_line(
+    messages: Sequence[ModelMessage], name: str, recorded: str
+) -> tuple[UserPromptPart, int, str, str] | None:
+    """The run's prompt part holding the `/name` line, its place there, the arguments, and text a plugin added after them.
 
-    `None` when another plugin rewrote the line. With Monty notes or images the prompt is a list that holds it.
+    The arguments are the command's own, `recorded`, when the line still holds them, multi-line ones included; else
+    what follows `/name` on its line, as the shell left it with `+high` and image markers out. `None` when another
+    plugin rewrote the line. With Monty notes or images the prompt is a list that holds it.
     """
     request = messages[-1]
     parts = request.parts if isinstance(request, ModelRequest) else ()
@@ -611,9 +615,13 @@ def _command_line(messages: Sequence[ModelMessage], name: str) -> tuple[UserProm
         if isinstance(item, str)
     ]
     for part, index, item in lines:
-        first, newline, rest = item.partition('\n')
-        if first.split(maxsplit=1)[:1] == [f'/{name}']:
-            return part, index, first.removeprefix(f'/{name}').strip(), newline + rest
+        if item.split(maxsplit=1)[:1] != [f'/{name}']:
+            continue
+        remainder = item.removeprefix(f'/{name}').strip()
+        if recorded and remainder.startswith(recorded):
+            return part, index, recorded, remainder.removeprefix(recorded)
+        first, newline, rest = remainder.partition('\n')
+        return part, index, first.strip(), newline + rest
     return None
 
 

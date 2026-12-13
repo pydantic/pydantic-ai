@@ -3493,8 +3493,8 @@ any skills, nothing is added to the prompt and the model gets no extra tool.
 Each skill is also a command: `/code-review src/app.py` sends the
 `code-review` skill as your next prompt, with `src/app.py` in place of
 `$ARGUMENTS`, or appended as `ARGUMENTS: src/app.py` when the skill has no
-`$ARGUMENTS`. Where its `SKILL.md` has no authority, as in an untrusted folder,
-also in a sandbox, your prompt is the command line and the skill follows it as the
+`$ARGUMENTS`. Where its `SKILL.md` has no authority, such as in an untrusted
+folder (a sandbox included), your prompt is the command line and the skill follows it as the
 repository's data. A skill outside the repository, such as a personal one, stays
 yours unless `workspace.untrusted_paths` covers it. The command
 reads the skill's `SKILL.md` again each time, so it sends your latest edits, and

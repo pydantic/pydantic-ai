@@ -1041,6 +1041,7 @@ Review src/app.py "quoted" carefully.\
         [
             ('trusted', 'user'),
             ('images', 'user'),
+            ('images-untrusted', 'none'),
             ('untrusted', 'none'),
             ('vendored', 'none'),
             ('sandbox', 'user'),
@@ -1099,12 +1100,12 @@ Review src/app.py "quoted" carefully.\
         if case.startswith('personal-lowered'):
             # A trusted folder, but `workspace.untrusted_paths` names the personal library.
             session.untrusted_paths = lambda: [str(home / '.agents' / 'skills')]
-        if case not in ('untrusted', 'personal', 'sandbox-untrusted', 'linked'):
+        if case not in ('untrusted', 'personal', 'sandbox-untrusted', 'linked', 'images-untrusted'):
             trust.decide(SettingsStore(tmp_path / 'config.db'), trusted=True)
         session.trust = trust
         # An automated turn first, such as a task report, leaves the skill for its command's.
         assert skill_command_parts(await turn(loaded, session, '', automated=True)) == []
-        images = [BinaryContent(b'png', media_type='image/png')] if case == 'images' else []
+        images = [BinaryContent(b'png', media_type='image/png')] if case.startswith('images') else []
         messages = await turn(loaded, session, submitted[0], images=images)
 
         parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
@@ -1126,16 +1127,18 @@ Review src/app.py "quoted" carefully.\
         assert skill_command_parts(await turn(loaded, session, submitted[0])) == []
 
     @pytest.mark.parametrize(
-        ('text', 'arguments'),
+        ('text', 'arguments', 'trusted'),
         [
             # The shell took `+high` out of the line before the run.
-            ('/review app.py', 'app.py'),
+            ('/review app.py', 'app.py', False),
             # Another plugin's `on_turn_start` prepended a ticket ID, so the command's own arguments go.
-            ('[T-1] /review app.py +high', 'app.py +high'),
+            ('[T-1] /review app.py +high', 'app.py +high', False),
+            # A trusted skill whose line was rewritten follows the prompt as the user's.
+            ('[T-1] /review app.py +high', 'app.py +high', True),
         ],
     )
     async def test_a_skill_command_sends_the_skill_with_its_turn_whatever_a_plugin_makes_of_the_text(
-        self, project: Path, text: str, arguments: str
+        self, tmp_path: Path, project: Path, text: str, arguments: str, trusted: bool
     ) -> None:
         write_skill(project / '.agents' / 'skills', 'review', body='Review $ARGUMENTS.')
         loaded, _ = await load_coder(submitted=[])
@@ -1146,15 +1149,30 @@ Review src/app.py "quoted" carefully.\
             workspace=project,
             plugins=[*loaded.capabilities],
         )
-        session.trust = WorkspaceTrust(scope=trust_scope(project))
+        trust = WorkspaceTrust(scope=trust_scope(project))
+        if trusted:
+            trust.decide(SettingsStore(tmp_path / 'config.db'), trusted=True)
+        session.trust = trust
 
         [sent] = skill_command_parts(await turn(loaded, session, text))
         assert str(sent.model_content()).endswith(f'Review {arguments}.')
+        assert sent.source.authority == ('user' if trusted else 'none')
 
-    async def test_a_trusted_skill_keeps_text_a_plugin_added_after_the_line(self, project: Path) -> None:
+    @pytest.mark.parametrize(
+        ('command', 'text', 'expected'),
+        [
+            ('/review app.py', '/review app.py\n\nContext: x', 'Review app.py.\n\nContext: x'),
+            # Multi-line arguments go whole into `$ARGUMENTS`, as on main.
+            ('/review first\nsecond', '/review first\nsecond', 'Review first\nsecond.'),
+        ],
+        ids=['added-after', 'multi-line'],
+    )
+    async def test_a_trusted_skill_keeps_text_a_plugin_added_after_the_line(
+        self, project: Path, command: str, text: str, expected: str
+    ) -> None:
         write_skill(project / '.agents' / 'skills', 'review', body='Review $ARGUMENTS.')
         loaded, _ = await load_coder(submitted=[])
-        await commands_of(loaded).execute_async('/review app.py')
+        await commands_of(loaded).execute_async(command)
         session = Session(
             create_stock_agent(TestModel(call_tools=[], custom_output_text='done')),
             deps=None,
@@ -1162,7 +1180,7 @@ Review src/app.py "quoted" carefully.\
             plugins=[*loaded.capabilities],
         )
 
-        messages = await turn(loaded, session, '/review app.py\n\nContext: x')
+        messages = await turn(loaded, session, text)
 
         prompt = [
             part.content
@@ -1172,7 +1190,7 @@ Review src/app.py "quoted" carefully.\
             if isinstance(part, UserPromptPart)
         ]
         assert isinstance(prompt[0], str)
-        assert prompt[0].endswith('Review app.py.\n\nContext: x')
+        assert prompt[0].endswith(expected)
 
     async def test_a_run_already_going_leaves_the_skill_for_its_commands_turn(self, project: Path) -> None:
         write_skill(project / '.agents' / 'skills', 'review', body='Review $ARGUMENTS.')
