@@ -1387,7 +1387,7 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     # docs/harness/smart-search.md
     'Where do we retry failed webhook deliveries?': 'In the webhook delivery worker.',
     # docs/harness/timers.md
-    'Check the deployment status in 5 minutes and report back.': 'The deployment finished and all health checks pass.',
+    'Remind me in 5 seconds to check the deployment.': 'Reminder: Check the deployment.',
     # docs/native-tools.md
     'Design a caching strategy for our API. Consult your advisor first.': 'Cache reads at the edge and invalidate on write.',
     'What does the collection say about pydantic?': 'Based on the collection, Pydantic is ...',
