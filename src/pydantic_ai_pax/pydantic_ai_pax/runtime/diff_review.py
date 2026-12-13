@@ -638,7 +638,8 @@ async def _dirty_tracked_statuses(
 def _untracked_attributes(root: Path, candidates: Sequence[bytes], tracked: dict[bytes, str]) -> bool:
     parents = {parent for p in candidates for parent in Path(os.fsdecode(p)).parents}
     return any(
-        os.fsencode(path) not in tracked and (root / path).is_file() for path in (d / '.gitattributes' for d in parents)
+        os.fsencode(path.as_posix()) not in tracked and (root / path).is_file()
+        for path in (d / '.gitattributes' for d in parents)
     )
 
 

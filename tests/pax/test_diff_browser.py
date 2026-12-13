@@ -1416,8 +1416,9 @@ def test_long_diff_lines_wrap_in_diff_pane(tmp_path: Path, monkeypatch: pytest.M
     tail_old = 'OLD_TAIL_MARKER'
     tail_new = 'NEW_TAIL_MARKER'
     pad = 'x' * 90
+    spaced = 'x' + ' ' * 89
     long_diff, _ = parse_unified_diff(
-        f'--- a/wide.py\n+++ b/wide.py\n@@ -1 +1 @@\n-{pad}{tail_old}\n+{pad}{tail_new}\n'
+        f'--- a/wide.py\n+++ b/wide.py\n@@ -1 +1 @@\n-{pad}{tail_old}\n+{spaced}{tail_new}\n'
     )
     wide_file = ReviewedFile(path='wide.py', status='M', added=1, removed=1, lines=long_diff)
     bundle = ReviewBundle(
@@ -1434,6 +1435,10 @@ def test_long_diff_lines_wrap_in_diff_pane(tmp_path: Path, monkeypatch: pytest.M
     text = plain_frame(frame)
     assert tail_old in text
     assert tail_new in text
+    wrapped = browser._wrap_cache.values()  # pyright: ignore[reportPrivateUsage]
+    assert any(
+        ''.join(Text.from_ansi(chunk).plain for chunk in chunks).endswith(spaced + tail_new) for chunks in wrapped
+    )
     assert all(visible_length(line) <= 79 for line in frame)
 
     # Move onto the removed long line (row 2), attach a note so resize rebuilds rows, and verify cursor stays pinned.

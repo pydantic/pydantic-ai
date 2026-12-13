@@ -8,7 +8,6 @@ import subprocess
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
 
 import pytest
 from anyio import to_thread
@@ -404,8 +403,15 @@ async def test_vanished_untracked_file_between_listing_and_snapshot_does_not_fai
     (repo / 'keep_new.py').write_text('ok = 1\n')
     real_run_git = git_diff.run_git
 
-    async def git_with_vanishing_file(workspace: Path, *args: str, **kwargs: Any) -> bytes:
-        result = await real_run_git(workspace, *args, **kwargs)
+    async def git_with_vanishing_file(
+        workspace: Path,
+        *args: str,
+        input: bytes | None = None,
+        index: Path | None = None,
+        timeout: float | None = None,
+        isolated: bool = False,
+    ) -> bytes:
+        result = await real_run_git(workspace, *args, input=input, index=index, timeout=timeout, isolated=isolated)
         if args and args[0] == 'ls-files' and '--others' in args:
             await to_thread.run_sync(transient.unlink)
         return result
@@ -454,8 +460,15 @@ async def test_snapshot_stages_only_checked_byte_exact_paths(repo: Path, monkeyp
     late = repo / 'late.enc'
     real_run_git = git_diff.run_git
 
-    async def git_creating_late_file(workspace: Path, *args: str, **kwargs: Any) -> bytes:
-        result = await real_run_git(workspace, *args, **kwargs)
+    async def git_creating_late_file(
+        workspace: Path,
+        *args: str,
+        input: bytes | None = None,
+        index: Path | None = None,
+        timeout: float | None = None,
+        isolated: bool = False,
+    ) -> bytes:
+        result = await real_run_git(workspace, *args, input=input, index=index, timeout=timeout, isolated=isolated)
         if args and args[0] == 'check-attr':
             await to_thread.run_sync(late.write_text, 'late secret\n')
         return result
@@ -1394,10 +1407,17 @@ async def test_head_gitattributes_keeps_filter_protection_when_worktree_lifts_it
     # On Git < 2.40 where `check-attr --source=HEAD` is unsupported, fail closed and keep raw bytes out of `.git/objects`.
     real_run_git = git_diff.run_git
 
-    async def old_git_no_source(workspace: Path, *args: str, **kwargs: Any) -> bytes:
+    async def old_git_no_source(
+        workspace: Path,
+        *args: str,
+        input: bytes | None = None,
+        index: Path | None = None,
+        timeout: float | None = None,
+        isolated: bool = False,
+    ) -> bytes:
         if args and args[0] == 'check-attr' and '--source=HEAD' in args:
             raise GitError("error: unknown option `source'")
-        return await real_run_git(workspace, *args, **kwargs)
+        return await real_run_git(workspace, *args, input=input, index=index, timeout=timeout, isolated=isolated)
 
     with monkeypatch.context() as mp:
         mp.setattr(git_diff, 'run_git', old_git_no_source)
@@ -1419,10 +1439,17 @@ async def test_head_gitattributes_keeps_filter_protection_when_worktree_lifts_it
     assert check_old.returncode != 0
 
     # Working-tree `check-attr` failures (not `--source=HEAD`) still surface as `ReviewError`.
-    async def broken_worktree_check_attr(workspace: Path, *args: str, **kwargs: Any) -> bytes:
+    async def broken_worktree_check_attr(
+        workspace: Path,
+        *args: str,
+        input: bytes | None = None,
+        index: Path | None = None,
+        timeout: float | None = None,
+        isolated: bool = False,
+    ) -> bytes:
         if args and args[0] == 'check-attr' and '--source=HEAD' not in args:
             raise GitError('check-attr failed')
-        return await real_run_git(workspace, *args, **kwargs)
+        return await real_run_git(workspace, *args, input=input, index=index, timeout=timeout, isolated=isolated)
 
     with monkeypatch.context() as mp:
         mp.setattr(git_diff, 'run_git', broken_worktree_check_attr)
@@ -1492,8 +1519,10 @@ async def test_dirty_file_removed_after_listing(repo: Path, monkeypatch: pytest.
     target.write_text('edited')
     original = module._dirty_tracked_statuses
 
-    async def remove_after_listing(*args: Any, **kwargs: Any) -> dict[bytes, module.FileStatus]:
-        statuses = await original(*args, **kwargs)
+    async def remove_after_listing(
+        root: Path, filter_args: Sequence[str], *, index: Path | None = None
+    ) -> dict[bytes, git_diff.FileStatus]:
+        statuses = await original(root, filter_args, index=index)
         await to_thread.run_sync(target.unlink)
         return statuses
 
