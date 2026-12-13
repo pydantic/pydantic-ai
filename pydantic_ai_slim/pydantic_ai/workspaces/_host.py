@@ -138,7 +138,7 @@ def _raise_command_timeout(
 
 
 _MAX_SYMLINKS = 40
-"""Symlinks `_share_target` follows; past them the rest is kept as written, so a long chain can't hide a share."""
+"""Symlinks `_share_target` follows before failing, so a long chain can't stop short of its target."""
 _LOCAL_DRIVE = re.compile(r'(\\\\[?.]\\)?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGNORECASE)
 """A drive on this machine: a letter or volume, maybe with the extended-length prefix, or none (a relative path)."""
 
@@ -152,7 +152,7 @@ def _realpath(path: str) -> str:
 
 
 def _share_target(path: str) -> str | None:
-    """Where the Windows `path` leads when a symlink on the way points at a network share or the chain is too long."""
+    """Where the Windows `path` leads when a symlink on the way points at a network share, else `None`."""
     drive, rest = ntpath.splitdrive(ntpath.normpath(path))
     location, parts, links = drive + '\\', rest.split('\\')[1:], 0
     while parts:
@@ -163,7 +163,7 @@ def _share_target(path: str) -> str | None:
             continue
         links += 1
         if links > _MAX_SYMLINKS:
-            return ntpath.join(location, *parts)
+            raise OSError(errno.ELOOP, 'too many symbolic links', path)
         if not _LOCAL_DRIVE.fullmatch(ntpath.splitdrive(target)[0]):
             return ntpath.normpath(ntpath.join(target, *parts))
         drive, rest = ntpath.splitdrive(ntpath.normpath(ntpath.join(ntpath.dirname(location), target)))

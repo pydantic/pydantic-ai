@@ -292,7 +292,8 @@ def test_realpath_does_not_follow_a_link_to_a_network_share(monkeypatch: pytest.
     assert _realpath(r'C:\repo\docs\x\..\y') == r'\\attacker\share\y'
     assert _realpath(r'C:\repo\lib\deep\z') == r'\\host\s\d\z'
     assert _realpath(r'C:\repo\unc\z') == r'\\?\UNC\host\s\z'
-    assert _realpath(r'C:\loop\z') == r'C:\loop\z'
+    with pytest.raises(OSError, match='too many symbolic links'):
+        _realpath(r'C:\loop\z')
     assert resolved == []
     _realpath(r'C:\repo\lib\file')
     assert resolved == [r'C:\repo\lib\file']
