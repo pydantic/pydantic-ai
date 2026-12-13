@@ -238,8 +238,25 @@ FamilyDefaults = Callable[[str], ModelSettings | None]
 _AGENT_SETTINGS: ContextVar[ModelSettings | None] = ContextVar('_AGENT_SETTINGS', default=None)
 """A supplied agent's own settings for the request being merged, as `ModelDefaults` found them."""
 
-_COVERED = {'thinking': ('openai_reasoning_',), 'cache': ('anthropic_cache',), 'service_tier': ('openai_service_tier',)}
-"""Provider-specific settings that take precedence over a unified one, so an agent's unified setting covers them."""
+_ANTHROPIC_CACHE = ('anthropic_cache', 'anthropic_cache_instructions', 'anthropic_cache_tool_definitions')
+
+
+def _covered(own: ModelSettings) -> set[str]:
+    """The provider-specific settings that would take precedence over a unified setting `own` sets.
+
+    As each model's `_settings_overriding_thinking` and provider cache settings name them.
+    """
+    covered: set[str] = set()
+    if 'thinking' in own:
+        covered |= {'openai_reasoning_effort', 'anthropic_thinking'}
+        if isinstance(own['thinking'], str):
+            covered.add('anthropic_effort')
+    if 'cache' in own:
+        covered.update(_ANTHROPIC_CACHE)
+    if 'service_tier' in own:
+        covered.add('openai_service_tier')
+    return covered
+
 
 _BODY_FIELDS = {
     'max_tokens': ('max_output_tokens', 'max_completion_tokens'),
@@ -267,11 +284,8 @@ def _beneath(settings: ModelSettings | None, own: ModelSettings | None) -> Model
     """
     if not settings or not own:
         return settings or ModelSettings()
-    covered = tuple(prefix for key, prefixes in _COVERED.items() if key in own for prefix in prefixes)
-    kept = cast(
-        ModelSettings,
-        {key: value for key, value in settings.items() if key not in own and not key.startswith(covered)},
-    )
+    dropped = own.keys() | _covered(own)
+    kept = cast(ModelSettings, {key: value for key, value in settings.items() if key not in dropped})
     body = settings.get('extra_body')
     if isinstance(body, dict):
         fields = _body_fields(own)
