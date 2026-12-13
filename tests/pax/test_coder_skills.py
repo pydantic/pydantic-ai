@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    TextContent,
     TextPart,
     ToolReturnPart,
     UserPromptPart,
@@ -45,7 +46,6 @@ from pydantic_ai_pax.builtin_plugins.coder import (
     CoderPlugin,
     CoderSettings,
     CoderSource,
-    _SkillCommands,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -532,8 +532,9 @@ class TestSkillCatalog:
         seen = await run_once(loaded, project)
 
         # A `Skills` that found nothing stays bound, so a skill added mid-session reaches the next turn's catalog.
-        assert bound_types(loaded) == (
-            [Coder, WarnOnCacheBusts] if settings else [Coder, WarnOnCacheBusts, Skills, _SkillCommands]
+        # By name: Pax's `/reload` in an earlier test imports `coder` anew.
+        assert [kind.__name__ for kind in bound_types(loaded)] == (
+            ['Coder', 'WarnOnCacheBusts'] if settings else ['Coder', 'WarnOnCacheBusts', 'Skills', '_SkillCommands']
         )
         assert list(loaded.commands) == []
         assert 'load_capability' not in seen.tools
@@ -945,14 +946,14 @@ class TestSkillCommands:
         self, tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         skill = write_skill(project / '.agents' / 'skills', 'review', body='Review $ARGUMENTS carefully.')
-        prompts: list[str] = []
+        texts: list[str] = []
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            prompts.extend(
-                part.content
-                for part in messages[-1].parts
-                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
-            )
+            for part in messages[-1].parts:
+                content: object = getattr(part, 'content', None)
+                for item in content if isinstance(content, list) else [content]:  # pyright: ignore[reportUnknownVariableType]
+                    if isinstance(item, str | TextContent):
+                        texts.append(item if isinstance(item, str) else item.content)
             yield 'reviewed'
 
         output = io.StringIO()
@@ -968,10 +969,12 @@ class TestSkillCommands:
             ),
         )
 
-        # The folder is untrusted, so the skill follows the command line as the repository's data, never as a prompt.
-        assert prompts[0] == '/review src/app.py "quoted"'
-        assert f'{skill.resolve()}/SKILL.md' in prompts[1]
-        assert not any('carefully' in prompt for prompt in prompts)
+        # The folder is untrusted, so the skill follows the command line framed as the repository's data.
+        assert texts[0] == '/review src/app.py "quoted"'
+        assert f'{skill.resolve()}/SKILL.md' in texts[1]
+        framed = ''.join(texts[2:])
+        assert framed.startswith('<skill_command>')
+        assert 'Review src/app.py "quoted" carefully.' in framed
         assert 'reviewed' in output.getvalue()
 
     def test_the_shell_takes_a_prompt_only_from_a_running_command(self, tmp_path: Path) -> None:
@@ -1008,16 +1011,18 @@ class TestSkillCommands:
             ('vendored', 'none'),
             ('sandbox', 'none'),
             ('personal', 'user'),
+            ('personal-lowered', 'none'),
         ],
     )
     async def test_a_skill_command_sends_the_skill_as_it_is_now_at_its_files_authority(
         self, tmp_path: Path, project: Path, home: Path, case: str, authority: str
     ) -> None:
         # A personal skill stays yours in an untrusted project.
-        library = {'vendored': 'node_modules/kit/skills', 'personal': '~/.agents/skills'}.get(case, '.agents/skills')
-        skill = write_skill(
-            home / '.agents' / 'skills' if case == 'personal' else project / library, 'review', body='Old steps.'
+        personal = case.startswith('personal')
+        library = (
+            '~/.agents/skills' if personal else 'node_modules/kit/skills' if case == 'vendored' else '.agents/skills'
         )
+        skill = write_skill(home / '.agents' / 'skills' if personal else project / library, 'review', body='Old steps.')
         submitted: list[str] = []
         loaded, _ = await load_coder({'skill_folders': [library]}, submitted=submitted)
         (skill / 'SKILL.md').write_text('---\ndescription: Help.\n---\n\nNew steps.\n', encoding='utf-8')
@@ -1036,6 +1041,9 @@ class TestSkillCommands:
             ],
         )
         trust = WorkspaceTrust(scope=trust_scope(project))
+        if case == 'personal-lowered':
+            # A trusted folder, but `workspace.untrusted_paths` names the personal library.
+            session.untrusted_paths = lambda: [str(home / '.agents' / 'skills')]
         if case not in ('untrusted', 'personal'):
             trust.decide(SettingsStore(tmp_path / 'config.db'), trusted=True)
         session.trust = trust
