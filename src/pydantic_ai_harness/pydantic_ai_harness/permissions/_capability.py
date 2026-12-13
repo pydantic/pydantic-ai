@@ -29,6 +29,7 @@ from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions._protected import (
     ProtectedMatch,
     command_locations,
+    names_variable,
     protected_matches,
     working_dir,
     write_locations,
@@ -167,8 +168,8 @@ class PermissionRequest:
     protected_matches: tuple[ProtectedMatch, ...] = ()
     """The `protected_paths` this call matched, each with the location it matched, in the order found.
 
-    Empty for a call held for another reason, for one of `protected_commands`, or for a command whose paths can't be
-    checked, which counts as protected.
+    Empty for a call held for another reason, for one of `protected_commands`, for a command whose paths can't be
+    checked, which counts as protected, or for one naming an environment variable, which may hold a secret.
     """
 
 
@@ -447,7 +448,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     ) -> tuple[ProtectedMatch, ...] | None:
         """The `protected_paths` a protected file write or command matched, `None` when it isn't protected.
 
-        Empty for one of `protected_commands`, or a command that can't be checked and so counts as protected.
+        Empty for one of `protected_commands`, a command that can't be checked and so counts as protected, or one
+        naming a variable, whose value, maybe a secret, the request's metadata would otherwise hold.
         """
         action, text = subject
         if not (self.protected_paths or self.protected_commands):
@@ -474,6 +476,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
                     locations, self.protected_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
                 )
             )
+            if found and names_variable(text, posix=posix):
+                return ()
         return () if found is None else tuple(found) or None
 
     def _mode_asks(

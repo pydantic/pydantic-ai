@@ -182,7 +182,8 @@ def matched_globs(
     if shell is None or sum(part.char is None for part in shell) > _WILDCARD_LIMIT:
         return None
     wildcards = shell if any(part.char is None for part in shell) else []
-    skipped = [_folded(folder, posix=posix) for folder in (_home(posix=posix) if home else None, cwd) if folder]
+    folders = (_home(posix=posix) if home else None, cwd) if pattern else ()
+    skipped = [_folded(folder, posix=posix) for folder in folders if folder]
     return [
         glob
         for glob in globs
@@ -638,9 +639,14 @@ def _expanded(words: list[str], cwd: str | None, *, posix: bool, expand: bool) -
             return None
         expanded = [os.path.expanduser(os.path.expandvars(_PWD.sub(lambda _: cwd or '', word))) for word in words]
         return expanded + [word for word, done in zip(words, expanded) if done != word]
-    if any(word.startswith('~') or '$' in word or (not posix and '%' in word) for word in words):
+    if any(word.startswith('~') or names_variable(word, posix=posix) for word in words):
         return None
     return words
+
+
+def names_variable(text: str, *, posix: bool) -> bool:
+    """Whether `text` may name an environment variable the shell expands, as `$X`, or `%X%` on Windows."""
+    return '$' in text or (not posix and '%' in text)
 
 
 def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:

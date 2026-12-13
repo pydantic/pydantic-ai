@@ -1078,7 +1078,10 @@ class TestProtectedPaths:
         assert isinstance(result.output, DeferredToolRequests)
         assert [request.person_only for request in permission_requests(result.output)] == [True]
 
-    async def test_the_request_says_which_protected_paths_matched(self, tmp_path: Path) -> None:
+    async def test_the_request_says_which_protected_paths_matched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('PAX_TEST_SECRET', 'secret')
         (tmp_path / '.pax').mkdir()
         (tmp_path / 'link').symlink_to('.pax')
         person = await _protected_run(
@@ -1087,6 +1090,7 @@ class TestProtectedPaths:
             ('run_command', {'command': 'cp hook .git/hooks/pre-commit .pax/x'}),
             ('run_command', {'command': 'settings set model x'}),
             ('run_command', {'command': 'touch .*'}),
+            ('run_command', {'command': 'touch .pax/$PAX_TEST_SECRET'}),
             protected_paths=('.pax/', '.git/hooks', '*/hooks'),
             protected_commands=['settings set'],
         )
@@ -1098,6 +1102,7 @@ class TestProtectedPaths:
                 ProtectedMatch('*/hooks', str(hooks / 'pre-commit')),
                 ProtectedMatch('.pax/', str(pax / 'x')),
             ),
+            (),
             (),
             (),
         ]
