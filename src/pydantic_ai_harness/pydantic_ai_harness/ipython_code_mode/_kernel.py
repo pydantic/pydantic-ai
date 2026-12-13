@@ -52,10 +52,16 @@ _RESULT_MIME = 'application/vnd.pydantic-ai.result+json'
 _IMAGE_MIMES = ('image/png', 'image/jpeg', 'image/gif', 'image/webp')
 
 MAX_OUTPUT_CHARS = 10 * 1024 * 1024
-"""Characters of output, result, and traceback kept per cell, and separately image bytes; the rest is dropped."""
+"""Characters of printed output, the last expression, and the traceback kept per cell; the rest is dropped."""
+
+MIN_TRACEBACK_CHARS = 2000
+"""Characters of a traceback's end kept even once printed output has used up `MAX_OUTPUT_CHARS`."""
 
 MAX_IMAGE_COUNT = 16
 """Maximum images kept per cell across displays and the last expression; the rest are dropped."""
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+"""Total image bytes kept per cell; images past it are dropped."""
 
 _LIVENESS_POLL_SECONDS = 1.0
 """How often a running cell checks that the kernel process is still alive."""
@@ -129,7 +135,7 @@ CellOutcome = Literal['ok', 'error', 'interrupted', 'restarted', 'died']
 
 @dataclass
 class CellResult:
-    """What one cell produced, capped by `MAX_OUTPUT_CHARS` and `MAX_IMAGE_COUNT`."""
+    """What one cell produced, capped by `MAX_OUTPUT_CHARS`, `MAX_IMAGE_COUNT`, and `MAX_IMAGE_BYTES`."""
 
     outcome: CellOutcome = 'ok'
     output: str = ''
@@ -137,9 +143,9 @@ class CellResult:
     result: Any = None
     """The last expression: its JSON value, an image, or its `repr` (or truncated text) within the cell cap."""
     images: list[BinaryImage] = field(default_factory=list[BinaryImage])
-    """Images the cell displayed, such as `matplotlib` figures, in order, within `MAX_IMAGE_COUNT` and the cell cap."""
+    """Images the cell displayed, such as `matplotlib` figures, in order, within `MAX_IMAGE_COUNT` and `MAX_IMAGE_BYTES`."""
     error: str | None = None
-    """The traceback, without terminal colors, when the cell raised, truncated to the remaining cell cap."""
+    """The traceback, without terminal colors, when the cell raised; when too long, its end with the exception line."""
 
 
 @dataclass
@@ -170,7 +176,7 @@ class _Collector:
                 self._write(f'{data["text/plain"]}\n')
         elif msg_type == 'error':
             traceback: Sequence[str] = content['traceback']
-            self.cell.error = self._truncate(_ANSI_ESCAPE.sub('', '\n'.join(traceback)))
+            self.cell.error = self._truncate_traceback(_ANSI_ESCAPE.sub('', '\n'.join(traceback)))
             self.cell.outcome = 'error'
         elif msg_type == 'status' and content['execution_state'] == 'idle':
             self.idle = True
@@ -198,7 +204,7 @@ class _Collector:
             self.cell.result = value
 
     def _keep_image(self, image: BinaryImage) -> bool:
-        if self.kept_images < MAX_IMAGE_COUNT and self.image_bytes + len(image.data) <= MAX_OUTPUT_CHARS:
+        if self.kept_images < MAX_IMAGE_COUNT and self.image_bytes + len(image.data) <= MAX_IMAGE_BYTES:
             self.kept_images += 1
             self.image_bytes += len(image.data)
             return True
@@ -217,6 +223,17 @@ class _Collector:
         self.size += len(kept)
         dropped = len(text) - len(kept)
         return self._with_notice(kept, self._char_notice(dropped)) if dropped else kept
+
+    def _truncate_traceback(self, text: str) -> str:
+        budget = max(MAX_OUTPUT_CHARS - self.size, MIN_TRACEBACK_CHARS)
+        if len(text) <= budget:
+            self.size += len(text)
+            return text
+        frames, _, last = text.rpartition('\n')
+        last = last[:budget]
+        kept = f'{frames[len(frames) - budget + len(last) :]}\n{last}' if len(last) < budget else last
+        self.size += len(kept)
+        return f'{self._char_notice(len(text) - len(kept))}\n{kept}'
 
     def finish(self) -> CellResult:
         output = ''.join(self.chunks)

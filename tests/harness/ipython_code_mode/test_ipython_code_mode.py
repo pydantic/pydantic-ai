@@ -272,24 +272,22 @@ class TestIPythonCodeMode:
             'ab',
         ]
 
-    async def test_long_traceback_is_truncated(self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_long_traceback_keeps_its_end(self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_OUTPUT_CHARS', 10)
-        (retry,) = await _run(IPythonCodeMode(kernel=kernel), "raise ValueError('a' * 25)")
-        assert retry.startswith('Runtime error:\n')
-        assert re.search(r'\n\[output truncated: \d+ more characters were dropped\]$', retry)
-        assert 'a' * 25 not in retry
-        assert '\x1b[' not in retry
-
-    async def test_images_do_not_use_the_traceback_budget(
-        self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_OUTPUT_CHARS', 1000)
-        (_, retry) = await _run(
-            IPythonCodeMode(kernel=kernel),
-            f'from IPython.display import Image, display\nbig = {_PNG * 14!r}',
-            "display(Image(data=big))\nraise ValueError('boom')",
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MIN_TRACEBACK_CHARS', 40)
+        (huge_message, after_output) = await _run(
+            IPythonCodeMode(kernel=kernel), "raise ValueError('a' * 100)", "print('x' * 20)\nraise ValueError('boom')"
         )
-        assert 'ValueError: boom' in retry
+        assert re.fullmatch(
+            r'Runtime error:\n\[output truncated: \d+ more characters were dropped\]\nValueError: a{28}', huge_message
+        )
+        assert after_output.startswith(
+            'Runtime error:\nxxxxxxxxxx\n[output truncated: 11 more characters were dropped]'
+        )
+        assert re.search(
+            r'(?s)\n\[output truncated: \d+ more characters were dropped\]\n.{24}\nValueError: boom$', after_output
+        )
+        assert '\x1b[' not in huge_message + after_output
 
     async def test_images_past_the_count_and_size_limits_are_dropped(
         self, kernel: IPythonKernel, monkeypatch: pytest.MonkeyPatch
@@ -300,14 +298,14 @@ class TestIPythonCodeMode:
         two_images_note = '[output truncated: 2 more images were dropped]'
 
         with monkeypatch.context() as m:
-            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_OUTPUT_CHARS', len(_PNG) + 10)
+            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_IMAGE_BYTES', len(_PNG) + 10)
             assert await _run(
                 IPythonCodeMode(kernel=kernel),
                 f'from IPython.display import Image, display\ndisplay(Image(data={png}))\ndisplay(Image(data={png}))',
             ) == [[image_note, image]]
 
         with monkeypatch.context() as m:
-            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_OUTPUT_CHARS', 10)
+            m.setattr('pydantic_ai_harness.ipython_code_mode._kernel.MAX_IMAGE_BYTES', 10)
             assert await _run(
                 IPythonCodeMode(kernel=kernel),
                 f'from IPython.display import Image, display\nImage(data={png})',
