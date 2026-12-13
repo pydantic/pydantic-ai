@@ -1109,10 +1109,10 @@ class TestIPythonCodeModeKernelLifecycle:
     @pytest.mark.parametrize(
         'safe_path, spec_env, spec_flags, expected',
         [
-            (None, {}, [], [True, None, 1]),
-            ('1', {}, [], [False, '1', 0]),
-            (None, {'PYTHONSAFEPATH': '1'}, [], [False, '1', 0]),
-            (None, {}, ['-IB'], [False, None, 0]),
+            (None, {}, [], [True, True, None, 1]),
+            ('1', {}, [], [False, False, '1', 0]),
+            (None, {'PYTHONSAFEPATH': '1'}, [], [False, False, '1', 0]),
+            (None, {}, ['-IB'], [False, False, None, 0]),
         ],
     )
     async def test_the_kernel_ignores_an_ipykernel_launcher_in_its_working_directory(
@@ -1132,13 +1132,14 @@ class TestIPythonCodeModeKernelLifecycle:
         work = tmp_path / 'work'
         work.mkdir()
         (work / 'ipykernel_launcher.py').write_text('raise SystemExit(1)')
-        (work / 'local_module.py').write_text('')
+        (work / 'tabnanny.py').write_text('LOCAL = True')
         env = {key: value for key, value in os.environ.items() if key != 'PYTHONSAFEPATH'}
         if safe_path is not None:
             env['PYTHONSAFEPATH'] = safe_path
         code = (
-            'import importlib.util, os, sys\n'
-            '(importlib.util.find_spec("local_module") is not None, os.environ.get("PYTHONSAFEPATH"), sys.path.count(""))'
+            'import importlib, os, sys\n'
+            '(sys.path[0] == os.getcwd(), hasattr(importlib.import_module("tabnanny"), "LOCAL"),'
+            ' os.environ.get("PYTHONSAFEPATH"), sys.path.count(""))'
         )
         async with IPythonKernel('local', cwd=work, env=env) as kernel:
             assert await _run(IPythonCodeMode(kernel=kernel), code, {'code': code, 'restart': True}) == [

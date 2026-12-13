@@ -10,9 +10,10 @@ import secrets
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from functools import cached_property
+from itertools import takewhile
 from pathlib import Path
 from typing import Any, Literal, Protocol, Self
 
@@ -66,6 +67,12 @@ _SHUTDOWN_WAIT_SECONDS = 5.0
 _SAFE_PATH_FLAG = re.compile(r'-[A-Za-z]*[IP][A-Za-z]*')
 """A Python option, alone or combined, that keeps the working directory off `sys.path`: `-P` or `-I`."""
 
+
+def _interpreter_options(argv: list[str]) -> Iterator[str]:
+    """The interpreter's own options in a kernelspec's `argv`, before `-m`, `-c` or the script."""
+    return takewhile(lambda arg: arg.startswith('-') and arg not in ('-m', '-c'), argv[1:])
+
+
 _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
 # Runs once in each new kernel. Defines how injected functions reach the host: a call sends an
@@ -86,10 +93,12 @@ def _pydantic_ai_bootstrap(token, mime, restore_env, safe_path, add_cwd):
         os.environ.pop('PYTHONSAFEPATH', None)
     elif restore_env:
         os.environ['PYTHONSAFEPATH'] = safe_path
+    # The entries `PYTHONSAFEPATH` skipped: `runpy`'s working directory first, then IPython `init_path`'s `''`, which IPython 9.7+ skips.
     if add_cwd and '' not in sys.path and not IPKernelApp.instance().ignore_cwd:
-        # Where IPython's `init_path` puts it, which `PYTHONSAFEPATH` skipped: before site-packages.
         site = [i for i, path in enumerate(sys.path) if os.path.basename(path) in ('site-packages', 'dist-packages')]
         sys.path.insert(site[0] if site else 0, '')
+    if add_cwd:
+        sys.path.insert(0, os.getcwd())
 
     shell = get_ipython()
     kernel = shell.kernel
@@ -413,7 +422,11 @@ class IPythonKernel:
             safe_path = env.get('PYTHONSAFEPATH')
             env['PYTHONSAFEPATH'] = '1'
             restore_env = 'PYTHONSAFEPATH' not in spec.env
-            add_cwd = restore_env and not safe_path and not any(_SAFE_PATH_FLAG.fullmatch(arg) for arg in spec.argv[1:])
+            add_cwd = (
+                restore_env
+                and not safe_path
+                and not any(_SAFE_PATH_FLAG.fullmatch(arg) for arg in _interpreter_options(spec.argv))
+            )
             await manager.start_kernel(cwd=cwd, env=env)
         except BaseException:
             context.destroy(linger=0)
