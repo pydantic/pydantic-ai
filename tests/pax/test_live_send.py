@@ -23,6 +23,8 @@ from pydantic_ai_harness.peers import MAX_MESSAGE_BYTES, MAX_PENDING, PeerMessag
 from pydantic_ai_pax.builtin_plugins.web.host_session import HostSession
 from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime
 from pydantic_ai_pax.runtime.live_registry import (
@@ -35,6 +37,7 @@ from pydantic_ai_pax.runtime.live_registry import (
 )
 from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, PeerInput, peer_message
 from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_host_input import remote_shell
 from tests.pax.test_live_runtimes import RECORDER, Fleet, Gate, until
@@ -219,9 +222,10 @@ async def test_a_line_mode_session_refuses_messages(tmp_path: Path) -> None:
 
 
 async def test_a_sole_group_session_reads_no_peer_messages(tmp_path: Path) -> None:
-    """A run whose only capability is a group core would flatten under an append (#16708) gets no `PeerInput`.
+    """A run whose only capability is a group core would flatten under an append (#16708) gets no `PeerInput`,
+    so its session refuses messages.
 
-    Not a VCR test: `TestModel` answers, and what is pinned is the run's capability list.
+    Not a VCR test: `TestModel` answers, and what is pinned is the run's capability list and the refusal.
     """
     sandbox = tmp_path / 'sandbox'
     sandbox.mkdir()
@@ -231,6 +235,22 @@ async def test_a_sole_group_session_reads_no_peer_messages(tmp_path: Path) -> No
             return LocalWorkspaceBackend(sandbox)
 
     agent = Agent(TestModel(), deps_type=type(None))
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=[SandboxGroup([AbstractCapability[None]()])],
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=tmp_path,
+    )
+    with pytest.raises(RuntimeError, match=NO_MESSAGES):
+        shell.send_message('hi', sender='bob')
+    await shell.close('exit')
     session = Session(agent, deps=None, workspace=tmp_path, plugins=[SandboxGroup([AbstractCapability[None]()])])
     assert not session.reads_peer_input
     with patch.object(agent, 'run', wraps=agent.run) as run:
