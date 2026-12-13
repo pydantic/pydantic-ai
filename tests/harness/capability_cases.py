@@ -901,6 +901,7 @@ CASES: dict[str, CapabilityCase] = {
         )
     ),
     'DockerSandbox': CapabilityCase(Anonymous('deprecated alias of `DockerContainer`, and combines the same way')),
+    'BeadSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='e2b'),
     'E2BSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='e2b'),
     'KubernetesSandbox': CapabilityCase(
         Anonymous(_SANDBOX),

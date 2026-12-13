@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from .aws_lambda import AWSLambdaDurability
     from .azure_durable_task import AzureDurableTaskDurability
     from .background_tools import BackgroundTools
+    from .bead_sandbox import BeadSandbox, BeadSandboxBackend
     from .bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
     from .boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
     from .boxlite_sandbox import BoxLiteSandbox, BoxLiteSandboxBackend
@@ -179,6 +180,8 @@ __all__ = [
     'AWSLambdaDurability',
     'AzureDurableTaskDurability',
     'BackgroundTools',
+    'BeadSandbox',
+    'BeadSandboxBackend',
     'BedrockAgentCoreSandbox',
     'BedrockAgentCoreSandboxBackend',
     'BenchmarkInstructions',
@@ -362,6 +365,8 @@ _LAZY_EXPORTS = {
     'AWSLambdaDurability': 'aws_lambda',
     'AzureDurableTaskDurability': 'azure_durable_task',
     'BackgroundTools': 'background_tools',
+    'BeadSandbox': 'bead_sandbox',
+    'BeadSandboxBackend': 'bead_sandbox',
     'BedrockAgentCoreSandbox': 'bedrock_agentcore_sandbox',
     'BedrockAgentCoreSandboxBackend': 'bedrock_agentcore_sandbox',
     'BenchmarkInstructions': 'coder',

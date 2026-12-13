@@ -16,6 +16,7 @@ collect_ignore = (
     if _HAS_E2B
     else [
         'test_backend.py',
+        'test_bead_sandbox.py',
         'test_conformance.py',
         'test_e2b_desktop.py',
         'test_e2b_live.py',
@@ -63,7 +64,9 @@ class _PoisonedE2B(types.ModuleType):
 @pytest.fixture(autouse=True)
 def _no_real_e2b(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Poison `e2b` for every test here except the opt-in live tier."""
-    if 'e2b_live' in request.keywords:  # pragma: no cover - live tier runs without coverage
+    if (
+        'e2b_live' in request.keywords or 'bead_live' in request.keywords
+    ):  # pragma: no cover - live tier runs without coverage
         yield
         return
     monkeypatch.setattr('pydantic_ai_harness.e2b_sandbox._backend.e2b', _PoisonedE2B('e2b'))
