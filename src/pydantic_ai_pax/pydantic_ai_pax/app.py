@@ -2,7 +2,7 @@
 
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Thread
@@ -240,7 +240,9 @@ async def chat(
         ),
         relay_stderr() if console.is_terminal else nullcontext(),
     ):
-        async with agent:
+        async with AsyncExitStack() as stack:
+            stack.push_async_callback(lambda: shell.process.aclose())
+            await stack.enter_async_context(agent)
             while True:
                 reason: SessionEndReason = 'error'
                 completed = False
@@ -312,7 +314,7 @@ async def chat(
                 assert warming is not None, 'a reload follows a run, which started warming'
                 warming.join()
                 try:
-                    shell = _reload_shell(
+                    reloaded = _reload_shell(
                         last,
                         agent=agent,
                         rebuild_stock=rebuild_stock,
@@ -332,6 +334,8 @@ async def chat(
                     fresh = False
                     resume = _continued_conversation(last, home=shell)
                 else:
+                    old_process, shell = shell.process, reloaded
+                    await old_process.aclose()
                     with transcript.capture(console):
                         console.print('Pax reloaded. Conversation preserved.', style=theme.color(theme.INFO))
                     fresh = True
