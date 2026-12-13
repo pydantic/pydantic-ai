@@ -51,7 +51,7 @@ A run with `retries={'output': 2}` (up to 3 model requests for the final answer 
 
 ### Bounding wire requests
 
-To cap the wire requests a run actually sends — including continuation segments — rather than only the agent steps `request_limit` counts, return a [`WrapperModel`][pydantic_ai.models.wrapper.WrapperModel] from [`get_wrapper_model`](capabilities/custom.md#wrapping-the-model). The continuation loop calls the wrapped model's `request` or `request_stream` once per segment after `prepare_model_request`, so counting and raising there vetoes each segment before it goes on the wire and cancels the server-side job:
+To cap the model request/stream segments a run sends — including continuation segments — rather than only the agent steps `request_limit` counts, return a [`WrapperModel`][pydantic_ai.models.wrapper.WrapperModel] from [`get_wrapper_model`](capabilities/custom.md#wrapping-the-model). The continuation loop calls the wrapped model's `request` or `request_stream` once per segment after `prepare_model_request`, so counting and raising there prevents an over-budget segment from being sent. This budget does not count every HTTP request made by the provider SDK or transport, or best-effort cleanup operations:
 
 ```python {title="wire_request_budget.py"}
 from __future__ import annotations
@@ -101,7 +101,7 @@ class _BudgetedModel(WrapperModel):
 
 @dataclass
 class WireRequestBudget(AbstractCapability[Any]):
-    """Hard pre-send cap on wire requests per run, including continuations."""
+    """Pre-send cap on model request/stream segments per run, including continuations."""
 
     limit: int
     used: int = field(default=0, init=False)
@@ -128,8 +128,10 @@ agent = Agent(
 1. Returns a fresh copy with `used=0` so each run gets its own budget.
 2. Disables SDK retries (`M = 1`), and pair with a non-retrying transport (`K = 1`) for a hard wire-request ceiling.
 
-Two caveats apply when you need a strict wire-request ceiling:
+These limitations apply when interpreting the budget as a ceiling on all network traffic:
 
+- The budget counts calls to the wrapped model's `request` and `request_stream` methods. It does not count every HTTP request made inside a provider SDK or transport, including SDK retries or transport retries; disable those retries separately if you need to bound them.
+- Best-effort cleanup operations are not charged to the budget. For example, cancelling a suspended OpenAI background response with `responses.cancel` can send an additional HTTP request after a model request/stream segment has been rejected. Cleanup is intentionally allowed to proceed so that server-side work can be stopped.
 - Use the [`ModelFallback`](capabilities/model-fallback.md) capability rather than [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel]: the wrapper sees a `FallbackModel` as one model, so its inner attempts are invisible, whereas each model tried by `ModelFallback` passes through the wrapper.
 - Google's [long decode](models/google.md#long-decode) continues inside the `google-genai` SDK, so those continuation requests don't pass through the wrapper.
 
