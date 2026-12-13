@@ -314,7 +314,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
     """Why a held call needs approval, shown on the approval card."""
     check_available: Callable[[], Awaitable[str | None]] | None = None
     """Availability check run on capability load; `None` skips the check."""
-    outside_uploads: Callable[[ValidatedToolArgs], Awaitable[Sequence[str]]] | None = None
+    outside_uploads: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[Sequence[str]]] | None = None
     """The files a call uploads from outside the workspace, which are held for approval in every mode."""
 
     async def before_tool_execute(
@@ -329,7 +329,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
             if self.check_available is not None and (error := await self.check_available()) is not None:
                 raise ModelRetry(error)
         elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
-            if self.outside_uploads is not None and (outside := await self.outside_uploads(args)):
+            if self.outside_uploads is not None and (outside := await self.outside_uploads(ctx, args)):
                 raise require_tool_approval(
                     'Uploads files from outside the workspace, which the page can send to any site it may reach: '
                     + ', '.join(outside)
