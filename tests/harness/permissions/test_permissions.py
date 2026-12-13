@@ -1635,6 +1635,25 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands)) == commands
 
+    async def test_a_windows_shell_or_iex_script_is_checked(self) -> None:
+        commands = [
+            'pwsh -Command "Set-Content .pax\\settings.json x"',
+            'pwsh -c "Set-Content .git/hooks/pre-commit x"',
+            'PowerShell.exe -NoProfile -Com "echo x > .pax\\settings.json"',
+            'C:\\Windows\\System32\\cmd.exe /c "echo x > .pax\\settings.json"',
+            'cmd /k "echo x > .git\\hooks\\pre-commit"',
+            'bash.exe -c "echo x > .pax/settings.json"',
+            'iex "Set-Content .pax\\settings.json x"',
+            'Invoke-Expression "Set-Content .pax\\settings.json x"',
+            'iex iex iex iex echo hi',
+            'pwsh -ExecutionPolicy Bypass -File notes.ps1',
+            'pwsh -Command "echo hi"',
+            'cmd /c "echo hi"',
+            'iex iex iex echo hi',
+            'pwsh -',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:9]
+
     @pytest.mark.parametrize(
         'command',
         [

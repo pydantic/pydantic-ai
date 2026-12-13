@@ -79,6 +79,18 @@ _READING_PROGRAMS = frozenset(
 _SHELLS = frozenset({'bash', 'dash', 'fish', 'ksh', 'sh', 'zsh'})
 """Shells whose `-c` runs the script that follows it."""
 
+_WINDOWS_SHELLS = frozenset({'pwsh', 'powershell'})
+"""PowerShell executables whose `-Command` / `-c` runs inline script text."""
+
+_WINDOWS_EVALS = frozenset({'eval', 'iex', 'invoke-expression'})
+"""Commands on Windows that evaluate their arguments as code."""
+
+_CMD_FLAGS = frozenset({'/c', '/k', '-c', '-k'})
+"""`cmd.exe` switches that run the command text that follows them."""
+
+_WINDOWS_ALL_SHELLS = _WINDOWS_SHELLS | _SHELLS | {'cmd'}
+"""Shells recognized on Windows (`posix=False`) for nested script extraction."""
+
 _SCRIPT_FLAG = re.compile(r'-[a-zA-Z]*c[a-zA-Z]*')
 """A shell option word that includes `-c`, as `-c`, `-lc` and `-ec` do."""
 
@@ -669,7 +681,7 @@ def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:
         if parts is None:
             return None
         words += parts
-    for script in _scripts(tokens):
+    for script in _scripts(tokens, posix=posix):
         inner = None if depth >= _SCRIPT_DEPTH_LIMIT else _words(script, posix=posix, depth=depth + 1)
         if inner is None:
             return None
@@ -729,15 +741,44 @@ def _tokens(command: str, *, posix: bool, grouping: bool = False) -> list[str]:
         return [word for reading in readings for word in split.split(reading)]
 
 
-def _scripts(words: list[str]) -> list[str]:
+def _is_powershell_command_flag(word: str) -> bool:
+    """Whether a PowerShell option word introduces an inline `-Command` / `-c` script."""
+    return len(word) >= 2 and word[0] in '-/' and 'command'.startswith(word[1:].lower())
+
+
+def _windows_shell_flag(program: str, word: str) -> bool:
+    """Whether `word` introduces an inline script for Windows shell `program`."""
+    if program in _WINDOWS_SHELLS:
+        return _is_powershell_command_flag(word)
+    if program == 'cmd':
+        return word.lower() in _CMD_FLAGS
+    return bool(_SCRIPT_FLAG.fullmatch(word))
+
+
+def _windows_scripts(words: list[str]) -> list[str]:
+    """Scripts nested in Windows shell, `cmd`, PowerShell, or `Invoke-Expression` / `iex` calls."""
+    programs = [word.replace('\\', '/').rsplit('/', 1)[-1].lower().removesuffix('.exe') for word in words]
+    for i, program in enumerate(programs):
+        if program in _WINDOWS_EVALS:
+            return [' '.join(words[i + 1 :])]
+        if program in _WINDOWS_ALL_SHELLS:
+            flag = next((j for j in range(i + 1, len(words)) if _windows_shell_flag(program, words[j])), None)
+            if flag is not None:
+                return list(dict.fromkeys(words[flag + 1 :]))
+    return []
+
+
+def _scripts(words: list[str], *, posix: bool) -> list[str]:
     """The scripts `words` may hand a shell's `-c`, such as `sh -c '...'` or `bash -lc -- '...'`, or `eval`.
 
     A shell or `eval` counts wherever it is among the words, so behind a prefix such as `env` or `sudo` too. Rather
     than parse a shell's options, every word after its `-c` counts as a script, which only checks more words. Only the
     first `eval`, or shell with a `-c`, is looked at: the words after it hold any later one, whose script is checked
     inside them. A shell without a `-c`, as in `sh build.sh`, runs no script of its words, but a later `eval` still
-    counts.
+    counts. When `posix` is `False`, PowerShell, `cmd`, and `Invoke-Expression` / `iex` are inspected too.
     """
+    if not posix:
+        return _windows_scripts(words)
     shells = True
     for i, word in enumerate(words):
         program = word.replace('\\', '/').rsplit('/', 1)[-1]
