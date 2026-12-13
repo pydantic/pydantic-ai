@@ -2326,7 +2326,7 @@ def test_sessions_continue_in_their_own_directories(
         assert (snapshot.session.id, snapshot.session.workspace) == (copy, str(other.resolve()))
 
         assert receive_until(socket, Notice)[1].text.startswith('Resumed There (fork)')
-        web_.post('/api/input', {'text': '/workspace'})
+        web_.post('/api/input', {'text': '/cd'})
         assert receive_until(socket, Notice)[1].text == f'This session works in {other.resolve()}.'
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
@@ -2375,11 +2375,11 @@ def test_a_session_moves_only_between_turns(
 
 
 def test_a_terminal_session_stays_where_it_started(make_web: 'MakeWeb', tmp_path: Path) -> None:
-    """Without `pax --web`, Pax works where it started: no `/workspace`, and a session saved elsewhere is read-only."""
+    """Without `pax --web`, Pax works where it started: no `/cd`, and a session saved elsewhere is read-only."""
     web_ = make_web(Agent(TestModel()))
     shell = web_.shell
     elsewhere = saved_in(web_, tmp_path, 'Elsewhere')
-    assert not shell.sessions.follows_workspace and 'workspace' not in shell.commands
+    assert not shell.sessions.follows_workspace and 'cd' not in shell.commands
     assert web_.get('/api/state').json()['follows_workspace'] is False
     assert web_.get(f'/api/sessions/{elsewhere}').json() | {'items': []} == {
         'id': elsewhere,
@@ -2398,8 +2398,8 @@ def test_a_terminal_session_stays_where_it_started(make_web: 'MakeWeb', tmp_path
         socket.receive_text()
         running = web_.run()
         first = shell.session.conversation_id
-        web_.post('/api/input', {'text': '/workspace'})
-        assert receive_until(socket, Notice)[1].text == 'Unknown command /workspace. Use /help.'
+        web_.post('/api/input', {'text': '/cd'})
+        assert receive_until(socket, Notice)[1].text == 'Unknown command /cd. Use /help.'
         refused = web_.post('/api/sessions/new', {'workspace': str(tmp_path)})
         assert (refused.status_code, refused.json()['detail']) == (
             400,

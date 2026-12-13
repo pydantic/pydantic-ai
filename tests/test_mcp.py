@@ -92,6 +92,7 @@ with try_import() as imports_successful:
     from fastmcp.client.client import CallToolResult
     from fastmcp.client.transports import (
         ClientTransport,
+        FastMCPTransport,
         SSETransport,
         StdioTransport,
         StreamableHttpTransport,
@@ -105,7 +106,7 @@ with try_import() as imports_successful:
     from fastmcp.tools import Tool as FastMCPTool
 
     # `mcp.types` serves either SDK generation: v2 keeps it as an exact re-export of `mcp_types`.
-    from mcp import types as mcp_types
+    from mcp import ClientSession, types as mcp_types
     from starlette.responses import Response
     from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -126,6 +127,12 @@ with try_import() as imports_successful:
 
     from pydantic_ai import _mcp_compat
     from pydantic_ai._mcp_compat import wire_name
+
+    # A server that registers no `logging/setLevel` handler: the SDK's own high-level server, whose name differs per generation.
+    if _mcp_compat.MCP_SDK_V2:
+        from mcp.server.mcpserver import MCPServer
+    else:  # pragma: lax no cover
+        from mcp.server.fastmcp import FastMCP as MCPServer  # pyright: ignore[reportAttributeAccessIssue, reportUnknownVariableType]
     from pydantic_ai.mcp import (
         _ENV_VAR_PATTERN,  # pyright: ignore[reportPrivateUsage]
         MCPError,
@@ -2724,11 +2731,45 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # `_map_mcp_tool_result` for ResourceLink returns the URI string.
         assert result == 'resource://greeting.txt'
 
-    async def test_log_level_is_set_after_aenter(self, fastmcp_server: FastMCP[None]):
+    async def test_log_level_is_set_after_aenter(self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch):
+        levels: list[mcp_types.LoggingLevel] = []
+        original_set_logging_level = ClientSession.set_logging_level  # pyright: ignore[reportDeprecated]
+
+        async def record_set_logging_level(
+            session: ClientSession, level: mcp_types.LoggingLevel
+        ) -> mcp_types.EmptyResult:
+            levels.append(level)
+            return await original_set_logging_level(session, level)
+
+        monkeypatch.setattr(ClientSession, 'set_logging_level', record_set_logging_level)
         client = make_legacy_client(fastmcp_server)
         toolset = MCPToolset(client, log_level='warning')
-        async with toolset:
-            assert toolset.is_running
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            async with toolset:
+                assert toolset.is_running
+        assert levels == ['warning']
+
+    async def test_log_level_warns_but_connects_when_server_has_no_set_level_handler(self):
+        """A server with no `logging/setLevel` handler answers `-32601`; that must not abort setup."""
+        transport = FastMCPTransport(MCPServer('bare'))  # pyright: ignore[reportUnknownArgumentType]
+        toolset = MCPToolset(make_legacy_client(transport), log_level='warning')
+        with pytest.warns(UserWarning, match='`log_level` was not applied'):
+            async with toolset:
+                assert toolset.is_running
+
+    async def test_log_level_error_other_than_method_not_found_raises(
+        self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch
+    ):
+        # Error injection: a server-side `logging/setLevel` handler is registered differently on each MCP SDK
+        # generation, so patching the client call is the one way to return a non-`-32601` error on both.
+        async def reject(session: ClientSession, level: mcp_types.LoggingLevel) -> mcp_types.EmptyResult:
+            raise make_mcp_error(mcp_types.INTERNAL_ERROR, 'boom')
+
+        monkeypatch.setattr(ClientSession, 'set_logging_level', reject)
+        toolset = MCPToolset(make_legacy_client(fastmcp_server), log_level='warning')
+        with pytest.raises(McpError, match='boom'):
+            await toolset.__aenter__()
 
     async def test_log_level_warns_but_connects_on_modern_session(
         self, fastmcp_server: FastMCP[None], as_modern_mcp_session: None

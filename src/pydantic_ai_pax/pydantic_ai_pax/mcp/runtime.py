@@ -339,12 +339,12 @@ class MCPServers:
 
     def _build(self, entry: ServerEntry) -> 'MCPToolset[None]':
         from pydantic_ai.mcp import MCPToolset
-        from pydantic_ai_pax.mcp.client import SSETransport, StdioTransport, StreamableHttpTransport, http_client
+        from pydantic_ai_pax.mcp.client import PathStdioTransport, SSETransport, StreamableHttpTransport, http_client
 
         server = entry.server
-        transport: StdioTransport | StreamableHttpTransport | SSETransport
+        transport: PathStdioTransport | StreamableHttpTransport | SSETransport
         if isinstance(server, StdioServer):
-            transport = StdioTransport(
+            transport = PathStdioTransport(
                 command=server.command,
                 args=server.args,
                 env=resolve(server.env),

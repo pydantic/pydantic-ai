@@ -6,13 +6,15 @@ import anyio
 import pytest
 from rich.ansi import AnsiDecoder
 from rich.console import Console
-from rich.text import Text
+from rich.style import Style
+from rich.text import Span, Text
+from termflow.ansi.utils import visible_length
 
 from pydantic_ai import PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta, ThinkingPart, ThinkingPartDelta
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.ui.prompt.prompt_surface import LEAVE, PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.rendering import LinkOutput
+from pydantic_ai_pax.ui.rendering.rendering import MAX_LINK, LinkOutput, linkify_text
 
 URL = 'https://github.com/pydantic/pydantic-ai-harness/pull/1006'
 OPEN = f'\x1b]8;;{URL}\x1b\\'
@@ -228,3 +230,39 @@ def test_markdown_replay_caps_hyperlink_metadata(length: int, width: int) -> Non
     if length > 2048:
         assert '\x1b]8;;' + url not in rendered
         assert len(rendered) < 4 * (len(url) + len(label)), 'wrapped labels must not amplify oversized metadata'
+
+
+def test_linkify_text_emits_osc8_on_tty_and_plain_when_piped() -> None:
+    """Bare URLs become OSC 8 hyperlinks on a terminal, plain text when piped, and keep display width unchanged."""
+    tty_output = io.StringIO()
+    tty_console = Console(
+        file=tty_output, force_terminal=True, legacy_windows=False, color_system='truecolor', width=120
+    )
+    piped_output = io.StringIO()
+    piped_console = Console(file=piped_output, force_terminal=False, width=120)
+
+    sample = 'Open https://example.com/a?x=1, or see https://example.org/b.'
+    linked = linkify_text(sample)
+    tty_console.print(linked, highlight=False)
+    piped_console.print(linked, highlight=False)
+
+    tty_line = tty_output.getvalue().rstrip('\n')
+    assert '\x1b]8;' in tty_line
+    assert ';https://example.com/a?x=1\x1b\\https://example.com/a?x=1\x1b]8;;\x1b\\, or see ' in tty_line
+    assert ';https://example.org/b\x1b\\https://example.org/b\x1b]8;;\x1b\\.' in tty_line
+    assert visible_length(tty_line) == len(sample)
+    assert piped_output.getvalue() == f'{sample}\n'
+
+    assert linkify_text('https://example.com').spans == [Span(0, 19, Style(link='https://example.com'))]
+    assert linkify_text('no links here').spans == []
+    assert linkify_text('').plain == ''
+
+
+@pytest.mark.parametrize(
+    'url', ['https://example.com/\x07x', 'https://example.com/\x1b]8;;x', f'https://example.com/{"a" * MAX_LINK}']
+)
+def test_linkify_text_leaves_unsafe_urls_unlinked(url: str) -> None:
+    """A URL with terminal controls, or too long to repeat per row, stays plain text."""
+    linked = linkify_text(f'see {url}')
+    assert linked.spans == []
+    assert linked.plain == Text(f'see {url}').plain

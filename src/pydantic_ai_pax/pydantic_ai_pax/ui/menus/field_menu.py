@@ -286,7 +286,7 @@ def run_menu(menu: Menu) -> MenuResult:
     return menu.run()
 
 
-def run_text(widget: TextInput) -> TextInputResult:  # pragma: no cover -- needs a real terminal.
+def run_text(widget: TextInput) -> TextInputResult:
     """Show a termflow text input on the real terminal."""
     return widget.run()
 

@@ -1,6 +1,6 @@
 """The compatibility matrix: plugins another plugin already includes, so the two never run together."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
 from pydantic_ai_harness.ask_user import AskUser
@@ -81,21 +81,24 @@ def included_by(factory: str, includes: Mapping[str, frozenset[str]]) -> str | N
     return next((name for name, included in includes.items() if factory in included), None)
 
 
-def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
-    """Whether any part of `capability` is a `kind`, visiting each part once."""
+def parts(capability: AbstractCapability[DepsT]) -> Iterator[AbstractCapability[DepsT]]:
+    """Every part of `capability`, itself included, each once."""
     pending, seen = [capability], set[int]()
     while pending:
         part = pending.pop()
         if id(part) in seen:
             continue
         seen.add(id(part))
-        if isinstance(part, kind):
-            return True
+        yield part
         # `apply` does not descend into a wrapper's lone leaf, so look behind every wrapper too.
         if isinstance(part, WrapperCapability):
             pending.append(part.wrapped)
         part.apply(pending.append)
-    return False
+
+
+def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
+    """Whether any part of `capability` is a `kind`."""
+    return any(isinstance(part, kind) for part in parts(capability))
 
 
 def _yield_owner(

@@ -70,7 +70,18 @@ from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, IsInt, IsStr, RequestCapture, TestEnv, gave_up_on, google_user_agents, try_import
+from .conftest import (
+    IsDatetime,
+    IsInt,
+    IsStr,
+    RequestCapture,
+    TestEnv,
+    caller_client_api_version,
+    gave_up_on,
+    google_genai_merges_user_agent_spellings,
+    google_user_agents,
+    try_import,
+)
 
 pytestmark = [
     pytest.mark.usefixtures('allow_model_requests'),
@@ -1160,10 +1171,12 @@ async def test_google_image_generation_extra_headers_user_agent_replaces_user_bu
 ):
     """A user-agent in `extra_headers` replaces the one the user set on their own client, in any spelling.
 
-    A client given `User-Agent` sends google-genai's lowercase `user-agent` beside it, which no per-request header
-    can remove, so the caller's value goes on both. Without google-genai's label in front, h11 rejects the
-    surrounding whitespace, so it's stripped.
+    Before google-genai 3.4, a client given `User-Agent` sends google-genai's lowercase `user-agent` beside it, which
+    no per-request header can remove, so the caller's value goes on both. Without google-genai's label in front, h11
+    rejects the surrounding whitespace, so it's stripped.
     """
+    if client_header == 'User-Agent' and google_genai_merges_user_agent_spellings():
+        expected = ['google-genai per-request-app']
     requests: list[httpx2.Request] = []
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1183,6 +1196,31 @@ async def test_google_image_generation_extra_headers_user_agent_replaces_user_bu
         await model.generate('a robot', settings={'extra_headers': extra_headers})
 
     assert google_user_agents(requests[0]) == expected
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+async def test_google_image_generation_caller_built_client_api_version():
+    """A client the caller built without a version generates on `v1beta`, as the provider's own does.
+
+    Not recorded: the claim is about the request path. See `caller_client_api_version`.
+    """
+    requests: list[httpx2.Request] = []
+
+    def handle_request(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GOOGLE_IMAGE_RESPONSE)
+
+    async with _mock_google_provider(
+        handle_request,
+        build_provider=lambda http_options: GoogleProvider(
+            client=GoogleClient(api_key='test-api-key', http_options=http_options)
+        ),
+    ) as provider:
+        await GoogleImageGenerationModel('gemini-2.5-flash-image', provider=provider).generate('a robot')
+
+    assert [request.url.path for request in requests] == [
+        f'/{caller_client_api_version()}/models/gemini-2.5-flash-image:generateContent'
+    ]
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')

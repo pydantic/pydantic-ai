@@ -258,6 +258,7 @@ try:
     from ._containers import is_tool_result_only
     from ._deferred_loading import (
         append_revealed_tool_params,
+        declare_deferred_tools_placeholder,
         revealed_deferred_tool_order,
         validate_wire_tools_not_all_deferred,
     )
@@ -270,6 +271,7 @@ try:
         thread_error_code,
     )
     from ._message_passes import (
+        THINKING_BLOCK_TYPES,
         anchor_system_messages,
         drop_unpaired_native_tool_calls,
         end_tool_results_before_system_messages,
@@ -307,6 +309,7 @@ try:
     )
     from ._request_params import (
         MAX_NON_STREAMING_TOKENS,
+        MIN_TOKENS_AFTER_THINKING_BUDGET as _MIN_TOKENS_AFTER_THINKING_BUDGET,
         CountTokensArgs,
         MessagesCreateArgs,
         PreparedMessagesCreate,
@@ -526,6 +529,10 @@ _INFERENCE_GEO_UNSUPPORTED_CLIENTS = (
 # managed) and Microsoft Foundry, not on Bedrock or Vertex AI (Google managed).
 _MESSAGE_THREADS_UNSUPPORTED_CLIENTS = (AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle, AsyncAnthropicVertex)
 
+# The smallest `budget_tokens`, `max_tokens > budget_tokens`, and the interleaved thinking exception to it:
+# https://platform.claude.com/docs/en/build-with-claude/extended-thinking#budget-rules-and-tuning
+_MIN_THINKING_BUDGET = 1024
+_INTERLEAVED_THINKING_BETA = 'interleaved-thinking-2025-05-14'
 _ANTHROPIC_TASK_BUDGETS_BETA = 'task-budgets-2026-03-13'
 _ANTHROPIC_TURN_SCOPED_SYSTEM_BETA = 'mid-conversation-system-clear-at-2026-08-21'
 _ANTHROPIC_FILES_API_BETA = 'files-api-2025-04-14'
@@ -904,12 +911,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     # request size here — but it also keeps a `tool_result` whose `tool_use` was trimmed away from
     # 400ing, since validation runs even on ignored content.
     #
-    # Both declarations match the inherited defaults, restated because they're what makes this
-    # adapter's trim correct rather than an accident: the summary is plaintext message content, so
-    # there is no encrypted blob to require, and the standing prompt travels in the top-level
-    # `system` parameter, rebuilt from the opening `SystemPromptPart`s on every request, so the trim
-    # has to re-insert them.
-    compaction_requires_encrypted_content = False
+    # Matches the inherited default, restated because it's what makes this adapter's trim correct
+    # rather than an accident: the standing prompt travels in the top-level `system` parameter,
+    # rebuilt from the opening `SystemPromptPart`s on every request, so the trim has to re-insert them.
     compaction_retains_standing_prompt = False
     _honors_compaction_boundaries = True
     # The Messages API has no audio or video block, and its document block takes a PDF or plain text.
@@ -1146,6 +1150,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         Vertex AI and Foundry clients, which aren't verified to reject an unpaired tool call, unless the provider's
         profile already sets it.
 
+        `anthropic_fits_thinking_budget_to_max_tokens` is on for Claude models on the `AsyncAnthropic` client itself,
+        where the rejection it avoids is verified, and off for every other client, its subclasses included, and for
+        other models served over the same API, unless the provider's profile already sets it.
+
         `deprecation` is dropped for the Bedrock, Bedrock Mantle and Vertex AI clients, whose platforms retire Claude
         models on their own schedules.
 
@@ -1216,6 +1224,16 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 profile,
                 AnthropicModelProfile(
                     rejects_unpaired_tool_calls=not isinstance(client, _UNPAIRED_TOOL_CALLS_UNVERIFIED_CLIENTS)
+                ),
+            )
+        if 'anthropic_fits_thinking_budget_to_max_tokens' not in profile:
+            # The rejection of `max_tokens <= budget_tokens` was reproduced on the Claude API, directly and through
+            # the gateway, and not on the other clients: https://platform.claude.com/docs/en/build-with-claude/extended-thinking
+            profile = merge_profile(
+                profile,
+                AnthropicModelProfile(
+                    anthropic_fits_thinking_budget_to_max_tokens=type(client) is AsyncAnthropic
+                    and self._model_name.startswith('claude-')
                 ),
             )
         if type(client) is AsyncAnthropic and profile.get('json_schema_transformer') is AnthropicJsonSchemaTransformer:
@@ -2119,6 +2137,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             model_settings,
             code_execution_in_open_turn=open_turn_has_code_execution(messages, self.system),
         )
+        declare_deferred_tools_placeholder(
+            tools, model_request_parameters, standalone=self.tool_deferral_mode == 'standalone'
+        )
         append_revealed_tool_params(tools, revealed_tool_order)
         # Without a server tool, a request whose function tools are all deferred can't be counted either: the endpoint
         # rejects a `tools` list in which every tool is deferred. A count is judged on the request's `tools`, which also
@@ -2163,6 +2184,22 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         )
         betas.update(native_tool_betas)
         context_management = self._add_compaction_params(messages, betas, model_settings)
+        # Only a budget unified `thinking` picked is lowered, and only when Anthropic would reject it and a valid one
+        # exists. The new budget leaves the answer the same room the default `max_tokens` does, down to the minimum.
+        if (
+            anthropic_profile.get('anthropic_fits_thinking_budget_to_max_tokens', False)
+            and (explicit_max_tokens := model_settings.get('max_tokens')) is not None
+            and not model_settings.get('anthropic_thinking')
+            and not isinstance(thinking, Omit)
+            and thinking['type'] == 'enabled'
+            and _MIN_THINKING_BUDGET < explicit_max_tokens <= thinking['budget_tokens']
+            and _INTERLEAVED_THINKING_BETA not in betas
+        ):
+            thinking = thinking.copy()
+            thinking['budget_tokens'] = max(
+                _MIN_THINKING_BUDGET, explicit_max_tokens - _MIN_TOKENS_AFTER_THINKING_BUDGET
+            )
+            effective_thinking = resolve_effective_thinking(model_settings, thinking)
         stop_sequences = model_settings.get('stop_sequences', OMIT)
         if compaction is not None:
             betas.add(ON_DEMAND_COMPACTION_BETA)
@@ -2707,8 +2744,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     items.append(
                         CompactionPart(
                             content=item.content,
+                            encrypted_content=item.encrypted_content,
                             provider_name=self.system,
-                            provider_details=compaction_provider_details(item.encrypted_content, item.signature),
+                            provider_details=compaction_provider_details(item.signature),
                         )
                     )
                 case _:
@@ -3576,6 +3614,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         late_return_ids = self._late_native_tool_return_ids(message)
         # The blocks that open the content and are all results for native calls made in an earlier response.
         late_results = 0
+        # Whether an advisor block was left out since the last block that was sent.
+        advisor_gap = False
         for response_part in message.parts:
             emitted = len(assistant_content_params)
             match response_part:
@@ -3601,6 +3641,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     raise _unconverted_speech_part_error()
                 case _:
                     assert_never(response_part)
+            advisor_gap = self._leave_out_joined_thinking(
+                response_part, assistant_content_params, emitted, advisor_gap, map_context
+            )
             if (
                 late_results == emitted
                 and isinstance(response_part, NativeToolReturnPart)
@@ -3610,6 +3653,38 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         self._append_model_response_turns(
             assistant_content_params, carried_thinking_params, late_results, map_context.anthropic_messages
         )
+
+    @staticmethod
+    def _leave_out_joined_thinking(
+        part: ModelResponsePart,
+        assistant_content_params: list[_AssistantContentBlockParam],
+        emitted: int,
+        advisor_gap: bool,
+        map_context: _MapMessagesContext,
+    ) -> bool:
+        """Take back a thinking block that leaving out advisor blocks put directly after another one.
+
+        `part` was just mapped, onto the `emitted` blocks before it. Returns whether an advisor block has been left
+        out since the last block that is sent.
+
+        Anthropic rejects signed thinking blocks that end up side by side after the blocks between them are removed:
+        "`thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified" (verified live
+        on Claude Haiku 5.5 and Sonnet 4.6). Leaving the later ones out is accepted:
+        https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions
+        """
+        if (
+            not map_context.advisor_active
+            and isinstance(part, (NativeToolCallPart, NativeToolReturnPart))
+            and part.tool_name == AdvisorTool.kind
+        ):
+            return True
+        if not advisor_gap or len(assistant_content_params) == emitted:
+            return advisor_gap
+        last_two = assistant_content_params[-2:]
+        if len(last_two) == 2 and all(block['type'] in THINKING_BLOCK_TYPES for block in last_two):
+            assistant_content_params.pop()
+            return True
+        return False
 
     @staticmethod
     def _append_model_response_turns(
@@ -3735,10 +3810,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         # The same predicate `_trim_before_compaction` drops history before a compaction part by.
         if self.accepts_stateless_artifacts(message, part):  # pragma: no branch
             compaction_block = BetaCompactionBlockParam(content=part.content, type='compaction')
-            details = part.provider_details or {}
-            if (encrypted_content := details.get('encrypted_content')) is not None:
-                compaction_block['encrypted_content'] = encrypted_content
-            if (signature := details.get('signature')) is not None:
+            if part.encrypted_content is not None:
+                compaction_block['encrypted_content'] = part.encrypted_content
+            if (signature := (part.provider_details or {}).get('signature')) is not None:
                 compaction_block['signature'] = signature
             assistant_content_params.append(compaction_block)
 
