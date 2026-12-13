@@ -451,7 +451,7 @@ def _oversized_candidates(
     return frozenset(oversized)
 
 
-def _unchanged_large_files(
+def _unchanged_files(
     root: Path, paths: frozenset[bytes], oids: dict[bytes, str], modes: dict[bytes, bytes]
 ) -> set[bytes]:
     """Ignore stat-only changes without applying Git conversions or writing blobs."""
@@ -630,6 +630,16 @@ async def _attributes_changed(root: Path, candidates: Sequence[bytes]) -> bool:
         any(p == b'.gitattributes' or p.endswith(b'/.gitattributes') for p in candidates)
         or await git_diff.run_git(
             root, 'diff-index', '--cached', '--name-only', 'HEAD', '--', ':(glob)**/.gitattributes', isolated=True
+        )
+        or await git_diff.run_git(
+            root,
+            'ls-files',
+            '--others',
+            '--ignored',
+            '--exclude-standard',
+            '--',
+            ':(glob)**/.gitattributes',
+            isolated=True,
         )
     )
 
@@ -816,19 +826,18 @@ async def _snapshot_working_tree(
         size_targets = [
             p for p, status in candidates.items() if status != 'D' and p not in filtered and p not in nested
         ]
+        unchanged = await to_thread.run_sync(_unchanged_files, root, frozenset(size_targets), prev_oids, modes)
+        for path in unchanged:
+            del candidates[path]
         oversized = await to_thread.run_sync(
             partial(
                 _oversized_candidates,
                 root,
-                size_targets,
+                sorted(set(size_targets) - unchanged),
                 max_file_bytes=MAX_UNTRACKED_BYTES,
                 max_total_bytes=MAX_SNAPSHOT_BYTES,
             )
         )
-        unchanged = await to_thread.run_sync(_unchanged_large_files, root, oversized, prev_oids, modes)
-        oversized -= unchanged
-        for path in unchanged:
-            del candidates[path]
         unstaged = filtered | oversized | nested
         placeholders = await to_thread.run_sync(_placeholders, root, unstaged)
         # A skipped path is never staged from the working tree, even if it reappears; one that vanished is removed.

@@ -1346,7 +1346,7 @@ async def test_stat_dirty_unchanged_oversized_tracked_file_is_not_flagged(
     # Stat-dirty unchanged tracked files do not consume `MAX_SNAPSHOT_BYTES` ahead of a real edit.
     big.write_bytes(b'X' * 200)
     pad = repo / 'a_pad.bin'
-    pad.write_bytes(b'P' * 50)
+    pad.write_bytes(b'P' * 35)
     git(repo, 'add', 'a_pad.bin')
     git(repo, 'commit', '-q', '-m', 'add pad')
     pad_st = pad.stat()
@@ -1477,3 +1477,17 @@ async def test_a_repository_without_filter_config_snapshots(repo: Path, monkeypa
     (repo / 'a.py').write_text('def a():\n    return 2\n')
     bundle = await load_review_bundle(repo, conversation_id='plain-1', persistent=True)
     assert [f.path for f in bundle.uncommitted.files] == ['a.py']
+
+
+async def test_ignored_attributes_do_not_lift_head_filter(repo: Path) -> None:
+    (repo / '.gitattributes').write_text('*.enc filter=crypt\n')
+    (repo / '.gitignore').write_text('sub/.gitattributes\n')
+    git(repo, 'config', 'filter.crypt.clean', 'cat')
+    git(repo, 'add', '.gitattributes', '.gitignore')
+    git(repo, 'commit', '-q', '-m', 'configure filter')
+    sub = repo / 'sub'
+    sub.mkdir()
+    (sub / '.gitattributes').write_text('*.enc -filter\n')
+    (sub / 'sample.enc').write_text('test fixture')
+    bundle = await load_review_bundle(repo, conversation_id='ignored-attrs', persistent=True)
+    assert [(f.path, f.note) for f in bundle.uncommitted.files] == [('sub/sample.enc', 'Filtered file, not diffed.')]
