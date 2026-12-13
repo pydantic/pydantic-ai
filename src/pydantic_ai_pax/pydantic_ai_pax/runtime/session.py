@@ -241,30 +241,49 @@ _AGENT_SETTINGS: ContextVar[ModelSettings | None] = ContextVar('_AGENT_SETTINGS'
 _COVERED = {'thinking': ('openai_reasoning_',), 'cache': ('anthropic_cache',), 'service_tier': ('openai_service_tier',)}
 """Provider-specific settings that take precedence over a unified one, so an agent's unified setting covers them."""
 
+_BODY_FIELDS = {
+    'max_tokens': ('max_output_tokens', 'max_completion_tokens'),
+    'thinking': ('reasoning', 'reasoning_effort'),
+}
+"""Request-body fields a unified setting is sent as, beyond its own name."""
+
+
+def _body_fields(own: ModelSettings) -> set[str]:
+    """The request-body fields `own` may set: each key bare, without a provider prefix, and its first word.
+
+    So `openai_store` covers `store` and `openai_reasoning_effort` covers `reasoning`.
+    """
+    fields: set[str] = set()
+    for key in own.keys() - {'extra_body'}:
+        name = key if key in ModelSettings.__annotations__ else key.split('_', 1)[-1]
+        fields |= {key, name, name.split('_', 1)[0], *_BODY_FIELDS.get(key, ())}
+    return fields
+
 
 def _beneath(settings: ModelSettings | None, own: ModelSettings | None) -> ModelSettings:
     """Pax's `settings` that only fill what an agent's `own` leave unset.
 
-    A saved `extra_body` is dropped: its fields cannot be told apart from the ones `own` sets.
+    A saved `extra_body` keeps the fields `own` does not set, such as provider routing, beneath `own`'s.
     """
     if not settings or not own:
         return settings or ModelSettings()
     covered = tuple(prefix for key, prefixes in _COVERED.items() if key in own for prefix in prefixes)
-    return cast(
+    kept = cast(
         ModelSettings,
-        {
-            key: value
-            for key, value in settings.items()
-            if key not in own and key != 'extra_body' and not key.startswith(covered)
-        },
+        {key: value for key, value in settings.items() if key not in own and not key.startswith(covered)},
     )
+    body = settings.get('extra_body')
+    if isinstance(body, dict):
+        fields = _body_fields(own)
+        saved = {key: value for key, value in cast(dict[str, object], body).items() if key not in fields}
+        own_body = own.get('extra_body')
+        kept['extra_body'] = saved | cast(dict[str, object], own_body) if isinstance(own_body, dict) else saved
+    return kept
 
 
-def _saved_beneath_agent(
-    saved: AgentModelSettings[DepsT], own: AgentModelSettings[DepsT] | None, ctx: RunContext[DepsT]
-) -> ModelSettings:
-    """`saved` beneath the agent's `own`; without `own`, beneath what `ModelDefaults` found for this request."""
-    agent = _AGENT_SETTINGS.get() if own is None else own(ctx) if callable(own) else own
+def _saved_beneath_agent(saved: AgentModelSettings[DepsT], found: bool, ctx: RunContext[DepsT]) -> ModelSettings:
+    """`saved` beneath the agent's settings: as `ModelDefaults` `found` them, else as merged so far this request."""
+    agent = _AGENT_SETTINGS.get() if found else cast(ModelSettings | None, ctx.model_settings)
     return _beneath(saved(ctx) if callable(saved) else saved, agent)
 
 
@@ -1931,10 +1950,9 @@ class Session(Generic[DepsT, OutputT]):
         """
         base = self._turn_base_settings(models, override_active=override_active, turn_model=turn_model)
         if base is not None and self._supplied:
-            # With `ModelDefaults` in the run, take the agent's settings as it found them, not resolve them again.
-            has_defaults = self._run_defaults(override_active=override_active, turn_model=turn_model) is not None
-            own = self._base_agent.model_settings if isinstance(self._base_agent, Agent) else None
-            base = partial(_saved_beneath_agent, base, None if has_defaults else own)
+            # With `ModelDefaults` in the run, take the agent's settings as it found them, never resolving them again.
+            found = self._run_defaults(override_active=override_active, turn_model=turn_model) is not None
+            base = partial(_saved_beneath_agent, base, found)
         settings = base if model_settings is None else _merge_settings_over(base, model_settings)
         own = self.agent.model
         names = set(models) or ({own if isinstance(own, str) else own.model_name} if own is not None else set())

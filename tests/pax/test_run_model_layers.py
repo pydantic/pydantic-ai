@@ -586,7 +586,7 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
     """A supplied agent's own settings win over Pax's family defaults and saved settings, which fill the rest.
 
     The agent's unified settings cover the provider-specific defaults that would take precedence over them, and
-    saved request-body fields, which could set the same fields under any name, are left out.
+    saved request-body fields keep only what the agent's settings do not set, such as provider routing.
     """
     recorder = Recorder()
     calls = 0
@@ -595,7 +595,7 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
         nonlocal calls
         calls += 1
         return OpenAIResponsesModelSettings(
-            thinking=False, service_tier='flex', cache=False, openai_store=False, extra_body={'mine': 1}
+            thinking=False, service_tier='flex', cache=False, openai_store=False, max_tokens=5, extra_body={'mine': 1}
         )
 
     agent = Agent(recorder.resolve('openai:gpt-6'), deps_type=type(None), model_settings=own)
@@ -603,7 +603,16 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
         tmp_path,
         settings=Settings(model=None),
         saved={
-            'openai:gpt-6': {'temperature': 0.3, 'openai_reasoning_effort': 'high', 'custom_params': {'store': True}}
+            'openai:gpt-6': {
+                'temperature': 0.3,
+                'openai_reasoning_effort': 'high',
+                'custom_params': {
+                    'store': True,
+                    'reasoning.effort': 'high',
+                    'max_output_tokens': 9,
+                    'provider.only': ['anthropic'],
+                },
+            }
         },
         agent=agent,
         recorder=recorder,
@@ -616,7 +625,8 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
                 {
                     'service_tier': 'flex',
                     'openai_store': False,
-                    'extra_body': {'mine': 1},
+                    'max_tokens': 5,
+                    'extra_body': {'provider': {'only': ['anthropic']}, 'mine': 1},
                     'openai_text_verbosity': 'low',
                     'temperature': 0.3,
                     'thinking': False,
@@ -628,7 +638,7 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
 
 @pytest.mark.parametrize('kind', ['static', 'callable', 'wrapped'])
 async def test_supplied_agent_settings_win_without_family_defaults(tmp_path: Path, kind: str) -> None:
-    """Without family defaults, the session's saved settings still fill only what a plain `Agent` leaves unset."""
+    """Without family defaults, the session's saved settings still fill only what the agent leaves unset."""
     recorder = Recorder()
     own = ModelSettings(temperature=0.1)
     agent = Agent(
@@ -637,8 +647,7 @@ async def test_supplied_agent_settings_win_without_family_defaults(tmp_path: Pat
         model_settings=(lambda _: own) if kind == 'callable' else own,
     )
     session = Session(WrapperAgent(agent) if kind == 'wrapped' else agent, deps=None, workspace=tmp_path)
-    session.model_settings = ModelSettings(temperature=0.5, max_tokens=7)
+    session.model_settings = ModelSettings(temperature=0.5, max_tokens=7, extra_body={'route': 'a'})
     await session.prompt('hello')
     await session.close_models()
-    # A wrapper's own settings are not known to Pax, so the saved ones override them.
-    assert recorder.calls == [('openai:gpt-6', {'temperature': 0.5 if kind == 'wrapped' else 0.1, 'max_tokens': 7})]
+    assert recorder.calls == [('openai:gpt-6', {'temperature': 0.1, 'max_tokens': 7, 'extra_body': {'route': 'a'}})]
