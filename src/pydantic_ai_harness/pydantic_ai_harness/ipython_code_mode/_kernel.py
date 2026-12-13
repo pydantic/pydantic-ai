@@ -403,6 +403,8 @@ class IPythonKernel:
 
     def _launch_dirs(self) -> tuple[str, str]:
         cwd = os.path.abspath(os.getcwd() if self.cwd is None else self.cwd)
+        if not os.path.isdir(cwd):
+            raise NotADirectoryError(cwd)
         return cwd, tempfile.mkdtemp(prefix='pydantic-ai-kernel-launch-')
 
     async def _start(self, launch_dir: str, cwd: str) -> None:

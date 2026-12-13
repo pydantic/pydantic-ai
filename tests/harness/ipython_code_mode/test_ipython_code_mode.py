@@ -1099,14 +1099,7 @@ class TestIPythonCodeModeKernelLifecycle:
             await kernel.start()
 
     async def test_the_kernel_runs_in_its_working_directory(self, tmp_path: Path) -> None:
-        async with IPythonKernel(cwd=tmp_path) as kernel:
-            assert await _run(
-                IPythonCodeMode(kernel=kernel),
-                'import os\nos.getcwd()',
-                {'code': 'import os\nos.getcwd()', 'restart': True},
-            ) == [str(tmp_path), str(tmp_path)]
-
-    async def test_the_kernel_ignores_an_ipykernel_launcher_in_its_working_directory(self, tmp_path: Path) -> None:
+        # A planted `ipykernel_launcher.py` must not replace ipykernel's.
         (tmp_path / 'ipykernel_launcher.py').write_text('raise SystemExit(1)')
         (tmp_path / 'local_module.py').write_text('')
         (tmp_path / 'tabnanny.py').write_text('LOCAL = True')
@@ -1119,6 +1112,10 @@ class TestIPythonCodeModeKernelLifecycle:
                 [str(tmp_path), 1, False],
                 [str(tmp_path), 1, False],
             ]
+
+    async def test_a_working_directory_that_is_not_a_directory_fails_before_launch(self, tmp_path: Path) -> None:
+        with pytest.raises(NotADirectoryError, match='missing'):
+            await IPythonKernel(cwd=tmp_path / 'missing').start()
 
     async def test_the_kernel_gets_only_the_environment_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
