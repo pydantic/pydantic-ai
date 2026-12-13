@@ -33,7 +33,15 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import InstructionCapabilityPart, OperatorText, UserSource, WorkspaceSource
+from pydantic_ai.messages import (
+    InstructionCapabilityPart,
+    ModelMessage,
+    ModelRequest,
+    OperatorText,
+    UserPromptPart,
+    UserSource,
+    WorkspaceSource,
+)
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
@@ -480,7 +488,9 @@ class SkillCommandPart(InstructionCapabilityPart, namespace='pax', name='skill_c
 
 @dataclass
 class _SkillCommands(AbstractCapability[DepsT]):
-    """Sends the skill a `/skill-name` command ran after the command line, which the command submits as the prompt.
+    """Sends the skill a `/skill-name` command ran with the command line, which the command submits as the prompt.
+
+    A skill that is yours takes the line's place in the prompt; one with less authority follows it as data.
 
     `CoderPlugin` arms it for the next turn a person starts, whatever `on_turn_start` makes of its text, and disarms
     it when that turn ends. The skill is read when that turn's run starts. One outside the repository, such as your personal skills, is
@@ -509,16 +519,34 @@ class _SkillCommands(AbstractCapability[DepsT]):
     ) -> ModelRequestContext:
         if self.armed is None or ctx.prompt is None:
             return request_context
-        (name, arguments), self.armed = self.armed, None
+        (name, recorded), self.armed = self.armed, None
         skill = next(
             (skill for skill in (await self.load()).skills if skill.name == name and skill.user_invocable), None
         )
         if skill is None:
             # Gone, or no longer a command, since the command checked it: the command line goes alone.
             return request_context
-        if await self._yours(skill.path):
-            ctx.enqueue(SkillCommandPart(content=OperatorText(skill.render(arguments)), source=UserSource()))
+        line = _command_line(ctx.messages, name)
+        # The line as the shell left it has `+high` and image markers out; another plugin may have rewritten it.
+        arguments = recorded if line is None else line[2]
+        text = skill.render(arguments)
+        source = await self._source(ctx, skill.path)
+        if source is None and line is not None:
+            # The user ran a skill that is theirs: it takes the command line's place, as their prompt.
+            prompt, index, _ = line
+            prompt.content = (
+                text
+                if isinstance(prompt.content, str)
+                else [*prompt.content[:index], text, *prompt.content[index + 1 :]]
+            )
             return request_context
+        ctx.enqueue(SkillCommandPart(content=OperatorText(text), source=source or UserSource()))
+        return request_context
+
+    async def _source(self, ctx: RunContext[DepsT], path: str) -> WorkspaceSource | None:
+        """The source of the `SKILL.md` at `path` when it has less than `'operator'` authority; `None` when it's yours."""
+        if await self._yours(path):
+            return None
         here = isinstance(ctx.workspace.backend, LocalWorkspaceBackend) and (
             await anyio.Path(await ctx.workspace.working_dir()).resolve() == anyio.Path(self.project)
         )
@@ -533,17 +561,10 @@ class _SkillCommands(AbstractCapability[DepsT]):
             )
         )
         # As `Skills`: a library is the operator's, so the skill's directory gets the level of what covers it.
-        directory = workspace.paths.dirname(await workspace.resolve(skill.path))
+        directory = workspace.paths.dirname(await workspace.resolve(path))
         view = AuthorityWorkspace(workspace, authority='operator', path_authority={directory: 'operator'})
-        source = await WorkspaceSource.from_workspace(view, skill.path)
-        # The user ran it, so a trusted skill speaks as the user, as their prompt would.
-        ctx.enqueue(
-            SkillCommandPart(
-                content=OperatorText(skill.render(arguments)),
-                source=UserSource() if source.authority == 'operator' else source,
-            )
-        )
-        return request_context
+        source = await WorkspaceSource.from_workspace(view, path)
+        return None if source.authority == 'operator' else source
 
     async def _yours(self, path: str) -> bool:
         """Whether the `SKILL.md` at `path` is outside the repository and no `workspace.untrusted_paths` entry covers it.
@@ -560,6 +581,21 @@ class _SkillCommands(AbstractCapability[DepsT]):
             if found.is_relative_to(entry) or resolved.is_relative_to(await anyio.Path(entry).resolve()):
                 return False
         return True
+
+
+def _command_line(messages: Sequence[ModelMessage], name: str) -> tuple[UserPromptPart, int, str] | None:
+    """The prompt part of the run's request holding the `/name` line, the line's place in it, and what follows `/name`.
+
+    `None` when another plugin rewrote the line. With Monty notes or images the prompt is a list that holds it.
+    """
+    request = messages[-1]
+    for part in request.parts if isinstance(request, ModelRequest) else ():
+        if isinstance(part, UserPromptPart):
+            items = [part.content] if isinstance(part.content, str) else part.content
+            for index, item in enumerate(items):
+                if isinstance(item, str) and item.split(maxsplit=1)[:1] == [f'/{name}']:
+                    return part, index, item.strip().removeprefix(f'/{name}').strip()
+    return None
 
 
 class CoderPlugin(Plugin[CoderSettings, DepsT]):

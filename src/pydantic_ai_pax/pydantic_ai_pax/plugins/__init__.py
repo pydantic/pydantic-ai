@@ -1376,7 +1376,7 @@ class PluginHost(Generic[DepsT]):
         """Run `text` as the next turn, as if typed at the prompt but without echoing it.
 
         Call it from a `/command` handler that starts a turn, such as a skill command sending its
-        command line, which the skill then follows. The prompt runs once the command returns, before input queued in the
+        command line, which the skill then replaces or follows. The prompt runs once the command returns, before input queued in the
         editor, and goes through `on_turn_start` like any prompt. A `during_turn` command opened over a
         running turn must not call it. Text starting with `/` or `!` is a prompt here, not
         a command. Raises `RuntimeError` outside a command handler run between turns, and on a host

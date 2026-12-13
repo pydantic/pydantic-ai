@@ -1574,15 +1574,15 @@ loads, in `prepare`, from the launch directory, for the `/skill-name` commands
 and the startup notices, and harness reads them again at the start of every turn for the model's catalog. A
 `/skill-name` command reads them again when it runs, so it sends the current
 `SKILL.md`, and fails with a message when the skill is gone. It submits the command
-line as the prompt; that prompt's run reads the skill once more and sends it after the line as a
-`SkillCommandPart`, with the command's arguments. It goes with the next turn you start, whatever an
-`on_turn_start` makes of its text, and not after that turn is cancelled. A skill outside
-the repository (the git root above the launch directory), such as a personal one, goes as `UserSource`
-unless a `workspace.untrusted_paths` entry covers it. For one inside, the source is
-`UserSource`, or, where the run's workspace gives the `SKILL.md` less than `'operator'` authority,
-its `WorkspaceSource`, so it reaches the model with that authority, as data at `'none'`. A run in
-another workspace, such as a sandbox's, judges the `SKILL.md` in the launch directory with the
-folder's trust (`run_folder_authority`) and lowered paths.
+line as the prompt; the next turn you start, whatever an `on_turn_start` makes of its text, reads
+the skill once more when its run starts, with the line's arguments as the shell left them (`+high`
+and image markers out), or the command's own if a plugin rewrote the line. A skill that is yours
+takes the line's place in the prompt, as before. One whose `SKILL.md` has less than `'operator'`
+authority leaves the line and follows it as a `SkillCommandPart` with its `WorkspaceSource`, as
+data. A skill outside the repository (the git root above the launch directory), such as a personal
+one, is yours unless a `workspace.untrusted_paths` entry covers it. A run in another workspace, such
+as a sandbox's, judges the `SKILL.md` in the launch directory with the folder's trust
+(`run_folder_authority`) and lowered paths. A cancelled turn sends nothing later.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
 harness leaves skills with `disable-model-invocation: true` out of the model's
 catalog. Frontmatter fields harness ignores, such as `allowed-tools`, belong to

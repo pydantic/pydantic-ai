@@ -3490,13 +3490,13 @@ description and loads the instructions it needs, which tell it the skill's
 directory so it can follow references to `scripts/` or `references/`. Without
 any skills, nothing is added to the prompt and the model gets no extra tool.
 
-Each skill is also a command: `/code-review src/app.py` sends that line as your
-next prompt, followed by the `code-review` skill, with `src/app.py` in place of
+Each skill is also a command: `/code-review src/app.py` sends the
+`code-review` skill as your next prompt, with `src/app.py` in place of
 `$ARGUMENTS`, or appended as `ARGUMENTS: src/app.py` when the skill has no
-`$ARGUMENTS`. The skill speaks as you, or as the repository's data where its
-`SKILL.md` has no authority, as in an untrusted folder, also in a sandbox. A skill
-outside the repository, such as a personal one, stays yours unless
-`workspace.untrusted_paths` covers it. The command
+`$ARGUMENTS`. Where its `SKILL.md` has no authority, as in an untrusted folder,
+also in a sandbox, your prompt is the command line and the skill follows it as the
+repository's data. A skill outside the repository, such as a personal one, stays
+yours unless `workspace.untrusted_paths` covers it. The command
 reads the skill's `SKILL.md` again each time, so it sends your latest edits, and
 says so if the skill is gone. A skill named like a
 Pax or plugin command, such as `model`, leaves that command alone and stays

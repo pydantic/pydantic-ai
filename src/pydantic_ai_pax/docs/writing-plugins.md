@@ -370,7 +370,7 @@ editor, and goes through `on_turn_start` like typed input, without being echoed.
 Cancelling the command, with Ctrl+C or Esc, discards the prompt. Call it only from a command handler, and not from a `during_turn` command opened
 over a running turn: anywhere else it raises `RuntimeError`.
 It is always a prompt, even when it starts with `/` or `!`. The built-in skill
-commands use it to send the command line, followed by the skill. For example:
+commands use it to send the command line, which the skill then replaces or follows. For example:
 
 ```python
 from collections.abc import Sequence
