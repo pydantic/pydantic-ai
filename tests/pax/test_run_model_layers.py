@@ -580,7 +580,7 @@ async def test_settings_saved_mid_turn_match_the_merged_settings(tmp_path: Path)
         respond,
         stream_function=stream,
         model_name=name,
-        profile=ModelProfile(supports_thinking=True),
+        profile=ModelProfile(supports_thinking=True, supports_cache=True),
     )
     tool = Capability[None](tools=[Tool(lambda: 'ok', name='noop', takes_ctx=False)])
     await run_turn(tmp_path, settings=resolve_settings({'model': name}), plugins=(tool,), resolve=lambda _: model)
