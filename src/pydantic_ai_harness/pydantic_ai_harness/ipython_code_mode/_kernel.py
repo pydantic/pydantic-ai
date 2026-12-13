@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Literal, Protocol, Self, overload
+from typing import Any, Literal, Protocol, Self
 
 import anyio
 
@@ -36,9 +36,6 @@ except ImportError as _import_error:  # pragma: lax no cover
 class _KernelManager(Protocol):
     """The part of `AsyncKernelManager` used here, typed: jupyter-client leaves its async methods' results unknown."""
 
-    @overload
-    def start_kernel(self, *, cwd: str | None) -> Awaitable[None]: ...
-    @overload
     def start_kernel(self, *, cwd: str | None, env: dict[str, str]) -> Awaitable[None]: ...
     def shutdown_kernel(self, now: bool = False) -> Awaitable[None]: ...
     def is_alive(self) -> Awaitable[bool]: ...
@@ -71,10 +68,22 @@ _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 # runs, so no extra socket or port is opened. It also registers a display formatter that renders a
 # cell's last expression as JSON when it can be, so results reach the model as data, not a repr.
 _BOOTSTRAP = """\
-def _pydantic_ai_bootstrap(token, mime):
+def _pydantic_ai_bootstrap(token, mime, safe_path):
     import json
+    import os
+    import sys
     from IPython import get_ipython
     from IPython.core.formatters import BaseFormatter
+    from ipykernel.kernelapp import IPKernelApp
+
+    if safe_path is None:
+        os.environ.pop('PYTHONSAFEPATH', None)
+    else:
+        os.environ['PYTHONSAFEPATH'] = safe_path
+    if not safe_path and '' not in sys.path and not IPKernelApp.instance().ignore_cwd:
+        # Where IPython's `init_path` puts it, which `PYTHONSAFEPATH` skipped: before site-packages.
+        site = [i for i, path in enumerate(sys.path) if os.path.basename(path) in ('site-packages', 'dist-packages')]
+        sys.path.insert(site[0] if site else 0, '')
 
     shell = get_ipython()
     kernel = shell.kernel
@@ -109,7 +118,7 @@ def _pydantic_ai_bootstrap(token, mime):
     shell.display_formatter.formatters[mime] = ResultFormatter(parent=shell.display_formatter)
     shell.pydantic_ai_define_functions = define
 
-_pydantic_ai_bootstrap({token!r}, {mime!r})
+_pydantic_ai_bootstrap({token!r}, {mime!r}, {safe_path!r})
 del _pydantic_ai_bootstrap
 """
 
@@ -390,10 +399,11 @@ class IPythonKernel:
         manager = _kernel_manager(self.kernel_name, context)
         cwd = None if self.cwd is None else str(self.cwd)
         try:
-            if self.env is not None:
-                await manager.start_kernel(cwd=cwd, env=dict(self.env))
-            else:
-                await manager.start_kernel(cwd=cwd)
+            # Skip an `ipykernel_launcher.py` in `cwd`; the bootstrap undoes this.
+            env = dict(os.environ if self.env is None else self.env)
+            safe_path = env.get('PYTHONSAFEPATH')
+            env['PYTHONSAFEPATH'] = '1'
+            await manager.start_kernel(cwd=cwd, env=env)
         except BaseException:
             context.destroy(linger=0)
             raise
@@ -405,7 +415,9 @@ class IPythonKernel:
         self._token = f'\x00pydantic-ai-tool-call:{secrets.token_hex(16)}\x00'
         try:
             await client.wait_for_ready(timeout=self.startup_timeout)
-            bootstrap = await self._run_cell(_BOOTSTRAP.format(token=self._token, mime=_RESULT_MIME), silent=True)
+            bootstrap = await self._run_cell(
+                _BOOTSTRAP.format(token=self._token, mime=_RESULT_MIME, safe_path=safe_path), silent=True
+            )
             if bootstrap.outcome != 'ok':
                 raise RuntimeError(
                     f'Kernel {self.kernel_name!r} could not be set up for code mode; it must be an IPython kernel.'

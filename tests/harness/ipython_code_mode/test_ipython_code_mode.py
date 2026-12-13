@@ -1106,6 +1106,21 @@ class TestIPythonCodeModeKernelLifecycle:
                 {'code': 'import os\nos.getcwd()', 'restart': True},
             ) == [str(tmp_path), str(tmp_path)]
 
+    async def test_the_kernel_ignores_an_ipykernel_launcher_in_its_working_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv('PYTHONSAFEPATH', raising=False)
+        (tmp_path / 'ipykernel_launcher.py').write_text('raise SystemExit(1)')
+        (tmp_path / 'local_module.py').write_text('VALUE = 1')
+        code = (
+            'import os, sys, local_module\n(local_module.VALUE, os.environ.get("PYTHONSAFEPATH"), sys.path.count(""))'
+        )
+        async with IPythonKernel(cwd=tmp_path) as kernel:
+            assert await _run(IPythonCodeMode(kernel=kernel), code, {'code': code, 'restart': True}) == [
+                [1, None, 1],
+                [1, None, 1],
+            ]
+
     async def test_the_kernel_gets_only_the_environment_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
         filtered_env = {key: value for key, value in os.environ.items() if key != 'IPYTHON_PARENT_ONLY'}
