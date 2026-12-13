@@ -33,7 +33,7 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import InstructionCapabilityPart, OperatorText, UserContent, UserSource, WorkspaceSource
+from pydantic_ai.messages import InstructionCapabilityPart, OperatorText, UserSource, WorkspaceSource
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
@@ -60,6 +60,7 @@ from pydantic_ai_pax.plugins import (
     PluginHost,
     SessionStart,
     TaskProgress,
+    TurnEnd,
     TurnStart,
 )
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
@@ -481,7 +482,8 @@ class SkillCommandPart(InstructionCapabilityPart, namespace='pax', name='skill_c
 class _SkillCommands(AbstractCapability[DepsT]):
     """Sends the skill a `/skill-name` command ran after the command line, which the command submits as the prompt.
 
-    The skill is read when that prompt's run starts. One outside the repository, such as your personal skills, is
+    `CoderPlugin` arms it for the next turn a person starts, whatever `on_turn_start` makes of its text, and disarms
+    it when that turn ends. The skill is read when that turn's run starts. One outside the repository, such as your personal skills, is
     yours unless `workspace.untrusted_paths` lowers it. A run in the project directory gives one in the repository the
     authority its `SKILL.md` has there, as `Skills` does for the model's own loads. A run in another workspace, such as
     a sandbox, judges it in the project directory with the session folder's trust and lowered paths.
@@ -496,15 +498,18 @@ class _SkillCommands(AbstractCapability[DepsT]):
     load: Callable[[], Awaitable[SkillCatalog]]
     """Read the commands' skills from `project`."""
 
-    pending: str | None = None
-    """The skill whose command submitted a prompt, until that prompt's run sends it."""
+    pending: tuple[str, str] | None = None
+    """The skill whose command submitted a prompt and the command's arguments, until the next turn a person starts."""
+
+    armed: tuple[str, str] | None = None
+    """`pending` once its turn starts, until that turn's run sends it or the turn ends."""
 
     async def before_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if self.pending is None or (arguments := _command_arguments(ctx.prompt, self.pending)) is None:
+        if self.armed is None or ctx.prompt is None:
             return request_context
-        name, self.pending = self.pending, None
+        (name, arguments), self.armed = self.armed, None
         skill = next(
             (skill for skill in (await self.load()).skills if skill.name == name and skill.user_invocable), None
         )
@@ -555,17 +560,6 @@ class _SkillCommands(AbstractCapability[DepsT]):
             if found.is_relative_to(entry) or resolved.is_relative_to(await anyio.Path(entry).resolve()):
                 return False
         return True
-
-
-def _command_arguments(prompt: str | Sequence[UserContent] | None, name: str) -> str | None:
-    """What follows `/name` in the prompt, as the shell left it (`+high` and image markers taken out); `None` for another prompt.
-
-    With Monty notes or images the prompt is a list that holds the line.
-    """
-    for item in [prompt] if isinstance(prompt, str) else prompt or ():
-        if isinstance(item, str) and item.split(maxsplit=1)[:1] == [f'/{name}']:
-            return item.strip().removeprefix(f'/{name}').strip()
-    return None
 
 
 class CoderPlugin(Plugin[CoderSettings, DepsT]):
@@ -812,7 +806,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             raise ValueError(terminal_text(f'Skill {loaded.name!r} is gone: {detail} /reload updates the commands.'))
         if not skill.user_invocable:
             raise ValueError(f'Skill {loaded.name!r} is now `user-invocable: false`. /reload updates the commands.')
-        self._skill_commands.pending = skill.name
+        self._skill_commands.pending = skill.name, args[0] if args else ''
         self.host.submit_prompt(f'/{skill.name} {args[0] if args else ""}'.rstrip())
         return ''
 
@@ -841,6 +835,13 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     async def on_turn_start(self, event: TurnStart) -> None:
         if not event.automated:
             self._cache_notice = ''
+            if self._skill_commands is not None:
+                # A command's prompt runs before input queued in the editor, so this turn is its own.
+                self._skill_commands.armed, self._skill_commands.pending = self._skill_commands.pending, None
+
+    async def on_turn_end(self, event: TurnEnd) -> None:
+        if self._skill_commands is not None:
+            self._skill_commands.armed = None
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         if event.conversation_id != self._conversation_id:

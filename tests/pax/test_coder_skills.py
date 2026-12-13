@@ -57,6 +57,8 @@ from pydantic_ai_pax.plugins import (
     Plugin,
     PluginHost,
     SessionStart,
+    TurnEnd,
+    TurnStart,
     collect,
     load_plugin,
 )
@@ -178,6 +180,21 @@ def skill_command_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart
         for part in message.parts
         if isinstance(part, CapabilityPart) and part.kind == 'pax.skill_command'
     ]
+
+
+async def turn(
+    loaded: LoadedPlugin[None],
+    session: Session[None, str],
+    text: str,
+    *,
+    images: Sequence[BinaryContent] = (),
+    automated: bool = False,
+) -> list[ModelMessage]:
+    """Run `text` as the shell runs a turn: `TurnStart`, the prompt, `TurnEnd`; the turn's new messages."""
+    await loaded.dispatch(TurnStart(text=text, automated=automated))
+    result = await session.prompt(text, images=images)
+    await loaded.dispatch(TurnEnd(text=text, outcome='completed', result=result))
+    return result.new_messages()
 
 
 def first_instructions(messages: Sequence[ModelMessage]) -> str:
@@ -528,6 +545,9 @@ class TestSkillCatalog:
         self, project: Path, settings: dict[str, JsonValue]
     ) -> None:
         loaded, output = await load_coder(settings)
+        # With skills off there are no skill commands, so turns arm nothing.
+        await loaded.dispatch(TurnStart(text='go'))
+        await loaded.dispatch(TurnEnd(text='go', outcome='completed'))
 
         seen = await run_once(loaded, project)
 
@@ -1071,28 +1091,59 @@ class TestSkillCommands:
         if case not in ('untrusted', 'personal', 'sandbox-untrusted', 'linked'):
             trust.decide(SettingsStore(tmp_path / 'config.db'), trusted=True)
         session.trust = trust
-        # Another prompt first, such as a background task's, leaves the skill for its command's.
-        other = await session.prompt('go')
-        assert skill_command_parts(other.new_messages()) == []
+        # An automated turn first, such as a task report, leaves the skill for its command's.
+        assert skill_command_parts(await turn(loaded, session, '', automated=True)) == []
         images = [BinaryContent(b'png', media_type='image/png')] if case == 'images' else []
-        result = await session.prompt(submitted[0], images=images)
+        messages = await turn(loaded, session, submitted[0], images=images)
 
-        parts = [
-            part for message in result.new_messages() if isinstance(message, ModelRequest) for part in message.parts
-        ]
+        parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
         assert [part.content for part in parts if isinstance(part, UserPromptPart)] == [
             ['/review app.py', *images] if images else '/review app.py'
         ]
-        [sent] = skill_command_parts(result.new_messages())
+        [sent] = skill_command_parts(messages)
         assert sent.model_content() == (
             f'# Skill: review\n\nSkill directory: `{found}`. Relative paths in this skill resolve '
             'against it.\n\nNew steps.\n\nARGUMENTS: app.py'
         )
         # Where the project's `SKILL.md` has no authority, the skill reaches the model as data, as `load_skill` gives it.
         assert sent.source.authority == authority
-        # It goes with its command's prompt only.
-        again = await session.prompt(submitted[0])
-        assert skill_command_parts(again.new_messages()) == []
+        # It goes with its command's turn only.
+        assert skill_command_parts(await turn(loaded, session, submitted[0])) == []
+
+    async def test_a_skill_command_sends_the_skill_with_its_turn_whatever_a_plugin_makes_of_the_text(
+        self, project: Path
+    ) -> None:
+        write_skill(project / '.agents' / 'skills', 'review', body='Review $ARGUMENTS.')
+        loaded, _ = await load_coder(submitted=[])
+        await commands_of(loaded).execute_async('/review app.py')
+        session = Session(
+            create_stock_agent(TestModel(call_tools=[], custom_output_text='done')),
+            deps=None,
+            workspace=project,
+            plugins=[*loaded.capabilities],
+        )
+
+        # Another plugin's `on_turn_start` prepended a ticket ID.
+        [sent] = skill_command_parts(await turn(loaded, session, '[T-1] /review app.py'))
+        assert str(sent.model_content()).endswith('Review app.py.')
+
+    async def test_a_cancelled_skill_command_turn_sends_nothing_later(self, project: Path) -> None:
+        write_skill(project / '.agents' / 'skills', 'review')
+        loaded, _ = await load_coder(submitted=[])
+        await commands_of(loaded).execute_async('/review')
+        session = Session(
+            create_stock_agent(TestModel(call_tools=[], custom_output_text='done')),
+            deps=None,
+            workspace=project,
+            plugins=[*loaded.capabilities],
+        )
+
+        start = TurnStart(text='/review')
+        await loaded.dispatch(start)
+        start.cancel()
+        await loaded.dispatch(TurnEnd(text='/review', outcome='cancelled'))
+
+        assert skill_command_parts(await turn(loaded, session, 'hello')) == []
 
     @pytest.mark.parametrize('change', ['unlinked', 'not-invocable'])
     async def test_a_skill_gone_before_its_commands_turn_sends_the_line_alone(self, project: Path, change: str) -> None:
@@ -1113,13 +1164,11 @@ class TestSkillCommands:
             workspace=project,
             plugins=[*loaded.capabilities],
         )
-        result = await session.prompt(submitted[0])
+        messages = await turn(loaded, session, submitted[0])
 
-        parts = [
-            part for message in result.new_messages() if isinstance(message, ModelRequest) for part in message.parts
-        ]
+        parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
         assert [part.content for part in parts if isinstance(part, UserPromptPart)] == ['/review']
-        assert skill_command_parts(result.new_messages()) == []
+        assert skill_command_parts(messages) == []
 
     async def test_a_skill_command_says_so_when_the_skill_is_gone(self, project: Path) -> None:
         skill = write_skill(project / '.agents' / 'skills', 'review')
