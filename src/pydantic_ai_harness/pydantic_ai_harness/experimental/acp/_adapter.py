@@ -331,6 +331,15 @@ class _ToolCallFields:
     full_title: str | None = None
 
 
+def _remembered_decision(state: SessionState[AgentDepsT], scope: Hashable) -> bool | ToolDenied | None:
+    """The session's remembered "always" decision for `scope`, if any."""
+    if scope in state.always_allow:
+        return True
+    if scope in state.always_reject:
+        return ToolDenied('Rejected by the client.')
+    return None
+
+
 def _permission_content(turn: _TurnState, tool_call_id: str, fields: _ToolCallFields) -> list[ToolCallContent] | None:
     """Attach bounded full command text to `request_permission` when an execute title was shortened."""
     if fields.content is not None or fields.kind != 'execute' or fields.full_title is None:
@@ -1124,17 +1133,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 ToolCallPermission(tool_name=call.tool_name, tool_call_id=call.tool_call_id, args=call.args_as_dict())
             )
             person_only = person_only_request(requests.metadata.get(call.tool_call_id))
-            if not person_only and scope in state.always_allow:
-                results.approvals[call.tool_call_id] = True
-                await self._update_status(turn, call.tool_call_id, 'in_progress')
-                continue
-            if scope in state.always_reject:
-                results.approvals[call.tool_call_id] = ToolDenied('Rejected by the client.')
-                turn.denied.add(call.tool_call_id)
-                continue
+            decision = None if person_only else _remembered_decision(state, scope)
+            if decision is None:
+                decision = await self._request_permission(turn, state, call, scope, person_only=person_only)
             # Only an approved call is promoted to `in_progress`; a rejected one stays `pending`
             # until its `failed` result, never shown as running.
-            decision = await self._request_permission(turn, state, call, scope, person_only=person_only)
             results.approvals[call.tool_call_id] = decision
             if isinstance(decision, ToolDenied):
                 turn.denied.add(call.tool_call_id)
@@ -1216,7 +1219,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             raise _TurnCancelled
         if not person_only and outcome.option_id == 'allow_always':
             state.always_allow.add(scope)
-        elif outcome.option_id == 'reject_always':
+        elif not person_only and outcome.option_id == 'reject_always':
             state.always_reject.add(scope)
         if outcome.option_id in ('allow_once', 'allow_always'):
             return True

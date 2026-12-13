@@ -1393,7 +1393,8 @@ class TestPermission:
         assert len(client.permission_requests) == 1
         assert deleted == ['x', 'x']
 
-    async def test_person_only_is_never_remembered(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('answer', ['allow_always', 'reject_always'])
+    async def test_person_only_is_never_remembered(self, tmp_path: Path, answer: str) -> None:
         from pydantic_ai.capabilities import LocalWorkspace
 
         async def stream(
@@ -1415,14 +1416,14 @@ class TestPermission:
             ],
         )
         adapter = PydanticAIACPAgent(agent, permission_policy=lambda call: call.tool_name)
-        client = FakeClient(decider=lambda _call: 'allow_always')
+        client = FakeClient(decider=lambda _call: answer)
         session_id = await _start(adapter, client)
         for path in ('secret/a', 'normal', 'secret/b'):
             await adapter.prompt(prompt=[acp.text_block(path)], session_id=session_id)
 
         assert len(client.permission_requests) == 3
         assert client.permission_options[0] == client.permission_options[2] == ['allow_once', 'reject_once']
-        assert (tmp_path / 'secret/b').read_text() == 'x'
+        assert (tmp_path / 'secret/b').exists() is (answer == 'allow_always')
 
     async def test_permission_policy_can_widen_scope_to_the_tool_name(self) -> None:
         deleted: list[str] = []
