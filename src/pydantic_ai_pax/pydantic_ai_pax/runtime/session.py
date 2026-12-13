@@ -1244,8 +1244,8 @@ class Session(Generic[DepsT, OutputT]):
         self._set_up_root: tuple[Path, str] | None = None
         """The folder the last run set up the agent's own workspace for, and its root as written."""
         self.conversations = conversations
-        self.workspace = str((workspace or Path.cwd()).resolve())
-        self.summary = summary or ConversationSummary(workspace=self.workspace)
+        self.workspace: str = str((workspace or Path.cwd()).resolve())
+        self.summary: ConversationSummary = summary or ConversationSummary(workspace=self.workspace)
         self._identity: ProjectIdentity | None = None
         """The Git checkout `workspace` is in, read once, when a session is first saved here."""
         self.on_change: Callable[[ConversationChanged], Awaitable[None]] | None = None
@@ -1323,7 +1323,7 @@ class Session(Generic[DepsT, OutputT]):
         """The saved settings for a model name, which a one-turn `model=` run sends instead of the session model's."""
         self.saved_model_defaults: Callable[[str], FamilyDefaults] | None = None
         """Family defaults for a selected model name, like `model_defaults`, for a one-turn `model=` run."""
-        self.agent = agent
+        self.agent: AbstractAgent[DepsT, OutputT] = agent
         self._base_agent = agent
         self._bound_plugins: tuple[AgentCapability[DepsT], ...] = ()
         self._bound_model: str | None = None
