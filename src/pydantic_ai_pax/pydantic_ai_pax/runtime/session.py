@@ -258,40 +258,57 @@ def _covered(own: ModelSettings) -> set[str]:
     return covered
 
 
-_BODY_FIELDS = {
-    'max_tokens': ('max_output_tokens', 'max_completion_tokens'),
-    'thinking': ('reasoning', 'reasoning_effort'),
+_BODY_PATHS: dict[str, tuple[str, ...]] = {
+    # OpenAI Responses (`_ResponsesCreateParams` in `models/openai/_responses_model.py`), Chat Completions
+    # (`models/openai/_chat_model.py`) and Anthropic Messages (`models/anthropic`) request fields.
+    'max_tokens': ('max_output_tokens', 'max_completion_tokens', 'max_tokens'),
+    'temperature': ('temperature',),
+    'top_p': ('top_p',),
+    'seed': ('seed',),
+    'parallel_tool_calls': ('parallel_tool_calls',),
+    'service_tier': ('service_tier',),
+    'openai_service_tier': ('service_tier',),
+    'openai_store': ('store',),
+    'thinking': ('reasoning.effort', 'reasoning_effort', 'thinking'),
+    'openai_reasoning_effort': ('reasoning.effort', 'reasoning_effort'),
+    'openai_reasoning_summary': ('reasoning.summary',),
+    'openai_text_verbosity': ('text.verbosity', 'verbosity'),
+    'openai_prompt_cache_key': ('prompt_cache_key',),
+    'anthropic_thinking': ('thinking',),
+    'anthropic_effort': ('output_config.effort',),
 }
-"""Request-body fields a unified setting is sent as, beyond its own name."""
+"""The request-body fields, dotted when nested, that each setting is sent as."""
 
 
-def _body_fields(own: ModelSettings) -> set[str]:
-    """The request-body fields `own` may set: each key bare, without a provider prefix, and its first word.
-
-    So `openai_store` covers `store` and `openai_reasoning_effort` covers `reasoning`.
-    """
-    fields: set[str] = set()
-    for key in own.keys() - {'extra_body'}:
-        name = key if key in ModelSettings.__annotations__ else key.split('_', 1)[-1]
-        fields |= {key, name, name.split('_', 1)[0], *_BODY_FIELDS.get(key, ())}
-    return fields
+def _without(body: dict[str, object], path: str) -> dict[str, object]:
+    """`body` without the field at the dotted `path`, and without an object that leaves empty."""
+    head, _, rest = path.partition('.')
+    inner = body.get(head)
+    if rest and isinstance(inner, dict) and (pruned := _without(cast(dict[str, object], inner), rest)):
+        return {**body, head: pruned}
+    if head not in body or (rest and not isinstance(inner, dict)):
+        return body
+    return {key: value for key, value in body.items() if key != head}
 
 
 def _beneath(settings: ModelSettings | None, own: ModelSettings | None) -> ModelSettings:
     """Pax's `settings` that only fill what an agent's `own` leave unset.
 
-    A saved `extra_body` keeps the fields `own` does not set, such as provider routing, beneath `own`'s.
+    A saved `extra_body` keeps the fields `own`'s settings are not sent as (`_BODY_PATHS`), such as provider
+    routing, beneath `own`'s.
     """
     if not settings or not own:
         return settings or ModelSettings()
-    dropped = own.keys() | _covered(own)
+    dropped = own.keys() | _covered(own) | {'extra_body'}
     kept = cast(ModelSettings, {key: value for key, value in settings.items() if key not in dropped})
     body = settings.get('extra_body')
     if isinstance(body, dict):
-        fields = _body_fields(own)
-        saved = {key: value for key, value in cast(dict[str, object], body).items() if key not in fields}
+        saved = cast(dict[str, object], body)
+        for path in (path for key in own for path in _BODY_PATHS.get(key, ())):
+            saved = _without(saved, path)
         own_body = own.get('extra_body')
-        kept['extra_body'] = saved | cast(dict[str, object], own_body) if isinstance(own_body, dict) else saved
+        if merged := saved | cast(dict[str, object], own_body) if isinstance(own_body, dict) else saved:
+            kept['extra_body'] = merged
     return kept
 
 
@@ -1353,9 +1370,9 @@ class Session(Generic[DepsT, OutputT]):
         so a capability that selects a model takes precedence over it; a chosen model is passed to each run."""
         self.model_settings: AgentModelSettings[DepsT] | None = None
         """Settings the user chose for this session's model, passed to each run, where they take precedence
-        over all others but a supplied agent's own `model_settings`. A request on another model, which a
-        capability selected, does not get them. A callable is resolved before every model request, so it
-        can change mid-run."""
+        over all others but a supplied agent's own `model_settings`, or without `model_defaults`, a supplied
+        agent's settings and its capabilities'. A request on another model, which a capability selected, does not
+        get them. A callable is resolved before every model request, so it can change mid-run."""
         self.model_defaults: FamilyDefaults | None = None
         """Pax's default settings for a model name, beneath the agent's capabilities' settings."""
         self._running: bool = False

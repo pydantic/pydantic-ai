@@ -618,6 +618,7 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
                 'custom_params': {
                     'store': True,
                     'reasoning.effort': 'high',
+                    'reasoning.summary': 'auto',
                     'max_output_tokens': 9,
                     'provider.only': ['anthropic'],
                 },
@@ -636,7 +637,7 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
                     'service_tier': 'flex',
                     'openai_store': False,
                     'max_tokens': 5,
-                    'extra_body': {'provider': {'only': ['anthropic']}, 'mine': 1},
+                    'extra_body': {'reasoning': {'summary': 'auto'}, 'provider': {'only': ['anthropic']}, 'mine': 1},
                     'openai_reasoning_context': 'all_turns',
                     'openai_reasoning_mode': 'standard',
                     'openai_reasoning_summary': 'detailed',
@@ -650,21 +651,32 @@ async def test_supplied_agent_settings_win_over_pax_settings(tmp_path: Path) -> 
     )
 
 
+class _TopP(AbstractCapability[None]):
+    def get_model_settings(self) -> ModelSettings:
+        return ModelSettings(top_p=0.2)
+
+
 @pytest.mark.parametrize('kind', ['static', 'callable', 'wrapped'])
 async def test_supplied_agent_settings_win_without_family_defaults(tmp_path: Path, kind: str) -> None:
-    """Without family defaults, the session's saved settings still fill only what the agent leaves unset."""
+    """Without family defaults, the session's saved settings fill only what the agent and its capabilities leave unset."""
     recorder = Recorder()
-    own = ModelSettings(temperature=0.1)
+    own = ModelSettings(temperature=0.1, thinking=False)
     agent = Agent(
         recorder.resolve('openai:gpt-6'),
         deps_type=type(None),
         model_settings=(lambda _: own) if kind == 'callable' else own,
+        capabilities=[_TopP()],
     )
     session = Session(WrapperAgent(agent) if kind == 'wrapped' else agent, deps=None, workspace=tmp_path)
-    session.model_settings = ModelSettings(temperature=0.5, max_tokens=7, extra_body={'route': 'a'})
+    session.model_settings = ModelSettings(
+        temperature=0.5, top_p=0.9, max_tokens=7, extra_body={'route': 'a', 'reasoning': 'flat'}
+    )
     await session.prompt('hello')
     await session.close_models()
-    assert recorder.calls == [('openai:gpt-6', {'temperature': 0.1, 'max_tokens': 7, 'extra_body': {'route': 'a'}})]
+    expected = ModelSettings(
+        temperature=0.1, top_p=0.2, max_tokens=7, extra_body={'route': 'a', 'reasoning': 'flat'}, thinking=False
+    )
+    assert recorder.calls == [('openai:gpt-6', expected)]
 
 
 async def test_supplied_agent_service_tier_covers_codex_speed(tmp_path: Path) -> None:
@@ -684,10 +696,26 @@ async def test_supplied_agent_thinking_keeps_reasoning_defaults_it_does_not_over
     """An effort-level `thinking` drops only the efforts sent in its place, not the summary or context defaults."""
     recorder = Recorder()
     agent = Agent(recorder.resolve('openai:gpt-6'), deps_type=type(None), model_settings=ModelSettings(thinking='high'))
-    saved: dict[str, dict[str, JsonValue]] = {'openai:gpt-6': {'anthropic_effort': 'max'}}
+    saved: dict[str, dict[str, JsonValue]] = {
+        'openai:gpt-6': {'anthropic_effort': 'max', 'custom_params': {'reasoning.effort': 'low'}}
+    }
     await run_turn(tmp_path, settings=Settings(model=None), saved=saved, agent=agent, recorder=recorder)
     [(_, settings)] = recorder.calls
     assert 'openai_reasoning_effort' not in settings
     assert 'anthropic_effort' not in settings
+    assert 'extra_body' not in settings
     assert settings.get('openai_reasoning_summary') == 'detailed'
     assert settings.get('openai_reasoning_context') == 'all_turns'
+
+
+async def test_supplied_agent_keeps_saved_body_fields_it_does_not_send(tmp_path: Path) -> None:
+    """An agent's reasoning summary drops only the saved `reasoning.summary`, not a saved `reasoning.effort`."""
+    recorder = Recorder()
+    own = OpenAIResponsesModelSettings(openai_reasoning_summary='concise')
+    agent = Agent(recorder.resolve('openai:gpt-6'), deps_type=type(None), model_settings=own)
+    saved: dict[str, dict[str, JsonValue]] = {
+        'openai:gpt-6': {'custom_params': {'reasoning.effort': 'high', 'reasoning.summary': 'auto'}}
+    }
+    await run_turn(tmp_path, settings=Settings(model=None), saved=saved, agent=agent, recorder=recorder)
+    [(_, settings)] = recorder.calls
+    assert settings.get('extra_body') == {'reasoning': {'effort': 'high'}}

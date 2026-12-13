@@ -3386,11 +3386,14 @@ context `all_turns`, mode `standard`, summary `detailed`, and verbosity `low`.
 Explicit per-model values win; reset restores the family default without saving
 it as an override. Other models keep their existing defaults. Family defaults
 follow the model each request uses and sit beneath the settings of
-capabilities, a plugin's or your agent's, so a capability can change them; an
-agent's own `model_settings` stay beneath the defaults. The values you saved for
+capabilities, a plugin's or your agent's, so a capability can change them. The values you saved for
 the session's model (the one you chose, or Pax's default) are passed to each run
 and win over everything else on requests to that model; a request on a model a
-capability selected instead gets only that model's family defaults. Provider-specific
+capability selected instead gets only that model's family defaults. An agent you
+supply (`pax --agent`, `Agent.to_cli()`) keeps its own `model_settings`: the family
+defaults and saved values only fill what it leaves unset, including the provider-specific
+settings that would override its unified `thinking`, `cache` or `service_tier`, and
+the request-body fields of saved custom parameters its settings are sent as. Provider-specific
 fields are consumed only by APIs that support them; this does not add Responses
 controls to Chat Completions or other protocols.
 
