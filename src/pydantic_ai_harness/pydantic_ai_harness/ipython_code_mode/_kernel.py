@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import re
 import secrets
+import shutil
 import sys
 import tempfile
 import time
@@ -37,9 +39,9 @@ class _KernelManager(Protocol):
     """The part of `AsyncKernelManager` used here, typed: jupyter-client leaves its async methods' results unknown."""
 
     @overload
-    def start_kernel(self, *, cwd: str | None) -> Awaitable[None]: ...
+    def start_kernel(self, *, cwd: str) -> Awaitable[None]: ...
     @overload
-    def start_kernel(self, *, cwd: str | None, env: dict[str, str]) -> Awaitable[None]: ...
+    def start_kernel(self, *, cwd: str, env: dict[str, str]) -> Awaitable[None]: ...
     def shutdown_kernel(self, now: bool = False) -> Awaitable[None]: ...
     def is_alive(self) -> Awaitable[bool]: ...
     def interrupt_kernel(self) -> Awaitable[None]: ...
@@ -80,10 +82,15 @@ _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 # runs, so no extra socket or port is opened. It also registers a display formatter that renders a
 # cell's last expression as JSON when it can be, so results reach the model as data, not a repr.
 _BOOTSTRAP = """\
-def _pydantic_ai_bootstrap(token, mime):
+def _pydantic_ai_bootstrap(token, mime, launch_dir, cwd):
     import json
+    import os
+    import sys
     from IPython import get_ipython
     from IPython.core.formatters import BaseFormatter
+
+    os.chdir(cwd)
+    sys.path[:] = [cwd if path == launch_dir else path for path in sys.path]
 
     shell = get_ipython()
     kernel = shell.kernel
@@ -118,7 +125,7 @@ def _pydantic_ai_bootstrap(token, mime):
     shell.display_formatter.formatters[mime] = ResultFormatter(parent=shell.display_formatter)
     shell.pydantic_ai_define_functions = define
 
-_pydantic_ai_bootstrap({token!r}, {mime!r})
+_pydantic_ai_bootstrap({token!r}, {mime!r}, {launch_dir!r}, {cwd!r})
 del _pydantic_ai_bootstrap
 """
 
@@ -446,6 +453,25 @@ class IPythonKernel:
     async def _ensure_started(self) -> None:
         if self._manager is not None:
             return
+        # Launched from an empty directory, so `python -m` finds no `ipykernel_launcher.py` planted in `cwd`;
+        # the bootstrap then moves the kernel to `cwd`.
+        cwd, launch_dir = await anyio.to_thread.run_sync(self._launch_dirs)
+        try:
+            await self._start(launch_dir, cwd)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(shutil.rmtree, launch_dir, True)
+
+    def _launch_dirs(self) -> tuple[str, str]:
+        cwd = os.path.abspath(os.getcwd() if self.cwd is None else self.cwd)
+        # The errors starting a process in `cwd` would raise, here, as the kernel no longer starts there.
+        if not os.path.exists(cwd):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), cwd)
+        if not os.path.isdir(cwd):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), cwd)
+        return cwd, os.path.realpath(tempfile.mkdtemp(prefix='pydantic-ai-kernel-launch-'))
+
+    async def _start(self, launch_dir: str, cwd: str) -> None:
         try:
             context = self._context = zmq.asyncio.Context()
             directory = None
@@ -456,18 +482,19 @@ class IPythonKernel:
                 )
                 directory = self._ipc_dir.name
             manager = _kernel_manager(self.kernel_name, context, directory)
-            cwd = None if self.cwd is None else str(self.cwd)
             if self.env is not None:
-                await manager.start_kernel(cwd=cwd, env=dict(self.env))
+                await manager.start_kernel(cwd=launch_dir, env=dict(self.env))
             else:
-                await manager.start_kernel(cwd=cwd)
+                await manager.start_kernel(cwd=launch_dir)
             self._manager = manager
             # Share the context: before jupyter-client 8.7 the client leaves its own open.
             client = self._client = manager.client(context=context)
             client.start_channels()
             self._token = f'\x00pydantic-ai-tool-call:{secrets.token_hex(16)}\x00'
             await client.wait_for_ready(timeout=self.startup_timeout)
-            bootstrap = await self._run_cell(_BOOTSTRAP.format(token=self._token, mime=_RESULT_MIME), silent=True)
+            bootstrap = await self._run_cell(
+                _BOOTSTRAP.format(token=self._token, mime=_RESULT_MIME, launch_dir=launch_dir, cwd=cwd), silent=True
+            )
             if bootstrap.outcome != 'ok':
                 raise RuntimeError(
                     f'Kernel {self.kernel_name!r} could not be set up for code mode; it must be an IPython kernel.'
