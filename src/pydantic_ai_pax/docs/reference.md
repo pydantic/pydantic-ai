@@ -4632,9 +4632,9 @@ turns compaction dropped or prior decisions without reaching other repositories.
 recall** (`session_recall`, on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
 `/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
-Pax sends every tool, MCP tool, and output tool with strict mode off, whatever the
-provider, and relies on argument repair and retries instead. A `NativeOutput` schema keeps
-the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
+Pax sends every tool, MCP tool, and output tool that leaves `strict` unset with strict mode off,
+whatever the provider, and relies on argument repair and retries instead. A tool that sets `strict`
+keeps it (on Gemini, whose mode is request-wide, only while no tool is non-strict), and a `NativeOutput` schema keeps the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
 The built-in `label_cross_model_history` plugin, harness
