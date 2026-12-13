@@ -22,7 +22,16 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    CapabilityPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceRef
@@ -31,7 +40,13 @@ from pydantic_ai_harness.skills import SkillCatalog, Skills
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_pax import Session, chat
 from pydantic_ai_pax.app import create_stock_agent
-from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderPlugin, CoderSettings, CoderSource
+from pydantic_ai_pax.builtin_plugins.coder import (
+    DEFAULT_SKILL_FOLDERS,
+    CoderPlugin,
+    CoderSettings,
+    CoderSource,
+    _SkillCommands,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -152,6 +167,17 @@ def per_run_plugin(sandbox: Path | None = None) -> LoadedPlugin[None]:
             return None if sandbox is None else LocalWorkspace[None](sandbox)
 
     return load_plugin(PerRun, PluginHost[None](name='per_run', console=Console(file=io.StringIO()), settings={}))
+
+
+def skill_command_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
+    """The `SkillCommandPart`s in `messages`, found by kind: Pax's `/reload` in an earlier test imports `coder` anew."""
+    return [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, CapabilityPart) and part.kind == 'pax.skill_command'
+    ]
 
 
 def first_instructions(messages: Sequence[ModelMessage]) -> str:
@@ -506,7 +532,9 @@ class TestSkillCatalog:
         seen = await run_once(loaded, project)
 
         # A `Skills` that found nothing stays bound, so a skill added mid-session reaches the next turn's catalog.
-        assert bound_types(loaded) == ([Coder, WarnOnCacheBusts] if settings else [Coder, WarnOnCacheBusts, Skills])
+        assert bound_types(loaded) == (
+            [Coder, WarnOnCacheBusts] if settings else [Coder, WarnOnCacheBusts, Skills, _SkillCommands]
+        )
         assert list(loaded.commands) == []
         assert 'load_capability' not in seen.tools
         assert 'deferred' not in seen.instructions
@@ -913,7 +941,7 @@ def _inputs(monkeypatch: pytest.MonkeyPatch, values: list[str]) -> None:
 
 
 class TestSkillCommands:
-    async def test_skill_command_submits_the_rendered_skill_as_a_turn(
+    async def test_skill_command_submits_the_command_line_as_a_turn(
         self, tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         skill = write_skill(project / '.agents' / 'skills', 'review', body='Review $ARGUMENTS carefully.')
@@ -940,10 +968,10 @@ class TestSkillCommands:
             ),
         )
 
-        assert prompts == [
-            f'# Skill: review\n\nSkill directory: `{skill.resolve()}`. Relative paths in this skill resolve '
-            'against it.\n\nReview src/app.py "quoted" carefully.'
-        ]
+        # The folder is untrusted, so the skill follows the command line as the repository's data, never as a prompt.
+        assert prompts[0] == '/review src/app.py "quoted"'
+        assert f'{skill.resolve()}/SKILL.md' in prompts[1]
+        assert not any('carefully' in prompt for prompt in prompts)
         assert 'reviewed' in output.getvalue()
 
     def test_the_shell_takes_a_prompt_only_from_a_running_command(self, tmp_path: Path) -> None:
@@ -971,18 +999,79 @@ class TestSkillCommands:
         with pytest.raises(RuntimeError, match="Plugin 'coder' has no shell to run a prompt in"):
             host.submit_prompt('hello')
 
-    async def test_a_skill_command_sends_the_skill_as_it_is_now(self, project: Path) -> None:
-        skill = write_skill(project / '.agents' / 'skills', 'review', body='Old steps.')
+    @pytest.mark.parametrize(
+        ('case', 'authority'),
+        [('trusted', 'user'), ('images', 'user'), ('untrusted', 'none'), ('vendored', 'none'), ('sandbox', 'none')],
+    )
+    async def test_a_skill_command_sends_the_skill_as_it_is_now_at_its_files_authority(
+        self, tmp_path: Path, project: Path, case: str, authority: str
+    ) -> None:
+        library = 'node_modules/kit/skills' if case == 'vendored' else '.agents/skills'
+        skill = write_skill(project / library, 'review', body='Old steps.')
         submitted: list[str] = []
-        loaded, _ = await load_coder(submitted=submitted)
+        loaded, _ = await load_coder({'skill_folders': [library]}, submitted=submitted)
         (skill / 'SKILL.md').write_text('---\ndescription: Help.\n---\n\nNew steps.\n', encoding='utf-8')
 
         assert await commands_of(loaded).execute_async('/review app.py') == ''
+        assert submitted == ['/review app.py']
 
-        assert submitted == [
+        (tmp_path / 'sandbox').mkdir()
+        session = Session(
+            create_stock_agent(TestModel(call_tools=[], custom_output_text='done')),
+            deps=None,
+            workspace=project,
+            plugins=[
+                *loaded.capabilities,
+                *(per_run_plugin(tmp_path / 'sandbox').capabilities if case == 'sandbox' else ()),
+            ],
+        )
+        trust = WorkspaceTrust(scope=trust_scope(project))
+        if case != 'untrusted':
+            trust.decide(SettingsStore(tmp_path / 'config.db'), trusted=True)
+        session.trust = trust
+        # Another prompt first, such as a background task's, leaves the skill for its command's.
+        other = await session.prompt('go')
+        assert skill_command_parts(other.new_messages()) == []
+        images = [BinaryContent(b'png', media_type='image/png')] if case == 'images' else []
+        result = await session.prompt(submitted[0], images=images)
+
+        parts = [
+            part for message in result.new_messages() if isinstance(message, ModelRequest) for part in message.parts
+        ]
+        assert [part.content for part in parts if isinstance(part, UserPromptPart)] == [
+            ['/review app.py', *images] if images else '/review app.py'
+        ]
+        [sent] = skill_command_parts(result.new_messages())
+        assert sent.model_content() == (
             f'# Skill: review\n\nSkill directory: `{skill.resolve()}`. Relative paths in this skill resolve '
             'against it.\n\nNew steps.\n\nARGUMENTS: app.py'
+        )
+        # Where the project's `SKILL.md` has no authority, the skill reaches the model as data, as `load_skill` gives it.
+        assert sent.source.authority == authority
+        # It goes with its command's prompt only.
+        again = await session.prompt(submitted[0])
+        assert skill_command_parts(again.new_messages()) == []
+
+    async def test_a_skill_gone_before_its_commands_turn_sends_the_line_alone(self, project: Path) -> None:
+        skill = write_skill(project / '.agents' / 'skills', 'review')
+        submitted: list[str] = []
+        loaded, _ = await load_coder(submitted=submitted)
+        await commands_of(loaded).execute_async('/review')
+        (skill / 'SKILL.md').unlink()
+
+        session = Session(
+            create_stock_agent(TestModel(call_tools=[], custom_output_text='done')),
+            deps=None,
+            workspace=project,
+            plugins=[*loaded.capabilities],
+        )
+        result = await session.prompt(submitted[0])
+
+        parts = [
+            part for message in result.new_messages() if isinstance(message, ModelRequest) for part in message.parts
         ]
+        assert [part.content for part in parts if isinstance(part, UserPromptPart)] == ['/review']
+        assert skill_command_parts(result.new_messages()) == []
 
     async def test_a_skill_command_says_so_when_the_skill_is_gone(self, project: Path) -> None:
         skill = write_skill(project / '.agents' / 'skills', 'review')

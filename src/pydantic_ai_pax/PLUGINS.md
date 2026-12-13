@@ -1573,7 +1573,12 @@ earlier of two skills with one name wins. It reads the folders once when it
 loads, in `prepare`, from the launch directory, for the `/skill-name` commands
 and the startup notices, and harness reads them again at the start of every turn for the model's catalog. A
 `/skill-name` command reads them again when it runs, so it sends the current
-`SKILL.md`, and fails with a message when the skill is gone.
+`SKILL.md`, and fails with a message when the skill is gone. It submits the command
+line as the prompt; that prompt's run reads the skill once more and sends it after the line as a
+`SkillCommandPart`, with `+high` and image markers already out of its arguments. Its source is
+`UserSource`, or, where the run's workspace gives the `SKILL.md` less than `'operator'` authority,
+its `WorkspaceSource`, so it reaches the model with that authority, as data at `'none'`. A run in
+another workspace, such as a sandbox's, sends it at `'none'`.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
 harness leaves skills with `disable-model-invocation: true` out of the model's
 catalog. Frontmatter fields harness ignores, such as `allowed-tools`, belong to

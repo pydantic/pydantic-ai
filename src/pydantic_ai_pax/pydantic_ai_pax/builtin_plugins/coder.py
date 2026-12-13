@@ -33,15 +33,16 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import Model, ModelResolutionContext
+from pydantic_ai.messages import InstructionCapabilityPart, OperatorText, UserContent, UserSource, WorkspaceSource
+from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.tools import RunContext
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles
 from pydantic_ai_harness.require_verification import RequireVerification
-from pydantic_ai_harness.skills import SkillDefinition, Skills
+from pydantic_ai_harness.skills import SkillCatalog, SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
 from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
@@ -464,6 +465,75 @@ class _ProjectSkills(WrapperCapability[DepsT]):
             return CombinedCapability([])
 
 
+@dataclass(kw_only=True)
+class SkillCommandPart(InstructionCapabilityPart, namespace='pax', name='skill_command'):
+    """The skill a `/skill-name` command ran, as the user's: as the repository's data where its `SKILL.md` has no authority."""
+
+
+@dataclass
+class _SkillCommands(AbstractCapability[DepsT]):
+    """Sends the skill a `/skill-name` command ran after the command line, which the command submits as the prompt.
+
+    The skill is read when that prompt's run starts, and a run in the project directory gives its `SKILL.md` the
+    authority it has there, as `Skills` does for the model's own loads. A run in another workspace, such as a sandbox,
+    says nothing about the project's files, so there the skill is the repository's data.
+    """
+
+    project: Path
+    """The directory the commands' skills are read from, resolved."""
+
+    load: Callable[[], Awaitable[SkillCatalog]]
+    """Read the commands' skills from `project`."""
+
+    pending: str | None = None
+    """The skill whose command submitted a prompt, until that prompt's run sends it."""
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if self.pending is None or (arguments := _command_arguments(ctx.prompt, self.pending)) is None:
+            return request_context
+        name, self.pending = self.pending, None
+        skill = next(
+            (skill for skill in (await self.load()).skills if skill.name == name and skill.user_invocable), None
+        )
+        if skill is None:
+            # Gone, or no longer a command, since the command checked it: the command line goes alone.
+            return request_context
+        here = isinstance(ctx.workspace.backend, LocalWorkspaceBackend) and (
+            await anyio.Path(await ctx.workspace.working_dir()).resolve() == anyio.Path(self.project)
+        )
+        # Elsewhere the skill path is not the run's, so the project directory names it, without authority.
+        workspace = (
+            ctx.workspace
+            if here
+            else AuthorityWorkspace(Workspace(LocalWorkspaceBackend(self.project)), authority='none')
+        )
+        # As `Skills`: a library is the operator's, so the skill's directory gets the level of what covers it.
+        directory = workspace.paths.dirname(await workspace.resolve(skill.path))
+        view = AuthorityWorkspace(workspace, authority='operator', path_authority={directory: 'operator'})
+        source = await WorkspaceSource.from_workspace(view, skill.path)
+        # The user ran it, so a trusted skill speaks as the user, as their prompt would.
+        ctx.enqueue(
+            SkillCommandPart(
+                content=OperatorText(skill.render(arguments)),
+                source=UserSource() if source.authority == 'operator' else source,
+            )
+        )
+        return request_context
+
+
+def _command_arguments(prompt: str | Sequence[UserContent] | None, name: str) -> str | None:
+    """What follows `/name` in the prompt, as the shell left it (`+high` and image markers taken out); `None` for another prompt.
+
+    With Monty notes or images the prompt is a list that holds the line.
+    """
+    for item in [prompt] if isinstance(prompt, str) else prompt or ():
+        if isinstance(item, str) and item.split(maxsplit=1)[:1] == [f'/{name}']:
+            return item.strip().removeprefix(f'/{name}').strip()
+    return None
+
+
 class CoderPlugin(Plugin[CoderSettings, DepsT]):
     """Harness `Coder` and `Skills`, a `/command` per skill, and a field editor for the preferences."""
 
@@ -487,6 +557,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._skill_workspace: LocalWorkspaceBackend | None = None
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
+        self._skill_commands: _SkillCommands[DepsT] | None = None
         self._saved_models: tuple[str, ...] = ()
         self._cache_monitor: WarnOnCacheBusts[DepsT] | None = (
             WarnOnCacheBusts[DepsT](warn=False, id=CACHE_NOTICES_CAPABILITY_ID) if settings.cache_notices else None
@@ -508,6 +579,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._skills_repository = await self._repository(directory)
         libraries = await self._skill_libraries(self._skills_repository)
         self._skill_workspace = LocalWorkspaceBackend(directory)
+        self._skill_commands = _SkillCommands[DepsT](project=self._skills_repository[0], load=self._command_skills)
         listed = Skills[DepsT](libraries, missing_directories='skip', duplicate_names='keep_first')
         try:
             catalog = await listed.load(self._skill_workspace)
@@ -654,15 +726,16 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if settings.report_stale_files:
             # One instance for the plugin's life, so a conversation's records outlast each run.
             capabilities.append(ReportStaleFiles[DepsT]())
-        if self._skill_workspace is not None:
-            capabilities.append(
+        if self._skill_workspace is not None and self._skill_commands is not None:
+            capabilities += [
                 _ProjectSkills[DepsT](
                     CombinedCapability([] if self._skills is None else [self._skills]),
                     project=self._skill_workspace,
                     skills=self._skills,
                     skills_in=self._skills_in,
-                )
-            )
+                ),
+                self._skill_commands,
+            ]
         if settings.session_recall:
             capabilities.extend(
                 recall_capabilities(self.host, cross_model='session_recall' in settings.model_fields_set)
@@ -686,10 +759,15 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             if skill.user_invocable and skill.name not in self.settings.disabled_skills
         )
 
-    async def _invoke(self, loaded: SkillDefinition, args: list[str]) -> str:
-        """Send the skill as the folders hold it now, as the model would load it, not as it was at load."""
+    async def _command_skills(self) -> SkillCatalog:
+        """The skills the commands run, read from the launch directory now."""
         assert self._skills is not None and self._skill_workspace is not None, 'skill commands need loaded skills'
-        catalog = await self._skills.load(self._skill_workspace)
+        return await self._skills.load(self._skill_workspace)
+
+    async def _invoke(self, loaded: SkillDefinition, args: list[str]) -> str:
+        """Run the command line as a prompt, followed by the skill as the folders hold it then, not as it was at load."""
+        assert self._skill_commands is not None, 'skill commands need loaded skills'
+        catalog = await self._command_skills()
         skill = next((skill for skill in catalog.skills if skill.name == loaded.name), None)
         if skill is None:
             problem = next((skipped.message for skipped in catalog.skipped if skipped.path == loaded.path), None)
@@ -698,7 +776,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             raise ValueError(terminal_text(f'Skill {loaded.name!r} is gone: {detail} /reload updates the commands.'))
         if not skill.user_invocable:
             raise ValueError(f'Skill {loaded.name!r} is now `user-invocable: false`. /reload updates the commands.')
-        self.host.submit_prompt(skill.render(args[0] if args else ''))
+        self._skill_commands.pending = skill.name
+        self.host.submit_prompt(f'/{skill.name} {args[0] if args else ""}'.rstrip())
         return ''
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
