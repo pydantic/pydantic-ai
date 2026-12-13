@@ -377,4 +377,6 @@ def test_linkify_text_emits_osc8_on_tty_and_plain_when_piped() -> None:
 )
 def test_linkify_text_leaves_unsafe_urls_unlinked(url: str) -> None:
     """A URL with terminal controls, or too long to repeat per row, stays plain text."""
-    assert linkify_text(f'see {url}').spans == []
+    linked = linkify_text(f'see {url}')
+    assert linked.spans == []
+    assert linked.plain == Text(f'see {url}').plain
