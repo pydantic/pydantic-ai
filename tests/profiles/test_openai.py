@@ -10,11 +10,13 @@ reasoning-flag matrix per model version: `openai_supports_reasoning`,
 from __future__ import annotations as _annotations
 
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Annotated, Any
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
+from typing_extensions import TypeAliasType
 
 from .._inline_snapshot import snapshot
 from ..conftest import try_import
@@ -662,3 +664,94 @@ def test_gpt_oss_schema_transformer_inlines_defs():
         '$defs': {'Value': {'type': 'object', 'properties': {'a': {'type': 'string'}}}},
     }
     assert transformer(nullable_object).walk() == OpenAIJsonSchemaTransformer(nullable_object).walk()
+
+
+@pytest.mark.parametrize('strict', [None, False, True])
+def test_json_schema_transformer_preserves_root_union_from_root_ref(strict: bool | None):
+    """A root `$ref` to a typeless recursive union keeps its `anyOf` at the root.
+
+    Unit test: pins the exact transformed schema returned by `OpenAIJsonSchemaTransformer` (and the `gpt-oss`
+    inlining subclass) across all `strict` modes without making API requests.
+    """
+    schema: dict[str, Any] = {
+        '$ref': '#/$defs/U',
+        '$defs': {
+            'U': {
+                'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#/$defs/U'}}],
+                'title': 'U',
+            }
+        },
+    }
+    expected = {
+        '$defs': {'U': {'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#'}}]}},
+        'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#'}}],
+    }
+
+    result = OpenAIJsonSchemaTransformer(deepcopy(schema), strict=strict).walk()
+    assert result == expected
+    assert result['anyOf'] is not result['$defs']['U']['anyOf']
+
+    gpt_oss_transformer = openai_model_profile('gpt-oss-120b').get('json_schema_transformer')
+    assert gpt_oss_transformer is not None
+    assert gpt_oss_transformer(deepcopy(schema), strict=strict).walk() == expected
+
+
+_JSONValue = TypeAliasType('_JSONValue', str | list['_JSONValue'])
+
+
+def test_json_schema_transformer_preserves_root_union_variants():
+    """Root `$ref`s to single-member unions, `oneOf` unions, real recursive aliases, and inlined/missing roots behave cleanly.
+
+    Unit test: exercises schema-transformer branches directly without API requests.
+    """
+    single_member: dict[str, Any] = {
+        '$ref': '#/$defs/U',
+        '$defs': {'U': {'anyOf': [{'type': 'string'}], 'title': 'U'}},
+    }
+    assert OpenAIJsonSchemaTransformer(deepcopy(single_member), strict=None).walk() == {
+        '$defs': {'U': {'type': 'string'}},
+        'type': 'string',
+    }
+
+    one_of_schema: dict[str, Any] = {
+        '$ref': '#/$defs/U',
+        '$defs': {
+            'U': {
+                'oneOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#/$defs/U'}}],
+                'title': 'U',
+            }
+        },
+    }
+    assert OpenAIJsonSchemaTransformer(deepcopy(one_of_schema), strict=True).walk() == {
+        '$defs': {'U': {'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#'}}]}},
+        'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#'}}],
+    }
+    assert OpenAIJsonSchemaTransformer(deepcopy(one_of_schema), strict=False).walk() == {
+        '$defs': {'U': {'oneOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#'}}]}},
+        'oneOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#'}}],
+    }
+
+    ta_schema = TypeAdapter(_JSONValue).json_schema()
+    assert OpenAIJsonSchemaTransformer(deepcopy(ta_schema), strict=None).walk() == {
+        '$defs': {'_JSONValue': {'anyOf': [{'type': 'string'}, {'items': {'$ref': '#'}, 'type': 'array'}]}},
+        'anyOf': [{'type': 'string'}, {'items': {'$ref': '#'}, 'type': 'array'}],
+    }
+
+    missing_root: dict[str, Any] = {'$ref': '#/$defs/Missing'}
+    assert OpenAIJsonSchemaTransformer(missing_root, strict=None).walk() == {}
+
+    class InliningOpenAIJsonSchemaTransformer(OpenAIJsonSchemaTransformer):
+        def __init__(self, schema: dict[str, Any], *, strict: bool | None = None):
+            super().__init__(schema, strict=strict)
+            self.prefer_inlined_defs = True
+
+    non_recursive: dict[str, Any] = {
+        '$ref': '#/$defs/Leaf',
+        '$defs': {'Leaf': {'type': 'object', 'properties': {'a': {'type': 'string'}}, 'title': 'Leaf'}},
+    }
+    assert InliningOpenAIJsonSchemaTransformer(deepcopy(non_recursive), strict=True).walk() == {
+        'type': 'object',
+        'properties': {'a': {'type': 'string'}},
+        'additionalProperties': False,
+        'required': ['a'],
+    }

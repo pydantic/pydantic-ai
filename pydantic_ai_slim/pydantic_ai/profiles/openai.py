@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 import re
 from collections.abc import Iterator, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
@@ -1098,9 +1099,13 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         if self.root_ref is not None:
             result.pop('$ref', None)  # We replace references to the self.root_ref with just '#' in the transform method
             root_key = re.sub(r'^#/\$defs/', '', self.root_ref).replace('~1', '/').replace('~0', '~')
-            root_schema = self.defs.get(root_key)
+            defs = cast(dict[str, JsonSchema | bool] | None, result.get('$defs'))
+            # Read from the walked `$defs`, not `self.defs`: `_handle_union` pops the union keyword from
+            # `self.defs[root_key]` in place and stores the transformed copy on `result['$defs'][root_key]`.
+            root_schema = defs.get(root_key) if isinstance(defs, dict) else None
             assert not isinstance(root_schema, bool)
-            result.update(root_schema or {})
+            if root_schema:
+                result.update(deepcopy(root_schema))
 
         return result
 

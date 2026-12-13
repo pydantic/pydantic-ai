@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, patch
 import httpx2
 import pytest
 from pydantic import AnyUrl, BaseModel, ConfigDict, Discriminator, Field, JsonValue, Tag, TypeAdapter, ValidationError
-from typing_extensions import TypedDict
+from typing_extensions import TypeAliasType, TypedDict
 
 from pydantic_ai import (
     Agent,
@@ -4277,6 +4277,36 @@ def test_strict_schema():
             'required': ['my_recursive', 'my_patterns', 'my_tuple', 'my_list', 'my_discriminated_union'],
             'type': 'object',
             'additionalProperties': False,
+        }
+    )
+
+
+_RecursiveJSONValue = TypeAliasType('_RecursiveJSONValue', str | list['_RecursiveJSONValue'])
+
+
+def test_tool_schema_recursive_union_root_keeps_anyof_on_the_wire(allow_model_requests: None):
+    """A tool whose schema is a root `$ref` to a recursive union keeps `anyOf` at the root on the wire.
+
+    Uses `MockOpenAI` because VCR cassettes do not assert outgoing tool parameter schemas.
+    """
+    tool_schema = TypeAdapter(_RecursiveJSONValue).json_schema()
+
+    def accept_json(value: Any) -> str:
+        return str(value)  # pragma: no cover
+
+    tool = Tool.from_schema(accept_json, name='accept_json', description='Accept JSON.', json_schema=tool_schema)
+    mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
+    model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(model, tools=[tool])
+
+    agent.run_sync('test')
+    parameters = get_mock_chat_completion_kwargs(mock_client)[-1]['tools'][0]['function']['parameters']
+    assert parameters == snapshot(
+        {
+            '$defs': {
+                '_RecursiveJSONValue': {'anyOf': [{'type': 'string'}, {'items': {'$ref': '#'}, 'type': 'array'}]}
+            },
+            'anyOf': [{'type': 'string'}, {'items': {'$ref': '#'}, 'type': 'array'}],
         }
     )
 
