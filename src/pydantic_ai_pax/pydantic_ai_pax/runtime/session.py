@@ -79,6 +79,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
+from pydantic_ai_pax.models.agent_settings import settings_beneath
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
@@ -242,110 +243,11 @@ Read by the run-level settings of the same request: core resolves every settings
 capabilities' before the run's, so this holds the current request's value whenever `ModelDefaults` is in the run.
 """
 
-_ANTHROPIC_CACHE = ('anthropic_cache', 'anthropic_cache_instructions', 'anthropic_cache_tool_definitions')
-
-
-def _covered(own: ModelSettings) -> set[str]:
-    """The provider-specific settings that would take precedence over a unified setting `own` sets.
-
-    As each model's `_settings_overriding_thinking` and provider cache settings name them, for only the
-    provider-specific settings Pax's defaults and saved settings produce: extend it when Pax saves another.
-    """
-    covered: set[str] = set()
-    if 'thinking' in own:
-        covered |= {'openai_reasoning_effort', 'anthropic_thinking'}
-        if isinstance(own['thinking'], str):
-            covered.add('anthropic_effort')
-    if 'thinking_summary' in own:
-        covered |= {'openai_reasoning_summary', 'anthropic_thinking', 'anthropic_thinking_display'}
-    if 'cache' in own:
-        covered.update(_ANTHROPIC_CACHE)
-    if 'service_tier' in own:
-        covered.add('openai_service_tier')
-    return covered
-
-
-_BODY_PATHS: dict[str, tuple[str, ...]] = {
-    # OpenAI Responses (`_ResponsesCreateParams` in `models/openai/_responses_model.py`), Chat Completions
-    # (`models/openai/_chat_model.py`) and Anthropic Messages (`models/anthropic`) request fields.
-    'max_tokens': ('max_output_tokens', 'max_completion_tokens', 'max_tokens'),
-    'temperature': ('temperature',),
-    'top_p': ('top_p',),
-    'top_k': ('top_k',),
-    'seed': ('seed',),
-    'stop_sequences': ('stop', 'stop_sequences'),
-    'presence_penalty': ('presence_penalty',),
-    'frequency_penalty': ('frequency_penalty',),
-    'logit_bias': ('logit_bias',),
-    'tool_choice': ('tool_choice',),
-    'parallel_tool_calls': ('parallel_tool_calls',),
-    'service_tier': ('service_tier',),
-    'openai_service_tier': ('service_tier',),
-    'openai_store': ('store',),
-    'thinking': ('reasoning.effort', 'reasoning_effort', 'thinking'),
-    'thinking_summary': ('reasoning.summary', 'thinking.display'),
-    'openai_reasoning_effort': ('reasoning.effort', 'reasoning_effort'),
-    'openai_reasoning_summary': ('reasoning.summary',),
-    'openai_text_verbosity': ('text.verbosity', 'verbosity'),
-    'openai_prompt_cache_key': ('prompt_cache_key',),
-    'openai_user': ('user',),
-    'openai_truncation': ('truncation',),
-    'anthropic_metadata': ('metadata',),
-    'anthropic_thinking': ('thinking',),
-    'anthropic_thinking_display': ('thinking.display',),
-    'anthropic_effort': ('output_config.effort',),
-}
-"""The request-body fields, dotted when nested, that each setting is sent as.
-
-Every unified setting sent in the body, and the provider-specific ones Pax users save or set most.
-"""
-
-
-def _body_paths(own: ModelSettings) -> list[str]:
-    """The request-body fields `own` is sent as; an effort-level `thinking` also as Anthropic's `output_config.effort`."""
-    paths = [path for key in own for path in _BODY_PATHS.get(key, ())]
-    return [*paths, 'output_config.effort'] if isinstance(own.get('thinking'), str) else paths
-
-
-def _without(body: dict[str, object], path: str) -> dict[str, object]:
-    """`body` without the field at the dotted `path`, and without an object that leaves empty.
-
-    A scalar or null on the way is dropped too: the request body merges it over the whole object `path` is in.
-    """
-    head, _, rest = path.partition('.')
-    if head not in body:
-        return body
-    inner = body[head]
-    if rest and isinstance(inner, dict) and (pruned := _without(cast(dict[str, object], inner), rest)):
-        return {**body, head: pruned}
-    return {key: value for key, value in body.items() if key != head}
-
-
-def _beneath(settings: ModelSettings | None, own: ModelSettings | None) -> ModelSettings:
-    """Pax's `settings` that only fill what an agent's `own` leave unset.
-
-    A saved `extra_body` keeps the fields `own`'s settings are not sent as (`_BODY_PATHS`), such as provider
-    routing, beneath `own`'s.
-    """
-    if not settings or not own:
-        return settings or ModelSettings()
-    dropped = own.keys() | _covered(own) | {'extra_body'}
-    kept = cast(ModelSettings, {key: value for key, value in settings.items() if key not in dropped})
-    body = settings.get('extra_body')
-    if isinstance(body, dict):
-        saved = cast(dict[str, object], body)
-        for path in _body_paths(own):
-            saved = _without(saved, path)
-        own_body = own.get('extra_body')
-        if merged := saved | cast(dict[str, object], own_body) if isinstance(own_body, dict) else saved:
-            kept['extra_body'] = merged
-    return kept
-
 
 def _saved_beneath_agent(saved: AgentModelSettings[DepsT], found: bool, ctx: RunContext[DepsT]) -> ModelSettings:
     """`saved` beneath the agent's settings: as `ModelDefaults` `found` them, else as merged so far this request."""
     agent = _AGENT_SETTINGS.get() if found else cast(ModelSettings | None, ctx.model_settings)
-    return _beneath(saved(ctx) if callable(saved) else saved, agent)
+    return settings_beneath(saved(ctx) if callable(saved) else saved, agent)
 
 
 def supports_local_workspace() -> bool:
@@ -777,7 +679,7 @@ class ModelDefaults(AbstractCapability[DepsT]):
             # Merged first among capabilities, so these are the agent's own, resolved once by core.
             own = cast(ModelSettings | None, ctx.model_settings)
             _AGENT_SETTINGS.set(own)
-            return _beneath(defaults, own)
+            return settings_beneath(defaults, own)
 
         return resolve
 

@@ -32,8 +32,10 @@ from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config import Settings, resolve_settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.agent_settings import settings_beneath
+from pydantic_ai_pax.models.custom_params import BODY_PATHS
 from pydantic_ai_pax.plugins import TurnStart
-from pydantic_ai_pax.runtime.session import _BODY_PATHS, Session, StockAgent, _beneath  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.runtime.session import Session, StockAgent
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests.pax.menu_script import make_context
 
@@ -753,22 +755,22 @@ _NOT_IN_BODY = {
 
 
 def test_body_paths_cover_every_unified_body_setting() -> None:
-    """Every unified setting sent in the body has its fields in `_BODY_PATHS`.
+    """Every unified setting sent in the body has its fields in `BODY_PATHS`.
 
     Not a VCR test: it guards the internal mapping against a new `ModelSettings` field, which no recorded request covers.
     """
-    assert ModelSettings.__annotations__.keys() - _NOT_IN_BODY <= _BODY_PATHS.keys()
+    assert ModelSettings.__annotations__.keys() - _NOT_IN_BODY <= BODY_PATHS.keys()
 
 
-@pytest.mark.parametrize(('key', 'path'), [(key, path) for key, paths in _BODY_PATHS.items() for path in paths])
+@pytest.mark.parametrize(('key', 'path'), [(key, path) for key, paths in BODY_PATHS.items() for path in paths])
 def test_saved_body_field_yields_to_the_setting_sent_as_it(key: str, path: str) -> None:
     """A saved body field an agent's setting is sent as is dropped, nested or not; the rest of the body stays.
 
-    Not a VCR test: it walks every `_BODY_PATHS` entry through `_beneath`, more providers than any recording covers.
+    Not a VCR test: it walks every `BODY_PATHS` entry through `settings_beneath`, more providers than any recording covers.
     """
     head, _, rest = path.partition('.')
-    saved: dict[str, object] = {head: {rest: 1, 'other': 2} if rest else 1, 'route': 'a'}
-    kept = _beneath(cast(ModelSettings, {'extra_body': saved}), cast(ModelSettings, {key: 1}))
+    saved: dict[str, object] = {head: {rest: 1, 'other': 2} if rest else {'nested': 1}, 'route': 'a'}
+    kept = settings_beneath(cast(ModelSettings, {'extra_body': saved}), cast(ModelSettings, {key: 1}))
     assert kept.get('extra_body') == ({head: {'other': 2}, 'route': 'a'} if rest else {'route': 'a'})
 
 
@@ -776,7 +778,7 @@ def test_saved_body_field_yields_to_the_setting_sent_as_it(key: str, path: str) 
 def test_saved_anthropic_effort_body_yields_to_effort_level_thinking(thinking: object, kept: dict[str, object]) -> None:
     """Only an effort-level `thinking` is sent as Anthropic's `output_config.effort`, so only it drops a saved one.
 
-    Not a VCR test: it pins the `_beneath` rule beside the `_BODY_PATHS` walk above.
+    Not a VCR test: it pins the `settings_beneath` rule beside the `BODY_PATHS` walk above.
     """
     saved = ModelSettings(extra_body={'output_config': {'effort': 'max'}})
-    assert _beneath(saved, cast(ModelSettings, {'thinking': thinking})).get('extra_body', {}) == kept
+    assert settings_beneath(saved, cast(ModelSettings, {'thinking': thinking})).get('extra_body', {}) == kept
