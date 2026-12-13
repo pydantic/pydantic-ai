@@ -136,18 +136,19 @@ async def test_prompts_answers_thinking_and_tool_calls_render_like_a_live_turn()
 
 
 async def test_saved_shell_output_is_shown_on_resume() -> None:
-    messages = [
+    messages: list[ModelMessage] = [
         ModelRequest(
             parts=[
                 UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
                 ShellOutputPart(
-                    content='Exit code 0\n\nstdout:\nchanged\n\nstderr:\n',
+                    content='Exit code 0\n\nstdout:\nchanged\x1b\x07\n\nstderr:\n',
                     source=ToolResultSource(tool_name='user_shell'),
                 ),
             ]
         )
     ]
     text = await rendered(messages)
+    assert r'changed\x1b\x07' in text
     assert text.index('$ git status') < text.index('Exit code 0') < text.index('changed')
 
 

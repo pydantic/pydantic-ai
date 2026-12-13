@@ -24,6 +24,7 @@ from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 RESUMED_TURNS = 10
 """How many of the latest prompts `/resume` shows; the model still receives the whole history."""
@@ -96,7 +97,7 @@ async def _render_request(request: ModelRequest, *, steered: bool, console: Cons
             case ToolReturnPart():
                 await renderer.on_stream_event(FunctionToolResultEvent(part))
             case ShellOutputPart() if not steered:
-                console.print(part.content, markup=False, highlight=False)
+                console.print(terminal_text(part.content), markup=False, highlight=False)
             case _:
                 pass
 
