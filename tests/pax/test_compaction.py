@@ -2142,7 +2142,10 @@ async def test_the_chain_without_a_decision_model_is_unchanged(
         ('truncation', [RelevanceCompaction, SlidingWindowCompaction]),
     ],
 )
-async def test_a_decision_model_puts_relevance_compaction_first(strategy: str, chain: list[type[object]]) -> None:
+async def test_a_decision_model_puts_relevance_compaction_ahead_of_the_strategy(
+    strategy: str, chain: list[type[object]]
+) -> None:
+    """Ahead of the summary or truncation; with `summarization`, behind native compaction, which declines elsewhere."""
     judge = StubDecisionModel()
     plugin_host = decision_host(
         'compaction', decision_model=NAME, judge=judge, strategy=strategy, protected_tokens=9000
