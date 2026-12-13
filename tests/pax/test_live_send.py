@@ -22,7 +22,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, Work
 from pydantic_ai_harness.peers import MAX_MESSAGE_BYTES, MAX_PENDING, PeerMessagePart
 from pydantic_ai_pax.builtin_plugins.web.host_session import HostSession
 from pydantic_ai_pax.cli import cli
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.plugins import PluginHost
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime
 from pydantic_ai_pax.runtime.live_registry import (
@@ -37,7 +37,7 @@ from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, PeerInput, peer_mess
 from pydantic_ai_pax.runtime.session import Session
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_host_input import remote_shell
-from tests.pax.test_live_runtimes import Fleet, until
+from tests.pax.test_live_runtimes import RECORDER, Fleet, Gate, until
 
 
 def peer_parts(messages: Sequence[ModelMessage]) -> list[tuple[str, object]]:
@@ -94,7 +94,9 @@ async def test_cli_send_starts_an_idle_session_on_peer_data(
     assert prompts(history) == []
 
 
-async def test_a_running_session_queues_or_steers_without_touching_its_prompt(tmp_path: Path) -> None:
+async def test_a_running_session_queues_or_steers_without_touching_its_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """Messages to a running or waiting session wait for its run, never for its typed queue or the open question."""
     started, release = anyio.Event(), anyio.Event()
     seen: list[list[ModelMessage]] = []
@@ -114,10 +116,15 @@ async def test_a_running_session_queues_or_steers_without_touching_its_prompt(tm
             await started.wait()
             path = await socket()
             queued = await request(path, SendRequest(session=home.id, text='later', sender='bob'))
-            steered = await request(path, SendRequest(session=home.id, text='now', sender='bob', steer=True))
-            assert (queued.delivered, queued.status, steered.delivered) == ('queued', 'running', 'steered')
+            assert (queued.delivered, queued.status) == ('queued', 'running')
+            monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', '--steer', '--as', 'bob', home.id, 'now'])
+            await anyio.to_thread.run_sync(cli.run)
+            assert capsys.readouterr().out == 'steered\n'
             finished = home.wait_for_user('a question')
-            waiting = await request(path, SendRequest(session=home.id, text='also', sender='bob'))
+            monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', '--as', 'bob', home.id, 'also'])
+            await anyio.to_thread.run_sync(cli.run)
+            assert capsys.readouterr().out == 'queued, waiting for a question\n'
+            waiting = await request(path, SendRequest(session=home.id, text='more', sender='bob'))
             assert (waiting.delivered, waiting.status, waiting.waiting_for) == ('queued', 'waiting', 'a question')
             assert home.waiting_for == 'a question' and home.queued == 0
             finished()
@@ -125,7 +132,7 @@ async def test_a_running_session_queues_or_steers_without_touching_its_prompt(tm
             await until(fleet.live, lambda: len(seen) == 2 and fleet.runtimes[home.id].idle)
             history = fleet.runtimes[home.id].session.messages
     assert prompts(history) == ['go']
-    assert peer_parts(history) == [('bob', 'now'), ('bob', 'later'), ('bob', 'also')], 'steering goes first'
+    assert peer_parts(history) == [('bob', 'now'), ('bob', 'later'), ('bob', 'also'), ('bob', 'more')], 'steering first'
 
 
 @pytest.mark.parametrize(
@@ -178,6 +185,25 @@ def test_cli_needs_one_matching_session(monkeypatch: pytest.MonkeyPatch, target:
     monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', target, 'hi'])
     with pytest.raises(SystemExit, match=match):
         cli.run()
+
+
+async def test_a_closing_session_refuses_messages(tmp_path: Path) -> None:
+    """Once a session starts closing, its run will never read a message, so it takes none.
+
+    Not a VCR test: the refusal comes before any model request.
+    """
+    Gate.ending, Gate.release = anyio.Event(), anyio.Event()
+    fleet = Fleet(tmp_path, builtin=(RECORDER, PluginSettings(id='gate', factory='tests.pax.test_live_runtimes:Gate')))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            held = await fleet.live.new(workspace=fleet.folder('held'))
+            runtime = fleet.runtimes[held.id]
+            async with anyio.create_task_group() as group:
+                group.start_soon(fleet.live.close, held.id)
+                await Gate.ending.wait()
+                with pytest.raises(RuntimeError, match=NO_MESSAGES):
+                    runtime.send_message('hi', sender='bob')
+                Gate.release.set()
 
 
 async def test_a_line_mode_session_refuses_messages(tmp_path: Path) -> None:
