@@ -17,9 +17,11 @@ from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, User
 from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
+from pydantic_ai_pax.runtime.peer_input import peer_message
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptWakeup
@@ -1178,6 +1180,7 @@ async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_pat
     if switch == 'resume':
         await shell.session.clear()
     shell.session.unread_steering = ['stale']
+    shell.session.peer_input.put(peer_message('stale peer', sender='bob', recipient='x'), steer=False)
     if switch == 'clear':
         await shell.session.clear()
     elif switch == 'fork':
@@ -1187,8 +1190,21 @@ async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_pat
     else:
         await shell.session.resume(saved)
     assert shell.session.unread_steering == []
+    assert not shell.session.peer_input.pending
+    if switch == 'turn':
+        assert any(isinstance(part, PeerMessagePart) for message in shell.session.messages for part in message.parts)
     await shell.close('exit')
     assert 'stale' not in transcript.getvalue()
+
+
+async def test_closing_names_unread_peer_messages(tmp_path: Path) -> None:
+    """A peer message no run read is listed with its sender when the session closes."""
+    transcript = StringIO()
+    shell = _headless_shell(Agent(TestModel()), tmp_path, transcript, width=200)
+    shell.session.peer_input.put(peer_message('please look', sender='bob', recipient='x'), steer=False)
+    await shell.close('exit')
+    dropped = transcript.getvalue().partition('Input that never ran is dropped:\n')[2]
+    assert 'please look (from bob)' in dropped
 
 
 async def test_closing_with_nothing_queued_says_nothing(tmp_path: Path) -> None:

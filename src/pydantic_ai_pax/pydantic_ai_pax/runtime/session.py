@@ -1533,6 +1533,8 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = []
             self._auxiliary_usage.clear()
             self.unread_steering = []
+            # Peer messages were addressed to the conversation this replaces.
+            self.peer_input.pending.clear()
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
         finally:
@@ -1593,6 +1595,7 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = copied
             self._auxiliary_usage.clear()
             self.unread_steering = []
+            self.peer_input.pending.clear()
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
             elif self.repl_states is not None:
@@ -1825,6 +1828,7 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = summary
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self.unread_steering = []
+            self.peer_input.pending.clear()
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',

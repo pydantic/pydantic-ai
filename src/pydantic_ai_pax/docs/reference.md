@@ -3624,7 +3624,10 @@ an open question or approval, or carry your approvals. It prints how the session
 
 - `started`: the session was idle, and starts a turn on it.
 - `queued`: a turn runs, and reads it before it ends, without touching your queued input
-  or draft. While the turn waits for you, it adds what it waits for.
+  or draft. While the turn waits for you, it adds what it waits for. One that arrives too
+  late for a turn that completes starts the next; after a failed or interrupted turn it
+  waits for your next turn instead. `/clear`, `/new`, `/fork` and `/resume` drop unread
+  messages, as closing the session does, which lists them.
 - `steered`: with `--steer`, the running turn reads it at its next model request.
 
 A session that reads line by line, and every session while the user-only
