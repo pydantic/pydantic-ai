@@ -45,6 +45,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness import CDPBrowser, _browser_egress as egress_module, _browser_proxy as proxy_module
 from pydantic_ai_harness.cdp_browser import (
     DEFAULT_ALLOWED_CDP_METHODS,
+    FILE_UPLOAD_CDP_METHODS,
     CDPBrowserToolset,
     EgressPolicy,
     EgressRequest,
@@ -2262,3 +2263,39 @@ async def test_uploads_outside(tmp_path: Path):
         await uploads_outside('DOM.setFileInputFiles', {'files': ['a.png']}, root=root)
     with pytest.raises(ModelRetry, match='NUL'):
         await uploads_outside('DOM.setFileInputFiles', {'files': [f'{secret}\x00/../{root}/cover.png']}, root=root)
+
+
+def test_default_allowed_methods_are_pinned():
+    """Changing the default authority boundary needs a deliberate snapshot change; documented exclusions stay out."""
+    assert DEFAULT_ALLOWED_CDP_METHODS == snapshot(
+        (
+            'Page.navigate',
+            'Page.reload',
+            'Page.getNavigationHistory',
+            'Page.navigateToHistoryEntry',
+            'Page.getFrameTree',
+            'Page.getLayoutMetrics',
+            'Page.captureScreenshot',
+            'Runtime.evaluate',
+            'Runtime.callFunctionOn',
+            'Runtime.getProperties',
+            'Runtime.releaseObject',
+            'DOM.getDocument',
+            'DOM.querySelector',
+            'DOM.querySelectorAll',
+            'DOM.describeNode',
+            'DOM.resolveNode',
+            'DOM.getOuterHTML',
+            'DOM.getBoxModel',
+            'DOM.getContentQuads',
+            'DOM.scrollIntoViewIfNeeded',
+            'DOM.focus',
+            'Input.dispatchMouseEvent',
+            'Input.dispatchKeyEvent',
+            'Input.insertText',
+        )
+    )
+    excluded_domains = {'Browser', 'Target', 'Fetch', 'Network'}
+    assert [
+        m for m in DEFAULT_ALLOWED_CDP_METHODS if m.split('.')[0] in excluded_domains or m in FILE_UPLOAD_CDP_METHODS
+    ] == []
