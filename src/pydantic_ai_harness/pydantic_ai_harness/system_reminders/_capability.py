@@ -540,14 +540,17 @@ class RestateChangedInstructions(AbstractCapability[AgentDepsT]):
         baseline = _baseline_instructions(messages)
         if baseline is None:
             return request_context
+        parts = request_context.model_request_parameters.instruction_parts or ()
         first = self._tracked(baseline)
-        current = self._tracked(request_context.model_request_parameters.instruction_parts or ())
+        current = self._tracked(parts)
+        # An instruction still in the prompt in another `on_change` mode is not withdrawn.
+        active = {part.id for part in parts if part.content}
         texts: list[str] = []
         for instruction_id, content in (dict.fromkeys(first, '') | current).items():
             first_value = first.get(instruction_id)
             if content and content != first_value:
                 texts.append(content)
-            elif not content and first_value:
+            elif not content and first_value and instruction_id not in active:
                 texts.append(_WITHDRAWN_NOTE.format(instruction_id))
         if texts:
             ctx.enqueue(*_reminder_parts(texts))

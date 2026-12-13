@@ -2154,6 +2154,14 @@ class TestRestateChangedInstructions:
         agent.run_sync('two', message_history=history)
         assert _request_scoped_texts(seen[-1][-1:]) == ['The earlier instruction `run:units` no longer applies.']
 
+    def test_does_not_withdraw_an_instruction_that_moves_to_rewrite(self):
+        agent, seen = self._agent({})
+        units = InstructionPart(content='Use metric units.', name='units', on_change='append')
+        history = agent.run_sync('one', instructions=units).all_messages()
+        rewritten = InstructionPart(content='Use metric units.', name='units', on_change='rewrite')
+        agent.run_sync('two', message_history=history, instructions=rewritten)
+        assert _request_scoped_texts(seen[-1][-1:]) == []
+
     def test_restates_the_latest_value_of_an_instruction_changed_twice(self):
         rules = {'rule': 'A'}
         agent, seen = self._agent(rules)
