@@ -40,6 +40,7 @@ from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 
+import pydantic_ai_harness
 import pydantic_ai_harness._browser_egress as egress_module
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai import Agent, AgentRunResult
@@ -4223,6 +4224,11 @@ def test_public_exports() -> None:
     assert DEFAULT_ALLOWLIST_REACH == frozenset({'navigation', 'data'})
     assert DEFAULT_RESOLVED_KINDS == frozenset(get_args(RequestKind))
     assert set(get_args(RequestKind)) == {'navigation', 'subframe', 'data', 'subresource'}
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS is DEFAULT_ACTION_TIMEOUT_MS
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS is DEFAULT_MAX_CONTENT_TOKENS
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS is DEFAULT_NAVIGATION_TIMEOUT_MS
+    assert pydantic_ai_harness.DEFAULT_ALLOWLIST_REACH is DEFAULT_ALLOWLIST_REACH
+    assert pydantic_ai_harness.DEFAULT_RESOLVED_KINDS is DEFAULT_RESOLVED_KINDS
 
 
 # --- Embedded frames --------------------------------------------------------

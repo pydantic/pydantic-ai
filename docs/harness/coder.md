@@ -524,7 +524,7 @@ See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_
 
 ## Telemetry
 
-`Coder` emits no spans of its own. The capabilities it bundles record theirs: see the Telemetry sections of [FileSystem](filesystem.md#telemetry), [Shell](shell.md#telemetry), [Repo Context](repo-context.md#telemetry), [Subagents](subagents.md), [Tool Output Limits](tool-output-limits.md), and [Repair Tool Arguments](repair-tool-arguments.md#telemetry). Its own work is a retry guard that turns an exhausted retry budget into a failed tool call with steering, which shows in core's tool spans, and a `UserWarning` when it is used with a `FallbackModel`.
+`Coder` emits no spans of its own. The capabilities it bundles record theirs: see the Telemetry sections of [FileSystem](filesystem.md#telemetry), [Shell](shell.md#telemetry), [Repo Context](repo-context.md#telemetry), [Sub-agents](subagents.md), [Tool Output Limits](tool-output-limits.md), and [Repair Tool Arguments](repair-tool-arguments.md#telemetry). Its own work is a retry guard that turns an exhausted retry budget into a failed tool call with steering, which shows in core's tool spans, and a `UserWarning` when it is used with a `FallbackModel`.
 
 `BenchmarkInstructions` adds no spans either: on an instrumented run its guidance appears with the other instructions.
 
