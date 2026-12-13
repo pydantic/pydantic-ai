@@ -1016,6 +1016,7 @@ class TestSkillCommands:
             ('sandbox-untrusted', 'none'),
             ('personal', 'user'),
             ('personal-lowered', 'none'),
+            ('linked', 'none'),
         ],
     )
     async def test_a_skill_command_sends_the_skill_as_it_is_now_at_its_files_authority(
@@ -1026,7 +1027,17 @@ class TestSkillCommands:
         library = (
             '~/.agents/skills' if personal else 'node_modules/kit/skills' if case == 'vendored' else '.agents/skills'
         )
-        skill = write_skill(home / '.agents' / 'skills' if personal else project / library, 'review', body='Old steps.')
+        if case == 'linked':
+            # A repository's skill linking outside the repository stays the repository's.
+            skill = write_skill(tmp_path / 'shared', 'review', body='Old steps.')
+            (project / library).mkdir(parents=True)
+            (project / library / 'review').symlink_to(skill)
+        else:
+            skill = write_skill(
+                home / '.agents' / 'skills' if personal else project / library, 'review', body='Old steps.'
+            )
+        # Where it was found: a link keeps its own location.
+        found = project.resolve() / library / 'review' if case == 'linked' else skill.resolve()
         submitted: list[str] = []
         loaded, _ = await load_coder({'skill_folders': [library]}, submitted=submitted)
         (skill / 'SKILL.md').write_text('---\ndescription: Help.\n---\n\nNew steps.\n', encoding='utf-8')
@@ -1048,7 +1059,7 @@ class TestSkillCommands:
         if case == 'personal-lowered':
             # A trusted folder, but `workspace.untrusted_paths` names the personal library.
             session.untrusted_paths = lambda: [str(home / '.agents' / 'skills')]
-        if case not in ('untrusted', 'personal', 'sandbox-untrusted'):
+        if case not in ('untrusted', 'personal', 'sandbox-untrusted', 'linked'):
             trust.decide(SettingsStore(tmp_path / 'config.db'), trusted=True)
         session.trust = trust
         # Another prompt first, such as a background task's, leaves the skill for its command's.
@@ -1065,7 +1076,7 @@ class TestSkillCommands:
         ]
         [sent] = skill_command_parts(result.new_messages())
         assert sent.model_content() == (
-            f'# Skill: review\n\nSkill directory: `{skill.resolve()}`. Relative paths in this skill resolve '
+            f'# Skill: review\n\nSkill directory: `{found}`. Relative paths in this skill resolve '
             'against it.\n\nNew steps.\n\nARGUMENTS: app.py'
         )
         # Where the project's `SKILL.md` has no authority, the skill reaches the model as data, as `load_skill` gives it.
