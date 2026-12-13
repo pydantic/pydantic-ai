@@ -2619,6 +2619,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         body: Callable[[_Page, _Deadlines], Awaitable[_T]],
         *,
         governed_by_navigation: bool = False,
+        bound: bool = True,
     ) -> _T | str:
         """Run `body` as one complete operation on the shared page.
 
@@ -2635,6 +2636,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
 
         `governed_by_navigation` names which deadline a failure is reported
         against, so a navigation timeout is not described with the action budget.
+        `bound=False` runs an approved call even if the tabs moved since it was held,
+        for `navigate`, which names its own target.
 
         An argument check that must not launch a browser belongs in the tool,
         before this call -- see `_refuse`.
@@ -2657,7 +2660,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 page: _Page | None = None
                 try:
                     page = await self._session.ensure_page()
-                    if (moved := self._moved_since_approval()) is not None:
+                    if bound and (moved := self._moved_since_approval()) is not None:
                         return self._error(moved)
                     return await body(page, deadlines)
                 except PlaywrightError as exc:
@@ -2760,7 +2763,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 return self._truncate_output_keeping(result, oversized)
             return ToolReturn(result, content=[BinaryContent(data=png, media_type='image/png')])
 
-        return await self._in_operation('navigate', timeout_ms, _navigate, governed_by_navigation=True)
+        return await self._in_operation('navigate', timeout_ms, _navigate, governed_by_navigation=True, bound=False)
 
     async def click(self, selector: str, timeout_ms: int | None = None) -> str:
         """Click an element on the current page.

@@ -380,8 +380,8 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
             return await handler()
 
     def _binds(self, tool_def: ToolDefinition) -> bool:
-        """Whether an approval of this call is bound to its page: a browser tool other than `navigate`, which names its own."""
-        return tool_def.toolset_id == self._toolset.id and tool_def.name != 'navigate'
+        """Whether this is a browser call, whose approval is bound to the open tabs (`navigate` runs regardless)."""
+        return tool_def.toolset_id == self._toolset.id
 
     async def before_tool_validate(
         self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
@@ -400,9 +400,10 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        """Refuse an approved browser call if its tab or origin moved since it was held.
+        """Refuse an approved browser call if its tabs moved since it was held.
 
-        A call held here gets `browser_target`, its `tab` index and `origin`, in its metadata for the approval prompt.
+        A call held here gets `browser_target` in its metadata for the approval prompt: the active `tab` index and
+        the origin of each open tab, as `tabs`.
         """
         if not self._binds(tool_def):
             return await handler(args)
@@ -416,7 +417,8 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
             result = await handler(args)
         except ApprovalRequired as held:
             target = self._held[call.tool_call_id] = self._session.approval_target()
-            held.metadata = {**(held.metadata or {}), 'browser_target': {'tab': target.tab, 'origin': target.origin}}
+            shown = {'tab': target.tab, 'tabs': [origin for _, origin in target.tabs]}
+            held.metadata = {**(held.metadata or {}), 'browser_target': shown}
             raise
         self._held.pop(call.tool_call_id, None)
         return result

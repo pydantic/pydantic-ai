@@ -725,7 +725,8 @@ open tabs and their origins: if the active tab, or any tab or its origin, change
 by the time the approved call runs, it returns an error instead of acting. A call
 held before the browser started is refused once a page is open. A call held
 at execution, from `before_tool_execute`, carries them in its metadata as
-`browser_target` (`tab` index and `origin`) for the approval prompt. The binding
+`browser_target` (the active `tab` index, and `tabs`, each open tab's origin) for
+the approval prompt. The binding
 lives in the run, so an approval answered in a later run is not bound.
 
 ## Further reading

@@ -283,10 +283,12 @@ class _ToolApprovalMetadata(BaseModel):
 
 
 class _BrowserTarget(BaseModel):
-    """The page a held `PlaywrightBrowser` call would act on, from its `browser_target` metadata."""
+    """The tabs a held `PlaywrightBrowser` call may act on, from its `browser_target` metadata."""
 
     tab: int | None
-    origin: str | None
+    """The active tab's index in `tabs`."""
+    tabs: list[str]
+    """Each open tab's origin."""
 
 
 class _ToolCallRequest(PermissionRequest):
@@ -377,8 +379,9 @@ def _tool_call_requests(requests: DeferredToolRequests) -> list[_ToolCallRequest
         except ValidationError:  # pragma: no cover -- only `require_tool_approval` writes this key.
             continue
         reason = parsed.reason
-        if 'browser_target' in meta and (target := _BrowserTarget.model_validate(meta['browser_target'])).origin:
-            reason = f'{reason} It acts on tab {target.tab} at {target.origin}.'
+        if 'browser_target' in meta and (target := _BrowserTarget.model_validate(meta['browser_target'])).tabs:
+            tabs = (f'{i} {origin}' + (' (active)' if i == target.tab else '') for i, origin in enumerate(target.tabs))
+            reason = f'{reason} Open tabs: {", ".join(tabs)}.'
         found.append(
             _ToolCallRequest(
                 call=call,

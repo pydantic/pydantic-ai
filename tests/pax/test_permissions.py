@@ -749,8 +749,11 @@ async def test_a_change_to_paxs_settings_offers_no_approval_for_the_session(
 @pytest.mark.parametrize(
     ('target', 'reason'),
     [
-        ({'tab': 1, 'origin': 'https://example.com'}, 'Types text. It acts on tab 1 at https://example.com.'),
-        ({'tab': None, 'origin': None}, 'Types text.'),
+        (
+            {'tab': 1, 'tabs': ['https://a.example', 'https://b.example']},
+            'Types text. Open tabs: 0 https://a.example, 1 https://b.example (active).',
+        ),
+        ({'tab': None, 'tabs': []}, 'Types text.'),
     ],
 )
 async def test_approval_handler_names_the_page_a_held_browser_call_acts_on(
