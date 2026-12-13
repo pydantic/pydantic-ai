@@ -466,8 +466,8 @@ class _NativeFirst(NativeCompaction):
             return await super().compact_history(ctx, request)
         try:
             result = await super().compact_history(ctx, request)
-        except (ModelAPIError, UnexpectedModelBehavior) as error:
-            raise _NotNative from error
+        except (ModelAPIError, UnexpectedModelBehavior) as exc:
+            raise _NotNative from exc
         if result is None or sum(estimate_message_tokens(result.messages)) >= sum(
             estimate_message_tokens(request.messages)
         ):
