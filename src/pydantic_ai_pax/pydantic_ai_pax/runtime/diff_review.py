@@ -451,6 +451,10 @@ def _oversized_candidates(
     return frozenset(oversized)
 
 
+def _above_file_limit(root: Path, paths: set[bytes]) -> set[bytes]:
+    return {p for p in paths if (root / os.fsdecode(p)).lstat().st_size > MAX_UNTRACKED_BYTES}
+
+
 def _unchanged_files(
     root: Path, paths: frozenset[bytes], oids: dict[bytes, str], modes: dict[bytes, bytes]
 ) -> set[bytes]:
@@ -827,7 +831,8 @@ async def _snapshot_working_tree(
             p for p, status in candidates.items() if status != 'D' and p not in filtered and p not in nested
         ]
         unchanged = await to_thread.run_sync(_unchanged_files, root, frozenset(size_targets), prev_oids, modes)
-        for path in unchanged:
+        # Even raw blob matches can differ from the expected checkout (e.g. eol=crlf).
+        for path in await to_thread.run_sync(_above_file_limit, root, unchanged):
             del candidates[path]
         oversized = await to_thread.run_sync(
             partial(
