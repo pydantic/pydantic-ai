@@ -16,7 +16,7 @@ from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
 from ..messages import ModelMessage, ModelResponse, ModelResponsePart
 from ..native_tools import AbstractNativeTool
-from ..profiles import ModelProfile
+from ..profiles import ModelProfile, ToolAdditionMode, ToolDeferralMode
 from ..providers import Provider
 from ..settings import ModelSettings, ThinkingEffort
 from ..usage import RequestUsage
@@ -37,6 +37,21 @@ if TYPE_CHECKING:
 __all__ = ['WrapperModel']
 
 _T = TypeVar('_T')
+
+
+class _ForwardedClassAttr:
+    """Forward instance access to the wrapped model and delegate class access to `Model`."""
+
+    def __init__(self, name: str, base: Any) -> None:
+        self._name = name
+        self._base = base
+
+    def __get__(self, instance: WrapperModel | None, owner: type[WrapperModel] | None = None) -> Any:
+        if instance is None:
+            if hasattr(self._base, '__get__'):
+                return self._base.__get__(None, owner)
+            return self._base
+        return getattr(instance.wrapped, self._name)
 
 
 @dataclass
@@ -244,8 +259,19 @@ class WrapperModel(Model):
     ) -> list[ModelMessage]:
         return self.wrapped.prepare_messages(messages, model_request_parameters)
 
+    def _unsupported_settings(self) -> frozenset[str]:
+        return type(self).unsupported_settings | self.wrapped._unsupported_settings()
+
     def unsupported_native_tool_settings(self, native_tool: AbstractNativeTool) -> frozenset[str]:
         return self.wrapped.unsupported_native_tool_settings(native_tool)
+
+    @property
+    def tool_deferral_mode(self) -> ToolDeferralMode | None:
+        return self.wrapped.tool_deferral_mode
+
+    @property
+    def tool_addition_mode(self) -> ToolAdditionMode | None:
+        return self.wrapped.tool_addition_mode
 
     @property
     def provider(self) -> Provider[Any] | None:
@@ -336,6 +362,19 @@ class WrapperModel(Model):
         if item == 'wrapped':
             raise AttributeError(item)
         return getattr(self.wrapped, item)
+
+
+# Normal lookup finds these members on `Model` before `WrapperModel.__getattr__` can forward them.
+# Attach forwarding descriptors dynamically so type checkers and API-compatibility checks keep seeing
+# the inherited `ClassVar` / `@classmethod` signatures while instances forward to `self.wrapped`.
+for _forwarded_attr in (
+    'supported_tool_deferral_modes',
+    'supported_tool_addition_modes',
+    'unsupported_settings',
+    'compaction_retains_standing_prompt',
+    'supported_native_tools',
+):
+    setattr(WrapperModel, _forwarded_attr, _ForwardedClassAttr(_forwarded_attr, Model.__dict__[_forwarded_attr]))
 
 
 # TODO(v3): remove the `CompletedStreamedResponse` re-export shim
