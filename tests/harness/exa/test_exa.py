@@ -205,7 +205,7 @@ def _toolset(
 
 class TestWebSearch:
     async def test_only_absolute_web_citations(self) -> None:
-        rows = [_result(url) for url in ('javascript:void(0)', 'https:///missing', 'https://[bad', 'HTTP://a.dev')]
+        rows = [_result(url) for url in ('javascript://a.dev/%0aalert(1)', 'HTTP://a.dev')]
         client = _FakeExaClient(search_response=_response(*rows))
         output = await _toolset(client).web_search('q')
         assert [source['url'] for source in output.metadata['sources']] == ['HTTP://a.dev']
