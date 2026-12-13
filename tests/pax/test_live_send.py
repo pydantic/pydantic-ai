@@ -1,18 +1,24 @@
-"""`pax sessions send` and the `send` frame: another process's message reaches a live session as peer data."""
+"""`pax sessions send` and the `send` frame: another process's message reaches a live session as peer data.
+
+Not VCR tests: `FunctionModel` and `TestModel` drive the runs, and what is pinned is local socket and queue behavior.
+"""
 
 import io
 import sys
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
+from unittest.mock import patch
 
 import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.peers import MAX_MESSAGE_BYTES, MAX_PENDING, PeerMessagePart
 from pydantic_ai_pax.builtin_plugins.web.host_session import HostSession
 from pydantic_ai_pax.cli import cli
@@ -28,6 +34,7 @@ from pydantic_ai_pax.runtime.live_registry import (
     request,
 )
 from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, PeerInput, peer_message
+from pydantic_ai_pax.runtime.session import Session
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_live_runtimes import Fleet, until
 
@@ -131,6 +138,7 @@ async def test_a_running_session_queues_or_steers_without_touching_its_prompt(tm
 async def test_unknown_sessions_and_bad_messages_are_refused(
     tmp_path: Path, session: str | None, text: str, match: str
 ) -> None:
+    """Not a VCR test: each refusal comes before any model request."""
     fleet = Fleet(tmp_path)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
@@ -140,18 +148,13 @@ async def test_unknown_sessions_and_bad_messages_are_refused(
             assert fleet.runtimes[home.id].idle
 
 
-@pytest.mark.parametrize('cause', ['setting', 'sole group'])
-async def test_a_session_that_takes_no_messages_refuses_them(tmp_path: Path, cause: str) -> None:
-    """With `sessions.accept_messages` off, or runs whose sole group core would flatten (#16708), messages are refused."""
+async def test_sessions_accept_messages_off_refuses_them(tmp_path: Path) -> None:
+    """Not a VCR test: the refusal comes before any model request."""
     fleet = Fleet(tmp_path)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
             home = await fleet.live.new(workspace=fleet.folder('home'))
-            runtime = fleet.runtimes[home.id]
-            if cause == 'setting':
-                runtime.context.settings = Settings(model=None, session_accept_messages=False)
-            else:
-                runtime.session.reads_peer_input = False
+            fleet.runtimes[home.id].context.settings = Settings(model=None, session_accept_messages=False)
             with pytest.raises(ControlProtocolError, match=NO_MESSAGES):
                 await request(await socket(), SendRequest(session=home.id, text='hi', sender='bob'))
 
@@ -160,6 +163,8 @@ async def test_a_session_that_takes_no_messages_refuses_them(tmp_path: Path, cau
     ('target', 'match'), [('', 'No live session matches'), ('zz', 'No live session matches'), ('0', 'Several')]
 )
 def test_cli_needs_one_matching_session(monkeypatch: pytest.MonkeyPatch, target: str, match: str) -> None:
+    """Not a VCR test: the listing is faked and no session is reached."""
+
     def entry(identifier: str) -> LiveEntry:
         return LiveEntry(
             id=identifier, name='a', conversation_id='c', title='', workspace='/a', model='test', status='idle'
@@ -174,7 +179,33 @@ def test_cli_needs_one_matching_session(monkeypatch: pytest.MonkeyPatch, target:
         cli.run()
 
 
+async def test_a_sole_group_session_reads_no_peer_messages(tmp_path: Path) -> None:
+    """A run whose only capability is a group core would flatten under an append (#16708) gets no `PeerInput`.
+
+    Not a VCR test: `TestModel` answers, and what is pinned is the run's capability list.
+    """
+    sandbox = tmp_path / 'sandbox'
+    sandbox.mkdir()
+
+    class SandboxGroup(CombinedCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return LocalWorkspaceBackend(sandbox)
+
+    agent = Agent(TestModel(), deps_type=type(None))
+    session = Session(agent, deps=None, workspace=tmp_path, plugins=[SandboxGroup([AbstractCapability[None]()])])
+    assert not session.reads_peer_input
+    with patch.object(agent, 'run', wraps=agent.run) as run:
+        await session.prompt('hi')
+    assert not session.reads_peer_input
+    assert session.peer_input not in run.call_args.kwargs['capabilities']
+    plain = Session(agent, deps=None, workspace=tmp_path)
+    with patch.object(agent, 'run', wraps=agent.run) as run:
+        await plain.prompt('hi')
+    assert plain.reads_peer_input and plain.peer_input in run.call_args.kwargs['capabilities']
+
+
 def test_cli_send_requires_unix_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: the CLI stops before any socket or model request."""
     monkeypatch.setattr(sys, 'platform', 'win32')
     monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', 'abc', 'hi'])
     with pytest.raises(SystemExit, match='requires Unix sockets'):
@@ -182,6 +213,7 @@ def test_cli_send_requires_unix_sockets(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_sessions_without_a_prompt_take_no_messages() -> None:
+    """Not a VCR test: local live-session objects refuse with no model request."""
     host = PluginHost[None](name='peer', console=Console(file=io.StringIO()), settings={})
     for session in (LiveRuntime(live_id='x', host=host, running=lambda: False), HostSession(host)):
         with pytest.raises(RuntimeError, match=NO_MESSAGES):
@@ -189,6 +221,7 @@ def test_sessions_without_a_prompt_take_no_messages() -> None:
 
 
 def test_a_full_queue_refuses_more() -> None:
+    """Not a VCR test: pure queue bounds, with no model request."""
     assert PeerInput.get_serialization_name() is None, 'it holds a live queue'
     peers = PeerInput[None]()
     for _ in range(MAX_PENDING):
