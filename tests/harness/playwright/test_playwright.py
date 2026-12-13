@@ -4210,8 +4210,9 @@ class TestApprovalBinding:
     """A held browser call runs only on the tab and origin it was held on."""
 
     @pytest.mark.parametrize('moved_to', [None, 'https://elsewhere.example/'])
+    @pytest.mark.parametrize('stage', ['after_tool_validate', 'before_tool_execute'])
     async def test_approved_call_runs_only_on_the_page_it_was_held_on(
-        self, monkeypatch: pytest.MonkeyPatch, moved_to: str | None
+        self, monkeypatch: pytest.MonkeyPatch, moved_to: str | None, stage: str
     ) -> None:
         page = _FakePage()
         _install_fake_driver(monkeypatch, page)
@@ -4227,13 +4228,14 @@ class TestApprovalBinding:
 
         hooks: Hooks[None] = Hooks()
 
-        @hooks.on.before_tool_execute
         async def hold(
             ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
         ) -> ValidatedToolArgs:
             if call.tool_name == 'type_text' and not ctx.tool_call_approved:
                 raise ApprovalRequired({'reason': 'types text'})
             return args
+
+        getattr(hooks.on, stage)(hold)
 
         async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
             held.append(requests.metadata)
@@ -4250,9 +4252,11 @@ class TestApprovalBinding:
                 HandleDeferredToolCalls[None](handler=approve),
             ],
         ).run('type')
-        assert held == [
-            {'held': {'reason': 'types text', 'browser_target': {'tab': 0, 'origin': 'https://example.com'}}}
-        ]
+        # Only a hold at execution reaches the browser's own hook, which names the page for the prompt.
+        target = (
+            {'browser_target': {'tab': 0, 'origin': 'https://example.com'}} if stage == 'before_tool_execute' else {}
+        )
+        assert held == [{'held': {'reason': 'types text', **target}}]
         if moved_to is None:
             assert page.filled == [('#q', 'secret')]
         else:

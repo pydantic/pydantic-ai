@@ -12,7 +12,7 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapRunHandler
+from pydantic_ai.capabilities import AbstractCapability, RawToolArgs, ValidatedToolArgs, WrapRunHandler
 from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai_harness._combine import one_per_id
@@ -379,6 +379,18 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         async with self._session:
             return await handler()
 
+    def _binds(self, tool_def: ToolDefinition) -> bool:
+        """Whether an approval of this call is bound to its page: a browser tool other than `navigate`, which names its own."""
+        return tool_def.toolset_id == self._toolset.id and tool_def.name != 'navigate'
+
+    async def before_tool_validate(
+        self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+    ) -> RawToolArgs:
+        """Note the page a browser call would act on, before any hook or `requires_approval` can hold it."""
+        if self._binds(tool_def) and not ctx.tool_call_approved:
+            self._held[call.tool_call_id] = self._session.approval_target()
+        return args
+
     async def wrap_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
@@ -388,12 +400,11 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        """Bind a held browser call to the tab and origin it would act on, and refuse it once approved if they moved.
+        """Refuse an approved browser call if its tab or origin moved since it was held.
 
-        The held call's metadata gets `browser_target`, its `tab` index and `origin`, for the approval prompt.
-        `navigate` names its own target, so it is not bound.
+        A call held here gets `browser_target`, its `tab` index and `origin`, in its metadata for the approval prompt.
         """
-        if tool_def.toolset_id != self._toolset.id or tool_def.name == 'navigate':
+        if not self._binds(tool_def):
             return await handler(args)
         if ctx.tool_call_approved:
             token = approved_target.set(self._held.pop(call.tool_call_id, None))
@@ -402,11 +413,13 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
             finally:
                 approved_target.reset(token)
         try:
-            return await handler(args)
+            result = await handler(args)
         except ApprovalRequired as held:
             target = self._held[call.tool_call_id] = self._session.approval_target()
             held.metadata = {**(held.metadata or {}), 'browser_target': {'tab': target.tab, 'origin': target.origin}}
             raise
+        self._held.pop(call.tool_call_id, None)
+        return result
 
     @classmethod
     def from_spec(
