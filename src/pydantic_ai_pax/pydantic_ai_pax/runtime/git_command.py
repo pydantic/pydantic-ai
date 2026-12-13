@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from fnmatch import fnmatchcase
 
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
+from pydantic_ai_pax.models import hosted
 
 
 class GitError(RuntimeError):
@@ -12,11 +13,12 @@ class GitError(RuntimeError):
 
 
 def without_api_keys(environment: Mapping[str, str]) -> dict[str, str]:
-    """`environment` minus LLM API keys: hooks and helpers Git runs need none."""
+    """`environment` minus LLM API keys: the agent's commands, and hooks and helpers Git runs, get none."""
+    patterns = (*LLM_API_KEY_ENV_PATTERNS, *map(hosted.key_variable, hosted.ENDPOINTS))
     return {
         name: value
         for name, value in environment.items()
-        if not any(fnmatchcase(name, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
+        if not any(fnmatchcase(name, pattern) for pattern in patterns)
     }
 
 

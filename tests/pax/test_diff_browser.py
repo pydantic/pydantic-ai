@@ -1035,6 +1035,13 @@ def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(
     browser.handle_key(Key.DOWN)  # onto inline note row
     req_note = browser.handle_key('ctrl-e')
     assert isinstance(req_note, OpenInEditor) and req_note.line == 1
+    # A note row still shown after its note went starts a new, empty note.
+    notes = dict(browser.notes)
+    browser.notes.clear()
+    browser.handle_key('ctrl-n')
+    assert (browser.mode, browser.editing_context, browser.editing_line, browser.input_buffer) == ('note', (), '', '')
+    browser.handle_key(Key.ESCAPE)
+    browser.notes.update(notes)
 
     # Search shortcuts while inside diff search bar: Left (cursor move), Ctrl+S, Ctrl+R, Up, Down, clear, Esc.
     browser.handle_key('/')
@@ -1385,3 +1392,21 @@ async def test_open_diff_browser_and_session_runtime_integration(
         assert await diffs([]) == ''
     finally:
         await shell.close('exit')
+
+
+def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -> None:
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src' / 'a:1.py').write_text('')
+    colon = ReviewedFile(path='src/a:1.py', status='A', note='Empty file.', uncommitted=True)
+    files = DiffSnapshot(scope='all', files=(colon,), base='main')
+    bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=files,
+        uncommitted=replace(files, scope='uncommitted'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    ran: list[list[str]] = []
+    browser, _ = make_browser(tmp_path, bundle=bundle, keys=['ctrl-e', 'q'], editor_cmd=['hx'], ran_editors=ran)
+    browser.run()
+    assert ran == []
+    assert "hx would read the ':' in a:1.py as a line number." == browser.notice

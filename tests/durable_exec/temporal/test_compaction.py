@@ -253,10 +253,17 @@ class _ThresholdModel(FunctionModel):
         )
 
 
+_threshold_native = NativeCompaction()
 _threshold_agent = Agent(
     _ThresholdModel(),
     name='temporal_compaction_threshold',
-    capabilities=[CompactionThreshold(), NativeCompaction(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    capabilities=[
+        # Scoped to the native compaction, so `_Summarize` ahead of it isn't asked.
+        CompactionThreshold(capability=_threshold_native),
+        _Summarize(),
+        _threshold_native,
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
 )
 
 
@@ -267,7 +274,7 @@ class CompactionThresholdWorkflow:
         # The first run's request records the model's window on its response, which the second run decides with.
         first = await _threshold_agent.run(str(input_tokens))
         result = await _threshold_agent.run('And now?', message_history=first.all_messages())
-        return [record.reason for record in result.compactions]
+        return [f'{record.reason} by {record.handler}' for record in result.compactions]
 
 
 _LIVE_WINDOW_WARNING = 'no response in the history recorded one'
@@ -276,7 +283,7 @@ _LIVE_WINDOW_WARNING = 'no response in the history recorded one'
 @pytest.mark.parametrize(
     ('input_tokens', 'reasons', 'activities'),
     [
-        (880, ['threshold'], ['model_request', 'model_compact_messages', 'model_request']),
+        (880, ['threshold by native'], ['model_request', 'model_compact_messages', 'model_request']),
         (100, [], ['model_request', 'model_request']),
     ],
 )
@@ -285,7 +292,8 @@ async def test_compaction_threshold_decides_in_the_workflow_and_replays(
 ):
     """`CompactionThreshold` decides in workflow code with the window the model activity recorded, and no activity of its own.
 
-    Past 85% of the window the compaction is an activity before the request, and under it there's none. The replay
+    Past 85% of the window the compaction is an activity before the request, and under it there's none. The threshold
+    is scoped to the native compaction, which compacts in place of the capability ahead of it. The replay
     runs where the model reports another window, as another release or pricing data could: it still decides with
     the recorded one, so it schedules the same activities. The first run's request has no recorded window, so it
     warns once.

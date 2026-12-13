@@ -2298,7 +2298,8 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
     """History saved before records existed can't tell its files from mappings shaped like them.
 
     A mapping is rebuilt only into what `sanitize_messages` would let a client submit: an HTTP(S) URL with
-    `force_download` reset. A provider file URL or an uploaded file stays a mapping, even one a tool returned.
+    `force_download` reset. A provider file URL, a YouTube URL or an uploaded file stays a mapping, even one a tool
+    returned.
     """
     items: list[FileUrl | UploadedFile] = [
         DocumentUrl('https://example.com/report.txt', force_download='allow-local'),
@@ -2307,6 +2308,7 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
         UploadedFile('file-1', 'openai'),
         DocumentUrl('https://storage.googleapis.com/bucket/report.pdf'),
         DocumentUrl('https://generativelanguage.googleapis.com/v1beta/files/report', media_type='application/pdf'),
+        VideoUrl('https://www.youtube.com/watch?v=lCdaVNyHtjU'),
     ]
     messages: list[ModelMessage] = [
         ModelRequest(parts=[ToolReturnPart(tool_name='t', content=items, tool_call_id='c')])
@@ -2325,6 +2327,7 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
             dumped[3],
             dumped[4],
             dumped[5],
+            dumped[6],
         ]
     )
 
@@ -4302,7 +4305,13 @@ def test_tool_availability_delta_otel_message_uses_system_role():
         [
             {
                 'role': 'system',
-                'parts': [{'type': 'text', 'content': 'Tool availability changed: +new_tool'}],
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'Tool availability changed: +new_tool',
+                        'kind': 'tool-availability-delta',
+                    }
+                ],
             }
         ]
     )
@@ -4315,25 +4324,38 @@ def test_capability_load_delta_otel_message_names_the_capability():
     ]
 
     assert InstrumentationSettings().messages_to_otel_messages(messages) == snapshot(
-        [{'role': 'system', 'parts': [{'type': 'text', 'content': 'Loaded capabilities changed: +refunds'}]}]
+        [
+            {
+                'role': 'system',
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'Loaded capabilities changed: +refunds',
+                        'kind': 'capability-load-delta',
+                    }
+                ],
+            }
+        ]
     )
 
 
 def test_capability_load_delta_round_trips_and_leaves_tool_deltas_unchanged():
-    """The part survives serialization under its own `part_kind`, and a tool reveal serializes as before."""
+    """The part survives serialization under its own `part_kind`, an unload included, and a tool reveal serializes as before."""
     messages: list[ModelMessage] = [
         ModelRequest(
             parts=[
                 CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
                 ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
+                CapabilityLoadDeltaPart(unloaded=['policy']),
             ]
         )
     ]
     assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
     assert ModelMessagesTypeAdapter.dump_python(messages, mode='json')[0]['parts'] == snapshot(
         [
-            {'loaded': ['refunds'], 'tool_call_id': 'open', 'part_kind': 'capability-load-delta'},
+            {'loaded': ['refunds'], 'unloaded': [], 'tool_call_id': 'open', 'part_kind': 'capability-load-delta'},
             {'tools_added': ['refund_status'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'},
+            {'loaded': [], 'unloaded': ['policy'], 'tool_call_id': None, 'part_kind': 'capability-load-delta'},
         ]
     )
 

@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Literal, Protocol, Self
+from typing import Any, Literal, Protocol, Self, overload
 
 import anyio
 
@@ -36,7 +36,10 @@ except ImportError as _import_error:  # pragma: lax no cover
 class _KernelManager(Protocol):
     """The part of `AsyncKernelManager` used here, typed: jupyter-client leaves its async methods' results unknown."""
 
+    @overload
     def start_kernel(self, *, cwd: str | None) -> Awaitable[None]: ...
+    @overload
+    def start_kernel(self, *, cwd: str | None, env: dict[str, str]) -> Awaitable[None]: ...
     def shutdown_kernel(self, now: bool = False) -> Awaitable[None]: ...
     def is_alive(self) -> Awaitable[bool]: ...
     def interrupt_kernel(self) -> Awaitable[None]: ...
@@ -296,6 +299,9 @@ class IPythonKernel:
     cwd: str | Path | None = None
     """Working directory of the kernel process; unset, it inherits the agent process's."""
 
+    env: Mapping[str, str] | None = field(default=None, repr=False)
+    """The kernel process's complete environment, replacing the agent process's; start from `os.environ` to add or remove variables. Unset, it inherits the agent process's."""
+
     startup_timeout: float = 60.0
     """Seconds to wait for a new kernel to answer before giving up."""
 
@@ -382,8 +388,12 @@ class IPythonKernel:
             return
         context = zmq.asyncio.Context()
         manager = _kernel_manager(self.kernel_name, context)
+        cwd = None if self.cwd is None else str(self.cwd)
         try:
-            await manager.start_kernel(cwd=None if self.cwd is None else str(self.cwd))
+            if self.env is not None:
+                await manager.start_kernel(cwd=cwd, env=dict(self.env))
+            else:
+                await manager.start_kernel(cwd=cwd)
         except BaseException:
             context.destroy(linger=0)
             raise

@@ -14,6 +14,7 @@ import inspect
 import json
 import math
 import typing
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
@@ -47,33 +48,43 @@ from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_rank, check_query, clip, tokenize
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_texts
 from pydantic_ai_harness._warn import warn_default_changed
+from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
-    SUMMARY_PREFIX,
     HistorySource,
     SearchableHistorySource,
-    message_hash,
+    delta_keys,
+    inherited_count,
+    part_hashes,
 )
 
 _DESCRIPTION_INTRO = """\
 Search persisted conversation history: earlier turns of this conversation \
 (including messages that context compaction dropped from the live context) and \
-past runs reachable under the configured scope.
+past runs and saved conversations reachable under the configured scope.
 
 When the conversation is compacted, older messages are replaced by a summary in \
 the active context, but the persisted step history keeps the originals. Use this \
 tool to find specific details the live context no longer carries.
 
+Past runs can hold what was asked of the agent, its tool calls and their results, \
+its final answers, and any feedback it received.
+
 """
 
-_DESCRIPTION_WHEN = """\
+_IN_CONTEXT_BULLET = '- The information is still in the current conversation context\n'
+
+_DESCRIPTION_WHEN = (
+    """\
 When to use:
 - You need to recall exact details from earlier in the conversation
 - The conversation summary or a compaction receipt lacks a detail you need
 - You need specific code, file paths, or decisions from a past run
 
 When NOT to use:
-- The information is still in the current conversation context
-- You need external or real-time information (use web tools instead)"""
+"""
+    + _IN_CONTEXT_BULLET
+    + '- You need external or real-time information (use web tools instead)'
+)
 
 SEARCH_HISTORY_DESCRIPTION = (
     _DESCRIPTION_INTRO
@@ -112,6 +123,15 @@ is already isolated to one principal; otherwise, a run can retrieve verbatim exc
 from other conversations in the store.
 """
 
+SearchWhen = Literal['when_needed', 'always']
+"""How readily the model is told to search earlier turns and past runs.
+
+`when_needed` tells it to search when the task depends on earlier work, and, even when the task looks fully
+specified, to check first if it names someone or something there's history with. `always` tells it to search
+before acting, which costs more per task, and the tool description then drops its "information is still in
+the current conversation context" reason not to search.
+"""
+
 SCOPE_DEFAULT_CHANGE_IMPACT = (
     "Searches are now limited to the calling run's conversation instead of every run in the store, "
     'so a caller relying on the old default stops seeing other conversations without an error. '
@@ -140,6 +160,12 @@ def check_scope(scope: SearchScope) -> None:
     """Reject an unknown `scope`: only `conversation` filters, so any other value would search every run."""
     if scope not in get_args(SearchScope):
         raise ValueError(f"`scope` must be 'all' or 'conversation', got {scope!r}.")
+
+
+def check_search_when(search_when: SearchWhen) -> None:
+    """Reject an unknown `search_when`: any other value would silently get the `when_needed` text."""
+    if search_when not in get_args(SearchWhen):
+        raise ValueError(f"`search_when` must be 'when_needed' or 'always', got {search_when!r}.")
 
 
 def _echo_query(query: str) -> str:
@@ -305,25 +331,6 @@ class _RunSection:
         return _display_line(self.messages[index], self.first_index + index, terms)
 
 
-def _adds_instruction_change(message: ModelMessage, earlier: ModelMessage) -> bool:
-    """Whether `message` carries an instruction change that `earlier`, its hash-equal copy, lacks."""
-    return isinstance(message, ModelRequest) and any(
-        isinstance(part, InstructionDeltaPart) and part not in earlier.parts for part in message.parts
-    )
-
-
-def _inherited_prefix(messages: list[ModelMessage], hashes: list[str], seen: dict[str, ModelMessage]) -> int:
-    """How many leading `messages` are in `seen` without an instruction change the copy there lacks."""
-    inherited = 0
-    while (
-        inherited < len(hashes)
-        and hashes[inherited] in seen
-        and not _adds_instruction_change(messages[inherited], seen[hashes[inherited]])
-    ):
-        inherited += 1
-    return inherited
-
-
 def _newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: int) -> tuple[list[_RunSection], int]:
     """Sections holding the newest `limit` of the `(label, messages, first_index)` runs, and the total message count.
 
@@ -394,6 +401,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         bm25_b: float = DEFAULT_BM25_B,
         scope: SearchScope | None = None,
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
+        search_when: SearchWhen = 'when_needed',
     ) -> None:
         # `None` means the caller did not choose. It resolves to `conversation` and warns once
         # here, for the same reason `ConversationSearch` does: this default was `all`, and the
@@ -411,6 +419,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             scope = 'conversation'
         super().__init__(id=tool_id)
         check_scope(scope)
+        check_search_when(search_when)
         if max_matches < 0:
             raise ValueError(f'max_matches must be non-negative, got {max_matches!r}.')
         if context_lines < 0:
@@ -430,11 +439,17 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
         self._source = source
         self._max_scanned_messages = max_scanned_messages
+        # One warning per instance, so a retrying model does not repeat it on every call. A
+        # `ConversationSearch` hands its own flag in here and reads it back, since it builds a
+        # toolset per search.
+        self._scan_limit_warned = False
         self._max_matches = max_matches
         self._context_lines = context_lines
         self._params = Bm25Params(k1=bm25_k1, b=bm25_b)
         self._scope: SearchScope = scope
         description = _SEARCHABLE_DESCRIPTION if searchable else SEARCH_HISTORY_DESCRIPTION
+        if search_when == 'always':
+            description = description.replace(_IN_CONTEXT_BULLET, '')
         if scope == 'conversation':
             description += _CONVERSATION_SCOPE_NOTE
         self.add_function(
@@ -549,6 +564,29 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             results.append(f'[{label}]\n{excerpt}' if label else excerpt)
         return f"Found {len(results)} match(es) for '{echoed}':\n\n" + '\n\n---\n\n'.join(results)
 
+    def _describe_searched_scope(self, total_messages: int, scanned_messages: int) -> str:
+        """Describe the scored corpus, warning once per toolset when the scan limit cut it."""
+        if scanned_messages >= total_messages:
+            return f'{total_messages} persisted messages'
+        # Say the corpus was cut, so the model never reads "no matches" as "never said".
+        searched = (
+            f'the newest {scanned_messages} of {total_messages} persisted messages; older messages were not searched'
+        )
+        # The model sees the cut in the tool result; the developer who set up a long session does not,
+        # so surface it once rather than on every truncated search. A `ConversationSearch` builds a
+        # toolset per search, so it hands this flag in and reads it back.
+        if not self._scan_limit_warned:
+            self._scan_limit_warned = True
+            warnings.warn(
+                f'`ConversationSearch` scored the newest {scanned_messages} of '
+                f'{total_messages} in-scope messages because max_scanned_messages='
+                f'{self._max_scanned_messages}; older messages were not searched. Raise '
+                'max_scanned_messages or pass a SqliteIndexedHistorySource to search the whole history.',
+                UserWarning,
+                stacklevel=2,
+            )
+        return searched
+
     def _render_matches(self, query: str, sections: list[_RunSection], total_messages: int) -> str:
         # Rank on the untruncated rendering so terms past the display cutoff stay
         # findable, then show excerpts clipped around the query terms. Documents are
@@ -562,13 +600,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
 
         ranked = bm25_rank(query, flat_index_lines, self._params)
         echoed = _echo_query(query)
-        searched = f'{total_messages} persisted messages'
-        if len(flat_index_lines) < total_messages:
-            # Say the corpus was cut, so the model never reads "no matches" as "never said".
-            searched = (
-                f'the newest {len(flat_index_lines)} of {total_messages} persisted messages; '
-                'older messages were not searched'
-            )
+        searched = self._describe_searched_scope(total_messages, len(flat_index_lines))
         if not ranked:
             return f"No matches for '{echoed}' in {searched}."
 
@@ -603,21 +635,13 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         if run_id is not None:
             runs = [run for run in runs if run.run_id == run_id]
         loaded: list[tuple[str, list[ModelMessage], int]] = []
-        # A run started with `message_history` persists that history again as the head of its
-        # own record, so without this each inherited message would be indexed once per later
-        # run, crowding `max_matches` with copies. Runs arrive in `started_at` order, so only
-        # the leading messages an earlier run already holds are left out; everything from the
-        # first new message on stays, repeats included. The hash ignores instruction changes, so
-        # an inherited request that core gave a new one in this run counts as new, and is indexed
-        # whole: its other parts repeat once. `seen` keeps each hash's latest copy, so a run that
-        # branches from before a change, followed by one continuing past it, re-indexes from the
-        # changed request onward once more.
-        seen: dict[str, ModelMessage] = {}
+        # Without this, each inherited message would be indexed once per later run, crowding `max_matches` with
+        # copies. An inherited request that core gave a new instruction change in this run counts as new, and is
+        # indexed whole: its other parts repeat once.
+        seen: set[str] = set()
         for run in runs:
             messages = await source.run_history(run_id=run.run_id)
-            hashes = [message_hash(message) for message in messages]
-            inherited = _inherited_prefix(messages, hashes, seen)
-            seen.update(zip(hashes, messages))
+            inherited = inherited_count([[*part_hashes(message), *delta_keys(message)] for message in messages], seen)
             messages = messages[inherited:]
             if not messages:
                 continue

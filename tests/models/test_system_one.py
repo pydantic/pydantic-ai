@@ -53,6 +53,8 @@ Frustration = Annotated[
     WithJsonSchema(
         {
             'type': 'integer',
+            'minimum': 0,
+            'maximum': 2,
             'anyOf': [
                 {'const': 0, 'description': 'Calm'},
                 {'const': 1, 'description': 'Frustrated'},
@@ -544,6 +546,21 @@ async def test_connection_error(allow_model_requests: None):
     assert exc_info.value.phase == 'connect'
 
 
+async def test_connection_error_redacts_echoed_header_value(allow_model_requests: None):
+    """The HTTP client echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+    Not a VCR test: a cassette can't replay a raised exception, so a mock transport raises it.
+    """
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    agent = Agent(mock_model(handler), output_type=Ticket)
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await agent.run('Charged twice.')
+    assert exc_info.value.message == "LocalProtocolError: Illegal header value '[redacted]'"
+
+
 async def test_timeout_error(allow_model_requests: None):
     def handler(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ReadTimeout('slow')
@@ -857,7 +874,12 @@ async def test_provider_recreates_its_client():
 Level = Annotated[
     Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     WithJsonSchema(
-        {'type': 'integer', 'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)]}
+        {
+            'type': 'integer',
+            'minimum': 0,
+            'maximum': 10,
+            'anyOf': [{'const': level, 'description': f'Level {level}'} for level in range(11)],
+        }
     ),
 ]
 
@@ -870,24 +892,22 @@ class Review(BaseModel):
 
 def eleven_levels(request: httpx2.Request) -> httpx2.Response:
     probabilities = {str(level): 0.8 if level == 3 else 0.1 if level in (2, 4) else 0.0 for level in range(11)}
-    if json.loads(request.content)['questions']['score']['type'] == 'score':
-        return answers(score={'type': 'score', 'score': 3.0, 'confidence': 0.5, 'probabilities': probabilities})
-    return answers(score={'type': 'choice', 'choice': '3', 'confidence': 0.5, 'probabilities': probabilities})
+    assert json.loads(request.content)['questions']['score']['type'] == 'score'
+    return answers(score={'type': 'score', 'score': 3.0, 'confidence': 0.5, 'probabilities': probabilities})
 
 
-@pytest.mark.parametrize(
-    ('profile', 'question_type'), [(None, 'score'), (DecisionModelProfile(decision_max_score_levels=10), 'choice')]
-)
-async def test_score_limit_from_profile(
-    profile: DecisionModelProfile | None, question_type: str, allow_model_requests: None
-):
-    """Eleven levels are a rubric where the profile sets no limit, and a pick-one where it allows ten."""
+async def test_score_limit_from_profile(allow_model_requests: None):
+    """Eleven levels are a rubric where the profile sets no limit, and refused where it allows ten."""
     captured = Captured(eleven_levels)
-    result = await Agent(mock_model(captured, profile=profile), output_type=Review).run('Great product.')
+    result = await Agent(mock_model(captured), output_type=Review).run('Great product.')
     assert result.output == Review(score=3)
     questions = captured.body['questions']
     assert isinstance(questions, dict)
-    assert questions['score']['type'] == question_type
+    assert questions['score']['type'] == 'score'
+
+    limited = mock_model(Captured(eleven_levels), profile=DecisionModelProfile(decision_max_score_levels=10))
+    with pytest.raises(UserError, match='this model scores at most 10'):
+        await Agent(limited, output_type=Review).run('Great product.')
 
 
 async def test_profile_sets_limits(allow_model_requests: None):

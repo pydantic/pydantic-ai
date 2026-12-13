@@ -841,7 +841,8 @@ def _events(app: FastAPI, service: WebService) -> None:
                                 await socket.send_text(legacy_tags(text) if legacy else text)
                             # The browser fell too far behind; it reconnects and starts from a fresh snapshot.
                             await socket.close(code=1013)
-                        except (WebSocketDisconnect, RuntimeError):  # pragma: no cover -- races the receive loop.
+                        # Races the receive loop.
+                        except (WebSocketDisconnect, RuntimeError):  # pragma: lax no cover
                             # The browser left mid-send.
                             pass
                         connection.cancel_scope.cancel()
