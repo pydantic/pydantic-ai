@@ -1964,6 +1964,10 @@ service, a command that opens a terminal menu or prompt, such as `/model add`, f
 notice instead of closing as cancelled; `/login openai-codex` and a plugin's `read_line` ask in the
 page instead.
 
+In a restored transcript, a captured `!command` shows its saved output without running again.
+Pax saves the command as user text and the output as a separate, untrusted `ShellOutputPart`.
+See [reading the conversation](docs/writing-plugins.md#reach-the-conversation-and-the-status-row-hostconversation-hoststatus).
+
 The sidebar's **Workers** tree, under the current session, is what `/tasks` shows, from
 `host.tasks` and `on_task_progress`: each delegated task under the one that started it, with its
 agent, model, elapsed time, and last action, and a link from the tool call that started it.
