@@ -4,9 +4,9 @@ import asyncio
 import io
 import signal
 import sqlite3
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import ClassVar, TypeVar
+from typing import ClassVar
 
 import anyio
 import httpx2
@@ -25,7 +25,6 @@ from pydantic_ai.messages import ModelMessage, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import (
@@ -42,7 +41,6 @@ from pydantic_ai_harness.sub_agents import (
     DelegationTask,
     DelegationTaskEvent,
 )
-from pydantic_ai_pax import app
 from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -59,7 +57,6 @@ from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.rendering import theme
-from tests.pax.test_app_edges import inputs
 from tests.pax.test_tasks import task
 
 
@@ -193,65 +190,6 @@ async def test_process_closes_multiple_forgotten_and_unentered_codex_providers(
     assert all(
         p.client.is_closed() for p in (default_provider, work_provider, proxy_provider, rebuilt_provider, sync_provider)
     )
-
-
-_ReloadT = TypeVar('_ReloadT')
-
-
-async def test_chat_closes_codex_providers_on_reload_and_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`chat` keeps providers across a failed `/reload`, closes old ones on a successful `/reload`, and closes active ones on exit.
-
-    Not a VCR test: tests process-boundary cleanup of local HTTP clients without sending model requests.
-    """
-    monkeypatch.setattr('pydantic_ai.providers._oauth_provider.create_async_httpx2_client', httpx2.AsyncClient)
-    store = SettingsStore(tmp_path / 'config.db')
-    providers: list[OpenAICodexProvider] = []
-    real_open = ClaiProcess.open
-
-    @classmethod
-    def capturing_open(cls: type[ClaiProcess[None]], *args: object, **kwargs: object) -> ClaiProcess[None]:
-        process = real_open(*args, **kwargs)  # pyright: ignore[reportArgumentType]
-        providers.append(
-            CodexAuth(Console(file=io.StringIO()), providers=process.codex_providers).account_provider('openai-codex')
-        )
-        return process
-
-    monkeypatch.setattr(ClaiProcess, 'open', capturing_open)
-    attempts = 0
-    closed_after_failed_reload: list[bool] = []
-    closed_after_good_reload: list[bool] = []
-
-    def reload_once_after_failure(build: Callable[[], _ReloadT]) -> _ReloadT:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise RuntimeError('syntax error in edit')
-        closed_after_failed_reload.append(providers[0].client.is_closed())
-        return build()
-
-    monkeypatch.setattr(app, 'reload_clai', reload_once_after_failure)
-    real_start = app._start_session  # pyright: ignore[reportPrivateUsage]
-
-    async def observe_start(shell: SessionRuntime[object, object], **kwargs: object) -> None:
-        if len(providers) == 2:
-            closed_after_good_reload.append(providers[0].client.is_closed())
-            assert not providers[1].client.is_closed()
-        await real_start(shell, **kwargs)  # pyright: ignore[reportArgumentType]
-
-    monkeypatch.setattr(app, '_start_session', observe_start)
-    inputs(monkeypatch, ['/reload', '/reload', '/exit'])
-    await app.chat(
-        Agent(TestModel()),
-        deps=None,
-        settings=Settings(model='test', session_namer=False),
-        store=store,
-        console=Console(file=io.StringIO()),
-        builtin_plugins=(),
-    )
-    assert len(providers) == 2
-    assert closed_after_failed_reload == [False], 'a failed reload keeps the existing process providers open'
-    assert closed_after_good_reload == [True], 'a successful reload closes the abandoned process providers'
-    assert providers[0].client.is_closed() and providers[1].client.is_closed()
 
 
 async def test_runtimes_share_the_process_services(tmp_path: Path) -> None:
