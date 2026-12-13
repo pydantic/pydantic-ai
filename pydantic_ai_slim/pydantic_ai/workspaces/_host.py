@@ -152,22 +152,31 @@ def _realpath(path: str) -> str:
 
 
 def _share_target(path: str) -> str | None:
-    """Where the Windows `path` leads when a symlink on the way points at a network share, else `None`."""
+    """Where the Windows `path` leads when a symlink on the way from a local drive points at a network share.
+
+    `None` when none does, or when `path` is on a share already, which resolving it connects to anyway.
+    """
     drive, rest = ntpath.splitdrive(ntpath.normpath(path))
-    location, parts, links = drive + '\\', rest.split('\\')[1:], 0
+    if not _LOCAL_DRIVE.fullmatch(drive):
+        return None
+    # Components still to walk, last first, so each step pops in constant time.
+    location, parts, links = drive + '\\', rest.split('\\')[:0:-1], 0
     while parts:
-        location = ntpath.join(location, parts.pop(0))
+        location = ntpath.join(location, parts.pop())
         try:
             target = os.readlink(location)
+        except FileNotFoundError:
+            return None  # Nothing under a missing component is a link.
         except OSError:
             continue
         links += 1
         if links > _MAX_SYMLINKS:
             raise OSError(errno.ELOOP, 'too many symbolic links', path)
         if not _LOCAL_DRIVE.fullmatch(ntpath.splitdrive(target)[0]):
-            return ntpath.normpath(ntpath.join(target, *parts))
+            return ntpath.normpath(ntpath.join(target, *reversed(parts)))
         drive, rest = ntpath.splitdrive(ntpath.normpath(ntpath.join(ntpath.dirname(location), target)))
-        location, parts = drive + '\\', rest.split('\\')[1:] + parts
+        location = drive + '\\'
+        parts += rest.split('\\')[:0:-1]
     return None
 
 

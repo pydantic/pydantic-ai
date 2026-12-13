@@ -282,6 +282,8 @@ def test_realpath_does_not_follow_a_link_to_a_network_share(monkeypatch: pytest.
     }
 
     def readlink(path: str) -> str:
+        if path.startswith(r'C:\gone'):
+            raise FileNotFoundError(path)
         if path not in links:
             raise OSError(path)
         return links[path]
@@ -295,5 +297,6 @@ def test_realpath_does_not_follow_a_link_to_a_network_share(monkeypatch: pytest.
     with pytest.raises(OSError, match='too many symbolic links'):
         _realpath(r'C:\loop\z')
     assert resolved == []
-    _realpath(r'C:\repo\lib\file')
-    assert resolved == [r'C:\repo\lib\file']
+    for unresolved in (r'C:\repo\lib\file', r'C:\gone\vendor', r'\\host\s\link'):
+        _realpath(unresolved)
+    assert resolved == [r'C:\repo\lib\file', r'C:\gone\vendor', r'\\host\s\link']
