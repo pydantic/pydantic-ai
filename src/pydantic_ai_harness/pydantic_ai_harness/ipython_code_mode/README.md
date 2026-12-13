@@ -129,7 +129,7 @@ The last expression of the code is returned without a `print()`, following Code 
 | Displayed images | A list: the printed text if any, the images, then the result if any |
 | Printed output and an image result | A list: the printed text, then the image |
 
-Printed output combines `stdout`, `stderr`, and the text of non-image displays, in order. It is capped at 10 MiB per call; the rest is dropped and the output says how much.
+Printed output combines `stdout`, `stderr`, and the text of non-image displays, in order. Together with the last expression, any traceback, and up to 16 images, a call's output is capped at 10 MiB; the rest is dropped with a truncation notice.
 
 ## Errors, timeouts, and restarts
 

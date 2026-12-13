@@ -52,7 +52,10 @@ _RESULT_MIME = 'application/vnd.pydantic-ai.result+json'
 _IMAGE_MIMES = ('image/png', 'image/jpeg', 'image/gif', 'image/webp')
 
 MAX_OUTPUT_CHARS = 10 * 1024 * 1024
-"""Printed and displayed text kept per cell; the rest is dropped and counted."""
+"""Characters and image bytes kept per cell across output, result, images, and traceback; the rest is dropped."""
+
+MAX_IMAGE_COUNT = 16
+"""Maximum images kept per cell across displays and the last expression; the rest are dropped."""
 
 _LIVENESS_POLL_SECONDS = 1.0
 """How often a running cell checks that the kernel process is still alive."""
@@ -126,17 +129,17 @@ CellOutcome = Literal['ok', 'error', 'interrupted', 'restarted', 'died']
 
 @dataclass
 class CellResult:
-    """What one cell produced."""
+    """What one cell produced, capped together at `MAX_OUTPUT_CHARS` and `MAX_IMAGE_COUNT`."""
 
     outcome: CellOutcome = 'ok'
     output: str = ''
-    """Printed text and the text of non-image displays, in order, capped at `MAX_OUTPUT_CHARS`."""
+    """Printed text, the text of non-image displays, and any truncation notices, in order."""
     result: Any = None
-    """The last expression: its JSON value, an image, or its `repr` when it has no JSON form."""
+    """The last expression: its JSON value, an image, or its `repr` (or truncated text) within the cell cap."""
     images: list[BinaryImage] = field(default_factory=list[BinaryImage])
-    """Images the cell displayed, such as `matplotlib` figures, in order."""
+    """Images the cell displayed, such as `matplotlib` figures, in order, within `MAX_IMAGE_COUNT` and the cell cap."""
     error: str | None = None
-    """The traceback, without terminal colors, when the cell raised."""
+    """The traceback, without terminal colors, when the cell raised, truncated to the remaining cell cap."""
 
 
 @dataclass
@@ -147,23 +150,26 @@ class _Collector:
     chunks: list[str] = field(default_factory=list[str])
     size: int = 0
     dropped: int = 0
+    kept_images: int = 0
+    dropped_images: int = 0
     idle: bool = False
 
     def add(self, msg_type: str, content: Mapping[str, Any]) -> None:
         if msg_type == 'stream':
             self._write(content['text'])
         elif msg_type == 'execute_result':
-            self.cell.result = _decode_result(content['data'])
+            self._add_result(content['data'])
         elif msg_type == 'display_data':
             data: Mapping[str, Any] = content['data']
             image = _decode_image(data)
             if image is not None:
-                self.cell.images.append(image)
+                if self._keep_image(image):
+                    self.cell.images.append(image)
             elif 'text/plain' in data:
                 self._write(f'{data["text/plain"]}\n')
         elif msg_type == 'error':
             traceback: Sequence[str] = content['traceback']
-            self.cell.error = _ANSI_ESCAPE.sub('', '\n'.join(traceback))
+            self.cell.error = self._truncate(_ANSI_ESCAPE.sub('', '\n'.join(traceback)))
             self.cell.outcome = 'error'
         elif msg_type == 'status' and content['execution_state'] == 'idle':
             self.idle = True
@@ -174,6 +180,32 @@ class _Collector:
         if message['parent_header'].get('msg_id') == msg_id:  # pragma: no branch
             self.add(message['msg_type'], message['content'])
 
+    def _add_result(self, data: Mapping[str, Any]) -> None:
+        image = _decode_image(data)
+        if image is not None:
+            if self._keep_image(image):
+                self.cell.result = image
+            return
+        encoded = data.get(_RESULT_MIME)
+        value = json.loads(encoded) if isinstance(encoded, str) else data.get('text/plain')
+        if isinstance(value, str):
+            self.cell.result = self._truncate(value)
+            return
+        serialized = json.dumps(value)
+        if self.size + len(serialized) <= MAX_OUTPUT_CHARS:
+            self.size += len(serialized)
+            self.cell.result = value
+        else:
+            self.cell.result = self._truncate(serialized)
+
+    def _keep_image(self, image: BinaryImage) -> bool:
+        if self.kept_images < MAX_IMAGE_COUNT and self.size + len(image.data) <= MAX_OUTPUT_CHARS:
+            self.kept_images += 1
+            self.size += len(image.data)
+            return True
+        self.dropped_images += 1
+        return False
+
     def _write(self, text: str) -> None:
         kept = text[: max(MAX_OUTPUT_CHARS - self.size, 0)]
         if kept:
@@ -181,12 +213,29 @@ class _Collector:
             self.size += len(kept)
         self.dropped += len(text) - len(kept)
 
+    def _truncate(self, text: str) -> str:
+        kept = text[: max(MAX_OUTPUT_CHARS - self.size, 0)]
+        self.size += len(kept)
+        dropped = len(text) - len(kept)
+        return self._with_notice(kept, self._char_notice(dropped)) if dropped else kept
+
     def finish(self) -> CellResult:
         output = ''.join(self.chunks)
         if self.dropped:
-            output += f'\n[output truncated: {self.dropped} more characters were dropped]'
+            output = self._with_notice(output, self._char_notice(self.dropped))
+        if self.dropped_images:
+            noun = 'image was' if self.dropped_images == 1 else 'images were'
+            output = self._with_notice(output, f'[output truncated: {self.dropped_images} more {noun} dropped]')
         self.cell.output = output
         return self.cell
+
+    @staticmethod
+    def _char_notice(dropped: int) -> str:
+        return f'[output truncated: {dropped} more characters were dropped]'
+
+    @staticmethod
+    def _with_notice(text: str, notice: str) -> str:
+        return f'{text}\n{notice}' if text else notice
 
 
 @dataclass
@@ -234,16 +283,6 @@ def _decode_image(data: Mapping[str, Any]) -> BinaryImage | None:
                 # Code can display any string under an image mimetype; the text form is used instead.
                 return None
     return None
-
-
-def _decode_result(data: Mapping[str, Any]) -> Any:
-    image = _decode_image(data)
-    if image is not None:
-        return image
-    encoded = data.get(_RESULT_MIME)
-    if isinstance(encoded, str):
-        return json.loads(encoded)
-    return data.get('text/plain')
 
 
 def _kernel_manager(kernel_name: str, context: zmq.asyncio.Context) -> _KernelManager:
