@@ -1237,7 +1237,10 @@ Review src/app.py "quoted" carefully.\
         [prompt] = [part.content for part in request.parts if isinstance(part, UserPromptPart)]
         assert isinstance(prompt, str) and prompt.endswith('Review app.py.')
 
-    async def test_a_cancelled_skill_command_turn_sends_nothing_later(self, project: Path) -> None:
+    @pytest.mark.parametrize('dropped', ['cancelled', 'never-started'])
+    async def test_a_skill_command_turn_that_does_not_run_sends_nothing_later(
+        self, project: Path, dropped: str
+    ) -> None:
         write_skill(project / '.agents' / 'skills', 'review')
         loaded, _ = await load_coder(submitted=[])
         await commands_of(loaded).execute_async('/review')
@@ -1248,12 +1251,23 @@ Review src/app.py "quoted" carefully.\
             plugins=[*loaded.capabilities],
         )
 
-        start = TurnStart(text='/review')
-        await loaded.dispatch(start)
-        start.cancel()
-        await loaded.dispatch(TurnEnd(text='/review', outcome='cancelled'))
+        if dropped == 'cancelled':
+            start = TurnStart(text='/review')
+            await loaded.dispatch(start)
+            start.cancel()
+            await loaded.dispatch(TurnEnd(text='/review', outcome='cancelled'))
+        # Otherwise the shell dropped the command's prompt before its turn, such as with no model chosen yet.
 
-        assert skill_command_parts(await turn(loaded, session, 'hello')) == []
+        messages = await turn(loaded, session, 'hello')
+        assert skill_command_parts(messages) == []
+        prompt = [
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        assert prompt == ['hello']
 
     @pytest.mark.parametrize('change', ['unlinked', 'not-invocable'])
     async def test_a_skill_gone_before_its_commands_turn_sends_the_line_alone(self, project: Path, change: str) -> None:
