@@ -1141,6 +1141,7 @@ async def test_closing_names_the_queued_input_and_turn_end_names_unread_steering
         assert shell.steer('also the parser')
         shell.send_input('then the\x1bc lexer\nand tests')
         tasks.cancel_scope.cancel()
+    assert shell.session.unread_steering == ['also the parser']
     assert 'Steering the model never read was dropped: also the parser' in transcript.getvalue()
     await shell.close('exit')
     dropped = transcript.getvalue().partition('Input that never ran is dropped:\n')[2]
