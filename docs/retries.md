@@ -70,7 +70,7 @@ from pydantic_ai.settings import ModelSettings
 
 
 class WireRequestBudgetExceeded(RuntimeError):
-    """Raised before a wire request that would exceed the run budget is sent."""
+    """Raised before a model request/stream segment that would exceed the run budget is sent."""
 
 
 @dataclass
@@ -126,7 +126,7 @@ agent = Agent(
 ```
 
 1. Returns a fresh copy with `used=0` so each run gets its own budget.
-2. Disables SDK retries (`M = 1`), and pair with a non-retrying transport (`K = 1`) for a hard wire-request ceiling.
+2. Disables SDK retries (`M = 1`); pair with a non-retrying transport (`K = 1`) so SDK and transport retries don't add requests beyond the counted segments.
 
 These limitations apply when interpreting the budget as a ceiling on all network traffic:
 
