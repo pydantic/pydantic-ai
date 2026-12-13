@@ -36,7 +36,6 @@ import base64
 import json
 import logging
 import shlex
-import threading
 import uuid
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -109,8 +108,6 @@ _WRITE_CHUNK_BYTES = 4 * 1024 * 1024
 _CLEAN_UP_GRACE = 10
 _RETRYING_CONFIG = Config(retries={'mode': 'standard', 'total_max_attempts': 3}, read_timeout=60, connect_timeout=10)
 _SINGLE_ATTEMPT_CONFIG = Config(retries={'total_max_attempts': 1}, read_timeout=60, connect_timeout=10)
-# A boto3 session, the default one included, is not safe to build clients from in parallel threads.
-_CLIENT_LOCK = threading.Lock()
 # `_PROGRAM` operations that change state in a way a second attempt would see; see the module docstring.
 _SINGLE_ATTEMPT_OPERATIONS = frozenset({'write', 'remove', 'finished'})
 _FINISHED = frozenset({'completed', 'failed', 'canceled'})
@@ -317,10 +314,9 @@ def new_client(session: boto3.Session | None, region_name: str | None, *, retry:
     Building one reads files: do it off the event loop.
     """
     config = _RETRYING_CONFIG if retry else _SINGLE_ATTEMPT_CONFIG
-    with _CLIENT_LOCK:
-        # boto3-stubs types `client` as one overload per AWS service, and those whose stubs are not
-        # installed return an unknown type, which leaves the overloaded member partly unknown.
-        return (session or boto3).client('bedrock-agentcore', region_name=region_name, config=config)  # pyright: ignore[reportUnknownMemberType]
+    # boto3-stubs types `client` as one overload per AWS service, and those whose stubs are not
+    # installed return an unknown type, which leaves the overloaded member partly unknown.
+    return (session or boto3).client('bedrock-agentcore', region_name=region_name, config=config)  # pyright: ignore[reportUnknownMemberType]
 
 
 async def _complete(call: Callable[[], Awaitable[None]]) -> None:

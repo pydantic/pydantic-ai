@@ -189,7 +189,7 @@ agent = Agent('{{ anthropic:large }}', capabilities=[sandbox, Coder(), hooks])
 
 ## Use different credentials for each user
 
-`BedrockAgentCoreSandbox(session=boto3.Session(profile_name='tenant-a'))` uses one `boto3.Session` for the capability, instead of boto3's default credential chain, which the whole process shares. When each user brings their own AWS role, supply the workspace from a capability of your own that builds the session from the run's `deps`:
+`BedrockAgentCoreSandbox(session=boto3.Session(profile_name='tenant-a'))` uses one `boto3.Session` for the capability, instead of boto3's default credential chain, which the whole process shares. When each user brings their own AWS role, supply the workspace from a capability of your own that builds the session from the temporary credentials in the run's `deps`. `get_workspace` must not do I/O, so pass credentials rather than a `profile_name`, which boto3 looks up in `~/.aws` as it builds the session:
 
 ```python {names="defined"}
 from dataclasses import dataclass
@@ -204,7 +204,9 @@ from pydantic_ai_harness.coder import Coder
 
 @dataclass
 class User:
-    aws_profile: str
+    aws_access_key_id: str
+    aws_secret_access_key: str
+    aws_session_token: str
 
 
 @dataclass
@@ -212,7 +214,12 @@ class UsersAgentCore(AbstractCapability[User]):
     def get_workspace(self, ctx: RunContext[User], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         if ref is not None and ref.provider != 'bedrock-agentcore':
             return None
-        session = boto3.Session(profile_name=ctx.deps.aws_profile, region_name='us-east-1')
+        session = boto3.Session(
+            aws_access_key_id=ctx.deps.aws_access_key_id,
+            aws_secret_access_key=ctx.deps.aws_secret_access_key,
+            aws_session_token=ctx.deps.aws_session_token,
+            region_name='us-east-1',
+        )
         return BedrockAgentCoreSandboxBackend(session=session, ref=ref)
 
 
@@ -220,7 +227,7 @@ agent = Agent('{{ anthropic:large }}', deps_type=User, capabilities=[UsersAgentC
 ```
 
 - Stop a user's session with that user's credentials: `await BedrockAgentCoreSandbox(session=session).destroy(ref)`.
-- Under [Temporal](../durable_execution/temporal.md), `deps` are stored in the workflow's history. Put a user ID there, and build the session in `get_workspace` on the worker.
+- Under [Temporal](../durable_execution/temporal.md), `deps` are stored in the workflow's history. Put a user ID there instead, and look the credentials up on the worker.
 
 ## Configuration
 
