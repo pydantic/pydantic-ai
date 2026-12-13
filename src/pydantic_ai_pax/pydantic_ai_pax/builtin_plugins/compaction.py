@@ -18,11 +18,12 @@ import re
 import shutil
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 import anyio.to_thread
 from pydantic import (
@@ -40,6 +41,8 @@ from pydantic_ai.capabilities import (
     AgentCapability,
     CapabilityFunc,
     CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
     CompactionThreshold,
     Hooks,
     NativeCompaction,
@@ -430,7 +433,7 @@ def build_chain(
             )
             chain = [relevance, *chain]
     if _native(config) and not explicit:
-        chain = [NativeCompaction(), *chain]
+        chain = [_NativeFirst(), *chain]
     background = config.background_compaction and summarizer is not None
     return FallbackCompaction(
         fallback_chain=chain,
@@ -441,6 +444,35 @@ def build_chain(
         fallback_on=fallback_on,
         background_start=config.background_start if background else None,
     )
+
+
+_NATIVE_ONLY = ContextVar('_NATIVE_ONLY', default=False)
+"""Set while `/compact` asks the conversation's agent for the provider's compaction alone."""
+
+
+class _NotNative(Exception):
+    """`/compact`'s provider compaction declined, failed or saved nothing: its explicit chain compacts instead."""
+
+
+class _NativeFirst(NativeCompaction):
+    """`NativeCompaction` leading the automatic chain, which ends the compaction instead under `_NATIVE_ONLY`.
+
+    The conversation's agent holds the automatic chain, so `/compact` would otherwise fall through to it rather than
+    to its own explicit chain.
+    """
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        if not _NATIVE_ONLY.get():
+            return await super().compact_history(ctx, request)
+        try:
+            result = await super().compact_history(ctx, request)
+        except (ModelAPIError, UnexpectedModelBehavior) as error:
+            raise _NotNative from error
+        if result is None or sum(estimate_message_tokens(result.messages)) >= sum(
+            estimate_message_tokens(request.messages)
+        ):
+            raise _NotNative
+        return result
 
 
 def _native(config: CompactionSettings) -> bool:
@@ -739,11 +771,15 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         if not (_native(self.settings) and _compacts_natively(model)):
             return None
         conversation = self.host.conversation
+        token = _NATIVE_ONLY.set(True)
         try:
-            result = await conversation.compact_history(capabilities=[NativeCompaction()])
-        except ModelAPIError:  # The chain compacts instead, as after a failed summary.
+            # An agent without this plugin's chain, such as a `Transcript`'s, gets it from `capabilities`.
+            await conversation.compact_history(capabilities=[_NativeFirst()])
+        except _NotNative:
             return None
-        return _compacted(before, conversation.messages) if result.compactions else None
+        finally:
+            _NATIVE_ONLY.reset(token)
+        return _compacted(before, conversation.messages)
 
     async def _compact(self, args: list[str]) -> str:
         conversation = self.host.conversation

@@ -824,13 +824,14 @@ async def test_compact_raises_when_the_summary_fails() -> None:
 class NativeModel(FunctionModel):
     """Streams `done`, writes summaries as `the gist`, and compacts on demand while its profile says so."""
 
-    def __init__(self, *, native: bool = True, fail: bool = False) -> None:
+    def __init__(self, *, native: bool = True, fail: bool = False, grows: bool = False) -> None:
         super().__init__(
             self._summarize,
             stream_function=self._reply,
             profile=ModelProfile(supports_compaction_on_demand=native, compaction_instructions='replaces_prompt'),
         )
         self.fail = fail
+        self.grows = grows
         self.summaries = 0
 
     def _summarize(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -845,7 +846,17 @@ class NativeModel(FunctionModel):
     ) -> ModelResponse:
         if self.fail:
             raise ModelHTTPError(status_code=503, model_name='native', body=None)
-        return ModelResponse(parts=[CompactionPart(content='native', provider_name='test')])
+        return ModelResponse(
+            parts=[CompactionPart(content='native' * (1000 if self.grows else 1), provider_name='test')]
+        )
+
+
+def strategy_kinds(chain: FallbackCompaction[None]) -> list[type[object]]:
+    """The chain's strategies' types, any `NativeCompaction` as that."""
+    return [
+        NativeCompaction if isinstance(strategy, NativeCompaction) else type(strategy)
+        for strategy in chain.fallback_chain
+    ]
 
 
 def compaction_contents(messages: Sequence[ModelMessage]) -> list[str | None]:
@@ -890,6 +901,7 @@ async def test_automatic_compaction_is_native_first(
         pytest.param(NativeModel(), '/compact', {'native': False}, ['the gist'], id='native-off'),
         pytest.param(NativeModel(), '/compact', {'strategy': 'truncation'}, [], id='truncation'),
         pytest.param(NativeModel(fail=True), '/compact', {}, ['the gist'], id='native-fails'),
+        pytest.param(NativeModel(grows=True), '/compact', {}, ['the gist'], id='native-not-smaller'),
     ],
 )
 async def test_compact_is_native_first(
@@ -914,6 +926,26 @@ async def test_compact_leaves_a_model_not_known_to_compact_to_the_chain(model: M
     assert contents and 'native' not in contents
 
 
+@pytest.mark.parametrize(
+    ('model', 'contents'),
+    [
+        pytest.param(NativeModel(), ['native'], id='native'),
+        pytest.param(NativeModel(fail=True), ['the gist'], id='native-fails'),
+    ],
+)
+async def test_compact_on_a_session_falls_to_its_explicit_chain(model: NativeModel, contents: list[str]) -> None:
+    """The session's agent holds the automatic chain, which would keep 50,000 tokens rather than `/compact`'s half."""
+    session = Session(Agent(model), deps=None)
+    plugin = make_plugin(session)
+    session.plugins = plugin.capabilities
+    session.replace_messages(tool_rounds(150, 2160))
+    notice = await plugin.commands.execute_async('/compact')
+    # The automatic chain would keep 188 messages: the last 50,000 of the 81,601 tokens, not half.
+    assert notice.startswith('Compacted 302 messages down to ') and len(session.messages) <= 154
+    assert compaction_contents(session.messages) == contents
+    assert model.summaries == int(contents == ['the gist'])
+
+
 async def test_compact_falls_to_the_chain_when_native_compaction_has_nothing_to_compact() -> None:
     transcript = Transcript(messages=[ModelRequest.user_text_prompt('hi')], model=NativeModel())
     notice = await make_plugin(transcript).commands.execute_async('/compact')
@@ -935,7 +967,7 @@ def test_native_compaction_leads_only_the_automatic_summarizing_chain(
 ) -> None:
     """`/compact` asks the conversation for it instead, so the request reads the conversation's prompt cache."""
     built = build_chain(CompactionSettings.model_validate(settings), explicit=explicit)
-    assert [type(strategy) for strategy in built.fallback_chain] == chain
+    assert strategy_kinds(built) == chain
 
 
 def protected_tails(chain: FallbackCompaction[None]) -> list[int | None]:
@@ -2093,7 +2125,7 @@ async def test_the_chain_without_a_decision_model_is_unchanged(
     plugin_host = decision_host('compaction', decision_model=decision_model, judge=NAME, console=console)
     compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
     assert isinstance(compaction, CompactionPlugin)
-    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [
+    assert strategy_kinds(compaction.chain) == [
         NativeCompaction,
         SummarizingCompaction,
         SlidingWindowCompaction,
@@ -2117,7 +2149,7 @@ async def test_a_decision_model_puts_relevance_compaction_first(strategy: str, c
     )
     compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
     assert isinstance(compaction, CompactionPlugin)
-    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == chain
+    assert strategy_kinds(compaction.chain) == chain
     relevance = compaction.chain.fallback_chain[chain.index(RelevanceCompaction)]
     assert isinstance(relevance, RelevanceCompaction)
     assert relevance.model is judge and relevance.keep_tokens == 9000
