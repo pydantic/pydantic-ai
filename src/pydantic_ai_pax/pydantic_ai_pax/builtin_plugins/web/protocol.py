@@ -54,6 +54,7 @@ from pydantic_ai_harness.permissions import PermissionAction
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
 from pydantic_ai_harness.shell._jobs import metadata_exit_code
 from pydantic_ai_harness.sub_agents import DelegationOutcome
+from pydantic_ai_pax.cli.shell_passthrough import ShellOutputPart
 from pydantic_ai_pax.config import PermissionMode
 from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, PanelIcon, PluginOrigin, PluginStatus, QueuedInput
 from pydantic_ai_pax.runtime.eager_timing import NESTED_CALL
@@ -1260,6 +1261,10 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                     user_item(part, id=f'h{len(history.entries)}', image_ids=history.image_ids, run_id=run_id)
                 )
                 run_id = None
+            case ShellOutputPart():
+                history.entries.append(
+                    Item(id=f'h{len(history.entries)}', kind='tool', name='shell', text=part.content)
+                )
             case ToolReturnPart():
                 _join_tool_result(history, part)
             case _:

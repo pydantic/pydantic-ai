@@ -25,12 +25,14 @@ from pydantic_ai.messages import (
     TextPart,
     ThinkingPart,
     ToolCallPart,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import chat
+from pydantic_ai_pax.cli.shell_passthrough import ShellOutputPart
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session import Session
@@ -131,6 +133,22 @@ async def test_prompts_answers_thinking_and_tool_calls_render_like_a_live_turn()
     assert text.index("● grep 'needle' in 'src'") < text.index('● lookup key="value"') < text.index('found it')
     assert 'system' not in text and 'output invalid' not in text
     assert 'pondering' not in await rendered(messages, thinking=False)
+
+
+async def test_saved_shell_output_is_shown_on_resume() -> None:
+    messages = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
+                ShellOutputPart(
+                    content='Exit code 0\n\nstdout:\nchanged\n\nstderr:\n',
+                    source=ToolResultSource(tool_name='user_shell'),
+                ),
+            ]
+        )
+    ]
+    text = await rendered(messages)
+    assert text.index('$ git status') < text.index('Exit code 0') < text.index('changed')
 
 
 def saved_prior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session[None, str]:

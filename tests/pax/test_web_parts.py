@@ -41,6 +41,7 @@ from pydantic_ai.messages import (
     ThinkingPartDelta,
     ToolCallPart,
     ToolCallPartDelta,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -109,6 +110,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 from pydantic_ai_pax.builtin_plugins.web.server import WebServer
 from pydantic_ai_pax.builtin_plugins.web.service import Observer
 from pydantic_ai_pax.cli import cli, web as web_module
+from pydantic_ai_pax.cli.shell_passthrough import ShellOutputPart
 from pydantic_ai_pax.cli.web import run_web
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -333,6 +335,24 @@ def test_history_items() -> None:
     note = MontyCell(code='x = 1', returned='{}').note()
     assert history_items([ModelRequest(parts=[UserPromptPart([note, 'what is x?'])])])[0].text == 'what is x?'
     assert items[3].text.endswith('\n… 5 more characters') and len(items[3].text) < len(long) + 40
+
+
+def test_shell_output_is_a_history_item() -> None:
+    content = 'Exit code 0\n\nstdout:\nchanged\n\nstderr:\n'
+    items = history_items(
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
+                    ShellOutputPart(content=content, source=ToolResultSource(tool_name='user_shell')),
+                ]
+            )
+        ]
+    )
+    assert [(item.kind, item.name, item.text) for item in items] == [
+        ('user', '', 'The user ran a local shell command (not an agent tool call):\n$ git status'),
+        ('tool', 'shell', content),
+    ]
 
 
 def test_a_reloaded_edit_without_a_diff() -> None:

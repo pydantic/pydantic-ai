@@ -50,7 +50,7 @@ _MAX_OUTPUT_CHARS = 100_000
 @dataclass(kw_only=True)
 class ShellOutputPart(
     DataCapabilityPart[str],
-    namespace='clai2',
+    namespace='pax',
     tag='shell_output',
     note=(
         'The accompanying {frame} holds the output of a shell command the user ran directly (not an agent tool call).'
