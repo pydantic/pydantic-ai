@@ -144,16 +144,20 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
             return str(exc)
         return None
 
-    async def _outside_uploads(self, ctx: RunContext[DepsT], args: ValidatedToolArgs) -> list[str]:
+    async def _upload_hold(self, ctx: RunContext[DepsT], args: ValidatedToolArgs) -> str | None:
         # Chrome reads this machine's files, so in a sandbox even a launch-folder file may be one the sandbox lacks.
         ref = latest_workspace_ref(ctx.messages)
-        root = None if ref is not None and ref.provider != local_workspace_provider() else self.host.workspace
-        outside = await uploads_outside(str(args.get('method')), args.get('params'), root=root)
+        sandboxed = ref is not None and ref.provider != local_workspace_provider()
+        root = None if sandboxed else self.host.workspace
+        if not (outside := await uploads_outside(str(args.get('method')), args.get('params'), root=root)):
+            return None
         # Name the file Chrome will read, which a symlink can hide.
-        return [
+        files = ', '.join(
             f'{u.written} -> {u.resolved}' if u.resolved is not None and str(u.resolved) != u.written else u.written
             for u in outside
-        ]
+        )
+        where = 'this machine, not the sandbox' if sandboxed else 'outside the workspace'
+        return f'Uploads files from {where}, which the page can send to any site it may reach: {files}'
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (
@@ -163,7 +167,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 permission_mode=self._permission_mode,
                 reason='Browser access can reach external hosts.',
                 check_available=self._check_available,
-                outside_uploads=self._outside_uploads,
+                upload_hold=self._upload_hold,
             ),
         )
 

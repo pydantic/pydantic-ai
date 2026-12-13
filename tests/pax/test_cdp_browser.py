@@ -701,7 +701,7 @@ async def test_uploads_are_held_in_a_sandbox_conversation(fake_chrome: FakeChrom
 
     _, [asked] = await _upload(fake_chrome, tmp_path, 'DOM.setFileInputFiles', upload, approve=True, history=history)
     assert asked.reason == (
-        f'Uploads files from outside the workspace, which the page can send to any site it may reach: {cover}'
+        f'Uploads files from this machine, not the sandbox, which the page can send to any site it may reach: {cover}'
     )
 
 
