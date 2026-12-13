@@ -2778,14 +2778,6 @@ def test_settings_store_tightens_existing_permissions_without_losing_data(
         assert path.parent.stat().st_mode & 0o777 == 0o700
         assert path.stat().st_mode & 0o777 == 0o600
 
-    path.parent.chmod(0o755)
-    path.chmod(0o644)
-    explicit_default = SettingsStore(path)
-    assert explicit_default.load().model == 'test'
-    if os.name != 'nt':  # pragma: no branch
-        assert path.parent.stat().st_mode & 0o777 == 0o700
-        assert path.stat().st_mode & 0o777 == 0o600
-
 
 def test_settings_store_preserves_existing_custom_database_permissions(tmp_path: Path) -> None:
     shared = tmp_path / 'shared'

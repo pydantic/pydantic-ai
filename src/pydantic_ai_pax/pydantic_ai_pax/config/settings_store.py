@@ -148,13 +148,12 @@ class SettingsStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         else:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            own = path is None or self.path.parent.resolve() == config_dir().resolve()
-            if own:
+            if path is None:
                 self.path.parent.chmod(0o700)
             try:
                 os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
             except FileExistsError:
-                if own:
+                if path is None:
                     self.path.chmod(0o600)
         with self._connect() as connection:
             version = connection.execute('PRAGMA user_version').fetchone()[0]
