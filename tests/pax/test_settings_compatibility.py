@@ -634,6 +634,18 @@ def test_session_import_is_on_for_databases_from_before_the_setting(tmp_path: Pa
     assert loaded.session_import_external is False and loaded.session_namer is False
 
 
+def test_sessions_accept_messages_is_on_for_databases_from_before_the_setting(tmp_path: Path) -> None:
+    """Older databases have no `sessions.accept_messages` row, so live sessions take messages; a saved `false` holds."""
+    path = tmp_path / 'config.db'
+    store = SettingsStore(path)
+    store.set('sessions.naming', False)
+    assert store.load().session_accept_messages is True
+    store.set('sessions.accept_messages', False)
+    store.set('sessions.import_external', False)
+    loaded = SettingsStore(path).load()
+    assert loaded.session_accept_messages is False and loaded.session_namer is False
+
+
 def test_transcript_display_defaults_to_full_and_persists_compact(tmp_path: Path) -> None:
     """Older databases have no `display.transcript` row and stay `full`; saving `compact` preserves `display.tool_calls`."""
     path = tmp_path / 'config.db'
