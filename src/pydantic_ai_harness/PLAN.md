@@ -1,73 +1,72 @@
-# Replay parallel Code Mode calls in the order Monty saw them
+# Adaptive result delivery and durable parallel execution in Code Mode
 
-Could Code Mode let one coroutine continue while another is still waiting, and
-preserve that behaviour when a pgtask worker restarts?
+Two decisions for maintainers, each suitable for a separate implementation PR:
 
-Consider two coroutines in one `asyncio.gather`. Each fetches a device's status,
-then its interfaces. A takes 10 seconds for status and 1 for interfaces. B takes
-1 second for status and 10 for interfaces. The [current executor](pydantic_ai_harness/_monty_exec.py)
-waits for all pending calls before resuming Monty. With parallel tools, that
-example takes about 20 seconds. B could start its second call at second 1 and
-both could finish at second 11, ignoring overhead.
+1. **When should Code Mode resume a coroutine?** Let users opt into receiving ready results while slower calls are still running. This is useful even without a durable engine.
+2. **What must survive a worker restart?** Under `PGTaskDurability`, preserve which result belongs to each call and which results Monty saw together. This matters even with full batches.
 
-## Two decisions must survive replay
+Keep the current defaults. The first change can ship for ordinary runs independently. Enable adaptive delivery under pgtask only once replay can reproduce those decisions.
 
-1. **Which result belongs to each call?** The [pgtask adapter](pydantic_ai_harness/pgtask/_context.py)
-   numbers steps of the same name as they start. An async hook can change that
-   order. Give each nested call a durable identity at dispatch, before any await.
-   Scope it to the enclosing invocation and the nested call's position, including
-   repeated calls with identical arguments. Check the tool and arguments on
-   replay and fail on a mismatch.
-2. **Which results did Monty see together, and in what order?** Suppose each
-   coroutine appends its device to a shared list after the status call. If B
-   resumed first, the list starts with B. Replaying A first can change the
-   arguments of the next tool call even if both status results are correct.
+## 1. Let independent coroutines make progress
 
-[Issue #14500](https://github.com/pydantic/pydantic-ai/issues/14500) covers the
-first problem. [PR #16455](https://github.com/pydantic/pydantic-ai/pull/16455)
-proposes serialising nested Code Mode calls. This proposal explores a follow-up
-for pgtask that could reuse its approach to identifying concurrent work.
+Two coroutines in one `asyncio.gather` each fetch a device's status and then its interfaces. B needs only its own status to start its second call. Today the [Monty executor](pydantic_ai_harness/_monty_exec.py) waits for every pending call in the batch before returning any results. B spends nine seconds waiting for A.
 
-## Proposed opt-in behaviour
+```mermaid
+gantt
+    title Full batch vs adaptive delivery (seconds)
+    dateFormat HH:mm:ss
+    axisFormat %S
+    tickInterval 2second
+    section Full batch
+    A status      :a1, 00:00:00, 10s
+    A interfaces  :a2, 00:00:10, 1s
+    B status      :b1, 00:00:00, 1s
+    B waiting     :crit, waitb, 00:00:01, 9s
+    B interfaces  :b2, 00:00:10, 10s
+    section Adaptive
+    A status      :a3, 00:00:00, 10s
+    A interfaces  :a4, 00:00:10, 1s
+    B status      :b3, 00:00:00, 1s
+    B interfaces  :b4, 00:00:01, 10s
+```
 
-Keep current defaults. Start with parallel async tools in a single `run_code`
-invocation under `PGTaskDurability`. Preserve sequential barriers. Leave other
-engines and top-level tool event ordering unchanged.
+The example takes 20 seconds with full batches and 11 with independent progress, ignoring overhead. These are illustrative timings. Both policies preserve the argument order of the final `gather` result.
 
-- Wait for one result, then collect the others already ready. Order that batch
-  by Monty call ID. Only include outcomes that can be recovered.
-- Before resuming Monty, checkpoint the ordered IDs with a Code Mode
-  [durable operation](https://pydantic.dev/docs/ai/capabilities/custom/#durable-capability-operations).
-  This costs one extra step per batch. The tool checkpoints hold the payloads.
-- On replay, use the saved selection even if different calls are ready. Validate
-  the selection against pending calls, await the selected results and pass only
-  those results to [Monty](https://github.com/pydantic/monty/blob/v1.7.0/docs/snapshots.md).
-  Once the recorded decisions run out, resume choosing live batches.
+| Delivery policy | When Monty resumes | Cost for a flat gather of N calls |
+| --- | --- | --- |
+| Full batch (current) | All pending results are ready | One resumption |
+| Individual | Each time a result is ready | N resumptions |
+| Adaptive (proposed) | As soon as one is ready, with every other result already ready | Between one and N resumptions |
 
-For example, a worker saves B's status as the first delivery and crashes before
-Monty receives it. On restart, A is ready first. The saved decision still selects
-B, so B issues its interface call first. No separate delivery table is needed.
+**Proposal.** In parallel Code Mode, wait for the first completion, collect the ready results without a timer, and deliver them in Monty call ID order within that batch. Leave outstanding calls running. Preserve sequential tool barriers and top-level event ordering. A single ready result already gets individual delivery, so start with one opt-in policy.
 
-## Evidence and limits
+A flat gather has little to gain. Extra resumptions cost time, and earlier delivery can change shared state, exception timing and which side effects start. Benchmark flat and dependent gathers separately. Test failure and cancellation with siblings still running.
 
-A local prototype used Pydantic AI 2.80.0, Harness 0.80.0, Monty 1.7.0 and
-pgtask 0.6.0 with PostgreSQL, a scripted model and instrumented async tools.
-It changed the executor and nested checkpoint keys in disposable workers.
-Two process-kill tests passed. In one, B completed both calls while A was
-blocked. In the other, the worker died after saving a two-result batch and
-before resuming Monty. Both forced A ready first on replay and checked the
-saved conversation, tool inputs and which calls ran again.
+**Decision:** Is an opt-in Code Mode policy worthwhile given the change in observable scheduling?
 
-Before shipping, test repeated crashes, nested gathers, duplicate arguments,
-divergent inputs and caught tool errors. A script that took an error branch
-must see that error again. Cancellation and worker suspension need separate
-handling. A crash between an external write and its checkpoint can still
-repeat the write. Benchmark flat gathers as well as dependent calls, since
-flat gathers pay the extra checkpoint cost with little opportunity to overlap work.
+## 2. Replay the same calls and deliveries after a crash
 
-## Questions for maintainers
+[Issue #14500](https://github.com/pydantic/pydantic-ai/issues/14500) covers concurrent step identity. [PR #16455](https://github.com/pydantic/pydantic-ai/pull/16455) proposes running nested Code Mode calls sequentially. This is a possible follow-up for parallel async tools in one `run_code` invocation under pgtask.
 
-- Can the dispatch identities in #16455 extend to nested calls, and how should
-  in-flight jobs retain their original checkpoint scheme across upgrades?
-- Should Code Mode expose an opt-in delivery policy, or should the durable
-  engine select it when it can guarantee replay of both decisions?
+**Call identity.** The [pgtask adapter](pydantic_ai_harness/pgtask/_context.py) numbers repeated steps as they start. Two calls to the same tool can start in reverse order on recovery and read each other's results. Assign each call an identity at [dispatch](pydantic_ai_harness/code_mode/_toolset.py), before any await. Scope it to the enclosing invocation and nested position. Keep repeated calls with identical arguments distinct. Reject a saved result if the requested tool or arguments differ.
+
+**Delivery order.** Suppose each coroutine appends its device to a shared list after receiving status. If B resumes first, the list starts with B. Replaying A first can change a later tool's input even when both status results are correct. Full batches also need a reproducible order within each batch.
+
+| Point in execution | Ready at the host | What Monty receives |
+| --- | --- | --- |
+| Original delivery | B | B, after the host checkpoints the selection |
+| Restart with A ready first | A | The host waits for B's saved result and delivers B first |
+| Restart after saving a batch of A and B | A | The host waits for both and delivers the original ordered batch |
+
+**Proposal.** Keep payloads in tool checkpoints. Before each resumption, use a Code Mode [durable operation](https://pydantic.dev/docs/ai/capabilities/custom/#durable-capability-operations) to checkpoint the ordered list of selected call IDs. This adds one step per batch. On replay, verify that the saved IDs are pending, await their recorded outcomes and pass that batch to [Monty](https://github.com/pydantic/monty/blob/v1.7.0/docs/snapshots.md). Resume live selection when the saved decisions run out.
+
+**Decision:** Can the identity mechanism in #16455 cover nested calls? How should in-flight jobs retain their original checkpoint scheme during upgrades?
+
+## What the prototype established
+
+Two local tests killed and restarted real pgtask workers using PostgreSQL, a scripted model and instrumented async tools. The prototype changed the executor and nested checkpoint keys in disposable workers. It used Pydantic AI 2.80.0, Harness 0.80.0, Monty 1.7.0 and pgtask 0.6.0.
+
+- **Independent progress.** B completed both calls while A was blocked. After restart A was ready first, but the recorded selections still delivered B's results first.
+- **Batch replay.** The worker died after checkpointing a two-result batch and before resuming Monty. On restart only A was initially ready. The original batch reached Monty together.
+
+Both tests checked which tools ran again, the pinned agent instructions and the reopened conversation. They demonstrate feasibility for those schedules. Before shipping, cover repeated crashes, nested gathers, duplicate arguments, replay mismatches and suspension. Record errors observed by the script so recovery takes the same branch. A crash between an external write and its checkpoint can still repeat the write.
