@@ -36,6 +36,7 @@ from pydantic_ai_pax.runtime.live_registry import (
 from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, PeerInput, peer_message
 from pydantic_ai_pax.runtime.session import Session
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_host_input import remote_shell
 from tests.pax.test_live_runtimes import Fleet, until
 
 
@@ -177,6 +178,18 @@ def test_cli_needs_one_matching_session(monkeypatch: pytest.MonkeyPatch, target:
     monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', target, 'hi'])
     with pytest.raises(SystemExit, match=match):
         cli.run()
+
+
+async def test_a_line_mode_session_refuses_messages(tmp_path: Path) -> None:
+    """A shell reading standard input line by line takes no peer messages, as it takes no plugin input.
+
+    Not a VCR test: the refusal comes before any model request.
+    """
+    shell = remote_shell(tmp_path, Agent(TestModel()), output=io.StringIO(), headless=False)
+    await shell.loader.load_all()
+    with pytest.raises(RuntimeError, match=NO_MESSAGES):
+        shell.send_message('hi', sender='bob')
+    await shell.loader.close('exit')
 
 
 async def test_a_sole_group_session_reads_no_peer_messages(tmp_path: Path) -> None:
