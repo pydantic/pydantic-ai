@@ -409,10 +409,11 @@ agent = Agent(
 Parameters: the reviewer `model` is positional; `question` is required; `tools='all'` accepts the
 standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`; `on_review`
 receives an `ApprovalReview`; `past_decisions` takes the person's own `ApprovalDecision`s (or a
-function loading them) and shows the most recent `examples=5` on the same tool, with a question
-about the person; on each tool the reviewer only predicts until it has predicted
-the person's last `trust_after=3` denials there (recorded as `ApprovalDecision.prediction`), and
-`shadow=True` keeps it predicting. These types are in `pydantic_ai_harness.approval_reviewer`.
+function loading them). With any on record, the reviewer stops answering `question`: it is shown the
+most recent `examples=200` on every tool and scores the call with `approve_question` and
+`harm_question`, approving when `1 - P(approve) * (1 - P(harm))` is below `threshold=0.5`. Record each
+review's `deny_probability` on the call's `ApprovalDecision`, and only calls the person decided.
+`shadow=True` predicts without deciding. These types are in `pydantic_ai_harness.approval_reviewer`.
 
 Gotchas:
 

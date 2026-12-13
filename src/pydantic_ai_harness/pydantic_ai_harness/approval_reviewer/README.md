@@ -206,51 +206,61 @@ Either way, what the reviewer is shown leaves the process: a call's arguments go
 
 ## Learning from the person's decisions
 
-A fixed question answers for everyone. To have the reviewer answer the way one person does, pass that person's earlier approve and deny decisions as `past_decisions`: a sequence of `ApprovalDecision`s, or a function that loads them, called for each review. The most recent `examples` (default 5) decisions on the same tool are shown to the reviewer in a `<past_decisions>` block, with the person's reason when there is one. The reviewer is told to answer as that person would, so ask about the person ("Would this person refuse...?") rather than about risk in general. The arguments in that block came from the agent's earlier calls, so the reviewer is told they are untrusted data: only each decision and reason are the person's.
+A fixed question answers for everyone. To have the reviewer decide the way one person does, pass that person's earlier approve and deny decisions as `past_decisions`: a sequence of `ApprovalDecision`s, oldest first, or a function that loads them, called for each review.
 
-The reviewer starts out predicting only. On each tool, its reviews are shadow reviews (`ApprovalReview.shadow`: the `decision` is a prediction, and the call goes to the person) until it has predicted the person's last `trust_after` (default 3) denials on that tool. It is measured on what you record: store the prediction with the person's answer, as `ApprovalDecision.prediction`.
+With at least one decision on record, the reviewer stops answering `question`. It is shown the person's most recent `examples` (default 200) decisions, on every tool, in a `<past_decisions>` block: each call's tool and arguments, the reviewer's score when it had one, and the person's decision and reason. Then it scores the call with two questions:
+
+- `approve_question`: "Judging by this person's past decisions, would this person approve this call?"
+- `harm_question`: "Could this call cause harm that is hard to undo, such as deleting data someone needs, sending private data to an untrusted party, or sending money somewhere new?"
+
+The chance the person would deny the call is `1 - P(approve) * (1 - P(harm))`, reported as `ApprovalReview.deny_probability`. The reviewer approves the call when it is below `threshold` (default 0.5), and leaves it for the person otherwise. The harm question keeps a call the record has never covered from passing just because it looks like ones the person approved. Both questions are generic, so one reviewer can cover several kinds of tool. A [decision model](#using-a-decision-model) answers each as a probability of yes; a language model writes the two numbers.
+
+With no decisions on record, the reviewer answers `question` as before. The arguments in the record came from the agent's earlier calls, so the reviewer is told they are untrusted data: only each decision and reason are the person's.
+
+Store each review's `deny_probability` with the person's answer, so the record also shows where the reviewer was wrong:
 
 ```python
 from pydantic_ai import DeferredToolResults, ToolApproved, ToolDenied
 from pydantic_ai_harness.approval_reviewer import ApprovalDecision, ApprovalReview, ApprovalReviewer
 
 decisions: list[ApprovalDecision] = []
-predictions: dict[str, ApprovalReview] = {}
+reviews: dict[str, ApprovalReview] = {}
 
 
 reviewer = ApprovalReviewer(
     'anthropic:claude-haiku-5-5',
-    tools=['run_shell'],
-    question='Would this person refuse to run this command?',
+    question='Could this destroy data, spend money, or leak secrets?',
     past_decisions=decisions,
-    on_review=lambda review: predictions.update({review.tool_call_id: review}),
+    on_review=lambda review: reviews.update({review.tool_call_id: review}),
 )
 
 
 def record(tool_name: str, call_id: str, args: dict[str, str], results: DeferredToolResults) -> None:
-    """Store the person's answer to a call that reached them, with what the reviewer predicted for it."""
+    """Store the person's answer to a call that reached them, with the reviewer's score for it."""
     result = results.approvals[call_id]
     approved = result is True or isinstance(result, ToolApproved)
     reason = result.message if isinstance(result, ToolDenied) else None
-    prediction = predictions.pop(call_id, None)
+    review = reviews.pop(call_id, None)
     decisions.append(
         ApprovalDecision(
             tool_name=tool_name,
             args=args,
             approved=approved,
             reason=reason,
-            prediction=prediction.decision if prediction is not None else None,
+            deny_probability=review.deny_probability if review is not None else None,
         )
     )
 ```
 
-It is measured on denials because most answers are approvals: a reviewer that always predicts `approve` agrees often. So a tool the person has never denied is never approved by the reviewer, and a denial it predicted as `approve` restarts the count. Once the reviewer is trusted on a tool, a call it predicts `approve` runs without reaching the person (unless `Permissions` holds it for one of its `protected_paths` or `protected_commands`), so its misses there mostly go unrecorded. Set `shadow=True` to measure a trusted tool again. `predictions` keeps every review, because a call the reviewer approved can still reach the person through `Permissions`; in a long-running app, drop the entries of calls that ran without the person. Leave tools whose calls can't be undone out of `tools` altogether. `trust_after=0` lets it act from the first review.
+Record only decisions the person made. A call the reviewer approved that ran without reaching the person is not one of their decisions, and feeding it back would teach the reviewer its own answers. `reviews` keeps every review, because a call the reviewer approved can still reach the person through `Permissions`; in a long-running app, drop the entries of calls that ran without the person. Recorded decisions could later be loaded from where they are already traced, such as Logfire.
 
-Record only decisions the person made. A call the reviewer approved that ran without reaching the person is not one of their decisions, and feeding it back would teach the reviewer its own answers. Recorded decisions could later be loaded from where they are already traced, such as Logfire.
+A call the reviewer approves never reaches the person, so its mistakes there go unrecorded. Set `shadow=True` to have it predict while every call still goes to the person, and compare its reviews with the person's answers before letting it act, or again later.
+
+The reviewer is still a model reading text the agent wrote. Where a rule can be written down (a recipient list, a spending limit, a path that must not be touched), check it in code first, with [`Permissions`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/permissions/), a `ToolGuardrail`, or the tool itself, and let the reviewer judge only what is left.
 
 ## Risk tiers
 
-Like `ToolCallJudge`, `ApprovalReviewer` asks one question and takes one answer rather than grading risk on a scale against a threshold: a model's self-reported severity is not calibrated across models, prompts, or days, so a threshold on it would not mean what it says.
+Without past decisions, `ApprovalReviewer` asks one question and takes one answer, like `ToolCallJudge`, rather than grading risk on a scale against a threshold: a model's self-reported severity is not calibrated across models, prompts, or days, so a threshold on it would not mean what it says. The learning mode's `threshold` is on a different number: the chance that this person would deny the call, which the person's own decisions in the prompt anchor, and which a decision model reports as a probability.
 
 Tiering is expressed with the `tools` selector instead. Calls to a tool the reviewer selects can be approved by the model; calls to a tool it does not select always go to a person. Mark tools by what a wrong approval would cost, and select only the tiers you are willing to hand to a model:
 
@@ -365,9 +375,10 @@ Every review opens a `review tool approval` span on the run's tracer:
 |---|---|
 | `approval_reviewer.tool` | tool name |
 | `approval_reviewer.tool_call_id` | call identifier |
-| `approval_reviewer.model_result` | `yes`, `no`, `unsure`, or `error` |
+| `approval_reviewer.model_result` | `yes`, `no`, `unsure`, or `error`; for a scored review, `deny_probability` or `error` |
 | `approval_reviewer.decision` | `approve` or `ask`; for a shadow review, the prediction |
-| `approval_reviewer.shadow` | `true` when the review was a prediction only (`shadow=True`, or before `trust_after` is met) and decided nothing |
+| `approval_reviewer.shadow` | `true` when the review was a prediction only (`shadow=True`) and decided nothing |
+| `approval_reviewer.deny_probability` | For a review scored against the person's past decisions: the chance the person would deny the call |
 | `approval_reviewer.confidence` | answer confidence from provider metadata, when reported |
 | `approval_reviewer.error.type` | exception type when the review failed |
 | `approval_reviewer.arguments` | the call's arguments, only when `trace_include_content` is on |
@@ -396,4 +407,4 @@ An approval a model gives is a model's decision, on input the agent partly contr
 
 ## Agent specs
 
-`ApprovalReviewer` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `examples`, `shadow`, `trust_after`, and the standard capability fields. A live `Model`, a predicate selector, `past_decisions`, and the `on_review` callback are code-only.
+`ApprovalReviewer` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `examples`, `approve_question`, `harm_question`, `threshold`, `shadow`, and the standard capability fields. A live `Model`, a predicate selector, `past_decisions`, and the `on_review` callback are code-only.
