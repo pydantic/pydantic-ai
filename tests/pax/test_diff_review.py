@@ -1580,4 +1580,4 @@ async def test_oversized_replacement_is_not_read(repo: Path, monkeypatch: pytest
 
     monkeypatch.setattr(Path, 'open', guard)
     bundle = await load_review_bundle(repo, conversation_id='large-replacement', persistent=True)
-    assert bundle.uncommitted.files[0].note == 'Too large to diff.'
+    assert bundle.uncommitted.files[0].note == 'Comparison limit reached; content change unknown.'

@@ -469,16 +469,20 @@ def _above_file_limit(root: Path, paths: set[bytes]) -> set[bytes]:
 
 def _unchanged_files(
     root: Path, paths: frozenset[bytes], oids: dict[bytes, str], modes: dict[bytes, bytes]
-) -> set[bytes]:
+) -> tuple[set[bytes], set[bytes]]:
     """Ignore stat-only changes without applying Git conversions or writing blobs."""
     unchanged: set[bytes] = set()
+    unchecked: set[bytes] = set()
     remaining = MAX_COMPARISON_BYTES
     for rel in sorted(paths.intersection(oids)):
         path = root / os.fsdecode(rel)
         with suppress(FileNotFoundError):
             st = path.lstat()
             mode = b'100755' if st.st_mode & stat.S_IXUSR else b'100644'
-            if not stat.S_ISREG(st.st_mode) or modes[rel] != mode or st.st_size > remaining:
+            if not stat.S_ISREG(st.st_mode) or modes[rel] != mode:
+                continue
+            if st.st_size > remaining:
+                unchecked.add(rel)
                 continue
             remaining -= st.st_size
             digest = hashlib.sha256() if len(oids[rel]) == 64 else hashlib.sha1()
@@ -487,7 +491,7 @@ def _unchanged_files(
                 digest.update(stream.read(st.st_size))
             if digest.hexdigest() == oids[rel]:
                 unchanged.add(rel)
-    return unchanged
+    return unchanged, unchecked
 
 
 def _stat_times(path: Path) -> tuple[int, int]:
@@ -798,6 +802,7 @@ def _build_skipped_files(
     filtered: frozenset[bytes],
     nested: frozenset[bytes],
     oversized: frozenset[bytes],
+    unchecked: set[bytes],
 ) -> tuple[ReviewedFile, ...]:
     return tuple(
         sorted(
@@ -805,7 +810,9 @@ def _build_skipped_files(
                 ReviewedFile(
                     path=path.decode(errors='replace'),
                     status=candidates[path],
-                    note=_skipped_note(path, filtered=filtered, nested=nested, oversized=oversized),
+                    note='Comparison limit reached; content change unknown.'
+                    if path in unchecked
+                    else _skipped_note(path, filtered=filtered, nested=nested, oversized=oversized),
                     hides_content=True,
                     uncommitted=True,
                 )
@@ -845,7 +852,9 @@ async def _snapshot_working_tree(
         size_targets = [
             p for p, status in candidates.items() if status != 'D' and p not in filtered and p not in nested
         ]
-        unchanged = await to_thread.run_sync(_unchanged_files, root, frozenset(size_targets), prev_oids, modes)
+        unchanged, unchecked = await to_thread.run_sync(
+            _unchanged_files, root, frozenset(size_targets), prev_oids, modes
+        )
         # Even raw blob matches can differ from the expected checkout (e.g. eol=crlf).
         for path in await to_thread.run_sync(_above_file_limit, root, unchanged):
             del candidates[path]
@@ -874,7 +883,12 @@ async def _snapshot_working_tree(
         )
     skipped_paths = unstaged | converted
     skipped = _build_skipped_files(
-        candidates, skipped_paths=skipped_paths, filtered=filtered, nested=nested, oversized=oversized
+        candidates,
+        skipped_paths=skipped_paths,
+        filtered=filtered,
+        nested=nested,
+        oversized=oversized,
+        unchecked=unchecked,
     )
     return tree_oid, skipped, skipped_paths
 

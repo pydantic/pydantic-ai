@@ -4126,6 +4126,9 @@ differ only by a trailing carriage return, the line with it ends in a reversed `
 Long lines wrap with a blank line-number gutter. Mode changes show `old mode` and `new mode`;
 added or deleted executables and symlinks show `new file mode` or `deleted file mode`.
 
+To rule out timestamp-only changes, `/diffs` compares up to 20 MB of tracked files. If a file
+exceeds both the remaining comparison budget and the snapshot limits, its content change is unknown.
+
 Loading or refreshing `/diffs` hashes tracked changes and untracked non-ignored files up to 2 MB
 per file (and 20 MB total per snapshot) into an immutable Git tree in `.git/objects` via a
 temporary index (files past either limit are listed as `Too large to diff.`, and untracked nested
