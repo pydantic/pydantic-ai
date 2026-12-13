@@ -40,6 +40,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness import WorkLog
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -580,6 +581,27 @@ def book(*, trip: Trip, travellers: int) -> str:
         )
         with pytest.raises(UsageLimitExceeded):
             await agent.run('Run the code', usage_limits=UsageLimits(tool_calls_limit=2))
+
+    @pytest.mark.parametrize(
+        'code',
+        [
+            pytest.param('read_workspace()', id='uncaught'),
+            pytest.param(
+                'try:\n    read_workspace()\nexcept Exception as exc:\n    caught = str(exc)\ncaught',
+                id='caught-in-snippet',
+            ),
+        ],
+    )
+    async def test_workspace_unavailable_error_ends_run(self, kernel: IPythonKernel, code: str) -> None:
+        """A nested tool raising `WorkspaceUnavailableError` ends the run instead of leaking details to the model."""
+        def read_workspace() -> str:
+            raise WorkspaceUnavailableError('SSH connection to internal-box.prod.internal lost')
+
+        agent = Agent(
+            _scripted(code), capabilities=[IPythonCodeMode(kernel=kernel)], tools=[Tool(read_workspace)]
+        )
+        with pytest.raises(WorkspaceUnavailableError, match='internal-box\\.prod\\.internal'):
+            await agent.run('Run the code')
 
     async def test_a_tool_named_run_code_is_rejected(self, kernel: IPythonKernel) -> None:
         def run_code() -> str:

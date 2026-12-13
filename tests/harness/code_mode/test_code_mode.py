@@ -94,6 +94,7 @@ from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.combined import CombinedToolset
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness import CodeMode, HarnessDeprecationWarning, ToolOutputLimits
 from pydantic_ai_harness._code_tools import sanitize_tool_name
 from pydantic_ai_harness._monty_exec import MontyExecutor
@@ -3024,6 +3025,31 @@ class TestCodeMode:
             if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
         )
         assert run_code_return.content == 'caught'
+
+    @pytest.mark.parametrize(
+        'code',
+        [
+            pytest.param('await read_workspace()', id='uncaught'),
+            pytest.param(
+                'try:\n    await read_workspace()\nexcept Exception as exc:\n    caught = str(exc)\ncaught',
+                id='caught-in-snippet',
+            ),
+        ],
+    )
+    async def test_workspace_unavailable_error_ends_run(self, code: str) -> None:
+        """A nested tool raising `WorkspaceUnavailableError` ends the run instead of leaking details to the model."""
+        agent, _ = self._ping_agent(code)
+
+        @agent.tool_plain
+        async def read_workspace() -> str:
+            raise WorkspaceUnavailableError('SSH connection to internal-box.prod.internal lost')
+
+        with capture_run_messages() as messages:
+            with pytest.raises(WorkspaceUnavailableError, match='internal-box\\.prod\\.internal'):
+                await agent.run('go')
+
+        assert not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+        assert 'internal-box.prod.internal' not in str(messages)
 
     # ---------------------------------------------------------------------------
     # Capability registration
