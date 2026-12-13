@@ -1713,7 +1713,12 @@ whose run the fork kept, copied when the session shows the fork (`on_session_sta
 at its first run in a `before_run` hook for a fork that runs unshown. The source is read from the conversation ID
 the fork's copied messages carry, since no plugin moment reports a fork. `on_conversation_deleted` deletes a
 conversation's log whatever the strategy. A saved `reset` is tagged `compaction-reset` (only that value, so a
-build without it keeps a saved `truncation`). With the experimental `background_compaction` on, the chain also
+build without it keeps a saved `truncation`). With `summarization` and `native` on (the default, tagged
+`compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
+through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
+prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
+and a provider error falls back to the summary. With the experimental `background_compaction` on, which
+leaves `NativeCompaction` out since the background summary is the chain's first strategy, the chain also
 gets harness's `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
@@ -1728,7 +1733,7 @@ terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `t
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
 so the plugin reloads for the next turn. `/plugins configure compaction` edits its settings (`threshold`
 and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
-`summarization_model`, `search_history`, and the experimental `background_compaction` and
+`summarization_model`, `search_history`, `native`, and the experimental `background_compaction` and
 `background_start`; see the [reference](docs/reference.md#compacting-the-conversation)) and reloads it
 for the next turn. A declaration under the same name changes them too:
 

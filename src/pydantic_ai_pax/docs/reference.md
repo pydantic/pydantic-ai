@@ -3008,6 +3008,13 @@ still empties tool results older than its last three tool calls. `ModelAPIError`
 back to truncation; other exceptions propagate. The summary request is billed
 to the current model unless `summarization_model` selects another.
 
+On a model that compacts on demand (the OpenAI Responses API on OpenAI and Azure OpenAI, and Anthropic's Claude
+models that do), core's [`NativeCompaction`](../../../docs/capabilities/compaction.md) comes first: the provider
+compacts the history in one request sent with the conversation's own settings, tools and instructions, so it reads
+the prompt cache, and replaces it with an opaque compaction, keeping only the turn being answered rather than
+`protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, with background compaction, or
+with `native` set to `false`, the chain above runs instead.
+
 The chain runs automatically before requests above `threshold` (85% of the context
 window by default). To change when, run `/auto-compact`, or `/plugins configure compaction`: both
 open the compaction settings, with **Compact at** first.
@@ -3074,6 +3081,7 @@ You can also redeclare the plugin with your own settings;
 | `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
 | `background_start` | `0.85` | experimental: with `background_compaction`, the fraction of the trigger (`threshold`, or `threshold_tokens` when set) at which the background summary starts |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
+| `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; off while `background_compaction` is on, and `/compact` with a focus still summarizes |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.
