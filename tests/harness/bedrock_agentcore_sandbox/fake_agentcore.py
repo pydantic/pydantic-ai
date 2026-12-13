@@ -23,17 +23,16 @@ import subprocess
 import threading
 import traceback
 import types
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from typing_extensions import TypedDict
 
 if TYPE_CHECKING:
-    import boto3
     from mypy_boto3_bedrock_agentcore.literals import TaskStatusType
     from mypy_boto3_bedrock_agentcore.type_defs import (
         CodeInterpreterStreamOutputTypeDef,
@@ -245,6 +244,13 @@ class FakeClient:
         return _result(''.join(printed).removesuffix('\n'))
 
 
+@dataclass
+class FakeAwsSession:
+    """Stands in for a `boto3.Session`: the backend only calls its `client`."""
+
+    client: Callable[..., FakeClient]
+
+
 class FakeAgentCore:
     """Control surface for the fake: its `module` stands in for `boto3`."""
 
@@ -272,9 +278,9 @@ class FakeAgentCore:
         # `Config` sets its options as instance attributes, which botocore's type stubs do not declare.
         return FakeClient(self, single_attempt=vars(config)['retries'] == {'total_max_attempts': 1})
 
-    def aws_session(self, name: str) -> boto3.Session:
+    def aws_session(self, name: str) -> FakeAwsSession:
         """A `boto3.Session` stand-in whose clients record `name`."""
-        return cast('boto3.Session', types.SimpleNamespace(client=functools.partial(self.client, session=name)))
+        return FakeAwsSession(functools.partial(self.client, session=name))
 
     def queue(self, name: str, outcome: Outcome) -> None:
         """Replace the next `name` call with `outcome`: an exception to raise, or stream events to return."""
@@ -319,6 +325,7 @@ class FakeAgentCore:
 __all__ = [
     'ClientSettings',
     'FakeAgentCore',
+    'FakeAwsSession',
     'FakeClient',
     'FakeSession',
     'Hold',

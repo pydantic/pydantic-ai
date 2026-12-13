@@ -54,11 +54,11 @@ def test_env_is_not_shown_in_repr() -> None:
 
 
 def test_session_is_not_shown_in_repr(fake_agentcore: FakeAgentCore) -> None:
-    assert 'tenant-a' not in repr(BedrockAgentCoreSandbox(session=fake_agentcore.aws_session('tenant-a')))
+    assert 'tenant-a' not in repr(BedrockAgentCoreSandbox(session=fake_agentcore.aws_session('tenant-a')))  # pyright: ignore[reportArgumentType]
 
 
 async def test_session_reaches_start_attach_and_destroy(fake_agentcore: FakeAgentCore) -> None:
-    capability = BedrockAgentCoreSandbox[None](session=fake_agentcore.aws_session('tenant-a'))
+    capability = BedrockAgentCoreSandbox[None](session=fake_agentcore.aws_session('tenant-a'))  # pyright: ignore[reportArgumentType]
     new = capability.get_workspace(_ctx(), ref=None)
     assert isinstance(new, BedrockAgentCoreSandboxBackend)
     await new.working_dir()
