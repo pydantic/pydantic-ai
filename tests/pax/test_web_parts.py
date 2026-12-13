@@ -338,13 +338,18 @@ def test_history_items() -> None:
 
 
 def test_shell_output_is_a_history_item() -> None:
-    content = 'Exit code 0\n\nstdout:\nchanged\n\nstderr:\n'
+    content = 'Exit code 1\n\nstdout:\nchanged\n\nstderr:\n'
     items = history_items(
         [
             ModelRequest(
                 parts=[
                     UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
-                    ShellOutputPart(content=content, source=ToolResultSource(tool_name='user_shell')),
+                    ShellOutputPart(
+                        command='git status',
+                        exit_code=1,
+                        content=content,
+                        source=ToolResultSource(tool_name='user_shell'),
+                    ),
                 ]
             )
         ]
@@ -353,6 +358,8 @@ def test_shell_output_is_a_history_item() -> None:
         ('user', '', 'The user ran a local shell command (not an agent tool call):\n$ git status'),
         ('tool', 'shell', content),
     ]
+    assert json.loads(items[1].args) == {'command': 'git status'}
+    assert items[1].exit_code == 1
 
 
 def test_a_reloaded_edit_without_a_diff() -> None:

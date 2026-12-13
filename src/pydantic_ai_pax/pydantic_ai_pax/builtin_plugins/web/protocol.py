@@ -1263,7 +1263,14 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                 run_id = None
             case ShellOutputPart():
                 history.entries.append(
-                    Item(id=f'h{len(history.entries)}', kind='tool', name='shell', text=part.content)
+                    Item(
+                        id=f'h{len(history.entries)}',
+                        kind='tool',
+                        name='shell',
+                        args=json.dumps({'command': part.command}),
+                        exit_code=part.exit_code,
+                        text=part.content,
+                    )
                 )
             case ToolReturnPart():
                 _join_tool_result(history, part)

@@ -141,6 +141,8 @@ async def test_saved_shell_output_is_shown_on_resume() -> None:
             parts=[
                 UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
                 ShellOutputPart(
+                    command='git status',
+                    exit_code=0,
                     content='Exit code 0\n\nstdout:\nchanged\x1b\x07\n\nstderr:\n',
                     source=ToolResultSource(tool_name='user_shell'),
                 ),

@@ -58,12 +58,19 @@ class ShellOutputPart(
 ):
     """Output of a `!command` line, saved as untrusted data rather than part of the user prompt."""
 
+    command: str
+    exit_code: int | None
 
-def _captured_parts(header: str, *, command: str, status: str, stdout: str, stderr: str) -> list[ModelRequestPart]:
+
+def _captured_parts(
+    header: str, *, command: str, exit_code: int | None, status: str, stdout: str, stderr: str
+) -> list[ModelRequestPart]:
     """Split a captured `!` line into the user's command and its untrusted output."""
     return [
         UserPromptPart(f'{header}:\n$ {command}'),
         ShellOutputPart(
+            command=command,
+            exit_code=exit_code,
             content=f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}',
             # `user_shell` is a label for a directly run shell command, not a registered tool; its source keeps lookalike-frame notes active without user authority.
             source=ToolResultSource(tool_name='user_shell'),
@@ -187,6 +194,7 @@ async def run_shell_command(
         'The user ran a local shell command (not an agent tool call)',
         command=command,
         status=status,
+        exit_code=output.exit_code,
         stdout=output.stdout.getvalue(),
         stderr=output.stderr.getvalue(),
     )
@@ -244,6 +252,7 @@ async def run_workspace_command(
         f'The user ran a shell command in {place.name} (not an agent tool call)',
         command=command,
         status=status,
+        exit_code=exit_code,
         stdout=stdout,
         stderr=stderr,
     )
