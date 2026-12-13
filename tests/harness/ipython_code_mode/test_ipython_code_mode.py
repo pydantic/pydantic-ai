@@ -56,12 +56,10 @@ from .._recording_durability import RecordingDurability
 
 with try_import() as imports_successful:
     from jupyter_client.client import KernelClient
-    from jupyter_client.kernelspec import KernelSpec
     from jupyter_client.manager import AsyncKernelManager, KernelManager
 
     from pydantic_ai_harness import IPythonCodeMode
     from pydantic_ai_harness.ipython_code_mode import IPythonCodeModeToolset, IPythonKernel
-    from pydantic_ai_harness.ipython_code_mode._kernel import _safe_path_restore  # pyright: ignore[reportPrivateUsage]
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='jupyter-client not installed')
 
@@ -1108,26 +1106,19 @@ class TestIPythonCodeModeKernelLifecycle:
                 {'code': 'import os\nos.getcwd()', 'restart': True},
             ) == [str(tmp_path), str(tmp_path)]
 
-    @pytest.mark.parametrize(
-        'safe_path, expected, restart',
-        [(None, [True, True, None, 1], True), ('1', [False, False, '1', 0], False)],
-    )
-    async def test_the_kernel_ignores_an_ipykernel_launcher_in_its_working_directory(
-        self, tmp_path: Path, safe_path: str | None, expected: list[object], restart: bool
-    ) -> None:
+    async def test_the_kernel_ignores_an_ipykernel_launcher_in_its_working_directory(self, tmp_path: Path) -> None:
         (tmp_path / 'ipykernel_launcher.py').write_text('raise SystemExit(1)')
+        (tmp_path / 'local_module.py').write_text('')
         (tmp_path / 'tabnanny.py').write_text('LOCAL = True')
-        env = {key: value for key, value in os.environ.items() if key != 'PYTHONSAFEPATH'}
-        if safe_path is not None:
-            env['PYTHONSAFEPATH'] = safe_path
         code = (
-            'import importlib, os, sys\n'
-            '(sys.path[0] == os.getcwd(), hasattr(importlib.import_module("tabnanny"), "LOCAL"),'
-            ' os.environ.get("PYTHONSAFEPATH"), sys.path.count(""))'
+            'import importlib, os, sys, local_module\n'
+            '(os.getcwd(), sys.path.count(""), hasattr(importlib.import_module("tabnanny"), "LOCAL"))'
         )
-        calls: list[str | dict[str, Any]] = [code, {'code': code, 'restart': True}] if restart else [code]
-        async with IPythonKernel(cwd=tmp_path, env=env) as kernel:
-            assert await _run(IPythonCodeMode(kernel=kernel), *calls) == [expected] * len(calls)
+        async with IPythonKernel(cwd=tmp_path) as kernel:
+            assert await _run(IPythonCodeMode(kernel=kernel), code, {'code': code, 'restart': True}) == [
+                [str(tmp_path), 1, False],
+                [str(tmp_path), 1, False],
+            ]
 
     async def test_the_kernel_gets_only_the_environment_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
@@ -1144,34 +1135,3 @@ class TestIPythonCodeModeKernelLifecycle:
                     'restart': True,
                 },
             ) == [[None, 'from-env'], [None, 'from-env']]
-
-
-_LAUNCHER = ['-m', 'ipykernel_launcher', '-f', '{connection_file}']
-
-
-@pytest.mark.parametrize(
-    'env, argv, safe_path, expected',
-    [
-        ({}, ['python', *_LAUNCHER], None, (True, True)),
-        ({}, ['python', *_LAUNCHER], '', (True, True)),
-        ({}, ['python', *_LAUNCHER], '1', (True, False)),
-        ({'PYTHONSAFEPATH': '1'}, ['python', *_LAUNCHER], None, (False, False)),
-        ({}, ['python', '-IB', *_LAUNCHER], None, (True, False)),
-        ({}, ['python', '-B', '-X', 'utf8', '-P', *_LAUNCHER], None, (True, False)),
-        ({}, ['python', '-uX', 'dev', '-I', *_LAUNCHER], None, (True, False)),
-        ({}, ['python', '-Xdev', '-Wignore', '-P', *_LAUNCHER], None, (True, False)),
-        ({}, ['python', '--check-hash-based-pycs', 'never', '-P', *_LAUNCHER], None, (True, False)),
-        ({}, ['python', *_LAUNCHER, '-P'], None, (True, True)),
-        ({}, ['python', '-c', 'code', '-I'], None, (True, True)),
-        ({}, ['python', 'launcher.py', '-I'], None, (True, True)),
-        ({}, ['python', '-', '-I'], None, (True, True)),
-        ({}, ['python', '--', '-I'], None, (True, True)),
-        ({}, ['python', '-Bc', 'code', '-I'], None, (True, True)),
-        ({}, ['python', '-Im', 'ipykernel_launcher'], None, (True, False)),
-        ({}, ['python', '--check-hash-based-pycs'], None, (True, True)),
-    ],
-)
-def test_safe_path_restore(
-    env: dict[str, str], argv: list[str], safe_path: str | None, expected: tuple[bool, bool]
-) -> None:
-    assert _safe_path_restore(KernelSpec(argv=argv, env=env), safe_path) == expected
