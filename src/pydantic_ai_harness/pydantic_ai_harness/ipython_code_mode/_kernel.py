@@ -24,6 +24,7 @@ try:
     import zmq
     import zmq.asyncio
     from jupyter_client.asynchronous.client import AsyncKernelClient
+    from jupyter_client.kernelspec import KernelSpec
     from jupyter_client.manager import AsyncKernelManager
 # Covered only in CI lanes that install the harness without the `ipython` extra.
 except ImportError as _import_error:  # pragma: lax no cover
@@ -36,6 +37,8 @@ except ImportError as _import_error:  # pragma: lax no cover
 class _KernelManager(Protocol):
     """The part of `AsyncKernelManager` used here, typed: jupyter-client leaves its async methods' results unknown."""
 
+    @property
+    def kernel_spec(self) -> KernelSpec | None: ...
     def start_kernel(self, *, cwd: str | None, env: dict[str, str]) -> Awaitable[None]: ...
     def shutdown_kernel(self, now: bool = False) -> Awaitable[None]: ...
     def is_alive(self) -> Awaitable[bool]: ...
@@ -60,6 +63,9 @@ _INTERRUPT_GRACE_SECONDS = 5.0
 _SHUTDOWN_WAIT_SECONDS = 5.0
 """How long `shutdown()` waits for a running cell, before interrupting it and again before killing its kernel."""
 
+_SAFE_PATH_FLAG = re.compile(r'-[A-Za-z]*[IP][A-Za-z]*')
+"""A Python option, alone or combined, that keeps the working directory off `sys.path`: `-P` or `-I`."""
+
 _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
 # Runs once in each new kernel. Defines how injected functions reach the host: a call sends an
@@ -68,7 +74,7 @@ _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 # runs, so no extra socket or port is opened. It also registers a display formatter that renders a
 # cell's last expression as JSON when it can be, so results reach the model as data, not a repr.
 _BOOTSTRAP = """\
-def _pydantic_ai_bootstrap(token, mime, safe_path):
+def _pydantic_ai_bootstrap(token, mime, restore_env, safe_path, add_cwd):
     import json
     import os
     import sys
@@ -76,11 +82,11 @@ def _pydantic_ai_bootstrap(token, mime, safe_path):
     from IPython.core.formatters import BaseFormatter
     from ipykernel.kernelapp import IPKernelApp
 
-    if safe_path is None:
+    if restore_env and safe_path is None:
         os.environ.pop('PYTHONSAFEPATH', None)
-    else:
+    elif restore_env:
         os.environ['PYTHONSAFEPATH'] = safe_path
-    if not safe_path and '' not in sys.path and not IPKernelApp.instance().ignore_cwd:
+    if add_cwd and '' not in sys.path and not IPKernelApp.instance().ignore_cwd:
         # Where IPython's `init_path` puts it, which `PYTHONSAFEPATH` skipped: before site-packages.
         site = [i for i, path in enumerate(sys.path) if os.path.basename(path) in ('site-packages', 'dist-packages')]
         sys.path.insert(site[0] if site else 0, '')
@@ -118,7 +124,7 @@ def _pydantic_ai_bootstrap(token, mime, safe_path):
     shell.display_formatter.formatters[mime] = ResultFormatter(parent=shell.display_formatter)
     shell.pydantic_ai_define_functions = define
 
-_pydantic_ai_bootstrap({token!r}, {mime!r}, {safe_path!r})
+_pydantic_ai_bootstrap({token!r}, {mime!r}, {restore_env!r}, {safe_path!r}, {add_cwd!r})
 del _pydantic_ai_bootstrap
 """
 
@@ -399,10 +405,15 @@ class IPythonKernel:
         manager = _kernel_manager(self.kernel_name, context)
         cwd = None if self.cwd is None else str(self.cwd)
         try:
-            # Skip an `ipykernel_launcher.py` in `cwd`; the bootstrap undoes this.
+            # Skip an `ipykernel_launcher.py` in `cwd`; the bootstrap undoes this unless the kernelspec asks for it too.
+            # Reading the kernelspec reads its file, and `start_kernel` reuses it.
+            spec = await anyio.to_thread.run_sync(lambda: manager.kernel_spec)
+            assert spec is not None
             env = dict(os.environ if self.env is None else self.env)
             safe_path = env.get('PYTHONSAFEPATH')
             env['PYTHONSAFEPATH'] = '1'
+            restore_env = 'PYTHONSAFEPATH' not in spec.env
+            add_cwd = restore_env and not safe_path and not any(_SAFE_PATH_FLAG.fullmatch(arg) for arg in spec.argv[1:])
             await manager.start_kernel(cwd=cwd, env=env)
         except BaseException:
             context.destroy(linger=0)
@@ -416,7 +427,10 @@ class IPythonKernel:
         try:
             await client.wait_for_ready(timeout=self.startup_timeout)
             bootstrap = await self._run_cell(
-                _BOOTSTRAP.format(token=self._token, mime=_RESULT_MIME, safe_path=safe_path), silent=True
+                _BOOTSTRAP.format(
+                    token=self._token, mime=_RESULT_MIME, restore_env=restore_env, safe_path=safe_path, add_cwd=add_cwd
+                ),
+                silent=True,
             )
             if bootstrap.outcome != 'ok':
                 raise RuntimeError(

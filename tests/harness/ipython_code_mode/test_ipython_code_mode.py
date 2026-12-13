@@ -1106,19 +1106,44 @@ class TestIPythonCodeModeKernelLifecycle:
                 {'code': 'import os\nos.getcwd()', 'restart': True},
             ) == [str(tmp_path), str(tmp_path)]
 
+    @pytest.mark.parametrize(
+        'safe_path, spec_env, spec_flags, expected',
+        [
+            (None, {}, [], [True, None, 1]),
+            ('1', {}, [], [False, '1', 0]),
+            (None, {'PYTHONSAFEPATH': '1'}, [], [False, '1', 0]),
+            (None, {}, ['-IB'], [False, None, 0]),
+        ],
+    )
     async def test_the_kernel_ignores_an_ipykernel_launcher_in_its_working_directory(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        safe_path: str | None,
+        spec_env: dict[str, str],
+        spec_flags: list[str],
+        expected: list[object],
     ) -> None:
-        monkeypatch.delenv('PYTHONSAFEPATH', raising=False)
-        (tmp_path / 'ipykernel_launcher.py').write_text('raise SystemExit(1)')
-        (tmp_path / 'local_module.py').write_text('VALUE = 1')
+        spec = tmp_path / 'kernels' / 'local'
+        spec.mkdir(parents=True)
+        argv = ['python', *spec_flags, '-m', 'ipykernel_launcher', '-f', '{connection_file}']
+        (spec / 'kernel.json').write_text(json.dumps({'argv': argv, 'display_name': 'Local', 'env': spec_env}))
+        monkeypatch.setenv('JUPYTER_PATH', str(tmp_path))
+        work = tmp_path / 'work'
+        work.mkdir()
+        (work / 'ipykernel_launcher.py').write_text('raise SystemExit(1)')
+        (work / 'local_module.py').write_text('')
+        env = {key: value for key, value in os.environ.items() if key != 'PYTHONSAFEPATH'}
+        if safe_path is not None:
+            env['PYTHONSAFEPATH'] = safe_path
         code = (
-            'import os, sys, local_module\n(local_module.VALUE, os.environ.get("PYTHONSAFEPATH"), sys.path.count(""))'
+            'import importlib.util, os, sys\n'
+            '(importlib.util.find_spec("local_module") is not None, os.environ.get("PYTHONSAFEPATH"), sys.path.count(""))'
         )
-        async with IPythonKernel(cwd=tmp_path) as kernel:
+        async with IPythonKernel('local', cwd=work, env=env) as kernel:
             assert await _run(IPythonCodeMode(kernel=kernel), code, {'code': code, 'restart': True}) == [
-                [1, None, 1],
-                [1, None, 1],
+                expected,
+                expected,
             ]
 
     async def test_the_kernel_gets_only_the_environment_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
