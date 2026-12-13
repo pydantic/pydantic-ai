@@ -63,7 +63,13 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
 )
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.runtime.session import ModelDefaults, SessionModels, resolve_model_name, supports_local_workspace
+from pydantic_ai_pax.runtime.session import (
+    ModelDefaults,
+    SessionModels,
+    folder_lowered_paths,
+    resolve_model_name,
+    supports_local_workspace,
+)
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
@@ -474,13 +480,17 @@ class SkillCommandPart(InstructionCapabilityPart, namespace='pax', name='skill_c
 class _SkillCommands(AbstractCapability[DepsT]):
     """Sends the skill a `/skill-name` command ran after the command line, which the command submits as the prompt.
 
-    The skill is read when that prompt's run starts, and a run in the project directory gives its `SKILL.md` the
-    authority it has there, as `Skills` does for the model's own loads. A run in another workspace, such as a sandbox,
-    says nothing about the project's files, so there the skill is the repository's data.
+    The skill is read when that prompt's run starts. One outside the repository, such as your personal skills, is
+    yours unless `workspace.untrusted_paths` lowers it. A run in the project directory gives one in the repository the
+    authority its `SKILL.md` has there, as `Skills` does for the model's own loads. A run in another workspace, such as
+    a sandbox, says nothing about the project's files, so there such a skill is the repository's data.
     """
 
     project: Path
     """The directory the commands' skills are read from, resolved."""
+
+    repository: Path
+    """The git root above `project`, or `project` outside a repository."""
 
     load: Callable[[], Awaitable[SkillCatalog]]
     """Read the commands' skills from `project`."""
@@ -499,6 +509,9 @@ class _SkillCommands(AbstractCapability[DepsT]):
         )
         if skill is None:
             # Gone, or no longer a command, since the command checked it: the command line goes alone.
+            return request_context
+        if await self._yours(skill.path):
+            ctx.enqueue(SkillCommandPart(content=OperatorText(skill.render(arguments)), source=UserSource()))
             return request_context
         here = isinstance(ctx.workspace.backend, LocalWorkspaceBackend) and (
             await anyio.Path(await ctx.workspace.working_dir()).resolve() == anyio.Path(self.project)
@@ -521,6 +534,14 @@ class _SkillCommands(AbstractCapability[DepsT]):
             )
         )
         return request_context
+
+    async def _yours(self, path: str) -> bool:
+        """Whether the `SKILL.md` at `path` is outside the repository and no `workspace.untrusted_paths` entry covers it."""
+        resolved = Path(await anyio.Path(path).resolve())
+        if resolved.is_relative_to(self.repository):
+            return False
+        lowered = [Path(await anyio.Path(entry).resolve()) for entry in folder_lowered_paths()]
+        return not any(resolved.is_relative_to(entry) for entry in lowered)
 
 
 def _command_arguments(prompt: str | Sequence[UserContent] | None, name: str) -> str | None:
@@ -579,7 +600,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._skills_repository = await self._repository(directory)
         libraries = await self._skill_libraries(self._skills_repository)
         self._skill_workspace = LocalWorkspaceBackend(directory)
-        self._skill_commands = _SkillCommands[DepsT](project=self._skills_repository[0], load=self._command_skills)
+        self._skill_commands = _SkillCommands[DepsT](
+            project=self._skills_repository[0], repository=self._skills_repository[-1], load=self._command_skills
+        )
         listed = Skills[DepsT](libraries, missing_directories='skip', duplicate_names='keep_first')
         try:
             catalog = await listed.load(self._skill_workspace)

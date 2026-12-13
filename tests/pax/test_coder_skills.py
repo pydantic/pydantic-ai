@@ -1001,13 +1001,23 @@ class TestSkillCommands:
 
     @pytest.mark.parametrize(
         ('case', 'authority'),
-        [('trusted', 'user'), ('images', 'user'), ('untrusted', 'none'), ('vendored', 'none'), ('sandbox', 'none')],
+        [
+            ('trusted', 'user'),
+            ('images', 'user'),
+            ('untrusted', 'none'),
+            ('vendored', 'none'),
+            ('sandbox', 'none'),
+            ('personal', 'user'),
+        ],
     )
     async def test_a_skill_command_sends_the_skill_as_it_is_now_at_its_files_authority(
-        self, tmp_path: Path, project: Path, case: str, authority: str
+        self, tmp_path: Path, project: Path, home: Path, case: str, authority: str
     ) -> None:
-        library = 'node_modules/kit/skills' if case == 'vendored' else '.agents/skills'
-        skill = write_skill(project / library, 'review', body='Old steps.')
+        # A personal skill stays yours in an untrusted project.
+        library = {'vendored': 'node_modules/kit/skills', 'personal': '~/.agents/skills'}.get(case, '.agents/skills')
+        skill = write_skill(
+            home / '.agents' / 'skills' if case == 'personal' else project / library, 'review', body='Old steps.'
+        )
         submitted: list[str] = []
         loaded, _ = await load_coder({'skill_folders': [library]}, submitted=submitted)
         (skill / 'SKILL.md').write_text('---\ndescription: Help.\n---\n\nNew steps.\n', encoding='utf-8')
@@ -1026,7 +1036,7 @@ class TestSkillCommands:
             ],
         )
         trust = WorkspaceTrust(scope=trust_scope(project))
-        if case != 'untrusted':
+        if case not in ('untrusted', 'personal'):
             trust.decide(SettingsStore(tmp_path / 'config.db'), trusted=True)
         session.trust = trust
         # Another prompt first, such as a background task's, leaves the skill for its command's.
@@ -1052,12 +1062,18 @@ class TestSkillCommands:
         again = await session.prompt(submitted[0])
         assert skill_command_parts(again.new_messages()) == []
 
-    async def test_a_skill_gone_before_its_commands_turn_sends_the_line_alone(self, project: Path) -> None:
+    @pytest.mark.parametrize('change', ['unlinked', 'not-invocable'])
+    async def test_a_skill_gone_before_its_commands_turn_sends_the_line_alone(self, project: Path, change: str) -> None:
         skill = write_skill(project / '.agents' / 'skills', 'review')
         submitted: list[str] = []
         loaded, _ = await load_coder(submitted=submitted)
         await commands_of(loaded).execute_async('/review')
-        (skill / 'SKILL.md').unlink()
+        if change == 'unlinked':
+            (skill / 'SKILL.md').unlink()
+        else:
+            (skill / 'SKILL.md').write_text(
+                '---\ndescription: R.\nuser-invocable: false\n---\n\nDo it.\n', encoding='utf-8'
+            )
 
         session = Session(
             create_stock_agent(TestModel(call_tools=[], custom_output_text='done')),
