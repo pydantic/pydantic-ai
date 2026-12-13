@@ -107,7 +107,8 @@ what exists once on the first and what each session has on the second (see "Per 
 | `models/decision_model.py` | `run.decision_model`, the setting's System One model built with its `/model settings` (or the environment), read by the `system_one` and `compaction` plugins |
 | `models/model_settings.py` | `ModelSettingsForm`, the editable subset of `ModelSettings` |
 | `models/context_window.py` | `saved_context_window`, the window `/model settings` saved for a model, and `ContextWindowModel`, which `runtime/session.py`'s `SavedContextWindows` wraps each step's model in so its profile carries it |
-| `models/custom_params.py` | dotted custom-parameter validation and expansion, independent of menus |
+| `models/agent_settings.py` | `settings_beneath`: Pax's defaults and saved settings filling only what a supplied agent's own settings leave unset |
+| `models/custom_params.py` | dotted custom-parameter validation and expansion, and `BODY_PATHS`, the request-body fields each setting is sent as, independent of menus |
 | `ui/menus/custom_params.py` | `edit_custom_params`, the editor for custom model parameters, asking through `Dialogs` |
 | `builtin_plugins/logfire.py` | the default-enabled `observability` plugin, configuring Logfire locally over core `Instrumentation` and pointing `Agent.instrument_all` at it while loaded (restored on unload); `token` picks a `/keys` write token, `variables_key` a `/keys` API key for managed variables, `ui_events` subscribes it to UI telemetry; its declared `settings_menu` has a project row whose action runs `logfire_setup` |
 | `builtin_plugins/logfire_live.py` | the `observability` plugin's web UI side panel: the project's page from Logfire's `/v1/info`, and the live view URL filtered to the conversation's root trace, opened at the latest run that `SessionTracing.before_run` remembers |
