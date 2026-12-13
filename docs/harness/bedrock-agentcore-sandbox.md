@@ -214,10 +214,13 @@ class UsersAgentCore(AbstractCapability[User]):
     def get_workspace(self, ctx: RunContext[User], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         if ref is not None and ref.provider != 'bedrock-agentcore':
             return None
+        user = ctx.deps
+        if not (user.aws_access_key_id and user.aws_secret_access_key and user.aws_session_token):
+            raise ValueError('This user has no AWS credentials.')  # boto3 would fall back to its default chain
         session = boto3.Session(
-            aws_access_key_id=ctx.deps.aws_access_key_id,
-            aws_secret_access_key=ctx.deps.aws_secret_access_key,
-            aws_session_token=ctx.deps.aws_session_token,
+            aws_access_key_id=user.aws_access_key_id,
+            aws_secret_access_key=user.aws_secret_access_key,
+            aws_session_token=user.aws_session_token,
             region_name='us-east-1',
         )
         return BedrockAgentCoreSandboxBackend(session=session, ref=ref)
@@ -226,7 +229,8 @@ class UsersAgentCore(AbstractCapability[User]):
 agent = Agent('{{ anthropic:large }}', deps_type=User, capabilities=[UsersAgentCore(), Coder()])
 ```
 
-- Stop a user's session with that user's credentials: `await BedrockAgentCoreSandbox(session=session).destroy(ref)`.
+- boto3 falls back to its default chain, your own account, when a session gets no credentials, so check for them first, as above, or a user without them runs on that account.
+- Stop a user's session with that user's credentials: `await BedrockAgentCoreSandbox(session=session).destroy(ref)`. With another account's credentials, the session isn't found and `destroy` returns without an error, so the session keeps billing until `session_timeout` runs out.
 - Under [Temporal](../durable_execution/temporal.md), `deps` are stored in the workflow's history. Put a user ID there instead, and look the credentials up on the worker.
 
 ## Configuration
