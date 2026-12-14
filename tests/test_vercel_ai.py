@@ -3886,14 +3886,12 @@ async def test_run_stream_error_closes_open_text():
 
 
 @dataclass
-class _RefuseWhenNoText(AbstractCapability[None]):
-    """Mark a response with no text as an Anthropic-style refusal, so the run ends in `ContentFilterError`."""
+class _RefuseResponses(AbstractCapability[None]):
+    """Mark each response as an Anthropic-style refusal, so a response with no text ends the run in `ContentFilterError`."""
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
-        if response.text:
-            return response
         return replace(response, finish_reason='content_filter')
 
 
@@ -3911,7 +3909,7 @@ async def test_run_stream_refusal_without_text_finishes_with_content_filter(
         for chunk in chunks:
             yield chunk
 
-    agent = Agent(model=FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=[_RefuseWhenNoText()])
+    agent = Agent(model=FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=[_RefuseResponses()])
     request = SubmitMessage(
         id='foo',
         messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
