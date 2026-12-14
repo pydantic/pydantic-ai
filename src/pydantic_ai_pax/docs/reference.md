@@ -4296,8 +4296,10 @@ which Docker deployments reject, so on a server whose ingress is reachable, anyt
 sandbox answers without a token.
 
 `daytona` keeps the token in a `CLAI_GITHUB_...` secret of your Daytona organization, which
-`/workspace delete` deletes with the sandbox. A sandbox deleted outside Pax, in Daytona's dashboard or CLI
-or by Daytona's auto-delete, leaves its secret behind: delete it on Daytona's Secrets page.
+`/workspace delete` deletes with the sandbox. If the sandbox was deleted outside Pax, in Daytona's dashboard
+or CLI or by Daytona's auto-delete, run `/workspace delete` in its conversation to delete the secret left
+behind. A sandbox made by an older Pax can't be matched to its secret that way: delete that secret on
+Daytona's Secrets page.
 
 **In the sandbox** (`local smol`, `local boxlite`, `modal`, `render`, `sprites`, `kubernetes`): these have no proxy that can add it, so
 Pax saves the token in the sandbox's home folder for `git` and `gh`. Anything run there, the agent
