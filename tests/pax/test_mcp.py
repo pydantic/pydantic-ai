@@ -1,5 +1,6 @@
 """MCP configuration, storage, lifecycle, and core-managed tool execution."""
 
+import asyncio
 import io
 import json
 import logging
@@ -25,6 +26,7 @@ import pydantic_ai_pax.mcp as mcp_package
 import pydantic_ai_pax.mcp.client as mcp_client
 from pydantic_ai import Agent
 from pydantic_ai._mcp_compat import MCP_SDK_V2
+from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.commands import Commands
@@ -566,3 +568,55 @@ async def test_a_server_that_cannot_connect_does_not_fail_the_prompt(tmp_path: P
     result = await Agent(TestModel(), deps_type=type(None), capabilities=plugin.capabilities).run('Use tools.')
     assert result.output == 'success (no tool calls)'
     assert '! broken' in await plugin.commands.execute_async('/mcp')
+
+
+def _stall_tool_listing(monkeypatch: pytest.MonkeyPatch) -> anyio.Event:
+    """Hold tools/list after the stdio toolset has been entered."""
+    started = anyio.Event()
+
+    async def stalled_list_tools(self: MCPToolset[None]) -> None:
+        started.set()
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(MCPToolset, 'list_tools', stalled_list_tools)
+    return started
+
+
+@pytest.mark.subprocess(reason='starts a real stdio MCP server written in Python')
+async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script, pid_file = write_server(tmp_path)
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+    servers = MCPServers(store)
+    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)]))
+    list_tools_started = _stall_tool_listing(monkeypatch)
+
+    start = asyncio.create_task(servers.start('local'))
+    await list_tools_started.wait()
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+
+    assert_exited(pid_file)
+
+
+@pytest.mark.subprocess(reason='starts a real stdio MCP server written in Python')
+async def test_cancelling_a_running_mcp_start_command_leaves_no_live_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script, pid_file = write_server(tmp_path)
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+    plugin = make_plugin({}, store)
+    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)]))
+    list_tools_started = _stall_tool_listing(monkeypatch)
+
+    command = asyncio.create_task(plugin.commands.execute_async('/mcp start local'))
+    await list_tools_started.wait()
+    command.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await command
+
+    assert_exited(pid_file)
+    assert 'o local' in await plugin.commands.execute_async('/mcp')
+    await plugin.dispatch(SessionEnd(reason='exit'))
