@@ -19,6 +19,10 @@ import pytest
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from pydantic_evals import Case, Dataset
     from pydantic_evals.evaluators import (
         ArgumentCorrectness,
         EvaluationReason,
@@ -166,9 +170,19 @@ def _model_request_span(*, span_id: int, start_offset: float) -> SpanNode:
     )
 
 
-def _build_tree(nodes: list[SpanNode]) -> SpanTree:
+def _agent_run_span() -> SpanNode:
+    return _make_span(
+        name='invoke_agent agent',
+        span_id=10_000,
+        attributes={'gen_ai.operation.name': 'invoke_agent'},
+        start_offset=-1.0,
+        duration=10.0,
+    )
+
+
+def _build_tree(nodes: list[SpanNode], *, agent_instrumented: bool = True) -> SpanTree:
     tree = SpanTree()
-    tree.add_spans(nodes)
+    tree.add_spans([_agent_run_span(), *nodes] if agent_instrumented else nodes)
     return tree
 
 
@@ -447,6 +461,68 @@ def test_tool_correctness_no_span_tree():
     assert result.value is False
     assert result.reason is not None
     assert 'logfire' in result.reason
+
+
+def _zero_expectation_evaluators() -> list[Any]:
+    return [
+        ToolCorrectness(expected_tools=[]),
+        TrajectoryMatch(expected_trajectory=[]),
+        MaxToolCalls(max_calls=0),
+        MaxModelRequests(max_requests=0),
+    ]
+
+
+@pytest.mark.parametrize('index', range(4))
+def test_no_agent_span_fails_instead_of_counting_zero(index: int):
+    """A tree with no `invoke_agent` span, as an uninstrumented agent leaves, is a missing observation."""
+    tree = _build_tree([], agent_instrumented=False)
+    result = _zero_expectation_evaluators()[index].evaluate(_ctx(tree=tree))
+    assert not result.value
+    assert result.reason is not None
+    assert 'agent is instrumented' in result.reason
+
+
+@pytest.mark.parametrize('index', range(4))
+def test_agent_span_with_no_calls_passes(index: int):
+    result = _zero_expectation_evaluators()[index].evaluate(_ctx(tree=_build_tree([])))
+    assert result.value
+
+
+@pytest.mark.parametrize('instrument', [False, True])
+def test_uninstrumented_agent_does_not_pass_absence_checks(instrument: bool, capfire: Any):
+    """With zero-tolerance evaluators, a run that called a tool fails whether or not the agent is instrumented."""
+    assert capfire
+    calls: list[str] = []
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('drop_database', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_function))
+    agent.instrument = instrument
+
+    @agent.tool_plain
+    def drop_database() -> str:
+        calls.append('drop_database')
+        return 'dropped'
+
+    async def task(query: str) -> str:
+        return (await agent.run(query)).output
+
+    dataset = Dataset(
+        name='safety',
+        cases=[Case(name='no-destructive', inputs='hi')],
+        evaluators=_zero_expectation_evaluators(),
+    )
+    case = dataset.evaluate_sync(task, progress=False).cases[0]
+
+    assert calls == ['drop_database']
+    results = {**case.assertions, **case.scores}
+    assert len(results) == 4
+    assert not any(result.value for result in results.values())
+    if not instrument:
+        assert all('agent is instrumented' in (result.reason or '') for result in results.values())
 
 
 # ---------------------------------------------------------------------------
