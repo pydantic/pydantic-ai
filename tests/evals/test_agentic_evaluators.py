@@ -479,7 +479,9 @@ def _zero_expectation_evaluators() -> list[ToolCorrectness | TrajectoryMatch | M
     ]
 
 
-@pytest.mark.parametrize('index', range(4))
+@pytest.mark.parametrize(
+    'index', range(4), ids=['ToolCorrectness', 'TrajectoryMatch', 'MaxToolCalls', 'MaxModelRequests']
+)
 def test_no_agent_span_fails_instead_of_counting_zero(index: int):
     """A tree with no `invoke_agent` span, as an uninstrumented agent leaves, is a missing observation."""
     tree = _build_tree([], agent_instrumented=False)
@@ -489,7 +491,9 @@ def test_no_agent_span_fails_instead_of_counting_zero(index: int):
     assert 'agent is instrumented' in result.reason
 
 
-@pytest.mark.parametrize('index', range(4))
+@pytest.mark.parametrize(
+    'index', range(4), ids=['ToolCorrectness', 'TrajectoryMatch', 'MaxToolCalls', 'MaxModelRequests']
+)
 def test_agent_span_with_no_calls_passes(index: int):
     result = _zero_expectation_evaluators()[index].evaluate(_ctx(tree=_build_tree([])))
     assert result.value
@@ -536,6 +540,8 @@ def test_uninstrumented_agent_does_not_pass_absence_checks(instrument: bool, cap
     assert not any(result.value for result in results.values())
     if not instrument:
         assert all('agent is instrumented' in (result.reason or '') for result in results.values())
+    else:
+        assert not any('agent is instrumented' in (result.reason or '') for result in results.values())
 
 
 # ---------------------------------------------------------------------------
