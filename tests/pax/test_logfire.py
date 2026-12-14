@@ -408,21 +408,34 @@ async def test_httpx_opt_in_traces_requests_and_unloads(
     assert ('ordinary request body' in serialized) is content
 
 
+@pytest.mark.parametrize('use_async', [False, True])
 @pytest.mark.parametrize('content', [False, True])
 async def test_httpx_span_keeps_a_rejected_header_value_only_with_content(
-    recorder: Recorder, monkeypatch: pytest.MonkeyPatch, content: bool
+    recorder: Recorder, monkeypatch: pytest.MonkeyPatch, content: bool, use_async: bool
 ) -> None:
-    """A failed request keeps the message the transport echoed, in its event and status, only with content on."""
+    """A failed request keeps the message the transport echoed, in its event and status, only with content on.
+
+    The instrumentor opens a sync and an async client's span on separate paths; the model SDKs and MCP use the async one.
+    """
 
     def reject(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
         raise httpx.LocalProtocolError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
 
+    async def reject_async(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
+
     monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', reject)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', reject_async)
     plugin = load_logfire(make_host(httpx=True, include_content=content, ui_events=False))
     await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     try:
-        with httpx.Client() as client, pytest.raises(httpx.LocalProtocolError):
-            client.get('https://example.com/test')
+        if use_async:
+            async with httpx.AsyncClient() as async_client:
+                with pytest.raises(httpx.LocalProtocolError):
+                    await async_client.get('https://example.com/test')
+        else:
+            with httpx.Client() as client, pytest.raises(httpx.LocalProtocolError):
+                client.get('https://example.com/test')
     finally:
         await close(plugin)
     events = [event for span in recorder.spans() for event in span.events if event.name == 'exception']
