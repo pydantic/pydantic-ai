@@ -130,7 +130,7 @@ SystemReminders(
 )
 ```
 
-Every reminder is sent as a system prompt, so the model reads it with the authority of your instructions. Static `Reminder` content and a `str` a dynamic callable returns are operator text, sent in system voice as written: return only text you wrote yourself. Static `Reminder` content that looks like a framework frame, such as a `<system>` tag, raises `UserError` when the `Reminder` is created. The built-in dynamic reminders never put text they didn't write in system voice.
+A static `Reminder` and a `str` a dynamic callable returns are operator text, sent as a system prompt as written, so the model reads them with the authority of your instructions: return only text you wrote yourself. Static `Reminder` content that looks like a framework frame, such as a `<system>` tag, raises `UserError` when the `Reminder` is created. The built-in dynamic reminders never put text they didn't write in system voice: text a model wrote, such as an `LLMReminder`'s, is `'none'` even when you configured the model, because [text gets the authority of whoever wrote it](../capabilities/custom.md#where-the-content-came-from).
 
 `GoalReanchor` doesn't quote the user at all: it points the model back at the user's first request, which is already in the conversation. `LLMReminder` returns a `GeneratedReminder`, a distinct type rather than a `str`, so string operations can't turn the generated text into operator text; a wrapper that passes it through keeps it as data.
 
@@ -199,6 +199,34 @@ Without a durability engine, generation runs directly in all three cases, with t
 - `TrajectoryJudge` asks whether the run is on track and adds nothing to the history when it is. Outside durable execution it runs alongside the agent, so it adds no latency, and it reads the opening request and the most recent activity within `window` tokens, tool calls and results included. An evaluation error is raised on the run, so give it an `agent` with a fallback model if it should degrade instead.
 
 Use `LLMReminder` for a regular, model-written refresher of the goal, and `TrajectoryJudge` to correct a run only when it goes off course. For plain goal re-anchoring with no model call, use `GoalReanchor`.
+
+## Restating changed instructions
+
+An instruction with [`on_change='append'`](../agent.md#appending-instruction-changes) keeps its first value in the cached prefix and delivers each change later in the conversation. Some smaller models, such as Ministral on Mistral's API, keep following the first value after it has changed, because the change arrives as a later system message and the first value is the one at the start. Frontier models generally don't need anything extra.
+
+`RestateChangedInstructions` is an opt-in capability for those models. On each request it compares every appending instruction with the value it had when the conversation's instructions were last opened, and repeats the current text of each one that differs at the tail of the request, as written, in one request-scoped reminder. It repeats nothing before an instruction changes or once it is back to its first value, makes no model call, and is separate from `SystemReminders`. An appending instruction first added later in the conversation has no first value to compare with, so it's repeated on every request until the conversation's instructions are next opened, for example by compaction.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness.system_reminders import RestateChangedInstructions
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    capabilities=[RestateChangedInstructions(names=['mode'])],
+)
+
+
+@agent.instructions(name='mode', on_change='append')
+def mode() -> str:
+    return 'Reply in English.'
+```
+
+`names` limits it to the named instructions (as in `@agent.instructions(name=...)`); by default it covers every one. Only the agent's own and a run's own instructions are repeated, not a capability's or a toolset's, and an instruction with `on_change='rewrite'` has nothing to repeat.
+
+- **Cost:** after a change, one extra request-scoped part per request, at the tail and outside the cached prefix, carrying the instruction's text. It isn't kept in the model's later requests. For an instruction whose text changes on every request, such as one that includes the time, leave it out with `names=`.
+- **When it doesn't help:** if the static instructions contradict the change, the model still has two conflicting statements. Keep a rule that changes out of the static instructions and give it its own instruction function.
+- **With a capability that redacts instructions:** `RestateChangedInstructions` sits innermost (see [ordering constraints](../capabilities/custom.md#ordering)), so a capability that rewrites or redacts instructions in `before_model_request` runs before the text is copied, whatever the list order. The exception is another innermost capability listed after it.
+- **With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback]:** the reminder is built once per request, from the instructions as resolved for the first candidate, and every candidate the request falls back to gets that same reminder. An instruction whose text depends on `ctx.model` is repeated with the first candidate's value.
 
 ## Observing reminders
 
