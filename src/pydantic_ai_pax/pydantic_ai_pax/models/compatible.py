@@ -1,8 +1,10 @@
-"""Connect to a trusted vLLM server using core's OpenAI-compatible provider."""
+"""Connect to a trusted server with an OpenAI- or Anthropic-compatible API, such as vLLM, and list its `/v1/models`."""
 
 import json
+import os
 from collections.abc import Mapping
 from functools import partial
+from typing import TYPE_CHECKING
 
 import httpx
 import httpx2
@@ -25,21 +27,28 @@ from typing_extensions import override
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIAPIKey
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.providers.vllm import VLLMProvider
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.api_keys import KeyReference, prompt_api_key, resolve_key, save_key_connection
 from pydantic_ai_pax.config.credential_store import load_codex_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import COMPATIBLE, DEPRECATED_CONNECTIONS
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
+
+if TYPE_CHECKING:
+    from pydantic_ai.models.anthropic import AnthropicModel
+
+OPENAI, ANTHROPIC = COMPATIBLE
 
 MAX_RETRIES = 5
 """Retries per request, with the OpenAI SDK's exponential backoff and jitter (0.5s doubling to 8s)."""
 
 
 class RetryingClient(AsyncOpenAI):
-    """Also retry 403: a gateway in front of vLLM, such as Cloudflare, can send one under load for a valid key.
+    """Also retry 403: a gateway in front of a server, such as Cloudflare, can send one under load for a valid key.
 
     Bounded by `max_retries` like every other retry, so a revoked key still fails. 401 is not retried.
     """
@@ -51,8 +60,8 @@ class RetryingClient(AsyncOpenAI):
         return response.status_code == 403 and response.headers.get('x-should-retry') != 'false'
 
 
-class RetryingProvider(VLLMProvider):
-    """Core's vLLM provider with a `RetryingClient`; the provider still owns, refreshes, and closes its HTTP client."""
+class RetryingProvider(OpenAICompatibleProvider):
+    """Core's OpenAI-compatible provider with a `RetryingClient`; it still owns, refreshes, and closes its HTTP client."""
 
     @override
     def _create_openai_client(
@@ -85,7 +94,7 @@ class ServedModel(BaseModel):
 
     id: str = Field(min_length=1)
     max_model_len: int | None = None
-    """The context length vLLM serves the model with; LoRA cards and other OpenAI-compatible servers omit it."""
+    """The context length vLLM serves the model with; LoRA cards and other servers omit it."""
     context_length: int | None = None
     """The context length OpenAI-compatible proxies and gateways advertise when `max_model_len` is omitted."""
 
@@ -126,14 +135,21 @@ def api_url(value: str) -> str:
 
 
 async def discover(
-    connection: Connection, *, transport: httpx.AsyncBaseTransport | None = None
+    connection: Connection, *, provider: str = OPENAI, transport: httpx.AsyncBaseTransport | None = None
 ) -> dict[str, int | None]:
     """Each served model's name and context length; query only the requested endpoint, never across redirects."""
     token = await to_thread.run_sync(partial(resolve_key, token=connection.token), abandon_on_cancel=True)
-    headers = {'Authorization': f'Bearer {token}'} if token else {}
+    if provider == ANTHROPIC:
+        # Anthropic's List Models API (https://docs.anthropic.com/en/api/models-list) requires `anthropic-version`
+        # and returns 20 models unless asked for up to 1000; later pages (`has_more`) are not fetched.
+        headers = {'anthropic-version': '2023-06-01', **({'x-api-key': token} if token else {})}
+        params = {'limit': 1000}
+    else:
+        headers = {'Authorization': f'Bearer {token}'} if token else {}
+        params = {}
     async with httpx.AsyncClient(transport=transport, timeout=20, follow_redirects=False, trust_env=False) as client:
         try:
-            response = await client.get(f'{api_url(connection.url)}/models', headers=headers)
+            response = await client.get(f'{api_url(connection.url)}/models', headers=headers, params=params)
             response.raise_for_status()
         except httpx.HTTPError:
             raise UserError('Model discovery failed. Check the server URL, token, and connectivity.') from None
@@ -146,18 +162,22 @@ async def discover(
     return {model.id: model.context_window for model in sorted(served, key=lambda model: model.id)}
 
 
-def save_connection(connection: Connection, *, account: str = 'vllm') -> None:
-    """Keep credentials out of command history and SQLite; `account` is `vllm@PROFILE` for a profile."""
+def save_connection(connection: Connection, *, account: str = OPENAI) -> None:
+    """Keep credentials out of command history and SQLite; `account` is `PROVIDER@PROFILE` for a profile."""
     value = connection.model_dump(mode='json')
     if isinstance(connection.token, SecretStr):
         value['token'] = connection.token.get_secret_value()
     save_key_connection(value=json.dumps(value), account=account, token=connection.token)
 
 
-def model(name: str, *, base_url: str | None = None) -> OpenAIChatModel:
-    """Resolve a saved vLLM selection through core, without global API-key fallbacks."""
+def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | AnthropicModel':
+    """Build a saved connection's model, never with the environment's API keys."""
     ref = parse_model(name)
-    setup = '/model add > vllm' if ref.profile is None else f'/login {ref.account}'
+    provider = DEPRECATED_CONNECTIONS.get(ref.provider, ref.provider)
+    if ref.profile is not None:
+        setup = f'/login {ref.account}'
+    else:
+        setup = f'/model add > {provider}' + (f', then use {provider}:{ref.name}' if provider != ref.provider else '')
     raw = load_codex_credentials(account=ref.account)
     if raw is None:
         raise UserError(f'Connect first through {setup}.')
@@ -165,44 +185,73 @@ def model(name: str, *, base_url: str | None = None) -> OpenAIChatModel:
         connection = Connection.model_validate_json(raw)
     except ValidationError:
         raise UserError(f'Stored connection is invalid. Reconfigure through {setup}.') from None
-    provider = RetryingProvider(
-        base_url=base_url or api_url(connection.url), api_key=resolve_key(token=connection.token) or 'not-required'
+    key = resolve_key(token=connection.token) or 'not-required'
+    if provider == ANTHROPIC:
+        if os.environ.get('ANTHROPIC_CUSTOM_HEADERS'):
+            # The Anthropic SDK would send them, maybe with another service's token, to this server (#17801).
+            raise UserError(f'Unset ANTHROPIC_CUSTOM_HEADERS to use {name}: it would be sent to this server.')
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
+
+        class CompatibleProvider(AnthropicProvider):
+            """Records the server as itself, so Anthropic's signed thinking and results never cross to or from it."""
+
+            @property
+            @override
+            def name(self) -> str:
+                return ANTHROPIC
+
+            @property
+            @override
+            def canonical_system(self) -> str:
+                return ANTHROPIC
+
+        # The Anthropic SDK adds `/v1` itself; the key placeholder keeps `ANTHROPIC_API_KEY` from being sent.
+        root = (base_url or api_url(connection.url)).rstrip('/').removesuffix('/v1')
+        return AnthropicModel(ref.name, provider=CompatibleProvider(base_url=root, api_key=key))
+    # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back.
+    openai = RetryingProvider(
+        ref.provider, base_url=base_url or api_url(connection.url), api_key=key, profile=VLLMProvider.model_profile
     )
-    return OpenAIChatModel(ref.name, provider=provider)
+    return OpenAIChatModel(ref.name, provider=openai)
 
 
-def choose(names: list[str]) -> str | None:  # pragma: no cover -- terminal ownership.
+def choose(names: list[str], provider: str) -> str | None:  # pragma: no cover -- terminal ownership.
     """Pick one discovered model in Termflow."""
-    builder = MenuBuilder('vLLM models').items([MenuItem(name, value=name) for name in names])
+    builder = MenuBuilder(f'{provider} models').items([MenuItem(name, value=name) for name in names])
     result = slash_search(builder, footer='Enter select - Esc cancel', key_source=menu_key).run()
     return result.item.value if not result.cancelled and result.item and isinstance(result.item.value, str) else None
 
 
-async def connect(context: CommandContext, args: list[str]) -> str:
+def _saved(provider: str) -> str | None:
+    """The saved connection, else for `openai-compatible` the one a deprecated `vllm` connection saved."""
+    legacy = [old for old, new in DEPRECATED_CONNECTIONS.items() if new == provider]
+    return next(filter(None, (load_codex_credentials(account=name) for name in (provider, *legacy))), None)
+
+
+async def connect(context: CommandContext, provider: str) -> str:
     """Prompt privately, discover models, then persist only after selection."""
-    if args:
-        raise ValueError('Usage: /vllm (URL and optional token are prompted separately)')
     try:
-        raw = await to_thread.run_sync(partial(load_codex_credentials, account='vllm'), abandon_on_cancel=True)
+        raw = await to_thread.run_sync(partial(_saved, provider), abandon_on_cancel=True)
         connection = Connection.model_validate_json(raw) if raw else None
     except (ValidationError, UserError):
         connection = None
     if connection is not None:
-        action = await run_worker(connection_action)
+        action = await run_worker(partial(connection_action, provider))
         if action is None:
             return 'Connection cancelled.'
         if action == 'configure':
             connection = None
     if connection is None:
-        connection = await prompt_connection()
+        connection = await prompt_connection(provider)
     if connection is None:
         return 'Connection cancelled.'
-    served = await discover(connection)
-    selected = await run_worker(lambda: choose(list(served)))
+    served = await discover(connection, provider=provider)
+    selected = await run_worker(lambda: choose(list(served), provider))
     if selected is None:
         return 'Connection cancelled.'
-    await to_thread.run_sync(save_connection, connection, abandon_on_cancel=True)
-    name = f'vllm:{selected}'
+    await to_thread.run_sync(partial(save_connection, connection, account=provider), abandon_on_cancel=True)
+    name = f'{provider}:{selected}'
     if (window := served[selected]) is not None and window > 0:
         await to_thread.run_sync(partial(default_context_window, context.store, name, window), abandon_on_cancel=True)
     return context.set_setting(['model', name])
@@ -215,11 +264,11 @@ def default_context_window(store: SettingsStore, model: str, window: int) -> Non
         store.save_model_settings(model, {**saved, 'context_window': window})
 
 
-async def prompt_connection() -> Connection | None:
+async def prompt_connection(provider: str = OPENAI) -> Connection | None:
     """Collect connection details without recording them in history."""
     prompt: PromptSession[str] = PromptSession()
     try:
-        url = api_url(await prompt.prompt_async('vLLM server URL: '))
+        url = api_url(await prompt.prompt_async(f'{provider} server URL: '))
         token = await prompt_api_key(prompt=prompt, label='Token (optional, Enter for none): ', optional=True)
     except (EOFError, KeyboardInterrupt):
         return None
@@ -228,10 +277,10 @@ async def prompt_connection() -> Connection | None:
     return Connection(url=url, token=token if isinstance(token, KeyReference) else SecretStr(token))
 
 
-def connection_action() -> str | None:  # pragma: no cover -- real terminal.
+def connection_action(provider: str) -> str | None:  # pragma: no cover -- real terminal.
     """Reuse saved authentication or replace it from the provider menu."""
     result = (
-        MenuBuilder('vllm connection')
+        MenuBuilder(f'{provider} connection')
         .items([MenuItem('Browse models', value='browse'), MenuItem('Reconfigure connection', value='configure')])
         .key_source(menu_key)
         .build()

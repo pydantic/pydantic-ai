@@ -17,15 +17,12 @@ from pydantic_ai_pax.config import AccountSettings
 from pydantic_ai_pax.config.api_keys import forget_connection
 from pydantic_ai_pax.config.credential_store import has_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
-from pydantic_ai_pax.models import hosted
+from pydantic_ai_pax.models import CONNECTIONS, DEPRECATED_CONNECTIONS, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, provider_of, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
 
 SUBSCRIPTIONS = ('openai-codex', 'github-copilot')
 """Sign-ins Pax ships, whose default account is a browser or device login."""
-
-CONNECTIONS = ('openrouter', 'vllm')
-"""Providers whose account is a saved connection; the default one is what `/model add` connects."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -219,8 +216,12 @@ def login_choices(plugins: Mapping[str, PluginLogin]) -> list[LoginChoice]:
                 profiles=plugin.profile_handler is not None,
             )
         )
-    choices += [LoginChoice(login=name, provider=name, kind='connection', profiles=True) for name in CONNECTIONS]
-    taken = {choice.provider for choice in choices}
+    choices += [
+        LoginChoice(login=name, provider=name, kind='connection', profiles=True)
+        for name in CONNECTIONS
+        if name not in DEPRECATED_CONNECTIONS
+    ]
+    taken = {choice.provider for choice in choices} | set(DEPRECATED_CONNECTIONS)
     choices += [
         LoginChoice(login=name, provider=name, kind='api key', profiles=True)
         for name in _keyed_providers()
