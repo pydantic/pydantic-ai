@@ -116,7 +116,7 @@ class WebService:
         self.host = host
         self.live: LiveSessions = host.live if host.live is not None else HostSessions(host)
         """The process's live sessions; a host built outside Pax's loader is its own one."""
-        self.hub = Hub(default=self.default_id)
+        self.hub = Hub(default=self._default_id)
         self.answerer = BrowserAnswerer(
             publish=self._question,
             terminal=terminal,
@@ -198,7 +198,7 @@ class WebService:
             return None
         return self.channel(next((session for session in sessions if session.id == self._chosen), sessions[-1]))
 
-    def default_id(self) -> str | None:
+    def _default_id(self) -> str | None:
         return None if (found := self._default()) is None else found.id
 
     def current(self) -> SessionChannel:
@@ -227,7 +227,7 @@ class WebService:
 
     def _kept(self, channel: SessionChannel) -> bool:
         """Whether archiving or deleting its conversation is refused even while idle: the terminal's, launch, or default."""
-        return channel.session.id == self._focused() or channel.id in (self.host.session_id, self.default_id())
+        return channel.session.id == self._focused() or channel.id in (self.host.session_id, self._default_id())
 
     def _state(self, channel: SessionChannel) -> LiveState:
         session = channel.session
