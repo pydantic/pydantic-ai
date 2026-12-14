@@ -1957,7 +1957,7 @@ class FakeDaytonaSecrets:
         self.descriptions[secret_id] = getattr(params, 'description')
 
     async def list(self, cursor: str | None = None, name: str | None = None) -> object:
-        # One secret a page, so a sweep follows the cursor.
+        # One secret a page, so `_secret_of` must follow the cursor.
         items = [
             SimpleNamespace(id=id, name=n, description=self.descriptions.get(id))
             for id, (n, _, _) in self.secrets.items()
@@ -2001,12 +2001,6 @@ def fake_daytona(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'Iterator[t
             return sandbox
 
         made.create = create_with_labels  # type: ignore[method-assign]
-
-        async def list_sandboxes() -> 'AsyncIterator[FakeDaytonaSandbox]':
-            for made_sandbox in fake.sandboxes:
-                yield made_sandbox
-
-        made.list = list_sandboxes  # type: ignore[attr-defined]
         return made
 
     monkeypatch.setattr('pydantic_ai_harness.daytona_sandbox._backend.daytona', daytona)
