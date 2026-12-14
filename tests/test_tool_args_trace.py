@@ -7,7 +7,9 @@ makes exactly that change; `tests/test_logfire.py` covers the same rules through
 from __future__ import annotations
 
 import json
+import warnings
 from collections import OrderedDict, deque
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -429,9 +431,9 @@ def test_a_bytes_argument_is_never_encoded_while_tracing(monkeypatch: pytest.Mon
     """A large payload costs milliseconds to encode, and a call is snapshotted several times."""
     encoded: list[object] = []
 
-    def encode(value: Any) -> str:
+    def encode(value: Any, *, warnings: bool = True) -> str:
         encoded.append(value)
-        return serialize_any(value)
+        return serialize_any(value, warnings=warnings)
 
     monkeypatch.setattr(_tool_args_trace, 'serialize_any', encode)
     payload = b'\xff' * 1024
@@ -466,3 +468,63 @@ def test_a_rejected_call_whose_arguments_are_not_json_and_were_changed_marks_the
     trace.raw_validated({'url': 'x'})
 
     assert json.loads(trace.masked_rejected_arguments(ToolCallPart('tool', '{not json'))) == REDACTED
+
+
+class _Credentials(BaseModel):
+    token: str
+
+
+class _RaisingRepr:
+    def __repr__(self) -> str:
+        raise RuntimeError('repr raises')
+
+    __str__ = __repr__
+
+
+class _RaisingItems(Mapping[str, int]):
+    def __getitem__(self, key: str) -> int:
+        return 1
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(['a'])
+
+    def __len__(self) -> int:
+        return 1
+
+    def items(self):
+        raise RuntimeError('items raises')
+
+
+class _SerializesAsCredentials:
+    """An object that pydantic serializes with another type's schema, so a field value of the wrong type warns."""
+
+    __pydantic_serializer__ = _Credentials.__pydantic_serializer__
+
+    def __init__(self) -> None:
+        self.token = b'b'
+
+
+def test_taking_a_snapshot_emits_no_serializer_warning():
+    value = _SerializesAsCredentials()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        trace = executed({'credentials': value}, {'credentials': value})
+        masked(trace, {'credentials': 'x'})
+
+    assert caught == []
+
+
+@pytest.mark.parametrize(
+    'raising',
+    [
+        pytest.param(lambda: frozenset({_RaisingRepr(), _RaisingRepr()}), id='set-of-objects-with-a-raising-repr'),
+        pytest.param(_RaisingItems, id='mapping-whose-items-raises'),
+        pytest.param(lambda: {_RaisingRepr(): 1}, id='key-whose-str-raises'),
+    ],
+)
+def test_an_argument_whose_snapshot_raises_marks_only_its_key(raising: Any):
+    value = raising()
+    trace = executed({'url': 'u', 'raising': value}, {'url': 'u', 'raising': value})
+
+    assert masked(trace, {'url': 'u', 'raising': 'x'}) == {'url': 'u', 'raising': REDACTED}

@@ -539,12 +539,12 @@ def _replace_in_container(
         active.discard(identity)
 
 
-def serialize_any(value: Any) -> str:
+def serialize_any(value: Any, *, warnings: bool = True) -> str:
     try:
         try:
-            return ANY_ADAPTER.dump_python(value, mode='json')
+            return ANY_ADAPTER.dump_python(value, mode='json', warnings=warnings)
         except UnicodeDecodeError:
-            return _BASE64_ANY_ADAPTER.dump_python(value, mode='json')
+            return _BASE64_ANY_ADAPTER.dump_python(value, mode='json', warnings=warnings)
     except Exception:
         try:
             return str(value)

@@ -104,7 +104,7 @@ def _comparable_container(value: Any, path: tuple[int, ...]) -> _Comparable:
     if issubclass(cls, Iterator):
         # Serializing a one-shot iterator, such as pydantic's `Iterable[int]` argument, would drain it before the tool runs.
         return _Opaque(value, '[iterator]')
-    return _Opaque(value, serialize_any(value))
+    return _Opaque(value, serialize_any(value, warnings=False))
 
 
 def _subclass_items(value: Any) -> dict[str, Any] | None:
@@ -123,12 +123,21 @@ def _subclass_items(value: Any) -> dict[str, Any] | None:
 
 
 def _snapshot(args: Mapping[str, Any] | None) -> _Comparable:
-    return {str(key): _comparable(value) for key, value in (args or {}).items()}
+    """The arguments for comparing. Taking it never raises and never warns, so a call runs as it does without a trace."""
+    snapshot: dict[str, _Comparable] = {}
+    for key, value in (args or {}).items():
+        try:
+            snapshot[str(key)] = _comparable(value)
+        except Exception:
+            # Reading the value failed (a `__repr__` or `Mapping.items` that raises, nesting deeper than the stack),
+            # so it stands as a value equal to no other, which marks its key.
+            snapshot[str(key)] = _Opaque(object(), None)
+    return snapshot
 
 
 def _json_snapshot(args: Mapping[str, Any] | None) -> JsonValue:
     """The arguments as JSON values, with a string a JSON encoder cannot take left as it is."""
-    return {str(key): serialize_any(value) for key, value in (args or {}).items()}
+    return {str(key): serialize_any(value, warnings=False) for key, value in (args or {}).items()}
 
 
 def _model_json(call: ToolCallPart) -> JsonValue:
