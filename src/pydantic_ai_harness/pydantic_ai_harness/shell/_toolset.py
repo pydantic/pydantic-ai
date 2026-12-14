@@ -203,7 +203,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         self._register_tools()
 
     def _register_tools(self) -> None:
-        command_metadata = {'code_arg_name': 'command', 'code_arg_language': 'shell'}
+        command_metadata = {'code_arg_name': 'command', 'code_arg_language': 'shell', NATIVE_IN_CODE_MODE: True}
         registrations: dict[str, Callable[..., Awaitable[str | ToolReturn[str]]]] = {
             'run_command': self.run_command,
             'start_command': self.start_command,

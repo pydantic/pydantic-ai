@@ -149,7 +149,7 @@ These tools stay regular tool calls:
   match only its own class.
 
 To fold a code-execution tool, or one marked `NATIVE_IN_CODE_MODE`, anyway, set `FOLD_INTO_CODE_MODE`
-(from `pydantic_ai_harness.code_mode`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so
+(from `pydantic_ai_harness`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so
 instrumentation and other capabilities still treat it as code.
 
 ### Tool Search
