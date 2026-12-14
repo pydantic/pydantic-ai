@@ -53,6 +53,8 @@ from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu
 
+pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
+
 FANCY = """
 from pydantic import BaseModel
 from pydantic_ai_pax.plugins import Plugin, PluginHost
