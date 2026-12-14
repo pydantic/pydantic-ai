@@ -405,8 +405,8 @@ def _prompt_only(text: str) -> None:
     """Refuse a `/command` or `!` shell line, which would run in a workspace's session with no one to confirm it."""
     if expand_bare_command(text).lstrip().startswith(('/', '!')):
         raise ValueError(
-            'Send prompts only. A `/command`, such as `/workspaces destroy`, or a `!` shell line would run in the '
-            'workspace with no one to confirm it; ask the user to type it themselves.'
+            'Send prompts only. A `/command`, such as `/workspaces destroy`, or a `!` shell line, which runs only in '
+            'the terminal, would run in the workspace with no one to confirm it; ask the user to run it themselves.'
         )
 
 

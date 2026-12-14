@@ -2308,8 +2308,8 @@ ask that way. Its questions show only in the orchestrator chat and only you answ
 never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` or `!` shell line would run in the
 workspace's session with no one there to confirm it (`/workspaces destroy` there, for one), so the
-tools refuse it, before starting a session, and the model asks you to type it yourself. A settings
-dialog you open in the page never shows to the orchestrator.
+tools refuse it, before starting a session, and the model asks you to run it yourself (a `!` line
+only in the terminal). A settings dialog you open in the page never shows to the orchestrator.
 
 **Approving is yours.** An approval a workspace's session asks for waits for you in that
 session's page or the terminal: a tool call `/permissions` holds, a `requires_approval=True` tool's
