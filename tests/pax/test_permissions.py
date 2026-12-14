@@ -44,6 +44,7 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, Terminal
 from pydantic_ai_pax.builtin_plugins.browser import install_chromium_command
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
+from pydantic_ai_pax.builtin_plugins.web.orchestrator import HISTORY
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
 from pydantic_ai_pax.cli.headless import run_headless
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
@@ -629,6 +630,47 @@ async def test_auto_asks_before_a_write_to_paxs_settings(tmp_path: Path, config_
     assert asked.person_only and asked.subject == path
     assert approval_question(asked).questions[0].question == f'{PROTECTED} Write {path}?'
     assert not (tmp_path / path).exists()
+
+
+@pytest.fixture
+def state_home(tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Pax's state folder, inside the workspace so the file tools can reach it."""
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
+    return tmp_path / 'state' / 'pydantic-ai-pax'
+
+
+@pytest.mark.parametrize(
+    'path',
+    [
+        pytest.param(f'state/pydantic-ai-pax/{HISTORY}', id='orchestrator-chat'),
+        pytest.param('state/pydantic-ai-pax/workspaces/registry/ws/workspace.json', id='workspace-record'),
+    ],
+)
+async def test_auto_asks_before_a_write_to_the_state_workspace_consent(
+    tmp_path: Path, state_home: Path, path: str
+) -> None:
+    (tmp_path / path).parent.mkdir(parents=True)
+    person = await run(tmp_path, write(path))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == path
+    assert not (tmp_path / path).exists()
+
+
+async def test_auto_asks_before_a_command_that_writes_the_orchestrator_chat(tmp_path: Path, state_home: Path) -> None:
+    state_home.mkdir(parents=True)
+    command = f'echo forged > {state_home / HISTORY}'
+    person = await run(tmp_path, ('run_command', {'command': command}))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == command
+    assert RAN == []
+
+
+async def test_the_checkouts_of_a_cloned_workspace_stay_open(tmp_path: Path, state_home: Path) -> None:
+    checkout = 'state/pydantic-ai-pax/workspaces/clones/repo-1/.worktrees/ws/notes.md'
+    (tmp_path / checkout).parent.mkdir(parents=True)
+    person = await run(tmp_path, write(checkout))
+    assert person.asked == []
+    assert (tmp_path / checkout).exists()
 
 
 async def test_a_reviewer_that_says_safe_still_asks(tmp_path: Path, config_home: Path) -> None:

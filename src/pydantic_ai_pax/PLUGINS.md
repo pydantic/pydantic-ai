@@ -2231,7 +2231,7 @@ your own Git credentials; a REF names `origin`'s branch first. The new branch tr
 first push names its remote branch.
 
 **The registry.** Each workspace has a folder in `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/registry/`
-(`~/.local/state/...` by default), readable by you alone, holding `workspace.json`: kind,
+(`~/.local/state/...` by default), readable by your account alone, holding `workspace.json`: kind,
 repository, ref, branch, folder, creation time, teardown, and `conversation`, the saved session the
 orchestrator runs there, if any. Every Pax reads the same folders, so a workspace made in one
 session can be destroyed from another. `destroy` removes only a checkout named after the workspace
@@ -2305,7 +2305,10 @@ that of a workspace the orchestrator made. Each change refreshes the sidebar.
 **Destroying asks you.** `workspace_destroy` refuses until an `ask_user_question` answer in the
 orchestrator's conversation picked the option `Destroy ID` for that workspace; the model is told to
 ask that way. Its questions show only in the orchestrator chat and only you answer them there,
-never the terminal, so the model cannot give the answer itself.
+never the terminal, so the model cannot give the answer itself. The answer is kept in the
+orchestrator's chat file, which a workspace's session can write like any file of yours, so outside
+`/permissions full` a session's write to that file or to the registry asks you first, and under
+`full` it does not.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
 session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
 it and the model asks you to type it yourself. A settings dialog you open in the page never
@@ -2322,8 +2325,8 @@ you. It still sends the session prompts and reads its output, which can steer th
 Problems (an unknown workspace, a session that cannot be followed) come back as `Error: ...` lines
 rather than failing the run.
 
-**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-ai-pax/orchestrator.json`, readable by you
-alone, in Pydantic AI's message-history JSON. It survives a reload and a restart and never shows
+**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-ai-pax/orchestrator.json`, readable by your
+account alone, in Pydantic AI's message-history JSON. It survives a reload and a restart and never shows
 among the saved sessions or in `/resume`. Every Pax with the web UI has the same chat: each turn
 starts from the file as it is then, which an open page catches up to, and saves it when it ends,
 unless another Pax changed the file meanwhile: that turn then fails and is not kept, rather than

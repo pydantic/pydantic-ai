@@ -61,7 +61,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
+from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir, state_dir
 from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
@@ -143,7 +143,9 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
     project's `.pax/` and `.clai/` folders, the user's Git config files, and every repository's `.git/hooks/` and
-    Git config files, including a submodule's, each as written and resolved.
+    Git config files, including a submodule's, each as written and resolved. The orchestrator's chat file and the
+    workspace registry in Pax's state folder too, which `workspace_destroy` reads the user's consent from. The rest
+    of that folder stays open, as the checkouts of a cloned workspace are under it.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
@@ -152,6 +154,8 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
         directories.append(store.plugins_dir)
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
     directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
+    state = state_dir()
+    directories += [state / 'orchestrator.json', state / 'workspaces' / 'registry']
     patterns = [form for directory in directories for form in _spellings(directory)]
     if store is not None:
         # The database's `-wal`, `-shm`, and `-journal` files too.
