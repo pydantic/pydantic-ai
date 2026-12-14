@@ -633,7 +633,8 @@ def _declared_plugin_id(connection: sqlite3.Connection, plugin_id: str) -> str:
 
 def _model_in_use(connection: sqlite3.Connection, name: str) -> bool:
     """Whether a saved model preference names `name`."""
-    rows = connection.execute('SELECT value_json FROM settings WHERE key IN (?, ?, ?)', MODEL_PREFERENCES)
+    placeholders = ', '.join('?' * len(MODEL_PREFERENCES))
+    rows = connection.execute(f'SELECT value_json FROM settings WHERE key IN ({placeholders})', MODEL_PREFERENCES)
     return any(_JSON.validate_json(row[0]) == name for row in rows)
 
 
