@@ -2246,6 +2246,48 @@ async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Pat
     assert not response.auth_methods
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX fd redirection test')
+@pytest.mark.parametrize('failing', ['dup', 'dup2'])
+async def test_serve_acp_closes_its_fds_when_redirecting_stdout_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """A failed stdout redirect closes the fds it duplicated; local fd handling with no provider request, so not a VCR test."""
+    r_out, w_out = os.pipe()
+    r_err, w_err = os.pipe()
+    duplicated: list[int] = []
+    dup = os.dup
+
+    def recording_dup(fd: int) -> int:
+        if failing == 'dup' and duplicated:
+            raise OSError('redirect failed')
+        duplicated.append(new := dup(fd))
+        return new
+
+    def failing_dup2(fd: int, fd2: int) -> None:
+        raise OSError('redirect failed')
+
+    with os.fdopen(w_out, 'w', encoding='utf-8') as out, os.fdopen(w_err, 'w', encoding='utf-8') as err:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, 'stdout', out)
+            patch.setattr(sys, 'stderr', err)
+            patch.setattr(os, 'dup', recording_dup)
+            patch.setattr(os, 'dup2', failing_dup2)
+            with pytest.raises(OSError, match='redirect failed'):
+                await pax_acp.serve_acp(
+                    workspace=tmp_path,
+                    model=TestModel(),
+                    store=SettingsStore(tmp_path / 'config.db'),
+                    usage_limits=UsageLimits(),
+                )
+            assert sys.stdout is out
+    os.close(r_out)
+    os.close(r_err)
+    assert len(duplicated) == (1 if failing == 'dup' else 2)
+    for fd in duplicated:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
 async def test_acp_plugin_host_model_settings_include_saved_overrides(tmp_path: Path) -> None:
     """`host.model_settings(name)` in ACP merges family defaults and saved overrides for any model, as the shell does."""
     store = SettingsStore(tmp_path / 'config.db')
