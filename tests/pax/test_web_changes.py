@@ -554,7 +554,10 @@ async def test_git_scopes_ignore_config_helpers_and_hooks(
 
 
 async def test_git_is_asked_only_for_what_a_session_scope_can_show(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without file tool calls there is no commit to read: only a turn's search for other changes runs Git."""
+    """Without file tool calls there is no commit to read: only a turn's search for other changes runs Git.
+
+    Not a VCR test: it counts local Git calls, with no provider request.
+    """
     asked: list[str] = []
     git, run_git = changes_module.git, changes_module.run_git
 
@@ -583,7 +586,9 @@ async def test_git_is_asked_only_for_what_a_session_scope_can_show(repo: Path, m
 
 
 def test_windows_paths_are_shown_relative_to_their_workspace() -> None:
-    """A unit test: a Windows workspace cannot be reached through `session_changes` on a POSIX test host."""
+    """Not a VCR test: path handling is local, with no provider request, and a Windows workspace cannot be reached
+    through `session_changes` on a POSIX test host.
+    """
     shown = changes_module._shown_path  # pyright: ignore[reportPrivateUsage]
     workspace = PureWindowsPath('C:/Users/me/repo')
     assert shown(r'src\a.py', workspace) == 'src/a.py'
