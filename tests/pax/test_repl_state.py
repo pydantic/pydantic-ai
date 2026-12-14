@@ -437,6 +437,7 @@ async def test_a_user_cell_runs_in_the_session_monty(workspace: Path) -> None:
 
     # Told once: the next prompt carries no note.
     await shell.run_turn(TurnStart(text='again'), headless=True)
+    assert asker.prompts == ['what is x + 1?', 'again']
     assert len(sent_cells(shell.session)) == 2
 
 
