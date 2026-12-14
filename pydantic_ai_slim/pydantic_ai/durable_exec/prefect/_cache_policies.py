@@ -31,6 +31,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
 
+from ._request_settings import dispatched_request_settings
+
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
@@ -462,6 +464,12 @@ class PrefectAgentInputs(CachePolicy):
         inputs_without_toolset_tools = _replace_toolset_tools(inputs)
         inputs_with_hashable_context = _replace_run_context(inputs_without_toolset_tools)
         filtered_inputs = _strip_cache_excluded_fields(inputs_with_hashable_context)
+        if (dispatched := dispatched_request_settings()) is not None and dispatched.digest is not None:
+            # A model request whose capabilities added settings with `resolve_model_settings`, like a tenant's
+            # credential, must not share a cache entry with one that got different ones: the inputs alone can be
+            # the same for two tenants' nested runs in one flow. Only the digest is keyed, and only when there are
+            # settings, so the keys of requests without them are what they were before.
+            filtered_inputs = {**filtered_inputs, '_resolved_settings_digest': dispatched.digest}
 
         return INPUTS.compute_key(task_ctx, filtered_inputs, flow_parameters, **kwargs)
 

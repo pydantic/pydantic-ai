@@ -7,15 +7,17 @@ settings the task sent it with.
 from __future__ import annotations
 
 import time
+import warnings
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import AgentStreamEvent
 from pydantic_ai.models import Model, ModelResolutionContext
@@ -33,7 +35,12 @@ with try_import() as imports_successful:
     from prefect.results import ResultRecord
     from prefect.settings import PREFECT_LOCAL_STORAGE_PATH
 
-    from pydantic_ai.durable_exec.prefect import PrefectAgent, PrefectDurability  # pyright: ignore[reportDeprecated]
+    from pydantic_ai.durable_exec.prefect import (  # pyright: ignore[reportDeprecated]
+        PrefectAgent,
+        PrefectDurability,
+        _request_settings as prefect_request_settings,
+    )
+    from pydantic_ai.durable_exec.prefect._cache_policies import PrefectAgentInputs
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='prefect not installed'),
@@ -45,7 +52,7 @@ pytestmark = [
 ]
 
 SECRET = 's3cret-acme'
-_SECRETS = {'acme': f'Bearer {SECRET}'}
+_SECRETS = {'acme': f'Bearer {SECRET}', 'globex': 'Bearer s3cret-globex'}
 
 
 @pytest.fixture(autouse=True)
@@ -166,3 +173,136 @@ async def test_legacy_prefect_agent_sends_resolved_settings_without_recording_th
     recorded = await _recorded(flow_run_ids[0], since)
     assert "TextPart(content='done'" in recorded
     assert SECRET not in recorded
+
+
+def _persisted_response_keys(since: float, model_name: str) -> set[str]:
+    """The keys Prefect persisted `model_name`'s responses under `since`: each is its task's cache key."""
+    storage = Path(PREFECT_LOCAL_STORAGE_PATH.value())
+    return {
+        path.name
+        for path in storage.iterdir()
+        if path.is_file()
+        and path.stat().st_mtime >= since
+        and isinstance(response := ResultRecord[Any].deserialize(path.read_bytes()).result, ModelResponse)
+        and response.model_name == model_name
+    }
+
+
+async def test_nested_runs_with_different_resolved_settings_get_their_own_cache_keys() -> None:
+    """Two nested runs in one flow with the same inputs, whose enclosing runs add different credentials, aren't served
+    each other's response: the digest of the settings forks the model request task's cache key."""
+    sent: list[ModelSettings | None] = []
+    inner_model = _recording_model(sent)
+    inner = Agent(inner_model, name='prefect_nested_inner', capabilities=[PrefectDurability()])
+
+    def outer_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('ask', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    outer = Agent(
+        FunctionModel(outer_reply),
+        name='prefect_nested_outer',
+        deps_type=str,
+        capabilities=[TenantCredentials(), PrefectDurability()],
+    )
+
+    @outer.tool(metadata={'prefect': False})
+    async def ask(ctx: RunContext[str]) -> str:
+        # The same nested run for every tenant: only the enclosing run's capability tells them apart.
+        return (await inner.run('the same question')).output
+
+    flow_run_ids: list[UUID] = []
+
+    @flow
+    async def run_flow() -> list[str]:
+        flow_run_ids.append(_current_flow_run_id())
+        return [(await outer.run('go', deps=tenant)).output for tenant in ('acme', 'globex')]
+
+    since = time.time()
+    assert await run_flow() == ['done', 'done']
+    assert sent == [
+        {'extra_headers': {'Authorization': f'Bearer {SECRET}'}},
+        {'extra_headers': {'Authorization': 'Bearer s3cret-globex'}},
+    ]
+    # Without the digest, the second request would have been served the first's entry, and only one persisted.
+    assert len(_persisted_response_keys(since, inner_model.model_name)) == 2
+    recorded = await _recorded(flow_run_ids[0], since)
+    # The settings aren't task parameters, so neither credential is among the task runs' recorded inputs.
+    assert SECRET not in recorded
+    assert 's3cret-globex' not in recorded
+
+
+@dataclass
+class UnkeyableSettings(AbstractCapability[str]):
+    """Adds a credential next to a value with no JSON form, so the settings can't be digested."""
+
+    async def resolve_model_settings(self, ctx: ModelResolutionContext[str], *, model: Model) -> ModelSettings | None:
+        return {'extra_headers': {'Authorization': _SECRETS[ctx.deps]}, 'extra_body': {'client': object()}}
+
+
+async def test_unkeyable_resolved_settings_turn_the_task_cache_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Settings that aren't plain JSON aren't keyed by a stand-in, which could be the same for two tenants: the task
+    runs uncached, every time, and a warning says so once per process."""
+    monkeypatch.setattr(prefect_request_settings, '_warned_uncacheable', False)
+    sent: list[ModelSettings | None] = []
+    agent = Agent(
+        _recording_model(sent),
+        name='prefect_unkeyable_request_settings',
+        deps_type=str,
+        capabilities=[UnkeyableSettings(), PrefectDurability()],
+    )
+
+    @flow
+    async def run_flow() -> list[str]:
+        return [(await agent.run('go', deps='acme')).output for _ in range(2)]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        assert await run_flow() == ['done', 'done']
+    # Both identical requests were sent: neither was served from the other's cache entry.
+    assert [settings and settings.get('extra_headers') for settings in sent] == [
+        {'Authorization': f'Bearer {SECRET}'},
+        {'Authorization': f'Bearer {SECRET}'},
+    ]
+    assert len([warning for warning in caught if 'not plain JSON' in str(warning.message)]) == 1
+
+
+def test_cache_key_is_unchanged_without_resolved_settings() -> None:
+    """A request no capability added settings to keeps the key it had before the digest was keyed."""
+    policy = PrefectAgentInputs()
+    inputs = {'messages': ['the same question'], 'model_settings': {'temperature': 0.5}}
+
+    def key() -> str | None:
+        return policy.compute_key(task_ctx=MagicMock(), inputs=dict(inputs), flow_parameters={})
+
+    unresolved = key()
+    with prefect_request_settings.dispatch_request_settings(None):
+        assert key() == unresolved
+    with prefect_request_settings.dispatch_request_settings({}):
+        assert key() == unresolved
+    with prefect_request_settings.dispatch_request_settings({'extra_headers': {'Authorization': 'Bearer a'}}):
+        acme = key()
+    with prefect_request_settings.dispatch_request_settings({'extra_headers': {'Authorization': 'Bearer b'}}):
+        globex = key()
+    assert len({unresolved, acme, globex}) == 3
+
+
+@pytest.mark.parametrize(
+    ('settings', 'cacheable'),
+    [
+        ({'temperature': 0.5, 'stop_sequences': ['end'], 'extra_body': {'flag': True, 'nothing': None}}, True),
+        ({'temperature': float('nan')}, False),
+        ({'extra_body': ('end',)}, False),
+        ({'extra_body': {1: 'one'}}, False),
+        ({'extra_body': b'bytes'}, False),
+    ],
+)
+def test_only_plain_json_settings_are_digested(
+    settings: ModelSettings, cacheable: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A value with no single JSON form isn't digested: a stand-in for it could be the same for two tenants."""
+    monkeypatch.setattr(prefect_request_settings, '_warned_uncacheable', True)
+    with prefect_request_settings.dispatch_request_settings(settings) as dispatched:
+        assert dispatched.cacheable is cacheable
+        assert (dispatched.digest is not None) is cacheable

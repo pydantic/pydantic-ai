@@ -86,6 +86,7 @@ from pydantic_ai.models._request_timeout import open_durable_unit_stream
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
@@ -2559,29 +2560,31 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         # recorded input doesn't keep growing with it (see `Model._durable_unit_messages`).
         async def request_segment(request: ModelRequestContext) -> ModelResponse:
             await _await_pending_event_dispatch(ctx.run_id)
-            return await operations.request(
-                ModelRequestParams(
-                    model_id,
-                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
-                    model_settings=request.model_settings,
-                    model_request_parameters=request.model_request_parameters,
-                    run_context=ctx,
-                    attempt=request.attempt,
+            async with self._model_request_dispatch_scope(ctx, request.model):
+                return await operations.request(
+                    ModelRequestParams(
+                        model_id,
+                        messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
+                        model_settings=request.model_settings,
+                        model_request_parameters=request.model_request_parameters,
+                        run_context=ctx,
+                        attempt=request.attempt,
+                    )
                 )
-            )
 
         async def request_stream_segment(request: ModelRequestContext) -> StreamedModelRequestResult:
             await _await_pending_event_dispatch(ctx.run_id)
-            return await operations.request_stream(
-                ModelRequestParams(
-                    model_id,
-                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
-                    model_settings=request.model_settings,
-                    model_request_parameters=request.model_request_parameters,
-                    run_context=ctx,
-                    attempt=request.attempt,
+            async with self._model_request_dispatch_scope(ctx, request.model):
+                return await operations.request_stream(
+                    ModelRequestParams(
+                        model_id,
+                        messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
+                        model_settings=request.model_settings,
+                        model_request_parameters=request.model_request_parameters,
+                        run_context=ctx,
+                        attempt=request.attempt,
+                    )
                 )
-            )
 
         async def cancel_suspended_response_segment(response: ModelResponse) -> None:
             await operations.cancel_suspended_response(
@@ -2706,6 +2709,19 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             count_tokens_operation,
         )
 
+    @asynccontextmanager
+    async def _model_request_dispatch_scope(self, ctx: RunContext[AgentDepsT], model: Model) -> AsyncIterator[None]:
+        """Entered on the workflow side around dispatching a model request's unit.
+
+        An engine whose cache key is computed before its unit runs, like Prefect's, resolves the request's
+        `resolve_model_settings` settings here, for the key and for the unit to read back.
+        """
+        yield
+
+    async def _unit_request_settings(self, ctx: RunContext[AgentDepsT], model: Model) -> ModelSettings | None:
+        """The settings capabilities add with `resolve_model_settings` to the request this unit sends."""
+        return await resolve_request_settings(ctx, model)
+
     async def _model_request_operation(self, params: ModelRequestParams) -> ModelResponse:
         response: ModelResponse | None = None
         start = AttemptStart()
@@ -2716,7 +2732,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             ):
                 # Added here, where the request is sent, so they're never part of the unit's recorded input.
                 model_settings = merge_request_settings(
-                    params.model_settings, await resolve_request_settings(durable_ctx, model)
+                    params.model_settings, await self._unit_request_settings(durable_ctx, model)
                 )
                 response = await model.request(params.messages, model_settings, params.model_request_parameters)
                 mark_context_window(response, model.model_name, model.context_window)
@@ -2763,7 +2779,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 durable_ctx,
             ):
                 model_settings = merge_request_settings(
-                    params.model_settings, await resolve_request_settings(durable_ctx, model)
+                    params.model_settings, await self._unit_request_settings(durable_ctx, model)
                 )
                 async with open_durable_unit_stream(
                     model, params.messages, model_settings, params.model_request_parameters, durable_ctx
