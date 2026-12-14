@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import tracemalloc
 import typing
 from collections.abc import Callable
 from copy import deepcopy
@@ -1162,6 +1163,22 @@ def test_unions_do_not_render_the_subtrees_they_compare_again_at_each_level(monk
     )
     # The chain resolves its leaf 2**depth times, and each level used to render every leaf below it again.
     assert len(renders) < 2 ** (depth + 1)
+
+
+def test_comparing_union_members_keeps_no_more_text_than_the_output_holds():
+    """A union level that kept its text would keep a copy of the text below it for each level of the chain."""
+    depth = 14
+    defs = _doubling_defs('B', depth, lambda ref: ref)
+    defs[f'B{depth}'] = {'type': 'string', 'const': 'a' * 1000}
+    tracemalloc.start()
+    try:
+        sig = FunctionSignature.from_schema(
+            name='memory', parameters_schema={'type': 'object', 'properties': {'x': _ref('B0')}, '$defs': defs}
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 5 * len(str(sig.params['x'].type))
 
 
 def test_recursive_non_object_type_ref_renders_any():

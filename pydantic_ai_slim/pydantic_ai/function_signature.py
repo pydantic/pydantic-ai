@@ -425,7 +425,7 @@ class FunctionSignature:
         types (e.g. both define a `User` `$def` with different structures) are handled
         by `get_conflicting_type_names` at a later stage.
         """
-        token = _inline_resolutions.set(_InlineResolutions())
+        token = _schema_conversion.set(_SchemaConversion())
         try:
             # Process parameter schema with its own $defs
             param_defs = parameters_schema.get('$defs', {})
@@ -443,7 +443,7 @@ class FunctionSignature:
                     return_schema, return_defs, return_referenced, name, path='Return'
                 )
         finally:
-            _inline_resolutions.reset(token)
+            _schema_conversion.reset(token)
 
         # Merge referenced types, deduplicating structurally identical types within this signature.
         # Cross-signature collisions are handled later by get_conflicting_type_names.
@@ -627,15 +627,15 @@ _MAX_INLINE_RESOLUTIONS = 8_192
 
 
 @dataclass
-class _InlineResolutions:
+class _SchemaConversion:
     """The state of one `from_schema` call: the inline `$ref` resolutions it has taken and the text it rendered."""
 
     count: int = 0
     rendered: dict[int, tuple[TypeExpr, str]] = field(default_factory=dict[int, tuple[TypeExpr, str]])
-    """The text of each type expression compared so far, by `id`, with the expression to keep that `id` unique."""
+    """The text of each union and generic type expression rendered so far and not yet used by its parent, by `id`."""
 
 
-_inline_resolutions: ContextVar[_InlineResolutions] = ContextVar('_inline_resolutions')
+_schema_conversion: ContextVar[_SchemaConversion] = ContextVar('_schema_conversion')
 
 
 def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
@@ -840,7 +840,7 @@ def _ref_to_expr(
                 # A self-referential non-object def has no finite inline expression and no
                 # TypedDict to name, so `Any` keeps the rendered signature self-contained.
                 return _ANY
-            resolutions = _inline_resolutions.get()
+            resolutions = _schema_conversion.get()
             resolutions.count += 1
             if resolutions.count > _MAX_INLINE_RESOLUTIONS:
                 return _ANY
@@ -960,20 +960,25 @@ def _type_list_to_expr(
 
 
 def _render_expr(expr: TypeExpr) -> str:
-    """Render `expr` as `str` does, reusing the text of each union and generic type expression compared before.
+    """Render `expr` as `str` does, reusing the text of each union and generic type expression rendered before.
 
     A union compares the text of its members, so rendering each one from its leaves would take a time that grows
-    with the depth times the size of the text.
+    with the depth times the size of the text. A type expression has one parent, so the text of its parts is dropped
+    once the parent has its own, which keeps no more text than the output holds.
     """
-    rendered = _inline_resolutions.get().rendered
+    rendered = _schema_conversion.get().rendered
     if (hit := rendered.get(id(expr))) is not None:
         return hit[1]
     if isinstance(expr, GenericTypeExpr):
-        text = f'{expr.base}[{", ".join(_render_expr(arg) for arg in expr.args)}]'
+        parts = expr.args
+        text = f'{expr.base}[{", ".join(_render_expr(part) for part in parts)}]'
     elif isinstance(expr, UnionTypeExpr):
-        text = ' | '.join(_render_expr(member) for member in expr.members)
+        parts = expr.members
+        text = ' | '.join(_render_expr(part) for part in parts)
     else:
         return str(expr)
+    for part in parts:
+        rendered.pop(id(part), None)
     rendered[id(expr)] = (expr, text)
     return text
 
@@ -1004,6 +1009,8 @@ def _handle_union_schema(
         if rendered not in seen:
             seen.add(rendered)
             unique_exprs.append(expr)
+        else:
+            _schema_conversion.get().rendered.pop(id(expr), None)
 
     if has_null:
         unique_exprs.append(_NONE)
