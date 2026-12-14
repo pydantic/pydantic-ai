@@ -3,7 +3,9 @@ from __future__ import annotations
 import warnings
 from abc import ABC
 from collections import Counter
-from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Generator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime
 from itertools import chain
@@ -13,6 +15,7 @@ from pydantic import ValidationError
 from typing_extensions import TypedDict, deprecated
 
 from pydantic_ai import _utils
+from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
     AgentInstructions,
@@ -21,6 +24,7 @@ from pydantic_ai._instructions import (
     normalize_instructions,
     sourced_instruction,
 )
+from pydantic_ai._telemetry import RESERVED_NAMESPACE_ROOTS
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -53,6 +57,7 @@ if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent, AgentModelSettings
     from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
     from pydantic_ai.capabilities.prefix_tools import PrefixTools
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
     from pydantic_ai.models import (
         KnownModelName,
         Model,
@@ -234,6 +239,24 @@ class _LoweredInstructionSource(Generic[AgentDepsT]):
     replaces; its toolsets' instructions are always included."""
 
 
+_history_processed: ContextVar[bool] = ContextVar('pydantic_ai.capabilities.history_processed', default=False)
+"""Whether the request step's `before_model_request` phase is running after its history was already processed.
+
+Set by a step that ran `process_history` itself (a capability's own, or a container's that overrides it), so the
+default `before_model_request` of a container under it dispatches only its children's `before_model_request`, rather
+than their full steps, which would process the history a second time.
+"""
+
+
+@contextmanager
+def _history_processing(*, done: bool) -> Generator[None]:
+    token = _history_processed.set(done)
+    try:
+        yield
+    finally:
+        _history_processed.reset(token)
+
+
 _warned_replaced_instructions: set[str] = set()
 """The overriding capabilities and lowered capabilities whose replaced instructions were warned about, as their ids."""
 
@@ -333,14 +356,6 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     in [#5477](https://github.com/pydantic/pydantic-ai/issues/5477).
     """
 
-    _durable_unsupported_reason: ClassVar[str | None] = None
-    """Why this capability cannot run under durable execution, or `None` when it can.
-
-    Internal, in-tree only. A capability that sets it refuses a durability capability in its own
-    `for_agent`. The deprecated wrapper agents (`TemporalAgent`, `DBOSAgent`, `PrefectAgent`) add no
-    durability capability for it to find, so they read this to refuse the capability when they wrap the agent.
-    """
-
     @property
     def _cancellation_error_types(self) -> tuple[type[BaseException], ...]:
         """Exceptions the environment this capability integrates with cancels a run with from outside.
@@ -358,6 +373,28 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         A property rather than a flag so wrappers can derive it from the capability they wrap.
         """
         return False
+
+    telemetry_namespace: ClassVar[str | None] = None
+    """The capability's stable telemetry namespace: snake_case, dotted if it needs levels, such as `acme.no_deletes`.
+
+    Shared by all instances of the class, and separate from the per-instance
+    [`id`][pydantic_ai.capabilities.AbstractCapability.id]. It is stamped on the spans the capability records through
+    [`RunContext.instrumentation`][pydantic_ai.tools.RunContext.instrumentation] as `pydantic_ai.capability.namespace`,
+    and prefixes the capability's own trace attributes. Those attributes must
+    start with `pydantic_ai.<namespace>.` for a capability that ships in Pydantic AI or the Pydantic AI Harness,
+    and with `<namespace>.` for any other. Its first segment can't be `pydantic_ai` or a namespace of the
+    OpenTelemetry attribute registry, such as `gen_ai`, `db` or `browser`.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        namespace = cls.__dict__.get('telemetry_namespace')
+        # An empty namespace, or one with an empty dotted segment, would make the attribute prefix `.` or `acme..`. A
+        # namespace under `pydantic_ai` or an OpenTelemetry registry root would claim keys that aren't the capability's.
+        if namespace is not None and (
+            not namespace or not all(namespace.split('.')) or namespace.split('.')[0] in RESERVED_NAMESPACE_ROOTS
+        ):
+            raise UserError(f'`{cls.__qualname__}` has an invalid `telemetry_namespace`: {namespace!r}.')
 
     _: KW_ONLY
 
@@ -524,6 +561,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return type(self).prepare_model_request is not AbstractCapability.prepare_model_request
 
     @property
+    def _has_process_history(self) -> bool:
+        return type(self).process_history is not AbstractCapability.process_history
+
+    @property
     def _has_after_model_request(self) -> bool:
         return type(self).after_model_request is not AbstractCapability.after_model_request
 
@@ -537,6 +578,49 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         The agent only retries a context overflow with compaction, and primes streamed requests for it, when one can.
         """
         return self._has_compact_history
+
+    def _handles_compaction_for(self, ctx: RunContext[AgentDepsT], scope: Sequence[AbstractCapability[Any]]) -> bool:
+        """Whether a `compact_history` hook of `scope`, or of a capability holding or bundled by one, can run.
+
+        A request scoped to capabilities none of the run's is or holds is dropped, as one nothing could serve.
+        """
+        return self._handles_compact_history(ctx) and _serves_compaction_for(self, scope)
+
+    async def _compact_history_for(
+        self, ctx: RunContext[AgentDepsT], request: CompactionRequest
+    ) -> CompactionResult | None:
+        """`compact_history`, for a request that may be scoped to [`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities].
+
+        Core calls it on the run's root capability. A single capability compacts whole when the request is for any
+        capability, allows a fallback, or is for one it is, wraps or is part of. Overridden by
+        [`CombinedCapability`][pydantic_ai.capabilities.CombinedCapability] to pick among its children, in order.
+        """
+        scope = request.capabilities
+        serves = scope is None or request.fallback or _serves_compaction_for(self, scope)
+        return await self.compact_history(ctx, request) if serves else None
+
+    def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a `handle_deferred_tool_calls` hook can run in this run: one is overridden and, if deferred, loaded.
+
+        `run_stream()` doesn't end the run on a deferred tool call when one can, so the call reaches the handlers first.
+        """
+        return type(self).handle_deferred_tool_calls is not AbstractCapability.handle_deferred_tool_calls
+
+    async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether `run_stream()` may give a deferred tool call it streamed to the handlers instead of ending the run on it.
+
+        Asked only when a handler can run. A durability capability answers `False` for a run its engine recorded
+        while `run_stream()` ended there, so the run replays as recorded.
+        """
+        return True
+
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether an output tool call is refused while `'drain'` work runs or content is queued for the model.
+
+        Asked only when that holds. A durability capability answers `False` for a run its engine recorded before
+        the refusal existed, when the run ended on such an output, so the run replays as recorded.
+        """
+        return True
 
     @property
     def has_wrap_run_event_stream(self) -> bool:
@@ -745,6 +829,35 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         `root_capability.capabilities`, before anything in the replacement is bound. Private for the same reason
         as `_validate_runtime_capabilities`.
         """
+
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Why this capability can't run under the durable execution engine `spec` describes, or `None` when it can.
+
+        Override this when the capability can't survive durable replay, such as one that holds a live browser or
+        a background task. Decide from the capability's own options and the fields of
+        [`DurabilityEngineSpec`][pydantic_ai.durable_exec.DurabilityEngineSpec], never from `spec.engine_name`,
+        so a third-party engine gets the same answer as a bundled one with the same features.
+
+        An agent built with a durability capability, or given one by a run or `override(capabilities=...)`, asks
+        every capability in its tree, deferred ones included, before any of them binds, and asks the capabilities a
+        run adds when the run starts inside the durable container. A reason refuses the capability with a
+        [`UserError`][pydantic_ai.exceptions.UserError] that names it and the engine. Return a short clause that
+        completes "does not support durable execution with Temporal: ...", such as
+        `'a live Chrome cannot survive activity replay or worker restart'`, without a trailing period.
+
+        Default: `None`, so the capability is allowed.
+        """
+        return None
+
+    def _durable_container_spec(self) -> DurabilityEngineSpec | None:
+        """The engine spec of the durable container this capability says the run executes in, or `None`.
+
+        Internal, in-tree only. A durability capability returns its spec inside its container, and the
+        capability the deprecated wrapper agents add to a run inside theirs returns theirs, so the agent
+        checks a run's capabilities against it with
+        [`durable_unsupported_reason`][pydantic_ai.capabilities.AbstractCapability.durable_unsupported_reason].
+        """
+        return None
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         """Return instructions to include in the system prompt, or None.
@@ -982,6 +1095,17 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`PreparedToolset`][pydantic_ai.toolsets.PreparedToolset],
         [`FilteredToolset`][pydantic_ai.toolsets.FilteredToolset],
         or custom [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] subclasses.
+
+        Under [Temporal](../durable_execution/temporal.md) or [Prefect](../durable_execution/prefect.md), the durability
+        capability also calls this once when the agent is constructed, around an empty placeholder toolset, to register
+        the durable units of the toolsets it adds. That call is on the instance passed to the agent, before any
+        [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run], so this must work on that instance, and be
+        repeatable and free of side effects. Calls to tools in a toolset it adds are recorded only when the toolset has
+        an explicit, stable `id`, which names its durable units; any other tool it adds runs in the workflow or flow.
+        The recorded tools are those of the toolset added at construction, so it can't depend on the toolset this
+        wraps, and the toolset added for a run must match it: a `FunctionToolset` rebuilt with the same functions (or
+        methods of the same object) and the same settings, or otherwise the same instance. If it doesn't, the run
+        raises a [`UserError`][pydantic_ai.exceptions.UserError].
         """
         return None
 
@@ -1038,10 +1162,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Return a filtered or modified list. The result flows into both the model's request
         parameters and `ToolManager.tools`, so filtering also blocks tool execution.
 
-        On a deferred capability this runs only once the capability is loaded, and then receives
-        every function tool, as an always-on capability does. There is nothing to govern
-        before that: an unloaded capability's tools are neither advertised to the model nor
-        callable, so no filtering here could change what the model can reach.
+        Once a deferred capability is loaded, this receives every function tool, as an always-on
+        capability does. Before the load it runs over the capability's own tools only, with
+        `ctx.capability_active` set to `False`: they're offered with `defer_loading` before the
+        load, so a tool it hides stays hidden there too, a description it rewrites is the one
+        offered, and the definitions don't change when the capability loads.
         """
         return tool_defs
 
@@ -1307,6 +1432,59 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
     # --- Model request lifecycle hooks ---
 
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        """Rewrite the message history before it's sent to the model, or return `messages` unchanged.
+
+        Called inside `wrap_model_request` once per request step, before any attempt at the model call, with the
+        messages the request would send. What it returns is sent, and replaces the run's message history: later
+        requests, [`all_messages()`][pydantic_ai.agent.AgentRunResult.all_messages] and the hooks after it start from
+        it. Use it to filter, redact or trim the history. To change only what one request sends, use
+        [`before_model_request`][pydantic_ai.capabilities.AbstractCapability.before_model_request] or
+        [`prepare_model_request`][pydantic_ai.capabilities.AbstractCapability.prepare_model_request] instead.
+        [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] implements this hook with a history processor
+        function.
+
+        Each capability's `process_history` runs right before its own `before_model_request`, in capability order,
+        so it gets the messages the capabilities ahead of it left, and the capabilities after it get its result.
+        Every attempt of the step, such as each model [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] tries,
+        is sent the same processed history, and the next step processes the history again, as it then stands.
+        A [realtime session](../realtime/capabilities.md#processing-seeded-history), which has no request steps, runs
+        it once over the history it's seeded with, before it connects.
+
+        Compaction has a hook of its own,
+        [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history], which runs per attempt,
+        after this one, so it compacts the processed history. A call to
+        [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction] from here is served by the
+        step's first attempt. A compaction keeps the standing system prompt of the history it's given ahead of its
+        summary, so a processor that drops or reorders the leading system prompt changes what it keeps.
+
+        Return new message and part objects for what you change, for instance with `dataclasses.replace`, rather than
+        mutating the ones the history holds. Under durable execution this runs in workflow code, like
+        `before_model_request`, so it runs again on replay and has to be deterministic. For I/O, such as a model
+        that summarizes, decorate the hook itself with
+        [`durable_operation`][pydantic_ai.capabilities.durable_operation], which makes it one durable unit per step,
+        or call a `durable_operation` from it.
+        """
+        return messages
+
+    async def _before_model_request_step(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """This capability's part of a request step's before-chain: `process_history`, then `before_model_request`.
+
+        The processed history is what the request sends, and is written back to the run's history before the next
+        hook runs, so the attempts and their compaction see it. Containers run their children's steps in order.
+        """
+        if self._has_process_history:
+            previous = request_context.messages
+            messages = await self.process_history(ctx, list(previous))
+            request_context.messages = messages.copy()
+            ctx.messages[:] = messages
+            # This capability's own `before_model_request` may still append to history the deprecated way.
+            keep_mirroring(previous, request_context)
+        with _history_processing(done=True):
+            return await self.before_model_request(ctx, request_context)
+
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
@@ -1315,7 +1493,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Called inside `wrap_model_request` once per request step, before any attempt at the model call.
 
         Can modify the model, request-only messages, settings, and parameters. Persistent history
-        changes must be made through [`RunContext.messages`][pydantic_ai.tools.RunContext.messages].
+        changes must be made through [`RunContext.messages`][pydantic_ai.tools.RunContext.messages], or by
+        [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history], which runs right before
+        this hook.
         [`model_request_parameters.instruction_parts`][pydantic_ai.models.ModelRequestParameters.instruction_parts]
         is the source of truth for instructions: rewriting them changes what the model receives.
 
@@ -1347,8 +1527,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         It runs again for every attempt a hook asks for by raising
         [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest], so a capability never
         inherits preparation done for a different model. Anything that should happen once per
-        request step regardless of how many models are tried — a history processor, an injected
-        message — belongs in `before_model_request` instead.
+        request step regardless of how many models are tried belongs in
+        [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] for a history
+        processor, or `before_model_request`, such as for an injected message.
 
         Changes to `request_context` shape the request that goes on the wire for this attempt and are
         not persisted to the agent's message history; the next attempt starts again from what
@@ -1394,7 +1575,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     ) -> ModelResponse:
         """Wraps the complete model-request lifecycle.
 
-        Calling `handler(request_context)` runs `before_model_request`, then one or more attempts,
+        Calling `handler(request_context)` runs `process_history` and `before_model_request`, then one or more attempts,
         each of which runs `prepare_model_request`, the model call with `on_model_request_error`
         recovery, and `after_model_request`. A hook makes another attempt by raising
         [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest]. Returning without calling
@@ -1428,6 +1609,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         **Raise** the original `error` (or a different exception) to propagate it.
         **Return** a [`ModelResponse`][pydantic_ai.messages.ModelResponse] to suppress
         the error and use the response as if the model call succeeded.
+        Returning anything else raises [`UserError`][pydantic_ai.exceptions.UserError].
         **Raise** [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to retry the model request
         with a retry prompt instead of recovering or propagating.
         **Raise** [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] to make another
@@ -1899,6 +2081,71 @@ def leaf_capabilities(capability: AbstractCapability[AgentDepsT]) -> list[Abstra
     return leaves
 
 
+def reject_durable_unsupported(
+    capabilities: Sequence[AbstractCapability[Any]],
+    spec: DurabilityEngineSpec,
+    *,
+    where: Literal['bind', 'run'] = 'bind',
+    wrapper: str | None = None,
+) -> None:
+    """Refuse the first capability in these trees that can't run under the durable execution engine `spec` describes.
+
+    The one check behind every durable refusal of a capability, which asks each leaf its
+    [`durable_unsupported_reason`][pydantic_ai.capabilities.AbstractCapability.durable_unsupported_reason]. `where`
+    says when it's called: `'bind'` when an agent with a durability capability is built, or one is added to it,
+    before its capabilities bind, or when a deprecated wrapper agent, named by `wrapper`, wraps one; `'run'` when a
+    run starts inside a durable container, for the capabilities it adds, before they bind and again once they're
+    resolved. Both ask the same question for now: refusals that apply only at run start are tracked separately.
+    """
+    from .wrapper import WrapperCapability
+
+    for leaf in chain.from_iterable(leaf_capabilities(capability) for capability in capabilities):
+        if (reason := leaf.durable_unsupported_reason(spec)) is None:
+            continue
+        # A wrapper answers for what it wraps, so name the capability the reason comes from.
+        while isinstance(leaf, WrapperCapability) and leaf.wrapped.durable_unsupported_reason(spec) is not None:
+            leaf = leaf.wrapped
+        refused = f'`{type(leaf).__name__}` does not support durable execution with {spec.engine_name}'
+        if wrapper is not None:
+            refused += f', so the deprecated `{wrapper}` cannot wrap an agent that uses it'
+        raise UserError(f'{refused}: {reason}. Use it on an agent that runs outside the {spec.durable_container_noun}.')
+
+
+def durable_container_spec(capabilities: Sequence[AbstractCapability[Any]]) -> DurabilityEngineSpec | None:
+    """The engine spec of the durable container a run with these capabilities executes in, or `None` outside one."""
+    for leaf in chain.from_iterable(leaf_capabilities(capability) for capability in capabilities):
+        if (spec := leaf._durable_container_spec()) is not None:  # pyright: ignore[reportPrivateUsage]
+            return spec
+    return None
+
+
+def _held_capabilities(capability: AbstractCapability[Any]) -> Generator[AbstractCapability[Any]]:
+    """`capability` and every capability it holds, through wrappers and combined capabilities."""
+    from .combined import CombinedCapability
+    from .wrapper import WrapperCapability
+
+    yield capability
+    if isinstance(capability, WrapperCapability):
+        yield from _held_capabilities(capability.wrapped)
+    elif isinstance(capability, CombinedCapability):
+        for child in capability.capabilities:
+            yield from _held_capabilities(child)
+
+
+def _serves_compaction_for(capability: AbstractCapability[Any], scope: Sequence[AbstractCapability[Any]]) -> bool:
+    """Whether `capability` compacts for a request scoped to the capabilities in `scope`.
+
+    It does when it is one of them, wraps one, like a plugin's guard, or is part of one, like a capability `Coder`
+    bundles: a combined capability is flattened into the agent's, so its children are what's left to match. Matched
+    by identity: the run's capabilities are the objects the agent was given, unless a `for_run` returned a new one.
+    """
+    held = list(_held_capabilities(capability))
+    return any(
+        any(target is candidate for candidate in held) or any(capability is part for part in _held_capabilities(target))
+        for target in scope
+    )
+
+
 def _combination_roots(capability: AbstractCapability[AgentDepsT]) -> Sequence[AbstractCapability[AgentDepsT]]:
     """Return the branches a surrounding combined capability retains after flattening."""
     from .combined import CombinedCapability, is_deferred_group
@@ -2117,8 +2364,19 @@ def _resolve_duplicates(
         _reject_class_crossing_id(capability_id, {type(survivor) for survivor in surviving})
         if not _declares_default_id(type(combined_duplicate)):
             raise UserError(_repeated_id_message(capability_id, surviving))
-        combined_duplicate = combined_duplicate.combine(surviving)
+        combined_duplicate = _no_more_trusted(combined_duplicate.combine(surviving), surviving)
     return combined_duplicate
+
+
+def _no_more_trusted(
+    combined: AbstractCapability[AgentDepsT], merged: Sequence[AbstractCapability[AgentDepsT]]
+) -> AbstractCapability[AgentDepsT]:
+    """`combined`, lowered to the least trusted of `merged`: combining never raises authority, whatever `combine` keeps."""
+    current = combined._effective_authority  # pyright: ignore[reportPrivateUsage]
+    lowest = current
+    for capability in merged:
+        lowest = _lower_authority(lowest, capability._effective_authority)  # pyright: ignore[reportPrivateUsage]
+    return combined if lowest == current else combined.with_authority(lowest)
 
 
 def _repeated_id_message(capability_id: str, capabilities: Sequence[AbstractCapability[Any]]) -> str:

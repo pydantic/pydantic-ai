@@ -8,6 +8,7 @@ import anyio
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
@@ -182,10 +183,14 @@ class FakeWorkspace(WorkspaceBackend, SupportsCommands, SupportsFilesystem):
         return posixpath.normpath(path)
 
 
-class FilesystemOnlyWorkspaceBackend(WorkspaceBackend, SupportsFilesystem):
-    """Expose a fake backend's native filesystem without command execution."""
+class _FilesystemWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, Protocol):
+    pass
 
-    def __init__(self, inner: FakeWorkspace | ProviderBackend) -> None:
+
+class FilesystemOnlyWorkspaceBackend(WorkspaceBackend, SupportsFilesystem):
+    """Expose a backend's native filesystem without command execution or any optional method."""
+
+    def __init__(self, inner: _FilesystemWorkspaceBackend) -> None:
         self.inner = inner
 
     @property
@@ -327,11 +332,18 @@ class InMemoryProvider:
     provider's does; a backend with no ref creates an environment on first use and takes its ref.
     """
 
-    def __init__(self, name: str = 'fake', *, in_unit: Callable[[], bool] | None = None) -> None:
+    def __init__(
+        self, name: str = 'fake', *, in_unit: Callable[[], bool] | None = None, named_creates: bool = False
+    ) -> None:
         self.name = name
         # Under a durable engine: whether the caller is inside a durable unit, the only place a remote
         # environment may be reached from.
         self.in_unit = in_unit
+        # Whether an environment created inside a durable `ensure` with a create token is named from it, the
+        # way a sandbox backend names one, so a create under a name that exists finds that environment.
+        self.named_creates = named_creates
+        self.crash_after_create: BaseException | None = None
+        """Raised once, after the next create commits and before the backend records its ref."""
         self.environments: dict[str, dict[str, bytes]] = {}
         self.directories: dict[str, set[str]] = {}
         self.log: list[str] = []
@@ -340,6 +352,25 @@ class InMemoryProvider:
         self.environments.clear()
         self.directories.clear()
         self.log.clear()
+        self.crash_after_create = None
+
+    def create_environment(self) -> str:
+        """Create an environment and return its ID, as a provider's create call does."""
+        token = workspace_create_token() if self.named_creates else None
+        if token is None:
+            env_id = f'env-{len(self.environments) + 1}'
+        else:
+            env_id = f'env-{token[:8]}'
+            if env_id in self.environments:
+                self.log.append(f'found:{env_id}')
+                return env_id
+        self.environments[env_id] = {}
+        self.directories[env_id] = {'/remote'}
+        self.log.append(f'create:{env_id}')
+        if (crash := self.crash_after_create) is not None:
+            self.crash_after_create = None
+            raise crash
+        return env_id
 
     def backend(self, ref: WorkspaceRef | None) -> ProviderBackend:
         return ProviderBackend(self, ref)
@@ -363,11 +394,7 @@ class ProviderBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem):
         provider = self._provider
         assert provider.in_unit is None or provider.in_unit(), 'the environment was reached outside a durable unit'
         if self._ref is None:
-            env_id = f'env-{len(provider.environments) + 1}'
-            provider.environments[env_id] = {}
-            provider.directories[env_id] = {'/remote'}
-            provider.log.append(f'create:{env_id}')
-            self._ref = WorkspaceRef(provider=provider.name, id=env_id)
+            self._ref = WorkspaceRef(provider=provider.name, id=provider.create_environment())
         elif self._ref.id not in provider.environments:
             raise WorkspaceUnavailableError(f'environment {self._ref.id!r} does not exist')
         elif not self.attached:

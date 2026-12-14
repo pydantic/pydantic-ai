@@ -2731,6 +2731,24 @@ class TestFallbackAttempts:
 
         assert (await guard.status())[0].spent == Spent(usd=Decimal('3'), tokens=1320, requests=3)
 
+    async def test_a_replayed_response_with_a_new_request_timing_is_charged_once(self):
+        """A response's `request_timestamp` and `duration` are read from the local clock, so a replay records new ones.
+
+        They aren't part of the replay identity, like its `timestamp`.
+        """
+        guard = SpendLimits(budgets=[Budget(window='total')], price=lambda r: Decimal('1'))
+        answer = _response(provider_response_id='resp-1')
+
+        for offset in range(2):
+            replayed = replace(
+                answer,
+                request_timestamp=_EPOCH + timedelta(minutes=offset),
+                duration=timedelta(seconds=offset + 1),
+            )
+            await _record(guard, response=replayed)
+
+        assert (await guard.status())[0].spent.requests == 1
+
     async def test_a_replayed_unanswered_attempt_is_charged_once(self):
         """With no response to anchor them, attempts are identified by run position and content."""
         guard = SpendLimits(budgets=[Budget(window='total')], price=lambda r: Decimal('1'))
@@ -3681,7 +3699,7 @@ class TestToolset:
             offered.append(sorted(tool.name for tool in info.function_tools))
             return ModelResponse(parts=[TextPart(content='done')])
 
-        guard = SpendLimits(budgets=[Budget(window='total')], expose_tools=True)
+        guard = SpendLimits(budgets=[Budget(window='total')], tools=['get_spend'])
         agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[guard])
         await agent.run('hi')
 
@@ -3691,7 +3709,7 @@ class TestToolset:
         guard = SpendLimits[None](
             budgets=[Budget(name='daily', usd=Decimal('10'), window='day'), Budget(name='lifetime', window='total')],
             price=lambda r: Decimal('2'),
-            expose_tools=True,
+            tools=['get_spend'],
         )
 
         report = await _call_get_spend(guard)
@@ -3700,7 +3718,7 @@ class TestToolset:
         assert 'lifetime (total): $2 spent, no limit' in report
 
     async def test_the_tool_says_so_when_nothing_is_budgeted(self):
-        assert await _call_get_spend(SpendLimits[None](expose_tools=True)) == 'No budgets are configured.'
+        assert await _call_get_spend(SpendLimits[None](tools=['get_spend'])) == 'No budgets are configured.'
 
 
 class TestExhaustedGate:
@@ -3943,7 +3961,7 @@ class TestSpec:
 
         assert '"budgets"' in schema
         assert '"on_unpriced"' in schema
-        assert '"expose_tools"' in schema
+        assert '"tools"' in schema
         # The four runtime-only fields take callables or a live store and have no spec form.
         for runtime_only in ('"store"', '"price"', '"on_spend"', '"clock"', '"scope"'):
             assert runtime_only not in schema, runtime_only
@@ -4052,3 +4070,8 @@ def test_spend_composition_warning_is_a_deprecated_alias() -> None:
 
     with pytest.raises(AttributeError, match='has no attribute'):
         _ = spend.NotAnExport
+
+
+def test_a_later_tools_replaces_an_earlier_one() -> None:
+    merged = SpendLimits[None].combine([SpendLimits[None](tools=['get_spend']), SpendLimits[None](tools=[])])
+    assert isinstance(merged, SpendLimits) and list(merged.tools) == []
