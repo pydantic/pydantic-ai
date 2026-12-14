@@ -1521,13 +1521,8 @@ def test_markdown_changes_hold_the_lock_that_paints_take(change: Callable[[Markd
     lock = surface._lock  # pyright: ignore[reportPrivateUsage]
     free: list[bool] = []
 
-    def probe() -> None:
-        if acquired := lock.acquire(blocking=False):
-            lock.release()
-        free.append(acquired)
-
     def changed() -> None:
-        thread = threading.Thread(target=probe)
+        thread = threading.Thread(target=lambda: free.append(lock.acquire(blocking=False)))
         thread.start()
         thread.join()
 
