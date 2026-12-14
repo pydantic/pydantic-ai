@@ -6,6 +6,7 @@ import sys
 import warnings
 from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
+from typing import cast
 
 import acp
 import anyio
@@ -24,7 +25,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
-from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest, Permissions
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
 from pydantic_ai_pax.cli.acp import open_acp_agent
@@ -64,7 +65,7 @@ from tests.pax.test_acp import (  # noqa: F401 -- `served` and `models` are fixt
     models,  # pyright: ignore[reportUnusedImport]
     served,  # pyright: ignore[reportUnusedImport]
 )
-from tests.pax.test_permissions import COMMAND, RAN, Person, calling, run, run_command
+from tests.pax.test_permissions import COMMAND, RAN, Person, calling, removing_agent, run, run_command, runtime
 
 LOCKED_BY = "Locked by your organization's managed settings"
 
@@ -151,6 +152,7 @@ def test_the_file_is_where_the_platform_keeps_it(platform: str, expected: str, m
 
 def test_no_file_means_nothing_applies(tmp_path: Path, store: SettingsStore) -> None:
     assert load_managed_settings(tmp_path / 'absent.json') is None
+    (tmp_path / 'file').write_text('')
     assert load_managed_settings(tmp_path / 'file' / 'managed-settings.json') is None
     store.set('run.request_limit', 7)
     assert layer_settings(store=store.overrides(), project={}).settings == Settings(request_limit=7)
@@ -545,6 +547,24 @@ async def test_a_protected_path_hold_gives_one_of_the_reasons_pax_recognises(tmp
     reasons = {asked.reason for asked in [*person.asked, *command.asked]}
     assert len(reasons) == 2 and reasons == PROTECTED_REASONS
     assert {approval_reason(asked) for asked in [*person.asked, *command.asked]} == {PROTECTED}
+
+
+async def test_a_shell_session_reads_the_managed_file_itself(tmp_path: Path, point_at: PointAt) -> None:
+    """Without being handed the file, a session clamps its runs, marks its footer and lists the file in `/config`."""
+    path = await anyio.to_thread.run_sync(point_at, {'requirements': {'max_permission_mode': 'read-only'}})
+    # Pax reads the file once at startup, before its event loop runs.
+    await anyio.to_thread.run_sync(load_managed_settings)
+    shell, output = runtime(tmp_path, removing_agent(tmp_path, RAN))
+    RAN.clear()
+    shell.send_input('run it')
+    shell.send_input('/config show')
+    shell.send_input('/exit')
+    await shell.run()
+    assert RAN == []
+    held = [cast('Permissions[None]', c) for c in shell.permissions if isinstance(c, Permissions)]
+    assert [permissions.max_mode for permissions in held] == ['read-only']
+    assert 'read-only (managed)' in shell.status.text()
+    assert f'Managed by your organization ({path})' in output.getvalue()
 
 
 async def test_a_managed_deny_refuses_a_command_in_full(tmp_path: Path) -> None:

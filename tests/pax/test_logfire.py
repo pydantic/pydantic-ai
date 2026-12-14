@@ -44,6 +44,7 @@ from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings, managed as managed_module
 from pydantic_ai_pax.config.api_keys import save_key
+from pydantic_ai_pax.config.managed import load_managed_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, SessionStart, TurnEnd, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
@@ -190,14 +191,21 @@ async def test_a_managed_file_tags_every_run_span(
     path.write_text(json.dumps({'version': 'v7'}))
     monkeypatch.setattr(managed_module, 'managed_settings_path', lambda: path)
     managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    # Pax reads the file once at startup, before its event loop runs.
+    managed = await anyio.to_thread.run_sync(load_managed_settings)
+    assert managed is not None
     plugin = load_logfire(make_host())
     try:
         await Agent(TestModel(), deps_type=type(None)).run('go', capabilities=plugin.capabilities)
     finally:
         await close(plugin)
         managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
-    [run] = [span for span in recorder.spans() if operation(span) == 'invoke_agent']
-    assert (run.attributes or {}).get('pax.managed.version') == 'v7'
+    expected = managed.span_attributes()
+    assert {'pax.managed.source', 'pax.managed.fingerprint', 'pax.managed.version'} <= expected.keys()
+    spans = [span for span in recorder.spans() if operation(span) in {'invoke_agent', 'chat'}]
+    assert {operation(span) for span in spans} == {'invoke_agent', 'chat'}
+    for span in spans:
+        assert dict(span.attributes or {}).items() >= expected.items(), span.name
 
 
 async def test_included_content_images_tools_and_usage_are_traced(recorder: Recorder, tmp_path: Path) -> None:
