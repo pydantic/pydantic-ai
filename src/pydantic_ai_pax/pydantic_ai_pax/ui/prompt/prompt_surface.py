@@ -6,7 +6,7 @@ import math
 import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from threading import RLock, Thread
+from threading import Thread
 from typing import IO
 
 from termflow.ansi.utils import visible_length
@@ -102,7 +102,7 @@ class PromptSurface(io.StringIO):
         self.keyboard_labels = keyboard_labels
         self.transcript = transcript if transcript is not None else TranscriptBuffer()
         self.view = TranscriptView(self.transcript)
-        self._lock = RLock()
+        self._lock = self.transcript.lock
         self._rows: tuple[str, ...] = ()
         self._previous: ScreenBuffer | None = None
         self._live = False
