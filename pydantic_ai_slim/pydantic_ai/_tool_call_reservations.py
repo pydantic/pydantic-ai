@@ -104,13 +104,7 @@ class ToolCallReservation:
 
     @contextmanager
     def running(self, call: ToolCallPart) -> Generator[None]:
-        """Execute `call`, releasing its reservation once it's counted, or at the latest once it's done.
-
-        A call this reservation doesn't hold (one approved inline after the batch deferred it) runs as is.
-        """
-        if not self._held[call.tool_call_id]:
-            yield
-            return
+        """Execute `call`, releasing its reservation once it's counted, or at the latest once it's done."""
         running = _RunningCall(self, call, enclosing=_running_call.get())
         token = _running_call.set(running)
         try:
