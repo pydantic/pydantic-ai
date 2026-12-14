@@ -1303,17 +1303,26 @@ async def test_live_image_input_binary_content(request_capture: RequestCapture, 
     assert result.response.usage.details['image_tokens'] == 342
 
 
-@pytest.mark.vcr()
-async def test_live_image_input_url(request_capture: RequestCapture):
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+async def test_live_image_input_url(
+    request_capture: RequestCapture, image_content: BinaryContent, monkeypatch: pytest.MonkeyPatch
+):
     class Count(BaseModel):
         fruit_count: int
 
-    url = 'https://t3.ftcdn.net/jpg/00/85/79/92/360_F_85799278_0BBGV9OAdQDTLnKwAPBCcg1J7QtiieJY.jpg'
+    # The download runs through the real path against a mock host, so the recording holds only the Cloudflare call.
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=image_content.data, headers={'content-type': image_content.media_type}, request=request
+        ),
+    )
+    url = 'https://93.184.215.14/fruit.png'
     model = live_model(http_client=request_capture.http_client(timeout=120))
     result = await Agent(model, output_type=Count).run(['Count the fruit in this image.', ImageUrl(url)])
     body = request_capture.body('/ai/run/@cf/cloudflare/clairic')
     images = body['images']
     assert isinstance(images, list) and len(images) == 1
-    assert isinstance(images[0], str) and images[0].startswith('data:image/jpeg;base64,')
+    assert images == [image_content.data_uri]
     assert result.output.fruit_count == 1
-    assert result.response.usage.details['image_tokens'] == 187
+    assert result.response.usage.details['image_tokens'] == 342
