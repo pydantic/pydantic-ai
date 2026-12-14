@@ -180,6 +180,15 @@ def test_action_formatting_and_rendering() -> None:
 
 
 # ---------------------------------------------------------------------------
+def recorded_command(messages: list[ModelMessage]) -> str:
+    """The command the latest exchange in `messages` records, which must be a `SandboxCommandPart` alone."""
+    request = messages[-2]
+    assert isinstance(request, ModelRequest)
+    [part] = request.parts
+    assert isinstance(part, SandboxCommandPart)
+    return part.content
+
+
 # End-to-end `/computer-use` toggle, resume & `/workspace delete`
 # ---------------------------------------------------------------------------
 
@@ -243,10 +252,7 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     # Toggling `/computer-use` off disables the `computer` tool while keeping the sandbox running, and survives resume and compaction.
     disabled = await plugin.computer_use_command([])
     assert 'Computer use is off' in disabled
-    off = plugin.host.conversation.messages[-2]
-    assert isinstance(off, ModelRequest)
-    [part] = off.parts
-    assert isinstance(part, SandboxCommandPart) and part.content == '/computer-use off'
+    assert recorded_command(plugin.host.conversation.messages) == '/computer-use off'
     assert [segment() for segment in plugin.get_status_segments()] == ['fake sandbox', '']
     await session.prompt('without desktop')
     assert 'computer' not in seen_tools[-1]
@@ -267,6 +273,7 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     # Toggling `/computer-use` back on re-enables immediately without recreating the sandbox.
     re_enabled = await plugin.computer_use_command([])
     assert 'Computer use is on' in re_enabled
+    assert recorded_command(plugin.host.conversation.messages) == '/computer-use on'
     assert len(provider.created) == 1
     await session.prompt('back with desktop')
     assert 'computer' in seen_tools[-1]
