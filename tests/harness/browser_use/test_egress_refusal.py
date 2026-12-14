@@ -31,7 +31,10 @@ async def test_browser_use_refuses_a_run_under_egress() -> None:
 
 async def test_a_deferred_browser_use_refuses_once_loaded_under_egress() -> None:
     """`before_run` does not run for a deferred capability, so the toolset itself refuses when its tools are listed."""
-    capabilities: list[AbstractCapability[None]] = [Egress('http://127.0.0.1:4750'), BrowserUse(defer_loading=True)]
+    capabilities: list[AbstractCapability[None]] = [
+        Egress('http://127.0.0.1:4750'),
+        BrowserUse(defer_loading=True, id='browser_use'),
+    ]
     agent = Agent(FunctionModel(loads_the_capability), deps_type=type(None), capabilities=capabilities)
     with pytest.raises(UserError, match=MESSAGE):
         await agent.run('hi')
