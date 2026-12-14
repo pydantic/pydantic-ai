@@ -1052,7 +1052,10 @@ async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) 
 
 
 async def test_acp_enters_and_closes_resolved_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A model Pax builds for the session's name is entered once for its turns and closed with the session."""
+    """A model Pax builds for the session's name is entered once for its turns and closed with the session.
+
+    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
+    """
     built: list[EnteredModel] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:

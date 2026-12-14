@@ -228,7 +228,10 @@ async def test_capabilities_reach_delegated_tasks(tmp_path: Path) -> None:
 
 
 async def test_resolved_models_are_entered_and_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A model Pax builds for a name is entered once for the agent's runs and closed with it."""
+    """A model Pax builds for a name is entered once for the agent's runs and closed with it.
+
+    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
+    """
     built: list[EnteredModel] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:

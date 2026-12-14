@@ -168,7 +168,10 @@ def test_a_conversation_it_cannot_save(make_web: MakeWeb) -> None:
 
 
 def test_each_turn_enters_and_closes_its_model(make_web: MakeWeb) -> None:
-    """The default model a turn resolves is entered for the turn and closed after it."""
+    """The default model a turn resolves is entered for the turn and closed after it.
+
+    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
+    """
     model = EnteredModel(stream_function=orchestrating)
     web_ = make_web(Agent(model, deps_type=type(None)), extra=[WORKSPACES])
     with web_.client.websocket_connect(
@@ -184,7 +187,10 @@ def test_each_turn_enters_and_closes_its_model(make_web: MakeWeb) -> None:
 def test_a_turn_on_a_model_name_enters_and_closes_the_model_core_infers(
     make_web: MakeWeb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A saved default Pax leaves to core as a name is inferred for the turn, entered, and closed after it."""
+    """A saved default Pax leaves to core as a name is inferred for the turn, entered, and closed after it.
+
+    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
+    """
     model = EnteredModel(stream_function=orchestrating)
 
     async def unchanged(self: ModelResolver, name: str) -> str:
