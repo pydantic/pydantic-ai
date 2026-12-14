@@ -1076,7 +1076,7 @@ class _AttemptCompaction:
         # In place: `capture_run_messages` and every `RunContext` of the run hold this list.
         history[:] = [*self.committed, *history[compacted:]]
         if self.size is not None:
-            mark_compacted_size(*self.size)
+            self._mark_size(*self.size)
         # Located again where the part now is in the run's history, so the record can't disagree with it.
         position = _part_position(history, self.record.part)
         self.record.part_message_index, self.record.part_index = position
@@ -1094,6 +1094,12 @@ class _AttemptCompaction:
         # Tools are dispatched against what the history now shows as loaded and discovered, as the request saw it.
         _refresh_loaded_capability_ids(ctx)
         _refresh_discovered_tool_names(ctx)
+
+    def _mark_size(self, request: _messages.ModelRequest, prefix: int, responses: int) -> None:
+        """Record the compacted size on the committed request, and on the copy of it that was sent, so they stay equal."""
+        mark_compacted_size(request, prefix, responses)
+        if self.sent and isinstance(sent := self.sent[-1], _messages.ModelRequest) and sent is not request:
+            sent.metadata = request.metadata
 
     def discard(self, request_context: ModelRequestContext) -> None:
         """Count the discarded compaction's usage like that of a response a hook rejected to make another attempt."""
