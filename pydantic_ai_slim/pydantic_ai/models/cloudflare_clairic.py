@@ -471,17 +471,23 @@ _IMAGE_MEDIA_TYPES = ('image/png', 'image/jpeg', 'image/webp')
 _PDF_MEDIA_TYPE = 'application/pdf'
 
 
-async def _clairic_media(item: BinaryContent | ImageUrl | DocumentUrl) -> BinaryContent:
-    """The image or PDF to send, downloaded within the per-file limit and checked against the supported types."""
+async def _clairic_media(item: BinaryContent | ImageUrl | DocumentUrl, *, used_bytes: int) -> BinaryContent:
+    """The image or PDF to send, downloaded within the per-file limit and what the request body has left.
+
+    The body limit bounds the files together, so a request over it fails before it downloads and encodes more.
+    """
+    remaining = _MAX_REQUEST_BODY_BYTES - used_bytes
     if isinstance(item, BinaryContent):
         media = item
     else:
-        downloaded = await _download_item(item, data_format='bytes', max_bytes=_MAX_MEDIA_BYTES)
+        downloaded = await _download_item(item, data_format='bytes', max_bytes=min(_MAX_MEDIA_BYTES, max(remaining, 0)))
         media = BinaryContent(data=downloaded['data'], media_type=downloaded['data_type'])
     if media.media_type not in (*_IMAGE_MEDIA_TYPES, _PDF_MEDIA_TYPE):
         raise UserError('Cloudflare Clairic supports only PNG, JPEG, and WebP images and PDF documents.')
     if len(media.data) > _MAX_MEDIA_BYTES:
         raise UserError(f'Cloudflare Clairic images and PDFs must not exceed {_MAX_MEDIA_BYTES} bytes each.')
+    if len(media.data) > remaining:
+        raise UserError(f'Cloudflare Clairic images and PDFs together must not exceed {_MAX_REQUEST_BODY_BYTES} bytes.')
     return media
 
 
@@ -493,6 +499,7 @@ class _ClairicState:
     text_present: bool = False
     images: list[str] = field(default_factory=list[str])
     documents: list[str] = field(default_factory=list[str])
+    media_bytes: int = 0
 
     @property
     def has_media(self) -> bool:
@@ -519,7 +526,8 @@ async def _add_user_content(state: _ClairicState, item: UserContent) -> None:
     if isinstance(item, str):
         _add_text(state, 'user', item)
     elif isinstance(item, (BinaryContent, ImageUrl, DocumentUrl)):
-        media = await _clairic_media(item)
+        media = await _clairic_media(item, used_bytes=state.media_bytes)
+        state.media_bytes += len(media.data)
         if media.media_type == _PDF_MEDIA_TYPE:
             state.documents.append(media.data_uri)
             state.history.append({'role': 'user', 'content': f'<document {len(state.documents)}>'})
@@ -594,7 +602,7 @@ def _field_descriptions(schema: dict[str, JsonValue], prop: dict[str, JsonValue]
         descriptions.append(description)
     if isinstance(description := prop.get('description'), str):
         descriptions.append(description)
-    elif isinstance(variants := prop.get('anyOf'), list):
+    if isinstance(variants := prop.get('anyOf'), list):
         # `Annotated[str, Field(description=...)] | None` puts the description on the non-null branch.
         for variant in variants:
             if isinstance(variant, dict) and isinstance(variant_description := variant.get('description'), str):

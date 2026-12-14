@@ -277,6 +277,45 @@ async def test_root_schema_description_is_in_field_instructions():
     assert 'Extract only values supported by the source.' in field_instructions
 
 
+async def test_nullable_field_keeps_outer_and_branch_descriptions():
+    """Pydantic puts `Annotated[str, Field(description=...)] | None` descriptions on the branch, and a field-level one outside."""
+
+    class Output(BaseModel):
+        branch_only: Annotated[str, Field(description='From the branch')] | None = None
+        both: Annotated[str, Field(description='Branch text')] | None = Field(None, description='Outer text')
+
+    captured = mock_model({name: {'type': 'text', 'value': 'v'} for name in ('branch_only', 'both')})
+    await captured.model.request(
+        [ModelRequest.user_text_prompt('state')],
+        None,
+        params(Output.model_json_schema()),
+    )
+    fields = json.loads(captured.requests[0].content)['fields']
+    assert 'From the branch' in fields['branch_only']['instructions']
+    assert 'Outer text' in fields['both']['instructions'] and 'Branch text' in fields['both']['instructions']
+
+
+async def test_media_total_is_bounded_by_the_request_body(monkeypatch: pytest.MonkeyPatch):
+    """Files that fit one by one stop at the request body limit: the file past it is never encoded."""
+    monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
+    monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_REQUEST_BODY_BYTES', 10)
+    captured = mock_model({})
+    first, second, third = (ImageUrl(f'https://example.com/{name}.png') for name in 'abc')
+    with (
+        patch('pydantic_ai.messages.BinaryContent.data_uri', new_callable=PropertyMock) as data_uri,
+        patch(DOWNLOAD, new_callable=AsyncMock, return_value={'data': b'1234', 'data_type': 'image/png'}) as download,
+    ):
+        with pytest.raises(UserError, match='together must not exceed 10 bytes'):
+            await captured.model.request(
+                [ModelRequest(parts=[UserPromptPart([first, second, third])])],
+                None,
+                params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+            )
+    assert [call.kwargs['max_bytes'] for call in download.await_args_list] == [4, 4, 2]
+    assert data_uri.call_count == 2
+    assert captured.requests == []
+
+
 @pytest.mark.parametrize(
     'schema',
     [
