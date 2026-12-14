@@ -2364,8 +2364,19 @@ def _resolve_duplicates(
         _reject_class_crossing_id(capability_id, {type(survivor) for survivor in surviving})
         if not _declares_default_id(type(combined_duplicate)):
             raise UserError(_repeated_id_message(capability_id, surviving))
-        combined_duplicate = combined_duplicate.combine(surviving)
+        combined_duplicate = _no_more_trusted(combined_duplicate.combine(surviving), surviving)
     return combined_duplicate
+
+
+def _no_more_trusted(
+    combined: AbstractCapability[AgentDepsT], merged: Sequence[AbstractCapability[AgentDepsT]]
+) -> AbstractCapability[AgentDepsT]:
+    """`combined`, lowered to the least trusted of `merged`: combining never raises authority, whatever `combine` keeps."""
+    current = combined._effective_authority  # pyright: ignore[reportPrivateUsage]
+    lowest = current
+    for capability in merged:
+        lowest = _lower_authority(lowest, capability._effective_authority)  # pyright: ignore[reportPrivateUsage]
+    return combined if lowest == current else combined.with_authority(lowest)
 
 
 def _repeated_id_message(capability_id: str, capabilities: Sequence[AbstractCapability[Any]]) -> str:
