@@ -23,7 +23,7 @@ from pydantic_ai.capabilities import ModelFallback
 agent = Agent(capabilities=[ModelFallback('{{ openai:medium }}', '{{ anthropic:medium }}')])
 ```
 
-To fall back across the providers whose API keys are set when a run starts, rather than a fixed list, use [`AvailableModels`](available-models.md), a `ModelFallback` that picks its models from the credentials in the environment.
+To fall back across the providers whose API keys are set when a run starts, rather than a fixed list, use [`ModelFromCredentials`](model-from-credentials.md), a `ModelFallback` that picks its models from the credentials in the environment.
 
 A model that was already attempted in the step is skipped, whichever capability attempted it, so listing the agent's own model among the candidates doesn't cause a duplicate request.
 

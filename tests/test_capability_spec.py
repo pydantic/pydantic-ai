@@ -40,7 +40,6 @@ from pydantic_ai.agent.spec import (
 from pydantic_ai.capabilities import (
     CAPABILITY_TYPES,
     MCP,
-    AvailableModels,
     BatchModelRequests,
     Caching,
     Capability,
@@ -52,6 +51,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    ModelFromCredentials,
     ModelInstructions,
     NativeCompaction,
     NativeTool,
@@ -152,7 +152,7 @@ def test_capability_top_level_export() -> None:
 def test_capability_types() -> None:
     assert CAPABILITY_TYPES == snapshot(
         {
-            'AvailableModels': AvailableModels,
+            'ModelFromCredentials': ModelFromCredentials,
             'NativeTool': NativeTool,
             'BatchModelRequests': BatchModelRequests,
             'Caching': Caching,
@@ -2711,11 +2711,11 @@ def test_model_json_schema_with_capabilities():
                     'title': 'short_spec_WindowsWorkspace',
                     'type': 'object',
                 },
-                'spec_AvailableModels': {
+                'spec_ModelFromCredentials': {
                     'additionalProperties': False,
-                    'properties': {'AvailableModels': {'$ref': '#/$defs/spec_params_AvailableModels'}},
-                    'required': ['AvailableModels'],
-                    'title': 'spec_AvailableModels',
+                    'properties': {'ModelFromCredentials': {'$ref': '#/$defs/spec_params_ModelFromCredentials'}},
+                    'required': ['ModelFromCredentials'],
+                    'title': 'spec_ModelFromCredentials',
                     'type': 'object',
                 },
                 'spec_BatchModelRequests': {
@@ -2899,7 +2899,7 @@ def test_model_json_schema_with_capabilities():
                     'title': 'spec_WebSearch',
                     'type': 'object',
                 },
-                'spec_params_AvailableModels': {
+                'spec_params_ModelFromCredentials': {
                     'additionalProperties': False,
                     'properties': {
                         'models': {
@@ -2987,8 +2987,11 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Fallback On',
                         },
                         'sticky': {'title': 'Sticky', 'type': 'boolean'},
+                        'passes': {'title': 'Passes', 'type': 'integer'},
+                        'initial_delay': {'title': 'Initial Delay', 'type': 'number'},
+                        'max_delay': {'title': 'Max Delay', 'type': 'number'},
                     },
-                    'title': 'spec_params_AvailableModels',
+                    'title': 'spec_params_ModelFromCredentials',
                     'type': 'object',
                 },
                 'spec_params_BatchModelRequests': {
@@ -3530,8 +3533,8 @@ def test_model_json_schema_with_capabilities():
                         'prefix': {'title': 'Prefix', 'type': 'string'},
                         'capability': {
                             'anyOf': [
-                                {'const': 'AvailableModels', 'type': 'string'},
-                                {'$ref': '#/$defs/spec_AvailableModels'},
+                                {'const': 'ModelFromCredentials', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_ModelFromCredentials'},
                                 {'const': 'NativeTool', 'type': 'string'},
                                 {'$ref': '#/$defs/short_spec_NativeTool'},
                                 {'const': 'BatchModelRequests', 'type': 'string'},
@@ -3823,8 +3826,8 @@ def test_model_json_schema_with_capabilities():
                     'default': [],
                     'items': {
                         'anyOf': [
-                            {'const': 'AvailableModels', 'type': 'string'},
-                            {'$ref': '#/$defs/spec_AvailableModels'},
+                            {'const': 'ModelFromCredentials', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_ModelFromCredentials'},
                             {'const': 'NativeTool', 'type': 'string'},
                             {'$ref': '#/$defs/short_spec_NativeTool'},
                             {'const': 'BatchModelRequests', 'type': 'string'},

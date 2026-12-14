@@ -41,7 +41,6 @@ from pydantic_ai import CapabilityEvent, RunContext
 from pydantic_ai._ssrf import ResolvedUrl, extract_host_and_port
 from pydantic_ai.capabilities import (
     MCP,
-    AvailableModels,
     Caching,
     Citations,
     CombinedCapability,
@@ -53,6 +52,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    ModelFromCredentials,
     ModelInstructions,
     NativeCompaction,
     NativeTool,
@@ -710,10 +710,10 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('receives the lower-precedence model; chaining is designed'),
         build=lambda _: SelectModel(_keep_model),
     ),
-    'AvailableModels': CapabilityCase(
+    'ModelFromCredentials': CapabilityCase(
         Anonymous('each instance walks its own chain of usable candidates, as `ModelFallback` does'),
         # A `Model` instance is always usable; the step's model answers, so it's never sent anything.
-        build=lambda _: AvailableModels(TestModel()),
+        build=lambda _: ModelFromCredentials(TestModel()),
     ),
     'ModelFallback': CapabilityCase(
         Anonymous('each instance walks its own chain; the innermost handles a failure first'),

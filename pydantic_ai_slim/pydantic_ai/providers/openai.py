@@ -55,6 +55,8 @@ class OpenAIProvider(_OpenAISDKProvider):
     See [OpenAI-compatible models](https://pydantic.dev/docs/ai/models/openai/#openai-compatible-models).
     """
 
+    credential_env_vars = ('OPENAI_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'openai'

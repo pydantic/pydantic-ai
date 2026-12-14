@@ -7,6 +7,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import functools
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from types import TracebackType
@@ -91,6 +92,17 @@ class Provider(ABC, Generic[InterfaceClient]):
         # it's first used; deferring creation until first access ensures it binds to the correct
         # running loop and avoids issues with Temporal's workflow sandbox.
         return anyio.Lock()
+
+    credential_env_vars: ClassVar[tuple[str, ...]] = ()
+    """The environment variables this provider reads its API key from, in order.
+
+    Empty when it authenticates another way, like a cloud credential chain or a local server.
+    """
+
+    @classmethod
+    def credential_from_env(cls) -> str | None:
+        """The value of the first of `credential_env_vars` that's set and non-empty."""
+        return next((value for name in cls.credential_env_vars if (value := os.getenv(name))), None)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

@@ -37,7 +37,6 @@ from .abstract import (
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
 )
-from .available_models import AvailableModels
 from .batch_model_requests import BatchModelRequests
 from .caching import Caching
 from .capability import Capability
@@ -56,6 +55,7 @@ from .instrumentation import Instrumentation
 from .local_workspace import LocalWorkspace
 from .mcp import MCP, MCPAuthorizationTokenFunc
 from .model_fallback import ModelFallback
+from .model_from_credentials import ModelFromCredentials
 from .model_instructions import ModelInstructions, ModelInstructionsFunc
 from .native_compaction import NativeCompaction
 from .native_or_local import NativeOrLocalTool
@@ -90,7 +90,7 @@ Functions are wrapped in a [`DynamicCapability`][pydantic_ai.capabilities.Dynami
 CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
     name: cls
     for cls in (
-        AvailableModels,
+        ModelFromCredentials,
         NativeTool,
         BatchModelRequests,
         Caching,
@@ -133,7 +133,7 @@ __all__ = [
     'AgentInstructions',
     'AgentModel',
     'AgentNode',
-    'AvailableModels',
+    'ModelFromCredentials',
     'CapabilityDescription',
     'CapabilityFunc',
     'CapabilityOrdering',

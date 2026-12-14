@@ -1,4 +1,4 @@
-"""The `AvailableModels` capability.
+"""The `ModelFromCredentials` capability.
 
 Offline tests: model IDs with made-up provider prefixes are resolved to `FunctionModel`s by `ResolveModelId`, so a
 run never builds a real provider, and the environment is set and cleared with `monkeypatch`.
@@ -13,7 +13,13 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent, AgentRunResult, ModelMessage, ModelResponse, TextPart
-from pydantic_ai.capabilities import CAPABILITY_TYPES, AvailableModels, Instrumentation, ModelFallback, ResolveModelId
+from pydantic_ai.capabilities import (
+    CAPABILITY_TYPES,
+    Instrumentation,
+    ModelFallback,
+    ModelFromCredentials,
+    ResolveModelId,
+)
 from pydantic_ai.exceptions import ModelAPIError, ModelRateLimitError, UserError
 from pydantic_ai.models import KnownModelName, known_model_names
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -54,13 +60,47 @@ def resolve_models() -> ResolveModelId[Any]:
     return ResolveModelId(lambda ctx, model_id: _MODELS.get(model_id))
 
 
+_DECLARED_ENV_VARS: dict[str, tuple[str, ...]] = {
+    'anthropic': ('ANTHROPIC_API_KEY',),
+    'openai': ('OPENAI_API_KEY',),
+    'google': ('GOOGLE_API_KEY', 'GEMINI_API_KEY'),
+    'xai': ('XAI_API_KEY',),
+}
+"""What the default candidates' providers declare, standing in for them when their packages aren't installed."""
+
+
+class _DeclaredProvider:
+    credential_env_vars: tuple[str, ...] = ()
+
+
+def _declared_provider_class(provider: str) -> type[_DeclaredProvider]:
+    if provider not in _DECLARED_ENV_VARS:
+        raise ValueError(f'Unknown provider: {provider}')
+    return type(provider, (_DeclaredProvider,), {'credential_env_vars': _DECLARED_ENV_VARS[provider]})
+
+
 @pytest.fixture(autouse=True)
 def no_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Clear every environment variable the capability checks, so only what a test sets counts."""
+    """Clear every environment variable the tests' candidates check, so only what a test sets counts."""
+    monkeypatch.setattr(
+        'pydantic_ai.capabilities.model_from_credentials.infer_provider_class', _declared_provider_class
+    )
+    gateway_env_vars = ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY')
     test_env_vars = ('ALPHA_API_KEY', 'BETA_API_KEY', 'BETA_TOKEN', 'FAILING_API_KEY', 'MY_ANTHROPIC_KEY')
-    for names in (*AvailableModels.provider_credentials.values(), test_env_vars):
+    for names in (*_DECLARED_ENV_VARS.values(), gateway_env_vars, test_env_vars):
         for name in names:
             monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize('provider', sorted(_DECLARED_ENV_VARS))
+def test_declared_env_vars_are_the_providers(provider: str):
+    from pydantic_ai.providers import infer_provider_class
+
+    try:
+        provider_class = infer_provider_class(provider)
+    except ImportError:  # pragma: no cover
+        pytest.skip(f'the `{provider}` provider needs an optional dependency')
+    assert provider_class.credential_env_vars == _DECLARED_ENV_VARS[provider]
 
 
 def answered_by(result: AgentRunResult[Any]) -> list[str | None]:
@@ -71,7 +111,7 @@ def answered_by(result: AgentRunResult[Any]) -> list[str | None]:
 
 async def test_first_usable_candidate_serves_the_run(monkeypatch: pytest.MonkeyPatch):
     agent = Agent(
-        capabilities=[AvailableModels('alpha:model', 'beta:model', credentials=_CREDENTIALS), resolve_models()]
+        capabilities=[ModelFromCredentials('alpha:model', 'beta:model', credentials=_CREDENTIALS), resolve_models()]
     )
     monkeypatch.setenv('BETA_TOKEN', 'secret')
     result = await agent.run('x')
@@ -88,7 +128,7 @@ async def test_empty_variable_is_not_a_credential(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv('ALPHA_API_KEY', '')
     monkeypatch.setenv('BETA_API_KEY', 'secret')
     agent = Agent(
-        capabilities=[AvailableModels('alpha:model', 'beta:model', credentials=_CREDENTIALS), resolve_models()]
+        capabilities=[ModelFromCredentials('alpha:model', 'beta:model', credentials=_CREDENTIALS), resolve_models()]
     )
     assert answered_by(await agent.run('x')) == ['beta']
 
@@ -98,7 +138,7 @@ async def test_falls_back_to_the_next_usable_candidate(monkeypatch: pytest.Monke
     monkeypatch.setenv('BETA_API_KEY', 'secret')
     agent = Agent(
         capabilities=[
-            AvailableModels('failing:model', 'alpha:model', 'beta:model', credentials=_CREDENTIALS),
+            ModelFromCredentials('failing:model', 'alpha:model', 'beta:model', credentials=_CREDENTIALS),
             resolve_models(),
         ]
     )
@@ -107,7 +147,7 @@ async def test_falls_back_to_the_next_usable_candidate(monkeypatch: pytest.Monke
 
 
 async def test_nothing_usable_lists_what_was_checked():
-    agent = Agent(capabilities=[AvailableModels()])
+    agent = Agent(capabilities=[ModelFromCredentials()])
     with pytest.raises(UserError) as exc_info:
         await agent.run('x')
     assert str(exc_info.value) == snapshot(
@@ -121,7 +161,7 @@ async def test_nothing_usable_lists_what_was_checked():
 async def test_agent_model_is_attempted_first(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv('ALPHA_API_KEY', 'secret')
     monkeypatch.setenv('BETA_API_KEY', 'secret')
-    capability = AvailableModels('alpha:model', 'beta:model', credentials=_CREDENTIALS)
+    capability = ModelFromCredentials('alpha:model', 'beta:model', credentials=_CREDENTIALS)
     agent = Agent('failing:model', capabilities=[capability, resolve_models()])
     assert answered_by(await agent.run('x')) == ['failing', 'alpha']
 
@@ -131,17 +171,19 @@ async def test_agent_model_is_attempted_first(monkeypatch: pytest.MonkeyPatch):
 
 
 async def test_agent_model_without_credentials_runs_without_fallbacks():
-    agent = Agent(FunctionModel(_answer, model_name='own'), capabilities=[AvailableModels()])
+    agent = Agent(FunctionModel(_answer, model_name='own'), capabilities=[ModelFromCredentials()])
     assert answered_by(await agent.run('x')) == ['own']
 
     # With no usable candidate to fall back to, the agent's model's error is the run's, as without the capability.
-    agent = Agent(_MODELS['failing:model'], capabilities=[AvailableModels('alpha:model', credentials=_CREDENTIALS)])
+    agent = Agent(
+        _MODELS['failing:model'], capabilities=[ModelFromCredentials('alpha:model', credentials=_CREDENTIALS)]
+    )
     with pytest.raises(ModelAPIError, match='boom'):
         await agent.run('x')
 
 
 async def test_explicit_run_model_without_credentials():
-    agent = Agent(capabilities=[AvailableModels()])
+    agent = Agent(capabilities=[ModelFromCredentials()])
     assert answered_by(await agent.run('x', model=FunctionModel(_answer, model_name='run'))) == ['run']
     with agent.override(model=TestModel(custom_output_text='overridden')):
         assert (await agent.run('x')).output == 'overridden'
@@ -150,7 +192,7 @@ async def test_explicit_run_model_without_credentials():
 async def test_explicit_run_model_falls_back_to_usable_candidates(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv('BETA_API_KEY', 'secret')
     agent = Agent(
-        capabilities=[AvailableModels('alpha:model', 'beta:model', credentials=_CREDENTIALS), resolve_models()]
+        capabilities=[ModelFromCredentials('alpha:model', 'beta:model', credentials=_CREDENTIALS), resolve_models()]
     )
     assert answered_by(await agent.run('x', model='failing:model')) == ['failing', 'beta']
 
@@ -158,7 +200,7 @@ async def test_explicit_run_model_falls_back_to_usable_candidates(monkeypatch: p
 async def test_model_instance_is_always_usable():
     agent = Agent(
         capabilities=[
-            AvailableModels('alpha:model', FunctionModel(_answer, model_name='instance'), credentials=_CREDENTIALS)
+            ModelFromCredentials('alpha:model', FunctionModel(_answer, model_name='instance'), credentials=_CREDENTIALS)
         ]
     )
     assert answered_by(await agent.run('x')) == ['instance']
@@ -169,7 +211,7 @@ async def test_sticky_stays_on_the_usable_candidate_that_answered(monkeypatch: p
     monkeypatch.setenv('ALPHA_API_KEY', 'secret')
     agent = Agent(
         capabilities=[
-            AvailableModels('failing:model', 'alpha:model', credentials=_CREDENTIALS, sticky=True),
+            ModelFromCredentials('failing:model', 'alpha:model', credentials=_CREDENTIALS, sticky=True),
             resolve_models(),
         ]
     )
@@ -184,7 +226,7 @@ async def test_fallback_on_is_passed_to_the_chain(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv('ALPHA_API_KEY', 'secret')
     agent = Agent(
         capabilities=[
-            AvailableModels(
+            ModelFromCredentials(
                 'failing:model', 'alpha:model', credentials=_CREDENTIALS, fallback_on=(ModelRateLimitError,)
             ),
             resolve_models(),
@@ -198,7 +240,7 @@ async def test_gateway_model_ids_use_the_gateway_credentials(monkeypatch: pytest
     gateway = FunctionModel(_answer, model_name='gateway')
     agent = Agent(
         capabilities=[
-            AvailableModels('gateway/anthropic:claude-sonnet-5-5', 'anthropic:claude-sonnet-5-5'),
+            ModelFromCredentials('gateway/anthropic:claude-sonnet-5-5', 'anthropic:claude-sonnet-5-5'),
             ResolveModelId(lambda ctx, model_id: gateway if model_id.startswith('gateway/') else None),
         ]
     )
@@ -212,7 +254,7 @@ async def test_first_set_variable_decides(monkeypatch: pytest.MonkeyPatch):
     anthropic = FunctionModel(_answer, model_name='anthropic')
     agent = Agent(
         capabilities=[
-            AvailableModels('gateway/anthropic:claude-sonnet-5-5', 'anthropic:claude-sonnet-5-5'),
+            ModelFromCredentials('gateway/anthropic:claude-sonnet-5-5', 'anthropic:claude-sonnet-5-5'),
             ResolveModelId(lambda ctx, model_id: anthropic),
         ]
     )
@@ -222,32 +264,50 @@ async def test_first_set_variable_decides(monkeypatch: pytest.MonkeyPatch):
     assert answered_by(await agent.run('x')) == ['anthropic']
 
 
-@pytest.mark.parametrize('provider', sorted(AvailableModels.provider_credentials))
-def test_provider_credentials_match_what_each_provider_reads(provider: str, monkeypatch: pytest.MonkeyPatch):
-    """Without its variables a provider can't be built, and with only the first one set, it can."""
-    from pydantic_ai.providers import infer_provider
-
-    provider_id = 'gateway/anthropic' if provider == 'gateway' else provider
-    for env_vars in AvailableModels.provider_credentials.values():
-        for env_var in env_vars:
-            monkeypatch.delenv(env_var, raising=False)
-    try:
-        with pytest.raises(UserError):
-            infer_provider(provider_id)
-    except ImportError:  # pragma: no cover
-        pytest.skip(f'the `{provider}` provider needs an optional dependency')
-    if provider == 'gateway':
-        # A key that doesn't encode a region also needs a base URL.
-        monkeypatch.setenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.example.com')
-    monkeypatch.setenv(AvailableModels.provider_credentials[provider][0], 'dummy')
-    infer_provider(provider_id)
+async def test_either_google_variable_is_a_credential(monkeypatch: pytest.MonkeyPatch):
+    google = FunctionModel(_answer, model_name='google')
+    agent = Agent(
+        capabilities=[
+            ModelFromCredentials('google:gemini-4-hydrogen'),
+            ResolveModelId(lambda ctx, model_id: google),
+        ]
+    )
+    monkeypatch.setenv('GOOGLE_API_KEY', '')
+    monkeypatch.setenv('GEMINI_API_KEY', 'secret')
+    assert answered_by(await agent.run('x')) == ['google']
 
 
-async def test_credentials_replace_a_listed_provider(monkeypatch: pytest.MonkeyPatch):
+def test_credential_from_env(monkeypatch: pytest.MonkeyPatch):
+    from pydantic_ai.providers import Provider
+
+    class TwoVariables(Provider[None]):
+        credential_env_vars = ('FIRST_API_KEY', 'SECOND_API_KEY')
+
+    monkeypatch.delenv('FIRST_API_KEY', raising=False)
+    monkeypatch.delenv('SECOND_API_KEY', raising=False)
+    assert TwoVariables.credential_from_env() is None
+    monkeypatch.setenv('FIRST_API_KEY', '')
+    monkeypatch.setenv('SECOND_API_KEY', 'second')
+    assert TwoVariables.credential_from_env() == 'second'
+    monkeypatch.setenv('FIRST_API_KEY', 'first')
+    assert TwoVariables.credential_from_env() == 'first'
+
+
+async def test_uninstalled_provider_is_unusable(monkeypatch: pytest.MonkeyPatch):
+    def not_installed(provider: str):
+        raise ImportError(provider)
+
+    monkeypatch.setattr('pydantic_ai.capabilities.model_from_credentials.infer_provider_class', not_installed)
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret')
+    with pytest.raises(UserError, match=r"`anthropic:claude-sonnet-5-5` \(its provider's package isn't installed\)"):
+        await Agent(capabilities=[ModelFromCredentials('anthropic:claude-sonnet-5-5')]).run('x')
+
+
+async def test_credentials_replace_a_providers_own(monkeypatch: pytest.MonkeyPatch):
     anthropic = FunctionModel(_answer, model_name='anthropic')
     agent = Agent(
         capabilities=[
-            AvailableModels('anthropic:claude-sonnet-5-5', credentials={'anthropic': 'MY_ANTHROPIC_KEY'}),
+            ModelFromCredentials('anthropic:claude-sonnet-5-5', credentials={'anthropic': 'MY_ANTHROPIC_KEY'}),
             ResolveModelId(lambda ctx, model_id: anthropic),
         ]
     )
@@ -261,18 +321,18 @@ async def test_credentials_replace_a_listed_provider(monkeypatch: pytest.MonkeyP
 @pytest.mark.parametrize('model', ['unlisted:model', 'no-provider-prefix'])
 def test_model_id_without_known_credentials_is_rejected(model: str):
     with pytest.raises(UserError) as exc_info:
-        AvailableModels(model)
+        ModelFromCredentials(model)
     assert str(exc_info.value) == (
-        f'`AvailableModels` has no environment variables to check for `{model}`. '
+        f'`ModelFromCredentials` has no environment variables to check for `{model}`. '
         "Pass the ones that hold the provider's credentials as `credentials`, keyed by the model ID's provider "
         "prefix, like `credentials={'my-provider': 'MY_PROVIDER_API_KEY'}`."
     )
 
 
 def test_default_models():
-    capability = AvailableModels()
-    assert capability.models == list(AvailableModels.default_models)
-    assert AvailableModels.default_models == snapshot(
+    capability = ModelFromCredentials()
+    assert capability.models == list(ModelFromCredentials.default_models)
+    assert ModelFromCredentials.default_models == snapshot(
         (
             'gateway/anthropic:claude-sonnet-5-5',
             'anthropic:claude-sonnet-5-5',
@@ -282,21 +342,21 @@ def test_default_models():
         )
     )
     known: set[KnownModelName | str] = set(known_model_names())
-    assert all(model in known for model in AvailableModels.default_models)
+    assert all(model in known for model in ModelFromCredentials.default_models)
     assert isinstance(capability, ModelFallback)
 
 
 def test_default_models_follow_the_medium_aliases():
     """Each default candidate is its provider's `medium` docs alias, so repointing an alias flags the table too."""
     aliases = json.loads((Path(__file__).parents[1] / 'docs' / 'model_aliases' / 'aliases.json').read_text())
-    gateway, *direct = AvailableModels.default_models
+    gateway, *direct = ModelFromCredentials.default_models
     assert direct == [aliases[f'{provider}:medium'] for provider in ('anthropic', 'openai', 'google', 'xai')]
     assert gateway == f'gateway/{aliases["anthropic:medium"]}'
 
 
 def test_agent_with_a_model_gets_no_model_from_the_capability(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv('ALPHA_API_KEY', 'secret')
-    capability = AvailableModels('alpha:model', credentials=_CREDENTIALS)
+    capability = ModelFromCredentials('alpha:model', credentials=_CREDENTIALS)
     assert capability.for_agent(Agent(TestModel())).get_model() is None
     assert capability.for_agent(Agent()).get_model() == 'alpha:model'
 
@@ -304,14 +364,14 @@ def test_agent_with_a_model_gets_no_model_from_the_capability(monkeypatch: pytes
 @pytest.mark.parametrize(
     'spec',
     [
-        pytest.param('AvailableModels', id='name'),
-        pytest.param({'AvailableModels': ['alpha:model', 'beta:model']}, id='list'),
-        pytest.param({'AvailableModels': 'beta:model'}, id='single'),
+        pytest.param('ModelFromCredentials', id='name'),
+        pytest.param({'ModelFromCredentials': ['openai:gpt-6.1-sol', 'anthropic:claude-sonnet-5-5']}, id='list'),
+        pytest.param({'ModelFromCredentials': 'anthropic:claude-sonnet-5-5'}, id='single'),
         pytest.param(
             {
-                'AvailableModels': {
-                    'models': ['alpha:model', 'beta:model'],
-                    'credentials': {'alpha': 'ALPHA_API_KEY', 'beta': ['BETA_API_KEY']},
+                'ModelFromCredentials': {
+                    'models': ['openai:gpt-6.1-sol', 'anthropic:claude-sonnet-5-5'],
+                    'credentials': {'anthropic': ['MY_ANTHROPIC_KEY']},
                     'fallback_on': ['ModelAPIError'],
                     'sticky': True,
                 }
@@ -321,20 +381,18 @@ def test_agent_with_a_model_gets_no_model_from_the_capability(monkeypatch: pytes
     ],
 )
 async def test_spec(spec: str | dict[str, Any], monkeypatch: pytest.MonkeyPatch):
-    custom_credentials = {'alpha': ('ALPHA_API_KEY',), 'beta': ('BETA_API_KEY',)}
-    monkeypatch.setattr(
-        AvailableModels, 'provider_credentials', {**AvailableModels.provider_credentials, **custom_credentials}
-    )
-    monkeypatch.setattr(AvailableModels, 'default_models', ('beta:model',))
-    monkeypatch.setenv('BETA_API_KEY', 'secret')
-    agent = Agent.from_spec({'capabilities': [spec]}, capabilities=[resolve_models()])
-    assert answered_by(await agent.run('x')) == ['beta']
-    assert CAPABILITY_TYPES['AvailableModels'] is AvailableModels
+    monkeypatch.setattr(ModelFromCredentials, 'default_models', ('anthropic:claude-sonnet-5-5',))
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret')
+    monkeypatch.setenv('MY_ANTHROPIC_KEY', 'secret')
+    anthropic = FunctionModel(_answer, model_name='anthropic')
+    agent = Agent.from_spec({'capabilities': [spec]}, capabilities=[ResolveModelId(lambda ctx, model_id: anthropic)])
+    assert answered_by(await agent.run('x')) == ['anthropic']
+    assert CAPABILITY_TYPES['ModelFromCredentials'] is ModelFromCredentials
 
 
 def test_spec_rejects_model_instances():
-    with pytest.raises(UserError, match=r'`AvailableModels` in an agent spec takes model names, got \[1\]'):
-        AvailableModels.from_spec(['openai:gpt-6.1-sol', 1])  # pyright: ignore[reportArgumentType]
+    with pytest.raises(UserError, match=r'`ModelFromCredentials` in an agent spec takes model names, got \[1\]'):
+        ModelFromCredentials.from_spec(['openai:gpt-6.1-sol', 1])  # pyright: ignore[reportArgumentType]
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
@@ -343,7 +401,7 @@ async def test_usable_candidates_are_recorded_on_the_run_span(capfire: CaptureLo
     monkeypatch.setenv('BETA_API_KEY', 'secret')
     agent = Agent(
         capabilities=[
-            AvailableModels(
+            ModelFromCredentials(
                 'failing:model', 'alpha:model', FunctionModel(_answer, model_name='instance'), credentials=_CREDENTIALS
             ),
             resolve_models(),
@@ -352,6 +410,6 @@ async def test_usable_candidates_are_recorded_on_the_run_span(capfire: CaptureLo
     )
     await agent.run('x')
     run_spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'invoke_agent agent']
-    assert [span['attributes']['pydantic_ai.available_models'] for span in run_spans] == [
+    assert [span['attributes']['pydantic_ai.usable_models'] for span in run_spans] == [
         ('alpha:model', 'function:instance')
     ]
