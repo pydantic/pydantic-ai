@@ -30,9 +30,11 @@ Deterministic, span-based evaluators that grade an agent's *trajectory* — the 
     [`logfire.instrument_pydantic_ai()`](../how-to/logfire-integration.md) or
     [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all]. A span tree with no agent run
     span means the agent's tool calls and model requests were not recorded, so
-    `ToolCorrectness`, `TrajectoryMatch`, `MaxToolCalls` and `MaxModelRequests` return the same failing
-    result instead of treating the missing calls as zero. A task that also runs an uninstrumented
-    agent next to an instrumented one is not detected: the uninstrumented agent's calls stay invisible.
+    `ToolCorrectness`, `TrajectoryMatch`, `MaxToolCalls` and `MaxModelRequests` return a failing result
+    with a reason pointing at agent instrumentation instead of treating the missing calls as zero.
+    `MaxModelRequests` returns this failure only when it has no `requests` metric. A task that also
+    runs an uninstrumented agent next to an instrumented one is not detected: the uninstrumented
+    agent's calls stay invisible.
 
 !!! warning "Locally-executed tools only"
     These evaluators see tools whose execution produces a local OpenTelemetry

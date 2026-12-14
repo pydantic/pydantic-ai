@@ -89,7 +89,7 @@ _TOOL_DEFERRAL_NAME_ATTR = 'pydantic_ai.tool.deferral.name'
 # `_task_run.extract_span_tree_metrics` uses to count the `requests` metric
 _GEN_AI_REQUEST_MODEL_ATTR = 'gen_ai.request.model'
 _GEN_AI_OPERATION_NAME_ATTR = 'gen_ai.operation.name'
-# every instrumentation version emits an `invoke_agent` span per agent run
+# every instrumentation version sets this `gen_ai.operation.name` on the agent run span
 _INVOKE_AGENT_OPERATION = 'invoke_agent'
 
 

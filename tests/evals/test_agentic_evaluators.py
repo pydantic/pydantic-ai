@@ -36,6 +36,9 @@ with try_import() as imports_successful:
     from pydantic_evals.otel.span_tree import SpanNode, SpanStatus, SpanTree
 
 
+with try_import():
+    from logfire.testing import CaptureLogfire
+
 pytestmark = [pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed')]
 
 
@@ -463,7 +466,7 @@ def test_tool_correctness_no_span_tree():
     assert 'logfire' in result.reason
 
 
-def _zero_expectation_evaluators() -> list[Any]:
+def _zero_expectation_evaluators() -> list[ToolCorrectness | TrajectoryMatch | MaxToolCalls | MaxModelRequests]:
     return [
         ToolCorrectness(expected_tools=[]),
         TrajectoryMatch(expected_trajectory=[]),
@@ -489,7 +492,7 @@ def test_agent_span_with_no_calls_passes(index: int):
 
 
 @pytest.mark.parametrize('instrument', [False, True])
-def test_uninstrumented_agent_does_not_pass_absence_checks(instrument: bool, capfire: Any):
+def test_uninstrumented_agent_does_not_pass_absence_checks(instrument: bool, capfire: CaptureLogfire):
     """With zero-tolerance evaluators, a run that called a tool fails whether or not the agent is instrumented."""
     assert capfire
     calls: list[str] = []
