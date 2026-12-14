@@ -187,8 +187,8 @@ def records() -> Iterator[Records]:
 
 
 async def _next_token(records: Records) -> str:
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        return await anyio.to_thread.run_sync(records.tokens.get)
+    # A thread blocked on `Queue.get` can't be cancelled, so the queue itself times out.
+    return await anyio.to_thread.run_sync(lambda: records.tokens.get(timeout=READINESS_WAIT_TIMEOUT))
 
 
 def test_hatchet_declares_that_it_waits_and_that_waiting_ends_the_run() -> None:
@@ -198,7 +198,8 @@ def test_hatchet_declares_that_it_waits_and_that_waiting_ends_the_run() -> None:
 
 async def test_wait_properties_inside_a_durable_task(app: App) -> None:
     ref = await start(app.tasks['properties'])
-    assert await ref.aio_result() == {'waits': True, 'keeps': False}
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert await ref.aio_result() == {'waits': True, 'keeps': False}
 
 
 async def test_the_run_waits_for_the_decision(app: App, records: Records) -> None:
