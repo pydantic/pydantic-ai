@@ -32,6 +32,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolResultEvent,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -937,7 +938,7 @@ class TestWorkspaceMount:
                 for capability in speculative_capabilities(SpeculationCounters(), granted)
                 if isinstance(capability, SpeculativeExecution)
             ]
-            assert guidance(expected).strip() in speculative.get_instructions()(local_ctx)
+            assert guidance(expected).strip() in speculative.get_instructions()(local_ctx).content
 
     @pytest.mark.parametrize(
         ('rule', 'snippet', 'seen', 'phrase', 'kept'),
@@ -1086,7 +1087,7 @@ class TestWorkspaceMount:
         local_ctx = RunContext[None](
             deps=None, model=TestModel(), usage=RunUsage(), workspace=Workspace(LocalWorkspaceBackend(tmp_path))
         )
-        assert 'mounted read-only' in standalone.get_instructions()(local_ctx)
+        assert 'mounted read-only' in standalone.get_instructions()(local_ctx).content
 
     async def test_workspace_code_mode_for_run_isolates_mount_narrowing(self, tmp_path: Path) -> None:
         """Narrowing `mount_mode` via `get_wrapper_toolset` in one run does not leak into the next."""
@@ -1447,3 +1448,26 @@ async def test_run_code_multiline_shell_command_keyword_raw_string_runs(tmp_path
         for message in messages
         for part in message.parts
     )
+
+
+async def test_a_permissions_change_between_runs_appends_the_mount_guidance(tmp_path: Path) -> None:
+    """`/permissions` narrowing the mount between runs appends the new guidance rather than rewriting the prompt."""
+    held: list[PermissionMode] = ['full']
+    instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    file_system = FileSystem[object](read_only_patterns=[])
+    permissions = Permissions[object](lambda _: held[0])
+    sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
+    agent = Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)])
+    first = await agent.run('go')
+    held[0] = 'read-only'
+    second = await agent.run('again', message_history=first.all_messages())
+
+    assert instructions[0] == instructions[1]
+    assert 'mounted read-write' in (instructions[0] or '')
+    [delta] = [part for part in second.new_messages()[0].parts if isinstance(part, InstructionDeltaPart)]
+    assert 'mounted read-only' in (delta.content or '')

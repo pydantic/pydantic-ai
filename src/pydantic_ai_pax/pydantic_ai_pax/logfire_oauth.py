@@ -38,7 +38,7 @@ from pydantic import (
 )
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import delete_credentials, load_credentials, save_credentials
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
 from pydantic_ai_pax.ui.browser import open_browser
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -99,7 +99,7 @@ _MIN_INTERVAL = 1.0
 
 def _load_all() -> dict[str, Tokens]:
     try:
-        raw = load_codex_credentials(account=ACCOUNT)
+        raw = load_credentials(account=ACCOUNT)
         entries = _ENTRIES.validate_json(raw) if raw else {}
     except (UserError, ValidationError, UnicodeDecodeError, KeyringError, OSError):
         return {}  # An unreadable (or concurrently deleted) store means signing in again, not a failed connection.
@@ -125,7 +125,7 @@ def _save(resource: str, tokens: Tokens, logouts: int) -> str | None:
         try:
             store = _load_all()
             store[resource] = tokens
-            save_codex_credentials(value=_STORE.dump_json(store).decode(), account=ACCOUNT)
+            save_credentials(value=_STORE.dump_json(store).decode(), account=ACCOUNT)
         except (UserError, KeyringError, OSError) as exc:
             _UNSAVED[resource] = tokens
             return type(exc).__name__
@@ -139,7 +139,7 @@ def forget() -> bool:
     with _WRITES:
         _logouts += 1
         try:
-            stored = bool(load_codex_credentials(account=ACCOUNT))
+            stored = bool(load_credentials(account=ACCOUNT))
         except (UserError, UnicodeDecodeError, KeyringError, OSError):
             stored = True  # Unreadable now is not gone: delete it so it cannot come back.
         unsaved = bool(_UNSAVED)
