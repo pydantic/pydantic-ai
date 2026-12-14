@@ -624,6 +624,8 @@ def test_a_policy_checks_a_module_capability_once_the_module_is_imported(write_m
             spec_policy=SpecPolicy(allow=['pydantic_ai.capabilities:*']),
         )
 
+    assert module in sys.modules
+
 
 def test_a_policy_applies_to_a_nested_capability(write_module: ModuleWriter):
     """The nested capability is checked like a top-level one; the error reaches the caller through the wrapper's."""
