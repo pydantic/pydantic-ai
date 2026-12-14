@@ -907,9 +907,11 @@ def test_the_module_imports_without_posix_open_flags(monkeypatch: pytest.MonkeyP
 
 
 async def test_deleting_a_conversation_forgets_its_mapping(env: Fixture, tmp_path: Path) -> None:
+    loaded = await load(terminal=False)
+    await loaded.dispatch(ConversationDeleted(conversation_id='deleted', reason='deleted'))
+    assert not env.state.exists(), 'nothing was mapped yet'
     env.state.mkdir(parents=True)
     (env.state / INSTANCE).write_text('deleted\n')
     (env.state / 'other').write_text('kept\n')
-    loaded = await load(terminal=False)
     await loaded.dispatch(ConversationDeleted(conversation_id='deleted', reason='deleted'))
     assert [path.name for path in env.state.iterdir()] == ['other'], 'other instances keep theirs'

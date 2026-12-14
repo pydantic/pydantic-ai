@@ -581,15 +581,17 @@ async def test_removing_a_server_removes_its_log(tmp_path: Path) -> None:
 
 async def test_close_releases_every_server_when_one_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     servers = MCPServers(MCPStore(tmp_path / 'config', workspace=tmp_path))
-    servers._connections = dict.fromkeys(['broken', 'fine'])  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    servers._connections = dict.fromkeys(['broken', 'later', 'fine'])  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
     released: list[str] = []
 
     async def release(name: str) -> None:
         released.append(name)
         if name == 'broken':
             raise RuntimeError('cannot stop broken')
+        if name == 'later':
+            raise ValueError('cannot stop later')
 
     monkeypatch.setattr(servers, '_release', release)
     with pytest.raises(RuntimeError, match='cannot stop broken'):
         await servers.close()
-    assert released == ['broken', 'fine']
+    assert released == ['broken', 'later', 'fine']
