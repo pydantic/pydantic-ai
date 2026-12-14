@@ -133,7 +133,10 @@ def test_compaction_anchoring_is_pinned():
 
 
 def test_a_reloaded_compaction_counts_what_its_run_never_sent():
-    """The compacting run's responses measured the compacted history; a later run's measured what it reloaded."""
+    """The compacting run's responses measured the compacted history; a later run's measured what it reloaded.
+
+    Synthetic, not VCR: it pins the replay-contract values for histories no provider recording produces.
+    """
     size = {'__pydantic_ai__': {'compacted_size': [0, 0]}}
     reloaded: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(TEXTS['prose'])], run_id='1'),

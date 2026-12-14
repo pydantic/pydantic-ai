@@ -7373,8 +7373,9 @@ async def test_a_reloaded_history_is_estimated_as_what_it_sends(tool_call: bool,
     """The last response measured the compacted request, so the restored messages before it still count, once.
 
     Each run is saved to a store and the next run continues from what the store loads, which keeps the messages a
-    compaction replaced, and sends them. On `main` the estimate left them out: the third request went out at 2113
-    tokens against a 1500 limit. A kept first user message was measured by the anchor, so it isn't counted again.
+    compaction replaced, and sends them. Without the compacted-size record the estimate leaves them out, and the third
+    request goes out at 2113 tokens against a 1500 limit. A kept first user message was measured by the anchor, so it
+    isn't counted again.
     """
     request_sizes: list[int] = []
 
