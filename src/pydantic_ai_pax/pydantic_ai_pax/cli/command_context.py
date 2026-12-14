@@ -178,8 +178,13 @@ class CommandContext:
             self.apply_setting(key, self.settings)
 
     def setting(self, key: str) -> JsonValue:
-        """The effective value of `key`, such as `run.code_mode`, as JSON; `KeyError` for an unknown key."""
+        """The effective value of `key`, such as `run.code_mode`, as JSON; `KeyError` for an unknown key.
+
+        `run.permissions` is held to the managed ceiling, so a plugin gating on it sees the mode runs follow.
+        """
         field = SETTING_FIELDS[key]
+        if key == PERMISSIONS_SETTING:
+            return self.effective_permissions()
         return self.settings.model_dump(mode='json', include={field})[field]
 
     def set_setting(self, args: list[str]) -> str:

@@ -471,6 +471,13 @@ def test_a_stored_mode_wider_than_the_ceiling_applies_clamped(tmp_path: Path, st
     assert Status(fields=lambda: ['permissions'], permissions=lambda: 'auto').text() == 'auto mode'
 
 
+def test_plugins_read_the_clamped_mode(tmp_path: Path, store: SettingsStore) -> None:
+    """A plugin gating on `run.permissions`, such as the desktop's `computer` tool, sees the mode runs follow."""
+    managed = loaded(tmp_path, {'requirements': {'max_permission_mode': 'read-only'}})
+    assert context(store, managed, permissions='full').setting('run.permissions') == 'read-only'
+    assert context(store, None, permissions='full').setting('run.permissions') == 'full'
+
+
 def test_without_a_file_permissions_are_as_they_were(store: SettingsStore) -> None:
     shown = context(store, None, permissions='full')
     assert shown.effective_permissions() == 'full'
