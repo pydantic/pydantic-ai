@@ -39,7 +39,7 @@ from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.messages import InstructionDeltaPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 
 from .conftest import iter_message_parts
@@ -333,13 +333,10 @@ def test_require_approval_validation_matches_true() -> None:
 
 @dataclass
 class _RunCode(AbstractCapability[object]):
-    """Adds a `run_code` tool by wrapping the agent's toolset, as Code Mode does."""
+    """Wraps the agent's toolset, as Code Mode does to add `run_code`. Never called: the agent refuses it first."""
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
-        def run_code(code: str) -> str:
-            return code  # pragma: no cover
-
-        return CombinedToolset([toolset, FunctionToolset([run_code])])  # pragma: no cover
+        return toolset  # pragma: no cover
 
 
 @pytest.mark.parametrize('shape', ['alone', 'group', 'wrapped'])
