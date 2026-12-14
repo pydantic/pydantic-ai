@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, ca
 from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from pydantic_ai._capability_loads import is_load_part
 from pydantic_ai._capability_parts import effective_authority
-from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
@@ -29,6 +28,7 @@ from pydantic_ai.exceptions import (
     UnexpectedModelBehavior,
     UserError,
 )
+from pydantic_ai.framing import neutralize_tags, second_model_prompt
 from pydantic_ai.messages import (
     CapabilityPart,
     CompactionPart,
@@ -376,7 +376,7 @@ _TRANSCRIPT_TAG_OPENER = re.compile(
 )
 """The `<` of an opening or closing tag of the summarizer transcript's own markup.
 
-Any case, whitespace around the `/`, attributes and a trailing `/>` all match, as `pydantic_ai._framing`
+Any case, whitespace around the `/`, attributes and a trailing `/>` all match, as `pydantic_ai.framing`
 matches core's framing tags, which `neutralize_tags` escapes; a longer tag name that merely starts with
 one of these doesn't. The optional `/` is grouped with the whitespace after it, so a long run of
 whitespace with no tag name after it is scanned once rather than split every possible way.

@@ -273,6 +273,10 @@ def thinking_heading(console: Console) -> str:
     return capture.get()
 
 
+_MAX_CODE_CHARS = 64_000
+"""Most fenced code lexed at once; a longer or unterminated block is highlighted in parts."""
+
+
 class MarkdownPipeline:
     """Termflow's line parser and renderer, with code fences highlighted by Rich.
 
@@ -307,9 +311,12 @@ class MarkdownPipeline:
             dim=thinking,
         )
         self._code_lines: list[str] = []
+        self._code_chars = 0
         self._code_language = 'text'
         self._code_shown = False
         """Whether the open code block's lines are on screen as a preview."""
+        self._code_split = False
+        """Whether the open code block's opening rule and first part are already written."""
         if continuation is not None:
             self._parser, self._code_language = deepcopy(continuation)
         self._continued_fence = continuation is not None and self._parser.state.is_in_code()
@@ -363,13 +370,16 @@ class MarkdownPipeline:
     def _render_code(self, event: CodeBlockStartEvent | CodeBlockLineEvent | CodeBlockEndEvent) -> None:
         if isinstance(event, CodeBlockStartEvent):
             self._code_language = (event.language or 'text').split()[0]
-            self._code_lines = []
+            self._code_lines, self._code_chars, self._code_split = [], 0, False
             self._continued_fence = False
             if self.preview:
                 self._show_code_rule()
         elif isinstance(event, CodeBlockLineEvent):
             self._code_lines.append(event.line)
-            if self.preview:
+            self._code_chars += len(event.line) + 1
+            if self._code_chars > _MAX_CODE_CHARS:
+                self._write_code()
+            elif self.preview:
                 if not self._code_shown:
                     self._show_code_rule()
                 # Lexed alone, a line inside a multiline string may be off until the fence lexes the block.
@@ -378,17 +388,24 @@ class MarkdownPipeline:
             # Steering immediately before the closing fence has no code left to display.
             self._continued_fence = False
         else:
-            self._continued_fence = False
-            if self._code_shown:
-                self._rendered.write(DROP)
-                self._code_shown = False
-            self._rendered.write(
-                self._code_rule() + self._code('\n'.join(self._code_lines)) + self._code_rule(end=True)
-            )
-            self._code_lines = []
+            self._write_code(end=True)
+
+    def _write_code(self, *, end: bool = False) -> None:
+        """Replace the preview with the buffered lines lexed at once, closing the block at its `end`."""
+        self._continued_fence = False
+        if self._code_shown:
+            self._rendered.write(DROP)
+            self._code_shown = False
+        if not self._code_split:
+            self._rendered.write(self._code_rule())
+        if self._code_lines or not self._code_split:
+            self._rendered.write(self._code('\n'.join(self._code_lines)))
+        if end:
+            self._rendered.write(self._code_rule(end=True))
+        self._code_lines, self._code_chars, self._code_split = [], 0, not end
 
     def _show_code_rule(self) -> None:
-        self._rendered.write(PREVIEW + self._code_rule())
+        self._rendered.write(PREVIEW + ('' if self._code_split else self._code_rule()))
         self._code_shown = True
 
     def _code_rule(self, *, end: bool = False) -> str:
