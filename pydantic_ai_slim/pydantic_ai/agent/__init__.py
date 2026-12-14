@@ -4135,7 +4135,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         root = self._effective_root_capability()
         # Combined before they bind, as the agent's own are at construction, so `for_run` resolves one of each `id`;
         # settled against the agent's here, once, so every later composition sees the same run layer.
-        extra_capabilities = _without_yielding_namesakes(root, _combine_layer_duplicates(extra_capabilities))
+        extra_capabilities = _without_bundled_defaults(root, _combine_layer_duplicates(extra_capabilities))
         _reject_second_of_a_kind([root, *extra_capabilities])
         _reject_under_a_new_engine([root, *extra_capabilities], unbound=extra_capabilities)
         # Before they bind, as at construction; what they resolve to is checked again after `for_run`.
@@ -6105,20 +6105,16 @@ def _combine_layer_duplicates(
     return [_combine_duplicate_capabilities(CombinedCapability(list(layer)), [layer])]
 
 
-def _without_yielding_namesakes(
+def _without_bundled_defaults(
     agent_layer: AbstractCapability[AgentDepsT], run_layer: Sequence[AbstractCapability[AgentDepsT]]
 ) -> list[AbstractCapability[AgentDepsT]]:
     """`run_layer` without what yields to an agent-level namesake that doesn't, settled before `for_run` builds it."""
-    ids = {
-        leaf.id
-        for leaf in leaf_capabilities(agent_layer)
-        if leaf.id is not None and not leaf.yields_to_earlier_layers()
-    }
+    ids = {leaf.id for leaf in leaf_capabilities(agent_layer) if leaf.id is not None and not leaf.is_bundled_default()}
     if not ids:
         return list(run_layer)
 
     def keep(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
-        return None if capability.id in ids and capability.yields_to_earlier_layers() else capability
+        return None if capability.id in ids and capability.is_bundled_default() else capability
 
     return [kept for capability in run_layer if (kept := capability.visit_and_replace(keep)) is not None]
 

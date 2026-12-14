@@ -409,8 +409,8 @@ class Skills(AbstractCapability[AgentDepsT]):
         merged._untrusted_toolset = None
         return merged
 
-    def yields_to_earlier_layers(self) -> bool:
-        """A bundled workspace discovery yields to an explicit `Skills` from an earlier layer."""
+    def is_bundled_default(self) -> bool:
+        """Bundled workspace discovery, which an explicit `Skills` from an earlier layer overrides."""
         return all(source.confine_to_working_dir for source in self._sources)
 
     def _build_toolset(self) -> FunctionToolset[AgentDepsT] | None:
@@ -486,7 +486,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         `SKILL.md` or library path, an overlong description, or unsupported frontmatter. Raises `UserError` when a
         configuration without `workspace=` meets a run without a workspace.
         """
-        if self.yields_to_earlier_layers() and not await replay_patched(ctx, _BUNDLED_PATCH):
+        if self.is_bundled_default() and not await replay_patched(ctx, _BUNDLED_PATCH):
             return CombinedCapability([])  # A durable run recorded before `Coder` bundled skills replays without them.
         if any(source.workspace is None for source in self._sources):
             if self._sources[0].confine_to_working_dir and not ctx.workspace.attached:

@@ -332,6 +332,9 @@ ones the model is pointed at.
 `Skills` you bind yourself, on the agent or the run, replaces that discovery
 rather than adding to it, even when it reads other folders: list the project
 folders in yours, or pass `Coder(skills=False)` and keep only yours.
+A `Skills` a capability function or `DynamicCapability` returns is only known
+once the run starts, too late for that: with a `Coder` passed to the run, pass
+`Coder(skills=False)` there.
 
 ## Bundled files
 

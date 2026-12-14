@@ -453,7 +453,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Only reached *within* one layer: a capability supplied for a run overrides its agent-level
         namesake outright rather than composing with it, unless it
-        [`yields_to_earlier_layers`][pydantic_ai.capabilities.AbstractCapability.yields_to_earlier_layers].
+        [`is_bundled_default`][pydantic_ai.capabilities.AbstractCapability.is_bundled_default].
 
         Args:
             capabilities: The two or more capabilities sharing an `id`, in application order.
@@ -465,12 +465,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return merge_capability_fields(capabilities)
 
-    def yields_to_earlier_layers(self) -> bool:
-        """Whether a namesake from an earlier layer that doesn't yield overrides this one.
+    def is_bundled_default(self) -> bool:
+        """Whether this is a default a bundle adds on its own, which a namesake from an earlier layer overrides.
 
-        For a default a bundle adds on its own, such as a run-level bundle's catalog that must not replace one
-        the agent configured. The default `False` keeps the later layer's override. Settled when the run binds its
-        capabilities, before `for_run`, so what a capability function returns doesn't yield.
+        Such as a run-level bundle's catalog that must not replace one the agent configured. The default `False` keeps
+        the later layer's override. Settled when the run binds its capabilities, before `for_run`, so it sees neither
+        what a capability function returns nor a `DynamicCapability`'s capability.
         """
         return False
 

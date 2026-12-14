@@ -1484,7 +1484,7 @@ async def test_a_run_capability_that_yields_keeps_the_agents_namesake(
         def get_instructions(self) -> str:
             return self.text
 
-        def yields_to_earlier_layers(self) -> bool:
+        def is_bundled_default(self) -> bool:
             return self.yields
 
     seen: list[str | None] = []
