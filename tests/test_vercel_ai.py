@@ -15378,6 +15378,8 @@ async def test_server_message_history_drops_a_client_result_for_a_load_awaiting_
 
     The call waits on the user's approval for a `defer_loading='require_approval'` capability. A client-supplied
     result would otherwise complete the load without it, so it's dropped, and the call still waits on the approval.
+
+    Not a VCR test: the claim is the adapter's handling of the history and the approval, not a provider response.
     """
     tools_seen: list[list[str]] = []
 
@@ -15457,7 +15459,10 @@ def _refunds_needing_approval_agent(
 
 
 async def test_client_held_history_refuses_a_capability_whose_load_needs_approval():
-    """A client holding the history could forge a `load_capability` result, so the run refuses to start."""
+    """A client holding the history could forge a `load_capability` result, so the run refuses to start.
+
+    Not a VCR test: the claim is the adapter's handling of the history and the approval, not a provider response.
+    """
     tools_seen: list[list[str]] = []
     agent = _refunds_needing_approval_agent(tools_seen)
     adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=[_HI]))
@@ -15476,7 +15481,10 @@ async def test_client_held_history_refuses_a_capability_whose_load_needs_approva
 
 
 async def test_client_held_history_runs_a_capability_whose_load_needs_no_approval():
-    """Only `defer_loading='require_approval'` needs the history on the server: a plain deferred capability is unaffected."""
+    """Only `defer_loading='require_approval'` needs the history on the server: a plain deferred capability is unaffected.
+
+    Not a VCR test: the claim is the adapter's handling of the history and the approval, not a provider response.
+    """
     refunds = Capability[None](id='refunds', description='Refunds.', defer_loading=True)
     agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[refunds])
     adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=[_HI]))
@@ -15488,6 +15496,8 @@ async def test_server_held_history_loads_a_capability_after_approval():
     """With the history on the server, the model's load waits on the approval, then the capability's tool is usable.
 
     A restart from the history cut right after the approved load still has the capability loaded.
+
+    Not a VCR test: the claim is the adapter's handling of the history and the approval, not a provider response.
     """
     tools_seen: list[list[str]] = []
     agent = _refunds_needing_approval_agent(tools_seen)
