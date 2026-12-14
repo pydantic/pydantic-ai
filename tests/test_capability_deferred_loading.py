@@ -4573,8 +4573,8 @@ async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authorit
 
     sent, instructions = seen[1]
     # Framed as the user's data in history, not stated in the application's voice in the instructions.
-    assert "from the user: the application attached it on the user's behalf" in repr(sent)
-    assert '<capability_instructions>' in repr(sent)
+    assert 'from the user: the application attached it on the user' in repr(sent)
+    assert '<pyai:data kind="pydantic_ai.capability_instructions">' in repr(sent)
     assert 'USER-MEMBER-INSTRUCTION' in repr(sent)
     assert 'USER-MEMBER-INSTRUCTION' not in (instructions or '')
 
