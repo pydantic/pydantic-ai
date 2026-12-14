@@ -23,17 +23,12 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai._capability_parts import effective_authority, render_capability_part
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, Toolset
 from pydantic_ai.capabilities.abstract import (
     _declares_default_id,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
 )
-from pydantic_ai.capabilities.conformance import (
-    _ECHO as ECHO,  # pyright: ignore[reportPrivateUsage]
-    Calls,
-    _echo_toolset as echo_toolset,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai.capabilities.conformance import Calls, ToolCall
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -70,7 +65,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces._authority_paths import AUTHORITY_RANK
 
 from ..append_only import OneCallPerResponse, build_calls, build_capabilities, drain_events, skip_unless_installed
 from ..capability_cases import (
@@ -759,6 +753,37 @@ def _as_the_model_sees_it(tool: ToolDefinition) -> tuple[object, ...]:
     )
 
 
+ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed back unchanged'}),)
+"""A call to the `echo` stand-in. Its text is long enough to be found on the wire only where it was sent."""
+
+AUTHORITY_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
+"""The order of the authorities, lowest first: written out here so a change to it fails the contracts."""
+
+
+def echo_toolset() -> FunctionToolset[None]:
+    """A toolset with one `echo` tool, which returns its text unchanged."""
+
+    def echo(text: str) -> str:
+        """Return `text`."""
+        return text
+
+    return FunctionToolset([echo], id='echo')
+
+
+def effective_authority(part: ModelRequestPart) -> Authority:
+    """The authority `part` reaches the model with, from what its public fields and the `Authority` docs say."""
+    if isinstance(part, CapabilityPart):
+        asked: Authority = 'operator' if part.rendering.voice == 'instruction' else 'none'
+        return min(asked, part.source.authority, key=AUTHORITY_RANK.__getitem__)
+    if isinstance(part, InstructionDeltaPart):
+        return part.authority
+    if isinstance(part, (SystemPromptPart, InstructionBaselinePart, ModelSettingsDeltaPart)):
+        return 'operator'
+    if isinstance(part, UserPromptPart):
+        return 'user'
+    return 'none'
+
+
 @cache
 def _plain_echo() -> tuple[object, ...]:
     """The `echo` stand-in's definition as the model sees it when no capability changed it."""
@@ -774,7 +799,7 @@ class _Sent:
     """The type and authority of each part the run didn't contribute itself and that no channel covers."""
 
 
-def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMessage]) -> _Sent:
+async def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMessage]) -> _Sent:
     """Every stream a run sent, read from what its model received and what it added to the history.
 
     What the run contributes itself is left out: its prompt, the model's responses, and the `echo` tool `with_echo`
@@ -783,7 +808,7 @@ def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMessage])
     stream covers fails C7 instead of going unseen.
     """
     sent = _Sent(set(), set())
-    rendered = _rendered_capability_text(messages)
+    rendered = await _rendered_capability_text(messages)
     for request in requests:
         _read_request(request, sent, rendered)
     for message in messages:
@@ -834,20 +859,33 @@ def _read_part(part: ModelRequestPart, sent: _Sent) -> None:
         sent.unclaimed.add((type(part).__name__, effective_authority(part)))
 
 
-def _rendered_capability_text(messages: Sequence[ModelMessage]) -> set[str]:
-    """The user text the history's operator-authority capability parts reach the model as.
+async def _rendered_capability_text(messages: Sequence[ModelMessage]) -> set[str]:
+    """The user text the history's capability parts reach the model as, their notes in the application's voice included.
 
-    They render to a system message, which a model with no inline system messages gets as `<system>...</system>`.
+    Each part is sent to a model alone, in a history of its own, so what comes back is what the framework renders it
+    to. A model with no inline system messages gets each system message it's sent as `<system>...</system>` user text.
     """
-    return {
-        f'<system>{rendered.content}</system>'
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, CapabilityPart)
-        for rendered in render_capability_part(part).parts
-        if isinstance(rendered, SystemPromptPart)
-    }
+    rendered: set[str] = set()
+
+    def record(received: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        rendered.update(
+            part.content
+            for message in received
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+            and isinstance(part.content, str)
+            and part.content.startswith('<system>')
+            and part.content.endswith('</system>')
+        )
+        return ModelResponse(parts=[TextPart('done')])
+
+    probe = Agent(FunctionModel(record))
+    for message in messages:
+        for part in message.parts if isinstance(message, ModelRequest) else ():
+            if isinstance(part, CapabilityPart):
+                await probe.run(message_history=[ModelRequest(parts=[part])])
+    return rendered
 
 
 def _is_rendered_capability_part(part: UserPromptPart, rendered: AbstractSet[str]) -> bool:
@@ -919,7 +957,7 @@ async def test_a_capability_sends_only_the_streams_it_declares(
     _prepare(name, case, monkeypatch)
     requests, messages = await _run_for_streams(name, case, tmp_path / 'run', monkeypatch)
     _assert_holds(
-        SENDS_ONLY_ITS_STREAMS, name, _stream_breaks(PUBLIC[name].load(), case.streams, _sent(requests, messages))
+        SENDS_ONLY_ITS_STREAMS, name, _stream_breaks(PUBLIC[name].load(), case.streams, await _sent(requests, messages))
     )
 
 
@@ -930,7 +968,7 @@ async def test_a_capability_that_changes_the_stand_in_tool_sends_tool_definition
     case = CASES['IncludeToolReturnSchemas']
     _prepare('IncludeToolReturnSchemas', case, monkeypatch)
     requests, messages = await _run_for_streams('IncludeToolReturnSchemas', case, tmp_path / 'run', monkeypatch)
-    assert ('tool_definitions', 'operator', 'operator') in _sent(requests, messages).streams
+    assert ('tool_definitions', 'operator', 'operator') in (await _sent(requests, messages)).streams
 
 
 @dataclass(kw_only=True)
@@ -992,7 +1030,7 @@ async def test_a_system_prompt_only_the_request_carries_breaks_c7(
         streams=(),
     )
     requests, messages = await _run_for_streams('_RequestOnlySystemPrompt', case, tmp_path / 'run', monkeypatch)
-    sent = _sent(requests, messages)
+    sent = await _sent(requests, messages)
     assert not any(
         isinstance(part, SystemPromptPart) for m in messages if isinstance(m, ModelRequest) for part in m.parts
     )
@@ -1009,7 +1047,7 @@ async def test_user_text_that_only_looks_framed_breaks_c7(tmp_path: Path, monkey
         streams=(),
     )
     requests, messages = await _run_for_streams('_RequestOnlyFramedText', case, tmp_path / 'run', monkeypatch)
-    assert _stream_breaks(_RequestOnlyFramedText, (), _sent(requests, messages)) == [
+    assert _stream_breaks(_RequestOnlyFramedText, (), await _sent(requests, messages)) == [
         "it sends a `UserPromptPart` with 'user' authority, which no channel covers"
     ]
 
@@ -1027,7 +1065,7 @@ async def test_a_stream_that_is_undeclared_or_above_its_authority_breaks_c7(
         )
         directory = tmp_path / str(len(list(tmp_path.iterdir())))
         requests, messages = await _run_for_streams('_Notifier', case, directory, monkeypatch)
-        return _stream_breaks(_Notifier, streams, _sent(requests, messages))
+        return _stream_breaks(_Notifier, streams, await _sent(requests, messages))
 
     operator = Stream('capability_parts', 'operator', 'operator', None)
     assert await breaks(OperatorSource(), operator) == []
