@@ -205,7 +205,10 @@ def test_stopping_failing_and_starting_over(make_web: MakeWeb, tmp_path: Path) -
 
 
 def test_the_orchestrator_needs_workspaces(make_web: MakeWeb) -> None:
-    """While `workspaces` is off the chat says so, and turning it on from the page lets it run."""
+    """While `worktrees` is off the chat says so, and turning it on from the page lets it run.
+
+    The committed web bundle still sends the old `workspaces` id, which the web API resolves.
+    """
     web_ = orchestrated(make_web, workspaces=False)
     assert web_.get('/api/orchestrator/state').json()['enabled'] is False
     refused = web_.post('/api/orchestrator/input', {'text': 'Hi'})

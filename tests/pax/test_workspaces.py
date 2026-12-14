@@ -266,6 +266,12 @@ async def test_completion(directory: Path, repository: Path) -> None:
     assert list(command.complete(['create', ''])) == ['a', 'b']
     assert list(command.complete(['destroy', ''])) == [workspace.id]
     assert list(command.complete(['create', 'a', ''])) == []
+    assert (alias.handler, alias.complete, alias.during_turn_subcommands) == (
+        command.handler,
+        command.complete,
+        command.during_turn_subcommands,
+    )
+    assert await run(plugin, '/workspaces') == await run(plugin, '/worktrees')
 
 
 async def test_a_checkout_in_the_way(directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch) -> None:

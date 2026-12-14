@@ -618,7 +618,7 @@ def test_what_this_machine_lacks(
 
 
 def sandbox_loader(store: SettingsStore, commands: Commands, folder: Path) -> PluginLoader[None]:
-    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
+    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
     return PluginLoader[None](
         store=store,
         console=Console(file=io.StringIO()),
@@ -729,7 +729,7 @@ async def test_a_stale_session_still_saves_off(folder: Path, tmp_path: Path, mon
 async def test_the_turn_start_refresh_validates_the_saved_setting(folder: Path, tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'settings.db')
     plugins = sandbox_loader(store, Commands(), folder)
-    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
+    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
     try:
         await plugins.load_all()
         for saved, expected in (
@@ -747,7 +747,7 @@ async def test_the_turn_start_refresh_validates_the_saved_setting(folder: Path, 
 async def test_a_build_without_the_feature_uses_the_default(folder: Path, tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'settings.db')
     store.save_plugin(
-        next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox').model_copy(
+        next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace').model_copy(
             update={'settings': {'bubblewrap': True}}
         ),
         requires={'bubblewrap': frozenset({'sandbox-bubblewrap'})},
