@@ -490,9 +490,9 @@ class ProcessPlugins(Generic[DepsT]):
         # then, once that one leaves, the oldest live session that holds the plugin, else a detached stand-in.
         self._bound: dict[str, HostBinding[DepsT]] = {}
         self._agent_skips: set[str] = set()
-        # A process-scoped plugin unloaded while turns run ends after the last of them: the plugin and its
-        # pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
-        self._ending: dict[int, tuple[LoadedPlugin[DepsT], int]] = {}
+        # A process-scoped plugin unloaded while turns run ends after the last of them: its name, the plugin, its
+        # host binding, and its pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
+        self._ending: dict[int, tuple[str, LoadedPlugin[DepsT], HostBinding[DepsT], int]] = {}
         self.live: JoinedSessions = JoinedSessions(lambda: [session.live_session for session in self._sessions])
         """The live sessions, as process-scoped plugins see them through `host.live`; `PaxProcess` sets its own."""
 
@@ -706,6 +706,9 @@ class ProcessPlugins(Generic[DepsT]):
                 # A plugin still starting stays with its loading session, which finishes or drops it.
                 if binding.session is session and (loaded := self._shared.get(name)) is not None:
                     self._hand_on(name, binding, loaded)
+            for name, loaded, binding, _ in self._ending.values():
+                if binding.session is session:
+                    self._hand_on(name, binding, loaded)
         self.live.changed(session.live_session)
 
     def _hand_on(self, name: str, binding: HostBinding[DepsT], loaded: LoadedPlugin[DepsT]) -> None:
@@ -792,7 +795,7 @@ class ProcessPlugins(Generic[DepsT]):
     async def unload_shared(self, name: str, *, reason: SessionEndReason, origin: 'SessionPlugins[DepsT]') -> None:
         """Take a process-scoped plugin out of every session, and end it once every running turn is over."""
         loaded = self._shared.pop(name)
-        del self._bound[name]
+        binding = self._bound.pop(name)
         holders = [session for session in self._sessions if session.holds(name, loaded)]
         for session in holders:
             session.detach(name, loaded)
@@ -801,7 +804,7 @@ class ProcessPlugins(Generic[DepsT]):
         if not waiting:
             await origin.end(name, loaded, reason=reason)
             return
-        self._ending[id(loaded)] = (loaded, len(waiting))
+        self._ending[id(loaded)] = (name, loaded, binding, len(waiting))
         for session in waiting:
             session.retire(name, loaded, reason=reason)
 
@@ -810,8 +813,8 @@ class ProcessPlugins(Generic[DepsT]):
         ending = self._ending.get(id(loaded))
         if ending is None:
             return True
-        if ending[1] > 1:
-            self._ending[id(loaded)] = (loaded, ending[1] - 1)
+        if (pending := ending[3]) > 1:
+            self._ending[id(loaded)] = (*ending[:3], pending - 1)
             return False
         del self._ending[id(loaded)]
         return True

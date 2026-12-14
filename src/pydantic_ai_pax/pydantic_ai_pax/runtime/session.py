@@ -77,7 +77,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     SqliteSessionStore,
     ensure_inactive,
 )
-from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTask, DelegationTasks
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
 from pydantic_ai_pax.models.agent_settings import settings_beneath
@@ -1265,6 +1265,8 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.runs_task: Callable[[DelegationTask], bool] = lambda record: record.status == 'running'
+        """Whether a task of `delegations` runs for this session, so may run on its models; by default, any running one."""
         self.agent_folder: Path | None = None
         """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
 
@@ -1525,6 +1527,7 @@ class Session(Generic[DepsT, OutputT]):
         *,
         reason: ConversationDeletedReason = 'deleted',
         workspace: str | Path | None = None,
+        repository: str | Path | None = None,
     ) -> None:
         """Tell `on_delete` that `conversation_id` was deleted or claimed fresh, so plugins can drop its state."""
         if self.on_delete is not None:
@@ -1534,6 +1537,7 @@ class Session(Generic[DepsT, OutputT]):
                     conversation_id=conversation_id,
                     reason=reason,
                     workspace=Path(target) if target else None,
+                    repository=Path(repository) if repository else None,
                 )
             )
 
@@ -2158,10 +2162,8 @@ class Session(Generic[DepsT, OutputT]):
             return model
 
     def _task_ids(self, *, running: bool) -> frozenset[str]:
-        # `delegations` is the process-wide owner: a task started before a `/new` or `/resume` belongs to
-        # another conversation yet may run on this session's models.
         records = self.delegations.records.values() if self.delegations is not None else ()
-        return frozenset(r.id for r in records if not running or r.status == 'running')
+        return frozenset(r.id for r in records if not running or self.runs_task(r))
 
     async def _end_turn_models(self) -> None:
         self._in_turn = False
@@ -2200,10 +2202,11 @@ class Session(Generic[DepsT, OutputT]):
                     logging.getLogger(__name__).warning('Could not close a retired model', exc_info=True)
 
     async def close_models(self) -> None:
-        """Close the models this session resolved, as when it ends."""
+        """Close the models this session resolved, as when it ends, though its caller is cancelled."""
         self._retired_models.append((self._models_stack, frozenset()))
         self._models_stack, self._resolved = AsyncExitStack(), {}
-        await self._close_retired_models(all_of_them=True)
+        with move_on_after(5, shield=True):
+            await self._close_retired_models(all_of_them=True)
 
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
         """Deliver input to the active run, or decline when no run is accepting input."""
@@ -2300,7 +2303,7 @@ class Session(Generic[DepsT, OutputT]):
 
     @contextmanager
     def shell_line_scope(self) -> Generator[None]:
-        """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
+        """Give a `!` line's or a command's workspace, such as the sandbox's, the folder's trust, as a run's gets it."""
         with self._folder_authority():
             set_folder_authority(self.workspace, self._authority(), None)
             yield
