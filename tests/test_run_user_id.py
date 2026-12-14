@@ -220,7 +220,6 @@ async def test_an_application_can_send_a_keyed_hash_of_user_id_to_the_model():
 
     expected = hmac.new(key, b'user-42', 'sha256').hexdigest()
     assert [(s or {}).get('openai_safety_identifier') for s in settings] == [expected]
-    assert expected != 'user-42'
 
 
 async def test_user_id_never_reaches_the_model_request():
