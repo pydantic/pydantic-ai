@@ -3966,7 +3966,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             downloaded = await _download_item(item, data_format='base64_uri')
             if registered_media_type(downloaded['data_type']) not in _INPUT_AUDIO_MEDIA_TYPES:
                 raise UserError(
-                    f'OpenAI Responses cannot read {downloaded["data_type"]} audio, downloaded from {item.url}.'
+                    f'OpenAI Responses cannot read {downloaded["data_type"]} audio, downloaded from an `AudioUrl`.'
                 )
             return ResponseInputAudioParam(type='input_audio', audio_url=downloaded['data'])
         elif isinstance(item, DocumentUrl):

@@ -91,9 +91,7 @@ async def test_openai_responses_audio_url_checked_after_download(allow_model_req
 
     with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as download:
         download.return_value = {'data': 'data:audio/flac;base64,ZkxhQw==', 'data_type': 'audio/flac'}
-        with pytest.raises(
-            UserError, match=r'cannot read audio/flac audio, downloaded from https://example\.com/a\.mp3'
-        ):
+        with pytest.raises(UserError, match=r'cannot read audio/flac audio, downloaded from an `AudioUrl`\.'):
             await model.request(
                 [ModelRequest(parts=[UserPromptPart(['Listen', AudioUrl('https://example.com/a.mp3')])])],
                 None,
