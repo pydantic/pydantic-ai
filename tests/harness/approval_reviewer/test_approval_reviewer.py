@@ -917,7 +917,7 @@ class TestCheapModelDefault:
     async def test_no_model_under_durable_execution_asks_for_an_explicit_model_before_any_request(self) -> None:
         requests: list[str] = []
 
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
             requests.append('request')
             return ModelResponse(parts=[TextPart('done')])
 
