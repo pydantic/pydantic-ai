@@ -290,7 +290,7 @@ class TestSettingsMenu:
         assert [row.key for row in browser.rows()] == ['auth', 'read_only', 'include_instructions']
         [auth, key, read_only, _] = config().rows()
         assert auth.choices == ('key', 'browser') and not auth.allow_custom
-        assert config().current(key) == pylon.NOT_CHOSEN and config().current(read_only) == 'false'
+        assert config().current(key) == pylon.NOT_CHOSEN and config().current(read_only) == 'true'
 
     def test_problem_checks_values_against_the_model(self) -> None:
         [auth, *_] = config().rows()
@@ -369,12 +369,12 @@ class TestSettingsMenu:
     async def test_reset_forgets_the_key_and_restores_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
         api_keys.save_key(name='SHARED_PYLON', value='secret')
         save_codex_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
-        loaded = make_plugin({'read_only': True}, terminal=True)
+        loaded = make_plugin({'read_only': False}, terminal=True)
         script = Script(lists=[reset('key'), reset('read_only'), CLOSE], choices=[], texts=[])
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
         assert (await loaded.plugin.configure()).splitlines() == [
             'Pylon no longer uses a /keys entry; runs get no Pylon tools until you choose one.',
-            'Pylon read-only tools: false. Applies from the next run.',
+            'Pylon read-only tools: true. Applies from the next run.',
         ]
         assert pylon.saved_key() is None and loaded.host.settings(pylon.PylonSettings) == pylon.PylonSettings()
         assert 'SHARED_PYLON' in api_keys.load_keys(), 'the key itself stays in /keys'
@@ -451,10 +451,10 @@ class TestShellIntegration:
         assert await command(loaded, 'key') == 'Pylon connects with PYLON_ACCESS_TOKEN from /keys.'
         assert script.opened == ['text', 'text']
         assert await command(loaded, 'status') == (
-            'Pylon connects with PYLON_ACCESS_TOKEN from /keys; read-only tools false, server instructions true.'
+            'Pylon connects with PYLON_ACCESS_TOKEN from /keys; read-only tools true, server instructions true.'
         )
         assert await command(make_plugin({'auth': 'browser'}), 'status') == (
-            f'{SIGNED_OUT} Pylon uses the browser sign-in; read-only tools false, server instructions true.'
+            f'{SIGNED_OUT} Pylon uses the browser sign-in; read-only tools true, server instructions true.'
         )
         with pytest.raises(ValueError, match='Usage: /pylon'):
             await command(loaded, 'nope')
@@ -493,3 +493,7 @@ class TestShellIntegration:
         SignIn.error = RuntimeError('authorization denied')
         assert await command(loaded, 'login') == FAILED
         assert await for_run(loaded) is None
+
+
+def test_tools_default_to_read_only() -> None:
+    assert pylon.PylonSettings().read_only

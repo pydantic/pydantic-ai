@@ -58,7 +58,7 @@ class NotionSettings(BaseModel):
         default='oauth',
         description='`oauth` (the default) uses only the browser sign-in; `key` uses only the chosen key.',
     )
-    read_only: bool = Field(default=False, description='Keep only the tools the server marks as read-only.')
+    read_only: bool = Field(default=True, description='Keep only the tools the server marks as read-only.')
     include_instructions: bool = Field(default=True, description="Forward the server's instructions to the agent.")
 
     @field_validator('auth', mode='before')
