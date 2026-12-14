@@ -315,7 +315,7 @@ How the agent thinks and divides the work.
 | [Adaptive Reasoning](pydantic_ai_harness/adaptive_reasoning/) | Harness | Raise or lower thinking effort per model request, from what the request answers |
 | [Planning](pydantic_ai_harness/planning/) | Harness | Model-owned task plans with a cache-safe live reminder |
 | [Plan Mode](pydantic_ai_harness/plan_mode/) | Harness | Read-only planning mode with bundled `Planning` and in-run plan approval |
-| [Subagents](pydantic_ai_harness/sub_agents/) | Harness | Delegate self-contained tasks to named child agents, in this process or [another](pydantic_ai_harness/sub_agents/#remote-sub-agents), optionally as [tasks the model steers and cancels](pydantic_ai_harness/sub_agents/#task-control) |
+| [Sub-agents](pydantic_ai_harness/sub_agents/) | Harness | Delegate self-contained tasks to named child agents, in this process or [another](pydantic_ai_harness/sub_agents/#remote-sub-agents), optionally as [tasks the model steers and cancels](pydantic_ai_harness/sub_agents/#task-control) |
 | [Peers](pydantic_ai_harness/peers/) | Harness | Discover and message other agent sessions without controlling their runs |
 | [Dynamic Workflow](pydantic_ai_harness/dynamic_workflow/) | Harness | The model orchestrates sub-agents from one Python script: fan-out, chain, vote in a single tool call, with hard `max_agent_calls` budgets |
 | [Advisor](pydantic_ai_harness/advisor/) | Harness | Let an executor consult a stronger model mid-run |
