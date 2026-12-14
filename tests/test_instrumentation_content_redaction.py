@@ -41,8 +41,10 @@ from pydantic_ai import (
     Conversation,
     DeferredToolRequests,
     DeferredToolResults,
+    Embedder,
     ExternalToolset,
     FunctionToolset,
+    ImageGenerator,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -76,7 +78,10 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request
+from pydantic_ai.embeddings import TestEmbeddingModel
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
+from pydantic_ai.images import TestImageGenerationModel
+from pydantic_ai.images.cloudflare import CloudflareImageGenerationSettings
 from pydantic_ai.messages import (
     DataCapabilityPart,
     InstructionCapabilityPart,
@@ -116,6 +121,9 @@ with try_import() as mcp_installed:
 
     from pydantic_ai import _mcp_compat
     from pydantic_ai.mcp import MCPToolset
+
+with try_import() as google_installed:
+    from pydantic_ai.embeddings.google import GoogleEmbeddingSettings
 
 MCP_SDK_V2 = mcp_installed() and _mcp_compat.MCP_SDK_V2
 
@@ -160,6 +168,8 @@ SECRETS = {
     'tool_return_metadata': 'SENTINEL-metadata-note',
     'nested_tool_return': 'SENTINEL-nested-tool-return',
     'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
+    'embedding_setting': 'SENTINEL-embedding-setting',
+    'image_setting': 'SENTINEL-image-setting',
 }
 
 
@@ -997,6 +1007,29 @@ async def test_no_content_reaches_telemetry_on_a_successful_run(include_content:
             'final_output',
         },
     )
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_an_image_generation_setting(include_content: bool) -> None:
+    """A provider setting that carries prompt text, on an image generation span."""
+    settings, exporter = redacted_setup(include_content)
+    generator = ImageGenerator(TestImageGenerationModel(), instrument=settings)
+    image_settings: CloudflareImageGenerationSettings = {'cloudflare_negative_prompt': SECRETS['image_setting']}
+    await generator.generate('tiny robot', settings=image_settings)
+
+    check(exporter, include_content, {'image_setting'})
+
+
+@pytest.mark.skipif(not google_installed(), reason='Google Gen AI SDK not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_an_embedding_setting(include_content: bool) -> None:
+    """A provider setting that carries document text, on an embedding span."""
+    settings, exporter = redacted_setup(include_content)
+    embedder = Embedder(TestEmbeddingModel(), instrument=settings)
+    embedding_settings: GoogleEmbeddingSettings = {'google_title': SECRETS['embedding_setting']}
+    await embedder.embed_documents(['hello'], settings=embedding_settings)
+
+    check(exporter, include_content, {'embedding_setting'})
 
 
 @pytest.mark.parametrize('include_content', [True, False])
