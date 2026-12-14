@@ -627,14 +627,15 @@ class ProcessPlugins(Generic[DepsT]):
                 found[name] = child / '__init__.py'
         return found
 
-    def project_files(self, name: str, declaration: PluginSettings) -> list[Path]:
+    def project_files(self, name: str, declaration: PluginSettings, workspace: Path | None = None) -> list[Path]:
         """The repository files an approval of `declaration` runs, whose contents `/plugins enable` approves.
 
-        The programs a project's `hooks` table names by path, and a file plugin's own file unless it is in
-        the plugins folder or the built-in declaration names it. Modules that file imports are not among them.
+        The files a project's `hooks` table runs (`HooksSettings.project_files`, from `workspace` too), and a file
+        plugin's own file unless it is in the plugins folder or the built-in declaration names it. Modules that file
+        imports are not among them.
         """
         if declaration.factory == HOOKS_FACTORY:
-            return HooksSettings.model_validate(declaration.settings).project_files()
+            return HooksSettings.model_validate(declaration.settings).project_files(workspace)
         shipped = self.builtin.get(name)
         if declaration.path is None or (shipped is not None and shipped.path == declaration.path):
             return []
@@ -650,9 +651,9 @@ class ProcessPlugins(Generic[DepsT]):
         files = self.project_files(name, declaration)
         return all(self.store.approved_sha256(path) == file_sha256(path) for path in files)
 
-    def approve(self, name: str, declaration: PluginSettings) -> None:
+    def approve(self, name: str, declaration: PluginSettings, workspace: Path | None = None) -> None:
         """Approve the contents the declaration's `project_files` have now; none, if one of them cannot be read."""
-        digests = {path: file_sha256(path) for path in self.project_files(name, declaration)}
+        digests = {path: file_sha256(path) for path in self.project_files(name, declaration, workspace)}
         if unreadable := [str(path) for path, digest in digests.items() if not digest]:
             raise ValueError(f'Cannot approve {name}: {", ".join(unreadable)} is missing or not a file Pax can read.')
         if digests:

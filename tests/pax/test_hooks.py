@@ -34,7 +34,14 @@ from pydantic_ai_pax.builtin_plugins.hooks import (
 )
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
-from pydantic_ai_pax.config.hooks import HOOKS_FACTORY, PROJECT_HOOKS, HookCommand, HookEvent, command_files
+from pydantic_ai_pax.config.hooks import (
+    HOOKS_FACTORY,
+    PROJECT_HOOKS,
+    HookCommand,
+    HookEvent,
+    HooksSettings,
+    command_files,
+)
 from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, TurnEnd, TurnStart, load_plugin
@@ -743,7 +750,7 @@ async def test_a_program_changed_since_its_approval_does_not_run(
 
 @pytest.mark.parametrize('command', ['./scripts/mark.sh', 'sh scripts/mark.sh;true', ['sh', './scripts/mark.sh']])
 async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_contents(
-    tmp_path: Path, command: str | list[str]
+    tmp_path: Path, command: JsonValue
 ) -> None:
     repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command}]})
     script = repo / 'scripts' / 'mark.sh'
@@ -763,7 +770,35 @@ async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_
     assert not (repo / 'second').exists(), 'the approval covers the script as it was'
 
 
+@pytest.mark.parametrize(('word', 'runs'), [('{path}', True), ('later.sh', False)])
+async def test_a_file_appearing_after_approval_is_refused_unless_a_tool_call_fills_its_word(
+    tmp_path: Path, word: str, runs: bool
+) -> None:
+    """A file with no approved contents does not run; a `{name}` word is the tool call's, so it is not checked."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', './mark.sh', word]}]})
+    write_program(repo / 'mark.sh', 'ran')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    (repo / word).write_text('later')
+    plugin = hooks_plugin(repo, settings, io.StringIO(), store.path)
+    await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert (repo / 'ran').exists() is runs
+
+
+async def test_enabling_in_a_subfolder_approves_the_script_a_word_names_from_there(tmp_path: Path) -> None:
+    """A word is taken from the session folder, where the command runs, so enabling there approves that file."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', 'mark.sh']}]})
+    write_program(repo / 'src' / 'mark.sh', 'ran')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo / 'src')
+    plugin = hooks_plugin(repo / 'src', settings, io.StringIO(), store.path)
+    await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert (repo / 'src' / 'ran').exists()
+
+
 def test_a_shell_string_with_an_unclosed_quote_is_split_on_whitespace(tmp_path: Path) -> None:
+    """Local shell-word parsing: no model request, so no VCR cassette."""
+    assert HooksSettings(turn_end=[HookCommand(command=['./check.sh'])]).project_files() == [], 'your own table'
     (tmp_path / 'check.sh').touch()
     assert command_files("sh check.sh 'unclosed", tmp_path, tmp_path) == [tmp_path / 'check.sh']
 

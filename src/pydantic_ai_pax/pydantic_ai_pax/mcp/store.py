@@ -13,7 +13,7 @@ in after the check is not read. This follows Code Puppy's `/mcp trust`.
 import hashlib
 import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Literal
@@ -43,7 +43,8 @@ class UserFile(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True, hide_input_in_errors=True)
     servers: Servers = Field(default_factory=dict[str, StdioServer | HTTPServer | SSEServer])
     trusted_projects: dict[str, str] = Field(default_factory=dict[str, str])
-    """Absolute path of a project file, or of a repository file its servers run, to the SHA-256 `/mcp trust` accepted."""
+    """Absolute project file path, or that path, a NUL, and a repository file its servers run, to the SHA-256
+    `/mcp trust` accepted."""
 
 
 class ProjectFile(BaseModel):
@@ -139,9 +140,11 @@ class MCPStore:
         for path, content in files.items():
             digests[_key(path)] = _digest(content)
             with suppress(ValueError):
-                digests |= {_key(file): file_sha256(file) for file in self._runs(path, _servers(path, content))}
+                digests |= {
+                    _runs_key(path, file): file_sha256(file) for file in self._runs(path, _servers(path, content))
+                }
         data = self.load()
-        trusted = {**data.trusted_projects, **digests}
+        trusted = {**_without(data.trusted_projects, digests.keys()), **digests}
         self.save(data.model_copy(update={'trusted_projects': trusted}))
 
     def revoke(self, *paths: Path) -> list[Path]:
@@ -149,8 +152,7 @@ class MCPStore:
         data = self.load()
         revoked = [path for path in paths if _key(path) in data.trusted_projects]
         if revoked:
-            keys = {_key(path) for path in revoked}
-            trusted = {k: v for k, v in data.trusted_projects.items() if k not in keys}
+            trusted = _without(data.trusted_projects, {_key(path) for path in revoked})
             self.save(data.model_copy(update={'trusted_projects': trusted}))
         return revoked
 
@@ -194,7 +196,7 @@ class MCPStore:
         if not isinstance(content, bytes) or accepted.get(_key(path)) != _digest(content):
             return None
         servers = _servers(path, content)
-        if any(accepted.get(_key(file)) != file_sha256(file) for file in self._runs(path, servers)):
+        if any(accepted.get(_runs_key(path, file)) != file_sha256(file) for file in self._runs(path, servers)):
             return None
         return servers
 
@@ -232,6 +234,17 @@ def _servers(path: Path, content: bytes) -> Servers:
 
 def _key(path: Path) -> str:
     return str(path.absolute())
+
+
+def _runs_key(path: Path, file: Path) -> str:
+    """The key of `file`, run by the project file at `path`: trusted only as that file's, never as a project file."""
+    return f'{_key(path)}\0{_key(file)}'
+
+
+def _without(trusted: Mapping[str, str], keys: Iterable[str]) -> dict[str, str]:
+    """`trusted` without the project files `keys` name, and the files they run."""
+    files = {key.partition('\0')[0] for key in keys}
+    return {key: digest for key, digest in trusted.items() if key.partition('\0')[0] not in files}
 
 
 def _regular(path: Path) -> bool:

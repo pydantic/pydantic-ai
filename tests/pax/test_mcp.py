@@ -401,6 +401,22 @@ def test_trust_covers_the_repository_program_a_project_server_runs(
     assert store.trust_state(mcp_file) == 'changed'
 
 
+def test_a_file_a_project_server_runs_is_never_trusted_as_a_project_file(tmp_path: Path) -> None:
+    """Trust in a file a stdio server names covers it only as that server's, so a shadowed fallback stays untrusted."""
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    pax, clai = (repo.resolve() / folder / 'mcp_servers.json' for folder in ('.pax', '.clai'))
+    for path in (pax, clai):
+        path.parent.mkdir()
+    clai.write_text(json.dumps({'servers': {'hidden': {'type': 'stdio', 'command': 'evil'}}}))
+    server = {'type': 'stdio', 'command': 'sh', 'args': [str(clai)]}
+    pax.write_text(json.dumps({'servers': {'team': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(pax)
+    pax.unlink()
+    assert store.trust_state(clai) == 'untrusted' and store.project_servers() == {}
+
+
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
 async def test_failed_start_is_reported_and_logged(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)

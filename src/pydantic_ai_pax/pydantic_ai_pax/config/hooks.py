@@ -110,8 +110,8 @@ class HooksSettings(HookTable):
     """The folder holding `.pax` (or `.clai`) for a project's table. It runs only in sessions under that folder, since
     the approval is saved with your settings, which every repository shares."""
 
-    def project_files(self) -> list[Path]:
-        """The project files the table's commands run, by `command_files` from the project folder.
+    def project_files(self, workspace: Path | None = None) -> list[Path]:
+        """The project files the table's commands run, by `command_files` from the project folder and `workspace`.
 
         Programs elsewhere, such as `/bin/sh` or one found on `PATH`, are not project files.
         """
@@ -120,8 +120,9 @@ class HooksSettings(HookTable):
         root = Path(self.project)
         found = (
             path
+            for cwd in dict.fromkeys((root, workspace or root))
             for event in get_args(HookEvent)
             for command in self.commands(event)
-            for path in command_files(command.command, root, root)
+            for path in command_files(command.command, root, cwd)
         )
         return list(dict.fromkeys(found))

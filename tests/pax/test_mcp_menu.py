@@ -276,7 +276,7 @@ def test_read_reads_only_regular_files(tmp_path: Path) -> None:
     link = tmp_path / 'link.json'
     link.symlink_to(elsewhere)
     assert store.read(link) == 'A symlink, which is never trusted.'
-    assert store.read(tmp_path).startswith('Cannot read it:'), 'a folder is not a file to read'
+    assert str(store.read(tmp_path)).startswith('Cannot read it:'), 'a folder is not a file to read'
 
 
 async def test_add_opens_the_install_form(tmp_path: Path) -> None:
