@@ -324,7 +324,7 @@ An activity has 60 seconds by default. `run_command` and `shell` get 300 seconds
 tool's 270-second foreground wait. Inside an activity, that wait is read from the clock and ends early enough
 for the call to return the command's handles before the activity times out, on a slow workspace or under a
 shorter timeout too. A `run_command` given a longer timeout, through
-`Shell(default_timeout=...)` or the model's `timeout_seconds`, needs a longer activity. Set it with
+`Shell(default_timeout=...)` or the model's `timeout`, needs a longer activity. Set it with
 `SetToolMetadata` in the agent's capabilities:
 
 ```python
@@ -589,6 +589,8 @@ the whole chain automatically, so do not reuse it for an unrelated workflow.
 This is effectively a durable [`run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events] across the workflow boundary: the same [`AgentStreamEvent`][pydantic_ai.messages.AgentStreamEvent]s, in order, ending with the [`AgentRunResultEvent`][pydantic_ai.run.AgentRunResultEvent] that carries the run's result — except the events crossed into another process to get here. The `async for` therefore ends on its own when the run does; you don't need a separate signal to know when to stop. When the worker runs a later Pydantic AI version than the consumer, a consumer on v2.77 or later skips the event kinds it doesn't know yet, with a warning to upgrade, instead of failing the stream.
 
 Leaving the `async with` block is what makes that work. A Workflow Stream is served by the workflow itself, so once the workflow returns, its stream can no longer be read and anything a subscriber hadn't polled yet is gone. The block holds the workflow open until a subscriber acknowledges the terminal event — automatically, from inside `stream_agent_events()`. Nobody watching is not an error: the wait is bounded by `drain_timeout` (30 seconds by default), and the workflow's result stays authoritative either way.
+
+A model can stream a [`ThinkingPartDelta`][pydantic_ai.messages.ThinkingPartDelta] whose `provider_details` is a function that updates the part's details, rather than the details themselves. A function can't cross the workflow boundary, so that delta is published with `provider_details` set to `None`, and the part's final `provider_details` reach the consumer on its [`PartEndEvent`][pydantic_ai.messages.PartEndEvent].
 
 ##### Driving a UI protocol
 
@@ -922,7 +924,7 @@ async def main():
 
 The continuation passes `None` as the prompt: the carried-over history already ends with the request the model was about to receive (such as the latest tool results), so the new run sends it as is instead of adding a new user message.
 
-Carrying `usage` and `usage_limits` across the boundary keeps [usage limits](../agent.md#usage-limits) like `request_limit` bounding the whole logical run rather than resetting on each continuation. `message_history`, `usage`, and `usage_limits` are ordinary workflow arguments here, not a feature of `TemporalDurability` itself. The function and the `@workflow.run` signature that receives them are yours to shape.
+Carrying `usage` and `usage_limits` across the boundary keeps [usage limits](../agent.md#usage-limits) like `request_limit` bounding the whole logical run rather than resetting on each continuation. A continuation passes `usage_limits` explicitly, even when the first run used the defaults, so it never emits the [`RequestLimitApproachingWarning`][pydantic_ai.exceptions.RequestLimitApproachingWarning] a default-limit run gives near its `request_limit`. `message_history`, `usage`, and `usage_limits` are ordinary workflow arguments here, not a feature of `TemporalDurability` itself. The function and the `@workflow.run` signature that receives them are yours to shape.
 
 #### Workflows that run the agent many times
 

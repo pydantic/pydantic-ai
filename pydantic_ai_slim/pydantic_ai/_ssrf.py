@@ -8,20 +8,18 @@ and blocks requests to private/internal networks and cloud metadata endpoints.
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 import zlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
-from urllib.parse import ParseResult, unquote, urljoin, urlparse, urlunparse
+from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
 import httpx2
+import idna
 
 from ._http import create_async_httpx2_client, legacy_httpx as _legacy_httpx
 from ._utils import run_in_executor
-
-if TYPE_CHECKING:
-    from .capabilities.egress import EgressProxy, EgressProxyParam
 
 __all__ = ['safe_download']
 
@@ -290,44 +288,6 @@ def _ipv4_at(packed: bytes, offsets: tuple[int, int, int, int]) -> ipaddress.IPv
     return ipaddress.IPv4Address(bytes(packed[i] for i in offsets))
 
 
-_OCTAL_DIGITS = frozenset('01234567')
-_DECIMAL_DIGITS = frozenset('0123456789')
-_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
-
-
-def _parse_inet_aton_part(part: str) -> int | None:
-    """Parse one dot-separated unsigned integer component under POSIX `inet_aton` rules."""
-    if not part:
-        return None
-    if part.startswith(('0x', '0X')):
-        return int(part[2:], 16) if len(part) > 2 and set(part[2:]) <= _HEX_DIGITS else None
-    if part.startswith('0') and len(part) > 1:
-        return int(part[1:], 8) if set(part[1:]) <= _OCTAL_DIGITS else None
-    return int(part, 10) if set(part) <= _DECIMAL_DIGITS else None
-
-
-def _parse_inet_aton_ipv4(host: str) -> ipaddress.IPv4Address | None:
-    """Parse non-canonical 1- to 4-part decimal, octal or hex IPv4 literals accepted by `inet_aton`."""
-    parts = host.split('.')
-    if not 1 <= len(parts) <= 4:
-        return None
-    values: list[int] = []
-    for part in parts:
-        val = _parse_inet_aton_part(part)
-        if val is None:
-            return None
-        values.append(val)
-    if any(v > 0xFF for v in values[:-1]):
-        return None
-    tail_bits = 8 * (5 - len(parts))
-    if values[-1] >= (1 << tail_bits):
-        return None
-    addr = 0
-    for val in values[:-1]:
-        addr = (addr << 8) | val
-    return ipaddress.IPv4Address((addr << tail_bits) | values[-1])
-
-
 def _parse_ip(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     """Parse an IP address for blocklist comparison, or return `None` if it is not one.
 
@@ -341,7 +301,7 @@ def _parse_ip(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
-        return _parse_inet_aton_ipv4(ip_str)
+        return None
     if isinstance(ip, ipaddress.IPv6Address) and ip.scope_id is not None:
         ip = ipaddress.IPv6Address(ip.packed)
     return ip
@@ -468,48 +428,37 @@ def extract_host_and_port(url: str) -> tuple[str, str, int, bool]:
     parsed = urlparse(url)
     hostname = parsed.hostname
 
-    bracketed = '[' in parsed.netloc or ']' in parsed.netloc
-    if hostname and not bracketed:
-        hostname = _decoded_hostname(hostname, url)
-
     if hostname:
         hostname = _normalized_host(hostname)
+        if not hostname.isascii():
+            # The name that is checked against the domain lists, resolved, sent as `Host` and used for SNI is the
+            # one `_domain_key` compares, so a list entry and the host it names agree on every one of them.
+            try:
+                hostname = _normalized_host(_idna_ascii(hostname))
+            except UnicodeError as e:
+                raise ValueError(
+                    f'Invalid URL: the host "{hostname}" is not a valid internationalized domain name.'
+                ) from e
 
     if not hostname:
         raise ValueError(f'Invalid URL: no hostname found in "{url}"')
 
-    if bracketed and not _is_ipv6_host(hostname):
-        raise ValueError(f'Invalid URL: invalid IPv6 literal in "{url}"')
-
     default_port = 443 if is_https else 80
     port = parsed.port or default_port
 
-    return hostname, _path_with_params(parsed), port, is_https
-
-
-def _decoded_hostname(hostname: str, url: str) -> str:
-    """Decode and lowercase a `reg-name` hostname, refusing one that cannot be an authority.
-
-    `httpx2` percent-decodes reg-name hostnames when parsing the request URL, so decoding and lowercasing here first
-    makes domain lists, IP-literal checks, origin comparisons, and the dialed authority observe the exact same host.
-    """
-    decoded = unquote(hostname).lower()
-    if any(ord(c) <= 0x20 or ord(c) == 0x7F or c in '/?#@:[]\\%' for c in decoded):
-        raise ValueError(f'Invalid URL: invalid hostname in "{url}"')
-    return decoded
-
-
-def _path_with_params(parsed: ParseResult) -> str:
-    """Rebuild the path a request names, with the `;params` segment `urlparse` split off it, and its query and fragment."""
     path = parsed.path or '/'
     if parsed.params:
-        # A server naming a `;params` segment wants it back.
         path = f'{path};{parsed.params}'
     if parsed.query:
         path = f'{path}?{parsed.query}'
     if parsed.fragment:
         path = f'{path}#{parsed.fragment}'
-    return path
+
+    return hostname, path, port, is_https
+
+
+_ZONE_ID = re.compile(r'[A-Za-z0-9._~-]+')
+"""The characters a zone identifier may hold once decoded: RFC 3986 `unreserved`, which RFC 6874 lets a `ZoneID` spell without percent-encoding."""
 
 
 def _decode_zone_id(host: str) -> str:
@@ -518,44 +467,67 @@ def _decode_zone_id(host: str) -> str:
     RFC 6874 spells the `%` separating a zone identifier from an address as `%25`, so a URL names zone 1 as
     `http://[fe80::1%251]/`. `socket` and `ipaddress` read the digits after a literal `%` as the zone, so passing
     the URL's spelling on would connect out of interface 251 instead.
+
+    Only a host whose part before `%25` is an IPv6 address is decoded. The decoded zone has to be a bare interface
+    name, so a zone that decodes to anything else is refused.
+
+    Raises:
+        ValueError: If the decoded zone is not a plain token.
     """
     address, separator, zone = host.partition('%25')
-    return f'{address}%{unquote(zone)}' if separator else host
+    if not separator:
+        return host
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        return host
+    decoded = unquote(zone)
+    if not _ZONE_ID.fullmatch(decoded):
+        raise ValueError(f'Invalid URL: the IPv6 zone identifier in "{host}" is not a plain token.')
+    return f'{address}%{decoded}'
 
 
-def _build_url(host: str, path: str, port: int, is_https: bool) -> str:
-    """Build a request URL from its parts, bracketing an IPv6 literal and writing a non-default port."""
-    scheme = 'https' if is_https else 'http'
-    default_port = 443 if is_https else 80
+def _build_url(resolved: ResolvedUrl, host: str) -> str:
+    scheme = 'https' if resolved.is_https else 'http'
+    default_port = 443 if resolved.is_https else 80
 
-    # IPv6 addresses (including RFC 6874 `%25zone` literals) need brackets in URLs
-    if _is_ipv6_host(host):
-        host_part = f'[{host}]'
-    else:
+    # IPv6 addresses need brackets in URLs
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if isinstance(ip_obj, ipaddress.IPv6Address):
+            host_part = f'[{host}]'
+        else:
+            host_part = host
+    except ValueError:
         host_part = host
 
     # Only include port if non-default
-    if port != default_port:
-        host_part = f'{host_part}:{port}'
+    if resolved.port != default_port:
+        host_part = f'{host_part}:{resolved.port}'
 
-    return urlunparse((scheme, host_part, path, '', '', ''))
-
-
-def _is_ipv6_host(host: str) -> bool:
-    """Whether `host` (in URL `%25zone` or socket `%zone` form, unbracketed) is an IPv6 literal."""
-    address, _, _ = host.partition('%')
-    try:
-        return isinstance(ipaddress.ip_address(address), ipaddress.IPv6Address)
-    except ValueError:
-        return False
+    return urlunparse((scheme, host_part, resolved.path, '', '', ''))
 
 
 def build_url_with_ip(resolved: ResolvedUrl) -> str:
     """Build a URL using a resolved IP address instead of the hostname.
 
     For IPv6 addresses, wraps them in brackets as required by URL syntax.
+
+    Raises:
+        ValueError: If the URL names a different address than a zone-scoped `resolved_ip`.
     """
-    return _build_url(resolved.resolved_ip, resolved.path, resolved.port, resolved.is_https)
+    url = _build_url(resolved, resolved.resolved_ip)
+    if '%' in resolved.resolved_ip:
+        # The connect URL must name the validated address.
+        try:
+            names_validated_address = ipaddress.ip_address(httpx2.URL(url).host) == ipaddress.ip_address(
+                resolved.resolved_ip
+            )
+        except (ValueError, httpx2.InvalidURL):
+            names_validated_address = False
+        if not names_validated_address:
+            raise ValueError(f'Invalid URL: "{resolved.hostname}" does not name the address it resolved to.')
+    return url
 
 
 async def validate_and_resolve_url(url: str, allow_local: bool) -> ResolvedUrl:
@@ -576,9 +548,8 @@ async def validate_and_resolve_url(url: str, allow_local: bool) -> ResolvedUrl:
     hostname, path, port, is_https = extract_host_and_port(url)
 
     # Check if hostname is already an IP address
+    ip_str = _decode_zone_id(hostname)
     try:
-        # Handle IPv6 addresses in brackets
-        ip_str = _decode_zone_id(hostname.strip('[]'))
         ipaddress.ip_address(ip_str)
         ips = [ip_str]
     except ValueError:
@@ -627,17 +598,39 @@ def resolve_redirect_url(current_url: str, location: str) -> str:
     return urljoin(current_url, location)
 
 
-# Characters the IDNA codec turns into a label separator: the three RFC 3490 section 3.1 forms
-# (ideographic, fullwidth and halfwidth ideographic full stop) plus the two more the codec's NFKC
-# pass maps to `.` (one dot leader, small full stop). This list only has to cover the spellings the
-# codec rejects outright, since `_domain_key` strips the root label again after encoding.
+# Characters read as a label separator: the three RFC 3490 section 3.1 forms (ideographic, fullwidth and
+# halfwidth ideographic full stop) plus the dot leader and small full stop, which the stdlib codec's NFKC pass
+# turned into `.` and UTS 46 leaves unmapped. `_idna_ascii` folds them to `.` before encoding, so a repeated one
+# does not make the host unencodable.
 _IDNA_LABEL_SEPARATORS = ('\u3002', '\uff0e', '\uff61', '\u2024', '\ufe52')
+
+
+_MAX_HOST_LENGTH = 253
+"""The longest a DNS name can be, so a longer host is refused before the encoder spends time on it."""
+
+
+def _idna_ascii(host: str) -> str:
+    """Encode a hostname to ASCII under UTS 46 non-transitional rules, which is how browsers read it.
+
+    The stdlib `idna` codec implements IDNA 2003 and maps `\u00df` to `ss` and a final `\u03c2` to `\u03c3`, so it keys
+    `fa\u00df.de` as `fass.de`, a different domain from the `xn--fa-hia.de` a browser opens for it.
+
+    Raises:
+        UnicodeError: If the host is longer than a DNS name, or a label is empty, too long or not allowed in a
+            domain name.
+    """
+    if len(host) > _MAX_HOST_LENGTH:
+        raise UnicodeError('host is longer than a DNS name')
+    # UTS 46 leaves the dot leader and the small full stop unmapped, which the stdlib codec read as `.`.
+    for separator in _IDNA_LABEL_SEPARATORS:
+        host = host.replace(separator, '.')
+    return idna.encode(host.rstrip('.'), uts46=True, transitional=False).decode('ascii')
 
 
 def _domain_key(host: str) -> str:
     """The form a hostname and a domain-list entry are compared in.
 
-    `getaddrinfo` IDNA-encodes a non-ASCII hostname before resolving it, and that encoding
+    `extract_host_and_port` encodes a non-ASCII hostname before it is resolved, and that encoding
     folds spellings that a comparison on the raw string reads as different domains:
     `\uff45\uff56\uff49\uff4c.\uff43\uff4f\uff4d` written in fullwidth characters, or
     `evil\u3002com` with an ideographic full stop, both resolve to `evil.com`. Comparing the
@@ -650,28 +643,33 @@ def _domain_key(host: str) -> str:
     The root label is stripped again *after* encoding, because a non-ASCII separator is only
     turned into a `.` by the codec, i.e. after the first strip has already run: `evil.com\u2024`
     would otherwise key as `evil.com.` and miss an `evil.com` entry. Stripping afterwards covers
-    every character the codec maps to a separator without this having to enumerate them.
+    every character that maps to a separator without this having to enumerate them.
 
-    A label the codec rejects (empty, or longer than 63 characters) is left as-is: it names a
-    host DNS cannot resolve, so the raw string is the only key it can have. The separators are
-    folded before encoding as well, so that a repeated one does not push the host onto that path.
+    A host `idna` rejects, such as one with the symbol label `\u2603`, keys as the stdlib codec spells it, which
+    is the spelling a punycode URL for it keys to. Only a host neither codec encodes (an empty label, or one over 63
+    characters) or one longer than a DNS name is left as-is: it names a host DNS cannot resolve, so the raw string
+    is the only key it can have. The separators are folded before encoding as well, so that a repeated one does not
+    push the host onto that path.
     """
     for separator in _IDNA_LABEL_SEPARATORS:
         host = host.replace(separator, '.')
-    normalized = _normalized_host(host.strip().strip('[]'))
-    ip_address, ip_separator, ip_zone = _decode_zone_id(normalized).partition('%')
-    if (ip := _parse_ip(ip_address)) is not None:
-        return f'{ip}{ip_separator}{ip_zone}'
-    address, separator, zone = normalized.partition('%')
+    address, separator, zone = _normalized_host(host).partition('%')
     # Only the address is case-folded. A zone identifier names an interface and is
     # case-sensitive, so `fe80::1%25eth0` and `fe80::1%25ETH0` are different destinations
     # and must not collapse to one key -- an `allowed_domains` entry for one would
     # otherwise authorize the other.
     host = address.lower() + separator + zone
     try:
-        return host.encode('idna').decode('ascii').rstrip('.')
+        key = _idna_ascii(host)
     except UnicodeError:
-        return host
+        if len(host) > _MAX_HOST_LENGTH:
+            return host
+        try:
+            key = host.encode('idna').decode('ascii')
+        except UnicodeError:
+            return host
+    # A zone identifier may itself end in `.`, and `_normalized_host` already stripped the address's root label.
+    return key if separator else key.rstrip('.')
 
 
 def _check_domain(hostname: str, *, allowed_domains: list[str] | None, blocked_domains: list[str] | None) -> None:
@@ -751,7 +749,6 @@ async def safe_download(
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
     max_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
-    proxy: EgressProxyParam = None,
 ) -> httpx2.Response:
     """Download content from a URL with SSRF protection.
 
@@ -770,11 +767,6 @@ async def safe_download(
     7. Manually follows redirects, validating each hop
     8. Keeps server-set cookies isolated by original hostname rather than the
        resolved-IP URL used for the network request
-
-    With a `proxy`, steps 3, 4 and 6 become the proxy's: the request goes to the proxy with the hostname the URL
-    names, so nothing is resolved here and a name that only resolves on the proxy's network still works.
-    Protocol, domain-list, literal cloud-metadata IP, redirect and `max_bytes` checks are unchanged, and `allow_local`
-    no longer applies, since non-metadata addresses and DNS resolution are the proxy's to judge.
 
     Args:
         url: The URL to download from.
@@ -797,11 +789,11 @@ async def safe_download(
                 when fetching untrusted URLs; for authenticated downloads, validate
                 the full HTTPS origin first and pass `max_redirects=0`.
         allowed_domains: If set, only these hostnames are permitted (exact match, ignoring case,
-                a trailing dot, and IDNA spelling). Checked on every hop including redirects.
+                a trailing dot, and IDNA spelling as browsers encode it, so `fa\u00df.de` matches `xn--fa-hia.de` but not
+                `fass.de`). Checked on every hop including redirects.
         blocked_domains: If set, these hostnames are rejected (exact match, ignoring case,
-                a trailing dot, and IDNA spelling). Checked on every hop including redirects.
-        proxy: An [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] or proxy URL to send every hop through, `False` to
-            connect directly even when the run has one, or `None` to use the run's.
+                a trailing dot, and IDNA spelling as browsers encode it, so `fa\u00df.de` matches `xn--fa-hia.de` but not
+                `fass.de`). Checked on every hop including redirects.
 
     Returns:
         The `httpx2.Response`, with its body already read.
@@ -823,44 +815,49 @@ async def safe_download(
     if max_bytes is not None and max_bytes < 0:
         raise ValueError('max_bytes must be non-negative')
 
-    # Imported here: `pydantic_ai._egress` imports `pydantic_ai.capabilities` while `pydantic_ai` is initializing.
-    from ._egress import resolve_egress_proxy
-
-    effective_proxy: EgressProxy | None = resolve_egress_proxy(proxy)
-
     current_url = url
     redirects_followed = 0
     effective_headers: dict[str, str] = dict(headers) if headers else {}
     cookie_jars: dict[str, httpx2.Cookies] = {}
 
-    client_timeout = httpx2.Timeout(timeout, connect=5)
-    client = await _download_client(client_timeout, effective_proxy)
-    async with client:
+    async with create_async_httpx2_client(timeout=httpx2.Timeout(timeout, connect=5)) as client:
         while True:
-            # The domain lists are checked before anything is resolved, so a rejected host is rejected for that
-            # reason wherever it points.
-            hop = await _hop_target(
-                current_url,
-                allow_local=allow_local,
-                proxy=effective_proxy,
-                allowed_domains=allowed_domains,
-                blocked_domains=blocked_domains,
-            )
-            request_headers = _hop_request_headers(effective_headers, hop.hostname, hop.port, hop.is_https, max_bytes)
+            # Check domain restrictions on every hop, before resolving, so a rejected host
+            # is rejected for that reason wherever it points
+            hostname, *_ = extract_host_and_port(current_url)
+            _check_domain(hostname, allowed_domains=allowed_domains, blocked_domains=blocked_domains)
+
+            # Validate and resolve the current URL
+            resolved = await validate_and_resolve_url(current_url, allow_local)
+
+            # Build URL with resolved IP
+            request_url = build_url_with_ip(resolved)
+
+            # For HTTPS, set sni_hostname so TLS uses the original hostname for SNI
+            # and certificate validation, even though we're connecting to the resolved IP.
+            # RFC 6066 section 3 restricts TLS SNI `HostName` to DNS names, and `ssl` sends none for an IP address.
+            # A zone-scoped literal such as `fe80::1%eth0` is not one to `ssl`, so it names the address without its zone.
+            extensions: dict[str, str] = {}
+            if resolved.is_https:
+                literal = _parse_ip(_decode_zone_id(resolved.hostname))
+                extensions['sni_hostname'] = resolved.hostname if literal is None else str(literal)
+
+            request_headers = _hop_request_headers(effective_headers, resolved, max_bytes)
 
             # Stream the raw response so gzip members can be decoded and validated before
             # httpx2's automatic content decoder discards member boundaries.
             # Each original hostname gets its own jar while the network request uses
             # the verified IP. The jar still applies ordinary Path and Secure rules.
-            cookies = cookie_jars.setdefault(hop.cookie_scope_request.url.host, httpx2.Cookies())
-            _apply_cookie_header(cookies, hop.cookie_scope_request, request_headers)
+            cookie_scope_request = _cookie_scope_request(resolved)
+            cookies = cookie_jars.setdefault(cookie_scope_request.url.host, httpx2.Cookies())
+            _apply_cookie_header(cookies, cookie_scope_request, request_headers)
 
-            request = client.build_request('GET', hop.request_url, headers=request_headers, extensions=hop.extensions)
+            request = client.build_request('GET', request_url, headers=request_headers, extensions=extensions)
             response = await _send_request(client, request)
 
             # Store response cookies using the original hostname, then remove the
             # unsafe copies HTTPX automatically stored against the resolved IP.
-            _update_cookie_jar(cookies, response, hop.cookie_scope_request)
+            _update_cookie_jar(cookies, response, cookie_scope_request)
             client.cookies.clear()
 
             # Check if we need to follow a redirect
@@ -884,66 +881,26 @@ async def safe_download(
                 await response.aclose()
 
 
-@dataclass(frozen=True)
-class _HopTarget:
-    """Where one hop of a download is sent, and what its `Host` header and cookies are keyed on."""
+def _cookie_scope_request(resolved: ResolvedUrl) -> httpx2.Request:
+    """Build the request that keys a hop's cookies on its original hostname, not the resolved IP.
 
-    hostname: str
-    port: int
-    is_https: bool
-    request_url: str
-    extensions: dict[str, str]
-    cookie_scope_request: httpx2.Request
-
-
-async def _download_client(timeout: httpx2.Timeout, proxy: EgressProxy | None) -> httpx2.AsyncClient:
-    """Build the client one download uses, on the route its `proxy` asks for."""
-    if proxy is None:
-        # The direct path calls the factory exactly as it always has, so a stubbed client still sees the same call.
-        return create_async_httpx2_client(timeout=timeout)
-    from ._egress import prepare_egress_proxy_for_async
-
-    return create_async_httpx2_client(timeout=timeout, proxy=await prepare_egress_proxy_for_async(proxy))
-
-
-async def _hop_target(
-    current_url: str,
-    *,
-    allow_local: bool,
-    proxy: EgressProxy | None,
-    allowed_domains: list[str] | None,
-    blocked_domains: list[str] | None,
-) -> _HopTarget:
-    """Work out where one hop of a download goes, on the route its `proxy` asks for.
-
-    Without a proxy the request goes to the address the hostname resolved to, keeping the hostname for SNI and
-    certificate checks. With one the hostname goes to the proxy as written: a locally resolved address would both
-    miss a name only the proxy resolves and bypass its access list.
+    Raises:
+        ValueError: If a zone-scoped host cannot be built into a request URL.
     """
-    hostname, path, port, is_https = extract_host_and_port(current_url)
-    _check_domain(hostname, allowed_domains=allowed_domains, blocked_domains=blocked_domains)
-    decoded_host = _decode_zone_id(hostname)
-    if is_cloud_metadata_ip(decoded_host):
-        raise ValueError(f'Access to cloud metadata service ({decoded_host}) is blocked for security reasons.')
-    url = _build_url(hostname, path, port, is_https)
-    if proxy is not None:
-        return _HopTarget(hostname, port, is_https, url, {}, httpx2.Request('GET', url))
-    resolved = await validate_and_resolve_url(current_url, allow_local)
-    # RFC 6066 section 3 restricts TLS SNI `HostName` to DNS names; IP literals carry no SNI extension.
-    is_ip_literal = _parse_ip(decoded_host) is not None
-    extensions = {'sni_hostname': hostname} if is_https and not is_ip_literal else {}
-    return _HopTarget(
-        hostname,
-        port,
-        is_https,
-        build_url_with_ip(resolved),
-        extensions,
-        httpx2.Request('GET', url),
-    )
+    try:
+        return httpx2.Request('GET', _build_url(resolved, resolved.hostname))
+    except httpx2.InvalidURL as e:
+        # On Python 3.11.1, httpx2 raises `InvalidURL` for some `%25` zone spellings that pass validation,
+        # and `safe_download` promises `ValueError`.
+        if '%' not in resolved.hostname:
+            raise
+        raise ValueError(
+            f'Invalid URL: the zone-scoped host "{resolved.hostname}" cannot be used as a request host.'
+        ) from e
 
 
 def _hop_request_headers(
-    effective_headers: dict[str, str], hostname: str, port: int, is_https: bool, max_bytes: int | None
+    effective_headers: dict[str, str], resolved: ResolvedUrl, max_bytes: int | None
 ) -> dict[str, str]:
     """Return one hop's request headers: the caller's headers with `Host` set to the original host.
 
@@ -951,13 +908,16 @@ def _hop_request_headers(
     `max_bytes` is set and the caller did not send one.
     """
     request_headers: dict[str, str] = {k: v for k, v in effective_headers.items() if k.lower() != 'host'}
-    host = hostname
-    # `urlparse` strips an IPv6 literal's brackets. `Host` needs them back (RFC 3986 §3.2.2), with or without a
-    # port, on a default port too, matching the connect URL from build_url_with_ip.
-    if _is_ipv6_host(host):
-        host = f'[{host}]'
-    default_port = 443 if is_https else 80
-    request_headers['Host'] = host if port == default_port else f'{host}:{port}'
+    host = resolved.hostname
+    # `urlparse` strips an IPv6 literal's brackets. `Host` needs them back (RFC 3986 §3.2.2),
+    # with or without a port, matching the connect URL from build_url_with_ip.
+    try:
+        if isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address):
+            host = f'[{host}]'
+    except ValueError:
+        pass
+    default_port = 443 if resolved.is_https else 80
+    request_headers['Host'] = host if resolved.port == default_port else f'{host}:{resolved.port}'
     if max_bytes is not None and not any(k.lower() == 'accept-encoding' for k in request_headers):
         request_headers['Accept-Encoding'] = _BOUNDED_ACCEPT_ENCODING
     return request_headers

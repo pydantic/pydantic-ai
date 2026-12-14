@@ -9,14 +9,13 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
-from pydantic_ai._egress import EGRESS_PROXY_PAYLOAD_KEY, root_egress_endpoint_id
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._mcp_apps import app_resource_uri
 from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ToolKindLike
-from pydantic_ai.tools import RunContext, SpanReference
+from pydantic_ai.tools import RunContext, SpanReference, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspace
@@ -145,7 +144,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
     `tool_call_approved`, `tool_call_metadata`, `retry`, `max_retries`, `run_step`, `usage`, `usage_limits`,
     `deadline`, `partial_output`, `trace_include_content`, `instrumentation_version`, `loaded_capability_ids`,
     `discovered_tool_names`, the private dispatch-only availability supplements, and `capability_active`
-    attributes are carried, plus, for a tool with an MCP Apps UI, the model's call arguments. Reading any other field raises a `UserError` rather than returning its default
+    attributes are carried, plus, for a tool call, the id of the capability its tool belongs to (so
+    [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] refuses a capability's tool as it does in-process),
+    and for a tool with an MCP Apps UI, the model's call arguments. Reading any other field raises a `UserError` rather than returning its default
     value, so a field that didn't cross the boundary can't be mistaken for real run state.
 
     `agent` and `root_capability` are re-attached from the worker's agent instance, `pending_messages`
@@ -191,6 +192,16 @@ class DurableRunContext(RunContext[AgentDepsT]):
                 if name in self.__dict__
             },
         )
+
+    def _tool_owner_unresolved(self) -> bool:
+        # The unit has no tool manager to read its tool's capability from, only the owner carried for a tool call's
+        # unit. Without one (an older payload, a custom serializer, a unit that isn't for a tool), `attributed_to`
+        # fails closed.
+        return '_tool_capability_id' not in self.__dict__
+
+    def _dispatched_tool_capability_id(self) -> str | None:
+        # Keyed on presence, not value: `None` names an application tool, which may attribute its context.
+        return self.__dict__.get('_tool_capability_id')
 
     def __getattribute__(self, name: str) -> Any:
         if name in _GUARDED_FIELDS and name not in object.__getattribute__(self, '__dataclass_fields__'):
@@ -374,23 +385,21 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
-        if (egress_id := root_egress_endpoint_id(ctx.root_capability)) is not None:
-            serialized[EGRESS_PROXY_PAYLOAD_KEY] = egress_id
         # Carried only in a traced run, so an untraced run's payload doesn't change: span creation in the unit reads
         # them, and nothing else may, as their ids differ on every attempt and replay.
         if (run_span := ctx.instrumentation.run_span) is not None:
             serialized['_run_span'] = run_span
         if (tool_call_span := ctx.instrumentation.tool_call_span) is not None:
             serialized['_tool_call_span'] = tool_call_span
-        # `MCPAppToolResult.tool_input` is built from the model's call, which the unit has no history to find.
-        # Carried only for a tool with an MCP Apps UI, so other payloads don't grow.
-        if (
-            (tool_manager := ctx.tool_manager) is not None
-            and (tool_name := ctx._dispatched_tool_name) is not None
-            and (tool_def := tool_manager.get_tool_def(tool_name)) is not None
-            and app_resource_uri(tool_def) is not None
-        ):
-            serialized['_model_call_args'] = ctx._model_call_args
+        if (tool_def := _dispatched_tool_def(ctx)) is not None:
+            # The capability the dispatched tool belongs to, `None` for the application's, which `attributed_to`
+            # reads as it would from the tool manager in-process. Carried only when the tool is known, so a unit
+            # without it can't be mistaken for an application tool's.
+            serialized['_tool_capability_id'] = tool_def.capability_id
+            # `MCPAppToolResult.tool_input` is built from the model's call, which the unit has no history to find.
+            # Carried only for a tool with an MCP Apps UI, so other payloads don't grow.
+            if app_resource_uri(tool_def) is not None:
+                serialized['_model_call_args'] = ctx._model_call_args
         return serialized
 
     @classmethod
@@ -424,7 +433,6 @@ class DurableRunContext(RunContext[AgentDepsT]):
             ctx.__dict__['agent'] = agent
             ctx.__dict__['root_capability'] = agent.root_capability
             _restore_workspace(ctx, agent, engine_spec)
-        _check_restored_egress(ctx, agent, engine_spec)
         # `pending_messages` isn't serialized across the boundary, and any code running inside a unit
         # (a tool, a `process_tool_call` hook, an `event_stream_handler`) has its result replayed
         # without re-running it, so an enqueue would be dropped.
@@ -466,20 +474,11 @@ def _restore_workspace(ctx: RunContext[Any], agent: AbstractAgent[Any, Any], eng
     ctx.__dict__['workspace'] = restored
 
 
-def _check_restored_egress(
-    ctx: RunContext[Any], agent: AbstractAgent[Any, Any] | None, engine_spec: DurabilityEngineSpec
-) -> None:
-    """Fail closed when the workflow dispatched under an `Egress` proxy the worker agent lacks or disagrees with."""
-    expected_key = ctx.__dict__.get(EGRESS_PROXY_PAYLOAD_KEY)
-    if not isinstance(expected_key, str):
-        return
-    restored_key = root_egress_endpoint_id(agent.root_capability) if agent is not None else None
-    if restored_key is None or restored_key != expected_key:
-        raise UserError(
-            f'Cannot restore the `Egress` proxy required by this {engine_spec.engine_name} '
-            f'{engine_spec.durable_unit_noun}: the worker must be constructed with the same '
-            f'`Egress` capability as the {engine_spec.durable_container_noun}.'
-        )
+def _dispatched_tool_def(ctx: RunContext[Any]) -> ToolDefinition | None:
+    """The definition of the tool the tool manager dispatched this context for, or `None` outside a tool call."""
+    if (tool_manager := ctx.tool_manager) is None or (tool_name := ctx._dispatched_tool_name) is None:  # pyright: ignore[reportPrivateUsage]
+        return None
+    return tool_manager.get_tool_def(tool_name)
 
 
 def _tool_names_by_kind(ctx: RunContext[Any]) -> dict[str, str]:

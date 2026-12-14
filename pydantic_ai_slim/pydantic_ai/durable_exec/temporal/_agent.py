@@ -25,7 +25,7 @@ from pydantic_ai import (
     models,
     usage as _usage,
 )
-from pydantic_ai._egress import check_construction_egress
+from pydantic_ai._durable_replay import replay_scope
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import (
     AbstractAgent,
@@ -44,7 +44,7 @@ from pydantic_ai.agent.abstract import (
     RunOutputDataT,
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability
+from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.capabilities.abstract import reject_durable_unsupported
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import UserError
@@ -68,7 +68,7 @@ from .._runtime_toolsets import (
 )
 from .._workspace import RejectWorkspaceInContainer
 from ._activity_execution import execute_activity
-from ._durability import serialization_user_error
+from ._durability import _replaying_history, serialization_user_error  # pyright: ignore[reportPrivateUsage]
 from ._model import TemporalModel, TemporalProviderFactory
 from ._run_context import (
     TemporalRunContext,
@@ -119,19 +119,6 @@ class _EventStreamHandlerParams:
 _reject_workspace_in_workflow: RejectWorkspaceInContainer[Any] = RejectWorkspaceInContainer(
     spec=TEMPORAL_ENGINE_SPEC, capability='TemporalDurability'
 )
-
-
-@dataclass
-class _RejectRuntimeEgressInWorkflow(AbstractCapability[Any]):
-    construction_root: AbstractCapability[Any] | None
-
-    async def before_run(self, ctx: RunContext[Any]) -> None:
-        check_construction_egress(
-            ctx.root_capability,
-            self.construction_root,
-            engine_name=TEMPORAL_ENGINE_SPEC.engine_name,
-            durable_unit_noun=TEMPORAL_ENGINE_SPEC.durable_unit_noun,
-        )
 
 
 # TODO(v3): remove `TemporalAgent` in favor of the `TemporalDurability` capability.
@@ -401,6 +388,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             super().override(model=self._temporal_model, toolsets=merged_toolsets, tools=[]),
             self._temporal_model.using_model(model),
             _utils.disable_threads(),
+            replay_scope(is_replaying=_replaying_history),
             _agent_graph.set_agent_graph_sleep(workflow.sleep),
         ):
             temporal_active_token = self._temporal_overrides_active.set(True)
@@ -1428,11 +1416,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             )
 
             resolved_model = None
-            capabilities = [
-                *(capabilities or ()),
-                _reject_workspace_in_workflow,
-                _RejectRuntimeEgressInWorkflow(self.wrapped.root_capability),
-            ]
+            capabilities = [*(capabilities or ()), _reject_workspace_in_workflow]
         else:
             resolved_model = self._temporal_model.resolve_model(model)
 

@@ -79,7 +79,6 @@ from pydantic_ai import (
     WebSearchUserLocation,
     XSearchTool,
 )
-from pydantic_ai._egress import current_egress_proxy
 from pydantic_ai._ssrf import DownloadTooLargeError
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import WrapperAgent
@@ -87,7 +86,6 @@ from pydantic_ai.capabilities import (
     BatchModelRequests,
     Capability,
     DynamicCapability,
-    Egress,
     FileUnderstanding,
     Hooks,
     ImageGeneration,
@@ -113,6 +111,7 @@ from pydantic_ai.durable_exec._operation import (
     event_stream_handler_params,
     handled_events,
 )
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
     ContentFilterError,
     FallbackExceptionGroup,
@@ -545,6 +544,80 @@ async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: C
     assert isinstance(activity_error.cause, ApplicationError)
     assert activity_error.cause.type == 'UserError'
     assert 'in the same process as the run itself' in activity_error.cause.message
+
+
+class _Borrowed(Capability[None]):
+    pass
+
+
+def _borrow(ctx: RunContext[None]) -> str:
+    try:
+        ctx.attributed_to(_Borrowed(id='borrowed'))
+    except UserError as exc:
+        return str(exc)
+    return 'attributed'
+
+
+def _attributing_agent(name: str, *, capability_tool: bool) -> Agent[None, str]:
+    owner = Capability[None](id='owner')
+    if capability_tool:
+        owner.tool(_borrow)
+    return Agent(
+        TestModel(call_tools=['_borrow']),
+        name=name,
+        deps_type=type(None),
+        toolsets=[] if capability_tool else [FunctionToolset([_borrow], id='application')],
+        capabilities=[owner, TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    )
+
+
+capability_tool_attributing_agent = _attributing_agent('durability_capability_tool_attributing', capability_tool=True)
+application_tool_attributing_agent = _attributing_agent(
+    'durability_application_tool_attributing', capability_tool=False
+)
+
+
+@workflow.defn
+class CapabilityToolAttributingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await capability_tool_attributing_agent.run(prompt)).output
+
+
+@workflow.defn
+class ApplicationToolAttributingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await application_tool_attributing_agent.run(prompt)).output
+
+
+async def test_durability_attributed_to_in_a_tool_activity(client: Client):
+    """A tool's activity answers `attributed_to` as the run would: refused for a capability's tool, allowed otherwise.
+
+    The tool manager doesn't cross into the activity, so the tool's capability crosses with its run context.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[CapabilityToolAttributingWorkflow, ApplicationToolAttributingWorkflow],
+        plugins=[AgentPlugin(capability_tool_attributing_agent), AgentPlugin(application_tool_attributing_agent)],
+    ):
+        refused = await client.execute_workflow(
+            CapabilityToolAttributingWorkflow.run,
+            args=['Borrow'],
+            id=CapabilityToolAttributingWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+        allowed = await client.execute_workflow(
+            ApplicationToolAttributingWorkflow.run,
+            args=['Borrow'],
+            id=ApplicationToolAttributingWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    in_process = await capability_tool_attributing_agent.run('Borrow')
+    assert 'This context already belongs to capability' in refused
+    assert refused == in_process.output
+    assert allowed == snapshot('{"_borrow":"attributed"}')
 
 
 async def _user_id_tool(ctx: RunContext[object]) -> str:
@@ -11387,162 +11460,94 @@ def test_event_transport_keeps_single_event_wire_and_writes_bursts_as_lists() ->
     assert handled_events(transport.load((wire, deps), runtime=object())) == burst
 
 
-# --- `Egress` proxy restoration in out-of-context Temporal activities ---
+# --- The replay patch hook a capability asks through `ctx.durability` ---
+
+_REPLAY_PATCH = 'tests:replay_patch_hook'
 
 
-_egress_temporal_agent = Agent(
-    FunctionModel(
-        lambda messages, info: (
-            ModelResponse(parts=[TextPart('done')])
-            if any(isinstance(part, ToolReturnPart) for msg in messages for part in msg.parts)
-            else ModelResponse(parts=[ToolCallPart('check_proxy', {})])
-        )
-    ),
-    name='egress_temporal',
-    capabilities=[
-        Egress('http://smokescreen.internal:4750'),
-        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
-    ],
+@dataclass
+class _AsksReplayPatch(AbstractCapability[None]):
+    """Asks whether the run takes a patched path as it starts, as code that adds durable units behind a patch would.
+
+    `asks=False` stands in for the code before the patch, which never asked.
+    """
+
+    asks: bool = True
+    answers: list[tuple[str, bool]] = field(default_factory=list[tuple[str, bool]])
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        if self.asks:
+            self.answers.append(('run', await replay_patched(ctx, _REPLAY_PATCH)))
+
+
+_asks_replay_patch = _AsksReplayPatch()
+
+
+def _ask_in_unit_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('ask_in_unit', {}, tool_call_id='ask')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_replay_patch_agent = Agent(
+    FunctionModel(_ask_in_unit_then_finish),
+    name='replay_patch',
+    deps_type=type(None),
+    capabilities=[_asks_replay_patch, TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG)],
 )
 
 
-@_egress_temporal_agent.tool_plain
-async def check_proxy() -> str:
-    proxy = current_egress_proxy()
-    return proxy.url if proxy is not None else 'none'
+@_replay_patch_agent.tool
+async def ask_in_unit(ctx: RunContext[None]) -> str:
+    _asks_replay_patch.answers.append(('unit', await replay_patched(ctx, _REPLAY_PATCH)))
+    return 'asked'
 
 
 @workflow.defn
-class EgressTemporalWorkflow:
+class ReplayPatchWorkflow:
     @workflow.run
-    async def run(self) -> list[str]:
-        result = await _egress_temporal_agent.run('check')
-        tool_returns = [
-            str(part.content) for msg in result.all_messages() for part in msg.parts if isinstance(part, ToolReturnPart)
-        ]
-        return tool_returns
+    async def run(self, prompt: str) -> str:
+        return (await _replay_patch_agent.run(prompt)).output
 
 
-@workflow.defn
-class EgressRuntimeRejectedWorkflow:
-    @workflow.run
-    async def run(self, mode: str) -> str:
-        if mode == 'per_run':
-            await _egress_temporal_agent.run('check', capabilities=[Egress('http://other.internal:4750')])
-        elif mode == 'override_add':
-            with _egress_temporal_agent.override(
-                capabilities=[
-                    *_egress_temporal_agent.root_capability.capabilities,
-                    Egress('http://other.internal:4750'),
-                ]
-            ):
-                await _egress_temporal_agent.run('check')
-        elif mode == 'override_drop':
-            with _egress_temporal_agent.override(
-                capabilities=[
-                    cap for cap in _egress_temporal_agent.root_capability.capabilities if not isinstance(cap, Egress)
-                ]
-            ):
-                await _egress_temporal_agent.run('check')
-        else:
-            await _dynamic_egress_temporal_agent.run('check')
-        return 'unreachable'  # pragma: no cover
-
-
-_dynamic_egress_temporal_agent = Agent(
-    TestModel(call_tools='all'),
-    name='dynamic_egress_temporal_agent',
-    capabilities=[
-        DynamicCapability(lambda _ctx: Egress('http://smokescreen.internal:4750'), id='dynamic-egress'),
-        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
-    ],
+@pytest.mark.parametrize(
+    'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
 )
+async def test_replay_patch_hook_replays_the_answer_the_history_recorded(
+    client: Client, monkeypatch: pytest.MonkeyPatch, started_with_patch: bool
+) -> None:
+    """A history recorded before the patch replays with `_patched` `False`; one started with it replays `True`.
 
-_wrapped_egress_base_agent = Agent(
-    TestModel(call_tools='all'),
-    name='wrapped_egress_temporal_agent',
-    capabilities=[Egress('http://smokescreen.internal:4750')],
-)
-
-
-@_wrapped_egress_base_agent.tool_plain
-async def check_wrapped_proxy() -> str:
-    # Sub-agent runs inside an activity (`workflow.in_workflow()` is `False`) execute in-process and may pass per-run `Egress`.
-    sub = await _egress_temporal_agent.run('sub', capabilities=[Egress('http://sub.internal:4750')])
-    assert sub.output is not None
-    proxy = current_egress_proxy()
-    return proxy.url if proxy is not None else 'none'
-
-
-with warnings.catch_warnings():
-    warnings.simplefilter('ignore', DeprecationWarning)
-    _wrapped_egress_temporal_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
-        _wrapped_egress_base_agent,
-        activity_config=BASE_ACTIVITY_CONFIG,
-    )
-
-
-@workflow.defn
-class WrappedEgressTemporalWorkflow:
-    @workflow.run
-    async def run(self, runtime_override: bool = False) -> list[str]:
-        if runtime_override:
-            await _wrapped_egress_temporal_agent.run('check', capabilities=[Egress('http://other.internal:4750')])
-        result = await _wrapped_egress_temporal_agent.run('check')
-        return [
-            str(part.content) for msg in result.all_messages() for part in msg.parts if isinstance(part, ToolReturnPart)
-        ]
-
-
-async def test_durability_egress_proxy_restored_in_activities(client: Client) -> None:
-    """Temporal activities restore construction-time `Egress` and reject workflow-only runtime `Egress` overrides."""
+    The recording run doesn't ask when it stands for the code before the patch, so its history holds no marker, as
+    that code's would. The tool asks in its activity, where nothing replays the code, so it gets `True` and records no
+    marker. Not a VCR test: it pins the markers Temporal records and replays; the model is a `FunctionModel`.
+    """
+    _asks_replay_patch.answers.clear()
+    monkeypatch.setattr(_asks_replay_patch, 'asks', started_with_patch)
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
-        workflows=[EgressTemporalWorkflow, EgressRuntimeRejectedWorkflow, WrappedEgressTemporalWorkflow],
-        activities=[*_wrapped_egress_temporal_agent.temporal_activities],
-        plugins=[AgentPlugin(_egress_temporal_agent), AgentPlugin(_dynamic_egress_temporal_agent)],
+        workflows=[ReplayPatchWorkflow],
+        plugins=[AgentPlugin(_replay_patch_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
     ):
-        returns = await client.execute_workflow(
-            EgressTemporalWorkflow.run,
-            id=f'{EgressTemporalWorkflow.__name__}-{uuid.uuid4()}',
-            task_queue=TASK_QUEUE,
-            execution_timeout=timedelta(seconds=30),
+        handle = await client.start_workflow(
+            ReplayPatchWorkflow.run, args=['Ask.'], id=f'replay-patch-{uuid.uuid4()}', task_queue=TASK_QUEUE
         )
-        assert returns == ['http://smokescreen.internal:4750']
+        assert await handle.result() == 'done'
+    history = await handle.fetch_history()
+    assert _asks_replay_patch.answers == [*([('run', True)] if started_with_patch else []), ('unit', True)]
+    assert (_REPLAY_PATCH in _patch_ids(history)) is started_with_patch
 
-        expected_messages = {
-            'per_run': 'Capabilities added per-run inside a Temporal workflow are not supported: Egress',
-            'override_add': 'Capabilities added per-run inside a Temporal workflow are not supported: Egress',
-            'override_drop': 'configure `Egress` directly on the agent',
-            'dynamic': 'configure `Egress` directly on the agent',
-        }
-        for mode, expected in expected_messages.items():
-            with pytest.raises(WorkflowFailureError) as exc_info:
-                await client.execute_workflow(
-                    EgressRuntimeRejectedWorkflow.run,
-                    mode,
-                    id=f'{EgressRuntimeRejectedWorkflow.__name__}-{mode}-{uuid.uuid4()}',
-                    task_queue=TASK_QUEUE,
-                    execution_timeout=timedelta(seconds=30),
-                )
-            assert expected in str(exc_info.value.__cause__)
+    monkeypatch.undo()
+    _asks_replay_patch.answers.clear()
+    replay = await _wrapped_hook_replayer(ReplayPatchWorkflow).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert _asks_replay_patch.answers == [('run', started_with_patch)]
 
-        wrapped_returns = await client.execute_workflow(
-            WrappedEgressTemporalWorkflow.run,
-            False,
-            id=f'{WrappedEgressTemporalWorkflow.__name__}-{uuid.uuid4()}',
-            task_queue=TASK_QUEUE,
-            execution_timeout=timedelta(seconds=30),
-        )
-        assert wrapped_returns == ['http://smokescreen.internal:4750']
 
-        with pytest.raises(WorkflowFailureError) as exc_info:
-            await client.execute_workflow(
-                WrappedEgressTemporalWorkflow.run,
-                True,
-                id=f'{WrappedEgressTemporalWorkflow.__name__}-reject-{uuid.uuid4()}',
-                task_queue=TASK_QUEUE,
-                execution_timeout=timedelta(seconds=30),
-            )
-        assert 'configure `Egress` directly on the agent' in str(exc_info.value.__cause__)
+async def test_replay_patch_hook_is_applied_outside_a_workflow() -> None:
+    """Outside a workflow nothing replays the run, so `_patched` is `True` without asking `workflow.patched`."""
+    _asks_replay_patch.answers.clear()
+    assert (await _replay_patch_agent.run('Ask.')).output == 'done'
+    assert _asks_replay_patch.answers == [('run', True), ('unit', True)]

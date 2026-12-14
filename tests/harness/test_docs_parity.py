@@ -99,8 +99,8 @@ def test_capability_linked_from_top_readme(package: Path) -> None:
 
 _DOCS_DIR = _ROOT / '../../docs/harness'
 # `media.md` and `conversation-store.md` document storage plumbing (see `_NOT_A_CAPABILITY` above),
-# `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, and `integrations.md` is the overview of the
-# integration capabilities, so the capability-page checks do not apply
+# `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, `glossary.md` defines terms, and
+# `integrations.md` is the overview of the integration capabilities, so the capability-page checks do not apply
 # to them. `AGENTS.md` (and its `CLAUDE.md` link) holds the directory's agent instructions.
 _NON_CAPABILITY_PAGES = {
     'AGENTS.md',
@@ -109,6 +109,7 @@ _NON_CAPABILITY_PAGES = {
     'pax.md',
     'examples.md',
     'gh-aw.md',
+    'glossary.md',
     'index.md',
     'integrations.md',
     'media.md',
@@ -211,7 +212,7 @@ _CAPABILITY_PAGE_META = {
     'conversation-search.md': ('conversation_search', 'Conversation Search'),
     'work-log.md': ('work_log', 'Work Log'),
     'announce-current-time.md': ('announce_current_time', 'Announce Current Time'),
-    'subagents.md': ('sub_agents', 'Subagents'),
+    'subagents.md': ('sub_agents', 'Sub-agents'),
     'peers.md': ('peers', 'Peers'),
     'timers.md': ('timers', 'Timers'),
     'dynamic-workflow.md': ('dynamic_workflow', 'Dynamic Workflow'),
@@ -458,14 +459,8 @@ _TELEMETRY_PENDING = {
     'guardrails': '#14249',
     'playwright': '#13585',
     'spend_limits': '#14250',
-    'sub_agents': '#13153',
     'tool_call_judge': '#13585',
     'tool_output_limits': '#13151',
-    # #15569 (internal-agent instrumentation) rewrites these capabilities' telemetry docs.
-    'advisor': '#15569',
-    'model_router': '#15569',
-    'system_reminders': '#15569',
-    'trajectory_judge': '#15569',
 }
 
 _PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}

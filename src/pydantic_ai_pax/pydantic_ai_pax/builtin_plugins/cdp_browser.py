@@ -13,6 +13,7 @@ from typing import Generic
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
+from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability, ValidatedToolArgs
 from pydantic_ai_harness.cdp_browser import (
     DEFAULT_ALLOWED_CDP_METHODS,
@@ -24,6 +25,7 @@ from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionEnd
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
+from pydantic_ai_pax.runtime.session import latest_workspace_ref, local_workspace_provider
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 CAPABILITY_ID = 'cdp_browser'
@@ -113,8 +115,8 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     """Deferred `CDPBrowser` capability with a settings menu and load-time Chrome availability check.
 
     One Chrome serves every prompt of the session, delegated tasks included, one command at a time, and closes when
-    the session ends or the plugin unloads. Uploads are allowed; one from outside the workspace is held for approval
-    in every permission mode.
+    the session ends or the plugin unloads. Uploads are allowed; one from outside the workspace, or any in a sandbox
+    conversation, is held for approval in every permission mode.
     """
 
     def __init__(self, host: PluginHost[DepsT], settings: CDPBrowserSettings) -> None:
@@ -142,13 +144,20 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
             return str(exc)
         return None
 
-    async def _outside_uploads(self, args: ValidatedToolArgs) -> list[str]:
-        outside = await uploads_outside(str(args.get('method')), args.get('params'), root=self.host.workspace)
+    async def _upload_hold(self, ctx: RunContext[DepsT], args: ValidatedToolArgs) -> str | None:
+        # Chrome reads this machine's files, so in a sandbox even a launch-folder file may be one the sandbox lacks.
+        ref = latest_workspace_ref(ctx.messages)
+        sandboxed = ref is not None and ref.provider != local_workspace_provider()
+        root = None if sandboxed else self.host.workspace
+        if not (outside := await uploads_outside(str(args.get('method')), args.get('params'), root=root)):
+            return None
         # Name the file Chrome will read, which a symlink can hide.
-        return [
+        files = ', '.join(
             f'{u.written} -> {u.resolved}' if u.resolved is not None and str(u.resolved) != u.written else u.written
             for u in outside
-        ]
+        )
+        where = 'this machine, not the sandbox' if sandboxed else 'outside the workspace'
+        return f'Uploads files from {where}, which the page can send to any site it may reach: {files}'
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (
@@ -158,7 +167,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 permission_mode=self._permission_mode,
                 reason='Browser access can reach external hosts.',
                 check_available=self._check_available,
-                outside_uploads=self._outside_uploads,
+                upload_hold=self._upload_hold,
             ),
         )
 

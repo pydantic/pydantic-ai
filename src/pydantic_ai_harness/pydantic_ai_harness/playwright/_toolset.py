@@ -154,6 +154,17 @@ together when it changed. Pinned in the `[playwright]` extra as
   Re-check: run `test_page_content_loads_no_refused_url` and
   `test_another_contexts_document_is_passed_on_unchanged` in
   `tests/harness/playwright/test_playwright_chromium.py`.
+- Playwright's Chromium switches sit in its driver bundle
+  `driver/package/lib/coreBundle.js` as `disabledFeatures = [` with one quoted name
+  per line (comments between) up to `].filter(`, it appends a launch's own `args`
+  after its `--disable-features`, and Chromium keeps only the last
+  `--disable-features`. `Reporting` and `NetworkErrorLogging` are the feature names
+  that turn off Reporting API and NEL uploads. Verified 2026-12-12 against 1.61.0
+  through 1.66.0 and Chromium 159. Source:
+  <https://source.chromium.org/chromium/chromium/src/+/main:services/network/public/cpp/features.cc>.
+  Re-check: run `test_the_installed_bundle_lists_playwrights_features` and
+  `test_a_launched_browser_queues_no_report`, or grep the bundle for
+  `disabledFeatures = [`.
 """
 
 from __future__ import annotations
@@ -178,8 +189,6 @@ from urllib.request import getproxies_environment
 import anyio
 from opentelemetry import trace
 
-from pydantic_ai._egress import resolve_egress_proxy
-from pydantic_ai.capabilities import EgressProxy, EgressProxyParam
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
@@ -196,11 +205,12 @@ from pydantic_ai_harness._browser_egress import (
     request_kind,
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
-from pydantic_ai_harness._egress_tunnel import egress_proxy_tunnel, proxied_chromium_args, proxied_egress_policy
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
 try:
+    import playwright  # only to find the driver bundle
+
     # `TargetClosedError` is not re-exported from `playwright.async_api`; see the module docstring.
     from playwright._impl._errors import TargetClosedError as TargetClosedError
     from playwright.async_api import (
@@ -428,12 +438,51 @@ and hands the original only that copy. Like the original, it reports an error as
 promise.
 """
 
-_ENFORCED_POLICY_LAUNCH_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketStream',)
-"""Chromium switches a browser the session launches gets under an enforced policy.
+_ENFORCED_POLICY_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketStream',)
+"""Chromium switches a browser the session launches always gets under an enforced policy."""
 
-Not `--disable-features`: Playwright passes its own list under that switch, and Chromium
-keeps only the last one, so a second list would replace Playwright's.
-"""
+_PLAYWRIGHT_BUNDLE = anyio.Path(playwright.__file__).parent / 'driver' / 'package' / 'lib' / 'coreBundle.js'
+_PLAYWRIGHT_FEATURE = re.compile(r'"(\w+)",?')
+
+
+_FEATURE_SWITCHES: dict[anyio.Path, tuple[str, ...]] = {}
+"""The `--disable-features` switch read from each driver bundle, which cannot change within a process."""
+
+
+def _feature_switches(bundle: str) -> tuple[str, ...] | None:
+    """Playwright's `--disable-features` from its driver `bundle` plus Reporting and NEL, or `None` if not read exactly."""
+    listed, _, rest = bundle.partition('disabledFeatures = [')[2].partition(']')
+    lines = [line for raw in listed.splitlines() if (line := raw.strip()) and not line.startswith('//')]
+    matches = [_PLAYWRIGHT_FEATURE.fullmatch(line) for line in lines]
+    if not rest.startswith('.filter(') or not matches or not all(matches):
+        return None
+    features = ','.join(match.group(1) for match in matches if match)
+    return (f'--disable-features={features},Reporting,NetworkErrorLogging',)
+
+
+async def _enforced_policy_launch_args() -> tuple[str, ...]:
+    """Chromium switches a browser the session launches gets under an enforced policy.
+
+    Chromium keeps only the last `--disable-features`, so the one added here repeats the list in Playwright's
+    driver bundle before turning off the Reporting API and Network Error Logging, whose reports skip the route
+    guard. A bundle whose list isn't exactly one quoted name per line leaves Playwright's switch, and those
+    reports, in place, with a warning.
+    """
+    if (switches := _FEATURE_SWITCHES.get(_PLAYWRIGHT_BUNDLE)) is None:
+        try:
+            switches = _feature_switches(await _PLAYWRIGHT_BUNDLE.read_text('utf-8'))
+        except OSError:
+            switches = None
+        if switches is None:
+            warnings.warn(
+                f"Playwright's disabled features could not be read from {_PLAYWRIGHT_BUNDLE}, so the browser keeps "
+                'the Reporting API and Network Error Logging, whose reports skip the egress policy.',
+                stacklevel=2,
+            )
+            switches = ()
+        _FEATURE_SWITCHES[_PLAYWRIGHT_BUNDLE] = switches
+    return (*_ENFORCED_POLICY_ARGS, *switches)
+
 
 _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'
 """Run in each dedicated script context, nested ones included, under an enforced policy.
@@ -1099,7 +1148,6 @@ class PlaywrightBrowserSession:
         auto_install_chromium: bool = False,
         chromium_sandbox: bool = True,
         launch_timeout_ms: int = DEFAULT_NAVIGATION_TIMEOUT_MS,
-        proxy: EgressProxyParam = None,
     ) -> None:
         if cdp_context not in ('new', 'default'):
             raise UserError('`cdp_context` must be `new` or `default`.')
@@ -1110,10 +1158,6 @@ class PlaywrightBrowserSession:
                 raise UserError('`storage_state` cannot be applied to the default CDP context.')
         self.policy = policy if policy is not None else EgressPolicy()
         """Egress policy the route guard enforces, and the default for a toolset built on this session."""
-        self._proxy_param: EgressProxyParam = proxy
-        self._launched_proxy: EgressProxy | None = None
-        self._tunnel_ports: tuple[int, int] | None = None
-        """Loopback `(http_port, ws_port)` of the HTTP(S) and WebSocket egress proxy tunnels, once started."""
         self._headless = headless
         self._storage_state = storage_state
         self._cdp_url_function = None if cdp_url is None or isinstance(cdp_url, str) else cdp_url
@@ -1275,13 +1319,10 @@ class PlaywrightBrowserSession:
         installed the browser gets one, instead of a session that refuses for the
         rest of the run.
         """
-        self.check_egress_route()
         if self.launch_error is not None:
             raise BrowserUnavailableError(self.launch_error)
         if self.page is None:
             async with self._launch_lock:
-                # Checked again: another caller may have launched on its own route while this one waited.
-                self.check_egress_route()
                 if self.page is None and self.launch_error is None:
                     if self._driver_cm is None:
                         # Not a `BrowserUnavailableError`: nothing the model does can
@@ -1397,52 +1438,6 @@ class PlaywrightBrowserSession:
             'or navigate that tab to an allowed URL, then retry.'
         )
 
-    def check_egress_route(self) -> None:
-        """Refuse to use an already-bound session under a different egress proxy route."""
-        if (self.page is not None or self._tunnel_ports is not None) and resolve_egress_proxy(
-            self._proxy_param
-        ) != self._launched_proxy:
-            raise UserError(
-                '`PlaywrightBrowserSession` is already bound to a different egress proxy; '
-                'use a separate session per egress route.'
-            )
-
-    @property
-    def _request_policy(self) -> EgressPolicy:
-        """What `decide` and guard installation apply: `policy`, less the private-address block under a launched proxy."""
-        proxied = (
-            self._tunnel_ports is not None
-            if self.page is not None
-            else resolve_egress_proxy(self._proxy_param) is not None
-        )
-        if self._cdp_url is None and self._cdp_url_function is None and proxied:
-            return proxied_egress_policy(self.policy)
-        return self.policy
-
-    async def _ensure_egress_tunnel(self) -> None:
-        """Serve the loopback tunnels this session's browser connects through, once per session.
-
-        A launch that failed is retried, so the tunnels are entered only when there are none yet: a second set
-        would leave the first listening with nothing pointed at them. WebSockets get a separate policy-enforcing
-        tunnel because `route_web_socket`'s `connect_to_server()` would dial from the host outside `--proxy-server`.
-        """
-        if self._tunnel_ports is not None:
-            return
-        egress_proxy = resolve_egress_proxy(self._proxy_param)
-        if egress_proxy is None:
-            return
-        if self._cdp_url is not None or self._cdp_url_function is not None:
-            raise UserError(
-                '`PlaywrightBrowser(cdp_url=...)` cannot route an external browser through `Egress`: configure '
-                'the proxy on that browser and pass `proxy=False` to `PlaywrightBrowser`.'
-            )
-        self._launched_proxy = egress_proxy
-        http_port = await self._proxy_stack.enter_async_context(egress_proxy_tunnel(egress_proxy, self.policy))
-        ws_port = await self._proxy_stack.enter_async_context(
-            egress_proxy_tunnel(egress_proxy, self.policy, enforce_policy_on_all=True)
-        )
-        self._tunnel_ports = (http_port, ws_port)
-
     async def _launch(self) -> None:
         """Start the driver and Chromium, then open the guarded page.
 
@@ -1459,7 +1454,6 @@ class PlaywrightBrowserSession:
         is the documented exception.
         """
         assert self._driver_cm is not None
-        await self._ensure_egress_tunnel()
         if self._driver is None:
             self._driver = await self._driver_cm.__aenter__()
             self._driver_entered = True
@@ -1629,19 +1623,12 @@ class PlaywrightBrowserSession:
         """
         if self._cdp_context == 'default':
             await self._bounded(context.add_init_script(script=_BLOCK_SERVICE_WORKER_REGISTRATION))
-        if self._request_policy.enforced() or self._tunnel_ports is not None:
-            await self._bounded(context.route('**/*', self._route_guard))
-            # A network route never sees a WebSocket, so unproxied sockets get `route_web_socket`. Under a proxy tunnel,
-            # `websocket.connect_to_server()` would dial directly from the Playwright host driver bypassing `--proxy-server`,
-            # so WebSockets are enforced and tunneled by `self._tunnel_ports` instead.
-            if self._tunnel_ports is None and self._request_policy.enforced():
-                await self._bounded(context.route_web_socket('**/*', self._websocket_guard))
-        if self.policy.enforced() or self._tunnel_ports is not None:
-            await self._bounded(context.add_init_script(script=_ENFORCED_POLICY_PAGE_SCRIPT))
-
-    @property
-    def _checks_every_request(self) -> bool:
-        return self.policy.enforced() or self._tunnel_ports is not None
+        if not self.policy.enforced():
+            return
+        await self._bounded(context.route('**/*', self._route_guard))
+        # A network route never sees a WebSocket, so sockets get a guard of their own.
+        await self._bounded(context.route_web_socket('**/*', self._websocket_guard))
+        await self._bounded(context.add_init_script(script=_ENFORCED_POLICY_PAGE_SCRIPT))
 
     async def _check_every_request(self, pages: Sequence[PlaywrightPage]) -> None:
         """Ask the policy about HTTP requests at the browser target, alongside the route guard.
@@ -1650,7 +1637,7 @@ class PlaywrightBrowserSession:
         browser target pauses each URL Chromium loads through it. `pages`, the ones already open, are
         tracked first, so the session can tell which paused requests are its own from the first one.
         """
-        if not self._checks_every_request:
+        if not self.policy.enforced():
             return
         await self._track_pages(pages)
         assert self._browser is not None
@@ -1696,7 +1683,7 @@ class PlaywrightBrowserSession:
         return await self._bounded(opening)
 
     async def _track_pages(self, pages: Sequence[PlaywrightPage]) -> None:
-        if self._checks_every_request:
+        if self.policy.enforced():
             for page in pages:
                 await self._track_frames(page)
 
@@ -1927,15 +1914,6 @@ class PlaywrightBrowserSession:
             # deadline they already handle.
             raise PlaywrightTimeoutError(f'Timeout {self._launch_timeout_ms}ms exceeded.') from exc
 
-    def _launch_args(self) -> list[str]:
-        """The extra flags a launched Chromium gets: the policy's, and the proxy route when one is configured."""
-        args: list[str] = (
-            list(_ENFORCED_POLICY_LAUNCH_ARGS) if self.policy.enforced() or self._tunnel_ports is not None else []
-        )
-        if self._tunnel_ports is not None:
-            args.extend(proxied_chromium_args(*self._tunnel_ports))
-        return args
-
     async def _connect(self, pw: PlaywrightDriver) -> PlaywrightBrowserHandle | None:
         """Attach to or start a browser, or record why none is available.
 
@@ -1949,7 +1927,7 @@ class PlaywrightBrowserSession:
         and the sandbox is what keeps a compromised renderer inside the browser.
         A browser reached over `cdp_url` is already running, so its own
         configuration decides this. Under an enforced policy, a launched browser also
-        gets `_ENFORCED_POLICY_LAUNCH_ARGS`, and `_launch_proxy` decides what it
+        gets `_enforced_policy_launch_args`, and `_launch_proxy` decides what it
         connects through.
         """
         if self._cdp_url is None and self._cdp_url_function is not None:
@@ -1969,7 +1947,7 @@ class PlaywrightBrowserSession:
                 headless=self._headless,
                 chromium_sandbox=self._chromium_sandbox,
                 timeout=self._launch_timeout_ms,
-                args=self._launch_args(),
+                args=await _enforced_policy_launch_args() if self.policy.enforced() else (),
                 proxy=await self._launch_proxy(),
             )
         # Binary genuinely absent: raise a clear install hint, or fetch it when
@@ -2003,7 +1981,7 @@ class PlaywrightBrowserSession:
         explicitly, so loopback and link-local hosts go through the proxy whatever
         `PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK` says.
         """
-        if self._tunnel_ports is not None or not self.policy.block_private_addresses:
+        if not self.policy.block_private_addresses:
             return None
         proxies = set(getproxies_environment()) & {'http', 'https', 'all'}
         if sys.platform == 'darwin':
@@ -2034,7 +2012,7 @@ class PlaywrightBrowserSession:
                 headless=self._headless,
                 chromium_sandbox=self._chromium_sandbox,
                 timeout=self._launch_timeout_ms,
-                args=self._launch_args(),
+                args=await _enforced_policy_launch_args() if self.policy.enforced() else (),
                 proxy=await self._launch_proxy(),
             )
         self.launch_error = f'{_CHROMIUM_MISSING_MESSAGE}\nAuto-install failed:\n{install_output[-300:]}'
@@ -2048,7 +2026,7 @@ class PlaywrightBrowserSession:
         is asked about: the route guard, the socket guard, the `navigate`
         pre-check, and the post-action re-check.
         """
-        return await refusal_reason(self._request_policy, request)
+        return await refusal_reason(self.policy, request)
 
     async def _route_guard(self, route: PlaywrightRoute, request: PlaywrightRequest) -> None:
         """Network-layer egress policy: abort what the policy refuses, pass the rest.
@@ -2176,7 +2154,7 @@ class PlaywrightBrowserSession:
         self.record(BrowserEvent(kind='popup_opened', level='info', message='opened by the page', url=popup.url))
         self._wire_page(popup)
         self.pages.append(popup)
-        if self._checks_every_request:
+        if self.policy.enforced():
             self._spawn(self._track_frames(popup))
 
     def _on_page_closed(self, closed: object) -> None:
@@ -2243,7 +2221,7 @@ class PlaywrightBrowserSession:
         page = await self._context.new_page()
         self._wire_page(page)
         self.pages.append(page)
-        if self._checks_every_request:
+        if self.policy.enforced():
             await self._track_frames(page)
         self.page = page
         return page
@@ -2338,8 +2316,6 @@ class PlaywrightBrowserSession:
                 if exc_type is None:
                     raise
             finally:
-                self._launched_proxy = None
-                self._tunnel_ports = None
                 self._proxy = None
                 await self._proxy_stack.aclose()
 
@@ -3581,7 +3557,6 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         is producing or about to consume.
         """
         async with self._operation_lock:
-            self._session.check_egress_route()
             with self._session.tracer.start_as_current_span(
                 f'browser {action}', attributes={'browser.action': action, 'browser.outcome': 'ok'}
             ):

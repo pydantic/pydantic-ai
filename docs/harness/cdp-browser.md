@@ -81,9 +81,9 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
   can be set, `Input.dispatchDragEvent` drops files): a page can send an uploaded file anywhere it may reach. Add those
   to `allowed_methods` to allow uploads, and check each call before it runs with `await uploads_outside(method, params,
   root=root)`, which returns an `OutsideUpload` (the path as written, and the file Chrome would read) for each file from
-  outside `root`. It follows symlinks, retries relative paths (Chrome resolves them against its host process's
-  directory) and paths holding a NUL, and counts a network path as outside without resolving it, since that would
-  contact its server.
+  outside `root` (every file, with `root=None`). It follows symlinks, retries relative paths (Chrome resolves them
+  against its host process's directory) and paths holding a NUL, and counts a network path as outside without
+  resolving it, since that would contact its server.
 - `Page.navigate` only opens `http://` and `https://` URLs, and a URL the egress policy refuses is a retry that
   names the reason.
 - `Page.captureScreenshot` returns the image as image content, so a vision model sees the page rather than a base64
