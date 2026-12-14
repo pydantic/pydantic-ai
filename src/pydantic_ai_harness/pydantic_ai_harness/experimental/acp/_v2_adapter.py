@@ -98,6 +98,7 @@ from pydantic_ai_harness.experimental.acp._v2_session import (
     V2SessionConfigFunc,
     V2SessionState,
 )
+from pydantic_ai_harness.permissions import approval_metadata
 from pydantic_ai_harness.permissions._capability import person_only_request
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_harness.shell._limits import parse_exit_code
@@ -1010,6 +1011,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 turn, state, call, asked_client, person_only=person_only
             )
             results.approvals[call.tool_call_id] = decision
+            if not isinstance(decision, ToolDenied):
+                # The client's user answered just now, so a call only a person may approve can run.
+                results.metadata[call.tool_call_id] = approval_metadata('person')
         if asked_client:
             running = v2_schema.RunningSessionStateUpdate()
             state.current_state = running
