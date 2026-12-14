@@ -840,6 +840,7 @@ async def safe_download(
         ValueError: If the URL fails SSRF validation or domain validation, too many
                 redirects occur, the body exceeds `max_bytes`, or `max_bytes` is set and the body
                 has a content encoding other than `gzip` or `x-gzip`.
+        UserError: If `per_request_headers` returns a `Host` header.
         httpx2.HTTPStatusError: If the response has an error status code. When legacy
             `httpx` is installed, this also matches `httpx.HTTPStatusError` handlers.
         httpx2.RequestError: If the request fails or the response body cannot be read.

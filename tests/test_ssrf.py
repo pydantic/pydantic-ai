@@ -2384,6 +2384,16 @@ class TestSafeDownload:
             await safe_download('https://a.example/', per_request_headers=lambda request: {'host': 'internal.example'})
         assert sent == []
 
+    async def test_per_request_headers_merging_the_request_headers_returns_host(self, mock_dns: AsyncMock) -> None:
+        """`request.headers | {...}` carries the request's `Host`, so it raises like any returned `Host`."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+
+        with pytest.raises(UserError, match='`per_request_headers` cannot set `Host`'):
+            await safe_download(
+                'https://a.example/',
+                per_request_headers=lambda request: dict(request.headers) | {'Signature': 'sig1=:abc:'},
+            )
+
     async def test_per_request_headers_cannot_mutate_the_request_headers(
         self, serve_requests: Callable[[RequestHandler], None]
     ) -> None:
@@ -2423,6 +2433,7 @@ class TestSafeDownload:
 
         serve_requests(handle_request)
 
+        # `dict()` iterates the mapping once to read it, so `Host` shows up only after the first iteration.
         class ShowsHostLater(Mapping[str, str]):
             def __init__(self) -> None:
                 self.iterations = 0
