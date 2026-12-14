@@ -74,7 +74,7 @@ pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
 @pytest.fixture(autouse=True)
 def release_temporal_test_state(request: pytest.FixtureRequest) -> Iterator[None]:
     """Apply `release_workflow_references` to the harness tests marked `temporal`."""
-    if request.node.get_closest_marker('temporal'):  # pyright: ignore[reportUnknownMemberType]
+    if request.node.get_closest_marker('temporal'):
         yield from release_workflow_references()
     else:
         yield
@@ -110,6 +110,19 @@ def pixeltable_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     """Keep Pixeltable's catalog out of `~/.pixeltable`; it reads the variable once per process."""
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv('PIXELTABLE_HOME', str(tmp_path_factory.mktemp('pixeltable')))
+        yield
+
+
+@pytest.fixture(scope='session', autouse=True)
+def ipython_profile(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Keep every IPython kernel a test launches off the developer's profile, its startup scripts and its history.
+
+    Otherwise every kernel on the machine writes its history to `~/.ipython/profile_default/history.sqlite`. A kernel
+    that hits a SQLite error there moves the file away, and a kernel whose history thread connects after the move
+    writes to a new file with no tables: the thread's error lands in the output of the cell that is running.
+    """
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv('IPYTHONDIR', str(tmp_path_factory.mktemp('ipython')))
         yield
 
 
@@ -231,6 +244,23 @@ def agent_run_names(capfire: CaptureLogfire) -> list[str]:
         for span in capfire.exporter.exported_spans_as_dict()
         if 'agent_name' in span['attributes']
     ]
+
+
+def enclosing_agent_runs(capfire: CaptureLogfire, agent_name: str) -> list[str]:
+    """The `agent_name`s of the agent runs whose spans enclose the `agent_name` run's span, innermost first.
+
+    Walks up all of the span's ancestors, so a run started inside a tool call or model request still counts
+    as inside the agent run around them, and a run emitted as its own root has none.
+    """
+    spans = capfire.exporter.exported_spans_as_dict()
+    by_id = {span['context']['span_id']: span for span in spans}
+    span = next(span for span in spans if span['attributes'].get('agent_name') == agent_name)
+    names: list[str] = []
+    while (parent_ref := span['parent']) is not None:
+        span = by_id[parent_ref['span_id']]
+        if 'agent_name' in span['attributes']:
+            names.append(str(span['attributes']['agent_name']))
+    return names
 
 
 @pytest.fixture(scope='session')

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import importlib
 import os
+import re
 import sys
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import anyio
 import pytest
@@ -45,6 +46,7 @@ from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.modal_sandbox import ModalSandbox, ModalSandboxBackend, ModalSandboxNoToolsWarning
 
+from .._recording_durability import TokenDrawingDurability
 from .._tool_calls import call_tools
 from .conftest import skip_or_fail_live_tier
 from .fake_modal import FakeModal
@@ -762,3 +764,76 @@ def test_from_spec_keeps_the_deprecated_arguments_working() -> None:
     with pytest.warns(HarnessDeprecationWarning):
         capability = ModalSandbox[None].from_spec(workdir='/work')
     assert capability.working_dir == '/work'
+
+
+class _LostLookup:
+    async def aio(self, *args: object, **kwargs: object) -> NoReturn:
+        raise RuntimeError('worker lost')
+
+
+def _durable_agent(durability: TokenDrawingDurability) -> Agent[None, str]:
+    """An agent whose `ensure` runs as a unit that rebuilds the backend, as on a worker in another process."""
+    return Agent(TestModel(), name='modal_retry', capabilities=[ModalSandbox(warn_if_no_tools=False), durability])
+
+
+async def _crash_after_create(fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch, agent: Agent[None, str]) -> None:
+    """Run the agent until its `ensure` dies after Modal created the sandbox, before the ref was recorded."""
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.Sandbox, 'from_name', _LostLookup())
+        patch.setattr(fake_modal, 'create_reply_error', fake_modal.exception('ConnectionError')('reply lost'))
+        with pytest.raises(fake_modal.exception('ConnectionError'), match='reply lost'):
+            await agent.run('go', run_id='run-1')
+
+
+async def test_a_retried_ensure_reuses_the_sandbox_a_crashed_attempt_created(
+    fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The retry replays the token the crashed attempt drew, and its unit names the sandbox from it.
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    agent = _durable_agent(durability := TokenDrawingDurability())
+    await _crash_after_create(fake_modal, monkeypatch, agent)
+    assert len(fake_modal.sandboxes) == 1
+
+    result = await agent.run('go', run_id='run-1')
+    assert result.workspace.ref == WorkspaceRef(provider='modal', id=fake_modal.sandboxes[0].object_id)
+    assert len(fake_modal.sandboxes) == 1
+    assert len(durability.tokens) == 1
+
+
+async def test_a_retry_whose_lookup_also_fails_stays_retryable(
+    fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    agent = _durable_agent(TokenDrawingDurability())
+    await _crash_after_create(fake_modal, monkeypatch, agent)
+
+    # Modal refuses the taken name, and the lookup that would reattach fails too: the error is left for
+    # the durable engine to retry, not turned into `WorkspaceUnavailableError`, which would end the run.
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.Sandbox, 'from_name', _LostLookup())
+        with pytest.raises(fake_modal.exception('AlreadyExistsError')):
+            await agent.run('go', run_id='run-1')
+
+    result = await agent.run('go', run_id='run-1')
+    assert result.workspace.ref == WorkspaceRef(provider='modal', id=fake_modal.sandboxes[0].object_id)
+    assert len(fake_modal.sandboxes) == 1
+
+
+async def test_executions_given_the_same_run_id_get_their_own_sandboxes(fake_modal: FakeModal) -> None:
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    agent = _durable_agent(durability := TokenDrawingDurability())
+    first = await agent.run('go', run_id='chosen')
+    durability.new_execution()
+    second = await agent.run('go', run_id='chosen')
+    assert first.workspace.ref != second.workspace.ref
+    assert len({sandbox.name for sandbox in fake_modal.sandboxes}) == 2
+
+
+async def test_a_run_outside_durable_execution_names_its_sandbox_at_random(fake_modal: FakeModal) -> None:
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    agent = Agent(TestModel(), capabilities=[ModalSandbox(warn_if_no_tools=False)])
+    for _ in range(2):
+        await (await agent.run('go', run_id='chosen')).workspace.working_dir()
+    names = [sandbox.name for sandbox in fake_modal.sandboxes]
+    assert len(set(names)) == 2
+    assert all(re.fullmatch(r'pydantic-ai-[0-9a-f]{32}', name or '') for name in names)
