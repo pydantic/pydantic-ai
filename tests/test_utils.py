@@ -24,6 +24,7 @@ import pytest
 
 import pydantic_ai._utils as utils_module
 from pydantic_ai import Agent, UserError
+from pydantic_ai._json_schema import resolve_json_pointer
 from pydantic_ai._utils import (
     UNSET,
     PeekableAsyncStream,
@@ -1085,6 +1086,24 @@ def test_merge_json_schema_defs_internal_refs_in_renamed_defs():
             },
         ]
     )
+
+
+def test_merge_json_schema_defs_renamed_ref_escapes_percent_from_title():
+    """The new name holds a `%` from the `title`, so the `$ref` written for it escapes it and resolves to the new name."""
+
+    def schema(title: str, item_type: str) -> dict[str, Any]:
+        return {
+            '$defs': {'Item': {'type': 'object', 'properties': {'v': {'type': item_type}}}},
+            'properties': {'item': {'$ref': '#/$defs/Item'}},
+            'type': 'object',
+            'title': title,
+        }
+
+    rewritten_schemas, all_defs = merge_json_schema_defs([schema('First', 'string'), schema('10%Cash', 'integer')])
+
+    assert rewritten_schemas[1]['properties']['item'] == snapshot({'$ref': '#/$defs/10%25Cash_Item_1'})
+    assert resolve_json_pointer({'$defs': all_defs}, '#/$defs/10%25Cash_Item_1') == all_defs['10%Cash_Item_1']
+    assert all_defs['10%Cash_Item_1'] == snapshot({'type': 'object', 'properties': {'v': {'type': 'integer'}}})
 
 
 def test_merge_json_schema_defs_non_renamed_def_refs_renamed_def():

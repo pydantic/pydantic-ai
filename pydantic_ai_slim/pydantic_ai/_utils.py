@@ -1189,8 +1189,9 @@ def _update_mapped_json_schema_refs(s: dict[str, Any] | bool, name_mapping: dict
         ref = s['$ref']
         if ref.startswith('#/$defs/'):  # pragma: no branch
             original_name = ref[8:]  # Remove '#/$defs/'
-            new_name = name_mapping.get(original_name, original_name)
-            s['$ref'] = f'#/$defs/{new_name}'
+            if (new_name := name_mapping.get(original_name)) is not None:
+                # The new name can hold a `%` from a `title`, and resolving the `$ref` percent-decodes it.
+                s['$ref'] = '#/$defs/' + new_name.replace('%', '%25')
 
     for subschema in iter_subschemas(s):
         _update_mapped_json_schema_refs(subschema, name_mapping)
