@@ -61,7 +61,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -267,6 +267,15 @@ def supports_local_workspace() -> bool:
 def local_workspace_provider() -> str:
     """The `WorkspaceRef.provider` of the folder workspace Pax gives runs on this platform."""
     return 'local' if supports_local_workspace() else 'windows'
+
+
+LocalBackend = LocalWorkspaceBackend | WindowsWorkspaceBackend
+"""The folder backends Pax gives runs on this machine."""
+
+
+def local_workspace_backend(directory: str | Path) -> LocalBackend:
+    """The folder backend Pax gives runs on this platform, in `directory`."""
+    return LocalWorkspaceBackend(directory) if supports_local_workspace() else WindowsWorkspaceBackend(directory)
 
 
 @dataclass
