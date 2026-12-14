@@ -4,7 +4,8 @@ Unit tests of `Model.accepts_server_state` and `Provider.shares_server_state_wit
 several endpoints (`OpenAIProvider` with any `base_url`), and a stored response, item, conversation or container ID
 from one can't be looked up at another. The request each adapter renders is tested next to its other request tests,
 in `tests/models/test_openai_responses.py`, `tests/models/test_anthropic.py` and
-`tests/models/anthropic/test_cache_diagnostics.py`. https://github.com/pydantic/pydantic-ai/issues/11508
+`tests/models/anthropic/test_cache_diagnostics.py`. One end-to-end run over a mock transport covers a credential in a
+configured `base_url`. https://github.com/pydantic/pydantic-ai/issues/11508
 """
 
 from __future__ import annotations as _annotations
@@ -117,6 +118,7 @@ def test_configured_digest_shaped_value_is_shown_and_recorded_as_is():
 
 
 async def test_run_with_credential_in_base_url(allow_model_requests: None):
+    """Not a VCR test: no recording has a credential in its URL, so a mock transport stands in for one."""
     credential_url = 'https://user:s3cret@proxy.example/v1/?key=abc'
     redacted_url = 'https://proxy.example/v1/?key=REDACTED-839e15dc'
     requested_urls: list[str] = []
