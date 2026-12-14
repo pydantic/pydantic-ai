@@ -1081,7 +1081,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     def _configure_network(self, ctx: RunContext[AgentDepsT], network: Network) -> Network:
         """Derive the run's [`Network`][pydantic_ai.network.Network] from `network`; called once per run.
 
-        Capabilities are applied first to last, each receiving the `Network` the previous one returned.
+        Capabilities are applied in dispatch order (declaration order unless ordering constraints reorder them), each receiving the `Network` the previous one returned.
 
         Private for now: [`Egress`][pydantic_ai.capabilities.Egress] uses it to route the run's fetches through a proxy.
         """
