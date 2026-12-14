@@ -15,10 +15,8 @@ from pydantic_ai import Agent
 from pydantic_ai._capability_parts import check_operator_text, render_capability_part
 from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
-from pydantic_ai.capabilities.abstract import leaf_capabilities
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CompactionPart,
     DataCapabilityPart,
@@ -519,14 +517,6 @@ class GoalReanchor(Generic[AgentDepsT]):
         return self.fallback
 
 
-_REDACTS_INSTRUCTIONS = '_redacts_instructions'
-"""A class attribute that marks a capability rewriting or redacting instruction text in `before_model_request`.
-
-`RestateChangedInstructions` refuses a run with such a capability listed after it. Private for now: no capability in
-Pydantic AI or the harness redacts instructions today, and a user's own redactor is covered by listing it first.
-"""
-
-
 @dataclass
 class RestateChangedInstructions(AbstractCapability[AgentDepsT]):
     """Repeat the current text of instructions that changed during the conversation, at the end of each request.
@@ -543,26 +533,16 @@ class RestateChangedInstructions(AbstractCapability[AgentDepsT]):
     until they're next opened. An instruction whose text changes on every request, such as one that includes the
     time, is repeated every time too: leave it out with `names`.
 
-    The repeated text is copied from the instructions as the capabilities before this one left them:
-    `before_model_request` hooks run in capability order, so a capability after this one that rewrites or redacts
-    instructions in that hook doesn't reach the copy. List such a capability before this one, or have its
-    `get_ordering` return `CapabilityOrdering(wraps=[RestateChangedInstructions])`.
+    It sits innermost, so a capability that rewrites or redacts instructions in `before_model_request` runs first,
+    whatever the list order, unless it is innermost too and listed after this one.
     """
 
     names: Sequence[str] | None = None
     """The names of the instructions to repeat (as in `@agent.instructions(name=...)`), or `None` for all."""
 
-    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Refuse a run whose instruction-redacting capability would run after this one, and miss the copy."""
-        leaves = leaf_capabilities(ctx.root_capability) if ctx.root_capability is not None else []
-        position = next((index for index, leaf in enumerate(leaves) if leaf is self), len(leaves))
-        for leaf in leaves[position + 1 :]:
-            if getattr(leaf, _REDACTS_INSTRUCTIONS, False):
-                raise UserError(
-                    f'`{type(leaf).__name__}` redacts instructions but is listed after `RestateChangedInstructions`, '
-                    'which would repeat the instructions before they are redacted. List it before '
-                    '`RestateChangedInstructions` in `capabilities`.'
-                )
+    def get_ordering(self) -> CapabilityOrdering:
+        """Sit innermost so a capability that rewrites or redacts instructions runs before the copy is taken."""
+        return CapabilityOrdering(position='innermost')
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext

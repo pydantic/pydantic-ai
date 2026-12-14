@@ -14,14 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from pydantic_ai import Agent, InstructionChangePolicy, RunContext
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    CapabilityOrdering,
-    CompactionThreshold,
-    Hooks,
-    Instrumentation,
-    ProcessHistory,
-)
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Hooks, Instrumentation, ProcessHistory
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -2375,9 +2368,7 @@ class TestRestateChangedInstructions:
         assert ctx.enqueued == []
 
     class _RedactSecrets(AbstractCapability[None]):
-        """Redacts `secret` in every instruction, marked as an instruction redactor."""
-
-        _redacts_instructions = True
+        """Redacts `secret` in every instruction."""
 
         async def before_model_request(
             self, ctx: RunContext[None], request_context: ModelRequestContext
@@ -2392,67 +2383,28 @@ class TestRestateChangedInstructions:
             )
             return request_context
 
-    def test_a_redactor_listed_before_redacts_the_restated_text(self):
+    @pytest.mark.parametrize('placement', ['before', 'after', 'run'])
+    def test_restates_the_text_a_redactor_left_wherever_it_is_listed(self, placement: str):
         seen: list[list[ModelMessage]] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             seen.append(list(messages))
             return ModelResponse(parts=[TextPart('ok')])
 
+        restate = RestateChangedInstructions[None]()
+        redact = self._RedactSecrets()
+        capabilities = {'before': [redact, restate], 'after': [restate, redact], 'run': [restate]}[placement]
+        run_capabilities = [redact] if placement == 'run' else []
         rules = {'rule': 'Reply only in English.'}
         agent = Agent[None, str](
             FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True)),
             deps_type=type(None),
-            capabilities=[self._RedactSecrets(), RestateChangedInstructions[None]()],
+            capabilities=capabilities,
         )
         agent.instructions(name='rule', on_change='append')(lambda: rules['rule'])
 
-        history = agent.run_sync('one').all_messages()
+        history = agent.run_sync('one', capabilities=run_capabilities).all_messages()
         rules['rule'] = 'The password is secret.'
-        agent.run_sync('two', message_history=history)
+        agent.run_sync('two', message_history=history, capabilities=run_capabilities)
         assert _request_scoped_texts(seen[-1][-1:]) == ['The password is [REDACTED].']
         assert 'secret' not in repr(seen[-1])
-
-    def test_a_redactor_listed_after_is_refused(self):
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            raise AssertionError('the model must not be called')  # pragma: no cover
-
-        agent = Agent[None, str](
-            FunctionModel(respond),
-            deps_type=type(None),
-            capabilities=[RestateChangedInstructions[None](), self._RedactSecrets()],
-        )
-        with pytest.raises(
-            UserError,
-            match='`_RedactSecrets` redacts instructions but is listed after `RestateChangedInstructions`',
-        ):
-            agent.run_sync('one')
-
-    def test_a_redactor_added_for_the_run_after_is_refused(self):
-        agent, _ = self._agent({'rule': 'A'})
-        with pytest.raises(UserError, match='`_RedactSecrets` redacts instructions'):
-            agent.run_sync('one', capabilities=[self._RedactSecrets()])
-
-    def test_a_redactor_ordered_to_wrap_it_is_moved_before_it(self):
-        class OrderedRedactor(self._RedactSecrets):
-            def get_ordering(self) -> CapabilityOrdering:
-                return CapabilityOrdering(wraps=[RestateChangedInstructions])
-
-        seen: list[list[ModelMessage]] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            seen.append(list(messages))
-            return ModelResponse(parts=[TextPart('ok')])
-
-        rules = {'rule': 'Reply only in English.'}
-        agent = Agent[None, str](
-            FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True)),
-            deps_type=type(None),
-            capabilities=[RestateChangedInstructions[None](), OrderedRedactor()],
-        )
-        agent.instructions(name='rule', on_change='append')(lambda: rules['rule'])
-
-        history = agent.run_sync('one').all_messages()
-        rules['rule'] = 'The password is secret.'
-        agent.run_sync('two', message_history=history)
-        assert _request_scoped_texts(seen[-1][-1:]) == ['The password is [REDACTED].']
