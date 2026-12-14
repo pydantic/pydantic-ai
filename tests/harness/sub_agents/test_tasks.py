@@ -2313,6 +2313,9 @@ async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path, 
         )
     if not indexed:
         (tmp_path / '.index').unlink()
+    # Left running by a process that has exited.
+    interrupted = tmp_path / f'{gone}.json'
+    interrupted.write_text(json.dumps({**json.loads(interrupted.read_text()), 'status': 'running', 'owner_pid': None}))
     assert await DelegationTasks(directory=tmp_path).delete('gone') == [gone]
     assert [path.name for path in tmp_path.glob('*.json')] == [f'{kept}.json']
     assert list(json.loads((tmp_path / '.index').read_bytes())['tasks']) == [kept]

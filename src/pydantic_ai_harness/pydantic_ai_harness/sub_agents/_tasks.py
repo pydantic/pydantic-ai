@@ -462,6 +462,17 @@ def _ancestry_loops(record: DelegationTask, tasks: Mapping[str, DelegationTask])
     return False
 
 
+async def _running_elsewhere(record: DelegationTask) -> bool:
+    """Whether a saved `running` task's process may still be running and saving it."""
+    return (
+        record.status == 'running'
+        and record.owner_pid is not None
+        and await to_thread.run_sync(
+            partial(process_running, record.owner_pid, since=datetime.fromtimestamp(record.started_at, UTC))
+        )
+    )
+
+
 async def _discover(directory: Path, *, read: Callable[[anyio.Path], Awaitable[DelegationTask]]) -> SavedTasks:
     """`DelegationTasks.discover`, loading each task file with `read`."""
     tasks: dict[str, DelegationTask] = {}
@@ -665,9 +676,7 @@ class DelegationTasks:
             )
         for record in saved.tasks.values():
             if record.status == 'running':
-                if record.owner_pid is not None and await to_thread.run_sync(
-                    partial(process_running, record.owner_pid, since=datetime.fromtimestamp(record.started_at, UTC))
-                ):
+                if await _running_elsewhere(record):
                     # Its process still runs it and saves it, so this owner neither shows nor writes it.
                     continue
                 await self._settle_interrupted(record)
@@ -1220,13 +1229,13 @@ class DelegationTasks:
 
     @staticmethod
     async def _delete_saved(directory: Path, conversation_id: str, task_ids: set[str]) -> set[str]:
-        """Delete the saved files of `task_ids` and of `conversation_id`'s settled saved tasks, returning the latter."""
+        """Delete the saved files of `task_ids` and of `conversation_id`'s saved tasks no live process runs, returning the latter."""
         reader = _IndexedReader(index=await to_thread.run_sync(_read_index, directory))
         saved = await _discover(directory, read=reader)
         found = {
             task_id
             for task_id, record in saved.tasks.items()
-            if record.conversation_id == conversation_id and record.status != 'running'
+            if record.conversation_id == conversation_id and not await _running_elsewhere(record)
         }
         deleted = task_ids | found
         entries = {task_id: entry for task_id, entry in reader.entries.items() if task_id not in deleted}
