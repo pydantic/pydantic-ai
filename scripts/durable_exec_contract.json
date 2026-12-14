@@ -233,13 +233,15 @@
   "pydantic_ai_slim/pydantic_ai/_egress.py": {
     "egress_fingerprint": {
       "engines": [
-        "durable_exec"
+        "durable_exec",
+        "prefect"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
       ]
     }
   },
@@ -1545,7 +1547,8 @@
     },
     "RunContext.network": {
       "engines": [
-        "durable_exec"
+        "durable_exec",
+        "prefect"
       ],
       "kinds": [
         "attribute_read"
@@ -1555,7 +1558,8 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::_restore_network"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::_restore_network",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_project_run_context"
       ]
     },
     "RunContext.partial_output": {
@@ -8222,14 +8226,16 @@
     },
     "Network.proxy": {
       "engines": [
-        "durable_exec"
+        "durable_exec",
+        "prefect"
       ],
       "kinds": [
         "attribute_read"
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::_restore_network"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::_restore_network",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_project_run_context"
       ]
     }
   },
