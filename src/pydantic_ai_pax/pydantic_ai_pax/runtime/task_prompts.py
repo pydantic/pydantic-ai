@@ -9,16 +9,13 @@ is kept out of the conversation, as a `/monty` cell's is. The model the session 
 task that inherits its parent's model gets the one it ran on before.
 """
 
-from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
 
 from pydantic_ai import RunContext, SkipModelRequest
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapModelRequestHandler
+from pydantic_ai.capabilities import AbstractCapability, WrapModelRequestHandler
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.sub_agents import SubAgents
 
 TASK_PROMPT = 'clai2_task_prompt'
@@ -45,13 +42,6 @@ def delegate_tool(ctx: RunContext[object]) -> str | None:
         if is_delegate_tool(ctx, definition):
             return name
     return None
-
-
-def configured_delegate_tool(capabilities: Iterable[AgentCapability[Any]]) -> str:
-    """The delegate tool name of the first `SubAgents` in `capabilities`, else the default."""
-    bound: list[AbstractCapability[Any]] = [cap for cap in capabilities if isinstance(cap, AbstractCapability)]
-    found = capabilities_of_type(bound, SubAgents)
-    return found[0].tool_name if found else SubAgents.tool_name
 
 
 @dataclass(kw_only=True)
