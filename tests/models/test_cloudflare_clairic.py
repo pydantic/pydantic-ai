@@ -296,20 +296,43 @@ async def test_nullable_field_keeps_outer_and_branch_descriptions():
 
 
 async def test_media_total_is_bounded_by_the_encoded_request_body(monkeypatch: pytest.MonkeyPatch):
-    """The body carries files base64-encoded, so files that fit one by one stop at the body limit, encoded."""
+    """The body carries files base64-encoded: the download cap leaves room for the encoded size, which is enforced."""
     monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
     monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_REQUEST_BODY_BYTES', 10)
     captured = mock_model({})
     first, second, third = (ImageUrl(f'https://example.com/{name}.png') for name in 'abc')
-    with patch(DOWNLOAD, new_callable=AsyncMock, return_value={'data': b'1234', 'data_type': 'image/png'}) as download:
-        with pytest.raises(UserError, match='together must not exceed 10 bytes'):
+
+    async def download(item: ImageUrl, *, data_format: str, max_bytes: int) -> dict[str, object]:
+        """Like `download_item`, which refuses a file over its `max_bytes`."""
+        data = b'1234'
+        if len(data) > max_bytes:
+            raise ValueError(f'Download exceeds the maximum size of {max_bytes} bytes.')
+        return {'data': data, 'data_type': 'image/png'}
+
+    with patch(DOWNLOAD, new=AsyncMock(side_effect=download)) as mocked:
+        with pytest.raises(ValueError, match='maximum size of 1 bytes'):
             await captured.model.request(
                 [ModelRequest(parts=[UserPromptPart([first, second, third])])],
                 None,
                 params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
             )
-    # 4 bytes encode to 8 of the 10, which leaves room to download 1 byte more, not the third file.
-    assert [call.kwargs['max_bytes'] for call in download.await_args_list] == [4, 1]
+    # The first file encodes to 8 of the 10 bytes, so the second may be at most 1 raw byte, and the third is never fetched.
+    assert [call.kwargs['max_bytes'] for call in mocked.await_args_list] == [4, 1]
+    assert captured.requests == []
+
+
+async def test_encoded_media_total_over_the_request_body_is_rejected(monkeypatch: pytest.MonkeyPatch):
+    """Files that each fit the cap, but together encode past the body limit, are rejected before the next is encoded."""
+    monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
+    monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_REQUEST_BODY_BYTES', 13)
+    captured = mock_model({})
+    media = [BinaryContent(data=b'1234', media_type='image/png')] * 2
+    with pytest.raises(UserError, match='together must not exceed 13 bytes'):
+        await captured.model.request(
+            [ModelRequest(parts=[UserPromptPart(media)])],
+            None,
+            params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+        )
     assert captured.requests == []
 
 
