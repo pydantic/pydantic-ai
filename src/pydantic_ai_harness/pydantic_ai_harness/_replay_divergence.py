@@ -16,6 +16,8 @@ from typing import Any, cast
 from pydantic_core import to_jsonable_python
 
 from pydantic_ai.durable_exec import DurableOperationId, ToolsetCallToolId
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import ToolsetTool
 
 from ._retry_after import Step
 
@@ -23,6 +25,7 @@ __all__ = ('ReplayDivergenceError', 'checked_replay', 'fingerprinted', 'step_che
 
 _ARGS_KEY = '__pydantic_ai_harness_tool_args__'
 _CHECKPOINT_KEY = 'checkpoint'
+_MISSING = object()
 
 
 class ReplayDivergenceError(RuntimeError):
@@ -30,11 +33,21 @@ class ReplayDivergenceError(RuntimeError):
 
 
 def tool_args_fingerprint(operation_id: DurableOperationId, cache_key: tuple[object, ...]) -> str | None:
-    """A stable hash of a tool call's arguments, the second item of its cache key, or `None` for another operation."""
+    """A stable hash of a tool call's arguments, or `None` for another operation.
+
+    The arguments are the cache key's second item, validated, so they hold each defaulted parameter. One whose value is
+    its schema default (from the key's fourth item, the tool) is left out, so a deploy that adds or changes a
+    parameter's default doesn't make a replay of a call that didn't pass it diverge.
+    """
     if not isinstance(operation_id, ToolsetCallToolId):
         return None
-    tool_args: Any = cache_key[1]
-    data = json.dumps(to_jsonable_python(tool_args, serialize_unknown=True), sort_keys=True, separators=(',', ':'))
+    args: dict[str, Any] = to_jsonable_python(cache_key[1], serialize_unknown=True)
+    tool = cache_key[3]
+    tool_def = tool.tool_def if isinstance(tool, ToolsetTool) else tool
+    schema = tool_def.parameters_json_schema if isinstance(tool_def, ToolDefinition) else {}
+    properties: dict[str, dict[str, Any]] = schema.get('properties', {})
+    args = {key: value for key, value in args.items() if properties.get(key, {}).get('default', _MISSING) != value}
+    data = json.dumps(args, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(data.encode()).hexdigest()
 
 

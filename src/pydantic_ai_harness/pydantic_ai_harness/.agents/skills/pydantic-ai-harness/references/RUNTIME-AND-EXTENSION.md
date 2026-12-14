@@ -473,7 +473,8 @@ Gotchas:
 - Function, MCP, or dynamic toolsets passed with `run(toolsets=...)` inside a task raise `UserError`;
   `ExternalToolset` is fine.
 - A replayed tool call with other arguments than its recorded step (code changed, or a Code Mode snippet
-  took another branch) raises `ReplayDivergenceError` instead of serving the other call's result.
+  took another branch) raises `ReplayDivergenceError` instead of serving the other call's result. Parameters
+  left at their default aren't compared, so adding an optional parameter doesn't fail in-flight tasks.
 - Keep tool side effects idempotent: a crash after a tool runs but before its step is saved re-runs it.
 
 ## PGTaskDurability
@@ -513,7 +514,8 @@ Gotchas:
 - Tool results are stored as JSON, `ModelRetry` and `ToolFailed` included; `DynamicToolset` calls are checkpointed too.
   A checkpoint that no longer decodes raises `CheckpointDecodeError` instead of re-running the tool.
 - A replayed tool call with other arguments than its recorded step (code changed, or a Code Mode snippet
-  took another branch) raises `ReplayDivergenceError` instead of serving the other call's result.
+  took another branch) raises `ReplayDivergenceError` instead of serving the other call's result. Parameters
+  left at their default aren't compared, so adding an optional parameter doesn't fail in-flight tasks.
 - Function, MCP, or dynamic toolsets passed with `run(toolsets=...)` inside a task raise `UserError`;
   `ExternalToolset` is fine.
 - Keep tool side effects idempotent: a crash after a tool runs but before its step is saved re-runs it.

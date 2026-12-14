@@ -160,6 +160,29 @@ def _run_code_model(code: str) -> FunctionModel:
     return FunctionModel(model_fn)
 
 
+def _lookup_agents(name: str, durability: AbstractCapability[object]) -> tuple[Agent, Agent, list[str]]:
+    """Two deploys of an agent calling `lookup(key='a')`, the second giving `lookup` a defaulted parameter."""
+    calls: list[str] = []
+    before, after = FunctionToolset[object](id='tools'), FunctionToolset[object](id='tools')
+
+    @before.tool_plain(name='lookup')
+    def lookup_before(key: str) -> str:
+        calls.append(key)
+        return key.upper()
+
+    @after.tool_plain(name='lookup')
+    def lookup_after(key: str, verbose: bool = False) -> str:  # pragma: no cover
+        calls.append(key)
+        return key.upper()
+
+    model = _tool_calling_model(ToolCallPart('lookup', {'key': 'a'}, 'lookup_a'))
+    return (
+        Agent(model, name=name, toolsets=[before], capabilities=[durability]),
+        Agent(model, name=name, toolsets=[after], capabilities=[durability]),
+        calls,
+    )
+
+
 def _late_toolset(calls: dict[str, int]) -> FunctionToolset[object]:
     toolset = FunctionToolset[object](id='late')
 
@@ -421,6 +444,15 @@ class TestDurability:
             with pytest.raises(ReplayDivergenceError, match='call_tool:lookup'):
                 await agent.run('go', model='v2')
         assert lookups['calls'] == 2
+
+    async def test_replay_after_adding_a_defaulted_parameter_serves_the_checkpoint(self, absurd: AsyncAbsurd) -> None:
+        first, second, calls = _lookup_agents('defaults', AbsurdDurability())
+
+        async with running_task_context(absurd) as ctx:
+            assert (await first.run('go')).output == 'done'
+        async with reenter_running_task(absurd, ctx.task_id):
+            assert (await second.run('go')).output == 'done'
+        assert calls == ['a']
 
     @pytest.mark.parametrize('kind', ['function', 'dynamic'])
     async def test_runtime_toolset_rejected(self, absurd: AsyncAbsurd, kind: str) -> None:

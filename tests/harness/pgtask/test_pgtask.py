@@ -118,6 +118,29 @@ def _run_code_model(code: str) -> FunctionModel:
     return FunctionModel(model_fn)
 
 
+def _lookup_agents(name: str, durability: AbstractCapability[object]) -> tuple[Agent, Agent, list[str]]:
+    """Two deploys of an agent calling `lookup(key='a')`, the second giving `lookup` a defaulted parameter."""
+    calls: list[str] = []
+    before, after = FunctionToolset[object](id='tools'), FunctionToolset[object](id='tools')
+
+    @before.tool_plain(name='lookup')
+    def lookup_before(key: str) -> str:
+        calls.append(key)
+        return key.upper()
+
+    @after.tool_plain(name='lookup')
+    def lookup_after(key: str, verbose: bool = False) -> str:  # pragma: no cover
+        calls.append(key)
+        return key.upper()
+
+    model = _tool_calling_model(ToolCallPart('lookup', {'key': 'a'}, 'lookup_a'))
+    return (
+        Agent(model, name=name, toolsets=[before], capabilities=[durability]),
+        Agent(model, name=name, toolsets=[after], capabilities=[durability]),
+        calls,
+    )
+
+
 def _late_toolset(calls: dict[str, int]) -> FunctionToolset[object]:
     toolset = FunctionToolset[object](id='late')
 
@@ -509,6 +532,19 @@ class TestReplay:
 
         await run_in_task(pgtask_db, body, attempts=2)
         assert lookups['calls'] == 2
+
+    async def test_replay_after_adding_a_defaulted_parameter_serves_the_checkpoint(
+        self, pgtask_db: PGTaskDatabase
+    ) -> None:
+        first, second, calls = _lookup_agents('defaults', PGTaskDurability())
+        outputs: list[str] = []
+
+        async def body(attempt: int) -> None:
+            outputs.append((await (first if attempt == 1 else second).run('go')).output)
+
+        await run_in_task(pgtask_db, body, attempts=2)
+        assert outputs == ['done', 'done']
+        assert calls == ['a']
 
     async def test_string_default_model_gets_unsuffixed_step_name(self, pgtask_db: PGTaskDatabase) -> None:
         agent = Agent('test', name='strdef', capabilities=[PGTaskDurability()])
