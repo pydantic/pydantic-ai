@@ -556,6 +556,7 @@ async def test_task_commands_and_plugin_lifetime(tmp_path: Path) -> None:
 
 
 async def test_resume_names_the_configured_delegate_tool(tmp_path: Path) -> None:
+    """`/tasks resume` names a renamed delegate tool; no model is called, so there is nothing to record."""
     from pydantic_ai.models.test import TestModel
 
     child = Agent(TestModel(), name='worker')
@@ -583,7 +584,17 @@ async def test_resume_names_the_configured_delegate_tool(tmp_path: Path) -> None
     async with shell.tasks.owner.opened():
         assert 'hand_off(resume=' in await shell.tasks_command(['resume', 'aaaa'])
         await shell.tasks.resume(record.id)
+        shell.editor = LivePrompt(
+            history=InMemoryHistory(),
+            console=shell.console,
+            commands=shell.commands,
+            images=shell.images,
+            interrupts=shell.interrupts,
+            toolbar=lambda: [],
+        )
+        assert 'Resume requested' in await shell.tasks_command(['resume', 'aaaa'])
     assert entered and 'using hand_off with' in entered[0]
+    assert 'using hand_off with' in shell.editor.queued_messages[0]
     await shell.forks.close()
 
 

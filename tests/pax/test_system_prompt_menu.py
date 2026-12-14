@@ -220,6 +220,11 @@ def test_the_full_prompt_is_what_the_latest_answered_request_sent(tmp_path: Path
 
 
 def test_the_full_prompt_keeps_only_the_system_prompts_the_latest_request_received(tmp_path: Path) -> None:
+    """Which system prompt parts the latest request was sent, on a hand-built history.
+
+    No single provider run holds pre- and post-compaction, no-op and encrypted compactions, request-scoped and unsent
+    system prompt parts together.
+    """
     context, _ = make_context(tmp_path)
     done = ModelResponse(parts=[TextPart('done')])
     history: list[ModelMessage] = [
