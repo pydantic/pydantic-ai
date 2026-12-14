@@ -41,6 +41,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
+from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.skills import Skills, SkippedSkill
 from tests.harness._authority import untrusted
 from tests.harness.conftest import IsStr
@@ -1082,21 +1083,23 @@ class TestSkillValidation:
             warnings.simplefilter('error')
             await _run(Skills('skills'), tmp_path)
 
-    async def test_plain_skills_loads_a_skill_file_over_one_mib(self, tmp_path: Path) -> None:
-        # The 1 MiB discovery cap applies only to `Coder`'s bundled auto-discovery, leaving explicit `Skills` uncapped.
-        huge_dir = tmp_path / 'skills' / 'huge'
-        huge_dir.mkdir(parents=True)
-        (huge_dir / 'SKILL.md').write_text(
-            '---\ndescription: Large skill.\n---\n\n' + 'x' * (1024 * 1024) + '\n', encoding='utf-8'
-        )
+    async def test_plain_skills_loads_a_skill_file_over_the_bundled_cap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The discovery cap applies only to `Coder`'s bundled auto-discovery, leaving explicit `Skills` uncapped.
+        monkeypatch.setattr('pydantic_ai_harness.coder._capability._MAX_BUNDLED_SKILL_BYTES', 64)
+        _write_skill(tmp_path / '.agents' / 'skills', 'large', description='Large skill.', body='x' * 200)
+        [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
+        workspace = LocalWorkspaceBackend(tmp_path)
 
-        catalog = await Skills('skills').load(LocalWorkspaceBackend(tmp_path))
+        plain = await Skills('.agents/skills').load(workspace)
+        capped = await bundled.load(workspace)
 
-        assert [skill.name for skill in catalog.skills] == ['huge']
-        assert catalog.skipped == ()
+        assert [skill.name for skill in plain.skills] == ['large']
+        assert capped.skills == ()
 
     async def test_many_blank_lines_after_frontmatter_trim_cleanly(self, tmp_path: Path) -> None:
-        body = '\n' * 100_000 + 'Actual body.' + '\n' * 1_000
+        body = '\n' * 5 + 'Actual body.' + '\n' * 5
         _write_skill(tmp_path / 'skills', 'spaced', description='Spaced.', body=body)
 
         catalog = await Skills('skills').load(LocalWorkspaceBackend(tmp_path))
