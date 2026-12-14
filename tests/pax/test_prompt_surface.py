@@ -3,8 +3,10 @@
 import asyncio
 import gc
 import io
+import threading
 import weakref
 from collections.abc import Callable
+from functools import partial
 from typing import SupportsIndex
 
 import pytest
@@ -30,7 +32,7 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import (
     PromptSurface,
     open_in_browser,
 )
-from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
+from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
@@ -1523,3 +1525,47 @@ def test_releasing_the_inline_panel_mid_turn_moves_it_to_full_screen() -> None:
 
 def test_an_empty_transcript_view_has_one_unjoined_row_boundary() -> None:
     assert TranscriptView(TranscriptBuffer()).joins() == (False,)
+
+
+def _never_rendered(*, source: str, width: int) -> str:
+    raise NotImplementedError
+
+
+@pytest.mark.parametrize(
+    'change',
+    [
+        partial(MarkdownBlock.extend, markdown='more'),
+        partial(MarkdownBlock.write, text='more\n'),
+        MarkdownBlock.end,
+        MarkdownBlock.freeze,
+        MarkdownBlock.abort,
+        MarkdownBlock.invalidate,
+        MarkdownBlock.clear,
+    ],
+)
+@pytest.mark.parametrize('reloaded', [False, True])
+def test_markdown_changes_hold_the_lock_that_paints_take(
+    change: Callable[[MarkdownBlock], object], reloaded: bool
+) -> None:
+    """Line input and menus paint from a worker thread while a turn changes its parts on the event loop.
+
+    Not a VCR test: this is an in-process lock invariant, with no provider request to record.
+    """
+    surface = PromptSurface(output=io.StringIO(), size=lambda: (80, 24))
+    block = surface.markdown(render=_never_rendered, width=80, streaming=True)
+    block.write('streamed\n')
+    if reloaded:
+        # A block retained from before the reload has no lock of its own.
+        del block.lock
+        TranscriptBuffer.rebind(surface.transcript)
+    lock = surface._lock  # pyright: ignore[reportPrivateUsage]
+    free: list[bool] = []
+
+    def changed() -> None:
+        thread = threading.Thread(target=lambda: free.append(lock.acquire(blocking=False)))
+        thread.start()
+        thread.join()
+
+    surface.transcript.changed = changed
+    change(block)
+    assert free and not any(free), 'a paint on another thread could run mid-change'

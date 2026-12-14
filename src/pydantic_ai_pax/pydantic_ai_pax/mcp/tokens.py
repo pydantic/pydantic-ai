@@ -16,7 +16,7 @@ from keyring.errors import KeyringError
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import delete_credentials, load_credentials, save_credentials
 from pydantic_ai_pax.mcp.settings import OAUTH_TIMEOUT
 from pydantic_ai_pax.plugins.sign_in import is_signed_in, not_signed_in
 
@@ -56,7 +56,7 @@ def _slot(collection: str | None, key: str) -> str:
 
 def _load(name: str) -> Bundle:
     try:
-        raw = load_codex_credentials(account=account(name))
+        raw = load_credentials(account=account(name))
         return _BUNDLE.validate_json(raw) if raw else {}
     except (UserError, ValidationError, UnicodeDecodeError):
         return {}  # An unreadable bundle means signing in again, not a failed connection.
@@ -66,7 +66,7 @@ def _save(name: str, bundle: Bundle) -> None:
     now = time.time()
     live = {slot: entry for slot, entry in bundle.items() if entry.live(now)}
     if live:
-        save_codex_credentials(value=_BUNDLE.dump_json(live).decode(), account=account(name))
+        save_credentials(value=_BUNDLE.dump_json(live).decode(), account=account(name))
     else:
         delete_credentials(account=account(name))
 
