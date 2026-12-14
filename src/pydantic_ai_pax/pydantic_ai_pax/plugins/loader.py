@@ -560,7 +560,7 @@ class SessionPlugins(Generic[DepsT]):
         return f'{provider.settings_from}:{name}'
 
     async def load_all(
-        self, *, fresh: bool = False, exclude: Collection[str] = (), reason: SessionStartReason = 'startup'
+        self, *, fresh: bool = False, exclude: Collection[str] = (), before: Collection[str] | None = None
     ) -> None:
         """Load enabled plugins, re-importing after a shell reload so host event types match.
 
@@ -568,12 +568,18 @@ class SessionPlugins(Generic[DepsT]):
         A declaration whose own module is not installed, such as a built-in saved by another Pax
         version, is skipped quietly: `/plugins list` still shows the failure. Loading it explicitly
         with `/plugins enable`, `add`, or `reload` still raises.
+
+        `before` names the plugins loaded just before a load again, which start with `reloaded` and the
+        rest with `enabled`; without it, each starts with `startup`.
         """
         if self.enabled:
             await to_thread.run_sync(self._process.ensure_plugins_dir, self._console)
         self._process.join(self)
         failures: list[PluginLoadFailed] = []
         for entry in self._registration_order():
+            reason: SessionStartReason = (
+                'startup' if before is None else 'reloaded' if entry.name in before else 'enabled'
+            )
             await self._start_entry(entry, fresh=fresh, failures=failures, exclude=exclude, reason=reason)
         # A process-scoped plugin loaded for this launch alone, as `--web` loads `web`, joins every session.
         await self._attach_shared(exclude=exclude)
@@ -962,12 +968,13 @@ class SessionPlugins(Generic[DepsT]):
         (so `web` keeps its page, and `observability` what it read at launch, such as the Git email),
         and their capabilities come after the others'.
         """
+        before = set(self._loaded)
         kept = [name for name in self._loaded if self._is_shared(name)]
         for name in reversed(list(self._loaded)):
             if name not in kept:
                 await self.unload(name)
         self._project = canonical_plugin_declarations(project)
-        await self.load_all(reason='reloaded')
+        await self.load_all(before=before)
         for name in [name for name in self._loaded if name in kept]:
             self._loaded[name] = self._loaded.pop(name)
 

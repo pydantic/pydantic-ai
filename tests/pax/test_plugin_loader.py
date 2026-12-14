@@ -564,6 +564,15 @@ async def test_session_start_reason_after_settings_remove_add_and_restart(
         'reloaded',  # the rejected add puts it back
         'reloaded',  # restart, as for another folder
     ]
+    (harness.store.plugins_dir / 'late.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin, SessionStart\n'
+        'class Late(Plugin):\n'
+        '    async def on_session_start(self, event: SessionStart) -> None:\n'
+        "        self.host.console.print('late ' + event.reason)\n"
+    )
+    await loader.restart(project=())
+    assert re.findall(r'why (\w+)', harness.text)[-1] == 'reloaded'
+    assert re.findall(r'late (\w+)', harness.text) == ['enabled'], 'not loaded here before the restart'
 
 
 async def test_plugins_unloaded_during_a_turn_end_after_it(tmp_path: Path) -> None:
