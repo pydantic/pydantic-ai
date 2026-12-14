@@ -2,8 +2,6 @@
 
 from typing import TYPE_CHECKING, cast
 
-from pydantic_ai.models._transport_errors import redact_echoed_header_value
-
 if TYPE_CHECKING:
     from pydantic_ai.exceptions import ModelConnectionError
 
@@ -23,6 +21,8 @@ def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseExcept
     `websockets`) show their message text, so SDK/provider wrapper text (which may embed credential
     material) stays hidden. This is a plain package filter, not core's `_TRANSPORT_PHASES` pairs.
     """
+    from pydantic_ai.models._transport_errors import redact_echoed_header_value
+
     # In-tree providers redact their own message; a third-party model may build it from raw transport text.
     message = redact_echoed_header_value(str(error))
     normalized = ' '.join(message.split())
@@ -49,6 +49,7 @@ def error_message(error: BaseException) -> str:
     error names its model, transport phase and innermost transport cause.
     """
     from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError, ModelRateLimitError
+    from pydantic_ai.models._transport_errors import redact_echoed_header_value
     from pydantic_ai.providers.openai_codex import CredentialsRefreshError
     from pydantic_ai_pax.models.retry_after import retry_after_message
 
