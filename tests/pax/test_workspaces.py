@@ -437,14 +437,3 @@ async def test_a_failed_save_removes_the_new_checkout_and_branch(
         await workspaces.create(kind='local-worktree', repo=str(repository))
     assert list((repository / '.worktrees').iterdir()) == []
     assert git(repository, 'branch', '--list', 'clai-*') == ''
-
-
-async def test_a_clone_goes_with_its_last_checkout(directory: Path, repository: Path, tmp_path: Path) -> None:
-    workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri(), root=str(tmp_path / 'out')))
-    first = await workspaces.create(kind='clones')
-    second = await workspaces.create(kind='clones')
-    [clone] = (directory / 'clones').iterdir()
-    await workspaces.destroy(first.id)
-    assert clone.exists(), 'another checkout still uses it'
-    await workspaces.destroy(second.id)
-    assert not clone.exists()

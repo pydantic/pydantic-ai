@@ -3,12 +3,10 @@
 import asyncio
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -195,15 +193,6 @@ def remove_worktree(*, path: Path, branch: str | None = None) -> None:
         raise ValueError(f'Cannot remove worktree {path}: {exc.stderr.strip()}') from exc
     except OSError as exc:
         raise ValueError(f'Cannot remove worktree {path}: {exc}') from exc
-
-
-def remove_unused_clone(path: Path) -> None:
-    """Delete the clone at `path` once no linked worktree is checked out from it; a failure leaves it in place."""
-    with suppress(OSError, subprocess.CalledProcessError):
-        _git('-C', str(path), 'worktree', 'prune')
-        listing = _git('-C', str(path), 'worktree', 'list', '--porcelain').splitlines()
-        if sum(line.startswith('worktree ') for line in listing) == 1:
-            shutil.rmtree(path)
 
 
 def _check_out(*, path: Path, name: str) -> Worktree:
