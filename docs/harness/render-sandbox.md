@@ -1,9 +1,9 @@
 ---
-title: Render Sandbox
+title: Render Sandboxes
 description: "Run a Pydantic AI agent's commands and file edits in an isolated Render sandbox instead of on your machine."
 ---
 
-# Render Sandbox
+# Render Sandboxes
 
 Run your agent's commands and file edits in an isolated [Render sandbox](https://render.com/docs/sandboxes) instead of on your machine.
 
@@ -13,7 +13,7 @@ Run your agent's commands and file edits in an isolated [Render sandbox](https:/
 
 ```mermaid
 flowchart TB
-    accTitle: Render Sandbox: your agent's commands run in a Render sandbox
+    accTitle: Render Sandboxes: your agent's commands run in a Render sandbox
     accDescr: On your machine, the model calls Coder, Shell or FileSystem tools like run_command. Via ctx.workspace, RenderSandbox hands the run a Render sandbox, created on first use over the Render API with RENDER_API_KEY and RENDER_WORKSPACE_ID. Later runs reattach with the WorkspaceRef in the message history or result.workspace.ref. destroy(ref) terminates the sandbox, and Render terminates it when sandbox_timeout runs out.
     subgraph machine["Your machine"]
         model(["model"])

@@ -284,7 +284,7 @@ navigation:
           - page: "Daytona Sandbox"
             path: "harness/daytona-sandbox.md"
             slug: "harness/daytona-sandbox"
-          - page: "Render Sandbox"
+          - page: "Render Sandboxes"
             path: "harness/render-sandbox.md"
             slug: "harness/render-sandbox"
           - page: "Sprites Sandbox"
