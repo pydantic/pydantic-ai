@@ -64,6 +64,7 @@ from pydantic_ai_pax.plugins import (
     TaskCatalog,
     TaskRenderer,
     Transcript,
+    TranscriptBlock,
     TurnStart,
     bare_screen,
     collect,
@@ -222,6 +223,7 @@ class SessionPlugins(Generic[DepsT]):
         composer: ComposerAnswerer | None = None,
         settings_overrides: Mapping[str, Mapping[str, JsonValue]] | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
+        transcript_blocks: Callable[[], Sequence[TranscriptBlock]] | None = None,
         agent_includes: frozenset[str] = frozenset(),
         agent_yields: frozenset[str] = frozenset(),
     ) -> None:
@@ -236,7 +238,7 @@ class SessionPlugins(Generic[DepsT]):
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
         `conversation`, `status`, `submit_prompt`, `send_input`, `wake`, `can_wake`, `idle`, `interrupt`, `sessions`,
-        `setting`, `tasks`, `workspace`, `default_model`, `default_model_name`, `composer`, `append_to_draft`, and `commands`
+        `setting`, `tasks`, `workspace`, `default_model`, `default_model_name`, `composer`, `append_to_draft`, `transcript_blocks`, and `commands`
         are handed to every host; see `PluginHost` for the defaults. `running`
         says whether a turn runs, `inputs` the prompt holding the input that waits for it, `queued` how much waits
         when there is no prompt, `forks` lists its background `/fork` runs, and `live_id` names the session in `host.live`, by default a new ID.
@@ -274,6 +276,7 @@ class SessionPlugins(Generic[DepsT]):
             name: dict(values) for name, values in (settings_overrides or {}).items()
         }
         self._append_to_draft = append_to_draft
+        self._transcript_blocks = transcript_blocks
         self._project = canonical_plugin_declarations(project)
         self._entries: dict[str, PluginEntry[DepsT]] = {}
         self._loaded: dict[str, LoadedPlugin[DepsT]] = {}
@@ -288,8 +291,10 @@ class SessionPlugins(Generic[DepsT]):
         # The plugin `reload_here` loads and the file it was approved as: a process-scoped plugin is refused before it
         # joins other sessions, and so is a different file found under the name.
         self._session_only: tuple[str, Path | None] | None = None
-        # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
-        self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
+        # Plugins unloaded while a turn or a handler holds them back, with their `session_end` reasons.
+        self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] = []
+        self._holds = 0
+        self._turning = False
         self.enabled = enabled
         self._agent_includes = agent_includes
         self._agent_yields = agent_yields
@@ -323,6 +328,7 @@ class SessionPlugins(Generic[DepsT]):
             model_settings=model_settings,
             composer=composer,
             append_to_draft=append_to_draft,
+            transcript_blocks=transcript_blocks,
         )
         self.live_session = LiveRuntime(
             live_id=live_id or uuid4().hex,
@@ -742,6 +748,7 @@ class SessionPlugins(Generic[DepsT]):
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
             composer=ask_here if process else self._composer,
             append_to_draft=(lambda text: here().append_to_draft(text)) if process else self._append_to_draft,
+            transcript_blocks=(lambda: here().transcript_blocks()) if process else self._transcript_blocks,
         )
         return host
 
@@ -875,8 +882,8 @@ class SessionPlugins(Generic[DepsT]):
             await self.end(name, loaded, reason=reason)
 
     def retire(self, name: str, loaded: LoadedPlugin[DepsT], *, reason: SessionEndReason) -> bool:
-        """Hold back the end of an unloaded plugin until the running turn is over; `False` between turns."""
-        if self._retired is None:
+        """Hold back the end of an unloaded plugin until the running turn and handlers are over; `False` otherwise."""
+        if not self.held:
             return False
         self._retired.append((name, loaded, reason))
         return True
@@ -894,24 +901,41 @@ class SessionPlugins(Generic[DepsT]):
     @property
     def in_turn(self) -> bool:
         """Whether a turn is running, so plugin changes reach the agent only on the next prompt."""
-        return self._retired is not None
+        return self._turning
+
+    @property
+    def held(self) -> bool:
+        """Whether a turn or a selection handler is running, so an unloaded plugin's end waits."""
+        return bool(self._holds)
 
     @asynccontextmanager
-    async def turn(self) -> AsyncGenerator[None]:
-        """Hold back `session_end` for plugins unloaded while a turn runs, then end them in order.
+    async def hold(self) -> AsyncGenerator[None]:
+        """Hold back `session_end` for plugins unloaded meanwhile, then end them in order.
 
-        Capabilities are bound once per agent run, so a plugin unloaded mid-turn may still have
-        tools, hooks, or transports in use. Its teardown runs once the run is over, even if it was
+        A running agent run still uses the capabilities it bound, and a running handler still uses its
+        plugin, so a plugin unloaded meanwhile ends once the last holder is done, even if it was
         cancelled. Everything else the plugin declared is gone at once.
         """
-        self._retired = []
+        self._holds += 1
         try:
             yield
         finally:
-            retired, self._retired = self._retired, None
-            with CancelScope(shield=True):
-                for name, loaded, reason in retired:
-                    await self.end(name, loaded, reason=reason)
+            self._holds -= 1
+            if not self._holds:
+                retired, self._retired = self._retired, []
+                with CancelScope(shield=True):
+                    for name, loaded, reason in retired:
+                        await self.end(name, loaded, reason=reason)
+
+    @asynccontextmanager
+    async def turn(self) -> AsyncGenerator[None]:
+        """Hold back `session_end` for plugins unloaded while a turn runs; see `hold`."""
+        self._turning = True
+        try:
+            async with self.hold():
+                yield
+        finally:
+            self._turning = False
 
     def _drop(self, entry: PluginEntry[DepsT]) -> None:
         if entry.loaded is not None:

@@ -211,7 +211,7 @@ _CAPABILITY_PAGE_META = {
     'conversation-search.md': ('conversation_search', 'Conversation Search'),
     'work-log.md': ('work_log', 'Work Log'),
     'announce-current-time.md': ('announce_current_time', 'Announce Current Time'),
-    'subagents.md': ('sub_agents', 'Subagents'),
+    'subagents.md': ('sub_agents', 'Sub-agents'),
     'peers.md': ('peers', 'Peers'),
     'timers.md': ('timers', 'Timers'),
     'dynamic-workflow.md': ('dynamic_workflow', 'Dynamic Workflow'),

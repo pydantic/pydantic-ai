@@ -272,7 +272,7 @@ descendants; denied and read-only patterns ignore case), `read_only=False` (`Tru
 - Veto writes with `@agent.on_event(FileChangeRequestedEvent)` (not `FileChangeRequestEvent`) +
   `event.cancel(reason)` (from `pydantic_ai_harness.file_system`); the event carries a unified `diff`.
 - Recognize the file tools by kind, never by name: each declares `tool_kind` `file_system.<tool>`
-  (`READ_FILE_KIND`, `WRITE_FILE_KIND`, ... from `pydantic_ai_harness.file_system`), and its calls
+  (`READ_FILE_KIND`, `WRITE_FILE_KIND`, ... from `pydantic_ai_harness.file_system`; the ACP editor's `write_file` carries `WRITE_FILE_KIND` too), and its calls
   become typed parts (`isinstance(part, ReadFileCallPart)`; `part.typed_args` is `None` until the
   arguments validate). Only `read_file` has a typed return part (`ReadFileReturnPart`, successful
   returns only).
@@ -381,7 +381,7 @@ agent = Agent('test', capabilities=[LocalWorkspace('.'), AnnounceWorkingDirector
 | Lifetime | `sandbox_timeout=86_400` (10 to 86,400), optional `idle_timeout`; then terminated | `sandbox_timeout=3_600` (Pro: up to 86,400), optional `idle_timeout`; then **paused**, resumed on attach | `sandbox_timeout=86_400` (1 to 86,400); then terminated | Unlimited: sleeps when idle, persists until deleted | Unlimited: stopped after `idle_timeout` idle seconds (default 15 minutes), started again on attach; archived after 7 days stopped, never deleted | Unlimited: suspended, then hibernated, when idle (organization defaults; `idle_timeout` seconds), woken by the next command; a stopped machine is started on attach; no delete timer unless the organization sets one | `session_timeout=900` (up to 28,800) from the start, not idle time; then ended with its files, never resumed |
 | Default cwd / user | `/root`, `root` | `/home/user`, `user` | home directory, `root` | `/home/sprite`, `sprite` | `/home/daytona`, `daytona` | `/home/boxd`, `boxd` | `/opt/amazon/genesis1p-tools/var`, `genesis1ptools` |
 | `rg` preinstalled | Yes | No | Not documented | No | Yes | Yes | Yes (no git; S3 but no internet on `aws.codeinterpreter.v1`) |
-| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `allow_internet_access`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `idle_timeout`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `idle_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name` |
+| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `allow_internet_access`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `idle_timeout`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `idle_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name`, `session` |
 
 `idle_timeout=None` means no idle limit on Modal and E2B (both reject `0`), but the provider default on Daytona
 (15 minutes) and boxd (the organization's), where `0` turns the limit off.

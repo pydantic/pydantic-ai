@@ -6959,6 +6959,42 @@ async def test_google_failed_tool_return_uses_error_response(google_provider: Go
     )
 
 
+async def test_google_splits_contents_at_every_function_response_boundary(google_provider: GoogleProvider):
+    """Each run of function responses gets its own `Content`, and other parts sit in their own `Content` on either side.
+
+    Unit test (not VCR): the change is how the outbound request body groups parts into `Content`s, and cassette
+    matching ignores the request body, so only the mapped contents show the grouping.
+    """
+    m = GoogleModel('gemini-2.5-flash', provider=google_provider)
+
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart(content='before'),
+                ToolReturnPart(tool_name='a', content='ok', tool_call_id='c1'),
+                ToolReturnPart(tool_name='b', content='fine', tool_call_id='c2'),
+                UserPromptPart(content='after'),
+            ]
+        ),
+    ]
+
+    _, contents = await m._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+
+    assert contents == snapshot(
+        [
+            {'role': 'user', 'parts': [{'text': 'before'}]},
+            {
+                'role': 'user',
+                'parts': [
+                    {'function_response': {'name': 'a', 'response': {'return_value': 'ok'}, 'id': 'c1'}},
+                    {'function_response': {'name': 'b', 'response': {'return_value': 'fine'}, 'id': 'c2'}},
+                ],
+            },
+            {'role': 'user', 'parts': [{'text': 'after'}]},
+        ]
+    )
+
+
 async def test_google_failed_tool_return_keeps_files_out_of_error_payload(google_provider: GoogleProvider):
     """A failed return carrying file content sends the file parts but never folds their references into `error`.
 
