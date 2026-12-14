@@ -2,8 +2,8 @@
 
 Stored in `sessions.db`'s `pending_deferred` table beside `conversations`, so older Pax builds ignore it.
 When a run pauses at `DeferredToolRequestsEvent` and exits or crashes before `DeferredToolResultsEvent`,
-the saved `DeferredToolRequests` and pause-time message history survive restart; a user cancel instead settles
-the row (`state='cancelled'`) so restart falls back to interrupted history and never re-asks it. On interactive resume,
+the saved `DeferredToolRequests` and pause-time message history survive restart; a user interrupt (Esc, Ctrl+C)
+instead settles the row (`state='cancelled'`) so restart falls back to interrupted history and never re-asks it. On interactive resume,
 Pax continues inside a real `agent.run(None, message_history=...)` so core's `CallToolsNode` re-asks
 through the session's normal `Permissions` and `AskUser` capabilities. When a new prompt is given on top
 of a pending pause (such as headless `--resume`), unanswered calls fail closed via `deferred_tool_results`.
@@ -31,6 +31,8 @@ from pydantic_ai_pax.runtime.auxiliary_usage import SessionsDb, is_lock_error
 from pydantic_ai_pax.runtime.permissions import UNANSWERED
 
 _REQUESTS_ADAPTER = TypeAdapter(DeferredToolRequests)
+PAUSED_OUTCOMES = ('running', 'cancelled')
+"""Saved outcomes of a turn that stopped at its pause: a crash leaves it `running`, closing the session `cancelled`."""
 _UNANSWERED_CALL = 'No one could be asked to answer this call here.'
 
 

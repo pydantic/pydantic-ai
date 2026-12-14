@@ -2206,6 +2206,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         started = time.monotonic()
         completed = await self.interrupts.run(run_turn())
         if not completed:
+            # An interrupt is the final answer to a waiting approval or question; closing the session is not.
+            await self.session.settle_pending_checkpoint()
             for record in self.tasks.records():
                 if (
                     (record.id, record.generation) not in previous_tasks

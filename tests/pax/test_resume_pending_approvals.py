@@ -569,6 +569,57 @@ async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     assert f'Tool said: ran {COMMAND}' in output.getvalue()
 
 
+async def test_closing_mid_wait_keeps_pause_reaskable(tmp_path: Path) -> None:
+    """Closing the session while an approval waits, unlike interrupting it, leaves the pause for the next resume."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    waiting = anyio.Event()
+
+    async def park(held: PermissionRequest) -> PermissionDecision:
+        waiting.set()
+        await anyio.sleep_forever()
+        return PermissionDecision(approved=False)  # pragma: no cover
+
+    shell, _ = _shell(workspace, tmp_path / 'live', _removing_agent(ran), plugins=(approval_handler(park),))
+    conversation_id = shell.session.summary.id
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(shell.run)
+        shell.send_input('clean up')
+        await waiting.wait()
+        tg.cancel_scope.cancel()
+    await shell.close('exit')
+    store = shell.session.pending_deferred_store
+    assert store is not None
+    row = await store.get(conversation_id)
+    assert row is not None and not row.cancelled
+
+    # The closed turn saves `cancelled`; a pause under that outcome is re-asked like a crashed `running` one.
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'before', tmp_path / 'after', _removing_agent(ran)
+    )
+    with closing(sqlite3.connect(tmp_path / 'after' / 'sessions.db')) as conn:
+        saved = conn.execute('SELECT metadata FROM conversations WHERE id = ?', (conversation_id,)).fetchone()
+        assert saved is not None
+        meta = json.loads(saved[0])
+        meta['outcome'] = 'cancelled'
+        conn.execute('UPDATE conversations SET metadata = ? WHERE id = ?', (json.dumps(meta), conversation_id))
+        conn.commit()
+    asked: list[PermissionRequest] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held)
+        return PermissionDecision(approved=True)
+
+    resumed, _ = _shell(workspace, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(approve),))
+    resumed.send_input(f'/resume {conversation_id}')
+    resumed.send_input('/exit')
+    assert await resumed.run() == 'exit'
+    await resumed.close('exit')
+    assert [req.subject for req in asked] == [COMMAND]
+    assert ran == [COMMAND]
+
+
 async def test_stale_run_pending_row_is_not_restored_or_previewed_as_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1787,42 +1838,63 @@ async def test_pending_row_on_non_running_summary_is_not_restored_but_flags_clea
 async def test_clear_retries_settle_on_still_pending_row_after_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A settle that lost to a lock is retried by the next clear once the row is still `pending`.
-
-    The cancel-time settle degrades on a lock (row stays `pending`, flag held); the next turn-path
-    clear must settle it and then delete the now-cancelled row, instead of leaving a re-askable pause.
-    """
+    """A settle that lost to a lock is retried by each later turn, so an interrupted re-ask is never asked again."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     ran: list[str] = []
     conversation_id = await _crash_while_waiting_approval(
         workspace, tmp_path / 'retry_before', tmp_path / 'retry_after', _removing_agent(ran)
     )
-    probe, _ = _shell(workspace, tmp_path / 'retry_after', _removing_agent(ran))
-    store = probe.session.pending_deferred_store
+    waiting = anyio.Event()
+
+    async def park_once(held: PermissionRequest) -> PermissionDecision:
+        if not waiting.is_set():
+            waiting.set()
+            await anyio.sleep_forever()
+        return PermissionDecision(approved=False)
+
+    resumed, _ = _shell(
+        workspace, tmp_path / 'retry_after', _removing_agent(ran), plugins=(approval_handler(park_once),)
+    )
+    store = resumed.session.pending_deferred_store
     assert store is not None
-    pending = await store.get(conversation_id)
-    assert pending is not None and not pending.cancelled
-    # Resume flags the live row for the next clear without restoring it as in-memory pending here:
-    # drive the flag through the public restore, then simulate the lost settle by leaving the row
-    # `pending` with the flag held (the state a locked cancel-settle leaves behind).
-    await probe.sessions.resume(conversation_id)
-    assert probe.session.pending_deferred is not None
-    probe.session._pending_deferred = None
-    settled: list[str] = []
     real_settle = store.settle
+    settled: list[bool] = []
+    locked = True
+    attempted = anyio.Event()
 
-    async def recording_settle(target: str) -> bool:
-        settled.append(target)
-        return await real_settle(target)
+    async def flaky_settle(target: str) -> bool:
+        settled.append(not locked and await real_settle(target))
+        attempted.set()
+        return settled[-1]
 
-    monkeypatch.setattr(store, 'settle', recording_settle)
-    await probe.session._clear_pending_deferred()
-    assert settled == [conversation_id]
-    row = await store.get(conversation_id)
-    assert row is None
-    assert probe.session._pending_checkpoint is False
-    await probe.close('exit')
+    async def next_attempt() -> None:
+        nonlocal attempted
+        await attempted.wait()
+        attempted = anyio.Event()
+
+    monkeypatch.setattr(store, 'settle', flaky_settle)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(resumed.run)
+            resumed.send_input(f'/resume {conversation_id}')
+            await waiting.wait()
+            resumed.interrupts.cancel(exit_on_repeat=False)
+            await next_attempt()
+            row = await store.get(conversation_id)
+            assert row is not None and not row.cancelled
+            # Still locked at the next turn's clear: the row stays for the turn after.
+            resumed.send_input('go on')
+            await next_attempt()
+            assert await store.get(conversation_id) is not None
+            locked = False
+            resumed.send_input('and again')
+            await next_attempt()
+            resumed.send_input('/exit')
+    await resumed.close('exit')
+    assert settled == [False, False, True]
+    assert await store.get(conversation_id) is None
+    assert ran == []
 
 
 async def test_inline_settle_without_saved_checkpoint_leaves_row_alone(tmp_path: Path) -> None:
@@ -1848,13 +1920,13 @@ async def test_inline_settle_without_saved_checkpoint_leaves_row_alone(tmp_path:
         ),
         messages=[ModelRequest(parts=[UserPromptPart('held elsewhere')])],
     )
-    assert shell.session._pending_checkpoint is False
-    await shell.session._settle_saved_checkpoint(
+    assert shell.session._pending_checkpoint is False  # pyright: ignore[reportPrivateUsage]
+    await shell.session._settle_saved_checkpoint(  # pyright: ignore[reportPrivateUsage]
         DeferredToolResultsEvent(results=DeferredToolResults(approvals={'foreign-1': ToolApproved()}))
     )
     row = await store.get(conversation_id)
     assert row is not None and row.run_id == 'foreign-run'
-    assert shell.session._pending_checkpoint is False
+    assert shell.session._pending_checkpoint is False  # pyright: ignore[reportPrivateUsage]
     await shell.close('exit')
 
 
@@ -1881,20 +1953,20 @@ async def test_disjoint_inline_results_leave_checkpoint_alone(tmp_path: Path) ->
         ),
         messages=[ModelRequest(parts=[UserPromptPart('held elsewhere')])],
     )
-    shell.session._pending_checkpoint = True
-    shell.session._checkpoint_ids = frozenset({'saved-1'})
+    shell.session._pending_checkpoint = True  # pyright: ignore[reportPrivateUsage]
+    shell.session._checkpoint_ids = frozenset({'saved-1'})  # pyright: ignore[reportPrivateUsage]
     # A results event for a different call must not delete the saved checkpoint.
-    await shell.session._settle_saved_checkpoint(
+    await shell.session._settle_saved_checkpoint(  # pyright: ignore[reportPrivateUsage]
         DeferredToolResultsEvent(results=DeferredToolResults(approvals={'other-1': ToolApproved()}))
     )
     row = await store.get(conversation_id)
     assert row is not None and row.run_id == 'saved-run'
-    assert shell.session._pending_checkpoint is True
-    assert shell.session._checkpoint_ids == frozenset({'saved-1'})
+    assert shell.session._pending_checkpoint is True  # pyright: ignore[reportPrivateUsage]
+    assert shell.session._checkpoint_ids == frozenset({'saved-1'})  # pyright: ignore[reportPrivateUsage]
     # ...while a matching settle deletes it (the overlap branch the passing tests already cover).
-    await shell.session._settle_saved_checkpoint(
+    await shell.session._settle_saved_checkpoint(  # pyright: ignore[reportPrivateUsage]
         DeferredToolResultsEvent(results=DeferredToolResults(approvals={'saved-1': ToolApproved()}))
     )
     assert await store.get(conversation_id) is None
-    assert shell.session._pending_checkpoint is False
+    assert shell.session._pending_checkpoint is False  # pyright: ignore[reportPrivateUsage]
     await shell.close('exit')

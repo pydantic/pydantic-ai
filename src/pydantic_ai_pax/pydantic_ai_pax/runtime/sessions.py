@@ -43,6 +43,7 @@ from pydantic_ai_pax.runtime.imported_sessions import (
     source_of,
 )
 from pydantic_ai_pax.runtime.launch import launch_session_id
+from pydantic_ai_pax.runtime.pending_deferred import PAUSED_OUTCOMES
 from pydantic_ai_pax.runtime.session import Session, fork_summary, interrupted_history
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionNamer, generate_name
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
@@ -563,7 +564,7 @@ class Sessions(Generic[DepsT, OutputT]):
             saved = SavedConversation(summary=imported.summary, messages=await run_sync(imported.messages))
         meta = saved.summary
         effects = ''
-        if meta.run_id and meta.outcome == 'running' and self.session.pending_deferred_store is not None:
+        if meta.run_id and meta.outcome in PAUSED_OUTCOMES and self.session.pending_deferred_store is not None:
             pending = await self.session.pending_deferred_store.get(conversation_id)
             if pending is not None and pending.run_id == meta.run_id and not pending.cancelled:
                 saved.messages = pending.messages

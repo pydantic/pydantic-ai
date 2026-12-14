@@ -99,6 +99,7 @@ from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.pending_deferred import (
+    PAUSED_OUTCOMES,
     PendingDeferred,
     PendingDeferredStore,
     pending_notice,
@@ -1420,7 +1421,7 @@ class Session(Generic[DepsT, OutputT]):
         """
         self._pending_deferred = None
         self._mark_interrupted()
-        await self._settle_pending_checkpoint()
+        await self.settle_pending_checkpoint()
 
     @property
     def messages(self) -> list[ModelMessage]:
@@ -1928,17 +1929,10 @@ class Session(Generic[DepsT, OutputT]):
         pending = await self.pending_deferred_store.get(summary.id)
         if pending is None or pending.run_id != summary.run_id:
             return None
-        if pending.cancelled:
-            # A settled (cancelled) row is never restored, but flag it so the next turn-path clear
-            # deletes it instead of leaving it in the table forever (its outcome is already interrupted).
-            self._pending_checkpoint = True
-            return None
-        if summary.outcome != 'running':
-            # Same cleanup flag as the cancelled branch: a live row on a settled summary is never
-            # re-asked, so the next clear deletes it instead of leaving it in the table forever.
-            self._pending_checkpoint = True
-            return None
         self._pending_checkpoint = True
+        if pending.cancelled or summary.outcome not in PAUSED_OUTCOMES:
+            # A settled row, or a live one on a finished turn, is never re-asked: the flag has the next clear delete it.
+            return None
         return pending
 
     def check_workspace(self, workspace: str) -> None:
@@ -2620,10 +2614,6 @@ class Session(Generic[DepsT, OutputT]):
                     self._mark_interrupted()
                     try:
                         with move_on_after(5, shield=True):
-                            # Settle inside the same shield: an unshielded settle could raise a
-                            # non-lock error (replacing the cancellation) or be cut by a second
-                            # cancel, skipping the cancelled-turn save below.
-                            await self._settle_pending_checkpoint()
                             await self._save_turn(outcome='cancelled')
                     except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
                         cancelled.add_note(f'Could not save cancelled turn: {exc}')
@@ -2740,9 +2730,10 @@ class Session(Generic[DepsT, OutputT]):
                 # Settled after a lock lost the first attempt; delete the now-cancelled row.
                 await self._delete_pending_checkpoint()
 
-    async def _settle_pending_checkpoint(self) -> None:
-        """Settle the saved pause after a user cancel, so restart never re-asks it; a no-op without a checkpoint.
+    async def settle_pending_checkpoint(self) -> None:
+        """Settle the saved pause after the user interrupted it, so restart never re-asks it; a no-op without one.
 
+        Not for a session closing mid-wait (exit, EOF, the web UI closing it): that pause stays re-askable.
         Settle only (row survives as `cancelled`): restarting then flags it for deletion on the next
         turn-path clear instead of restoring it. Deleting here would erase that settle.
         """
