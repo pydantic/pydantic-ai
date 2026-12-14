@@ -94,10 +94,13 @@ def mark_compacted_size(request: ModelRequest, prefix: int, responses: int) -> N
 def unmark_compacted_size(request: ModelRequest) -> None:
     """Remove the compacted size `mark_compacted_size` recorded on `request`, for a compaction that was discarded."""
     metadata = dict(request.metadata or {})
-    namespace = {**metadata.pop(_PYDANTIC_AI_METADATA_KEY)}
-    del namespace[_COMPACTED_SIZE_KEY]
-    if namespace:
-        metadata[_PYDANTIC_AI_METADATA_KEY] = namespace
+    namespace = metadata.pop(_PYDANTIC_AI_METADATA_KEY, None)
+    # A hook may have replaced the metadata since the record was written: then there's nothing to remove.
+    if not _utils.is_str_dict(namespace) or _COMPACTED_SIZE_KEY not in namespace:
+        return
+    rest = {key: value for key, value in namespace.items() if key != _COMPACTED_SIZE_KEY}
+    if rest:
+        metadata[_PYDANTIC_AI_METADATA_KEY] = rest
     request.metadata = metadata or None
 
 

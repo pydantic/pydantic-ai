@@ -166,4 +166,12 @@ def test_a_discarded_compaction_leaves_the_request_metadata_as_it_was():
     tagged = ModelRequest(parts=[UserPromptPart('hi')], metadata={'mine': 1, '__pydantic_ai__': {'other': 2}})
     mark_compacted_size(tagged, 1, 2)
     unmark_compacted_size(tagged)
-    assert (plain.metadata, tagged.metadata) == (None, {'mine': 1, '__pydantic_ai__': {'other': 2}})
+    replaced = ModelRequest(parts=[UserPromptPart('hi')])
+    mark_compacted_size(replaced, 0, 1)
+    replaced.metadata = {'__pydantic_ai__': {'other': 3}}  # As a hook could, before the attempt is discarded.
+    unmark_compacted_size(replaced)
+    assert (plain.metadata, tagged.metadata, replaced.metadata) == (
+        None,
+        {'mine': 1, '__pydantic_ai__': {'other': 2}},
+        {'__pydantic_ai__': {'other': 3}},
+    )
