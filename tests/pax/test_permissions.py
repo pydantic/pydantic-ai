@@ -724,7 +724,10 @@ async def test_a_sessions_reviews_are_recorded_as_auxiliary_usage(tmp_path: Path
 async def test_a_steer_during_the_review_sends_the_command_to_the_user(
     conversation: str, start: str | None, cleared: bool
 ) -> None:
-    """A steer in the session's conversation makes a pending verdict stale; a fork's, judged on harm alone, holds."""
+    """A steer in the session's conversation makes a pending verdict stale; a fork's, judged on harm alone, holds.
+
+    Not a VCR test: a verdict going stale mid-review is session control flow, not a provider exchange.
+    """
     typed: list[str | list[str] | None] = [start]
 
     def clear_while_the_user_steers(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -747,7 +750,10 @@ async def test_a_steer_during_the_review_sends_the_command_to_the_user(
 
 
 async def test_parallel_commands_are_reviewed_one_at_a_time() -> None:
-    """Each review claims its request but not its tokens, so reviews don't overlap against the same budget."""
+    """Each review claims its request but not its tokens, so reviews don't overlap against the same budget.
+
+    Not a VCR test: it orders two concurrent reviews, which a recorded exchange can't.
+    """
     running: list[int] = [0, 0]
 
     async def clear(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -775,6 +781,7 @@ async def test_parallel_commands_are_reviewed_one_at_a_time() -> None:
 
 
 async def test_plan_mode_turned_on_during_the_review_sends_the_command_to_the_user() -> None:
+    """Not a VCR test: plan mode turning on mid-review is session control flow, not a provider exchange."""
     planning = [False]
 
     def clear_while_plan_mode_turns_on(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -885,6 +892,7 @@ class _RealtimeLikeModel(AbstractModel):
 
 
 async def test_without_a_request_response_model_auto_stays_rule_based_and_without_a_model_call_it_asks() -> None:
+    """Not a VCR test: these paths decide before any request, or on a scripted verdict about the prompt."""
     call = ToolCallPart('run_command', {'command': 'ls'}, tool_call_id='x')
     assert await review_call(RunContext[None](deps=None, model=_RealtimeLikeModel(), usage=RunUsage()), call)
 

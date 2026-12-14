@@ -2689,6 +2689,35 @@ class TestPermissionsReview:
         runs = outcome == 'run' or (outcome == 'review' and clears)
         assert output == 'ran' if runs else isinstance(output, DeferredToolRequests)
 
+    async def test_a_cleared_call_is_not_an_approval(self) -> None:
+        """A clearance runs the call without setting `tool_call_approved`, so a tool that asks on its own still asks."""
+
+        reviewed: list[str] = []
+
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            reviewed.append(part.tool_name)
+            return True
+
+        def run_command(ctx: RunContext[None], command: str) -> str:
+            if not ctx.tool_call_approved:
+                raise ApprovalRequired
+            raise NotImplementedError
+
+        shell = Tool(run_command, metadata=_SHELL_TOOL.metadata)
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_command', {'command': 'ls'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[shell],
+            capabilities=[Permissions('auto', review=review)],
+        )
+
+        output = (await agent.run('go')).output
+
+        assert reviewed == ['run_command']
+        assert isinstance(output, DeferredToolRequests)
+        assert [part.tool_name for part in output.approvals] == ['run_command']
+
     async def test_a_call_whose_arguments_validation_changed_goes_to_the_person_unreviewed(self) -> None:
         async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
             raise NotImplementedError
