@@ -429,7 +429,8 @@ async def test_cancelling_the_worker_closes_the_built_in_editor(monkeypatch: pyt
         release = threading.Timer(READINESS_WAIT_TIMEOUT, pipe.send_text, ['\x1b'])
         release.start()
         try:
-            assert await _seconds_to_cancel(partial(edit_text, 'text', title='Edit')) < READINESS_WAIT_TIMEOUT
+            await _seconds_to_cancel(partial(edit_text, 'text', title='Edit'))
+            assert not release.finished.is_set(), 'the fallback Esc, not cancellation, closed the editor'
         finally:
             release.cancel()
 
