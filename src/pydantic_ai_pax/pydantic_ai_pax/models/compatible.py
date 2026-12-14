@@ -31,7 +31,7 @@ from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.providers.vllm import VLLMProvider
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.api_keys import KeyReference, prompt_api_key, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import COMPATIBLE, DEPRECATED_CONNECTIONS
 from pydantic_ai_pax.models.profiles import parse_model
@@ -178,7 +178,7 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
         setup = f'/login {ref.account}'
     else:
         setup = f'/model add > {provider}' + (f', then use {provider}:{ref.name}' if provider != ref.provider else '')
-    raw = load_codex_credentials(account=ref.account)
+    raw = load_credentials(account=ref.account)
     if raw is None:
         raise UserError(f'Connect first through {setup}.')
     try:
@@ -226,7 +226,7 @@ def choose(names: list[str], provider: str) -> str | None:  # pragma: no cover -
 def _saved(provider: str) -> str | None:
     """The saved connection, else for `openai-compatible` the one a deprecated `vllm` connection saved."""
     legacy = [old for old, new in DEPRECATED_CONNECTIONS.items() if new == provider]
-    return next(filter(None, (load_codex_credentials(account=name) for name in (provider, *legacy))), None)
+    return next(filter(None, (load_credentials(account=name) for name in (provider, *legacy))), None)
 
 
 async def connect(context: CommandContext, provider: str) -> str:

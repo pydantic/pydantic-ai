@@ -21,6 +21,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.models import Model
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
@@ -51,7 +52,8 @@ async def _ask(
     try:
         claim_request(ctx)
         try:
-            return await agent.run(text, usage=ctx.usage, usage_limits=claimed_request_limits(ctx.usage_limits))
+            with second_model_prompt():
+                return await agent.run(text, usage=ctx.usage, usage_limits=claimed_request_limits(ctx.usage_limits))
         finally:
             ctx.usage.requests -= 1  # The nested run counted its own request.
     except UserError as exc:  # Such as more options than the model takes.
