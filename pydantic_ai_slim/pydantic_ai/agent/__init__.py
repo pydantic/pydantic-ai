@@ -5759,7 +5759,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
                 setup_user.close()
                 try:
-                    async with _stopping_work_on_failure(graph_deps.in_flight):
+                    async with _stopping_unfinished_work(graph_deps.in_flight, lambda: agent_run.result is not None):
                         yield agent_run
                 finally:
                     if agent_run.result is not None:
@@ -5767,17 +5767,23 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
 
 
 @asynccontextmanager
-async def _stopping_work_on_failure(in_flight: InFlightRegistry) -> AsyncGenerator[None]:
-    """Cancel the run's in-flight work as a run that fails, is cancelled, times out or is abandoned leaves this block.
+async def _stopping_unfinished_work(
+    in_flight: InFlightRegistry, has_result: Callable[[], bool]
+) -> AsyncGenerator[None]:
+    """Cancel the run's in-flight work as a run that didn't finish leaves this block.
 
-    Entered inside the run lifecycle, so the work stops before the capabilities' `wrap_run` unwinds: work the run won't
-    finish mustn't take another step while an outer wrapper releases what it uses. A normal end already drained it.
+    That's a run that fails, is cancelled or times out, and one abandoned without a result, as by a `break` out of
+    iterating it. Entered inside the run lifecycle, so the work stops before the capabilities' `wrap_run` unwinds: work
+    the run won't finish mustn't take another step while an outer wrapper releases what it uses. A run that ended with
+    a result already drained its work.
     """
     try:
         yield
     except BaseException:
         await in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
         raise
+    if not has_result():
+        await in_flight._aclose(raise_callback_errors=True)  # pyright: ignore[reportPrivateUsage]
 
 
 @contextmanager

@@ -1548,9 +1548,12 @@ async def test_drain_work_waiting_on_an_approved_call_lets_the_run_finish():
     assert 'deploy is live' in seen[-1]
 
 
-@pytest.mark.parametrize('ending', ['error', 'cancelled'])
-async def test_a_failed_run_stops_its_work_before_the_capabilities_wrap_run_unwinds(ending: str):
-    """An outer `wrap_run` that releases what in-flight work uses does so only once that work has stopped."""
+@pytest.mark.parametrize('ending', ['error', 'cancelled', 'abandoned'])
+async def test_a_run_that_does_not_finish_stops_its_work_before_the_capabilities_wrap_run_unwinds(ending: str):
+    """An outer `wrap_run` that releases what in-flight work uses does so only once that work has stopped.
+
+    That holds for a run that fails, one that's cancelled, and one abandoned with a `break` out of iterating it.
+    """
     handles: dict[str, InFlightWork[bool]] = {}
     states_at_unwind: list[InFlightWorkState] = []
 
@@ -1579,8 +1582,15 @@ async def test_a_failed_run_stops_its_work_before_the_capabilities_wrap_run_unwi
             raise asyncio.CancelledError
         raise RuntimeError('tool broke')
 
-    with no_leaked_tasks(), pytest.raises(asyncio.CancelledError if ending == 'cancelled' else RuntimeError):
-        await agent.run('go')
+    with no_leaked_tasks():
+        if ending == 'abandoned':
+            async with agent.iter('go') as run:
+                async for _ in run:
+                    if 'work' in handles:
+                        break
+        else:
+            with pytest.raises(asyncio.CancelledError if ending == 'cancelled' else RuntimeError):
+                await agent.run('go')
 
     assert states_at_unwind == ['cancelled']
 
