@@ -221,7 +221,7 @@ class WorkspaceTools:
         finally:
             link.users -= 1
             if self._release(workspace_id, link):
-                await _ended(link)
+                await _stopped(link)
 
     def _release(self, workspace_id: str, link: _Link) -> bool:
         """Stop following the link once no tool call uses or opens it and no tracked turn runs; whether it stopped."""
@@ -242,14 +242,15 @@ class WorkspaceTools:
         """Stop following a workspace's session, which stays open until it is idle."""
         if (link := self.links.pop(workspace_id, None)) is not None:
             link.task.cancel()
-            await _ended(link)
+            await _stopped(link)
 
     async def close(self) -> None:
-        """Stop following every workspace's session, and tracking its turn."""
+        """Stop following every workspace's session, and tracking its turn; forget which approvals were reported."""
         for workspace_id in list(self.links):
             await self.disconnect(workspace_id)
         for _, work in list(self._turns.values()):
             work.cancel()
+        self._reported.clear()
 
     def _track(self, ctx: RunContext[None], workspace_id: str, live_id: str) -> None:
         """Track the workspace session's work in the run's `in_flight` as detached work, settled once the session is idle."""
@@ -451,7 +452,7 @@ def _place(live_id: str, view: SessionView) -> tuple[str, str, int]:
     return live_id, view.session.id, len(view.items)
 
 
-async def _ended(link: _Link) -> None:
+async def _stopped(link: _Link) -> None:
     with anyio.CancelScope(shield=True):
         await asyncio.gather(link.task, return_exceptions=True)
 

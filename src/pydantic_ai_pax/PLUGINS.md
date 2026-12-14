@@ -2273,9 +2273,11 @@ chat** starts over; the workspaces stay.
 Each workspace gets one session, a live session of this Pax started in its checkout, which the
 sidebar lists under its repository with the others; you can open it and type there too. The
 orchestrator follows it in-process as a page would, through `web.local_client.LocalClient`, which
-has `WebClient`'s methods, so the same `SessionView` drives it. A session it is following that
-closes, idle or from the sidebar, opens again from its saved state on the next tool call, and one
-you switch with `/new` or `/resume` is followed into its new conversation. A tool
+has `WebClient`'s methods, so the same `SessionView` drives it. It follows a workspace's session only
+while a tool call uses it or a turn it sent runs, so an idle one can close or be archived; **New chat**
+stops following them all. A session that closed, idle or from the sidebar, opens again from its saved
+state on the next tool call, and one you switch with `/new` or `/resume` is followed into its new
+conversation. A tool
 card that names a workspace has an **Open** button that shows that session in the main pane.
 
 `session_start` and `session_send` track the session's work on the run's `ctx.in_flight` as detached
