@@ -313,12 +313,18 @@ def test_unknown_provider_does_not_claim_chat_protocol_support(model: str) -> No
     ],
 )
 def test_claude_thinking_default_follows_adaptive_support(model: str, expected: dict[str, JsonValue]) -> None:
-    """Adaptive-capable Claude models on Anthropic's own APIs default to generic thinking, under any profile."""
+    """Adaptive-capable Claude models on Anthropic's own APIs default to generic thinking, under any profile.
+
+    Not a VCR test: `model_defaults` makes no provider request.
+    """
     assert model_defaults(model=model) == {'cache': True, **expected}
 
 
-def test_saved_claude_thinking_mode_takes_precedence(tmp_path: Path) -> None:
-    """A saved native mode reaches the run beside the generic default, and core prefers the native one."""
+def test_saved_claude_thinking_mode_kept_beside_default(tmp_path: Path) -> None:
+    """A saved native mode and effort are merged beside the generic thinking default.
+
+    Not a VCR test: settings merging makes no provider request.
+    """
     context, _ = make_context(tmp_path)
     model = 'anthropic:claude-opus-5-5'
     context.store.save_model_settings(model, {'anthropic_thinking_mode': 'disabled', 'anthropic_effort': 'low'})

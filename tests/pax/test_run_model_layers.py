@@ -424,7 +424,10 @@ async def test_agent_capability_settings_beat_family_defaults(tmp_path: Path) ->
 
 @pytest.mark.parametrize('effort', ['low', False])
 async def test_capability_thinking_beats_claude_default(tmp_path: Path, effort: Literal['low', False]) -> None:
-    """Claude's adaptive thinking default is generic `thinking`, so a capability's effort or opt-out still applies."""
+    """Claude's adaptive thinking default is generic `thinking`, so a capability's effort or opt-out still applies.
+
+    Not a VCR test: the recorder observes the merged settings handed to the model, not a provider response.
+    """
     recorder = Recorder()
     name = 'anthropic:claude-sonnet-4-6'
     agent = Agent(recorder.resolve(name), capabilities=[Thinking(effort=effort)])
