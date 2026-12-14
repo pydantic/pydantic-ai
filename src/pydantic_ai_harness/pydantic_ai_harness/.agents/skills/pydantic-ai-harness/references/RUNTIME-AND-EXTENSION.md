@@ -221,7 +221,9 @@ Gotchas:
 - The default `id` is `'step_persistence'`, and store writes are durable operations, so it works
   alongside a durability capability. Pass `id=` only for a second instance.
 - Spec form: `{'StepPersistence': {'backend': 'memory' | 'file' | 'sqlite', 'directory': ..., 'database':
-  ..., 'max_snapshots_per_run': ...}}`. Any other `backend` raises `ValueError`. Mongo is Python-only.
+  ..., 'max_snapshots_per_run': ...}}`, plus the capability's own fields (`agent_name`, `run_id`,
+  `capture_frontier`, `defer_loading`, ...). Any other `backend`, or a `directory`/`database` the backend
+  doesn't use, raises `ValueError`. Mongo is Python-only.
 
 ## Conversation stores
 
