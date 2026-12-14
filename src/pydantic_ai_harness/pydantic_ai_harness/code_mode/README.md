@@ -145,7 +145,8 @@ These tools stay regular tool calls:
   `stop_command`, so a background command is started, checked, and stopped the same way.
 - Every tool of a capability class listed in `native_capabilities`, also behind a wrapper such as
   `PrefixTools`: `CodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native
-  without naming them.
+  without naming them. A deferred `CombinedCapability` contributes its children's tools itself, so they
+  match only its own class.
 
 To fold a code-execution tool, or one marked `NATIVE_IN_CODE_MODE`, anyway, set `FOLD_INTO_CODE_MODE`
 (from `pydantic_ai_harness.code_mode`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so

@@ -19,7 +19,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
 from pydantic_ai.durable_exec._patches import replay_patched
@@ -56,7 +56,6 @@ except ImportError as _import_error:  # pragma: no cover
     raise ImportError(
         'pydantic-monty is required for CodeMode. Install it with: pip install "pydantic-ai-harness[code-mode]"'
     ) from _import_error
-from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness._code_tools import (
     NestedCallOutcome,
     can_be_sandboxed,
@@ -1535,10 +1534,19 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """Whether `tools` sandboxes `tool_def`; `'all'` leaves `ToolDefinition.defer` tools native."""
         if self.tools == 'all' and tool_def.defer:
             return False
-        owner = ctx.capabilities.get(tool_def.capability_id or '')
-        if owner is not None and any(capabilities_of_type((owner,), kind) for kind in self.native_capabilities):
+        if self._from_native_capability(ctx, tool_def):
             return False
         return await matches_tool_selector(self.tools, ctx, tool_def)
+
+    def _from_native_capability(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
+        """Whether the tool's capability, or one it wraps (e.g. `PrefixTools`), is a `native_capabilities` instance."""
+        kinds = tuple(self.native_capabilities)
+        owner = ctx.capabilities.get(tool_def.capability_id or '')
+        while owner is not None:
+            if isinstance(owner, kinds):
+                return True
+            owner = owner.wrapped if isinstance(owner, WrapperCapability) else None
+        return False
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]

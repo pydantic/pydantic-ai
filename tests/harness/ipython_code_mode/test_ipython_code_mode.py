@@ -42,6 +42,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDen
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import WorkLog
+from pydantic_ai_harness.code_mode import NATIVE_IN_CODE_MODE
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
@@ -552,6 +553,22 @@ def book(*, trip: Trip, travellers: int) -> str:
         await agent.run('Hi')
         assert sorted(tool.name for tool in seen[0].function_tools) == ['outside', 'run_code']
         assert 'def inside()' in (seen[0].function_tools[-1].description or '')
+
+    async def test_native_in_code_mode_tools_stay_native(self, kernel: IPythonKernel) -> None:
+        def inside() -> str:
+            return 'inside'  # pragma: no cover
+
+        def kept_native() -> str:
+            return 'native'  # pragma: no cover
+
+        seen: list[AgentInfo] = []
+        agent = Agent(
+            _scripted(seen=seen),
+            capabilities=[IPythonCodeMode(kernel=kernel)],
+            tools=[Tool(inside), Tool(kept_native, metadata={NATIVE_IN_CODE_MODE: True})],
+        )
+        await agent.run('Hi')
+        assert sorted(tool.name for tool in seen[0].function_tools) == ['kept_native', 'run_code']
 
     async def test_model_facing_tools_stay_native(self, kernel: IPythonKernel) -> None:
         def inside() -> str:

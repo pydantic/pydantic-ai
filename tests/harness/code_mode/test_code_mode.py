@@ -56,6 +56,7 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    CombinedCapability,
     Instrumentation,
     PrefixTools,
     ToolSearch,
@@ -2406,6 +2407,42 @@ class TestCodeMode:
         await agent.run('go')
 
         assert offered == ['lookup', 'run_code', 'web_fetch']
+
+    async def test_native_capabilities_skip_a_deferred_groups_members(self) -> None:
+        """A deferred group contributes its members' tools itself, so a listed member class doesn't keep them native."""
+
+        class Native(Toolset[object]):
+            pass
+
+        def toolset(name: str) -> FunctionToolset[object]:
+            def tool(q: str) -> str:
+                return q  # pragma: no cover
+
+            return FunctionToolset[object]([Tool(tool, name=name)])
+
+        group = CombinedCapability[object](
+            [Native(toolset('lookup')), Toolset(toolset('get_user'))], id='group', defer_loading=True
+        )
+        offered: list[list[str]] = []
+        run_code = ''
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal run_code
+            offered.append(sorted(tool.name for tool in info.function_tools))
+            run_code = next(tool.description or '' for tool in info.function_tools if tool.name == 'run_code')
+            if len(offered) == 1:
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'group'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        capabilities: list[AbstractCapability[object]] = [
+            group,
+            CodeMode(native_capabilities=[Native], dynamic_catalog=False),
+        ]
+        agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=capabilities)
+        await agent.run('go')
+
+        assert offered[-1] == ['load_capability', 'run_code']
+        assert 'async def lookup' in run_code and 'async def get_user' in run_code
 
     def test_native_capabilities_takes_classes(self) -> None:
         with pytest.raises(UserError, match='`native_capabilities` takes capability classes such as `FileSystem`'):

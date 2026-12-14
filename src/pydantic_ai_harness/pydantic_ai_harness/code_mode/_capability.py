@@ -156,7 +156,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     """Capability classes whose tools stay regular tool calls, whatever `tools` selects.
 
     A tool matches when the capability that contributed it, or one it wraps (as `PrefixTools` does), is an
-    instance of a listed class. Takes classes, so an agent spec can't set it.
+    instance of a listed class. A deferred `CombinedCapability` contributes its children's tools itself, so
+    list the group's own class to keep them native. Takes classes, so an agent spec can't set it.
     """
 
     max_retries: int = 3
