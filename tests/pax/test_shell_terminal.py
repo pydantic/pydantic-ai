@@ -339,13 +339,18 @@ def _pty_run(terminal: Terminal, interrupt: Callable[[], object]) -> Generator[N
 
 
 @pytest.mark.parametrize('relay', [ctrl_c_as_key, _pty_run])
-@pytest.mark.parametrize('end', [b'', OSError(errno.EIO, 'hung up')], ids=['eof', 'hangup'])
+@pytest.mark.parametrize(
+    'end', [b'', OSError(errno.EIO, 'hung up'), BlockingIOError()], ids=['eof', 'hangup', 'spurious-wakeup']
+)
 async def test_input_stops_being_read_once_it_ends(
     monkeypatch: pytest.MonkeyPatch,
     relay: Callable[[Terminal, Callable[[], object]], AbstractContextManager[None]],
     end: bytes | OSError,
 ) -> None:
-    """Input at its end, or hung up, stops being read rather than waking the event loop on every turn."""
+    """Input at its end, or hung up, stops being read rather than waking the event loop on every turn.
+
+    A spurious wakeup leaves it read. Terminal input exchanges nothing with a provider, so VCR has nothing to record.
+    """
     fd, write = os.pipe()
     os.write(write, b'x')
     ended = anyio.Event()
@@ -364,7 +369,7 @@ async def test_input_stops_being_read_once_it_ends(
         with relay(Terminal(input=fd, output=write), lambda: None):
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await ended.wait()
-            assert not asyncio.get_running_loop().remove_reader(fd)
+            assert asyncio.get_running_loop().remove_reader(fd) is isinstance(end, BlockingIOError)
     finally:
         os.close(fd)
         os.close(write)

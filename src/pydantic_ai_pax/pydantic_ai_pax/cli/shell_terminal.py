@@ -84,7 +84,7 @@ def _read_keys(fd: int) -> bytes:
     """The keys waiting on `fd`; once it ends or hangs up, it stops being read."""
     try:
         data = os.read(fd, 4096)
-    except BlockingIOError:  # pragma: lax no cover -- a spurious wakeup.
+    except BlockingIOError:  # A spurious wakeup.
         return b''
     except OSError:  # A hung-up terminal reports `EIO`.
         data = b''
