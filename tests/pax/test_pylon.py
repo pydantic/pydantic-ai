@@ -292,7 +292,7 @@ class TestSettingsMenu:
         assert [row.key for row in browser.rows()] == ['auth', 'read_only', 'include_instructions']
         [auth, key, read_only, _] = config().rows()
         assert auth.choices == ('key', 'browser') and not auth.allow_custom
-        assert config().current(key) == pylon.NOT_CHOSEN and config().current(read_only) == 'false'
+        assert config().current(key) == pylon.NOT_CHOSEN and config().current(read_only) == 'true'
 
     def test_problem_checks_values_against_the_model(self) -> None:
         [auth, *_] = config().rows()
@@ -346,18 +346,18 @@ class TestSettingsMenu:
         loaded = make_plugin(terminal=True)
         script = Script(
             lists=[pick('read_only'), pick('include_instructions'), pick('auth'), CLOSE],
-            choices=[pick('true'), pick('false'), pick('browser'), UNTIL_CLOSED],
+            choices=[pick('false'), pick('false'), pick('browser'), UNTIL_CLOSED],
             texts=[],
         )
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
         assert (await loaded.plugin.configure()).splitlines() == [
-            'Pylon read-only tools: true. Applies from the next run.',
+            'Pylon read-only tools: false. Applies from the next run.',
             'Pylon server instructions: false. Applies from the next run.',
             CHOSE_BROWSER,
             'Signed in to Pylon.',
         ]
         assert loaded.host.settings(pylon.PylonSettings) == pylon.PylonSettings(
-            auth='browser', read_only=True, include_instructions=False
+            auth='browser', read_only=False, include_instructions=False
         )
         assert SignIn.attempts == 1
 
@@ -371,12 +371,12 @@ class TestSettingsMenu:
     async def test_reset_forgets_the_key_and_restores_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
         api_keys.save_key(name='SHARED_PYLON', value='secret')
         save_codex_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
-        loaded = make_plugin({'read_only': True}, terminal=True)
+        loaded = make_plugin({'read_only': False}, terminal=True)
         script = Script(lists=[reset('key'), reset('read_only'), CLOSE], choices=[], texts=[])
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
         assert (await loaded.plugin.configure()).splitlines() == [
             'Pylon no longer uses a /keys entry; runs get no Pylon tools until you choose one.',
-            'Pylon read-only tools: false. Applies from the next run.',
+            'Pylon read-only tools: true. Applies from the next run.',
         ]
         assert pylon.saved_key() is None and loaded.host.settings(pylon.PylonSettings) == pylon.PylonSettings()
         assert 'SHARED_PYLON' in api_keys.load_keys(), 'the key itself stays in /keys'
@@ -392,24 +392,24 @@ class TestSettingsMenu:
         api_keys.save_key(name='SHARED_PYLON', value='secret')
         save_codex_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
         loaded = make_plugin(terminal=True)
-        script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('true')], texts=[])
+        script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('false')], texts=[])
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
-        assert await command(loaded) == 'Pylon read-only tools: true. Applies from the next run.'
-        assert (await built(loaded)).read_only, 'no reload needed'
+        assert await command(loaded) == 'Pylon read-only tools: false. Applies from the next run.'
+        assert not (await built(loaded)).read_only, 'no reload needed'
 
 
 class TestShellIntegration:
     async def test_enabling_opens_the_settings_menu(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'settings.db')
-        script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('true')], texts=[])
+        script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('false')], texts=[])
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
         plugins = loader(store, terminal=True)
         assert await plugins.command(['enable', 'pylon']) == (
-            'Enabled pylon.\nPylon read-only tools: true. Applies from the next run.'
+            'Enabled pylon.\nPylon read-only tools: false. Applies from the next run.'
         )
         assert len(plugins.capabilities()) == 1
         [saved] = store.plugins()
-        assert saved.enabled and pylon.PylonSettings.model_validate(saved.settings).read_only
+        assert saved.enabled and not pylon.PylonSettings.model_validate(saved.settings).read_only
 
     async def test_configure_reopens_the_settings_menu(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         plugins = loader(SettingsStore(tmp_path / 'settings.db'), terminal=True)
@@ -453,10 +453,10 @@ class TestShellIntegration:
         assert await command(loaded, 'key') == 'Pylon connects with PYLON_ACCESS_TOKEN from /keys.'
         assert script.opened == ['text', 'text']
         assert await command(loaded, 'status') == (
-            'Pylon connects with PYLON_ACCESS_TOKEN from /keys; read-only tools false, server instructions true.'
+            'Pylon connects with PYLON_ACCESS_TOKEN from /keys; read-only tools true, server instructions true.'
         )
         assert await command(make_plugin({'auth': 'browser'}), 'status') == (
-            f'{SIGNED_OUT} Pylon uses the browser sign-in; read-only tools false, server instructions true.'
+            f'{SIGNED_OUT} Pylon uses the browser sign-in; read-only tools true, server instructions true.'
         )
         with pytest.raises(ValueError, match='Usage: /pylon'):
             await command(loaded, 'nope')
@@ -506,3 +506,9 @@ async def test_the_key_is_resolved_off_the_event_loop(monkeypatch: pytest.Monkey
     monkeypatch.setattr(pylon, '_KEY_SLOT', SimpleNamespace(resolve=resolve))
     assert await for_run(make_plugin({'auth': 'key'})) is None
     assert on_loop == [False]
+
+
+def test_tools_default_to_read_only() -> None:
+    """Not a VCR test: it pins a local settings default and the menu row that shows it."""
+    assert pylon.PylonSettings().read_only
+    assert [row.default for row in config().rows() if row.key == 'read_only'] == ['true']
