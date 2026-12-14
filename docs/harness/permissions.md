@@ -100,7 +100,7 @@ Every approval records who gave it in its call's metadata: `ask_permissions` and
 
 A call only a person may approve (`PermissionRequest.person_only`: a [protected change](#protected-paths), a [managed rule or `max_mode`](#limits-from-outside-the-run)) runs only on an approval recorded as `'person'`. An `'agent'` approval leaves it held for a person, and an approval that records no one refuses it, with a denial telling the model so. When your own code collects the person's answer, as a UI adapter or a token resolver does, add the record to the results:
 
-```python {test="skip - fragment: `adapter` is your UI adapter, and the top-level await runs inside its request handler" lint="skip"}
+```python {test="skip - fragment: adapter is your UI adapter, and the top-level await runs inside its request handler" lint="skip"}
 from pydantic_ai.tools import ToolApproved
 from pydantic_ai_harness.permissions import approval_metadata
 
