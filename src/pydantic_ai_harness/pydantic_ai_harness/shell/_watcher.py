@@ -322,7 +322,7 @@ class ShellJobWatcher:
                 self._wake_if_active(conversation_id)
 
     def _drain_when_idle(self, conversation_id: str | None) -> None:
-        """Enqueue uncollected completion notices as `'when_idle'` before a run ends, acknowledging any already seen.
+        """Enqueue uncollected completion notices as `'when_idle'` before a run ends.
 
         A model that already saw the finished line in its own result during this run still gets the notice,
         which it can acknowledge in one sentence; only `CommandCollectedEvent` settles a job undelivered.

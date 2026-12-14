@@ -44,6 +44,7 @@ from pydantic_ai_harness.shell import (
     ShellJobWatcher,
     ShellToolset,
 )
+from pydantic_ai_harness.shell._jobs import Job
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 from .._recording_durability import RecordingDurability
@@ -1284,6 +1285,41 @@ class TestShellJobWatcherAndReports:
         await agent.run('start and stop', conversation_id='conv-durable')
         assert len(outputs) == 2 and 'stopped' in outputs[1].lower()
         assert recorder.backgrounded == [] and recorder.collected == []
+
+    async def test_background_job_that_already_exited_is_not_announced(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Not a VCR test: a background `shell` job whose exit the call already read is settled, so it gets no notice."""
+
+        # The call's own status read already sees the command's exit, as it does for a fast command.
+        async def read_after_exit(job: Job) -> tuple[str | None, int | None]:
+            return f'{{"pid": {job.pid}, "exit_code": 0}}', 0
+
+        monkeypatch.setattr(Job, 'read_status', read_after_exit)
+        recorder = _RecordingEvents()
+        watcher = ShellJobWatcher(conversation_id=lambda: 'conv-a', can_wake=lambda: True, wake=lambda: None)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('shell', {'command': 'true', 'mode': 'background'}, tool_call_id='bg')]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            streamed(respond),
+            capabilities=[
+                Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']),
+                watcher.reports(),
+                recorder,
+            ],
+        )
+        async with watcher.opened():
+            result = await agent.run('run it', conversation_id='conv-a')
+            assert not watcher.busy('conv-a')
+        assert recorder.backgrounded == []
+        assert _job_notices(result.all_messages()) == []
+        assert '"exit_code": 0' in _tool_return_text(result.all_messages(), 'shell')
 
     def test_reports_refuse_specs_and_durable_engines(self) -> None:
         """Not a VCR test: the reports deliver for a live watcher, so specs cannot build them and durable runs refuse."""

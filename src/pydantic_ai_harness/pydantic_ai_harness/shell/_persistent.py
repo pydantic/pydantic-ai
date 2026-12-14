@@ -461,7 +461,7 @@ async def run_persistent_command(
         if settled:
             settle_job(ctx, command_id)
         # Emit while still covered: a failure or cancellation here cannot return the handles either.
-        await _announce_backgrounded(ctx, output, job, command_id, command, left_running=not (foreground and settled))
+        await _announce_backgrounded(ctx, output, job, command_id, command, left_running=not settled)
     except BaseException as error:
         # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
         # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
