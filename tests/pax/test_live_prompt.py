@@ -432,12 +432,16 @@ async def test_clipboard_images_are_read_off_the_event_loop(monkeypatch: pytest.
 
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', slow)
         live.feed('ctrl-v')
-        live.feed('x', 'x')
+        for key in 'ab':
+            live.feed(key, key)
+        live.feed('enter')
         # Released from the event loop only once the read has started, so a read on the loop never ends.
         await in_worker(reading.wait)
         release.set()
-        await _pasted(live)
-        assert live.images.resolve(live.buffer.text) == ('x', [image])
+        # Keys typed meanwhile follow the image, in order, so Enter sends it.
+        sent = await live.read()
+        assert sent.startswith('[image:') and sent.endswith('] ab')
+        assert live.images.resolve(sent) == ('ab', [image])
 
 
 async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyPatch) -> None:
