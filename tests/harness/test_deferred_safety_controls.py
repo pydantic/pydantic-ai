@@ -1,4 +1,7 @@
-"""A safety control deferred on its own does nothing until the model loads it, so it warns when built (#17805)."""
+"""A safety control deferred on its own does nothing until the model loads it, so it warns when built (#17805).
+
+Unit tests, not VCR: the warning comes from construction, which makes no model request for a cassette to record.
+"""
 
 from __future__ import annotations
 
