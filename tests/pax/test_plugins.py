@@ -329,6 +329,7 @@ def test_plugins_all_exports_curated_public_surface() -> None:
     assert plugins_module.WorkspacelessCapability is WorkspacelessCapability
     assert {'WorkspacelessCapability', 'prepare_plugin'} <= set(plugins_module.__all__)
     documented = {
+        'NOT_SET': plugin_menus.NOT_SET,
         'PluginError': loader.PluginError,
         'PluginSettingsError': loader.PluginSettingsError,
         'SIGNING_IN': sign_in.SIGNING_IN,
@@ -338,6 +339,7 @@ def test_plugins_all_exports_curated_public_surface() -> None:
     }
     assert documented.keys() <= set(plugins_module.__all__)
     assert {name: getattr(plugins_module, name) for name in documented} == documented
+    assert 'NOT_SET' in plugin_menus.__all__
 
 
 class Prepared(Plugin):
