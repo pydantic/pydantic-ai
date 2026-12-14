@@ -12,11 +12,11 @@ import logging
 import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, NoReturn, ParamSpec, cast
+from typing import Any, Literal, NoReturn, ParamSpec, cast
 from uuid import UUID
 
 import anyio
@@ -1403,7 +1403,7 @@ class TestStepPersistenceCapability:
 
     @pytest.mark.parametrize(('backend', 'name'), [('file', 'step-persistence'), ('sqlite', 'step-persistence.db')])
     async def test_from_spec_default_store_is_protected(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, name: str
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: Literal['file', 'sqlite'], name: str
     ) -> None:
         monkeypatch.chdir(tmp_path)
         # Choosing the default path stats the disk, which the event loop must not do.
@@ -1418,21 +1418,67 @@ class TestStepPersistenceCapability:
 
     @pytest.mark.parametrize(('backend', 'name'), [('file', 'step-persistence'), ('sqlite', 'step-persistence.db')])
     async def test_from_spec_keeps_legacy_default_store_until_moved(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, name: str
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: Literal['file', 'sqlite'], name: str
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        key = 'directory' if backend == 'file' else 'database'
-        old = StepPersistence.from_spec(backend=backend, **{key: f'.{name}'})
+
+        def at(path: str) -> StepPersistence[Any]:
+            if backend == 'file':
+                return StepPersistence.from_spec(backend=backend, directory=path)
+            return StepPersistence.from_spec(backend=backend, database=path)
+
+        old = at(f'.{name}')
         await old.store.register_run(RunRecord(run_id='run-a'))
         new = await anyio.to_thread.run_sync(partial(StepPersistence.from_spec, backend=backend))
         assert await new.store.get_run(run_id='run-a') is not None
         assert not (tmp_path / '.pydantic-ai-harness').exists()
 
-        moved = StepPersistence.from_spec(backend=backend, **{key: f'.pydantic-ai-harness/{name}'})
+        moved = at(f'.pydantic-ai-harness/{name}')
         await moved.store.register_run(RunRecord(run_id='run-b'))
         new = await anyio.to_thread.run_sync(partial(StepPersistence.from_spec, backend=backend))
         assert await new.store.get_run(run_id='run-a') is None
         assert await new.store.get_run(run_id='run-b') is not None
+
+    def test_a_subclass_loads_from_a_spec_with_its_own_fields_and_defaults(self, tmp_path: Path) -> None:
+        @dataclass
+        class Mine(StepPersistence[None]):
+            extra: int = 0
+            capture_frontier: bool = True
+
+        loaded = Mine.from_spec(backend='file', directory=tmp_path, **{'extra': 3})  # pyright: ignore[reportArgumentType]
+        assert isinstance(loaded, Mine) and isinstance(loaded.store, FileStepStore)
+        assert (loaded.extra, loaded.capture_frontier) == (3, True)
+
+    def test_a_subclass_with_a_keyword_only_store_gets_the_spec_backend(self, tmp_path: Path) -> None:
+        @dataclass
+        class KwStore(StepPersistence[None]):
+            label: str = 'x'
+            store: StepStore = field(default_factory=lambda: FileStepStore(tmp_path), kw_only=True)
+
+        loaded = KwStore.from_spec(backend='memory')
+        assert isinstance(loaded, KwStore) and isinstance(loaded.store, InMemoryStepStore)
+        assert loaded.label == 'x'
+
+    def test_a_subclass_keeps_its_own_from_spec(self) -> None:
+        class Own(StepPersistence[None]):
+            @classmethod
+            def from_spec(cls, *args: object, **kwargs: object) -> StepPersistence[None]:
+                return cls(InMemoryStepStore(), agent_name='own')
+
+        assert Own.from_spec().agent_name == 'own'
+
+    def test_a_subclass_from_spec_passes_its_own_fields_to_super(self) -> None:
+        @dataclass
+        class Mine(StepPersistence[None]):
+            extra: int = 0
+
+            @classmethod
+            def from_spec(cls, *args: object, **kwargs: object) -> StepPersistence[None]:
+                kwargs.setdefault('backend', 'memory')
+                return super().from_spec(**kwargs)  # pyright: ignore[reportArgumentType]
+
+        loaded = Mine.from_spec(extra=3)
+        assert isinstance(loaded, Mine) and loaded.extra == 3
 
 
 # ---------------------------------------------------------------------------
@@ -2380,7 +2426,7 @@ class TestFromSpecBackendValidation:
     def test_unknown_backend_raises(self) -> None:
         """A typo like `backend='disk'` raises instead of silently using memory."""
         with pytest.raises(ValueError, match='unknown backend'):
-            StepPersistence.from_spec(backend='disk')
+            StepPersistence.from_spec(backend='disk')  # pyright: ignore[reportArgumentType]
 
     def test_memory_backend_still_works(self) -> None:
         cap: StepPersistence[Any] = StepPersistence.from_spec(backend='memory')
@@ -2389,6 +2435,22 @@ class TestFromSpecBackendValidation:
     def test_sqlite_backend(self, tmp_path: Path) -> None:
         cap: StepPersistence[Any] = StepPersistence.from_spec(backend='sqlite', database=str(tmp_path / 'runs.db'))
         assert isinstance(cap.store, SqliteStepStore)
+
+    @pytest.mark.parametrize(
+        ('spec', 'message'),
+        [
+            ({'backend': 'file', 'database': 'runs.db'}, '`database` is only used by `backend: sqlite`'),
+            ({'database': 'runs.db'}, '`database` is only used by `backend: sqlite`'),
+            ({'backend': 'sqlite', 'directory': 'runs'}, '`directory` is only used by `backend: file`'),
+        ],
+    )
+    def test_from_spec_refuses_a_path_for_another_backend(self, spec: dict[str, str], message: str) -> None:
+        with pytest.raises(ValueError, match=message):
+            StepPersistence.from_spec(**spec)  # pyright: ignore[reportArgumentType]
+
+    def test_from_spec_keeps_an_empty_directory(self) -> None:
+        store = StepPersistence.from_spec(backend='file', directory='').store
+        assert isinstance(store, FileStepStore) and store._root == Path('')  # pyright: ignore[reportPrivateUsage]
 
 
 # ---------------------------------------------------------------------------

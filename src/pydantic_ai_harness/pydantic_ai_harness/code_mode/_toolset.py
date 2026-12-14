@@ -39,6 +39,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 
 try:
     from pydantic_monty import (
@@ -66,6 +67,7 @@ from pydantic_ai_harness._code_tools import (
     sanitize_tool_name,
     schema_arg_names,
     signatures_and_conflicts,
+    strictest_ui_visibility,
 )
 from pydantic_ai_harness._monty_exec import (
     MontyExecutor,
@@ -892,7 +894,7 @@ class RunCodeExecution:
     nested_errors: dict[str, Exception] = field(default_factory=dict[str, Exception])
     # An error that ends the run, like a usage limit a nested call hit or an output guardrail blocking a
     # submission. Snippet code can catch it at the call site, so the feed re-raises it once it stops.
-    run_ending_error: UsageLimitExceeded | OutputBlocked | None = None
+    run_ending_error: UsageLimitExceeded | OutputBlocked | WorkspaceUnavailableError | None = None
     # Set once the snippet calls an output function (`allow_final_output`): `'accepted'`, or the
     # retry the rejected output answers `run_code` with. The snippet stops there either way.
     output_submission: Literal['accepted'] | ToolReturnPart | None = None
@@ -942,8 +944,8 @@ class RunCodeExecution:
         )
         if outcome.error is not None:
             self.nested_errors[call_part.tool_call_id] = outcome.error
-            if outcome.usage_limit_exceeded is not None:
-                self.run_ending_error = outcome.usage_limit_exceeded
+            if outcome.run_ending_error is not None:
+                self.run_ending_error = outcome.run_ending_error
             raise outcome.error
         # Serialize to JSON-compatible form so Monty receives only plain data, recording the file items in it.
         with _recording_files() as digests:
@@ -1464,6 +1466,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 sequential=True,
                 tool_kind=RUN_CODE_KIND,
                 capability_id=self._capability_id(ctx),
+                ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
             args_validator=_RUN_CODE_ARGS_VALIDATOR,
