@@ -69,6 +69,7 @@ async def test_a_reasoning_model_is_asked_for_no_reasoning_and_has_room_to_answe
 
 
 async def test_the_namer_reads_the_conversation_as_a_second_model() -> None:
+    """A fake model, as a recording can't show that the request was made as a second model."""
     seen: list[bool] = []
 
     def namer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
