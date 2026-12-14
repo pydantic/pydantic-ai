@@ -1708,7 +1708,9 @@ def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -
 def test_note_input_windows_wide_characters_by_cells(tmp_path: Path) -> None:
     browser, _ = make_browser(tmp_path)
     browser.handle_key('ctrl-n')
-    for ch in '\u754c' * 10:
+    for ch in '\u754c' * 30:
         browser.handle_key(ch)
-    line = browser._render_input_line('> ', width=12, role=theme.INFO)  # pyright: ignore[reportPrivateUsage]
-    assert visible_length(line) <= 12 and line.endswith('\u754c\u258c')
+    frame = browser.frame(width=40, height=14)
+    status = next(line for line in frame if '\u258c' in line)
+    assert visible_length(status) <= 40
+    assert Text.from_ansi(status).plain.rstrip().endswith('\u754c\u258c')

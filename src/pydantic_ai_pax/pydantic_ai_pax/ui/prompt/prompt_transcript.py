@@ -429,9 +429,9 @@ class MarkdownBlock(io.StringIO):
     def invalidate(self, *, extra_chars: int | None = None) -> None:
         """Mark a renderer-backed block dirty so the next frame renders it again without growing `source`."""
         if extra_chars is not None:
+            base = self.chars - self._extra_chars
             # Charged beyond the transcript limit, the block would evict itself.
-            self._extra_chars = 0
-            self._extra_chars = max(0, min(extra_chars, self._stream.max_chars - self.chars))
+            self._extra_chars = max(0, min(extra_chars, self._stream.max_chars - base))
         self._revision += 1
         self.changed()
 

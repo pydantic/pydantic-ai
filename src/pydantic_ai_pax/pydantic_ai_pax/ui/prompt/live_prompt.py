@@ -893,7 +893,6 @@ class LivePrompt:
         self.output.view.follow()
         self.history.append_string(text)
         self.buffer.history.append(text)
-        self.buffer.history_index = None
         self.buffer.reset()
         if edited and self._action_draft is None:
             # As every other way out of an edit, steering it brings back the draft set aside by Up.

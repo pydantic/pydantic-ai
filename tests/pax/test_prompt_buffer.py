@@ -476,11 +476,11 @@ def test_word_moves_stop_at_newlines(key: str, start: int, cursor: int) -> None:
     assert buffer.cursor == cursor
 
 
-@pytest.mark.parametrize(('text', 'width'), [('\u754c', 1), ('\t', 2)])
-def test_rows_put_a_char_wider_than_the_row_on_the_first_row(text: str, width: int) -> None:
+@pytest.mark.parametrize(('text', 'width', 'painted'), [('\u754c', 1, '\u754c'), ('\t', 2, '    ')])
+def test_rows_put_a_char_wider_than_the_row_on_the_first_row(text: str, width: int, painted: str) -> None:
     buffer = PromptBuffer()
     buffer.replace(text)
-    assert visible_length(buffer.rows(width=width, limit=5)[0]) > 0
+    assert buffer.rows(width=width, limit=5)[0] == painted
 
 
 def test_cursor_on_a_combining_mark_is_visible() -> None:
