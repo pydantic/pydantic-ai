@@ -290,6 +290,33 @@ class TestKeenableSearchToolset:
     cannot be relied on to produce.
     """
 
+    @pytest.mark.parametrize('url', ['https://a.dev', 'HTTP://a.dev:8080/p?q#f', 'https://[::1]/'])
+    async def test_keeps_absolute_web_citations(self, url: str) -> None:
+        output = await _toolset(FakeClient(results=[_result(url)])).web_search('q')
+        assert [source['url'] for source in output.metadata['sources']] == [url]
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'javascript:void(0)',
+            'javascript://a.dev/%0aalert(1)',
+            'data:text/html,x',
+            'file:///etc/passwd',
+            'ftp://a.dev',
+            '/relative',
+            'https:///missing',
+            'https://[bad',
+            'https://a.dev:bad',
+            'https://a.dev:65536',
+            'https://a.dev\\@b.dev',
+            'https://a.dev/\x00',
+            'https://a.dev/\x7f',
+        ],
+    )
+    async def test_drops_non_web_or_malformed_citations(self, url: str) -> None:
+        output = await _toolset(FakeClient(results=[_result(url)])).web_search('q')
+        assert output.metadata['sources'] == []
+
     async def test_web_search_requests_max_results_and_trims_to_it(self):
         client = FakeClient(results=[_result(f'https://example.com/{i}') for i in range(10)])
 

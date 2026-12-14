@@ -1451,8 +1451,9 @@ def _check_file_provenance(value: Any) -> Any:
 
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
     mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: a URL that
-    isn't a provider file URL (see `_utils.is_provider_file_url`), with `force_download` reset. An `UploadedFile`
-    or a provider file URL, such as a non-HTTP one, stays a mapping.
+    isn't a provider file URL or a YouTube URL (see `_utils.is_provider_file_url` and `_utils.is_youtube_url`),
+    with `force_download` reset. An `UploadedFile`, a provider file URL, such as a non-HTTP one, or a YouTube
+    URL stays a mapping.
     """
     record = _loaded_file_digests.get()
     if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
@@ -1460,7 +1461,12 @@ def _check_file_provenance(value: Any) -> Any:
     mapping = cast(Mapping[str, Any], value)
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
-        if mapping.get('kind') == 'uploaded-file' or not isinstance(url, str) or _utils.is_provider_file_url(url):
+        if (
+            mapping.get('kind') == 'uploaded-file'
+            or not isinstance(url, str)
+            or _utils.is_provider_file_url(url)
+            or _utils.is_youtube_url(url)
+        ):
             raise PydanticCustomError('unrecorded_file', 'Not a file this tool result recorded')
         if mapping.get('force_download', False) is not False:
             return {**mapping, 'force_download': False}
@@ -7416,8 +7422,8 @@ def sanitize_messages(
     - [`FileUrl`][pydantic_ai.messages.FileUrl] parts that name a file some model passes on for its provider to
       resolve with the application's credentials, unless `allow_uploaded_files=True`, just like an `UploadedFile`:
       Gemini Files API URLs in any form, including a bare `files/<id>` name, Cloud Storage URLs on
-      `storage.googleapis.com`, and any URL without a scheme. Ordinary public `http(s)` URLs are kept. A non-HTTP
-      scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
+      `storage.googleapis.com`, YouTube URLs, and any URL without a scheme. Other public `http(s)` URLs are kept.
+      A non-HTTP scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
     - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref], resetting it
       to `None` (disable with `strip_workspace_refs=False`). The most recent reference in history is
       otherwise offered to a capability's `get_workspace`, so a client that can set it could point a
@@ -7700,8 +7706,8 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
     if context.dropped_provider_file_urls:
         warnings.warn(
             f'{len(context.dropped_provider_file_urls)} client-submitted file URL(s) naming a file the model provider '
-            f"resolves with the application's credentials, such as a Gemini Files API or Cloud Storage URL, or a "
-            f'URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
+            f"resolves with the application's credentials, such as a Gemini Files API, Cloud Storage or YouTube URL, or "
+            f'a URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
             f'uploaded file, such a reference should only be accepted from trusted clients. To keep them, set '
             f'`allow_uploaded_files=True`, or pass them on trusted server-side `message_history` directly to '
             f'`Agent.run`.',
@@ -8007,7 +8013,7 @@ def _keeps_file_url(
 
     One whose scheme isn't in `allowed_file_url_schemes` is dropped and its scheme added to `disallowed_schemes`. Unless
     `allow_uploaded_files` is set, one some model passes on for its provider to resolve with the application's
-    credentials, such as a Gemini Files API URL or a bare `files/<id>` name, is dropped like an
+    credentials, such as a Gemini Files API URL, a bare `files/<id>` name or a YouTube video, is dropped like an
     [`UploadedFile`][pydantic_ai.messages.UploadedFile] and added to `dropped_provider_file_urls`. A non-HTTP scheme
     that `allowed_file_url_schemes` lists is the application's own opt-in for those references, so it is kept.
     """
@@ -8015,7 +8021,11 @@ def _keeps_file_url(
     if scheme and scheme not in allowed_file_url_schemes:
         disallowed_schemes.add(scheme)
         return False
-    if not allow_uploaded_files and scheme in ('', 'http', 'https') and _utils.is_provider_file_url(item.url):
+    if (
+        not allow_uploaded_files
+        and scheme in ('', 'http', 'https')
+        and (_utils.is_provider_file_url(item.url) or _utils.is_youtube_url(item.url))
+    ):
         dropped_provider_file_urls.append(item)
         return False
     return True
