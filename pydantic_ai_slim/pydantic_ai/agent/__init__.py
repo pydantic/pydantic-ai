@@ -4132,9 +4132,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         skipping it uses a capability that overrides `for_agent` (e.g. the durability capabilities)
         unbound, a silent divergence. KEEP the two call sites in sync.
         """
-        # Combined before they bind, as the agent's own are at construction, so `for_run` resolves one of each `id`.
-        extra_capabilities = _combine_layer_duplicates(extra_capabilities)
         root = self._effective_root_capability()
+        # Combined before they bind, as the agent's own are at construction, so `for_run` resolves one of each `id`;
+        # settled against the agent's here, once, so every later composition sees the same run layer.
+        extra_capabilities = _without_yielding_namesakes(root, _combine_layer_duplicates(extra_capabilities))
         _reject_second_of_a_kind([root, *extra_capabilities])
         _reject_under_a_new_engine([root, *extra_capabilities], unbound=extra_capabilities)
         # Before they bind, as at construction; what they resolve to is checked again after `for_run`.
@@ -4372,7 +4373,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         came from `override(root_capability=...)` (only the graph run supports that today), used solely
         for the native-tool validation error's `source`.
         """
-        extra_capabilities = _without_yielding_namesakes(base_capability, extra_capabilities)
         run_layers: list[AbstractCapability[AgentDepsT]] = [base_capability, *extra_capabilities]
         # Prepend `Instrumentation` (outermost, so its spans wrap everything) unless the user already
         # added one themselves — mirroring the explicit-capability-wins precedence.

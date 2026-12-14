@@ -1449,6 +1449,10 @@ def test_a_deferred_mcp_capability_still_demands_an_id_of_its_own() -> None:
     assert deferred.id == 'docs'
 
 
+def _in_a_bundle(capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
+    return CombinedCapability([capability])
+
+
 @pytest.mark.parametrize(
     ('agent_text', 'run_text', 'yields', 'expected'),
     [
@@ -1458,8 +1462,13 @@ def test_a_deferred_mcp_capability_still_demands_an_id_of_its_own() -> None:
     ],
     ids=['yields', 'overrides', 'alone'],
 )
+@pytest.mark.parametrize('wrap', [_in_a_bundle, WrapperCapability], ids=['bundled', 'wrapped'])
 async def test_a_run_capability_that_yields_keeps_the_agents_namesake(
-    agent_text: str | None, run_text: str, yields: bool, expected: str
+    agent_text: str | None,
+    run_text: str,
+    yields: bool,
+    expected: str,
+    wrap: Callable[[AbstractCapability[Any]], AbstractCapability[Any]],
 ) -> None:
     """A default a run-level bundle adds doesn't replace what the agent configured under its `id`."""
 
@@ -1488,6 +1497,6 @@ async def test_a_run_capability_that_yields_keeps_the_agents_namesake(
 
     agent = Agent(FunctionModel(model_fn), capabilities=[] if agent_text is None else [Hint(agent_text)])
 
-    await agent.run('hi', capabilities=[CombinedCapability([Hint(run_text, yields=yields)])])
+    await agent.run('hi', capabilities=[wrap(Hint(run_text, yields=yields))])
 
     assert seen == [expected]

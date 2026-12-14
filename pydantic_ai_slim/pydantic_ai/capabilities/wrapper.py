@@ -328,6 +328,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     # --- Get methods ---
 
+    def yields_to_earlier_layers(self) -> bool:
+        return self.wrapped.yields_to_earlier_layers()
+
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self.wrapped.get_instructions()
 

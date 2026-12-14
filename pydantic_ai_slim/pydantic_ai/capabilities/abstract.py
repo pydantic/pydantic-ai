@@ -470,7 +470,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Whether a namesake from an earlier layer that doesn't yield overrides this one.
 
         For a default a bundle adds on its own, such as a run-level bundle's catalog that must not replace one
-        the agent configured. The default `False` keeps the later layer's override.
+        the agent configured. The default `False` keeps the later layer's override. Settled when the run binds its
+        capabilities, before `for_run`, so what a capability function returns doesn't yield.
         """
         return False
 
@@ -2352,7 +2353,7 @@ def _resolve_duplicates(
     # is overridden, not merged in. `combine` then settles what the survivors within that one
     # layer mean -- and with a single survivor there is nothing to settle, so it isn't called.
     _reject_derived_id_collision(capability_id, [duplicate.capability for duplicate in duplicates])
-    last_layer = _deciding_layer(duplicates)
+    last_layer = max(duplicate.layer_index for duplicate in duplicates)
     surviving = [duplicate.capability for duplicate in duplicates if duplicate.layer_index == last_layer]
     # Transparent wrappers name the same capability across layers, not the same mergeable class
     # within a layer, so a group confined to one layer is compared as written: there, a wrapper
@@ -2375,12 +2376,6 @@ def _resolve_duplicates(
             raise UserError(_repeated_id_message(capability_id, surviving))
         combined_duplicate = _no_more_trusted(combined_duplicate.combine(surviving), surviving)
     return combined_duplicate
-
-
-def _deciding_layer(duplicates: Sequence[_CapabilityOccurrence[AgentDepsT]]) -> int:
-    """The last layer to state the `id`, not counting occurrences that yield to an earlier one."""
-    deciding = [duplicate for duplicate in duplicates if not duplicate.capability.yields_to_earlier_layers()]
-    return max(duplicate.layer_index for duplicate in deciding or duplicates)
 
 
 def _no_more_trusted(
