@@ -2,12 +2,13 @@
 
 import asyncio
 import gc
+import importlib
 import io
 import json
 import re
 import sys
 import weakref
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import ModuleType
 
@@ -40,6 +41,7 @@ from pydantic_ai_pax.plugins import (
     TurnEnd,
     TurnStart,
     load_plugin,
+    loader as loader_module,
 )
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginError, PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.menus import SettingsMenu
@@ -2239,29 +2241,139 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
     assert text_default.index('Global agents rule.') < text_default.index('Repo rule.')
 
 
-@pytest.mark.parametrize('action', ['disable', 'remove'])
+LEVELS = DECLARED.replace(
+    'class Declared(Plugin[LevelSettings]):\n',
+    'WAITS = []\n\n\nclass Declared(Plugin[LevelSettings]):\n'
+    '    async def on_session_start(self, event):\n'
+    '        for wait in WAITS:\n'
+    '            await wait()\n\n',
+)
+INCLUDER = """
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai_pax.plugins import Plugin
+
+
+class Marker(AbstractCapability):
+    pass
+
+
+class Includer(Plugin):
+    def get_capabilities(self):
+        return [Marker()]
+"""
+PICKY = """
+from pydantic import BaseModel, ConfigDict
+from pydantic_ai_pax.plugins import Plugin
+
+
+class PickySettings(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    strict: bool = False
+
+
+class Picky(Plugin[PickySettings]):
+    async def on_session_start(self, event):
+        assert not self.settings.strict or self.host.session_id != 'conversation-a', 'not here'
+        self.host.console.print('picky started')
+"""
+
+
+def site_modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **modules: str) -> None:
+    """Make `modules`, by name and source, importable as installed plugin modules."""
+    (tmp_path / 'site').mkdir(exist_ok=True)
+    for name, source in modules.items():
+        (tmp_path / 'site' / f'{name}.py').write_text(source)
+    monkeypatch.syspath_prepend(str(tmp_path / 'site'))  # pyright: ignore[reportUnknownMemberType]
+
+
+@pytest.mark.parametrize('action', ['disable', 'remove', 'include'])
 async def test_a_plugin_another_session_turns_off_while_its_menu_saves_stays_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
-    (tmp_path / 'site').mkdir()
-    (tmp_path / 'site' / 'clai_levels.py').write_text(DECLARED)
-    monkeypatch.syspath_prepend(str(tmp_path / 'site'))  # pyright: ignore[reportUnknownMemberType]
+    site_modules(tmp_path, monkeypatch, clai_levels=LEVELS, clai_includer=INCLUDER)
+    marker = importlib.import_module('clai_includer').Marker
+    monkeypatch.setattr(loader_module, 'INCLUDED', {'clai_includer': {'clai_levels': marker}})
     a, b = two_sessions(tmp_path)
     a.store.save_plugin(PluginSettings(id='levels', factory='clai_levels'))
+    a.store.save_plugin(PluginSettings(id='includer', factory='clai_includer', enabled=False))
     await a.loader.load_all()
     await b.loader.load_all()
+    turn_off: dict[str, Callable[[str], Awaitable[object]]] = {
+        'disable': b.loader.disable,
+        'remove': b.loader.remove,
+        'include': lambda _name: b.loader.enable('includer'),
+    }
 
     async def edit(menu: SettingsMenu) -> str:
         [row] = menu.source.rows()
         saved = menu.source.apply(row, '7')
-        await (b.loader.disable('levels') if action == 'disable' else b.loader.remove('levels'))
+        await turn_off[action]('levels')
         return saved
 
     assert await a.loader.edit_settings('levels', edit) == 'Saved level.'
-    assert [entry.loaded for entry in (*a.loader.entries(), *b.loader.entries())] == [None] * len(
-        a.loader.entries() + b.loader.entries()
-    )
-    assert 'levels started' not in a.text + b.text
+    expected = ['includer'] if action == 'include' else []
+    for session in (a, b):
+        assert [entry.name for entry in session.loader.entries() if entry.loaded is not None] == expected
+
+
+async def test_a_cancelled_menu_still_loads_its_saved_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site_modules(tmp_path, monkeypatch, clai_levels=LEVELS)
+    harness = Harness(tmp_path)
+    harness.store.save_plugin(PluginSettings(id='levels', factory='clai_levels'))
+    await harness.loader.load_all()
+    started, release, scope = anyio.Event(), anyio.Event(), anyio.CancelScope()
+
+    async def wait() -> None:
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(importlib.import_module('clai_levels'), 'WAITS', [wait])
+
+    async def edit(menu: SettingsMenu) -> str:
+        [row] = menu.source.rows()
+        return menu.source.apply(row, '7')
+
+    async def cancelled_edit() -> None:
+        with scope:
+            await harness.loader.edit_settings('levels', edit)
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(cancelled_edit)
+        await started.wait()
+        scope.cancel()
+        await anyio.wait_all_tasks_blocked()
+        release.set()
+    [entry] = harness.loader.entries()
+    assert entry.loaded is not None and entry.loaded.plugin.settings == entry.loaded.plugin.settings_type(level=7)
+
+
+async def test_plugins_add_waits_for_another_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site_modules(tmp_path, monkeypatch, clai_includer=INCLUDER)
+    harness = Harness(tmp_path)
+    changing = harness.loader.process.changing
+    async with anyio.create_task_group() as tasks:
+        await changing.acquire()
+        tasks.start_soon(harness.loader.command, ['add', 'includer', 'clai_includer'])
+        await anyio.wait_all_tasks_blocked()
+        assert harness.store.plugins() == [] and harness.loader.process.staged == {}
+        changing.release()
+    assert [entry.status for entry in harness.loader.entries()] == ['on']
+
+
+async def test_an_add_reaches_the_other_sessions_once_it_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rejected settings save nothing, so the others keep theirs; a load failing after the save still reaches them."""
+    site_modules(tmp_path, monkeypatch, clai_picky=PICKY)
+    a, b = two_sessions(tmp_path, builtin=(PluginSettings(id='picky', factory='clai_picky'),))
+    await a.loader.load_all()
+    await b.loader.load_all()
+    with pytest.raises(PluginSettingsError):
+        await a.loader.command(['add', 'picky', 'clai_picky', '{"bogus": true}'])
+    assert b.text.count('picky started') == 1
+    with pytest.raises(PluginError, match='not here'):
+        await a.loader.command(['add', 'picky', 'clai_picky', '{"strict": true}'])
+    assert b.text.count('picky started') == 2
+    [in_b] = b.loader.entries()
+    assert in_b.loaded is not None and in_b.declaration.settings == {'strict': True}
 
 
 async def test_a_process_plugin_that_stops_including_a_plugin_releases_it_in_every_session(tmp_path: Path) -> None:

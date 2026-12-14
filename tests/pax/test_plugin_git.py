@@ -24,6 +24,7 @@ from pydantic_ai_pax.commands import plugins_command
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.plugin_requirements import Requirements
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import git as plugin_git
 from pydantic_ai_pax.plugins.git import clone_repository, parse_repository
 from pydantic_ai_pax.plugins.loader import PluginError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -252,6 +253,27 @@ async def test_add_git_plugin_lifecycle(tmp_path: Path, repository: Path, entryp
     await restarted.loader.command(['add', repository.as_uri()])
     assert await restarted.commands.execute_async('/git_hello') == 'Hello from Git'
     await restarted.loader.close('exit')
+
+
+async def test_add_git_plugin_clones_without_holding_up_other_changes(
+    tmp_path: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = Harness(tmp_path)
+    cloning, release = anyio.Event(), anyio.Event()
+
+    async def clone(url: str, destination: Path) -> tuple[int, bytes]:
+        cloning.set()
+        await release.wait()
+        return await clone_repository(url, destination)
+
+    monkeypatch.setattr(plugin_git, 'clone_repository', clone)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(harness.loader.command, ['add', repository.as_uri()])
+        await cloning.wait()
+        assert not harness.loader.process.changing.locked()
+        release.set()
+    assert 'git_hello' in harness.commands
+    await harness.loader.close('exit')
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='requires creating a directory symlink without special privileges')
