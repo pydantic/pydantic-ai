@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
+from pydantic_ai_pax.runtime.monty_cells import MontyCellPart
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
@@ -97,9 +98,10 @@ async def _render_request(request: ModelRequest, *, steered: bool, console: Cons
                 print_prompt(console, prompt_text(part))
             case ToolReturnPart():
                 await renderer.on_stream_event(FunctionToolResultEvent(part))
-            case ShellOutputPart():
-                await renderer.finish()
-                console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), part.command))
+            case ShellOutputPart() | MontyCellPart():
+                if isinstance(part, ShellOutputPart):
+                    await renderer.finish()
+                    console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), part.command))
                 console.print(terminal_text(part.content), markup=False, highlight=False)
             case _:
                 pass

@@ -149,7 +149,7 @@ def _command_line(
     The arguments are the command's own, `recorded`, when the line still holds them, multi-line ones included; else
     what follows `/name` on its line, as the shell left it with `+high` and image markers out. `None` when another
     plugin rewrote the line, a prefix line before it included: the skill then follows the prompt, with `recorded`.
-    With Monty notes or images the prompt is a list that holds it.
+    With images the prompt is a list that holds it.
     """
     request = messages[-1]
     parts = request.parts if isinstance(request, ModelRequest) else ()
