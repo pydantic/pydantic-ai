@@ -2301,7 +2301,7 @@ class Session(Generic[DepsT, OutputT]):
 
     @contextmanager
     def shell_line_scope(self) -> Generator[None]:
-        """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
+        """Give a `!` line's or a command's workspace, such as the sandbox's, the folder's trust, as a run's gets it."""
         with self._folder_authority():
             set_folder_authority(self.workspace, self._authority(), None)
             yield

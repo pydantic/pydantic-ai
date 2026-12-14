@@ -2139,7 +2139,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def _execute(self, text: str, ended: list[CommandEnd]) -> None:
         """Run a command, adding its `CommandEnd` to `ended` unless it is cancelled first."""
-        with self._without_terminal(text):
+        with self._without_terminal(text), self.session.shell_line_scope():
             ended.append(await _execute_command(self.commands, text, console=self.console))
 
     def _without_terminal(self, text: str) -> AbstractContextManager[None]:
