@@ -465,6 +465,7 @@ def create_shell(
         store=store,
         codex_providers=process.codex_providers,
         hold_codex_provider=process.hold_codex_provider,
+        release_codex_provider=process.release_codex_provider,
     )
     session.resolve_model = models.resolve
     session.expand_model = models.expand

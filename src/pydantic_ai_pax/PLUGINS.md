@@ -1749,7 +1749,9 @@ can search what compaction dropped from the current conversation only; while `co
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
 yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
 those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
-and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+and its context warning off. Its `threshold`, `threshold_tokens`, `protected_tokens` and `context_window` also
+bound the web orchestrator's chat, which truncates whatever the `strategy`, and at the defaults while the plugin
+is off (see **Its conversation** under the web plugin). Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
 choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
 terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
@@ -2334,7 +2336,11 @@ alone, in Pydantic AI's message-history JSON. It survives a reload and a restart
 among the saved sessions or in `/resume`. Every Pax with the web UI has the same chat: each turn
 starts from the file as it is then, which an open page catches up to, and saves it when it ends,
 unless another Pax changed the file meanwhile: that turn then fails and is not kept, rather than
-writing over the other Pax's.
+writing over the other Pax's, and the page shows the other Pax's chat. Saves take a lock beside the file,
+so two Pax processes never both save over the same chat.
+Past the threshold the `compaction` plugin's saved settings set (its defaults while it is off), against
+the context window `/model settings` saved for the model, the orchestrator drops its oldest messages,
+leaving a note in their place, so the file and its context stay bounded.
 A turn the file cannot take fails with the reason; until a save works, this Pax's chat goes on from
 it rather than from the file. That save replaces the file unless another Pax changed it meanwhile,
 in which case the turns not saved are dropped in favour of the file.

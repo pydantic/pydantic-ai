@@ -829,7 +829,7 @@ async def test_flush_timeout_still_stops_providers(recorder: Recorder, monkeypat
     assert 'Logfire shutdown timed out' in output.getvalue()
 
 
-@pytest.mark.parametrize('xdg', ['', 'relative-config'])
+@pytest.mark.parametrize('xdg', ['', 'relative-config', '~/config'])
 async def test_relative_config_home_does_not_read_the_checkout(
     recorder: Recorder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, xdg: str
 ) -> None:
