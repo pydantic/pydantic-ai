@@ -139,7 +139,7 @@ agent = Agent(model)
 !!! note "No `litellm` package dependency"
     `LiteLLMProvider` does not install or import the `litellm` Python package. It talks to a LiteLLM proxy over HTTP using the OpenAI client.
 
-[`LiteLLMProvider`][pydantic_ai.providers.litellm.LiteLLMProvider] connects to a [LiteLLM proxy](https://docs.litellm.ai/docs/simple_proxy), which translates requests for the upstream providers it is configured with. Pass the proxy URL (for example `http://localhost:<port>`) as `api_base` and your LiteLLM key (or a placeholder) as `api_key`. Requests are sent as Chat Completions to `api_base` as-is, so you can also point it at an OpenAI-compatible upstream directly, such as `https://api.openai.com/v1` with your OpenAI key, but not at an API that only LiteLLM can translate. Use the `custom/` model name prefix for custom LLMs.
+[`LiteLLMProvider`][pydantic_ai.providers.litellm.LiteLLMProvider] connects to a [LiteLLM proxy](https://docs.litellm.ai/docs/simple_proxy), which translates requests for the upstream providers it is configured with. Pass the proxy URL (for example `http://localhost:<port>`) as `api_base` and your LiteLLM key (or a placeholder) as `api_key`. Requests are sent as Chat Completions to `api_base` as-is, so you can also point it at an OpenAI-compatible upstream directly, such as `https://api.openai.com/v1` with your OpenAI key, but not at an API that only LiteLLM can translate. Use the `custom/` model name prefix for custom LLMs. Besides the `vendor/model` names other [OpenAI-compatible APIs](#other-endpoints) use, LiteLLM's own `gemini/` prefix, and `vertex_ai/` for Gemini and Claude models, get the Gemini or Claude model profile, thinking included.
 
 ```python
 from pydantic_ai import Agent
@@ -497,6 +497,50 @@ If the service returns responses that don't match the OpenAI API, such as tool c
 
 [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] also takes a `base_url`, but it's for OpenAI itself, or a transparent proxy to it: it assumes OpenAI's models and features, and sends OpenAI's encrypted reasoning and compaction items to the endpoint.
 
+### GMI Cloud {#gmi-cloud}
+
+[GMI Cloud](https://www.gmicloud.ai/) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference) at `https://api.gmi-serving.com/v1`. Pass your [GMI Cloud API key](https://docs.gmicloud.ai/cluster-engine/user-management/api-keys) (`GMI_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'gmi',
+    base_url='https://api.gmi-serving.com/v1',
+    api_key='your-gmi-api-key',
+)
+model = OpenAIChatModel('Qwen/Qwen3.8-27B', provider=provider)
+agent = Agent(model)
+...
+```
+
+GMI Cloud names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. `GET https://api.gmi-serving.com/v1/models` lists the current model IDs and needs your API key; GMI Cloud also publishes a [list of its language models](https://docs.gmicloud.ai/model-quickstarts/text/overview).
+
+### Helmcode {#helmcode}
+
+[Helmcode](https://helmcode.com/) serves open-weight models through an [OpenAI-compatible Chat Completions API](https://helmcode.com/docs/models) at `https://api.helmcode.com/v1`. Pass your Helmcode API key (`HELMCODE_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'helmcode',
+    base_url='https://api.helmcode.com/v1',
+    api_key='your-helmcode-api-key',
+)
+model = OpenAIChatModel('glm5.3-flash', provider=provider)
+agent = Agent(model)
+...
+```
+
+Helmcode's model IDs, such as `glm5.3-flash` and `deepseek-v4-flash`, have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. To control reasoning, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a value Helmcode [lists for the model](https://helmcode.com/docs/models). Reasoning counts toward `max_tokens`, so leave room for it. `GET https://api.helmcode.com/v1/models` lists the current model IDs and needs your API key.
+
+Helmcode [does not stream `/v1/responses`](https://helmcode.com/docs/pydantic-ai) yet, so use `OpenAIChatModel`.
+
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
 [OCI Generative AI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/home.htm) serves an [OpenAI-compatible API](https://docs.oracle.com/en-us/iaas/Content/generative-ai/openai-compatible-api.htm) at `https://inference.generativeai.<region>.oci.oraclecloud.com/openai/v1`. Create a [Generative AI API key](https://docs.oracle.com/en-us/iaas/Content/generative-ai/api-keys.htm) in the region of the model you want to use, and pass it as `api_key`:
@@ -563,7 +607,7 @@ OpenAI-compatible APIs often return more than the Chat Completions API defines: 
 
 To keep that data, set [`openai_include_unmapped_response_data`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_include_unmapped_response_data]. It's stored, exactly as received, in [`provider_details['unmapped']`][pydantic_ai.messages.ModelResponse.provider_details], keyed by where it came from:
 
-```python {test="skip"}
+```python
 {
     'response': {...},  # vendor fields on the completion
     'choice': {...},  # vendor fields on the choice

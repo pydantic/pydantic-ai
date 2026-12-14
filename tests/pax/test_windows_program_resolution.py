@@ -22,7 +22,7 @@ from anyio import to_thread
 from pydantic_ai_pax.builtin_plugins import logfire_session
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import snapshot
 from pydantic_ai_pax.builtin_plugins.web import changes, files
-from pydantic_ai_pax.runtime import git_actions, project_identity, worktrees
+from pydantic_ai_pax.runtime import git_actions, git_diff, project_identity, worktrees
 from pydantic_ai_pax.runtime.processes import git_executable
 
 pytestmark = pytest.mark.skipif(os.name == 'nt', reason='uses POSIX executable script fixtures')
@@ -115,7 +115,7 @@ CASES = [
     ),
     Case(
         id='session_changes',
-        module=changes,
+        module=git_diff,
         call=_changes,
         found=lambda repo: None,
         missing=lambda repo: 'Git is not installed.',

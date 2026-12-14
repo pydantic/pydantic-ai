@@ -16,6 +16,7 @@ from rich.console import Console
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models import Model
 from pydantic_ai_harness.step_persistence import StepPersistence
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationOrder,
@@ -195,6 +196,7 @@ class Sessions(Generic[DepsT, OutputT]):
     async def generate(self, prompt: str) -> NamingResult | None:
         """Resolve credentials on the owning loop, without loading any coding plugins."""
         name = self.context.settings.session_namer_model
+        owned = bool(name) or self.session.model is not None
         if name:
             model = self.session.resolve_model(name)
             if isinstance(model, Awaitable):
@@ -203,7 +205,8 @@ class Sessions(Generic[DepsT, OutputT]):
             model = await self.session.resolved_model()
         if model is None:
             return None
-        return await generate_name(model=model, prompt=prompt)
+        async with model if owned and isinstance(model, Model) else nullcontext(model):
+            return await generate_name(model=model, prompt=prompt)
 
     def naming_may_see(self, summary: ConversationSummary) -> bool:
         """Whether a naming request may carry `summary`'s excerpts or title.
@@ -352,7 +355,7 @@ class Sessions(Generic[DepsT, OutputT]):
             raise ValueError('The current session cannot be deleted. Switch to another one first.')
         source = (await self.store.get(conversation_id=conversation_id)).summary
         await self._delete(source)
-        await self.session.deleted(source.id, reason='deleted')
+        await self.session.deleted(source.id, reason='deleted', workspace=source.workspace)
 
     async def fork(self, conversation_id: str) -> ConversationSummary:
         """Save a copy of a conversation under a new ID, as `--fork-session` does, without switching to it.
@@ -437,14 +440,14 @@ class Sessions(Generic[DepsT, OutputT]):
             return self._browser_entries(saved, on_disk(query, limit), limit=limit, archived=archived, source=source)
 
         retitled: dict[str, str] = {}
-        deleted: list[str] = []
+        deleted: list[tuple[str, str]] = []
 
         async def archive(source: ConversationSummary, archived: bool) -> None:
             await (self.archive(source.id) if archived else self.unarchive(source.id))
 
         async def delete(source: ConversationSummary) -> None:
             await self._delete(source)
-            deleted.append(source.id)
+            deleted.append((source.id, source.workspace))
 
         async def rename(source: ConversationSummary, title: str) -> None:
             await self._rename_saved(source, title)
@@ -475,8 +478,8 @@ class Sessions(Generic[DepsT, OutputT]):
         # Plugins hear of renames and deletes once the browser has closed, so none of them draws over it.
         if (title := retitled.get(self.session.conversation_id)) is not None:
             await self.session.renamed(conversation_id=self.session.conversation_id, title=title)
-        for deleted_id in deleted:
-            await self.session.deleted(deleted_id, reason='deleted')
+        for deleted_id, deleted_workspace in deleted:
+            await self.session.deleted(deleted_id, reason='deleted', workspace=deleted_workspace)
         if not selected:
             return ''
         if (imported := imports.get(selected)) is not None:

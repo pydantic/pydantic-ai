@@ -14,6 +14,26 @@ There are roughly five levels of complexity when building applications with Pyda
 
 Of course, you can combine multiple strategies in a single application.
 
+## Which one do you need? {#choosing}
+
+Each level adds more code to write and more moving parts to understand than the one above it. Start at the top and
+stop at the first row that fits.
+
+| Approach | Use it when | Do not use it when |
+|---|---|---|
+| **Single agent with tools** | One model decides which tools to call: one set of instructions, one output type, one model choosing between them. This covers most applications. | Separate steps need different instructions, different output types, or different models, and you are encoding that choice in one prompt. |
+| **[Agent delegation](#agent-delegation)** | A sub-task has its own instructions and output type, and the parent should keep control of the conversation. The parent's model decides when to call it. | You need to decide in code which agent runs next, or the parent should not be able to skip the step. |
+| **[Programmatic hand-off](#programmatic-agent-hand-off)** | Your code decides the order, so the choice is a branch in Python rather than a model decision, and each agent keeps its own message history. | The order is data-dependent enough that you want the transitions typed and diagrammed rather than spread through your code. |
+| **[Graph based control flow](graph.md)** | The flow has states and transitions you want to name, inspect, test and resume as a unit, and it is complex enough that reading the Python no longer tells you the shape. | A linear sequence of calls would do. A graph is more to write and more to read. |
+| **[Deep Agents](#deep-agents)** | The work is open-ended and long-running, with planning, file edits and sub-tasks the model schedules itself. | The task has a known shape. An autonomous planner is harder to predict and to cost than a loop you wrote. |
+
+**None of these is durable on its own.** A run in flight dies with the process at every level above. If starting a run
+over would repeat expensive work or re-fire side effects, you have two options, and neither is a sixth shape:
+[`StepPersistence`](harness/step-persistence.md) (Harness) continues from the last settled step in the same process or
+another one, and a [durable execution](durable_execution/overview.md) engine takes over the scheduling as well.
+Durability is a property you add to whichever shape you chose.
+[Going to Production](production.md#crash) covers what a crash costs and when that trade is worth it.
+
 ## Agent delegation
 
 "Agent delegation" refers to the scenario where an agent delegates work to another agent, then takes back control when the delegate agent (the agent called from within a tool) finishes.
@@ -91,7 +111,7 @@ _(This example is complete, it can be run "as is")_
     The parent agent can still be started with `run_sync()`, as in the example above; only the delegating function has to be `async def`. If it also needs to do blocking work, keep it `async def` and push just that part into [`asyncio.to_thread()`][asyncio.to_thread].
 
 !!! note "Delegation inside a Temporal workflow"
-    A tool running in a [Temporal](durable_execution/temporal.md) activity receives a copy of the run context, so `usage=ctx.usage` does not carry the delegate's usage back to the parent run. See [Agent Run Context and Dependencies](durable_execution/temporal.md#agent-run-context-and-dependencies).
+    A tool running in a [Temporal](durable_execution/temporal.md) activity receives a copy of the run context, so `usage=ctx.usage` does not carry the delegate's usage back to the parent run. A tool running as a [Temporal child workflow](durable_execution/temporal.md#usage-and-usage-limits) does carry it back. See [Agent Run Context and Dependencies](durable_execution/temporal.md#agent-run-context-and-dependencies).
 
 The control flow for this example is pretty simple and can be summarised as follows:
 

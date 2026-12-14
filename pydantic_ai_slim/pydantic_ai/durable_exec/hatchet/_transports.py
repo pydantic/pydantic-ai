@@ -170,6 +170,20 @@ class _CallToolWire:
 
 
 @dataclass(kw_only=True)
+class _DynamicCallToolWire(_CallToolWire):
+    """A dynamic toolset's tool call, which also carries the fingerprint of the definition the run discovered.
+
+    A class of its own, so the task inputs of function and MCP tool calls stay what they were before it existed.
+    """
+
+    discovered_fingerprint: str | None = None
+    """A fingerprint of the definition the dynamic toolset returned at discovery.
+
+    It decodes as `None` from an input recorded before it existed, which skips the check.
+    """
+
+
+@dataclass(kw_only=True)
 class _RunContextWire:
     serialized_run_context: dict[str, Any]
 
@@ -238,23 +252,30 @@ class _MCPCallTransport(_JSONTransport[ToolsetCallToolParams, _CallToolWire]):
         )
 
 
-class _DynamicCallTransport(_JSONTransport[DynamicToolsetCallToolParams, _CallToolWire]):
-    wire_type = _CallToolWire
+class _DynamicCallTransport(_JSONTransport[DynamicToolsetCallToolParams, _DynamicCallToolWire]):
+    wire_type = _DynamicCallToolWire
 
-    def to_wire(self, params: DynamicToolsetCallToolParams) -> tuple[_CallToolWire, Any]:
+    def to_wire(self, params: DynamicToolsetCallToolParams) -> tuple[_DynamicCallToolWire, Any]:
         return (
-            _CallToolWire(
+            _DynamicCallToolWire(
                 name=params.name,
                 tool_args=params.tool_args,
                 serialized_run_context=self._serialize(params.ctx),
                 tool_def=params.tool_def,
+                discovered_fingerprint=params.discovered_fingerprint,
             ),
             params.ctx.deps,
         )
 
-    def from_wire(self, wire: _CallToolWire, ctx_deps: Any) -> DynamicToolsetCallToolParams:
+    def from_wire(self, wire: _DynamicCallToolWire, ctx_deps: Any) -> DynamicToolsetCallToolParams:
         ctx = self._deserialize(wire.serialized_run_context, ctx_deps)
-        return DynamicToolsetCallToolParams(wire.name, tool_args=wire.tool_args, ctx=ctx, tool_def=wire.tool_def)
+        return DynamicToolsetCallToolParams(
+            wire.name,
+            tool_args=wire.tool_args,
+            ctx=ctx,
+            tool_def=wire.tool_def,
+            discovered_fingerprint=wire.discovered_fingerprint,
+        )
 
 
 class _GetToolsTransport(_JSONTransport[ToolsetGetToolsParams, _RunContextWire]):

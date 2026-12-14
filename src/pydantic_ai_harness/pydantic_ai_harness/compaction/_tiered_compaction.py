@@ -6,62 +6,52 @@ import logging
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING
 
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._warn import positional_args_deprecated
-from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
-from pydantic_ai_harness.compaction._pinning import reinject_pinned
-from pydantic_ai_harness.compaction._receipts import (
-    drain_receipts,
-    open_receipt_scope,
-    record_receipt,
-    reset_receipt_scope,
+from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
+from pydantic_ai_harness.compaction._handler import (
+    kept_tail_start,
+    reject_trigger_fields,
+    spent_earlier,
+    sum_usage,
+    traced_compaction,
 )
 from pydantic_ai_harness.compaction._shared import (
-    CompactionStrategy,
-    SupportsFocus,
-    compact_with_span,
-    context_for_request,
     estimate_context_tokens,
     estimate_token_count,
-    record_compaction_reclaim,
-    record_failed_compaction,
     record_span_attributes,
-    resolve_token_trigger,
     validate_token_trigger,
 )
-
-if TYPE_CHECKING:
-    from pydantic_ai.models import AbstractModel, ModelRequestContext, ModelRequestParameters
 
 _logger = logging.getLogger(__name__)
 _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escalating', default=False)
 
 
+@reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
 @positional_args_deprecated('tiers', 'target_tokens', 'tokenizer')
 @dataclass
 class TieredCompaction(AbstractCapability[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.
 
-    Runs each tier in order, re-measuring the token count after each, and stops as soon as
-    the conversation fits `target_tokens`.  Order tiers cheap-to-expensive (e.g. clear
-    tool results, deduplicate reads, then summarize) so the expensive summarization tier is
-    only reached when the cheap passes cannot reclaim enough.
+    When compaction is requested, it runs each tier's `compact_history` in order, re-measuring the
+    token count after each, and stops as soon as the conversation fits `target_tokens`. Order tiers
+    cheap-to-expensive (e.g. clear tool results, deduplicate reads, then summarize) so the expensive
+    summarization tier is only reached when the cheap passes cannot reclaim enough. A compaction asked
+    for by hand or by the model (reasons `'manual'` and `'model_requested'`) runs at least one tier,
+    even when the history already fits.
 
-    Each tier's own trigger is bypassed -- `TieredCompaction` drives the tiers directly via
-    their `compact` method and decides when to stop -- so tiers need none.
-
-    On its own trigger, a tier that raises a `skip_on` exception is skipped and escalation
-    moves on to the next tier; other exceptions propagate. A direct `compact` call lets
-    every exception propagate.
+    A tier that can't compact, or fails on any reason but `'manual'`, returns `None` and escalation
+    moves on to the next tier. The compacted history is the last tier's; its usage is the tiers' summed,
+    and its metadata lists the handlers that ran, under `'tiers'`. It decides how far to compact, not
+    when: add `CompactionThreshold` to compact as the conversation grows.
 
     Example:
         ```python
         from pydantic_ai import Agent
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai_harness.compaction import (
             ClearToolResults,
             SummarizingCompaction,
@@ -70,18 +60,23 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
 
         agent = Agent(
             'openai:gpt-4o',
-            capabilities=[TieredCompaction(
-                tiers=[
-                    ClearToolResults(),
-                    SummarizingCompaction(model='openai:gpt-4o-mini'),
-                ],
-                target_tokens=100_000,
-            )],
+            capabilities=[
+                CompactionThreshold(fraction=0.8),
+                TieredCompaction(
+                    tiers=[
+                        ClearToolResults(),
+                        SummarizingCompaction(model='openai:gpt-4o-mini'),
+                    ],
+                    target_fraction=0.5,
+                ),
+            ],
         )
         ```
     """
 
-    tiers: Sequence[CompactionStrategy[AgentDepsT]]
+    strategy_id = 'tiered'
+
+    tiers: Sequence[AbstractCapability[AgentDepsT]]
     """Strategies to apply in order, cheap-to-expensive.  The last is typically a summarizer."""
 
     _: KW_ONLY
@@ -92,10 +87,11 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     """
 
     target_fraction: float | None = field(default=None, kw_only=True)
-    """Target expressed as a fraction of the model's context window, resolved per request.
+    """Target expressed as a fraction of the serving model's context window, resolved per request.
 
-    Use this instead of `target_tokens` when the same agent runs on models with
-    different windows. Mutually exclusive with `target_tokens`.
+    Use this instead of `target_tokens` when the same agent runs on models with different windows. The window is
+    the one the latest response from that model recorded under durable execution, so a replay escalates as far as
+    the recorded run did. Mutually exclusive with `target_tokens`.
     """
 
     context_window: int | None = field(default=None, kw_only=True)
@@ -120,22 +116,9 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     scripts, base64 and compact JSON higher than prose.
     """
 
-    skip_on: tuple[type[Exception], ...] = field(
-        default=(ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior), kw_only=True
-    )
-    """Exceptions that skip a failing tier on this capability's own trigger, rather than failing the run.
-
-    Defaults to model failures, so programming errors and usage limits propagate. Pass `()` to
-    propagate every exception. Includes `UnexpectedModelBehavior`, which a summary tier raises when
-    it exhausts its retries, so the next tier can still shrink the history without that tier's
-    model; `FallbackCompaction.fallback_on` uses the same selection.
-    """
-
     def __post_init__(self) -> None:
         if not self.tiers:
             raise ValueError('tiers must not be empty.')
-        if not all(isinstance(error, type) and issubclass(error, Exception) for error in self.skip_on):
-            raise ValueError('skip_on must contain only Exception subclasses.')
         if self.target_tokens is None and self.target_fraction is None:
             raise ValueError('One of target_tokens or target_fraction must be set.')
         validate_token_trigger(
@@ -147,61 +130,58 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             fraction_name='target_fraction',
         )
 
-    def with_focus(self, focus: str) -> TieredCompaction[AgentDepsT]:
-        """Return a copy whose focus-capable tiers prioritize `focus`.
+    def _target(self, request: CompactionRequest) -> int:
+        """Absolute token target, resolved against the serving model's window when expressed as a fraction."""
+        if self.target_tokens is not None:
+            return self.target_tokens
+        assert self.target_fraction is not None
+        window = target_window(
+            request.messages,
+            request.conversation_request.model,
+            context_window=self.context_window,
+            fallback_context_window=self.fallback_context_window,
+        )
+        return max(1, int(window * self.target_fraction))
 
-        A tiered strategy is focusable when any of its tiers is: the summarizing tier writes
-        the prose, so the hint has to reach it rather than stopping at this wrapper. Tiers that
-        cannot honour a focus are passed through unchanged.
-        """
-        return replace(
-            self,
-            tiers=[tier.with_focus(focus) if isinstance(tier, SupportsFocus) else tier for tier in self.tiers],
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        """Apply tiers in order until the history fits the target or tiers run out. A `focus` reaches every tier."""
+        return await traced_compaction(
+            ctx,
+            strategy=self.strategy_id,
+            request=request,
+            compact=lambda: self._escalate(ctx, request),
+            tokenizer=self.tokenizer,
         )
 
-    def _target(self, model: AbstractModel | str) -> int | None:
-        """Absolute token target, resolved against *model* when expressed as a fraction.
-
-        Returns `None` when *model* is realtime (an `AbstractModel` that is not a request-response
-        `Model`): a realtime session never compacts, so this only guards the widened
-        `RunContext.model` type. `__post_init__` requires one of `target_tokens` /
-        `target_fraction`, so a request-response `Model` never resolves to `None`. #585
-        """
-        return resolve_token_trigger(
-            self.target_tokens, self.target_fraction, model, self.fallback_context_window, self.context_window
-        )
-
-    async def _escalate(
-        self,
-        messages: list[ModelMessage],
-        ctx: RunContext[AgentDepsT],
-        target: int,
-        model_request_parameters: ModelRequestParameters | None = None,
-        skip_on: tuple[type[Exception], ...] = (),
-    ) -> list[ModelMessage]:
-        """Apply tiers in order until the history fits *target* or tiers run out, skipping any raising *skip_on*."""
-        original = messages
+    async def _escalate(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        target = self._target(request)
         # The usage anchor describes the request as it was sent, so a tier's rewrite of older
         # messages is invisible to re-anchoring. Subtract the estimated tokens of the text a
         # tier removed from the anchored baseline instead: the reclaim is measured only on
         # message text, so the baseline's fixed overhead (tool definitions, instructions) is
         # never treated as compacted away. On content the estimator undercounts, this
         # understates the reclaim and escalates a tier early -- the cheap direction.
-        baseline = estimate_context_tokens(messages, self.tokenizer, model_request_parameters=model_request_parameters)
-        heuristic_baseline = estimate_token_count(messages, self.tokenizer)
+        baseline = estimate_context_tokens(
+            request.messages, self.tokenizer, model_request_parameters=request.conversation_request.parameters
+        )
+        heuristic_baseline = estimate_token_count(request.messages, self.tokenizer)
         estimate = baseline
+        # Asked for by hand or by the model: compact even when the history already fits.
+        forced = request.reason in ('manual', 'model_requested')
+        results: list[CompactionResult] = []
+        current = request
         nested = _escalating.get()
         token = _escalating.set(True)
         try:
             for tier in self.tiers:
-                if estimate <= target:
+                if estimate <= target and not (forced and not results):
                     break
-                compacted = await self._run_tier(tier, messages, ctx, skip_on)
-                if compacted is None:
+                result = await _run_tier(ctx, tier, current, [result.usage for result in results])
+                if result is None:
                     continue
-                # Before the next stop decision, so escalation measures the history it would return.
-                messages = reinject_pinned(original, compacted)
-                after = estimate_token_count(messages, self.tokenizer)
+                results.append(result)
+                current = replace(current, messages=result.messages)
+                after = estimate_token_count(result.messages, self.tokenizer)
                 reclaimed = heuristic_baseline - after
                 # The two counts are on different bases, and the anchor's can be the smaller one: content a
                 # provider's tokenizer merges costs it far fewer tokens than the heuristic charges it. Crediting
@@ -227,80 +207,32 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
                 estimate,
                 target,
             )
-        return messages
-
-    async def _run_tier(
-        self,
-        tier: CompactionStrategy[AgentDepsT],
-        messages: list[ModelMessage],
-        ctx: RunContext[AgentDepsT],
-        skip_on: tuple[type[Exception], ...],
-    ) -> list[ModelMessage] | None:
-        """*tier*'s result, or `None` when it raised *skip_on*, recorded and with its receipts discarded."""
-        token = open_receipt_scope()
-        try:
-            compacted = await tier.compact(messages, ctx)
-            receipts = drain_receipts()
-        except skip_on as error:
-            strategy = type(tier).__name__
-            record_failed_compaction(
-                ctx, strategy=strategy, skipped='tier_failed', error=error, messages=messages, tokenizer=self.tokenizer
-            )
-            _logger.warning('`TieredCompaction` skipped its `%s` tier, which raised %s', strategy, type(error).__name__)
+        if not results:
             return None
-        finally:
-            reset_receipt_scope(token)
-        for receipt in receipts:
-            record_receipt(receipt)
-        return compacted
-
-    async def compact(
-        self,
-        messages: list[ModelMessage],
-        ctx: RunContext[AgentDepsT],
-    ) -> list[ModelMessage]:
-        """Apply tiers in order until the history fits the target or tiers run out."""
-        target = self._target(ctx.model)
-        if target is None:
-            # A realtime model has no token target to escalate toward; leave the history as-is.
-            return messages
-        return await self._escalate(messages, ctx, target)
-
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Escalate through the tiers when the conversation exceeds the target."""
-        messages: list[ModelMessage] = list(ctx.messages)
-        # The tiers get the request's context, not the run's: a tier that resolves a model --
-        # a summarizing one, or a `TieredCompaction` nested inside this one -- has to reach the
-        # same conclusion this gate did.
-        request_ctx = context_for_request(ctx, request_context)
-        # Resolved once, so the gate and the escalation loop cannot disagree about the target.
-        target = self._target(request_ctx.model)
-        if target is None or (
-            estimate_context_tokens(
-                messages,
-                self.tokenizer,
-                model_request_parameters=request_context.model_request_parameters,
-            )
-            <= target
-        ):
-            return request_context
-        compacted = await compact_with_span(
-            request_ctx,
-            strategy='TieredCompaction',
-            messages=messages,
-            compact=lambda: self._escalate(
-                messages, request_ctx, target, request_context.model_request_parameters, self.skip_on
-            ),
-            tokenizer=self.tokenizer,
+        last = results[-1]
+        return CompactionResult(
+            messages=last.messages,
+            part=last.part,
+            handler=self.strategy_id,
+            kept_from=kept_tail_start(last.messages, request.messages, last.part),
+            usage=sum_usage([result.usage for result in results]),
+            metadata={'tiers': [result.handler for result in results]},
         )
-        ctx.messages[:] = compacted
-        record_compaction_reclaim(
-            ctx,
-            estimate_token_count(messages, self.tokenizer),
-            estimate_token_count(compacted, self.tokenizer),
-        )
-        return replace(request_context, messages=compacted)
+
+
+async def _run_tier(
+    ctx: RunContext[AgentDepsT],
+    tier: AbstractCapability[AgentDepsT],
+    request: CompactionRequest,
+    spent: Sequence[RequestUsage],
+) -> CompactionResult | None:
+    """Run *tier*, checked against the run's limits with what the earlier tiers *spent*.
+
+    When it raises, no result carries what the earlier tiers spent, so the run's usage counts it.
+    """
+    with spent_earlier(spent):
+        try:
+            return await tier.compact_history(ctx, request)
+        except Exception:
+            ctx.usage.incr(sum_usage(spent))
+            raise

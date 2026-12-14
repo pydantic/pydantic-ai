@@ -123,7 +123,7 @@ CodeMode(tools={'code_mode': True})
 
 These tools stay regular tool calls:
 
-- Framework control tools and native fallbacks.
+- Tools annotated [`model_facing=True`](../tools.md#behavior-annotations) (such as `search_tools`, `load_capability`, and `ComputerUse`'s `computer`, whose results the model has to see itself) and native fallbacks.
 - Deferred tools the model hasn't discovered yet.
 - `requires_approval=True` and external tools, under the default `tools='all'`.
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model never quotes shell inside Python) and `CapabilityCreation`'s `author_capability` (its argument is a whole module). Their other tools, such as `read_file`, are folded in.
@@ -213,8 +213,10 @@ Use `print()` for supplementary logging; printed text is returned alongside the 
 | Final assignment or `None` result with no print output | `{}` |
 | Print output with no final expression or a `None` result | `{'output': '<printed text>'}` |
 | Print output with a plain, non-`None` final expression | `{'output': '<printed text>', 'result': <last expression>}` |
-| Multimodal final expression with no print output | Returned natively for model processing |
-| Print output with a multimodal final expression | List with printed text followed by native multimodal content |
+| A tool's file as the final expression, with no print output | Returned natively for model processing |
+| Print output with a tool's file as the final expression | List with printed text followed by the native file |
+
+A file reaches the model natively when a tool returned it and the snippet returns it unchanged, as the result or as an item of a list or tuple that is the result. That includes a file a tool returned in an earlier run of the REPL that a `repl_store` keeps. Anything else, such as a file the snippet built or edited, or one nested deeper in the result, is returned as data.
 
 When a nested tool returns a [`ToolReturn`](../tools-advanced.md#advanced-tool-returns), the snippet gets its `return_value`. Its `content`, such as a screenshot, never enters the sandbox: it goes to the model with the `run_code` result, in call order, as for a direct tool call.
 
@@ -246,7 +248,7 @@ CodeMode(
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time, sleep, and memory caps, but Monty's default suspension budget stays. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a warning.
 
-In durable workflow code, such as a Temporal or DBOS workflow, `CodeMode` disables `max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay diverge from the recorded workflow. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)). The sleep, memory, and suspension caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
+In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd or pgtask workflow, or a workflow of a [custom engine](../durable_execution/backends.md) that doesn't declare [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code], `CodeMode` disables `max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, and suspension caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
 
 ## Submitting the final output
 
@@ -281,7 +283,7 @@ print(result.output)
 
 The sandbox gets one function per output type, named and typed like the outputs in [`RunContext.output_tools`][pydantic_ai.tools.RunContext.output_tools], whatever the [output mode](../output.md#output-modes). Here that's `final_result`, so the model can write:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - code the model writes in Code Mode, not a Python script" lint="skip"}
 order = await get_order(order_id='ord_8Kq2Zp')
 final_result(order_id=order['id'], customer_id=order['customer'], total_cents=sum(order['lines']))
 ```
@@ -446,7 +448,7 @@ At execution, Code Mode also launches eligible literal calls not yet in flight (
 
 Lookahead stops at a known tool call that isn't eligible, including a `sequential` tool. If `update_record` isn't eligible and `search` is:
 
-```python {test="skip"}
+```python {test="skip - code the model writes in Code Mode, not a Python script"}
 await update_record(key='status', value='ready')
 await search(query='status')  # Runs after the update, not speculatively ahead of it.
 ```
@@ -523,7 +525,7 @@ Each worker is a gRPC stream calling a fixed method at the server root, so a URL
 
 A URL connects without a key. To send metadata such as an `authorization` header, or set other pool options, pass a sync or async function returning a `pydantic_monty.AsyncMontyRemote`; Code Mode builds a pool from it each run. Put credentials there, not in the model's instructions or tool arguments:
 
-```python {test="skip"}
+```python
 from pydantic_monty import AsyncMontyRemote
 
 from pydantic_ai import Agent
@@ -540,7 +542,7 @@ def sandbox_pool() -> AsyncMontyRemote:
 agent = Agent('{{ anthropic:medium }}', capabilities=[CodeMode(monty_sandbox=sandbox_pool)])
 ```
 
-The pool's `request_timeout` (default 10 seconds) adds a per-turn transport deadline, on top of `max_duration_seconds` outside durable workflow code. In durable workflow code, Code Mode disables the execution timer for deterministic replay, and the transport deadline still applies. When turns run as activities (see [Remote turns as activities](#remote-turns-as-activities)), the timer applies again and the factory is called once per turn, so return a new pool from each call.
+The pool's `request_timeout` (default 10 seconds) adds a per-turn transport deadline, on top of `max_duration_seconds` outside durable workflow code. In durable workflow code the engine replays, Code Mode disables the execution timer for deterministic replay, and the transport deadline still applies. When turns run as activities (see [Remote turns as activities](#remote-turns-as-activities)), the timer applies again and the factory is called once per turn, so return a new pool from each call.
 
 Use `https://` unless the network is trusted: the connection carries your agent's tool calls and results.
 
@@ -617,6 +619,31 @@ Each turn uses the `activity_config` you pass to `TemporalDurability`. Its retry
 
 Each turn takes and returns at most 1 MiB. Longer output is cut, tool results that would exceed it fail the snippet with a `ValueError` and reset the session, and nested call arguments over 512 KiB, or of a type Monty can't hand the host, raise `TypeError` in the snippet. If the server no longer has a run's stored state, for example because it expired, Code Mode resets the session and tells the model the connection was lost.
 
+## Azure Durable Task durability
+
+`CodeMode` also works alongside [`AzureDurableTaskDurability`](azure-durable-task.md). Install both integrations:
+
+```bash
+pip/uv-add "pydantic-ai-harness[codemode,azure-durable-task]"
+```
+
+Then follow the [Azure Durable Task guide](azure-durable-task.md) to drive the agent with `run_durable` and register its activities.
+
+Durable Task replays the orchestrator from the start each time an activity finishes, so a snippet that ran in orchestrator code couldn't have a time limit: measuring elapsed time could make replay diverge from the recorded history. Unlike Temporal, whose deadlock detector fails a workflow task that doesn't yield within 2 seconds, Durable Task also never stops orchestrator code that blocks, so nothing would stop a model-written `while True: pass`. Under Azure Durable Task, Code Mode therefore never runs a snippet in orchestrator code. It runs each turn as an activity, as in [Remote turns as activities](#remote-turns-as-activities), where `max_duration_seconds` and `max_memory` apply, and that needs:
+
+- `monty_sandbox` set to a trusted Monty server that stores sessions. Its snapshots can keep tool results and mounted-file contents the snippet never returns, so restrict access to the session store and give it a retention policy fit for that data.
+- No `os_access`.
+- No `mount` in `'overlay'` mode, the default, or with `write_bytes_limit`. The activity worker reads `'read-only'` and `'read-write'` mounts, so their directories must exist wherever turn activities run.
+- A `CodeMode` with an `id`, `'code_mode'` by default, that's on the agent when it's built, not one a `DynamicCapability` returns.
+
+Any other configuration fails the run with a `UserError` on its first `run_code` call, naming the changes it needs, and so does a server that stores no sessions. Nested calls to durable tools are activities, which `asyncio.gather` schedules concurrently; a tool that opts out with `metadata={'azure_durable_task': False}` runs inline and again on replay, so it must not write or have other side effects. A sandbox sleep is a durable timer, and replay reads each turn's result from history. Other durable engines are unchanged: this applies to Azure Durable Task only, until Monty has a deterministic step budget ([pydantic/monty#1457](https://github.com/pydantic/monty/issues/1457)). Turns use the `capability_options` retry policy you pass to `AzureDurableTaskDurability`. Durable Task doesn't stop a running activity, so `max_duration_seconds` is what bounds a turn; with `resource_limits='unlimited'`, only a pool factory's own `request_timeout` does.
+
+Three things to know about what Azure keeps and allows here:
+
+- **Orchestration history.** A host module's return value is an input to the next `monty_turn` activity, so Azure stores it in the orchestration's history even when the snippet returns only an aggregate. This is separate from the agent's [message history](../message-history.md), which holds only what the snippet returns. Keep sensitive data out of host module results where you can, and restrict who can read orchestration history.
+- **Writable mounts.** A `'read-write'` mount has no Monty byte quota on this path, since `write_bytes_limit` isn't available. Prefer `'read-only'`, and for `'read-write'` use a dedicated, quota-limited scratch directory that can tolerate repeated writes: an activity can retry after a write succeeds but before its result is recorded. Put integrity-sensitive writes behind tools that deduplicate retries.
+- **Turn count.** Each pause for the host, such as a tool call or a `time.sleep(0)`, ends a turn, so a snippet that loops on one schedules a `monty_turn` activity per iteration, and each adds to the orchestration's history and replay work. `max_suspensions` caps that per REPL session, but `run_code(restart=True)` starts a new session with a fresh budget, and nothing caps turns across a whole agent run. A run's turns are at most its `run_code` calls times `max_suspensions`, so keep `max_suspensions` low enough for your history size and bound the `run_code` calls with [usage limits](../agent.md#usage-limits), such as `tool_calls_limit`.
+
 ## Observability
 
 With [Logfire](https://pydantic.dev/logfire) or any OpenTelemetry backend, each `run_code` span fans out into spans for its nested tool calls ([setup](../logfire.md#using-logfire)).
@@ -648,6 +675,8 @@ for msg in result.all_messages():
             tool_calls = metadata['tool_calls']  # dict[str, ToolCallPart]
             tool_returns = metadata['tool_returns']  # dict[str, ToolReturnPart]
 ```
+
+Once compaction clears a `run_code` result, each of its `tool_returns` entries keeps its keys but its content becomes `[cleared with the enclosing result]`.
 
 ## Recognizing `run_code` calls
 
@@ -822,7 +851,7 @@ Calls into a module behave like this:
 - **Values** cross as Monty converts them, so tuples, sets, `bytes` and dates arrive unchanged. A value it can't convert fails the snippet with a `TypeError`. Return plain data.
 - **Not tool calls**: module calls don't count toward `max_tool_calls` (each one counts toward `max_suspensions`, as every sandbox pause does), and they don't appear in the message history or in the `run_code` metadata. They emit no spans of their own; instrument your functions if you want them traced.
 
-Under durable execution, module functions run in workflow code, as `os_access` does, so they run again when a [Temporal](#temporal-durability) workflow replays or a DBOS or Prefect workflow recovers. Keep them to reads that return the same result each time. Put side effects in a tool the engine records as an activity, step or task (under DBOS, one decorated with `@DBOS.step`; see [Tools with side effects](../durable_execution/dbos.md#tools-with-side-effects)), and make it idempotent, since a recorded call can still run again if it fails before its result is saved.
+Under durable execution, module functions run in workflow code, as `os_access` does, so they run again when a [Temporal](#temporal-durability) workflow or an [Azure Durable Task](#azure-durable-task-durability) orchestration replays, or a DBOS or Prefect workflow recovers. Keep them to cheap reads that return the same result each time: under Azure Durable Task they run on the orchestrator thread, outside the snippet's time limit. Put side effects in a tool the engine records as an activity, step or task (under DBOS, one decorated with `@DBOS.step`; see [Tools with side effects](../durable_execution/dbos.md#tools-with-side-effects)), and make it idempotent, since a recorded call can still run again if it fails before its result is saved.
 
 ## Sandbox restrictions
 
@@ -830,7 +859,7 @@ Code runs inside [Monty](https://github.com/pydantic/monty), a sandboxed Python 
 
 - No third-party imports. Allowed stdlib modules: `sys`, `typing`, `asyncio`, `math`, `json`, `re`, `unicodedata`, `datetime`, `time`, `random`, `os`, `pathlib`, `collections`, `itertools`, `functools`, `dataclasses`, `copy`, `base64`, `binascii`, `bisect`, `csv`, `decimal`, `fnmatch`, `hashlib`, `os.path`, `tomllib`, `annotationlib`, `colorsys`, `keyword`, `stat`, `statistics` (each must be imported before use). [Host modules](#host-modules) adds modules of your own.
 - `asyncio.gather(...)` takes positional awaitables but no keyword arguments. Other task creation and wait APIs are unavailable.
-- No clock or randomness by default: `datetime.datetime.now()`, `datetime.date.today()`, `time.time()`, and unseeded `random` fail unless an `os_access` handler implements them (the built-in `OSAccess` does), or, for the clock, `os_policy` sets one. `time.sleep` and `asyncio.sleep` really wait, up to the sleep allowance in [Resource limits](#resource-limits); in a Temporal workflow a sleep is a durable timer.
+- No clock or randomness by default: `datetime.datetime.now()`, `datetime.date.today()`, `time.time()`, and unseeded `random` fail unless an `os_access` handler implements them (the built-in `OSAccess` does), or, for the clock, `os_policy` sets one. `time.sleep` and `asyncio.sleep` really wait, up to the sleep allowance in [Resource limits](#resource-limits); in a Temporal workflow or an Azure Durable Task orchestration a sleep is a durable timer.
 - No `import *`.
 - Filesystem I/O needs an `os_access` handler or a `mount`; `os.getenv` / `os.environ` need an `os_access` handler.
 - Approval-required (`requires_approval=True`) and external (`kind='external'`) tools stay native under `tools='all'`, so their deferred calls pause the run as usual; an explicit selector can still sandbox them. A sandboxed call that needs approval or is deferred, including one from a toolset wrapped with `.approval_required()` or a tool that raises `ApprovalRequired` or `CallDeferred` from its body (both keep `kind='function'`), needs a `HandleDeferredToolCalls` (or equivalent) capability to resolve it inline; without one, it raises an error the model sees as a retry. In a durable run, such as a DBOS workflow, a `UserError` from a sandboxed call fails the run instead of reaching the model, as it does for a direct tool call. This covers the error for a call no handler resolved and an engine's refusal to wait for a handler's answer.
