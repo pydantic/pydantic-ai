@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Literal
+from typing import Literal
 
 import anyio
 import pytest
@@ -556,14 +556,20 @@ async def test_git_scopes_ignore_config_helpers_and_hooks(
 async def test_git_is_asked_only_for_what_a_session_scope_can_show(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Without file tool calls there is no commit to read: only a turn's search for other changes runs Git."""
     asked: list[str] = []
-    for name in ('git', 'run_git'):
-        real = getattr(changes_module, name)
+    git, run_git = changes_module.git, changes_module.run_git
 
-        async def spy(workspace: Path, *args: str, _real: Any = real, **kwargs: Any) -> Any:
-            asked.append(args[0])
-            return await _real(workspace, *args, **kwargs)
+    async def spy_git(workspace: Path, *args: str, input: bytes | None = None, timeout: float | None = None) -> str:
+        asked.append(args[0])
+        return await git(workspace, *args, input=input, timeout=timeout)
 
-        monkeypatch.setattr(changes_module, name, spy)
+    async def spy_run_git(
+        workspace: Path, *args: str, input: bytes | None = None, timeout: float | None = None
+    ) -> bytes:
+        asked.append(args[0])
+        return await run_git(workspace, *args, input=input, timeout=timeout)
+
+    monkeypatch.setattr(changes_module, 'git', spy_git)
+    monkeypatch.setattr(changes_module, 'run_git', spy_run_git)
     history = History()
     assert (await session_changes(history.messages, repo, scope='session')).files == []
     assert asked == []
