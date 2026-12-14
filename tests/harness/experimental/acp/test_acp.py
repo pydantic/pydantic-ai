@@ -1099,6 +1099,10 @@ class TestStopReason:
         responses = [m for m in follow_up_messages if isinstance(m, ModelResponse)]
         assert len(responses) == 1
         assert bool(calls) == after_tool_call
+        prompts = [
+            part.content for message in follow_up_messages for part in message.parts if isinstance(part, UserPromptPart)
+        ]
+        assert prompts == [['go'], ['three']] if after_tool_call else [['one'], ['two'], ['three']]
 
     async def test_tool_calls_limit_commits_the_turn_without_the_unrun_calls(self) -> None:
         """A limit hit before a response's tool calls run leaves those calls out of the committed history."""

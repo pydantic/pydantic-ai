@@ -803,6 +803,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         tools already ran. Its usage covers the completed passes and every response the interrupted
         pass received before the limit, including one the history leaves out because its tool
         calls never ran: those tokens were spent.
+
+        A turn ended by a refusal with no text answers `refusal` and commits the prompt and the tool
+        calls that ran, without the refused response.
         """
         conn = self._conn
         assert conn is not None
@@ -907,9 +910,12 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         if not captured:
             return history
         _add_interrupted_pass_usage(usage, captured, history)
-        committable = _committable_history(captured, turn.started)
-        refused = [m for m in committable[-1:] if isinstance(m, ModelResponse) and m.finish_reason == 'content_filter']
-        return committable[:-1] if refused and isinstance(exc, ContentFilterError) else committable
+        if not isinstance(exc, ContentFilterError):
+            return _committable_history(captured, turn.started)
+        # The model received the prompt and its tools ran, so nothing is trimmed from the front. The refused
+        # response ends `captured` when the graph raised for it; `RaiseContentFilterError` raises before the
+        # response is appended, so then it ends with a request and nothing is dropped.
+        return captured[:-1] if isinstance(captured[-1], ModelResponse) else captured
 
     async def _send_usage_update(
         self,
