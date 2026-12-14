@@ -509,6 +509,9 @@ class TestShellBackgroundEvents:
             backend.status = status
             assert await job.status() == (True, None)
             assert not backend.reads  # never loaded
+        # Under the size cap, nesting deep enough to exhaust the parser on some Pythons still reads as running.
+        backend.status = b'[' * 2000 + b']' * 2000
+        assert await job.status() == (True, None)
 
     async def test_windows_liveness_without_a_readable_start_time_checks_the_pid(self) -> None:
         """Not a VCR test: an unreadable or rewritten `wrapper.started` falls back to `Get-Process` on the PID alone."""
@@ -1236,7 +1239,7 @@ class TestShellJobWatcherAndReports:
             assert [part.tool_call_id for part in _job_notices(result.all_messages())] == ['call_1']
             assert not watcher.waiting('conv-a')
 
-    async def test_wake_if_waiting_closed_queue_and_empty_event_handle(self) -> None:
+    async def test_wake_if_waiting_and_empty_event_handle(self) -> None:
         """Not a VCR test: pins `wake_if_waiting()` and `CommandBackgroundedEvent(job=None)` handling."""
         active_conv = 'conv-a'
         wakes = 0

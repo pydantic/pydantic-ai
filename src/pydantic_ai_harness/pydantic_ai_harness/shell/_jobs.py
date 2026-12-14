@@ -773,7 +773,7 @@ def _parse_exit_code(text: str | None) -> int | None:
         return None
     try:
         payload: object = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):  # a command can rewrite it, nested past the parser's depth on some Pythons
         return None
     return metadata_exit_code(payload)
 
