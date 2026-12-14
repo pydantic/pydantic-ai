@@ -1095,3 +1095,18 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 ```
 
 The toolset emits Pydantic AI `instructions` that nudge the agent to call the matching `harness_*` tool before generating. Pass `add_instructions=False` to suppress and supply routing guidance from your own system prompt.
+
+### pydantic-ai-importly {#importly-tools}
+
+[`pydantic-ai-importly`](https://pypi.org/project/pydantic-ai-importly/) gives an agent tools for turning a video or audio link into files, transcripts and metadata, as a `FunctionToolset` subclass. `ImportlyToolset` registers three agent-callable tools: `import_media` returns a time-limited download link to the file, or to just a clip of it; `get_transcript` returns a timestamped transcript, using a video's own captions when it has them and speech-to-text when it doesn't; and `get_metadata` returns the title, duration, uploader and similar fields. It works with YouTube, TikTok, X, Instagram, Vimeo, podcasts and 1,000+ other sites, including from servers, where fetching these links often fails.
+
+You will need to install the `pydantic-ai-importly` package and set an Importly API key in the `IMPORTLY_API_KEY` environment variable (free to try, no card, at <https://www.importly.io>), or pass `api_key=` to the constructor. `max_cost_dollars=` caps what a single tool call may spend.
+
+```python {test="skip - needs pydantic-ai-importly, which the docs tests do not install" lint="skip"}
+from pydantic_ai import Agent
+from pydantic_ai_importly import ImportlyToolset
+
+toolset = ImportlyToolset()
+
+agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+```
