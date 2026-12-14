@@ -96,6 +96,6 @@ async def checkpoints(db: PGTaskDatabase, task_id: str) -> dict[StepKey, JSONVal
 
 
 def tool_result(stored: JSONValue) -> JSONValue:
-    """The result in a stored tool checkpoint, which also holds the fingerprint of the call's arguments."""
+    """The result in a stored tool checkpoint, which also holds the call's arguments."""
     assert isinstance(stored, dict) and stored.keys() == {'__pydantic_ai_harness_tool_args__', 'checkpoint'}, stored
     return stored['checkpoint']

@@ -45,7 +45,7 @@ CASES = {'plain': False, 'with_retry': True}
 # Fixture key -> whether the first `report_finding` call raises `ModelRetry`, and the tool calls a resumed run makes
 # again. `with_retry_before_control_flow_checkpoints` was recorded before a `ModelRetry` was checkpointed, so a task in
 # flight across that upgrade runs the retried call again, and only that call. The `_before_tool_args` cases were
-# recorded before a tool step stored its arguments' fingerprint, and replay unchecked.
+# recorded before a tool step stored its arguments, and replay unchecked.
 RESUMED: dict[str, tuple[bool, list[str]]] = {
     'plain': (False, []),
     'with_retry': (True, []),

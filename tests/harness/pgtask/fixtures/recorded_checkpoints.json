@@ -90,7 +90,10 @@
       "analyst__function_toolset__findings.call_tool:report_finding",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": "9be328c64f52c36a916584af14b140b31f3966b3e0dca66011670ed19ff28296",
+        "__pydantic_ai_harness_tool_args__": {
+          "title": "p99 up",
+          "severity": "high"
+        },
         "checkpoint": {
           "kind": "tool_return",
           "result": "recorded p99 up (high)"
@@ -101,7 +104,9 @@
       "analyst__function_toolset__metrics.call_tool:query_metrics",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": "b22aaa3b2ef8b5dd5edcb4740419c873f19b4ae77f84346447610160e55ac983",
+        "__pydantic_ai_harness_tool_args__": {
+          "query": "errors"
+        },
         "checkpoint": {
           "kind": "tool_return",
           "result": {
@@ -141,7 +146,10 @@
       "analyst__mcp_server__calc.call_tool",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": "206f7b5543e6f2ef39bf334988fd7097b725caeed16588cd9d785480f2f0f8f6",
+        "__pydantic_ai_harness_tool_args__": {
+          "a": 2,
+          "b": 3
+        },
         "checkpoint": {
           "kind": "tool_return",
           "result": 5
@@ -152,7 +160,9 @@
       "analyst__function_toolset__knowledge.call_tool:search_knowledge",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": "307e21674fc56ea4583e67afb1ee6e8767cbe2d4a9c587ba75842c560d64bdd1",
+        "__pydantic_ai_harness_tool_args__": {
+          "term": "deploys"
+        },
         "checkpoint": {
           "kind": "tool_return",
           "result": {
@@ -271,7 +281,10 @@
       "analyst__function_toolset__findings.call_tool:report_finding",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": "b2711a1fcd6f8f55963ee21dfdd098275e8df50e412cb4b10a7da251340a0314",
+        "__pydantic_ai_harness_tool_args__": {
+          "title": "p99 up",
+          "severity": "bogus-high"
+        },
         "checkpoint": {
           "kind": "model_retry",
           "message": "severity must be low or high"
@@ -309,7 +322,10 @@
       "analyst__function_toolset__findings.call_tool:report_finding",
       1,
       {
-        "__pydantic_ai_harness_tool_args__": "9be328c64f52c36a916584af14b140b31f3966b3e0dca66011670ed19ff28296",
+        "__pydantic_ai_harness_tool_args__": {
+          "title": "p99 up",
+          "severity": "high"
+        },
         "checkpoint": {
           "kind": "tool_return",
           "result": "recorded p99 up (high)"
@@ -320,7 +336,9 @@
       "analyst__function_toolset__metrics.call_tool:query_metrics",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": "b22aaa3b2ef8b5dd5edcb4740419c873f19b4ae77f84346447610160e55ac983",
+        "__pydantic_ai_harness_tool_args__": {
+          "query": "errors"
+        },
         "checkpoint": {
           "kind": "tool_return",
           "result": {
@@ -360,7 +378,10 @@
       "analyst__mcp_server__calc.call_tool",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": "206f7b5543e6f2ef39bf334988fd7097b725caeed16588cd9d785480f2f0f8f6",
+        "__pydantic_ai_harness_tool_args__": {
+          "a": 2,
+          "b": 3
+        },
         "checkpoint": {
           "kind": "tool_return",
           "result": 5
@@ -371,7 +392,9 @@
       "analyst__function_toolset__knowledge.call_tool:search_knowledge",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": "307e21674fc56ea4583e67afb1ee6e8767cbe2d4a9c587ba75842c560d64bdd1",
+        "__pydantic_ai_harness_tool_args__": {
+          "term": "deploys"
+        },
         "checkpoint": {
           "kind": "tool_return",
           "result": {

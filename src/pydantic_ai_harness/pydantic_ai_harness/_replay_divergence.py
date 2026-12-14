@@ -2,26 +2,25 @@
 
 Absurd and pgtask look a step up by name and encounter order alone, so a replay that reaches a tool call with other
 arguments, after a code change or in a Code Mode snippet that took another branch, would read the recorded result of
-a different call. Each tool step stores a fingerprint of its arguments with its result, and a replay checks it. A
-checkpoint written before fingerprints existed replays unchecked.
+a different call. Each tool step stores the call's arguments with its result, and a replay compares them. A checkpoint
+written before arguments were stored replays unchecked.
 """
 
 from __future__ import annotations
 
-import hashlib
+import dataclasses
 import json
 from collections.abc import Awaitable, Callable
-from typing import Any, cast
+from typing import cast
 
+from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
 
 from pydantic_ai.durable_exec import DurableOperationId, ToolsetCallToolId
-from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import ToolsetTool
 
 from ._retry_after import Step
 
-__all__ = ('ReplayDivergenceError', 'checked_replay', 'fingerprinted', 'step_checking_args', 'tool_args_fingerprint')
+__all__ = ('ReplayDivergenceError', 'checked_replay', 'step_checking_args', 'tool_call_args', 'with_args')
 
 _ARGS_KEY = '__pydantic_ai_harness_tool_args__'
 _CHECKPOINT_KEY = 'checkpoint'
@@ -31,58 +30,34 @@ class ReplayDivergenceError(RuntimeError):
     """A replayed tool call's arguments differ from those of the call its checkpoint recorded."""
 
 
-def tool_args_fingerprint(operation_id: DurableOperationId, cache_key: tuple[object, ...]) -> str | None:
-    """A stable hash of a tool call's arguments, or `None` for another operation.
-
-    The arguments are the tool call cache key's `tool_args`, validated, so they hold each defaulted field. The tool's
-    parameter schema (the key's tool or tool definition) normalizes them: a field, at any depth, whose value is its
-    default is left out, so a deploy that adds a defaulted field doesn't make a replay diverge, and a set's items are
-    sorted, as their order varies between processes.
-    """
+def tool_call_args(operation_id: DurableOperationId, cache_key: tuple[object, ...]) -> object:
+    """A tool call's validated arguments as JSON, with a set's items sorted, or `None` for another operation."""
     if not isinstance(operation_id, ToolsetCallToolId):
         return None
-    _, tool_args, _, tool = cache_key
+    _, tool_args, _, _ = cache_key
     assert isinstance(tool_args, dict), 'a tool call cache key is `(name, tool_args, ctx, tool)`'
-    tool_def = tool.tool_def if isinstance(tool, ToolsetTool) else tool
-    schema = tool_def.parameters_json_schema if isinstance(tool_def, ToolDefinition) else {}
-    args: dict[str, Any] = to_jsonable_python(tool_args, by_alias=True, serialize_unknown=True)
-    defs: dict[str, Any] = schema.get('$defs', {})
-    if len(args) == 1 and next(iter(args)) not in schema.get('properties', {}):
-        # A function whose one parameter is model-like has that model's schema as its own.
-        [(name, value)] = args.items()
-        normalized = {name: _normalized(value, schema, defs)}
-    else:
-        normalized = _normalized(args, schema, defs)
-    return hashlib.sha256(_canonical(normalized).encode()).hexdigest()
+    return _plain(cast(object, tool_args))
 
 
-def _normalized(value: object, schema: dict[str, Any], defs: dict[str, Any]) -> object:
-    """`value` without the fields at their default, and with the items of a set sorted, by its JSON `schema`."""
+def _plain(value: object) -> object:
+    """`value` as JSON, with each set's items sorted, as their order varies between processes."""
+    value = _fields(value)
     if isinstance(value, dict):
-        [object_schema, *_] = _variants('object', schema, defs)
-        fields: dict[str, dict[str, Any]] = object_schema.get('properties', {})
-        extra: Any = object_schema.get('additionalProperties')
-        extra_schema = cast(dict[str, Any], extra) if isinstance(extra, dict) else {}
-        return {
-            key: _normalized(item, fields.get(key, extra_schema), defs)
-            for key, item in cast(dict[str, object], value).items()
-            if 'default' not in fields.get(key, {}) or _canonical(fields[key]['default']) != _canonical(item)
-        }
-    if isinstance(value, list):
-        variants = _variants('array', schema, defs)
-        items = [_normalized(item, variants[0].get('items', {}), defs) for item in cast(list[object], value)]
-        return sorted(items, key=_canonical) if all(s.get('uniqueItems') for s in variants) else items
+        return {str(key): _plain(item) for key, item in cast(dict[object, object], value).items()}
+    if isinstance(value, list | tuple):
+        return [_plain(item) for item in cast(list[object], value)]
+    if isinstance(value, set | frozenset):
+        return sorted((_plain(item) for item in cast(set[object], value)), key=_canonical)
+    return to_jsonable_python(value, serialize_unknown=True)
+
+
+def _fields(value: object) -> object:
+    """A model's or dataclass's fields by name, so a set in them is sorted too; any other `value` as it is."""
+    if isinstance(value, BaseModel):
+        return {name: getattr(value, name) for name in type(value).model_fields}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
     return value
-
-
-def _variants(kind: str, schema: dict[str, Any], defs: dict[str, Any]) -> list[dict[str, Any]]:
-    """The schemas of `kind` that `schema`, or one of its union's variants, allows; a value is normalized by them."""
-    variants = [_resolved(s, defs) for s in [schema, *schema.get('anyOf', [])]]
-    return [s for s in variants if s.get('type') == kind] or [{}]
-
-
-def _resolved(schema: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any]:
-    return defs.get(schema['$ref'].rpartition('/')[2], {}) if '$ref' in schema else schema
 
 
 def _canonical(value: object) -> str:
@@ -90,19 +65,36 @@ def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(',', ':'))
 
 
-def fingerprinted(fingerprint: str, checkpoint: object) -> dict[str, object]:
-    """The checkpoint stored for a tool step: its result with the fingerprint of the call's arguments."""
-    return {_ARGS_KEY: fingerprint, _CHECKPOINT_KEY: checkpoint}
+def _matches(recorded: object, current: object) -> bool:
+    """Whether `current` matches the `recorded` arguments; an object key the recording didn't have is ignored.
+
+    A field added since the recording, such as a new optional parameter or model field, holds its default in the
+    current arguments only, and the call is the same.
+    """
+    if isinstance(recorded, dict) and isinstance(current, dict):
+        recorded_fields, current_fields = cast(dict[str, object], recorded), cast(dict[str, object], current)
+        return all(
+            key in current_fields and _matches(item, current_fields[key]) for key, item in recorded_fields.items()
+        )
+    if isinstance(recorded, list) and isinstance(current, list):
+        recorded_items, current_items = cast(list[object], recorded), cast(list[object], current)
+        return len(recorded_items) == len(current_items) and all(map(_matches, recorded_items, current_items))
+    return _canonical(cast(object, recorded)) == _canonical(current)
 
 
-def checked_replay(name: str, fingerprint: str, stored: object) -> object:
+def with_args(args: object, checkpoint: object) -> dict[str, object]:
+    """The checkpoint stored for a tool step: its result with the call's arguments."""
+    return {_ARGS_KEY: args, _CHECKPOINT_KEY: checkpoint}
+
+
+def checked_replay(name: str, args: object, stored: object) -> object:
     """The result in a stored tool checkpoint, raising `ReplayDivergenceError` if it recorded other arguments."""
     if not isinstance(stored, dict):
         return stored
     record = cast(dict[str, object], stored)
     if record.keys() != {_ARGS_KEY, _CHECKPOINT_KEY}:
         return record
-    if record[_ARGS_KEY] != fingerprint:
+    if not _matches(record[_ARGS_KEY], args):
         raise ReplayDivergenceError(
             f'The replayed tool step {name!r} was called with different arguments than the call its checkpoint '
             'recorded, so the replay has diverged from the original run, for instance because the code changed or '
@@ -111,12 +103,10 @@ def checked_replay(name: str, fingerprint: str, stored: object) -> object:
     return record[_CHECKPOINT_KEY]
 
 
-async def step_checking_args(
-    name: str, body: Callable[[], Awaitable[object]], *, step: Step, fingerprint: str
-) -> object:
-    """Run `body` as the tool step `name`, recording `fingerprint` with its result and checking it on a replay."""
+async def step_checking_args(name: str, body: Callable[[], Awaitable[object]], *, step: Step, args: object) -> object:
+    """Run `body` as the tool step `name`, recording `args` with its result and checking them on a replay."""
 
     async def recorded() -> object:
-        return fingerprinted(fingerprint, await body())
+        return with_args(args, await body())
 
-    return checked_replay(name, fingerprint, await step(name, recorded))
+    return checked_replay(name, args, await step(name, recorded))

@@ -165,8 +165,9 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   under the old names, so after a crash the renamed calls run again.
 - A tool call that a replay reaches with different arguments than the call its saved step recorded, for
   example after a code change or when a Code Mode snippet takes another branch, fails the run with
-  `ReplayDivergenceError` instead of returning the other call's saved result. A parameter or model field left at
-  its default isn't compared, so adding an optional one doesn't fail in-flight tasks.
+  `ReplayDivergenceError` instead of returning the other call's saved result. Each saved step keeps the call's
+  arguments, and a field added since then isn't compared, so adding an optional parameter or model field doesn't
+  fail in-flight tasks.
 - Tool results are saved as JSON, so tools must return values that can be converted to JSON. A
   result that can't be fails the task, and pgtask retries it until `max_attempts` runs out. If a
   saved result no longer matches the type the call returns, the run fails with

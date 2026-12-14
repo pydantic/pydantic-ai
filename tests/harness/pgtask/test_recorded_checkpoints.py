@@ -42,7 +42,7 @@ GOLDEN: dict[str, list[tuple[str, int, JSONValue]]] = json.loads(
 # Case -> whether the first `report_finding` call raises `ModelRetry`, for the runs the current code records.
 CASES = {'plain': False, 'with_retry': True}
 # The same, for every recorded run. The `_before_tool_args` cases were recorded before a tool step stored its
-# arguments' fingerprint, and replay unchecked.
+# arguments, and replay unchecked.
 RESUMED = {**CASES, 'plain_before_tool_args': False, 'with_retry_before_tool_args': True}
 
 

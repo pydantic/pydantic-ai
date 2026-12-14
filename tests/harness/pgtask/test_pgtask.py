@@ -10,7 +10,7 @@ from __future__ import annotations
 import gc
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Callable
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 import anyio
 import pytest
@@ -148,6 +148,38 @@ class _Query(BaseModel):
 class _QueryWithDefaults(BaseModel):
     term: str
     limit: int = Field(10, alias='maxResults')
+    tags: list[str] = Field(default_factory=list[str])
+
+
+class _Cat(BaseModel):
+    kind: Literal['cat']
+
+
+class _Dog(BaseModel):
+    kind: Literal['dog']
+
+
+class _DogWithDefaults(BaseModel):
+    kind: Literal['dog']
+    good: bool = True
+
+
+def _with_pet(pet: Annotated[_Cat | _Dog, Field(discriminator='kind')]) -> str:
+    return 'ok'
+
+
+def _with_pet_with_defaults(
+    pet: Annotated[_Cat | _DogWithDefaults, Field(discriminator='kind')],
+) -> str:  # pragma: no cover
+    return 'ok'
+
+
+def _with_limit(limit: int = 10) -> str:
+    return 'ok'
+
+
+def _with_higher_limit(limit: int = 20) -> str:  # pragma: no cover
+    return 'ok'
 
 
 def _with_query(query: _Query | None, flag: bool = False) -> str:
@@ -196,13 +228,9 @@ _REPLAYS: dict[
     str, tuple[Callable[..., str], dict[str, object], Callable[..., str], dict[str, object] | None, bool]
 ] = {
     'nested-default-added': (_with_query, {'query': {'term': 'a'}}, _with_query_with_defaults, None, False),
-    'nested-value-changed': (
-        _with_query,
-        {'query': {'term': 'a'}},
-        _with_query_with_defaults,
-        {'query': {'term': 'a', 'maxResults': 5}},
-        True,
-    ),
+    'nested-value-changed': (_with_query, {'query': {'term': 'a'}}, _with_query, {'query': {'term': 'b'}}, True),
+    'union-variant-default-added': (_with_pet, {'pet': {'kind': 'dog'}}, _with_pet_with_defaults, None, False),
+    'default-changed': (_with_limit, {}, _with_higher_limit, None, True),
     'zero-for-false-default': (_with_number_or_flag, {}, _with_number_or_flag, {'value': 0}, True),
     'one-model-default-added': (_with_one_model, {'term': 'a'}, _with_one_model_with_defaults, None, False),
     'dict-value-default-added': (
@@ -630,8 +658,8 @@ class TestReplay:
         assert calls == ['a']
 
     @pytest.mark.parametrize('case', _REPLAYS)
-    async def test_replay_compares_arguments_by_the_tools_schema(self, pgtask_db: PGTaskDatabase, case: str) -> None:
-        """A replay diverges only when the arguments differ beyond defaults left out and the order of a set's items."""
+    async def test_replay_compares_arguments_with_the_recorded_call(self, pgtask_db: PGTaskDatabase, case: str) -> None:
+        """A replay diverges when a recorded argument differs, not when a field is new or a set's items are reordered."""
         before, before_args, after, after_args, diverges = _REPLAYS[case]
         tools = [FunctionToolset[object](id='tools'), FunctionToolset[object](id='tools')]
         for toolset, function in zip(tools, (before, after)):

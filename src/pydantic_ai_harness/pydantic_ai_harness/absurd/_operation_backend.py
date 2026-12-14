@@ -21,7 +21,7 @@ from .._non_retryable import (
     recorded_failure,
     step_recording_non_retryable,
 )
-from .._replay_divergence import checked_replay, fingerprinted, tool_args_fingerprint
+from .._replay_divergence import checked_replay, tool_call_args, with_args
 from .._retry_after import (
     MINIMUM_RETRY_AFTER_CAP,
     MODEL_OPERATION_IDS,
@@ -31,7 +31,7 @@ from .._retry_after import (
 )
 from ._context import current_async_task_context
 
-# A tool-call checkpoint holds the raw return value, next to the fingerprint of the call's arguments. A `ToolReturn`,
+# A tool-call checkpoint holds the raw return value, next to the call's arguments. A `ToolReturn`,
 # a result carrying `side_effects`, or a result holding file items (whose record a raw value can't carry) has no raw
 # form, so it goes under this key.
 #
@@ -180,19 +180,19 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
                 maximum=maximum,
             )
             return await step_recording_non_retryable(name, body, step=step)
-        fingerprint = tool_args_fingerprint(operation_id, cache_key)
-        if fingerprint is None:
+        args = tool_call_args(operation_id, cache_key)
+        if args is None:
             return await step_recording_non_retryable(name, body, step=task_ctx.step)
 
         handle = await task_ctx.begin_step(name)
         if handle.done:
-            return _from_checkpoint(checked_replay(name, fingerprint, handle.state))
+            return _from_checkpoint(checked_replay(name, args, handle.state))
         try:
             payload = await body()
         except Exception as error:
             if not journals_failure(error):
                 raise
-            await task_ctx.complete_step(handle, fingerprinted(fingerprint, recorded_failure(error)))
+            await task_ctx.complete_step(handle, with_args(args, recorded_failure(error)))
             raise
         assert is_str_dict(payload)
         kind = payload.get('kind')
@@ -200,5 +200,5 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
             return payload
         # Fail on a result kind this backend doesn't know, rather than silently not checkpointing it.
         assert kind in _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS, kind
-        stored = await task_ctx.complete_step(handle, fingerprinted(fingerprint, _to_checkpoint(payload)))
-        return _from_checkpoint(checked_replay(name, fingerprint, stored))
+        stored = await task_ctx.complete_step(handle, with_args(args, _to_checkpoint(payload)))
+        return _from_checkpoint(checked_replay(name, args, stored))
