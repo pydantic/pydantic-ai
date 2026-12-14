@@ -571,6 +571,7 @@ async def process_tool_calls(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     output_parts: list[_messages.ModelRequestPart],
     output_final_result: deque[result.FinalResult[NodeRunEndT]] | None = None,
+    tool_call_request_metadata: dict[str, dict[str, Any]] | None = None,
 ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
     """Process a model response's tool calls, honoring the `end_strategy`.
 
@@ -624,6 +625,7 @@ async def process_tool_calls(
         tool_calls=tool_calls,
         tool_call_results=tool_call_results,
         tool_call_metadata=tool_call_metadata,
+        tool_call_request_metadata=tool_call_request_metadata,
         tool_call_answered_by=dict(tool_call_answered_by or {}),
         ctx=ctx,
         output_parts=output_parts,
@@ -679,6 +681,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     final_result: result.FinalResult[NodeRunEndT] | None
     tool_call_answered_by: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
     """Who answered each deferred call, keyed by `tool_call_id`, recorded on its `ToolReturnPart.answered_by`."""
+    tool_call_request_metadata: dict[str, dict[str, Any]] | None = None
 
     # Derived from the inputs in `__post_init__`.
     call_kinds: list[ToolDefinitionKind | Literal['unknown']] = dataclasses.field(init=False)
@@ -1093,10 +1096,16 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             try:
                 if isinstance(deferred_result, ToolApproved):
                     metadata = self.tool_call_metadata.get(call.tool_call_id) if self.tool_call_metadata else None
+                    request_metadata = (
+                        self.tool_call_request_metadata.get(call.tool_call_id)
+                        if self.tool_call_request_metadata
+                        else None
+                    )
                     validated = await self._validate_approved_call(
                         call,
                         approved=deferred_result,
                         metadata=metadata,
+                        request_metadata=request_metadata,
                         answered_by=self.tool_call_answered_by.get(call.tool_call_id),
                     )
                 else:
@@ -1115,6 +1124,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         *,
         approved: ToolApproved,
         metadata: dict[str, Any] | None,
+        request_metadata: dict[str, Any] | None = None,
         answered_by: str | None,
     ) -> ValidatedToolCall[DepsT]:
         """Validate an approved tool call, applying any handler-supplied `override_args`.
@@ -1124,7 +1134,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         validate_call = call
         if approved.override_args is not None:
             validate_call = dataclasses.replace(call, args=approved.override_args)
-        validated = await self.tool_manager.validate_tool_call(validate_call, approved=True, metadata=metadata)
+        validated = await self.tool_manager.validate_tool_call(
+            validate_call, approved=True, metadata=metadata, request_metadata=request_metadata
+        )
         if answered_by is None:
             return validated
         # Carried on the call's context for the `execute_tool` span, which a denied call never opens.
@@ -1813,11 +1825,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             if not isinstance(handler_result, ToolApproved):
                 continue
             call_metadata = handler_results.metadata.get(call.tool_call_id)
+            request_metadata = self.deferred_metadata.get(call.tool_call_id)
             try:
                 handler_validated_calls[call.tool_call_id] = await self._validate_approved_call(
                     call,
                     approved=handler_result,
                     metadata=call_metadata,
+                    request_metadata=request_metadata,
                     answered_by=handler_results.answered_by.get(call.tool_call_id),
                 )
             except exceptions.UnexpectedModelBehavior:  # pragma: no cover

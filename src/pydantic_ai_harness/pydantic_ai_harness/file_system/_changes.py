@@ -5,7 +5,9 @@ from __future__ import annotations
 import difflib
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any
 
+from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness.file_system._events import (
     MAX_DIFF_SOURCE_CHARS,
@@ -136,20 +138,35 @@ class Change:
         diff, truncated = unified_diff(old, new, path=path)
         return cls(path=path, root_dir=root_dir, operation=operation, diff=diff, truncated=truncated)
 
-    async def request(self, ctx: RunContext[AgentDepsT]) -> str | None:
+    async def request(self, ctx: RunContext[AgentDepsT], *, content_hash: str | None = None) -> str | None:
         """Announce the change to the run's listeners.
 
         Returns the tool result for the model when a listener cancelled the
-        change, or `None` when it may proceed.
+        change, or `None` when it may proceed. Raises `ApprovalRequired` when
+        a listener called `require_approval()` and none cancelled it.
         """
         event = FileChangeRequestedEvent(
             path=self.path, root_dir=self.root_dir, operation=self.operation, diff=self.diff, truncated=self.truncated
         )
         await ctx.emit(event)
-        if not event.cancelled:
-            return None
-        reason = event.cancel_reason or 'cancelled by a listener'
-        return f'[{self.path!r} {_REFUSALS[self.operation]}: {reason}]'
+        if event.cancelled:
+            reason = event.cancel_reason or 'cancelled by a listener'
+            return f'[{self.path!r} {_REFUSALS[self.operation]}: {reason}]'
+        if event.approval_required:
+            metadata: dict[str, Any] = {
+                'file_system': {
+                    'path': self.path,
+                    'root_dir': self.root_dir,
+                    'operation': self.operation,
+                    'diff': self.diff,
+                    'truncated': self.truncated,
+                    'content_hash': content_hash,
+                }
+            }
+            if event.approval_reason is not None:
+                metadata['reason'] = event.approval_reason
+            raise ApprovalRequired(metadata=metadata)
+        return None
 
     def edited(self, *, content_hash: str) -> FileEditedEvent:
         """The notification for this change once `edit_file` has applied it."""

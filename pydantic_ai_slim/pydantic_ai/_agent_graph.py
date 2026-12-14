@@ -2076,11 +2076,13 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 tool_call_results[part.tool_call_id] = 'skip'
 
         # Skip ModelRequestNode and go directly to CallToolsNode
+        deferred_requests = ctx.state.conversation_deferred_tool_requests
         return CallToolsNode[DepsT, NodeRunEndT](
             last_model_response,
             tool_call_results=tool_call_results,
             tool_call_metadata=deferred_tool_results.metadata or None,
             tool_call_answered_by=deferred_tool_results.answered_by or None,
+            tool_call_request_metadata=(deferred_requests.metadata or None) if deferred_requests is not None else None,
             user_prompt=self.user_prompt,
         )
 
@@ -6112,6 +6114,8 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
 
     Keyword-only, so the positional parameters that predate it keep their positions.
     """
+    tool_call_request_metadata: dict[str, dict[str, Any]] | None = field(default=None, kw_only=True)
+    """Metadata from `DeferredToolRequests.metadata` when resuming a paused run, keyed by `tool_call_id`."""
     user_prompt: str | Sequence[_messages.UserContent] | None = None
     """Optional user prompt to include alongside tool call results.
 
@@ -6515,6 +6519,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                     tool_calls=self._unanswered(tool_calls),
                     tool_call_results=self.tool_call_results,
                     tool_call_metadata=self.tool_call_metadata,
+                    tool_call_request_metadata=self.tool_call_request_metadata,
                     tool_call_answered_by=self.tool_call_answered_by,
                     final_result=final_result,
                     ctx=ctx,

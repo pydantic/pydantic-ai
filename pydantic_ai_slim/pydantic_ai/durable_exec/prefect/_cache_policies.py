@@ -156,6 +156,7 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         'messages': value.messages,
         'tool_call_approved': value.tool_call_approved,
         'tool_call_metadata': value.tool_call_metadata,
+        'tool_call_request_metadata': value.tool_call_request_metadata,
         'retry': value.retry,
         'max_retries': value.max_retries,
         'run_step': value.run_step,

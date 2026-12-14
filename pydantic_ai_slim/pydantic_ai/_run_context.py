@@ -339,6 +339,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
     """Whether a tool call that required approval has now been approved."""
     tool_call_metadata: Any = None
     """Metadata from `DeferredToolResults.metadata[tool_call_id]`, available when `tool_call_approved=True`."""
+    tool_call_request_metadata: Any = None
+    """Metadata from `DeferredToolRequests.metadata[tool_call_id]` when resuming an approved call."""
     partial_output: bool = False
     """Whether the output passed to an output validator is partial."""
     run_id: str | None = None

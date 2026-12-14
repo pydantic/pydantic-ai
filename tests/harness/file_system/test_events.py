@@ -13,8 +13,8 @@ import anyio
 import anyio.to_thread
 import pytest
 
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, on_event
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, on_event
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolResultEvent,
@@ -1036,3 +1036,189 @@ class TestFileChangeRequests:
 
         assert (tmp_path / 'direct.txt').read_text() == 'bye\n'
         assert (tmp_path / 'made').is_dir()
+
+
+@dataclass(kw_only=True)
+class ApprovalAskingListener(AbstractCapability[None]):
+    """Asks for deferred approval on every announced file change."""
+
+    reason: str | None = None
+
+    @on_event(FileChangeRequestedEvent)
+    async def _on_request(self, ctx: RunContext[None], event: FileChangeRequestedEvent) -> None:
+        event.require_approval(self.reason)
+
+
+class TestFileSystemDeferredApproval:
+    @pytest.mark.parametrize(
+        ('setup', 'tool_name', 'json_args', 'operation', 'expected_hash'),
+        [
+            ('old\n', 'edit_file', '{"path":"target.txt","old_text":"old","new_text":"new"}', 'edit', _hash('old\n')),
+            ('old\n', 'write_file', '{"path":"target.txt","content":"new\\n"}', 'write', _hash('old\n')),
+            (None, 'write_file', '{"path":"target.txt","content":"new\\n"}', 'write', '<absent>'),
+            (None, 'create_directory', '{"path":"made"}', 'create_directory', None),
+        ],
+    )
+    async def test_require_approval_pauses_with_diff_and_hash(
+        self,
+        tmp_path: Path,
+        setup: str | None,
+        tool_name: str,
+        json_args: str,
+        operation: FileOperation,
+        expected_hash: str | None,
+    ) -> None:
+        if setup is not None:
+            (tmp_path / 'target.txt').write_text(setup)
+
+        agent = Agent(
+            _tool_model(tool_name, json_args),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[FileSystem[None](), ApprovalAskingListener(reason='needs human')],
+        )
+        result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [c.tool_call_id for c in result.output.approvals] == ['call_1']
+        meta = result.output.metadata['call_1']
+        assert meta['reason'] == 'needs human'
+        fs_meta = meta['file_system']
+        assert fs_meta['operation'] == operation
+        assert fs_meta['root_dir'] == _root(tmp_path)
+        assert fs_meta['content_hash'] == expected_hash
+        assert fs_meta['truncated'] is False
+        if operation == 'create_directory':
+            assert fs_meta['path'] == 'made'
+            assert fs_meta['diff'] == ''
+            assert not (tmp_path / 'made').exists()
+        else:
+            assert fs_meta['path'] == 'target.txt'
+            assert '-old' in fs_meta['diff'] or '+new' in fs_meta['diff']
+            if setup is not None:
+                assert (tmp_path / 'target.txt').read_text() == setup
+            else:
+                assert not (tmp_path / 'target.txt').exists()
+
+    async def test_cancel_takes_precedence_over_require_approval(self, tmp_path: Path) -> None:
+        (tmp_path / 'target.txt').write_text('old\n')
+
+        agent = Agent(
+            _tool_model('edit_file', '{"path":"target.txt","old_text":"old","new_text":"new"}'),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[FileSystem[None](), ApprovalAskingListener(reason='ask'), Listener(cancel=True, reason='nope')],
+        )
+        result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+
+        assert result.output == 'done'
+        assert (tmp_path / 'target.txt').read_text() == 'old\n'
+
+    async def test_deferred_approval_resumes_with_conversation(self, tmp_path: Path) -> None:
+        target = tmp_path / 'target.txt'
+        target.write_text('old\n')
+
+        agent = Agent(
+            _tool_model('edit_file', '{"path":"target.txt","old_text":"old","new_text":"new"}'),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[FileSystem[None](), ApprovalAskingListener()],
+        )
+        paused = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+        assert isinstance(paused.output, DeferredToolRequests)
+        assert paused.conversation.deferred_tool_requests is not None
+
+        resumed = await agent.run(
+            conversation=paused.conversation,
+            deferred_tool_results=paused.conversation.deferred_tool_requests.build_results(approve_all=True),
+            workspace=LocalWorkspaceBackend(tmp_path),
+        )
+        assert resumed.output == 'done'
+        assert target.read_text() == 'new\n'
+
+    @pytest.mark.parametrize(
+        ('setup', 'tool_name', 'json_args', 'external_content'),
+        [
+            ('old\nother\n', 'edit_file', '{"path":"target.txt","old_text":"old","new_text":"new"}', 'old\nchanged\n'),
+            ('old\n', 'write_file', '{"path":"target.txt","content":"new\\n"}', 'changed\n'),
+            (None, 'write_file', '{"path":"target.txt","content":"new\\n"}', 'appeared\n'),
+        ],
+    )
+    async def test_deferred_approval_fails_as_conflict_when_file_changed(
+        self,
+        tmp_path: Path,
+        setup: str | None,
+        tool_name: str,
+        json_args: str,
+        external_content: str,
+    ) -> None:
+        target = tmp_path / 'target.txt'
+        if setup is not None:
+            target.write_text(setup)
+
+        async def approve_after_external_edit(
+            ctx: RunContext[None], requests: DeferredToolRequests
+        ) -> DeferredToolResults:
+            await anyio.Path(target).write_text(external_content)
+            return requests.build_results(approve_all=True)
+
+        agent = Agent(
+            _tool_model(tool_name, json_args),
+            deps_type=type(None),
+            capabilities=[
+                FileSystem[None](),
+                ApprovalAskingListener(),
+                HandleDeferredToolCalls(approve_after_external_edit),
+            ],
+        )
+        result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+
+        assert result.output == 'done'
+        assert target.read_text() == external_content
+        retries = [
+            part
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        ]
+        assert any('Conflict:' in part.model_response_str(wrap_if_error=False) for part in retries)
+
+    async def test_permissions_ask_then_filesystem_require_approval(self, tmp_path: Path) -> None:
+        from pydantic_ai_harness.permissions import Permissions
+
+        target = tmp_path / 'target.txt'
+        target.write_text('old\n')
+
+        agent = Agent(
+            _tool_model('edit_file', '{"path":"target.txt","old_text":"old","new_text":"new"}'),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                Permissions('read-only'),
+                FileSystem[None](),
+                ApprovalAskingListener(reason='review diff'),
+            ],
+        )
+        first = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+        assert isinstance(first.output, DeferredToolRequests)
+        assert 'file_system' not in first.output.metadata.get('call_1', {})
+        assert first.conversation.deferred_tool_requests is not None
+
+        # Approving Permissions lets FileSystem run, compute the diff, and ask for diff approval.
+        second = await agent.run(
+            conversation=first.conversation,
+            deferred_tool_results=first.conversation.deferred_tool_requests.build_results(approve_all=True),
+            workspace=LocalWorkspaceBackend(tmp_path),
+        )
+        assert isinstance(second.output, DeferredToolRequests)
+        assert second.output.metadata['call_1']['reason'] == 'review diff'
+        assert second.output.metadata['call_1']['file_system']['content_hash'] == _hash('old\n')
+        assert second.conversation.deferred_tool_requests is not None
+
+        third = await agent.run(
+            conversation=second.conversation,
+            deferred_tool_results=second.conversation.deferred_tool_requests.build_results(approve_all=True),
+            workspace=LocalWorkspaceBackend(tmp_path),
+        )
+        assert third.output == 'done'
+        assert target.read_text() == 'new\n'

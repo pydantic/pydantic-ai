@@ -138,9 +138,17 @@ class FileChangeRequestedEvent(
     truncated: bool
     cancelled: bool = False
     cancel_reason: str | None = None
+    approval_required: bool = False
+    approval_reason: str | None = None
 
     def cancel(self, reason: str | None = None) -> None:
         """Stop the change from being applied; a `reason` given by any listener reaches the model."""
         self.cancelled = True
         if reason is not None or self.cancel_reason is None:
             self.cancel_reason = reason
+
+    def require_approval(self, reason: str | None = None) -> None:
+        """Hold the change for deferred approval; `reason`, if given, travels in `ApprovalRequired.metadata`."""
+        self.approval_required = True
+        if reason is not None or self.approval_reason is None:
+            self.approval_reason = reason

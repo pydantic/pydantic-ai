@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Concatenate, ParamSpec, TypeVar
+from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 
 import anyio
 import anyio.to_thread
@@ -201,6 +201,18 @@ No file hashes to a bracketed marker, so one that appears while the create is
 announced fails the check before the write even when it is empty -- which the
 empty file's own hash would have matched.
 """
+
+
+def _approved_file_system_state(ctx: RunContext[Any] | None) -> dict[str, Any] | None:
+    """Return the `file_system` metadata from a resumed deferred approval, if `FileSystem` raised it."""
+    if ctx is None or not ctx.tool_call_approved:
+        return None
+    for source in (ctx.tool_call_metadata, ctx.tool_call_request_metadata):
+        if isinstance(source, dict):
+            fs_meta: object = cast(dict[str, Any], source).get('file_system')
+            if isinstance(fs_meta, dict):
+                return cast(dict[str, Any], fs_meta)
+    return None
 
 
 @dataclass(frozen=True)
@@ -1300,15 +1312,24 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
 
             # Outside a run nothing is announced: the diff is for listeners, and the
             # check of `expected_hash` just before the write is the whole contract.
+            approved = _approved_file_system_state(ctx)
             guard = expected_hash if entry is not None else None
-            if ctx is not None:
+            if approved is not None:
+                approved_hash = approved.get('content_hash')
+                if isinstance(approved_hash, str):
+                    guard = approved_hash
+            elif ctx is not None:
                 old, guard = await self._announced_state(
                     scope, resolved, path, exists=entry is not None, expected_hash=expected_hash
                 )
                 change = Change.propose(
                     **self._event_location(scope, resolved), operation='write', old=old, new=content
                 )
-                if (refusal := await self._request(scope, ctx, change, path=path, resolved=resolved)) is not None:
+                if (
+                    refusal := await self._request(
+                        scope, ctx, change, path=path, resolved=resolved, content_hash=guard
+                    )
+                ) is not None:
                     return refusal
 
             if guard is not None:
@@ -1324,7 +1345,14 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         return f'Wrote {len(content)} chars ({lines} lines) to {path}.{self._hash_suffix(new_hash)}'
 
     async def _request(
-        self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, change: Change, *, path: str, resolved: str
+        self,
+        scope: _Scope,
+        ctx: RunContext[AgentDepsT] | None,
+        change: Change,
+        *,
+        path: str,
+        resolved: str,
+        content_hash: str | None = None,
     ) -> str | None:
         """Announce `change` and confirm that `path` still passes the access checks afterwards.
 
@@ -1334,7 +1362,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         """
         if ctx is None:
             return None
-        if (refusal := await change.request(ctx)) is not None:
+        if (refusal := await change.request(ctx, content_hash=content_hash)) is not None:
             return refusal
         if await self._safe_resolve(scope, path, write=True) != resolved:  # pragma: no cover
             # Resolution is textual, so the same path resolves the same way unless the
@@ -1470,17 +1498,27 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 old=shown,
                 new=new_raw.decode('utf-8', errors='replace'),
             )
-            if (refusal := await self._request(scope, ctx, change, path=path, resolved=resolved)) is not None:
-                return refusal
-            if ctx is not None:
-                # A listener may take a while (a human approving the diff, say). The
-                # edit was computed from `text`, so the write checks that the file
-                # still holds it, and reports a file deleted in the meantime as missing.
-                try:
-                    now = await scope.workspace.read_bytes(resolved)
-                except FileNotFoundError as exc:
-                    raise FileNotFoundError(f'File not found: {path}') from exc
-                check_expected_hash(path, bytes_hash(now), current_hash)
+            approved = _approved_file_system_state(ctx)
+            if approved is not None:
+                approved_hash = approved.get('content_hash')
+                if isinstance(approved_hash, str):
+                    check_expected_hash(path, current_hash, approved_hash)
+            else:
+                if (
+                    refusal := await self._request(
+                        scope, ctx, change, path=path, resolved=resolved, content_hash=current_hash
+                    )
+                ) is not None:
+                    return refusal
+                if ctx is not None:
+                    # A listener may take a while (a human approving the diff, say). The
+                    # edit was computed from `text`, so the write checks that the file
+                    # still holds it, and reports a file deleted in the meantime as missing.
+                    try:
+                        now = await scope.workspace.read_bytes(resolved)
+                    except FileNotFoundError as exc:
+                        raise FileNotFoundError(f'File not found: {path}') from exc
+                    check_expected_hash(path, bytes_hash(now), current_hash)
             await scope.workspace.write_bytes(resolved, new_raw)
         new_hash = bytes_hash(new_raw)
         if ctx is not None:
@@ -2428,8 +2466,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if not await self._nearest_existing_is_dir(scope, resolved):
             raise ModelRetry(f'Path {path!r} has a parent that is not a directory.')
         change = Change.propose(**self._event_location(scope, resolved), operation='create_directory')
-        if (refusal := await self._request(scope, ctx, change, path=path, resolved=resolved)) is not None:
-            return refusal
+        if _approved_file_system_state(ctx) is None:
+            if (refusal := await self._request(scope, ctx, change, path=path, resolved=resolved)) is not None:
+                return refusal
         # The checks above already named these collisions; here they mean the
         # path changed while the change was announced. A directory that
         # appeared in the meantime was not created here, so it is not reported.

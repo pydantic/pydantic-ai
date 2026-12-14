@@ -704,6 +704,7 @@ class ToolManager(Generic[AgentDepsT]):
         allow_partial: bool,
         approved: bool = False,
         metadata: Any = None,
+        request_metadata: Any = None,
     ) -> RunContext[AgentDepsT]:
         """Build the execution context for a tool call."""
         assert self.ctx is not None
@@ -724,6 +725,7 @@ class ToolManager(Generic[AgentDepsT]):
             max_retries=tool.max_retries,
             tool_call_approved=approved,
             tool_call_metadata=metadata,
+            tool_call_request_metadata=request_metadata,
             # Who answered an approval is for that call alone, not the calls a wrapper (`run_code`) dispatches inside it.
             _answered_by=None,
             partial_output=allow_partial,
@@ -1092,6 +1094,7 @@ class ToolManager(Generic[AgentDepsT]):
         *,
         approved: bool = False,
         metadata: Any = None,
+        request_metadata: Any = None,
         wrap_validation_errors: bool = True,
     ) -> ValidatedToolCall[AgentDepsT]:
         """Validate tool arguments without executing the tool.
@@ -1119,6 +1122,7 @@ class ToolManager(Generic[AgentDepsT]):
             call: The tool call part to validate.
             approved: Whether the tool call has been approved.
             metadata: Additional metadata from DeferredToolResults.metadata.
+            request_metadata: Additional metadata from DeferredToolRequests.metadata.
             wrap_validation_errors: If True (default), wrap `ValidationError` / `ModelRetry`
                 as `ToolRetryError` on the returned `ValidatedToolCall.validation_error`,
                 count the call against the retry budget, and add it to `failed_tools`.
@@ -1138,7 +1142,14 @@ class ToolManager(Generic[AgentDepsT]):
 
         try:
             _name, tool = self._resolve_tool(call)
-            ctx = self._build_tool_context(call, tool, allow_partial=False, approved=approved, metadata=metadata)
+            ctx = self._build_tool_context(
+                call,
+                tool,
+                allow_partial=False,
+                approved=approved,
+                metadata=metadata,
+                request_metadata=request_metadata,
+            )
             # The tool call's own context, so the validate hooks, the tool's `args_validator` and code they call
             # without a `RunContext` find the call they belong to, as in the execute phase.
             with set_current_run_context(ctx):
@@ -1594,6 +1605,7 @@ class ToolManager(Generic[AgentDepsT]):
         *,
         approved: bool = False,
         metadata: Any = None,
+        request_metadata: Any = None,
         wrap_validation_errors: bool = True,
         on_deferred_requests: InlineDeferredRequestsHandler | None = None,
         on_inline_deferred: InlineDeferredResultHandler | None = None,
@@ -1612,6 +1624,7 @@ class ToolManager(Generic[AgentDepsT]):
             call: The tool call part to handle.
             approved: Whether the tool call has been approved.
             metadata: Additional metadata from DeferredToolResults.metadata.
+            request_metadata: Additional metadata from DeferredToolRequests.metadata.
             wrap_validation_errors: If True (default), validation failures surface as
                 `ToolRetryError` (after counting against the retry budget) or
                 `ToolFailedError` (without consuming the retry budget). If False, the
@@ -1651,6 +1664,7 @@ class ToolManager(Generic[AgentDepsT]):
                 call,
                 approved=approved,
                 metadata=metadata,
+                request_metadata=request_metadata,
                 wrap_validation_errors=wrap_validation_errors,
             )
         except BaseException:

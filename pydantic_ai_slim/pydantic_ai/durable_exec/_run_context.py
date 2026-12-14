@@ -342,6 +342,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
             'tool_name': ctx.tool_name,
             'tool_call_approved': ctx.tool_call_approved,
             'tool_call_metadata': ctx.tool_call_metadata,
+            'tool_call_request_metadata': ctx.tool_call_request_metadata,
             'retry': ctx.retry,
             'max_retries': ctx.max_retries,
             'run_step': ctx.run_step,
