@@ -150,7 +150,7 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
             items = _substitute(part.content_items(), supported, converted)
             if items is None:
                 return part
-            return replace(part, content=items if isinstance(part.content, list) else items[0])
+            return replace(part, content=items if isinstance(part.content, (list, tuple)) else items[0])
         return part
 
     async def _convert(

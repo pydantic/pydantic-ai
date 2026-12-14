@@ -97,7 +97,7 @@ class WebPlugin(Plugin[WebSettings]):
         """This launch's port, replacing the saved one, as `pax --web --port` sets it."""
         self.listen: str | None = None
         """This launch's address, replacing the saved one: loopback for a launcher's `pax --web --token-file`."""
-        # The composer it asks in follows the session asking, as the host does; the picker is the loading session's.
+        # Composer, screen, and picker console all follow the session asking.
         terminal = (
             TerminalAnswerer(full_screen=host.full_screen, console=host.console, composer=host.ask_in_composer)
             if host.console.is_terminal
@@ -118,15 +118,22 @@ class WebPlugin(Plugin[WebSettings]):
             return (observer,)
         questions = _OfferedQuestions(AskUser(answerer=self.service.answerer), offered=lambda: not self.own_agent)
         own_approvals = HandleDeferredToolCalls[None](self._own_agent_approvals)
-        return (observer, questions, approval_handler(self.service.answerer.approve), own_approvals)
+        return (
+            observer,
+            questions,
+            approval_handler(self.service.answerer.approve, approve_plan=self.service.answerer.approve_plan),
+            own_approvals,
+        )
 
     def get_commands(self) -> Sequence[Command]:
         return (
-            Command(
-                name='web',
-                description='Open this session in your browser; /web stop ends the web UI',
-                handler=self.command,
-                complete=lambda args: ('start', 'stop', 'status') if len(args) <= 1 else (),
+            Command.subcommands(
+                'web',
+                'Open this session in your browser; /web stop ends the web UI',
+                {'start': self._start_command, 'stop': self._stop_command, 'status': self._status_command},
+                default='start',
+                usage=USAGE,
+                during_turn=True,
                 args_during_turn=True,
             ),
         )
@@ -135,32 +142,32 @@ class WebPlugin(Plugin[WebSettings]):
         # With `ask_user` taken over, its call header and answer lines still belong in the transcript.
         return render_question(event) if self.settings.ask_user else None
 
-    async def command(self, args: list[str]) -> str:
-        if args in ([], ['start']):
-            started = self.url is None
-            url = await self.start()
-            if self.settings.open_browser:
-                page = await to_thread.run_sync(_launch_page, url)
-                previous, self._launch_page = self._launch_page, page
-                if previous is not None:
-                    await to_thread.run_sync(partial(previous.unlink, missing_ok=True))
-                # A `$BROWSER` command with `%s` runs in the foreground until the browser quits.
-                await to_thread.run_sync(open_browser, page.as_uri(), abandon_on_cancel=True)
-            return f'Web UI {"running" if started else "already running"} at {url}' + (
-                '' if self.settings.host in LOOPBACK else '\nOther machines can reach it: keep the link private.'
-            )
-        if args == ['stop']:
-            if self.url is None:
-                return 'The web UI is not running.'
-            if not self.host.console.is_terminal:
-                raise ValueError('The browser is the only way to drive this Pax. Press Ctrl+C where it runs to quit.')
-            await self.stop()
-            return 'Web UI stopped.'
-        if args == ['status']:
-            if self.url is None:
-                return 'The web UI is not running. Start it with /web.'
-            return f'Web UI at {self.url} with {self.service.hub.clients} browser(s) connected.'
-        raise ValueError(USAGE)
+    async def _start_command(self) -> str:
+        started = self.url is None
+        url = await self.start()
+        if self.settings.open_browser:
+            page = await to_thread.run_sync(_launch_page, url)
+            previous, self._launch_page = self._launch_page, page
+            if previous is not None:
+                await to_thread.run_sync(partial(previous.unlink, missing_ok=True))
+            # A `$BROWSER` command with `%s` runs in the foreground until the browser quits.
+            await to_thread.run_sync(open_browser, page.as_uri(), abandon_on_cancel=True)
+        return f'Web UI {"running" if started else "already running"} at {url}' + (
+            '' if self.settings.host in LOOPBACK else '\nOther machines can reach it: keep the link private.'
+        )
+
+    async def _stop_command(self) -> str:
+        if self.url is None:
+            return 'The web UI is not running.'
+        if not self.host.console.is_terminal:
+            raise ValueError('The browser is the only way to drive this Pax. Press Ctrl+C where it runs to quit.')
+        await self.stop()
+        return 'Web UI stopped.'
+
+    def _status_command(self) -> str:
+        if self.url is None:
+            return 'The web UI is not running. Start it with /web.'
+        return f'Web UI at {self.url} with {self.service.hub.clients} browser(s) connected.'
 
     async def start(self) -> str:
         """Start serving, once; return the address with this launch's token."""

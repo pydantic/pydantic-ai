@@ -73,6 +73,17 @@ def import_source(name: str) -> ImportSource | None:
     return next((source for source in IMPORT_SOURCES if source == name), None)
 
 
+def held_with(summary: ConversationSummary, model: str | None) -> bool:
+    """Whether `summary` was held with `model`, so `model` has already seen its text.
+
+    No recorded model means Pax's default, unless the session came from another agent: an import,
+    or a fork of one, which leads its tags with the source and whose model is unknown.
+    """
+    if summary.model != model:
+        return False
+    return summary.model is not None or not (summary.tags and import_source(summary.tags[0]))
+
+
 def source_of(summary: ConversationSummary) -> ImportSource | None:
     """The agent a session was imported from, or `None` for Pax's own.
 
@@ -119,6 +130,9 @@ class ImportedSession:
 
     def messages(self) -> list[ModelMessage]:
         """Read the whole transcript. Blocking file IO, so call it off the event loop."""
+        # Only the local user's own sessions, from the other agent's home directory (`CLAUDE_CONFIG_DIR` or
+        # `CODEX_HOME`), are read, so what they typed stays a `UserPromptPart` at user authority. A session file
+        # from anywhere else must not get that: its prompts are another party's words, not this user's.
         return _SOURCES[self.source].messages(self.path)
 
     def tasks(self) -> list[DelegationTask]:

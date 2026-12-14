@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "`DurabilityEngineSpec.replays_orchestrator_code` defaults to `True` instead of `False` (ruling 976 B). In v2.80.0 nothing read the field, and `CodeMode` dropped `max_duration_seconds` under every durable engine. This PR makes `CodeMode` read the field, so the `True` default keeps that v2.80.0 behavior for an engine that doesn't declare it. Every built-in engine sets the field explicitly (Prefect and Render to `False`), so none changes.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14855"
+}
