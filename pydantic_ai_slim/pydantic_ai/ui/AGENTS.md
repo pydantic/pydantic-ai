@@ -11,7 +11,7 @@ Other guides own the neighbouring code. Read the one that matches the change:
 
 The user-facing rules are in [docs/ui/overview.md](../../../docs/ui/overview.md), and the security boundaries are in [THREAT_MODEL.md](../../../THREAT_MODEL.md). Pax has its own web client and is not covered here.
 
-last checked: 2026-12-11 @ d9b15e6c19a5642af5ab91e75a743bde9dd64886
+last checked: 2026-12-11 @ 6d691e399ea0d87c1ecfc135bea4bec277ab42e5
 
 ## What the area is for
 
@@ -47,7 +47,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 
 - Client history is untrusted, whoever wrote the frontend. Every protocol cleans it in `UIAdapter.sanitize_messages()`, not in its own loader (#5228, #6169). Sanitizing doesn't authenticate the client, or prove that a tool call or approval came from a real paused run. With server-held history, only the client's new turn is sanitized. Caller-supplied `message_history` is trusted and is not sanitized.
 - `sanitize_messages()` runs last. Any step that drops or merges client messages goes before it in `_run_message_history()`, because it strips the unanswered tool calls at the end of the history and has to see the final end.
-- By default it drops client system prompts and instruction parts and resets `instructions`; drops `FileUrl`s that are not `http(s)` (#5228); resets `force_download` (#5571); drops `UploadedFile`s and URLs that name a provider-stored file (#6232, #16480); drops `CapabilityPart`s (#11935) and the reserved `__pydantic_ai__` metadata; and resets `workspace_ref` (#6492), `ui_visibility` (#14645) and `answered_by` (#15972). [docs/ui/overview.md](../../../docs/ui/overview.md#trust-model-for-client-submitted-messages) owns the user-facing list, this one names the sources, and `test_every_message_field_has_a_sanitize_policy` records the decision for every field.
+- By default it drops client system prompts and instruction parts and resets `instructions`; drops `FileUrl`s that are not `http(s)` (#5228); resets `force_download` (#5571); drops `UploadedFile`s, URLs that name a provider-stored file (#6232, #16480) and YouTube URLs (#16934); drops `CapabilityPart`s (#11935) and the reserved `__pydantic_ai__` metadata; and resets `workspace_ref` (#6492), `ui_visibility` (#14645) and `answered_by` (#15972). [docs/ui/overview.md](../../../docs/ui/overview.md#trust-model-for-client-submitted-messages) owns the user-facing list, this one names the sources, and `test_every_message_field_has_a_sanitize_policy` records the decision for every field.
 - Trusting more is opt-in, one named flag per decision, with the secure value as the default. A new flag is a `UIAdapter` field that `from_request()` and `dispatch_request()` accept, and the `test_*_visible_in_base_adapter_signatures` tests in `tests/test_ui.py` get a sibling.
 - `manage_system_prompt='client'` hands over the system prompt, client `instructions`, and the system voice of `'no_output'` retry feedback. It hands over nothing else: capability parts and the reserved metadata are still dropped.
 - With `'server'`, the server's own prompts in trusted history are kept. Only the prompt that opens the history and copies of the agent's own prompt are replaced (#13798).
@@ -94,6 +94,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - A rejected response is marked with its own event and is followed by a new message (#15126).
 - Streaming and `dump_messages()` draw the same message boundaries (#11391).
 - Generators are closed in the task that ran them, the user's callbacks included (#15819).
+- `encode_stream()` sends a `: keepalive` SSE comment while a run is quiet. It is a comment, not a protocol event, so no client state depends on it. The idle timeout never cancels a pull from the run halfway: on asyncio, one task pulls the source for its whole life (#13839).
 
 ### Backwards compatibility and version drift (especially AG-UI)
 

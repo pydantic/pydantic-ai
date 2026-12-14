@@ -167,6 +167,46 @@ The search still rejects over-long queries, refuses a conversation-scoped search
 
 A source counts as searchable when it has a `search` method, even if it also implements `HistorySource`.
 
+## When the model searches
+
+The instruction `ConversationSearch` adds follows `search_when`:
+
+- `'when_needed'` (default): search when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with. This can start a search on a task that looks fully specified.
+- `'always'`: search before acting. It costs more per task. `domain` names what the past runs are about, as in `domain='customer support'`.
+
+For models your evals show under-search, such as `gpt-*` or small models, ask only those models to search before acting; [#17043](https://github.com/pydantic/pydantic-ai/issues/17043) measured the trade-off. Turn off `ConversationSearch`'s own instruction and send both of its lines through [ModelInstructions](../capabilities/model-instructions.md), where the first matching pattern wins and `'*'` covers the other models:
+
+```python {run_agent="agent"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import ModelInstructions
+from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
+from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
+
+store = InMemoryStepStore()
+when_needed = (
+    'The `search_conversation_history` tool searches earlier turns and past runs of this conversation, '
+    'including what compaction dropped from your context. Search them when the task depends on earlier work. '
+    "Even when a task looks fully specified, check first if it names someone or something there's history with."
+)
+always = (
+    'Before acting, use `search_conversation_history` to search earlier turns and past runs of this conversation, '
+    'including what compaction dropped from your context, for what earlier work taught you.'
+)
+
+agent = Agent(
+    'test',
+    capabilities=[
+        StepPersistence(store=store),
+        ConversationSearch(
+            SnapshotHistorySource(store), scope='conversation', add_instructions=False, search_when='always'
+        ),
+        ModelInstructions({'gpt-*': always, '*haiku*': always, '*': when_needed}),
+    ],
+)
+```
+
+`search_when='always'` here gives every model a tool description that fits either line.
+
 ## Scope
 
 `scope='conversation'` restricts the corpus to runs whose `conversation_id` matches the calling run's. The tool description tells the model so, and the `run_id` argument cannot reach past it: over a `HistorySource`, an out-of-scope run gets the same "no persisted history" answer as one that does not exist.
@@ -209,7 +249,9 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |
 | `bm25_b` | `0.75` | `HistorySource` only. BM25 length normalization (Lucene default). |
-| `add_instructions` | `True` | Emit a short note telling the model the recall tool exists. |
+| `add_instructions` | `True` | Emit a short instruction telling the model [when to search](#when-the-model-searches) past runs. |
+| `search_when` | `'when_needed'` | How readily the model is told to search: `'when_needed'` or `'always'`. |
+| `domain` | `None` | What the past runs are about, named in the `'always'` instruction. Raises `UserError` with `'when_needed'`, or when blank. |
 | `max_scanned_messages` | `2000` | `HistorySource` only. How many of the newest in-scope messages one search scores. Raise it to search further back; each search then holds the event loop longer. |
 | `tool_id` | `conversation-search` | Toolset id for the search tool. |
 
