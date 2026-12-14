@@ -26,6 +26,8 @@ An agent on its own is a loop calling a model and tools. A **harness** is everyt
 
 Each package installs the one it is built on: `pydantic-ai-harness` installs `pydantic-ai-slim`, and `pydantic-ai-pax` installs `pydantic-ai-harness`. `Coder` supplies the tools, context management and recovery; you choose the workspace it runs in and any guardrails, and Pax is the interface in front of it. That is why either works without the other: build on `Coder` and never open Pax, or point Pax at an agent that is entirely your own. Neither is [`clai`](../cli.md), the legacy CLI that ships with Pydantic AI.
 
+The [Glossary](glossary.md) defines the terms these pages and Pax's use.
+
 ## Quick start
 
 ```bash
