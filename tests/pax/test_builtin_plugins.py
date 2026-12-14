@@ -51,6 +51,7 @@ CURATED = {
     'ask_user',
     'repo_context',
     'compaction',
+    'current_time',
     'label_cross_model_history',
     'refinement',
     'system_one',

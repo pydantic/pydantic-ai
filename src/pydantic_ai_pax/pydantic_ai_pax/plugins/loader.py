@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Map
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import ModuleType
 from typing import Generic, Literal, cast
 from uuid import uuid4
 
@@ -85,7 +86,13 @@ from pydantic_ai_pax.plugins.compatibility import (
     yielded_to,
 )
 from pydantic_ai_pax.plugins.describe import describe
-from pydantic_ai_pax.plugins.factories import CapabilitySettingsError, build, scope, settings_capability
+from pydantic_ai_pax.plugins.factories import (
+    CapabilitySettingsError,
+    build,
+    forget_file,
+    scope,
+    settings_capability,
+)
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import (
@@ -422,7 +429,7 @@ class SessionPlugins(Generic[DepsT]):
             includes[AGENT_OWNER] = self._agent_includes
         return includes
 
-    def _registration_order(self) -> list[PluginEntry[DepsT]]:
+    def registration_order(self) -> list[PluginEntry[DepsT]]:
         """Shipped plugins first, in declaration order, then everything else by name.
 
         `entries()` sorts by name so the menu and `/plugins list` are easy to scan, but that sort
@@ -579,7 +586,7 @@ class SessionPlugins(Generic[DepsT]):
             await to_thread.run_sync(self._process.ensure_plugins_dir, self._console)
         self._process.join(self)
         failures: list[PluginLoadFailed] = []
-        for entry in self._registration_order():
+        for entry in self.registration_order():
             reason: SessionStartReason = (
                 'startup' if before is None else 'reloaded' if entry.name in before else 'enabled'
             )
@@ -666,6 +673,7 @@ class SessionPlugins(Generic[DepsT]):
         activating = process = False
         plugin: Plugin[BaseModel, DepsT] | None = None
         loaded: LoadedPlugin[DepsT] | None = None
+        module: ModuleType | None = None
         try:
             with handling(self.live_session):
                 module = self._process.import_module(name, entry.declaration, fresh=fresh)
@@ -687,15 +695,16 @@ class SessionPlugins(Generic[DepsT]):
                     self._process.register_shared(name, loaded=loaded)
                 await loaded.dispatch(replace(self._session_start(), reason=reason))
         except asyncio.CancelledError:
-            await self._failed_load(entry, plugin, loaded)
+            await self._failed_load(entry, plugin, loaded, module)
             raise
         except Exception as exc:
-            await self._failed_load(entry, plugin, loaded)
+            await self._failed_load(entry, plugin, loaded, module)
             entry.error = f'{type(exc).__name__}: {exc}'
             if activating and isinstance(exc, ValidationError | CapabilitySettingsError):
                 raise PluginSettingsError(name, exc) from exc
             raise PluginError(name, exc) from exc
         entry.error = None
+        self._process.built_from(loaded, module)
         await self._unload_included(entry, loaded)
         if process:
             await self._process.share(name, loaded, origin=self)
@@ -860,9 +869,13 @@ class SessionPlugins(Generic[DepsT]):
         return CAPABILITY_REQUIREMENTS.get(entry.declaration.factory, {})
 
     async def _failed_load(
-        self, entry: PluginEntry[DepsT], plugin: Plugin[BaseModel, DepsT] | None, loaded: LoadedPlugin[DepsT] | None
+        self,
+        entry: PluginEntry[DepsT],
+        plugin: Plugin[BaseModel, DepsT] | None,
+        loaded: LoadedPlugin[DepsT] | None,
+        module: ModuleType | None,
     ) -> None:
-        """Give a plugin that was built the `session_end` it would get on unload, then drop it."""
+        """Give a plugin that was built the `session_end` it would get on unload, then drop it and its drop-in `module`."""
         try:
             if plugin is not None:
                 # Its own task keeps the handler's `CancelledError` apart from ours: the former is
@@ -882,6 +895,7 @@ class SessionPlugins(Generic[DepsT]):
         finally:
             self._drop(entry)
             self._process.forget_shared(entry.name, loaded=loaded)
+            forget_file(module)
         await checkpoint()
 
     async def unload(self, name: str, *, reason: SessionEndReason = 'exit') -> None:
@@ -919,6 +933,7 @@ class SessionPlugins(Generic[DepsT]):
                 await loaded.dispatch(SessionEnd(reason=reason))
         except Exception as exc:  # noqa: BLE001 -- unloading must finish even if the plugin misbehaves.
             self._report(name, exc, SessionEnd)
+        self._process.release(loaded)
 
     @property
     def in_turn(self) -> bool:
@@ -1141,7 +1156,7 @@ class SessionPlugins(Generic[DepsT]):
     async def _load_released(self, owner: PluginEntry[DepsT]) -> None:
         """Load the enabled plugins `owner` could include that it no longer keeps off."""
         included = INCLUDED.get(owner.declaration.factory, {})
-        for entry in self._registration_order():
+        for entry in self.registration_order():
             if entry.declaration.factory in included and self.wanted(entry) and entry.included_in is None:
                 # Like `load_all`: one that fails is reported and keeps its error, and the rest still load.
                 try:
@@ -1203,7 +1218,7 @@ class SessionPlugins(Generic[DepsT]):
         """Open the plugin's settings menu, then load it again if its saved settings changed."""
         _requested('configure', name)
         async with self._settings_open(name) as loaded:
-            if not _has_configure(loaded.plugin):
+            if not _has_configure(loaded.plugin, loaded.plugin.settings_menu() is not None):
                 raise ValueError(f'Plugin {name} has no settings menu; replace its declaration with /plugins add.')
             return await loaded.plugin.configure()
 
@@ -1272,9 +1287,9 @@ class SessionPlugins(Generic[DepsT]):
             return await edit(menu)
 
     def configurable(self, name: str) -> bool:
-        """Whether the plugin is loaded and offers a settings menu by overriding `configure`."""
+        """Whether the plugin is loaded and offers a settings menu, declared or by overriding `configure`."""
         loaded = self._entry(name).loaded
-        return loaded is not None and _has_configure(loaded.plugin)
+        return loaded is not None and _has_configure(loaded.plugin, loaded.plugin.settings_menu() is not None)
 
     async def _configure_new(self, name: str, message: str) -> str:
         """After enable or add, open a newly loaded plugin's settings menu, if it has one."""
@@ -1506,10 +1521,9 @@ def _check_not_included(entry: PluginEntry[DepsT]) -> None:
         raise ValueError(f'{entry.name} is included in {entry.included_in}; disable {entry.included_in} to use it.')
 
 
-def _has_configure(plugin: Plugin[BaseModel, DepsT]) -> bool:
-    """Whether `plugin` offers a settings menu, by overriding `settings_menu` or `configure`."""
-    cls = type(plugin)
-    return cls.settings_menu is not Plugin.settings_menu or cls.configure is not Plugin.configure
+def _has_configure(plugin: Plugin[BaseModel, DepsT], declared: bool) -> bool:
+    """Whether `plugin` offers a settings menu: `declared` by `settings_menu`, or by overriding `configure`."""
+    return declared or type(plugin).configure is not Plugin.configure
 
 
 def _has_render(plugin: Plugin[BaseModel, DepsT]) -> bool:
@@ -1527,6 +1541,7 @@ def _info(entry: PluginEntry[DepsT], *, yielded_to: str | None = None) -> Plugin
     loaded = entry.loaded
     model = loaded.plugin.settings_type if loaded is not None else NoSettings
     settings = loaded.plugin.current_settings() if loaded is not None and model is not NoSettings else None
+    declared = loaded is not None and loaded.plugin.settings_menu() is not None
     return PluginInfo(
         name=entry.name,
         description=describe(entry.declaration.factory, entry.path),
@@ -1538,8 +1553,8 @@ def _info(entry: PluginEntry[DepsT], *, yielded_to: str | None = None) -> Plugin
         error=entry.error,
         notice=entry.ignored,
         provides=plugin_summary(loaded) if loaded is not None else '',
-        has_menu=loaded is not None and _has_configure(loaded.plugin),
-        settings_menu=loaded is not None and loaded.plugin.settings_menu() is not None,
+        has_menu=loaded is not None and _has_configure(loaded.plugin, declared),
+        settings_menu=declared,
         settings_model=None if settings is None else model,
         settings=settings,
     )
