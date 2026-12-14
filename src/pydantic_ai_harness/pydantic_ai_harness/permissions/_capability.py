@@ -26,6 +26,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
+from pydantic_ai_harness._warn import warn_deferred_control
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions._protected import (
     ProtectedMatch,
@@ -286,6 +287,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         """Compile `ask_commands` and `protected_commands`, so a bad one fails when the capability is built."""
+        warn_deferred_control('Permissions', self.defer_loading)
         try:
             self._patterns = tuple(re.compile(pattern) for pattern in self.ask_commands)
         except re.error as error:

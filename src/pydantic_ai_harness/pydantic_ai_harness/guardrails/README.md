@@ -562,6 +562,8 @@ Tool spans add a `guardrail.tool` attribute. `approve` records `guardrail deferr
 
 `ToolGuardrail` is also `position='innermost'`: last among argument hooks, so it sees arguments after every other capability modified them, and first among result hooks, so it sees the raw result before a capability such as `ToolOutputLimits` truncates or offloads it. Its `result_guard` also screens `ModelRetry` messages from capabilities ordered inside it (such as another `position='innermost'` capability listed after it), except those from their error hooks; retries from capabilities ordered outside it are not screened.
 
+With `defer_loading=True` on its own, `ToolGuardrail` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
+
 ## API
 
 ```python {test="skip"}

@@ -74,7 +74,7 @@ pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
 @pytest.fixture(autouse=True)
 def release_temporal_test_state(request: pytest.FixtureRequest) -> Iterator[None]:
     """Apply `release_workflow_references` to the harness tests marked `temporal`."""
-    if request.node.get_closest_marker('temporal'):  # pyright: ignore[reportUnknownMemberType]
+    if request.node.get_closest_marker('temporal'):
         yield from release_workflow_references()
     else:
         yield
