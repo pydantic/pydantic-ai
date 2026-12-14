@@ -18,7 +18,7 @@ format-jinja = "0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ 
 [project]
 name = "pydantic-ai-harness"
 dynamic = ["version", "dependencies", "optional-dependencies"]
-description = "The official capability library and harness for Pydantic AI"
+description = "The official capability SDK and harness for Pydantic AI"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -96,7 +96,8 @@ acp = ["agent-client-protocol>=0.11,<0.12"]
 exa = ["exa-py>=2.16.0"]
 # 1.7 is the minimum supported; 2.x and 3.x were checked against the bridge, so cap below the next major.
 aws-lambda = ["aws-durable-execution-sdk-python>=1.7.0,<4 ; python_full_version >= '3.11'"]
-absurd = ["absurd-sdk>=0.5.0,<1"]
+# `AbsurdDurability._patched` reads two private attributes of the task context, so cap per minor.
+absurd = ["absurd-sdk>=0.5.0,<0.6"]
 pgtask = ["pgtask>=0.2.0,<1"]
 azure-durable-task = ["durabletask>=1.13.0,<2", "durabletask-azuremanaged>=1.13.0,<2"]
 # 3.2 types `page_age` as `datetime | str`, and the toolset formats it as a `datetime`.

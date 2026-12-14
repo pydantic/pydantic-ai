@@ -4,13 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset
-from pydantic_ai_harness._mcp import credential, hosted_toolset, one_connection, prefixed_toolset, read_only_toolset
+from pydantic_ai_harness._mcp import (
+    check_url,
+    credential,
+    hosted_toolset,
+    one_connection,
+    prefixed_toolset,
+    read_only_toolset,
+)
 
 try:
     from pydantic_ai.mcp import MCPToolset, MCPToolsetClient
@@ -61,7 +67,10 @@ class GitHub(AbstractCapability[AgentDepsT]):
     It cannot be combined with `auth`, `url`, `toolsets`, or `lockdown`.
     """
     url: str = GITHUB_MCP_URL
-    """The `https://` MCP server URL, for example a GitHub Enterprise Cloud endpoint."""
+    """The `https://` MCP server URL, for example a GitHub Enterprise Cloud endpoint.
+
+    The token is sent to it, including `GITHUB_TOKEN` when `auth` is unset.
+    """
     toolsets: list[str] | None = None
     """GitHub tool groups to offer, such as `'repos'`. `None` keeps the server's defaults."""
 
@@ -72,10 +81,7 @@ class GitHub(AbstractCapability[AgentDepsT]):
             raise UserError(
                 '`client` owns the connection, so it cannot be combined with `auth`, `url`, `toolsets`, or `lockdown`.'
             )
-        parts = urlsplit(self.url)
-        # The token travels in a header, so plain `http://` would send it unencrypted.
-        if parts.scheme != 'https' or not parts.hostname:
-            raise UserError(f'`url` must be an `https://` URL; got {self.url!r}. Pass `client` to connect another way.')
+        check_url(self.url, owner='GitHub', secret='GitHub token')
         # GitHub reads an empty toolsets header as its defaults, which include write tools.
         if self.toolsets == []:
             raise UserError('`toolsets` must name at least one tool group; use `None` for the defaults.')

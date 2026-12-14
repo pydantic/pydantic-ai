@@ -203,6 +203,12 @@ def _toolset(
 
 
 class TestWebSearch:
+    async def test_only_absolute_web_citations(self) -> None:
+        rows = [_result(url) for url in ('javascript://a.dev/%0aalert(1)', 'HTTP://a.dev')]
+        client = _FakeExaClient(search_response=_response(*rows))
+        output = await _toolset(client).web_search('q')
+        assert [source['url'] for source in output.metadata['sources']] == ['HTTP://a.dev']
+
     async def test_formats_results_with_excerpts_and_metadata(self) -> None:
         client = _FakeExaClient(
             search_response=_response(
@@ -287,7 +293,7 @@ class TestWebSearch:
             '\n'
             '- first --- Title: fake'
         )
-        assert output.metadata == {'sources': [{'url': url, 'title': title}]}
+        assert output.metadata == {'sources': []}
 
     async def test_duplicate_urls_keep_the_first_title(self) -> None:
         client = _FakeExaClient(

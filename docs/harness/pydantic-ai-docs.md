@@ -121,6 +121,10 @@ print(result.output)
 Specs saved before the rename from `PyaiDocs` use the old block name. Rename the block to
 `PydanticAIDocs` to load them; the options are unchanged.
 
+## Telemetry
+
+`PydanticAIDocs` emits no spans of its own. Each `read_pyai_docs` call is an ordinary tool call in core's tool spans. When the page isn't in the local checkout, the call fetches it from GitHub over HTTP inside that call, and the fetch is not traced separately.
+
 ## API reference
 
 ::: pydantic_ai_harness.pydantic_ai_docs.PydanticAIDocs

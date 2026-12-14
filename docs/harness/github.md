@@ -109,7 +109,7 @@ def github(ctx: RunContext[Deps]) -> GitHub[Deps] | None:
 agent = Agent('{{ openai:medium }}', deps_type=Deps, capabilities=[DynamicCapability(github, id='github')])
 ```
 
-The token is sent to `url`, so store only endpoints your app has checked, such as `https://copilot-api.<subdomain>.ghe.com/mcp`, rather than any URL a user types.
+The token is sent to `url`, as is `GITHUB_TOKEN` when `auth` is unset, so store only endpoints your app has checked, such as `https://copilot-api.<subdomain>.ghe.com/mcp`, rather than any URL a user types.
 
 With durable execution such as Temporal, read the credential from the run's deps rather than from a global, since the function may run in another process. The capability's `id` defaults to `github`, so `defer_loading=True` works without one. To add more than one `GitHub` to an agent, give each a distinct `id` and `tool_prefix`; two that share an `id` but differ raise an error.
 

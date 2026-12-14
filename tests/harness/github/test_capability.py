@@ -233,11 +233,14 @@ class TestGitHub:
             'ftp://api.githubcopilot.com/mcp/',
             'http://api.githubcopilot.com/mcp/',
             'http://127.0.0.1:8082/mcp',
+            'https://[::1/mcp',
+            'ftp://user:secret@host/mcp',
         ],
     )
     def test_url_must_be_https(self, url: str) -> None:
-        with pytest.raises(UserError, match=r"`url` must be an `https://` URL; got '"):
+        with pytest.raises(UserError, match='`url` must be an `https://` URL') as exc_info:
             GitHub(auth='token', url=url)
+        assert url not in str(exc_info.value)
 
     def test_empty_toolsets_raise(self) -> None:
         with pytest.raises(UserError, match='at least one tool group'):

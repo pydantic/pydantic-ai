@@ -128,7 +128,7 @@ The last expression of the code is returned without a `print()`, following Code 
 | Displayed images | A list: the printed text if any, the images, then the result if any |
 | Printed output and an image result | A list: the printed text, then the image |
 
-Printed output combines `stdout`, `stderr`, and the text of non-image displays, in order. It is capped at 10 MiB per call; the rest is dropped and the output says how much.
+Printed output combines `stdout`, `stderr`, and the text of non-image displays, in order. Together with the last expression and any traceback, it is capped at 10,485,760 characters per call. Images are capped at 16 per call and 10 MiB in total. What doesn't fit is dropped, and the output says how much. A long traceback keeps its end, at least 2,000 characters, so the exception message is usually there.
 
 ## Errors, timeouts, and restarts
 
@@ -142,7 +142,7 @@ The model can pass `restart: true` with its code to restart the kernel and clear
 
 ## The kernel
 
-Each agent run starts its own kernel when the model first calls `run_code`, and shuts it down when the run ends. A run that never calls `run_code` starts no kernel. The kernel is a separate `ipykernel` process, launched from the `python3` kernelspec with the agent's own Python interpreter, so the code can import whatever the agent's environment has installed. The agent talks to it over Unix sockets in the temp directory. Windows has no such transport, so there the kernel listens on local TCP ports without transport encryption, and other users of the same machine can connect to them and read the code and its output.
+Each agent run starts its own kernel when the model first calls `run_code`, and shuts it down when the run ends. A run that never calls `run_code` starts no kernel. The kernel is a separate `ipykernel` process, launched from the `python3` kernelspec with the agent's own Python interpreter, so the code can import whatever the agent's environment has installed. The agent talks to it over Unix sockets in a private temporary directory that only the user running the agent can access. Windows has no such transport, so there the kernel listens on local TCP ports without transport encryption, and other users of the same machine can connect to them and read the code and its output.
 
 ### Keep the kernel across runs
 
@@ -167,6 +167,7 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 
 - `kernel_name`: the Jupyter kernelspec to launch, for code that should run in a different Python environment. It must be an IPython kernel.
 - `cwd`: the kernel's working directory; unset, it inherits the agent process's.
+- `env`: the kernel process's complete environment, replacing the agent process's; start from `os.environ` to add or remove variables. Unset, it inherits the agent process's.
 - `startup_timeout`: seconds to wait for a new kernel to answer (default 60).
 
 ## What carries over from Code Mode
@@ -178,7 +179,7 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 - **`dynamic_catalog`**: not supported. Tool signatures stay in `run_code`'s description, which changes when the toolset does.
 - **`mount`, `os_access`, `resource_limits`**: not needed. The kernel has the host's filesystem, environment, and clock, and `timeout` is its one execution limit.
 
-## Observability
+## Telemetry
 
 `IPythonCodeMode` emits no spans of its own. Core's [instrumentation](../logfire.md) already records the `run_code` call and each tool call made from the kernel, and kernel restarts, timeouts, and crashes are reported to the model in the `run_code` retry, which the `run_code` span records.
 

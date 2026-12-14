@@ -14,6 +14,7 @@ from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness._citations import is_web_citation
 from pydantic_ai_harness._durable import ToolOperation, raise_retry
 from pydantic_ai_harness._json_api import JsonApiClient, MalformedResponse, recoverable
 from pydantic_ai_harness._output import one_line, truncate_head_within, validated_budget
@@ -203,7 +204,7 @@ class KeenableSearchToolset(FunctionToolset[AgentDepsT]):
     @staticmethod
     def _source_list(sources: Mapping[str, str | None]) -> list[KeenableSource]:
         """Convert a `url -> title` mapping into the metadata `sources` list."""
-        return [{'url': url, 'title': title} for url, title in sources.items()]
+        return [{'url': url, 'title': title} for url, title in sources.items() if is_web_citation(url)]
 
     @recoverable('Keenable')
     async def web_search(self, query: str) -> ToolReturn[str]:

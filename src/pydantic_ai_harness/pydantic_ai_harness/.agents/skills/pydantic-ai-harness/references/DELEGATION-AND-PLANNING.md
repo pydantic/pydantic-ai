@@ -105,7 +105,7 @@ Gotchas:
 ## PlanMode and PlanModeGuard
 
 Read-only planning mode (`PlanMode` bundles `PlanModeGuard` with `Planning`) with an in-run approval gate
-(`exit_plan_mode`). While active, denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`),
+(`exit_plan_mode`). While active, denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`) and the ACP editor's `write_file`,
 shell-declared commands, `IPythonCodeMode` cells, and non-`read_only` `SubAgents` delegations (plus
 `message_task`/`answer_task`), downgrades `CodeMode` `'read-write'` mounts to `'read-only'` (`'overlay'` mounts stay
 writable), and states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only `InstructionPart` (`on_change='append'`).
@@ -279,8 +279,9 @@ orchestrator = Agent(
   Bind a `DelegationTasks` to keep tasks across runs; its observer then gets every task event as
   `DelegationTaskEvent(event=...)`.
 - Each task is `kind='delegation'` work in the delegating run's `ctx.in_flight`. Run-owned and task runs wait for
-  it before ending (a `DeferredToolRequests` pause too); a top-level run of an app-bound owner only lists it as
-  `'detach'` work. A task waiting for an answer is only listed, so an unanswered question doesn't hold the run.
+  it before ending (a `DeferredToolRequests` pause too), and an output tool call made while they run doesn't end
+  the run: it's refused with a free retry until their reports arrive. A top-level run of an app-bound owner only
+  lists it as `'detach'` work. A task waiting for an answer is only listed, so an unanswered question doesn't hold the run.
 - `TaskControl` fields `auto_background_after=None`, `max_running_tasks=None`, `forward_events=False`
   are opt-in.
 - Every step is a `SubAgentMessageEvent` capability event (`TaskAssignedEvent`, `TaskQuestionAskedEvent`,
@@ -611,8 +612,9 @@ Gotchas:
 
 - `run_stream()`/`run_stream_sync()` wait for background tools but do not deliver results; use
   `run()`, `run_sync()`, `run_stream_events()`, or fully consume `agent.iter()`.
-- The run waits for pending tools; a pause or early stop cancels them. Async tools must honour
-  cancellation; sync tools cannot be interrupted.
+- The run waits for pending tools, also while it refuses an output tool call made as they run (a free retry), so a
+  background tool that waits for the run itself to end deadlocks it. A pause or early stop cancels them. Async tools must
+  honour cancellation; sync tools cannot be interrupted.
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
 - Sequential tools and realtime sessions run normally. A tool's `ctx.enqueue()` inside its durable
   activity, step or task is queued when the tool finishes (on replay too), not while it runs.
@@ -621,6 +623,8 @@ Gotchas:
   gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
   With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
   no warning.
+- DBOS runs refuse `ctx.in_flight` until https://github.com/pydantic/pydantic-ai/issues/14500, so background tools
+  run in the foreground there with the same warning and no instructions.
 - Inside an Absurd or pgtask task with `parallel_execution_mode='parallel_ordered_events'`, a run raises `UserError`
   as soon as it prepares a tool that would run in the background (usually before the first model request, later if
   the tool appears mid-run): suspending ends the run, which would cancel background tasks and lose their results.

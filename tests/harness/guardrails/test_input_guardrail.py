@@ -432,12 +432,12 @@ class TestInputGuardrail:
         assert seen == ['hello', 'hello', 'hello']
 
     @pytest.mark.parametrize('verdict', ['unsafe', None, 1, {'action': 'block'}])
-    async def test_a_verdict_that_is_not_a_bool_or_result_is_refused(self, verdict: object):
-        """A truthy label such as `'unsafe'` would otherwise let the value through."""
+    async def test_a_verdict_that_is_not_a_bool_or_result_is_a_usage_error(self, verdict: object):
+        """Not read for truthiness: a label such as `'unsafe'` would fail open."""
         seen, model = _recording_model()
         agent = Agent(model, capabilities=[InputGuardrail(guard=lambda _: verdict)])  # pyright: ignore[reportArgumentType]
 
-        with pytest.raises(UserError, match=f'returned {type(verdict).__name__}\\. Return bool'):
+        with pytest.raises(UserError, match=f'returned {type(verdict).__name__}. Return bool'):
             await agent.run('hello')
 
         assert seen == []
@@ -448,24 +448,20 @@ class TestInputGuardrail:
 
         agent = Agent(TestModel(), capabilities=[InputGuardrail(guard=functools.partial(check, api_key='sk-bound'))])  # pyright: ignore[reportArgumentType]
 
-        with pytest.raises(UserError, match='check returned str') as caught:
+        with pytest.raises(UserError, match='check returned str') as error:
             await agent.run('hello')
 
-        assert 'sk-bound' not in str(caught.value)
+        assert 'sk-bound' not in str(error.value)
 
-    async def test_an_unannotated_first_parameter_receives_the_value(self):
-        """`(ctx, prompt=None)` with no annotation to say otherwise is passed the guarded value alone."""
-        seen: list[object] = []
+    async def test_an_unannotated_first_parameter_with_an_optional_second_is_a_usage_error(self):
+        """`(ctx, prompt=None)` with no annotations could mean either argument, so it isn't called."""
 
-        def guard(ctx: object, prompt: object = None) -> bool:
-            seen.extend([type(ctx).__name__, prompt])
-            return True
+        def guard(ctx: object, prompt: object = None) -> bool: ...  # pragma: no cover
 
         del guard.__annotations__['ctx']
         agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
-        await agent.run('hello')
-
-        assert seen == ['str', None]
+        with pytest.raises(UserError, match='Annotate it'):
+            await agent.run('hello')
 
     async def test_retry_action_is_a_usage_error(self):
         agent = Agent(
@@ -1936,21 +1932,23 @@ class TestTakesCtx:
 
         assert takes_ctx(guard) is True
 
-    def test_an_unannotated_first_parameter_is_the_value(self):
+    def test_an_unannotated_first_parameter_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         del guard.__annotations__['ctx']
-        assert takes_ctx(guard) is False
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     @pytest.mark.parametrize(
         'annotation',
         [Any, object, Annotated[Any, 'meta'], Annotated[object, 'meta'], Annotated[Annotated[Any, 'a'], 'b']],
     )
-    def test_a_first_parameter_that_fits_either_is_the_value(self, annotation: object):
+    def test_a_first_parameter_that_fits_either_is_a_usage_error(self, annotation: object):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = annotation
-        assert takes_ctx(guard) is False
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     def test_a_forward_reference_to_run_context_is_the_context(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
@@ -1958,11 +1956,12 @@ class TestTakesCtx:
         guard.__annotations__['ctx'] = Optional[ForwardRef('RunContext[None]')]  # noqa: UP045
         assert takes_ctx(guard) is True
 
-    def test_an_unresolvable_forward_reference_is_the_value(self):
+    def test_an_unresolvable_forward_reference_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = Optional[ForwardRef('UndefinedAlias')]  # noqa: UP045
-        assert takes_ctx(guard) is False
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     def test_a_guard_taking_args_receives_the_context(self):
         """A wrapper written without `functools.wraps` passes `(ctx, value)` on, as it always has."""
@@ -2003,11 +2002,12 @@ class TestTakesCtx:
         guard.__annotations__['ctx'] = 'RunContext[UndefinedDeps]'
         assert takes_ctx(guard) is True
 
-    def test_an_unresolvable_annotation_is_the_value(self):
+    def test_an_unresolvable_annotation_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = 'UndefinedAlias'
-        assert takes_ctx(guard) is False
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
 
 class TestInputGuardrailOrdering:

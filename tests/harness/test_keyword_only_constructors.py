@@ -49,7 +49,7 @@ _MEMORY_STORE = InMemoryMemoryStore()
 _STEP_STORE = InMemoryStepStore()
 _SPEND_STORE = InMemorySpendStore()
 _AGENT = Agent(TestModel())
-_TIERS = [SlidingWindowCompaction(max_tokens=1)]
+_TIERS = [SlidingWindowCompaction()]
 
 
 def _file_key(call: ToolCallPart) -> str | None:
@@ -109,36 +109,19 @@ CASES: tuple[_Case, ...] = (
         lambda: ToolOutputLimits(bands=(), per_tool={}, tool_filter='all'),
     ),
     _Case(
-        'ClearToolResults',
-        lambda: ClearToolResults(None, 1_000, 5),  # pyright: ignore[reportCallIssue]
-        lambda: ClearToolResults(max_messages=None, max_tokens=1_000, keep_pairs=5),
-    ),
-    _Case(
         'WarnNearLimits',
         lambda: WarnNearLimits(10, 1_000, 2_000),  # pyright: ignore[reportCallIssue]
         lambda: WarnNearLimits(max_iterations=10, max_context_tokens=1_000, max_total_tokens=2_000),
     ),
     _Case(
         'DeduplicateFileReads',
-        lambda: DeduplicateFileReads(_file_key, '[superseded]', None, 1_000),  # pyright: ignore[reportCallIssue]
-        lambda: DeduplicateFileReads(
-            file_key=_file_key, placeholder='[superseded]', max_messages=None, max_tokens=1_000
-        ),
+        lambda: DeduplicateFileReads(_file_key, '[superseded]'),  # pyright: ignore[reportCallIssue]
+        lambda: DeduplicateFileReads(file_key=_file_key, placeholder='[superseded]'),
     ),
     _Case(
         'ClampOversizedMessages',
         lambda: ClampOversizedMessages(1_000, None),  # pyright: ignore[reportCallIssue]
         lambda: ClampOversizedMessages(max_part_tokens=1_000, max_part_chars=None),
-    ),
-    _Case(
-        'SummarizingCompaction',
-        lambda: SummarizingCompaction('test', None, 1_000, 15),  # pyright: ignore[reportCallIssue]
-        lambda: SummarizingCompaction('test', max_messages=None, max_tokens=1_000, keep_messages=15),
-    ),
-    _Case(
-        'SlidingWindowCompaction',
-        lambda: SlidingWindowCompaction(None, 1_000, 40),  # pyright: ignore[reportCallIssue]
-        lambda: SlidingWindowCompaction(max_messages=None, max_tokens=1_000, keep_messages=40),
     ),
     _Case(
         'TieredCompaction',
@@ -230,8 +213,8 @@ def test_the_signature_is_keyword_only_after_the_subject() -> None:
 
 
 def test_replace_and_pickle_keep_working() -> None:
-    capability = ClearToolResults(max_messages=10)
-    assert dataclasses.replace(capability, max_tokens=500).max_tokens == 500
+    capability = ClearToolResults(keep_pairs=10)
+    assert dataclasses.replace(capability, keep_pairs=5).keep_pairs == 5
     assert pickle.loads(pickle.dumps(capability)) == capability
 
 
@@ -239,8 +222,8 @@ def test_spec_loading_passes_the_subject_positionally_and_the_rest_by_keyword() 
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         assert FileSystem.from_spec('.') == FileSystem('.')
-        assert ClearToolResults.from_spec(max_messages=4) == ClearToolResults(max_messages=4)
+        assert ClearToolResults.from_spec(keep_pairs=4) == ClearToolResults(keep_pairs=4)
         Agent.from_spec(
-            {'model': 'test', 'capabilities': [{'FileSystem': '.'}, {'ClearToolResults': {'max_messages': 4}}]},
+            {'model': 'test', 'capabilities': [{'FileSystem': '.'}, {'ClearToolResults': {'keep_pairs': 4}}]},
             custom_capability_types=[FileSystem, ClearToolResults],
         )
