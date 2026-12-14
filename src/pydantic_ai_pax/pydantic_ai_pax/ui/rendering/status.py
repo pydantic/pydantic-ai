@@ -64,7 +64,7 @@ class LinkText(str):
 
 
 StatusSegment = Callable[[], str | StatusLink]
-"""One short status-row fragment supplied by a plugin; see `PluginHost.status_segment`."""
+"""One short status-row fragment supplied by a plugin; see `Plugin.get_status_segments`."""
 
 
 @dataclass(kw_only=True)
