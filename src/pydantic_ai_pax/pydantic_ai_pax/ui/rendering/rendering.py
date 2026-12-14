@@ -693,11 +693,11 @@ class StreamRenderer:
             else None
         )
         output = self._block or self.console.file
-        if self.console.is_terminal and self.smooth:
-            self._writer = self._make_writer(output)
-            self._writer.start()
-        elif self.console.is_terminal:
+        if self.console.is_terminal:
             output = LinkOutput(output=output)
+            if self.smooth:
+                self._writer = self._make_writer(output)
+                self._writer.start()
         self._markdown = MarkdownPipeline(
             output=self._writer or output,  # pyright: ignore[reportArgumentType]
             console=self.console,
@@ -710,7 +710,6 @@ class StreamRenderer:
 
     def _make_writer(self, output: IO[str]) -> PartWriter:
         """Reasoning keeps Code Puppy's slower thinking pace; responses use the configured catch-up."""
-        output = LinkOutput(output=output)
         if self._thinking:
             return PartWriter(output, tick_interval=0.02, catch_up_seconds=0.4, min_chars_per_tick=2)
         return PartWriter(output, tick_interval=0.012, catch_up_seconds=self.smooth_seconds, min_chars_per_tick=1)
