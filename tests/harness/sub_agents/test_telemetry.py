@@ -17,8 +17,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents
-from pydantic_ai_harness.sub_agents._toolset import SubAgentToolset
+from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, SubAgentToolset
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import Instrumented
 

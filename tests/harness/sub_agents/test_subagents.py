@@ -1135,8 +1135,8 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
                 args: ValidatedToolArgs,
-                result: Any,
-            ) -> Any:
+                result: object,
+            ) -> object:
                 self.seen.append((result, ctx.usage.tool_calls))
                 return result
 

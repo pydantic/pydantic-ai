@@ -428,12 +428,12 @@ class _Charge:
     """`None` for a delegate without `max_calls`, or for a call the tool will refuse, which costs nothing."""
     exhausted: str
     """The budget-exhausted steering message the call gets over budget."""
+    telemetry: TaskTelemetry
+    """Where `BudgetRefusals` records the refusal's `max_calls` outcome."""
     decided: bool = False
     charged: bool = False
     refused: bool = False
     """Whether `charge_delegation` refused the call over budget, for `BudgetRefusals` to return `exhausted` for."""
-    telemetry: TaskTelemetry | None = None
-    """Where `BudgetRefusals` records the refusal's `max_calls` outcome."""
 
     def refund(self) -> None:
         """Give back the slot this call was charged, if it was, for a delegation that never started."""
@@ -490,16 +490,15 @@ class BudgetRefusals(WrapperToolset[AgentDepsT]):
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
         if (charge := _charge.get()) is not None and charge.refused and charge.tool_call_id == ctx.tool_call_id:
-            if charge.telemetry is not None:
-                _record_ended(
-                    charge.telemetry, agent_name=charge.agent_name, record=None, outcome='max_calls', model=None
-                )
+            _record_ended(charge.telemetry, agent_name=charge.agent_name, record=None, outcome='max_calls', model=None)
             return charge.exhausted
         result = await super().call_tool(name, tool_args, ctx, tool)
         if (refusal := _refusal(result)) is None:
             return result
-        if charge is not None and charge.tool_call_id == ctx.tool_call_id:
-            charge.refund()
+        # Only a delegate call is marked, and `SubAgents.wrap_tool_execute` charged every delegate call it runs before
+        # this wrapper sees the result.
+        assert charge is not None and charge.tool_call_id == ctx.tool_call_id
+        charge.refund()
         message, retry = refusal
         if retry:
             raise ModelRetry(message)
@@ -1041,7 +1040,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             sub_agent = self._resolve_agent(ctx, agent_name)
             self._resolve_model_key(agent_name, sub_agent, args.get('model'))
         except ModelRetry:
-            return _Charge(counts, call.tool_call_id, agent_name, None, '')
+            return _Charge(counts, call.tool_call_id, agent_name, None, '', telemetry=self._telemetry(ctx))
         return _Charge(
             counts,
             call.tool_call_id,
