@@ -2467,7 +2467,9 @@ def test_an_unlowered_wrapper_leaves_a_wrapped_containers_children_at_their_own_
     }
 
 
-def _instructions_and_statements(capability: AbstractCapability[Any]) -> tuple[list[str | None], list[Any]]:
+def _instructions_and_statements(
+    capability: AbstractCapability[Any],
+) -> tuple[list[str | None], list[tuple[InstructionId | None, str | None, Authority]]]:
     """The instructions the model got, and the lowered instruction blocks stated in history, after one run."""
     instructions: list[str | None] = []
 
@@ -2477,7 +2479,7 @@ def _instructions_and_statements(capability: AbstractCapability[Any]) -> tuple[l
 
     agent = Agent(FunctionModel(model_fn, profile=INLINE), instructions='Be brief.', capabilities=[capability])
     history = agent.run_sync('Run the tests.').all_messages()
-    statements = [
+    statements: list[tuple[InstructionId | None, str | None, Authority]] = [
         (part.id, part.content, part.authority)
         for message in history
         if isinstance(message, ModelRequest)

@@ -632,6 +632,32 @@ async def test_a_wrapper_that_replaces_its_lowered_childs_instructions_is_what_t
     assert statements(result.all_messages()) == []
 
 
+async def test_a_lowered_wrapper_that_replaces_its_childs_instructions_states_its_own():
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    child = Capability[None](id='lowered_replaced_child', instructions='Child note.')
+    wrapper = _ReplacingWrapper(wrapped=CombinedCapability[None]([child]), prefix='n').with_authority('user')
+    with pytest.warns(
+        UserWarning, match="capability 'lowered_replaced_child' are below operator authority, but _ReplacingWrapper"
+    ):
+        agent = Agent(
+            FunctionModel(model_fn, profile=INLINE),
+            deps_type=type(None),
+            instructions='Be brief.',
+            capabilities=[wrapper],
+        )
+        result = await agent.run('Hi')
+
+    assert received.instructions == snapshot(['Be brief.'])
+    assert [(delta.content, delta.authority) for delta in statements(result.all_messages())] == snapshot(
+        [('Replaced.', 'user')]
+    )
+
+
 async def test_an_operator_container_that_writes_its_own_instructions_warns_it_replaces_a_lowered_childs():
     received = Received()
 
