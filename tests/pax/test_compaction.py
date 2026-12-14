@@ -766,6 +766,23 @@ async def test_a_task_outliving_its_conversation_brings_no_deleted_log_back(tmp_
     assert tasks.is_dir()
 
 
+async def test_deleting_a_conversation_keeps_nothing_of_its_work_log(tmp_path: Path) -> None:
+    loaded = make_plugin(Transcript(conversation_id='c'), tmp_path / 'config.db', strategy='reset')
+    logs = session_work_logs(loaded)
+    await logs.append('c', work_log_record('1'))
+    await loaded.dispatch(ConversationDeleted(conversation_id='c'))
+    kept = (logs._starters, logs._task_stores, logs._checked)  # pyright: ignore[reportPrivateUsage]
+    assert kept == ({}, {}, set())
+
+
+async def test_deleting_a_conversation_frees_its_work_log_in_memory() -> None:
+    loaded = make_plugin(Transcript(conversation_id='c'), strategy='reset')
+    logs = session_work_logs(loaded)
+    await logs.append('c', work_log_record('1'))
+    await loaded.dispatch(ConversationDeleted(conversation_id='c'))
+    assert await logs.read('c') == []
+
+
 async def test_summariser_failure_falls_back_to_truncation() -> None:
     def refuse(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         raise ModelHTTPError(status_code=503, model_name='down', body=None)
