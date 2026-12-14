@@ -499,7 +499,11 @@ def create_shell(
         tasks=process.tasks.owner,
     )
     commands = Commands(workspace=lambda: Path(session.workspace))
-    commands.register_many(git_commands(workspace=lambda: Path(session.workspace), model=session.resolved_model))
+    commands.register_many(
+        git_commands(
+            workspace=lambda: Path(session.workspace), model=session.resolved_model, record_usage=session.record_usage
+        )
+    )
     commands.register(
         Command(
             name='effort',
