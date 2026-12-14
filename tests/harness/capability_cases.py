@@ -724,7 +724,13 @@ CASES: dict[str, CapabilityCase] = {
         streams=(
             Stream('capability_parts', 'operator', 'operator', None),
             # An `LLMReminder`'s text, which a model wrote.
-            Stream('capability_parts', 'model', 'none', None),
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent="the public calls build a plain `Reminder`, so only the case's own `build` has an `LLMReminder`",
+            ),
         ),
         calls=CALLS['SystemReminders'],
         durable_steps=ECHO_STEPS,
