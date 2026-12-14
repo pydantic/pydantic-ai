@@ -1278,7 +1278,7 @@ class PluginHost(Generic[DepsT]):
     ) -> None:
         """`settings` is the raw JSON from `plugins add`; validate it with `settings(Model)`.
 
-        `default_settings` are the shipped declaration's settings, which a menu reset restores.
+        `default_settings` are Pax's built-in declaration's settings, for a settings menu's reset to restore.
         `settings_database` is the settings store's exact path, if the host has one.
         `save_settings` writes changed settings back to the plugin's declaration; without it they
         last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
@@ -1311,7 +1311,7 @@ class PluginHost(Generic[DepsT]):
         self.status = status if status is not None else Status()
         self._settings = settings
         self.default_settings: Mapping[str, JsonValue] = default_settings or {}
-        """The shipped declaration's settings, which a settings menu reset restores; empty for a plugin not shipped."""
+        """Pax's built-in declaration's settings, for a settings menu's reset; empty for any other plugin."""
         self._persist = save_settings
         tags: Requirements = dict(requirements or {})
         self._requires: Callable[[dict[str, JsonValue]], Requirements] = lambda _settings: tags

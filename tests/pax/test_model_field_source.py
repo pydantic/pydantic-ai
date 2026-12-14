@@ -113,7 +113,6 @@ class _SecretAndExcludedSettings(BaseModel):
 class _MemoryHost:
     def __init__(self, initial: _SecretAndExcludedSettings) -> None:
         self.value = initial
-        self.default_settings: dict[str, JsonValue] = {}
 
     def settings(self, model: type[_ModelT], /) -> _ModelT:
         assert isinstance(self.value, model)

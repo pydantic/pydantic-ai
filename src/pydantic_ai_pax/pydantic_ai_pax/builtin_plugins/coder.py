@@ -372,6 +372,14 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
             allow_custom=False,
         )
 
+    def reset(self, row: FieldRow) -> str:
+        """Restore Pax's built-in value, else the model's default."""
+        shipped = self.host.default_settings
+        if row.key not in shipped:
+            return super().reset(row)
+        self.save(self._with(row.key, shipped[row.key]))
+        return f'Reset {row.label}.'
+
     def _with(self, key: str, value: JsonValue) -> CoderSettings:
         data: dict[str, JsonValue] = self.settings.model_dump(mode='json')
         data[key] = value

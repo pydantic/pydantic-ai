@@ -543,12 +543,15 @@ def test_menu_rows_cover_every_setting() -> None:
 
 async def test_reset_restores_the_shipped_defaults(tmp_path: Path) -> None:
     (shipped,) = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(shipped)
     loader: PluginLoader[None] = PluginLoader(
-        store=SettingsStore(tmp_path / 'config.db'),
+        store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
         session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(shipped,),
+        project=(shipped.model_copy(update={'settings': {**shipped.settings, 'agent_folders': ['repo']}}),),
     )
     await loader.load_all()
     menu = loader.settings_menu('coder')

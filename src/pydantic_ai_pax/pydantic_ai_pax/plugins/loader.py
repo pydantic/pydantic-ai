@@ -708,7 +708,8 @@ class SessionPlugins(Generic[DepsT]):
         binding = process_plugins.bind(name, self) if process else HostBinding(self)
 
         overrides = self._settings_overrides.get(name)
-        shipped = self._project.get(name) or self._process.builtin.get(name)
+        # Pax's own declaration only: a repository's is not the user's to trust as a default.
+        shipped = self._process.builtin.get(name)
 
         def save(settings: dict[str, JsonValue]) -> None:
             assert host is not None, 'settings are saved once the plugin is built'

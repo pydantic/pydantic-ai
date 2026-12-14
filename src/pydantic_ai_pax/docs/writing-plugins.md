@@ -969,8 +969,7 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins`) has:
   `ModelFieldSource(self.host, MySettings, title='My Plugin', rows=...)` reads and
   saves through `host.settings` and `host.save_settings`, formats `current`, validates
   typed text in `problem`, coerces `bool` and JSON fields from the model's field types,
-  and implements `apply` and `reset`; `reset` restores the shipped declaration's value
-  (`host.default_settings`), else the model's default. In `current`, an unset (`None`) value shows the
+  and implements `apply` and `reset`. In `current`, an unset (`None`) value shows the
   row's `default` when the model field defaults to `None` and `(not set)` otherwise; a
   non-`None` value on a `secret=True` row shows `(hidden)`; non-string values are
   formatted as JSON (for example, `tags` shows as `["a", "b"]`). Pass `rows` as a
