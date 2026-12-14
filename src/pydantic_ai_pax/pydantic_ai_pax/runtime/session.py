@@ -115,6 +115,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     registered_local_workspaces,
     works_in,
 )
+from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, WriteDiffs
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -1357,6 +1358,8 @@ class Session(Generic[DepsT, OutputT]):
         self._stack_tasks: dict[AsyncExitStack, set[str]] = {}
         """The delegated tasks that resolved a model onto each stack, as on falling back: it stays open until they settle."""
         self._models_lock = Lock()
+        self.write_diffs: WriteDiffs | None = None
+        """Records `write_file` diffs to save beside the history; `None` records none."""
         self.saved_context_window: Callable[[str], int | None] | None = None
         """The context window `/model settings` saved for a model name, which each run's requests use as its window."""
         self.saved_model_settings: Callable[[str], AgentModelSettings[DepsT] | None] | None = None
@@ -1428,6 +1431,34 @@ class Session(Generic[DepsT, OutputT]):
     def messages(self) -> list[ModelMessage]:
         """Return a snapshot of the conversation's message list."""
         return list(self._messages)
+
+    def _write_diff_store(self, conversation_id: str | None = None) -> SqliteWriteDiffs | None:
+        """The side store for `conversation_id` (this conversation's by default), when saved."""
+        if self.conversations is None:
+            return None
+        return SqliteWriteDiffs(
+            database=self.conversations.database, conversation_id=conversation_id or self.summary.id
+        )
+
+    def track_write_diffs(self, seed: Mapping[str, WriteDiff] | None = None) -> None:
+        """Record `write_file` diffs from now on, starting from the `seed` entries still in the history."""
+        self.write_diffs = WriteDiffs()
+        self.write_diffs.bind_store(self._write_diff_store())
+        if seed:
+            self.write_diffs.seed_committed(seed)
+            self.write_diffs.retain(self._messages)
+
+    def write_diff_entries(self) -> dict[str, WriteDiff]:
+        """The committed write diffs, by tool-call ID."""
+        return self.write_diffs.committed_entries() if self.write_diffs is not None else {}
+
+    def _copy_write_diffs(self, source_id: str, target_id: str, messages: list[ModelMessage]) -> None:
+        """Copy `source_id`'s diffs still in `messages` to `target_id` and bind to its store. Blocking."""
+        assert self.write_diffs is not None
+        source = self._write_diff_store(source_id)
+        assert source is not None
+        source.copy_to(target_id, messages)
+        self.write_diffs.bind_store(self._write_diff_store(target_id), load=True)
 
     def locate_part(self, part: TextPart) -> tuple[ModelResponse, int] | None:
         """The latest response holding `part`, with its index there; `None` when none does.
@@ -1562,6 +1593,8 @@ class Session(Generic[DepsT, OutputT]):
                     await self.auxiliary_store.delete(conversation_id)
                 if self._checkpoint.store is not None:
                     await self._checkpoint.store.delete(conversation_id)
+            if conversation_id is not None and (store := self._write_diff_store(conversation_id)) is not None:
+                await to_thread.run_sync(store.delete)
             cleared = len(self._messages)
             self._messages = []
             self._checkpoint.reset()
@@ -1569,6 +1602,8 @@ class Session(Generic[DepsT, OutputT]):
             self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
+            if self.write_diffs is not None:
+                await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
         finally:
             self._running = False
         if conversation_id is not None and notify:
@@ -1628,6 +1663,8 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = saved
             self._messages = copied
             self._checkpoint.reset()
+            if self.write_diffs is not None:
+                await to_thread.run_sync(self._copy_write_diffs, source.id, saved.id, copied)
             self._auxiliary_usage.clear()
             self.unread_steering = []
             if not truncated:
@@ -1670,6 +1707,8 @@ class Session(Generic[DepsT, OutputT]):
         if self._running:
             raise RuntimeError('Cannot replace the history of a running conversation')
         self._messages = list(messages)
+        if self.write_diffs is not None:
+            self.write_diffs.retain(self._messages)
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:
@@ -1677,6 +1716,9 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=messages)
             self._unsaved_turn = False
         self._messages = list(messages)
+        if self.write_diffs is not None:
+            self.write_diffs.retain(self._messages)
+            await to_thread.run_sync(self.write_diffs.sync_store)
 
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Persist a between-turn history replacement before publishing it."""
@@ -1855,6 +1897,8 @@ class Session(Generic[DepsT, OutputT]):
                 copy = replace(fork_summary(saved.summary), forked_from=saved.summary.id)
                 summary = await self.conversations.save(summary=copy, messages=messages)
                 await self._copy_repl(saved.summary.id, summary.id)
+                if self.write_diffs is not None:
+                    await to_thread.run_sync(self._copy_write_diffs, saved.summary.id, summary.id, list(messages))
                 notice = (
                     f'{forking} Resumed a fork of it instead: {summary.title} ({summary.id}). '
                     'The original keeps running there and may still change files. No tools were replayed.'
@@ -1864,6 +1908,8 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = list(messages)
             self._checkpoint.requests = None if pending is None else pending.requests
             self.summary = summary
+            if forking is None and self.write_diffs is not None:
+                await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self.unread_steering = []
             self._record_resumed = partial(
@@ -1932,6 +1978,9 @@ class Session(Generic[DepsT, OutputT]):
         self._messages = interrupted_history(self._messages)
 
     async def _save_turn(self, *, outcome: Literal['running', 'completed', 'failed', 'cancelled']) -> None:
+        if self.write_diffs is not None:
+            self.write_diffs.commit(self._messages)
+            await to_thread.run_sync(self.write_diffs.sync_store)
         if self.conversations is None:
             return
         self.summary = await self.conversations.save(
@@ -2733,6 +2782,10 @@ class Session(Generic[DepsT, OutputT]):
             self._accepting_steering = False
             self._run_context = None
 
+    def _record_write_diff(self, event: AgentStreamEvent) -> None:
+        if self.write_diffs is not None:
+            self.write_diffs.record(event)
+
     async def _observed(
         self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]
     ) -> AsyncIterable[AgentStreamEvent]:
@@ -2747,6 +2800,7 @@ class Session(Generic[DepsT, OutputT]):
             if self.on_context_usage is not None:
                 _report_context_usage(ctx.messages, self.on_context_usage)
             await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
+            self._record_write_diff(event)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event

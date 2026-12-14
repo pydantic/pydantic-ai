@@ -46,6 +46,7 @@ from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.pending_deferred import PAUSED_OUTCOMES
 from pydantic_ai_pax.runtime.session import Session, fork_summary, interrupted_history
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionNamer, generate_name
+from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.rendering.usage_report import cost_line, session_usage, usage_command
@@ -339,6 +340,10 @@ class Sessions(Generic[DepsT, OutputT]):
         """A saved conversation and its history, without switching to it."""
         return await self.store.get(conversation_id=conversation_id)
 
+    async def write_diffs(self, conversation_id: str) -> dict[str, WriteDiff]:
+        """A saved conversation's `write_file` diffs, by tool-call ID."""
+        return await run_sync(SqliteWriteDiffs(database=self.store.database, conversation_id=conversation_id).load)
+
     async def rename(self, conversation_id: str, title: str) -> None:
         """Retitle a saved conversation as a rename in `/resume` does, telling plugins when it is the current one."""
         title = ' '.join(title.split())
@@ -366,13 +371,16 @@ class Sessions(Generic[DepsT, OutputT]):
         """Save a copy of a conversation under a new ID, as `--fork-session` does, without switching to it.
 
         A copy of an interrupted conversation keeps its unanswered tool calls closed, so none is replayed.
-        The copy gets its own copy of the session's Monty state, as `/fork` and `--fork-session` give theirs.
+        The copy gets its own copy of the session's Monty state and of the write diffs it keeps, as `/fork` and
+        `--fork-session` give theirs.
         """
         saved = await self.store.get(conversation_id=conversation_id)
         messages = saved.messages
         if saved.summary.outcome in ('running', 'failed', 'cancelled'):
             messages = interrupted_history(messages)
         copy = await self.store.save(summary=fork_summary(saved.summary), messages=messages)
+        source = SqliteWriteDiffs(database=self.store.database, conversation_id=saved.summary.id)
+        await run_sync(source.copy_to, copy.id, messages)
         if self.session.repl_states is not None:
             await run_sync(partial(self.session.repl_states.copy, source=saved.summary.id, target=copy.id))
         return copy
@@ -545,12 +553,13 @@ class Sessions(Generic[DepsT, OutputT]):
         return entries if archived else [entry for entry in entries if entry.archived_at is None]
 
     async def _delete(self, source: ConversationSummary) -> None:
-        """Delete a saved session, then its auxiliary usage and `run_code` REPL; one another live session holds is refused."""
+        """Delete a saved session, then its auxiliary usage, write diffs and `run_code` REPL; one another live session holds is refused."""
         with self.session.claim(source.id):
             await self.store.delete(source=source)
         await self.namer.auxiliary_usage.delete(source.id)
         if self.session.pending_deferred_store is not None:
             await self.session.pending_deferred_store.delete(source.id)
+        await run_sync(SqliteWriteDiffs(database=self.store.database, conversation_id=source.id).delete)
         if self.session.repl_states is not None:
             await run_sync(self.session.repl_states.delete, source.id)
 

@@ -2,6 +2,7 @@
 
 import importlib
 import re
+import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
@@ -127,6 +128,7 @@ __all__ = (
     'SessionEnd',
     'SessionEndReason',
     'SessionStart',
+    'SessionStartReason',
     'SettingsMenu',
     'SettingsProvider',
     'SettingsT',
@@ -172,6 +174,7 @@ ResultT = TypeVar('ResultT')
 _SAVED_SETTINGS = TypeAdapter(dict[str, JsonValue])
 
 SessionEndReason = Literal['exit', 'eof', 'error']
+SessionStartReason = Literal['startup', 'enabled', 'reloaded', 'requested']
 TurnOutcome = Literal['completed', 'failed', 'cancelled']
 ConversationDeletedReason = Literal['deleted', 'reused']
 
@@ -833,9 +836,17 @@ class Transcript:
 
 @dataclass(kw_only=True)
 class SessionStart:
-    """Pax is ready for prompts. Each plugin receives this once, when it loads."""
+    """Pax is ready for prompts. Each plugin receives this every time it loads; `reason` says why."""
 
     agent: AbstractAgent[Never, object]
+    reason: SessionStartReason = 'startup'
+    """Why the plugin loaded: with the session, `/plugins enable` or `add`, a reload, or a load the model asked for.
+
+    `enabled` also covers a load that follows another session's change, or a plugin that includes it being
+    unloaded. `reloaded` means it was loaded here just before, as when its saved settings change, after `/reload`,
+    or when the session moves to another folder.
+    One-time work checks `reason == 'startup'`.
+    """
     conversation_chosen: bool = False
     """Whether launch options (`--resume`, `--continue`, `--session-id`, `--fork-session`) picked `host.conversation`.
 
@@ -1691,6 +1702,14 @@ class Plugin(Generic[SettingsT, DepsT]):
             cls.settings_type = settings
         if cls.requires and (settings is not None or not getattr(cls, '__parameters__', ())):
             _validate_requires(cls.settings_type, cls.requires)
+        # TODO(1.0): stop calling a subclass's `configure` override and drop this.
+        if 'configure' in vars(cls):
+            warnings.warn(
+                f'`{cls.__name__}` overrides `Plugin.configure()`, which is deprecated and ignored from 1.0; '
+                'declare the menu with `settings_menu()` instead.',
+                PydanticAIDeprecationWarning,
+                stacklevel=2,
+            )
 
     def __init__(self, host: PluginHost[DepsT], settings: SettingsT) -> None:
         """Keep the host and validated settings; override to set up state the `get_*` methods share."""
@@ -1781,9 +1800,11 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def configure(self) -> str:
         """Show the settings menu in the terminal: `/plugins configure NAME`, `c` in `/plugins`, and on enable or add.
 
-        By default it shows `settings_menu` and returns what changed. Override it only for a menu
-        that cannot be declared, which then opens in the terminal alone.
+        It shows `settings_menu` and returns what changed. Overriding it is deprecated: declare the menu instead.
         """
+        return await self._configure()
+
+    async def _configure(self) -> str:
         menu = self.settings_menu()
         if menu is None:
             raise NotImplementedError(f'{type(self).__name__} has no settings menu.')
@@ -1796,7 +1817,7 @@ class Plugin(Generic[SettingsT, DepsT]):
         return '\n'.join(messages) or f'{menu.source.title}: nothing changed.'
 
     async def on_session_start(self, event: SessionStart) -> None:
-        """Pax is ready for prompts; called once, when the plugin loads."""
+        """Pax is ready for prompts; called every time the plugin loads, with `event.reason` saying why."""
 
     async def on_session_end(self, event: SessionEnd) -> None:
         """Pax is quitting, the plugin is unloading, or it failed to load after it was built."""

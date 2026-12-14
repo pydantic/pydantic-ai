@@ -14,9 +14,11 @@ from contextlib import AbstractContextManager
 from dataclasses import replace
 from typing import Any, Literal, TypeAlias
 
+import anyio
 from opentelemetry.trace import Span
 from pydantic import TypeAdapter, ValidationError
 
+from pydantic_ai import AgentRunResult
 from pydantic_ai._framing import neutralize_tags
 from pydantic_ai.messages import (
     ModelMessage,
@@ -233,15 +235,34 @@ def judge_span(
     return ctx.tracer.start_as_current_span(name, attributes=attributes)
 
 
+async def run_within(
+    timeout: float | None, run: Callable[[], Awaitable[AgentRunResult[JudgeAnswer]]]
+) -> tuple[JudgeAnswer | None, float | None]:
+    """Run a judge request under `timeout` seconds and return its answer and confidence.
+
+    An expired deadline is returned as `(None, None)`, not raised: inside a durable operation an exception is a
+    failed attempt that the engine may retry, each retry with a fresh deadline, where a returned value is
+    recorded once and reused on replay. Only this deadline is absorbed, so any other `TimeoutError`, such as
+    the model request's own, still raises.
+    """
+    result: AgentRunResult[JudgeAnswer] | None = None
+    with anyio.move_on_after(timeout):
+        result = await run()
+    if result is None:
+        return None, None
+    return result.output, reported_confidence(result.response.provider_details)
+
+
 async def ask_claimed(
     ctx: RunContext[Any],
     span: Span,
     prefix: str,
-    ask: Callable[[], Awaitable[tuple[JudgeAnswer, float | None]]],
+    ask: Callable[[], Awaitable[tuple[JudgeAnswer | None, float | None]]],
 ) -> tuple[JudgeAnswer | None, float | None]:
     """Await `ask` under a `claim_request` claim and record its outcome on `span`.
 
-    Returns the answer and confidence, or `(None, None)` when the claim or the model failed.
+    Returns the answer and confidence, or `(None, None)` when the claim or the model failed or the judgement's
+    deadline passed. `ask` reports a passed deadline as an answer of `None`.
     """
     try:
         claim_request(ctx)
@@ -255,5 +276,9 @@ async def ask_claimed(
             span.set_attribute(f'{prefix}.error.type', type(error).__name__)
         return None, None
     if span.is_recording():
-        span.set_attribute(f'{prefix}.model_result', answer)
+        if answer is None:
+            span.set_attribute(f'{prefix}.model_result', 'error')
+            span.set_attribute(f'{prefix}.error.type', TimeoutError.__name__)
+        else:
+            span.set_attribute(f'{prefix}.model_result', answer)
     return answer, confidence
