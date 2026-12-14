@@ -24,7 +24,6 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     durable_operation,
 )
-from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.durable_exec._capability_operation import get_durable_operation_marker
 from pydantic_ai.exceptions import (
     AgentRunError,
@@ -35,7 +34,6 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import CompactionReason, ModelMessage
 from pydantic_ai.models import Model, ModelRequestParameters
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._inherited_settings import inherit_run_model_settings, inherited_settings_adapter
@@ -184,15 +182,6 @@ def _restore_result(result: CompactionResult, given: Sequence[ModelMessage]) -> 
     latest = latest_compaction(messages)
     part = latest[1] if latest is not None and latest[1] == result.part else result.part  # pragma: no branch
     return replace(result, messages=messages, part=part)
-
-
-def _with_model_settings(ctx: RunContext[AgentDepsT], settings: ModelSettings | None) -> RunContext[AgentDepsT]:
-    """Expose *settings* on a `DurableRunContext` rebuilt without `model_settings`, for `context_for_compaction`."""
-    if isinstance(ctx, DurableRunContext):
-        ctx.__dict__['__dataclass_fields__'] = dict(object.__getattribute__(ctx, '__dataclass_fields__'))
-        ctx.__dict__['model_settings'] = settings
-        ctx._expose_field('model_settings')  # pyright: ignore[reportPrivateUsage]
-    return ctx
 
 
 class ComposingCompaction(AbstractCapability[AgentDepsT]):
@@ -367,7 +356,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         model = ctx.model
         assert _is_model(model), 'a compaction is for a request-response model'
         settings = inherited_settings_adapter().validate_python(model_settings) if model_settings else None
-        ctx = _with_model_settings(ctx, settings)
+        ctx = replace(ctx, model_settings=settings)
         request = CompactionRequest(
             reason=reason,
             messages=messages,

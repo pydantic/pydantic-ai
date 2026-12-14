@@ -284,7 +284,9 @@ A composite that holds a strategy with durable operations needs a stable `id=` u
 
 An exception that `fallback_on` handles (on the composite or an outer `FallbackCompaction`) comes back from the operation as data -- keeping only the class names, `status_code` and `model_name`, with no provider response body -- and is restored against the handled classes and `AgentRunError` subclasses rather than arriving as the engine's error. Under Temporal, `compact_strategy` runs in an activity whose run context omits `capabilities`, so a nested `RelevanceCompaction(receipts=True)` fails there; a nested `SummarizingCompaction(receipts=True)` assembles its receipt in workflow code and works there too.
 
-Upgrading: before this change, a nested summarizer's model call failed in Temporal's workflow sandbox (#14743), and on DBOS, Prefect and the Harness engines it ran in workflow code without being recorded. A durable run whose `TieredCompaction` or `FallbackCompaction` has no `id` and holds such a strategy now raises `UserError` until you pass one. Let in-flight workflows that compacted through a nested summarizer finish on the earlier version before upgrading workers.
+!!! warning "Compatibility impact: nested durable strategies need an id"
+
+    Earlier releases didn't record a nested summarizer's model call: under Temporal it failed in the workflow sandbox, and on DBOS, Prefect and the Harness engines it ran in workflow code. A durable run whose `TieredCompaction` or `FallbackCompaction` has no `id` and holds such a strategy raises `UserError` until you pass one. Let in-flight workflows that compacted through a nested summarizer finish on the earlier version before upgrading workers.
 
 ## `FallbackCompaction`: recover when a strategy fails
 

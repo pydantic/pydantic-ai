@@ -10,7 +10,7 @@ composition without durable operations adds no step.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Coroutine, Generator
+from collections.abc import Awaitable, Callable, Coroutine, Generator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -413,23 +413,38 @@ def _resolve_routed_alias(_ctx: ModelResolutionContext[None], model_id: str) -> 
     return None  # pragma: no cover
 
 
-_fallback_routed_agent: Agent[None, str] = Agent(
-    'primary',
-    name='fallback_routed_compaction',
-    deps_type=type(None),
-    capabilities=[
-        ResolveModelId(_resolve_routed_alias),
-        ModelFallback('backup'),
-        _TagBackupHeaders(),
-        TieredCompaction(tiers=[SummarizingCompaction(keep_messages=1)], target_tokens=1, id='tiers'),
-        DBOSDurability[None](),
-    ],
+def _fallback_routed_agent(name: str, compaction: AbstractCapability[None]) -> Agent[None, str]:
+    return Agent(
+        'primary',
+        name=name,
+        deps_type=type(None),
+        capabilities=[
+            ResolveModelId(_resolve_routed_alias),
+            ModelFallback('backup'),
+            _TagBackupHeaders(),
+            compaction,
+            DBOSDurability[None](),
+        ],
+    )
+
+
+_nested_fallback_routed_agent = _fallback_routed_agent(
+    'fallback_routed_compaction',
+    TieredCompaction(tiers=[SummarizingCompaction(keep_messages=1)], target_tokens=1, id='tiers'),
+)
+_direct_fallback_routed_agent = _fallback_routed_agent(
+    'direct_fallback_routed_compaction', SummarizingCompaction(keep_messages=1)
 )
 
 
 @DBOS.workflow(name='fallback_routed_compaction')
-async def _fallback_routed_workflow() -> str:
-    return (await _fallback_routed_agent.run('continue', message_history=_history())).output
+async def _nested_fallback_routed_workflow() -> str:
+    return (await _nested_fallback_routed_agent.run('continue', message_history=_history())).output
+
+
+@DBOS.workflow(name='direct_fallback_routed_compaction')
+async def _direct_fallback_routed_workflow() -> str:
+    return (await _direct_fallback_routed_agent.run('continue', message_history=_history())).output
 
 
 _hook_primary_model = _routed_model('hook_primary')
@@ -726,14 +741,17 @@ async def test_unrebuildable_root_error_falls_back_to_plain_exception(dbos: DBOS
     assert _summary_calls == ['unrebuildable']
 
 
-async def test_nested_summarizer_uses_fallback_routed_model_not_initial_model_id(dbos: DBOS) -> None:
-    """When `ModelFallback` routes from string model A to B, a nested summarizer calls B with B's headers, not A."""
+@pytest.mark.parametrize('workflow', [_nested_fallback_routed_workflow, _direct_fallback_routed_workflow])
+async def test_summarizer_uses_fallback_routed_model_not_initial_model_id(
+    dbos: DBOS, workflow: Callable[[], Awaitable[str]]
+) -> None:
+    """When `ModelFallback` routes from string model A to B, a nested or direct summarizer calls B with B's headers."""
     _routed_calls.clear()
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
-        assert await _fallback_routed_workflow() == 'backup conversation'
+        assert await workflow() == 'backup conversation'
     with SetWorkflowID(workflow_id):
-        assert await _fallback_routed_workflow() == 'backup conversation'
+        assert await workflow() == 'backup conversation'
 
     assert _routed_calls == [
         ('primary', 'conversation', None),

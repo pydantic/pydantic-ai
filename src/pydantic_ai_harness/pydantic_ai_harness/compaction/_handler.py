@@ -183,7 +183,7 @@ def _durable_model(model: Model) -> DurableModel | None:
     return None
 
 
-def _unwrap_model(model: AbstractModel) -> AbstractModel:
+def unwrap_model(model: AbstractModel) -> AbstractModel:
     while isinstance(model, WrapperModel):
         model = model.wrapped
     return model
@@ -203,7 +203,7 @@ def context_for_compaction(ctx: RunContext[AgentDepsT], request: CompactionReque
         return replace(ctx, model=conversation.model, model_settings=conversation.settings)
     if (durable := _durable_model(conversation.model)) is not None:
         model_id = durable.durable_model_id
-    elif _unwrap_model(conversation.model) is _unwrap_model(ctx.model):
+    elif unwrap_model(conversation.model) is unwrap_model(ctx.model):
         model_id = ctx.model_id
     else:
         model_id = None

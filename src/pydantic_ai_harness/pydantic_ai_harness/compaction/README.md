@@ -1123,11 +1123,13 @@ activity whose run context omits `capabilities`, so a nested `RelevanceCompactio
 fails there; a nested `SummarizingCompaction(receipts=True)` assembles its receipt in workflow code
 and works there too.
 
-Upgrading: before this change, a nested summarizer's model call failed in Temporal's workflow
-sandbox (#14743), and on DBOS, Prefect and the Harness engines it ran in workflow code without being
-recorded. A durable run whose `TieredCompaction` or `FallbackCompaction` has no `id` and holds such
-a strategy now raises `UserError` until you pass one. Let in-flight workflows that compacted through
-a nested summarizer finish on the earlier version before upgrading workers.
+> [!WARNING]
+> **Compatibility impact: nested durable strategies need an id.** Earlier releases didn't record a
+> nested summarizer's model call: under Temporal it failed in the workflow sandbox, and on DBOS,
+> Prefect and the Harness engines it ran in workflow code. A durable run whose `TieredCompaction` or
+> `FallbackCompaction` has no `id` and holds such a strategy raises `UserError` until you pass one.
+> Let in-flight workflows that compacted through a nested summarizer finish on the earlier version
+> before upgrading workers.
 
 ## Cache tradeoff (read before using `ClearToolResults`)
 

@@ -77,6 +77,7 @@ from pydantic_ai_harness.compaction._handler import (
     split_standing_prompt,
     sum_usage,
     traced_compaction,
+    unwrap_model,
     with_receipts,
 )
 from pydantic_ai_harness.compaction._pinning import is_pinned, reinject_pinned
@@ -1169,25 +1170,19 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         )
 
 
-def _unwrap_model(model: AbstractModel) -> AbstractModel:
-    while isinstance(model, WrapperModel):
-        model = model.wrapped
-    return model
-
-
 def _scope_summary_settings(
     origin_model: AbstractModel,
     inherited_settings: ModelSettings,
     summarizer_settings: ModelSettings | None,
 ) -> Callable[[RunContext[None]], ModelSettings]:
     """Scope inherited run settings to *origin_model* so a summary fallback keeps its own model defaults."""
-    origin = _unwrap_model(origin_model)
+    origin = unwrap_model(origin_model)
     merged_for_origin = merge_model_settings(inherited_settings, summarizer_settings)
     assert merged_for_origin is not None
     fallback_settings = summarizer_settings or ModelSettings()
 
     def _for_model(summary_ctx: RunContext[None]) -> ModelSettings:
-        if _unwrap_model(summary_ctx.model) is origin:
+        if unwrap_model(summary_ctx.model) is origin:
             return merged_for_origin
         return fallback_settings
 
