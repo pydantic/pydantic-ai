@@ -40,6 +40,7 @@ from pydantic_ai_pax.runtime.live_registry import (
     ControlProtocolError,
     LiveProcess,
     LiveRegistry,
+    discovery_directories,
     listing as live_listing,
 )
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
@@ -306,6 +307,7 @@ async def test_no_unix_sockets_serves_silently(
         assert fleet.live.registry.socket_path is None
         assert not (fleet.live.registry.directory / f'{os.getpid()}.json').exists()
         assert await live_listing(directory=fleet.live.registry.directory) == []
+        assert discovery_directories() is None
     monkeypatch.undo()
     assert caplog.records == []
     assert capsys.readouterr() == ('', '')

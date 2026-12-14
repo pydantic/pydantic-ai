@@ -106,9 +106,11 @@ Approval requests for tools the selector does not match go to the person unrevie
 | `no` | the call is approved and runs in the same run step |
 | `yes` | the call is left for the person |
 | `unsure` | the call is left for the person |
-| the model raised, failed validation, or the run's usage limits could not fit the review | the call is left for the person |
+| the model raised, failed validation, passed `timeout`, or the run's usage limits could not fit the review | the call is left for the person |
 
 There is no setting for the failure case, because leaving a call for the person is what happens without a reviewer: a reviewer that is down, overloaded, or out of budget makes the run ask, and never makes it approve.
+
+`timeout` is the number of seconds the whole review may take, the reviewer's own retries included. It is `None` by default, which sets no deadline. A request timeout in the reviewer model's settings bounds each request instead, so retries multiply it. A review that passes `timeout` counts as a failed model call: the span records `model_result='error'` with `error.type='TimeoutError'`, and the call is left for the person.
 
 A call left for the person goes where it would have gone without the reviewer. If the agent has a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) handler, the handler receives only the requests the reviewer left; the reviewer is ordered ahead of it whichever order you list them in. That includes a handler that takes a resume token, which waits for the person inside the run. Otherwise the requests end the run as [`DeferredToolRequests`](../deferred-tools.md) output, so include `DeferredToolRequests` in the agent's output type, and resume with `DeferredToolResults` once the person decides. A call the person decides is not reviewed again.
 
@@ -283,6 +285,8 @@ Each review's model usage is added to the outer run's usage and respects its usa
 
 Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.review`, so a replay reuses the recorded answer instead of asking the model again: a call approved on the first execution is approved on every replay, and the reviewer is billed once.
 
+A review that passes `timeout` is recorded the same way. The durable operation returns the timeout instead of raising it, so the engine does not retry the review with a fresh deadline, and a replay reuses the recorded timeout instead of asking the model again.
+
 `on_review` is not part of the durable operation, so a replay calls it again with the recorded review. Deduplicate on `ApprovalReview.tool_call_id` when the callback writes to an external system.
 
 A durable operation is addressed by the capability's `id`, and `ApprovalReviewer` has no default one, because several reviewers on one agent is a normal shape. So a reviewer on a durable-capable agent needs an explicit `id`, distinct per reviewer:
@@ -338,7 +342,7 @@ An approval a model gives is a model's decision, on input the agent partly contr
 
 ## Agent specs
 
-`ApprovalReviewer` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_review` callback are code-only.
+`ApprovalReviewer` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `timeout`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_review` callback are code-only.
 
 ## API reference
 
