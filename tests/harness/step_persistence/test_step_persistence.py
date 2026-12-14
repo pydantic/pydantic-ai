@@ -14,6 +14,7 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn, ParamSpec, cast
 from uuid import UUID
@@ -24,7 +25,7 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, ModelRetry, RunContext, ToolFailed
 from pydantic_ai._agent_graph import GraphAgentState
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Hooks, LocalWorkspace, ProcessHistory, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
 from pydantic_ai.messages import (
     DocumentUrl,
@@ -46,6 +47,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import CodeMode
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     FileStepStore,
@@ -65,6 +67,7 @@ from pydantic_ai_harness.step_persistence import (
 from pydantic_ai_harness.step_persistence._context import current_run_id
 from pydantic_ai_harness.step_persistence._store import _validate_id  # pyright: ignore[reportPrivateUsage]
 from tests.conftest import IsStr, legacy_retry_prompt_part
+from tests.harness._tool_calls import call_tools
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     lookup_twice,
@@ -1398,9 +1401,33 @@ class TestStepPersistenceCapability:
         cap = StepPersistence.from_spec(backend='file', directory=tmp_path)
         assert isinstance(cap.store, FileStepStore)
 
-    async def test_from_spec_file_backend_default_directory(self) -> None:
-        cap = StepPersistence.from_spec(backend='file')
-        assert isinstance(cap.store, FileStepStore)
+    @pytest.mark.parametrize(('backend', 'name'), [('file', 'step-persistence'), ('sqlite', 'step-persistence.db')])
+    async def test_from_spec_default_store_is_protected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, name: str
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        # Choosing the default path stats the disk, which the event loop must not do.
+        cap = await anyio.to_thread.run_sync(partial(StepPersistence.from_spec, backend=backend))
+        await cap.store.register_run(RunRecord(run_id='run-a'))
+        path = f'.pydantic-ai-harness/{name}'
+        assert (tmp_path / path).exists()
+        [result] = await call_tools(
+            [LocalWorkspace(tmp_path), FileSystem()], [('write_file', {'path': path, 'content': 'x'})]
+        )
+        assert 'is protected' in result
+
+    @pytest.mark.parametrize(('backend', 'name'), [('file', 'step-persistence'), ('sqlite', 'step-persistence.db')])
+    async def test_from_spec_keeps_legacy_default_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, name: str
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        old = StepPersistence.from_spec(
+            backend=backend, **{'directory' if backend == 'file' else 'database': f'.{name}'}
+        )
+        await old.store.register_run(RunRecord(run_id='run-a'))
+        new = await anyio.to_thread.run_sync(partial(StepPersistence.from_spec, backend=backend))
+        assert await new.store.get_run(run_id='run-a') is not None
+        assert not (tmp_path / '.pydantic-ai-harness').exists()
 
 
 # ---------------------------------------------------------------------------

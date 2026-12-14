@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
@@ -23,6 +24,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai_harness._warn import positional_args_deprecated
+from pydantic_ai_harness._workspace import METADATA_DIR
 from pydantic_ai_harness.step_persistence._context import (
     IncrementalSaveHint,
     current_run_id,
@@ -97,6 +99,12 @@ def _identical(a: object, b: object) -> bool:
             )
         case _:
             return False
+
+
+def _default_store_path(name: str) -> str:
+    """`.pydantic-ai-harness/<name>`, or the old `.<name>` default while only that exists."""
+    path, legacy = f'{METADATA_DIR}/{name}', f'.{name}'
+    return legacy if Path(legacy).exists() and not Path(path).exists() else path
 
 
 @positional_args_deprecated('store', 'agent_name', 'run_id', 'parent_run_id', 'metadata', 'capture_frontier')
@@ -225,6 +233,11 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         back to in-memory storage would turn a typo into accidental
         non-durability.
 
+        `directory` and `database` default to `.pydantic-ai-harness/step-persistence`
+        and `.pydantic-ai-harness/step-persistence.db`, where `FileSystem` tools cannot
+        write. A store at the old `.step-persistence` or `.step-persistence.db` default
+        is still used while the new one does not exist.
+
         `max_snapshots_per_run` (default `None`, unbounded) is forwarded to
         the constructed store to bound per-run snapshot growth.
         """
@@ -235,12 +248,12 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         if backend == 'file':
             from pydantic_ai_harness.step_persistence._store import FileStepStore
 
-            directory = kwargs.pop('directory', '.step-persistence')
+            directory = kwargs.pop('directory', None) or _default_store_path('step-persistence')
             return cls(store=FileStepStore(directory, max_snapshots_per_run=max_snapshots_per_run), **kwargs)
         if backend == 'sqlite':
             from pydantic_ai_harness.step_persistence._store import SqliteStepStore
 
-            database = kwargs.pop('database', '.step-persistence.db')
+            database = kwargs.pop('database', None) or _default_store_path('step-persistence.db')
             return cls(store=SqliteStepStore(database=database, max_snapshots_per_run=max_snapshots_per_run), **kwargs)
         raise ValueError(f'unknown backend {backend!r}; expected `memory`, `file`, or `sqlite`')
 
