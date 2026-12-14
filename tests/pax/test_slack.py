@@ -104,7 +104,7 @@ async def test_closing_the_menu_unchanged_says_so(monkeypatch: pytest.MonkeyPatc
     await app.plugins.close('exit')
 
 
-async def test_reopening_repicks_a_shared_key_that_stays_live() -> None:
+async def test_reopening_repicks_a_shared_key_that_stays_live(store: SettingsStore) -> None:
     save_key(name='SLACK_USER_TOKEN', value='xoxp-first')
     save_key(name='ACME_SLACK', value='xoxp-acme')
     slack_plugin.save_connection(KeyReference(name='SLACK_USER_TOKEN'))
@@ -133,7 +133,7 @@ async def test_reopening_repicks_a_shared_key_that_stays_live() -> None:
     save_key(name='ACME_SLACK', value='xoxp-replaced')
     assert await app.turn_token() == 'xoxp-replaced'
     with pytest.raises(ValueError, match='used by slack'):
-        rename_key(name='ACME_SLACK', new_name='OTHER')
+        rename_key(name='ACME_SLACK', new_name='OTHER', store=store)
     delete_key(name='ACME_SLACK')
     assert await app.turn_token() is None
     assert 'ACME_SLACK is missing. Restore it in /keys or reconfigure the connection that uses it.' in (

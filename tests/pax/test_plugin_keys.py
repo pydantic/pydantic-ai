@@ -215,10 +215,10 @@ async def test_key_slot_lifecycle_and_notes(store: SettingsStore) -> None:
     assert await to_thread.run_sync(slot.note) == ''
 
     # `/keys` discovers third-party slots, refuses to rename a key in use, and surfaces `setup` and `/keys forget`.
-    assert await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN')) == ['plugin demo-slot']
-    assert await to_thread.run_sync(lambda: api_keys.key_users(name='OTHER_TOKEN')) == []
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN', store=store)) == ['plugin demo-slot']
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='OTHER_TOKEN', store=store)) == []
     with pytest.raises(ValueError, match=r'used by plugin demo-slot.*Run /demo setup\..*/keys forget demo-slot'):
-        await to_thread.run_sync(lambda: api_keys.rename_key(name='DEMO_TOKEN', new_name='RENAMED'))
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='DEMO_TOKEN', new_name='RENAMED', store=store))
 
     # Deleting the key from `/keys` makes resolve fail closed and note report missing.
     await to_thread.run_sync(lambda: api_keys.delete_key(name='DEMO_TOKEN'))
@@ -237,7 +237,7 @@ async def test_key_slot_lifecycle_and_notes(store: SettingsStore) -> None:
     # Clearing removes only the slot reference (and lets `/keys` rename freely again).
     await to_thread.run_sync(slot.clear)
     assert await to_thread.run_sync(slot.load) is None
-    assert await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN')) == []
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN', store=store)) == []
 
     # Corrupt third-party slot fails closed on `load()`/`note()`, but does not wedge `/keys` for unrelated keys.
     await to_thread.run_sync(lambda: api_keys.save_key(name='OTHER_KEY', value='other-secret'))
@@ -247,9 +247,9 @@ async def test_key_slot_lifecycle_and_notes(store: SettingsStore) -> None:
     assert await to_thread.run_sync(slot.note) == 'invalid; choose again'
     with pytest.raises(UserError, match=r'The saved Demo key choice is invalid\. Run /demo setup\.'):
         await to_thread.run_sync(slot.load)
-    assert await to_thread.run_sync(lambda: api_keys.key_users(name='OTHER_KEY')) == []
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='OTHER_KEY', store=store)) == []
     assert (
-        await to_thread.run_sync(lambda: api_keys.rename_key(name='OTHER_KEY', new_name='MOVED_KEY'))
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='OTHER_KEY', new_name='MOVED_KEY', store=store))
         == 'Renamed OTHER_KEY to MOVED_KEY.'
     )
     assert await keys_command(['forget', 'demo-slot'], store=store) == 'Forgot plugin key slot demo-slot.'
@@ -263,13 +263,13 @@ async def test_orphaned_third_party_key_slot_can_be_forgotten_through_keys_comma
 
     # While the orphaned slot remains on disk, `/keys` refuses to rename and explains how to forget it.
     with pytest.raises(ValueError, match=r'/keys forget removed-plugin'):
-        await to_thread.run_sync(lambda: api_keys.rename_key(name='ORPHAN_KEY', new_name='RENAMED_KEY'))
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='ORPHAN_KEY', new_name='RENAMED_KEY', store=store))
 
     # `/keys forget` removes only the orphaned slot reference, leaving the key intact and renameable.
     assert await keys_command(['forget', 'removed-plugin'], store=store) == 'Forgot plugin key slot removed-plugin.'
     assert await to_thread.run_sync(slot.load) is None
     assert (
-        await to_thread.run_sync(lambda: api_keys.rename_key(name='ORPHAN_KEY', new_name='RENAMED_KEY'))
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='ORPHAN_KEY', new_name='RENAMED_KEY', store=store))
         == 'Renamed ORPHAN_KEY to RENAMED_KEY.'
     )
     assert await to_thread.run_sync(lambda: api_keys.resolve_key(token=KeyReference(name='RENAMED_KEY'))) == 'secret'

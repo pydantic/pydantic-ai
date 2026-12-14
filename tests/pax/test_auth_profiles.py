@@ -160,7 +160,7 @@ async def test_a_plugin_login_signs_in_profiles_when_it_offers_them(tmp_path: Pa
 
 @pytest.mark.parametrize('answer', ['typed', 'saved', 'cancel', 'empty'])
 async def test_a_core_provider_profile_saves_a_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str, store: SettingsStore
 ) -> None:
     save_key(name='OPENAI_WORK', value='sk-saved')
     replies: dict[str, str | KeyReference | None] = {
@@ -194,7 +194,7 @@ async def test_a_core_provider_profile_saves_a_key(
     assert isinstance(model, OpenAIResponsesModel)
     assert model.model_name == 'gpt-5'
     assert model.client.api_key == ('sk-typed' if answer == 'typed' else 'sk-saved')
-    assert key_users(name='OPENAI_WORK') == ([] if answer == 'typed' else ['openai@work'])
+    assert key_users(name='OPENAI_WORK', store=store) == ([] if answer == 'typed' else ['openai@work'])
 
 
 async def test_a_key_profile_for_a_provider_missing_other_settings_is_not_saved(
@@ -610,7 +610,7 @@ async def test_shell_chain_falls_back_with_its_settings(
     assert tiers == [('openai-codex:test', 'priority'), ('openai-codex@work:test', 'priority')]
 
 
-def test_key_users_cover_profile_connections() -> None:
+def test_key_users_cover_profile_connections(store: SettingsStore) -> None:
     save_key(name='SHARED', value='sk-shared')
     value = json.dumps({'token': {'name': 'SHARED'}})
     save_key_connection(account='anthropic@work', token=KeyReference(name='SHARED'), value=value)
@@ -619,7 +619,7 @@ def test_key_users_cover_profile_connections() -> None:
     # A gateway profile is one file beside the others, so it is found like them.
     assert credentials_path(account='gateway/openai@work').parent == credentials_path(account='openai').parent
     assert profile_accounts() == ['anthropic@work', 'gateway/openai@work', 'openai-codex@work']
-    assert key_users(name='SHARED') == ['anthropic@work', 'gateway/openai@work']
+    assert key_users(name='SHARED', store=store) == ['anthropic@work', 'gateway/openai@work']
 
 
 CREDENTIALS_JSON = json.dumps({'access_token': 'a', 'refresh_token': 'r', 'account_id': 'x'})

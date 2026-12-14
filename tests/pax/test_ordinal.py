@@ -280,7 +280,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
 
 
 async def test_reopening_repicks_a_saved_key_and_options_without_reinstalling(
-    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: SettingsStore
 ) -> None:
     save_key(name='SHARED_ORDINAL', value='shared-token')
     shell = await enabled(tmp_path, monkeypatch, sign_in='environment')
@@ -293,7 +293,7 @@ async def test_reopening_repicks_a_saved_key_and_options_without_reinstalling(
     assert (await shell.next_run()).auth == 'shared-token'
     assert set(load_keys()) == {'SHARED_ORDINAL'}
     with pytest.raises(ValueError, match='used by ordinal'):
-        rename_key(name='SHARED_ORDINAL', new_name='ELSEWHERE')
+        rename_key(name='SHARED_ORDINAL', new_name='ELSEWHERE', store=store)
 
 
 async def test_key_is_resolved_every_run_and_fails_closed(

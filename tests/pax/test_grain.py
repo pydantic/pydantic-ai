@@ -412,7 +412,9 @@ def test_the_menu_is_declared_with_the_token_row_as_an_action() -> None:
     assert list(menu.actions) == ['token']
 
 
-async def test_grain_key_types_a_token_into_keys_and_only_its_name_is_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_grain_key_types_a_token_into_keys_and_only_its_name_is_saved(
+    monkeypatch: pytest.MonkeyPatch, store: SettingsStore
+) -> None:
     script = Script(lists=[], choices=[pick('key')], texts=[typed('typed-secret')])
     show_menus(monkeypatch, script)
     plugin = load_grain(host())
@@ -425,7 +427,7 @@ async def test_grain_key_types_a_token_into_keys_and_only_its_name_is_saved(monk
     assert api_keys.load_keys()[KEY_NAME].get_secret_value() == 'typed-secret'
     saved = load_codex_credentials(account=KEY_ACCOUNT)
     assert saved is not None and 'typed-secret' not in saved
-    assert api_keys.key_users(name=KEY_NAME) == ['grain'], 'renaming a key Grain uses is refused'
+    assert api_keys.key_users(name=KEY_NAME, store=store) == ['grain'], 'renaming a key Grain uses is refused'
 
     reloaded = load_grain(host())
     capability = await grain(reloaded)

@@ -174,7 +174,7 @@ class TestDeclarationAndConnection:
         capability = await built(make_plugin({'read_only': True, 'include_instructions': False}))
         assert capability.client is None and capability.read_only and not capability.include_instructions
 
-    async def test_shared_key_is_referenced_and_resolved_each_run(self) -> None:
+    async def test_shared_key_is_referenced_and_resolved_each_run(self, store: SettingsStore) -> None:
         api_keys.save_key(name='SHARED_PYLON', value='first')
         assert await pylon.pick_key(ScriptedDialogs([Pick(value='SHARED_PYLON')])) == [
             'Pylon connects with SHARED_PYLON from /keys.'
@@ -186,7 +186,7 @@ class TestDeclarationAndConnection:
             'replacing the key in /keys reaches the next run without a reload'
         )
         with pytest.raises(ValueError, match='used by pylon'):
-            api_keys.rename_key(name='SHARED_PYLON', new_name='OTHER')
+            api_keys.rename_key(name='SHARED_PYLON', new_name='OTHER', store=store)
 
     def test_deleted_key_fails_the_run_closed(self) -> None:
         api_keys.save_key(name='PYLON_ACCESS_TOKEN', value='secret')

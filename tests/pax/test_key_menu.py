@@ -155,22 +155,22 @@ async def test_command(monkeypatch: pytest.MonkeyPatch, store: SettingsStore) ->
         await keys_command(['secret'], store=store)
 
 
-def test_storage_rename_and_delete() -> None:
+def test_storage_rename_and_delete(store: SettingsStore) -> None:
     api_keys.save_key(name='KEY', value='secret')
-    assert api_keys.rename_key(name='KEY', new_name='key') == 'API key unchanged.'
+    assert api_keys.rename_key(name='KEY', new_name='key', store=store) == 'API key unchanged.'
     with pytest.raises(ValueError, match='no longer exists'):
-        api_keys.rename_key(name='MISSING', new_name='NEW')
+        api_keys.rename_key(name='MISSING', new_name='NEW', store=store)
     api_keys.save_key(name='OTHER', value='other')
     with pytest.raises(ValueError, match='already exists'):
-        api_keys.rename_key(name='KEY', new_name='OTHER')
+        api_keys.rename_key(name='KEY', new_name='OTHER', store=store)
     save_codex_credentials(account='vllm', value='{"token":{"name":"KEY"}}')
     save_codex_credentials(account='openrouter', value='{"token":"inline"}')
-    assert api_keys.key_users(name='KEY') == ['vllm']
+    assert api_keys.key_users(name='KEY', store=store) == ['vllm']
     with pytest.raises(ValueError, match='used by vllm'):
-        api_keys.rename_key(name='KEY', new_name='NEW')
+        api_keys.rename_key(name='KEY', new_name='NEW', store=store)
     save_codex_credentials(account='vllm', value='broken')
     with pytest.raises(UserError, match='invalid vllm'):
-        api_keys.key_users(name='KEY')
+        api_keys.key_users(name='KEY', store=store)
     api_keys.delete_key(name='MISSING')
     assert set(api_keys.load_keys()) == {'KEY', 'OTHER'}
 
@@ -207,11 +207,11 @@ def test_rename_refuses_other_key_users(
     assert api_keys.rename_key(name='OTHER', new_name='RENAMED', store=store) == 'Renamed OTHER to RENAMED.'
 
 
-def test_rename_preserves_other_keys() -> None:
+def test_rename_preserves_other_keys(store: SettingsStore) -> None:
     api_keys.save_key(name='KEY', value='secret')
     api_keys.save_key(name='OTHER', value='other-secret')
     save_codex_credentials(account='vllm', value='{"token":{"name":"OTHER"}}')
-    assert api_keys.rename_key(name='KEY', new_name=' new ') == 'Renamed KEY to NEW.'
+    assert api_keys.rename_key(name='KEY', new_name=' new ', store=store) == 'Renamed KEY to NEW.'
     assert set(api_keys.load_keys()) == {'NEW', 'OTHER'}
     assert api_keys.resolve_key(token=api_keys.KeyReference(name='NEW')) == 'secret'
     assert api_keys.resolve_key(token=api_keys.KeyReference(name='OTHER')) == 'other-secret'

@@ -18,6 +18,7 @@ from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import compatible
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, open_add_model_menu
 from tests.pax.menu_script import QUIET, make_context
@@ -310,7 +311,7 @@ async def test_connect_defaults_the_context_window_from_the_server(
 
 
 async def test_saved_vllm_connection_keeps_working_and_migrates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: SettingsStore
 ) -> None:
     """A connection saved as `vllm` before the rename still runs `vllm:` models and becomes `openai-compatible`'s."""
     context, _ = make_context(tmp_path)
@@ -341,7 +342,7 @@ async def test_saved_vllm_connection_keeps_working_and_migrates(
     migrated = compatible.model('openai-compatible:my/model')
     assert isinstance(migrated, OpenAIChatModel)
     assert migrated.client.api_key == 'lab-secret'
-    assert api_keys.key_users(name='LAB_KEY') == ['openai-compatible', 'vllm']
+    assert api_keys.key_users(name='LAB_KEY', store=store) == ['openai-compatible', 'vllm']
 
 
 @pytest.mark.parametrize('token', ['', 'test-secret'])
