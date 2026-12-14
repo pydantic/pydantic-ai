@@ -250,6 +250,18 @@ async def test_gemini_batch_group_follows_the_http_client_headers() -> None:
     assert first != await group()
 
 
+async def test_gemini_batch_group_ignores_the_http_clients_accept_encoding() -> None:
+    async def group(**headers: str) -> str:
+        http_client = httpx2.AsyncClient(headers=headers)
+        model = GoogleModel(
+            'gemini-2.5-flash-lite', provider=GoogleProvider(api_key='placeholder', http_client=http_client)
+        )
+        return (await model.batch_encode(_request())).group
+
+    assert await group(**{'accept-encoding': 'gzip'}) == await group(**{'accept-encoding': 'gzip, br'})
+    assert await group(accept='application/json') != await group(accept='text/plain')
+
+
 async def test_gemini_batch_rejects_an_http_client_auth() -> None:
     """An HTTP client's `auth` can send any credential, which the client's headers don't show, so its group can't either."""
     http_client = httpx2.AsyncClient(auth=('tenant-a', 'secret'))

@@ -360,8 +360,15 @@ def _batch_group(model: GoogleModel) -> str:
     request_headers = api_client._http_options.headers or {}  # pyright: ignore[reportPrivateUsage]
     group: _Group = {
         'endpoint': hashlib.sha256(model.base_url.encode()).hexdigest(),
-        # A request's headers replace the HTTP client's of the same name.
-        'credential': credential_hash([http_client.headers, request_headers], None),
+        # A request's headers replace the HTTP client's of the same name. The HTTP library sets `accept-encoding`, so
+        # SDK-built and caller-supplied clients send different values.
+        'credential': credential_hash(
+            [
+                {name: value for name, value in http_client.headers.items() if name != 'accept-encoding'},
+                request_headers,
+            ],
+            None,
+        ),
         'model': model.model_name,
     }
     return json.dumps(group, sort_keys=True)
