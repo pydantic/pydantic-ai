@@ -189,12 +189,13 @@ async def test_model_control_bytes_cannot_inject_terminal_commands() -> None:
     assert '\x07' not in output.getvalue()
 
 
+@pytest.mark.parametrize('smooth', [True, False])
 @pytest.mark.parametrize('length', [2048, 2049, 10000])
-async def test_oversized_urls_remain_visible_without_repeated_metadata(*, length: int) -> None:
+async def test_oversized_urls_remain_visible_without_repeated_metadata(*, length: int, smooth: bool) -> None:
     url = 'https://example.com/' + 'x' * (length - len('https://example.com/'))
     output = io.StringIO()
     console = Console(file=output, force_terminal=True, width=12000)
-    renderer = StreamRenderer(console, stop_loading=lambda: None, smooth_seconds=0)
+    renderer = StreamRenderer(console, stop_loading=lambda: None, smooth_seconds=0, smooth=smooth)
     await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart(f'[label]({url})')))
     await renderer.finish()
     text = Text.from_ansi(output.getvalue())
