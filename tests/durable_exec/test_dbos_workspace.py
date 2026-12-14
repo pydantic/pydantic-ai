@@ -704,7 +704,10 @@ async def test_dbos_cancelling_a_run_stops_its_units_work(dbos: DBOS) -> None:
 async def test_dbos_a_unit_recovered_before_its_run_reaches_it_waits_to_be_handed_its_work(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A unit DBOS starts before its run dispatches it waits for the run's work, and the run attaches to it."""
+    """A unit DBOS starts before its run dispatches it waits for the run's work, which runs once, in the unit.
+
+    The run attaches to a unit still running, or gets the recorded result of one that already finished.
+    """
     body_runs.clear()
     provider.reset()
     run_unit = dbos_durability.run_unit
@@ -749,9 +752,8 @@ async def test_dbos_a_unit_recovered_before_its_run_reaches_it_waits_to_be_hande
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
         assert await unit_workflow() == 'done'
-    # Each body ran once, in the unit's own workflow, which the run attached to.
     assert sorted(body_runs) == ['a', 'b', 'c']
-    assert sorted(attached) == sorted(waiting)
+    assert set(attached) <= set(waiting)
     assert len(waiting) == 3
     assert concurrent_units._unit_bodies == {}  # pyright: ignore[reportPrivateUsage]
 
