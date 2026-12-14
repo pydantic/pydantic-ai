@@ -2366,15 +2366,22 @@ class TestSafeDownload:
 
         assert sent[0].headers.get_list('accept-encoding') == accept_encoding
 
-    async def test_per_request_headers_cannot_set_host(self, mock_dns: AsyncMock) -> None:
+    async def test_per_request_headers_cannot_set_host(self, serve_requests: Callable[[RequestHandler], None]) -> None:
         """`Host` stays the host the URL names, so the function cannot address another virtual host.
 
         The error is raised before the request is built, so nothing is sent.
         """
-        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            return httpx2.Response(200, content=b'ok', request=request)
+
+        serve_requests(handle_request)
 
         with pytest.raises(UserError, match='`per_request_headers` cannot set `Host`'):
             await safe_download('https://a.example/', per_request_headers=lambda request: {'host': 'internal.example'})
+        assert sent == []
 
     async def test_per_request_headers_drop_sensitive_headers_after_cross_origin_redirect(
         self, serve_requests: Callable[[RequestHandler], None]

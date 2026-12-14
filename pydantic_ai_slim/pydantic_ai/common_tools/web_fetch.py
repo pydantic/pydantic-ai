@@ -141,6 +141,7 @@ class WebFetchLocalTool:
     per_request_headers: PerRequestHeadersFunc | None = field(default=None)
     """A sync or async function that returns headers to add to each request, redirects included.
 
+    The model controls the URL, so check `request.url` before the function adds a credential.
     See the `per_request_headers` argument of [`web_fetch_tool`][pydantic_ai.common_tools.web_fetch.web_fetch_tool].
     """
 
@@ -863,7 +864,9 @@ def web_fetch_tool(
             that host. The headers it returns are added to that request only. It cannot set `Host`.
             From the first redirect that crosses origins on, the `Authorization`, `Cookie` and
             `Proxy-Authorization` headers it returns are dropped, as they are from `headers`; other
-            headers it returns are sent to whatever host the request names.
+            headers it returns are sent to whatever host the request names. A `ValueError` or httpx
+            error the function raises reaches the model as a `ModelRetry` carrying its message; any
+            other exception, a returned `Host` included, ends the run.
     """
     return Tool[Any](
         WebFetchLocalTool(

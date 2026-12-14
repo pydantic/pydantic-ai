@@ -1950,6 +1950,28 @@ class TestWebFetchToolFactory:
         )
         assert tool.name == 'web_fetch'
 
+    async def test_per_request_headers_value_error_becomes_model_retry(self, monkeypatch: pytest.MonkeyPatch):
+        """A `ValueError` from the function reaches the model as a `ModelRetry`; other exceptions leave the tool."""
+        monkeypatch.setattr('pydantic_ai._ssrf.resolve_hostname', AsyncMock(return_value=['93.184.215.14']))
+
+        def sign_with_bad_key(request: OutgoingRequest) -> dict[str, str]:
+            raise ValueError('no signing key')
+
+        def sign_with_broken_key(request: OutgoingRequest) -> dict[str, str]:
+            raise KeyError('key')
+
+        tool = WebFetchLocalTool(
+            max_content_length=None, allow_local_urls=False, timeout=30, per_request_headers=sign_with_bad_key
+        )
+        with pytest.raises(ModelRetry, match=r'Failed to fetch https://example\.com/: no signing key'):
+            await tool('https://example.com/')
+
+        tool = WebFetchLocalTool(
+            max_content_length=None, allow_local_urls=False, timeout=30, per_request_headers=sign_with_broken_key
+        )
+        with pytest.raises(KeyError):
+            await tool('https://example.com/')
+
     async def test_per_request_headers_reach_the_request(self, monkeypatch: pytest.MonkeyPatch):
         """`web_fetch_tool(per_request_headers=...)` adds the headers the function computes to the request it sends.
 
