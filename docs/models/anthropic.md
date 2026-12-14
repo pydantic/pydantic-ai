@@ -828,9 +828,17 @@ To stay within the limits, simplify the schema following [Anthropic's tips](http
 
 ## Constraints in strict schemas {#strict-schema-constraints}
 
-Anthropic's strict-schema transformation moves constraints such as `pattern` or `minLength` into the field's description instead of the schema. For a function or output tool with `strict=True`, Pydantic AI warns with a `UserWarning` that names the tool and the keywords. The warning is silent for annotations such as `default` or `description`, and for a tool that goes out without `strict`, like one on a model without structured output.
+Anthropic's strict-schema transformation moves constraints such as `pattern` or `minLength` into the field's description instead of the schema. For a function or output tool with `strict=True`, Pydantic AI warns with an [`AnthropicLossyStrictSchemaWarning`][pydantic_ai.models.anthropic.AnthropicLossyStrictSchemaWarning] that names the tool and the keywords. The warning is silent for annotations such as `default` or `description`, and for a tool that goes out without `strict`, like one on a model without structured output.
 
-Function and output tools built from annotated functions or models still validate those constraints locally, and a failed validation goes back to the model as a [retry](../tools-advanced.md#tool-retries). Tools whose schema you wrote yourself (`Tool.from_schema`, `ToolDefinition`) and [external tools](../deferred-tools.md#external-tool-execution) get no such check. To drop the warning, remove the constraint or leave `strict` unset.
+Function and output tools built from annotated functions or models still validate those constraints locally, and a failed validation goes back to the model as a [retry](../tools-advanced.md#tool-retries). Tools whose schema you wrote yourself (`Tool.from_schema`, `ToolDefinition`) and [external tools](../deferred-tools.md#external-tool-execution) get no such check. To drop the warning, remove the constraint or leave `strict` unset, or filter it by class:
+
+```python {title="silence_lossy_strict_schema_warning.py"}
+import warnings
+
+from pydantic_ai.models.anthropic import AnthropicLossyStrictSchemaWarning
+
+warnings.simplefilter('ignore', AnthropicLossyStrictSchemaWarning)
+```
 
 ## Thinking block binding
 

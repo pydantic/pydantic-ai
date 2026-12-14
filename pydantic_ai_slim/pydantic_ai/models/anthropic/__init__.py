@@ -332,7 +332,7 @@ try:
         response_provider_details,
     )
     from ._streaming import AnthropicEventStream, AnthropicStreamedResponse
-    from ._strict_schema_warning import warn_lossy_strict_tool
+    from ._strict_schema_warning import AnthropicLossyStrictSchemaWarning, warn_lossy_strict_tool
     from ._thinking_binding import (
         ANTHROPIC_THINKING_BINDING_BETA,
         AnthropicStaleThinkingBlockWarning,
@@ -365,6 +365,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     'AnthropicCompaction',
+    'AnthropicLossyStrictSchemaWarning',
     'AnthropicModel',
     'AnthropicModelName',
     'AnthropicModelSettings',

@@ -23,6 +23,7 @@ with try_import() as imports_successful:
     from anthropic import AsyncAnthropic, AsyncAnthropicBedrock, AsyncAnthropicVertex, transform_schema
 
     from pydantic_ai.models.anthropic import (
+        AnthropicLossyStrictSchemaWarning,
         AnthropicModel,
         _strict_schema_warning as strict_schema_warning,  # pyright: ignore[reportPrivateUsage]
     )
@@ -506,6 +507,25 @@ async def test_only_the_tools_tool_choice_keeps_warn(allow_model_requests: None,
     tools = request_capture.body('/v1/messages')['tools']
     assert isinstance(tools, list)
     assert [tool['name'] for tool in tools if isinstance(tool, dict)] == ['kept']
+
+
+def test_tool_choice_none_still_declares_the_tools_so_they_warn():
+    """`tool_choice='none'` stops the model calling a tool but still declares it, with its strict schema.
+
+    Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
+    """
+    parameters = ModelRequestParameters(function_tools=[_lookup('lookup_none', True)])
+    with pytest.warns(AnthropicLossyStrictSchemaWarning, match="Tool 'lookup_none'"):
+        _model().prepare_request({'tool_choice': 'none'}, parameters)
+
+
+def test_warning_is_filterable_by_class():
+    """The warning is a public class, so a filter on it silences it without touching other `UserWarning`s."""
+    parameters = ModelRequestParameters(function_tools=[_lookup('lookup_class', True)])
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UserWarning)
+        warnings.simplefilter('ignore', AnthropicLossyStrictSchemaWarning)
+        _prepare(_model(), parameters)
 
 
 def test_a_withheld_tool_does_not_warn():

@@ -4,6 +4,14 @@ from __future__ import annotations as _annotations
 
 import warnings
 
+
+class AnthropicLossyStrictSchemaWarning(UserWarning):
+    """A tool sent with `strict=True` lost schema keywords in Anthropic's strict-schema transformation.
+
+    Filter it by class, for example `warnings.simplefilter('ignore', AnthropicLossyStrictSchemaWarning)`.
+    """
+
+
 _REGISTRY: dict[str | tuple[str, type[Warning], int], int] = {}
 """The warning registry the strict-schema warning uses, which `warnings` keeps for its "once" filters."""
 
@@ -30,7 +38,7 @@ def warn_lossy_strict_tool(tool_name: str, removed_keywords: tuple[str, ...]) ->
     warnings.warn_explicit(
         f'Tool {_clip(repr(tool_name))}: the schema keywords {keywords} were removed or moved into the description by '
         "Anthropic's strict-schema transformation, so the model may not enforce them.",
-        UserWarning,
+        AnthropicLossyStrictSchemaWarning,
         filename=__file__,
         lineno=0,
         module=__name__,
