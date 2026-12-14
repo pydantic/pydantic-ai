@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -113,7 +114,7 @@ class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
         *,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         region_name: str | None = None,
         code_interpreter: str = DEFAULT_CODE_INTERPRETER,
         session_timeout: int = DEFAULT_SESSION_TIMEOUT,
