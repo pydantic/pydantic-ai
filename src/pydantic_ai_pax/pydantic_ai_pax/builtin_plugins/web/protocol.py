@@ -742,6 +742,8 @@ class LiveEntry:
     """Whether it handles input or has some queued, a turn's `TurnEnd` hooks included: Edit and Retry are refused."""
     title: str | None
     workspace: str
+    kept: bool = False
+    """The terminal's, the launch, or the default session: archiving or deleting it is refused even while it is idle."""
 
 
 @dataclass(frozen=True, kw_only=True)

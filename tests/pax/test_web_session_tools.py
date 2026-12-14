@@ -116,7 +116,7 @@ def test_the_orchestrator_archives_sessions_older_than_three_days(make_web: Make
     assert '| idle | no |' in rows['New session (current session)']
     assert rows['Feature old'].split(' | ')[2:4] == ['alpha', 'feature']
     assert rows['Alpha old'].split(' | ')[2:4] == ['alpha', 'main']
-    assert '(5 days ago) | no |' in rows['Alpha old']
+    assert '(5 days ago) | no | no |' in rows['Alpha old']
     assert archived.splitlines() == [
         'Archived 3 sessions:',
         f'- {old["Feature old"]} (Feature old)',
@@ -163,7 +163,7 @@ def test_finding_and_unarchiving(make_web: MakeWeb, tmp_path: Path) -> None:
 
     both = call(tools.sessions_find, limit=1).splitlines()
     assert both[0] == '1 of 2 matching sessions, newest first.'
-    assert ' | Docs (from Claude Code) | beta | ' in both[3] and '(today) | no |' in both[3]
+    assert ' | Docs (from Claude Code) | beta | ' in both[3] and '(today) | no | no |' in both[3]
     [row] = call(tools.sessions_find, project='ALPHA').splitlines()[3:]
     assert row.startswith(f'| {parser} | Parser / fix | alpha | {alpha} | ') and '(1 day ago)' in row
     assert call(tools.sessions_find, query='nothing like it') == 'No saved sessions match.'

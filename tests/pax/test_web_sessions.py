@@ -851,6 +851,7 @@ def test_a_browser_connecting_while_no_session_is_live(tmp_path: Path, monkeypat
     ) as socket:
         assert json.loads(socket.receive_text()) == {'type': 'live', 'sessions': []}
         assert json.loads(socket.receive_text())['type'] == 'orchestrator'
+    assert client.get('/api/panels', headers={HEADER: TOKEN}).json() == []
 
 
 def test_side_panels_and_command_menus_follow_the_session_named(make_fleet: MakeFleet) -> None:
@@ -893,19 +894,24 @@ def test_archiving_and_deleting_close_an_idle_session_a_browser_keeps(make_fleet
     """The sidebar, `DELETE`, and the orchestrator's tools all close an idle watched session before changing it."""
     fleet = make_fleet()
     a = fleet.launch.session.conversation_id
-    b, c, d = fleet.new('b'), fleet.new('c'), fleet.new('d')
+    b, c, e, d = fleet.new('b'), fleet.new('c'), fleet.new('e'), fleet.new('d')
     tools = SessionTools(fleet.service, publish=lambda _: None)
     with fleet.socket() as socket:
         connected(socket)
-        watch(socket, d, a, b, c)
-        for each in (b, c, d):
+        watch(socket, d, a, b, c, e)
+        for each in (b, c, e, d):
             fleet.post(f'/api/sessions/{each}/input', {'text': 'hi'})
             messages(socket, until=kind('turn_ended', session=each))
         fleet.portal.call(until, fleet.launch.process.live, lambda: all(r.idle for r in fleet.runtimes.values()))
+        kept = {entry.id: entry.kept for entry in fleet.service.live_message().sessions}
+        assert kept == {a: True, b: False, c: False, e: False, d: True}, 'the launch and default sessions'
         rows = {line.split(' | ')[0][2:]: line for line in fleet.portal.call(tools.sessions_find).splitlines()[3:]}
         assert '(current session) |' in rows[d] and '| idle | no |' in rows[b]
-        assert fleet.post('/api/sessions/archive', {'ids': [b]}).status_code == 204
+        assert fleet.post(f'/api/sessions/{b}/archive').status_code == 204
         assert fleet.client.delete(f'/api/sessions/{c}', headers={HEADER: TOKEN}).status_code == 204
+        assert fleet.portal.call(tools.sessions_archive, [e]).startswith('Archived 1 session:')
         assert fleet.portal.call(tools.sessions_archive, [d]).startswith('Archived 0'), 'the default session stays'
-    live = [session.conversation.conversation_id for session in fleet.service.live.listing()]
-    assert (b in live, c in live, d in live) == (False, False, True)
+    live = {session.conversation.conversation_id for session in fleet.service.live.listing()}
+    assert live == {a, d}
+    store = fleet.launch.process.conversations
+    assert all(fleet.portal.call(lambda x=x: store.get(conversation_id=x)).summary.archived_at for x in (b, e))

@@ -725,9 +725,8 @@ def _panels(app: FastAPI, service: WebService) -> None:
     """
 
     async def panels(request: Request, conversation_id: str | None = None) -> list[PanelInfo]:
-        session = _run(service.default if conversation_id is None else lambda: service.session(conversation_id))
         # `Guard` admitted only the server's own addresses, so `Host` names the origin this page came from.
-        return await service.panels(session, origin=f'http://{request.headers["host"]}')
+        return await _wait(service.panels(conversation_id, origin=f'http://{request.headers["host"]}'))
 
     for prefix in ('/api', '/api/sessions/{conversation_id}'):
         app.get(f'{prefix}/panels')(panels)

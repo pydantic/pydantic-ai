@@ -215,10 +215,19 @@ class WebService:
                     busy=channel.session.busy,
                     title=channel.session.conversation.title,
                     workspace=str(channel.session.workspace),
+                    kept=self._kept(channel),
                 )
                 for channel in self.channels()
             ]
         )
+
+    def _focused(self) -> str | None:
+        """The live ID of the session the terminal shows; `None` while none does."""
+        return self.live.focused if isinstance(self.live, LiveRuntimes) else None
+
+    def _kept(self, channel: SessionChannel) -> bool:
+        """Whether archiving or deleting its conversation is refused even while idle: the terminal's, launch, or default."""
+        return channel.session.id == self._focused() or channel.id in (self.host.session_id, self.default_id())
 
     def _state(self, channel: SessionChannel) -> LiveState:
         session = channel.session
@@ -515,7 +524,7 @@ class WebService:
 
         It goes to the session the terminal shows; the default one runs without a terminal once the page opened another.
         """
-        focused = self.live.focused if isinstance(self.live, LiveRuntimes) else None
+        focused = self._focused()
         shown = next((channel for channel in self.channels() if channel.session.id == focused), None)
         (shown or self.default()).session.send_input(f'/plugins configure {self._plugin(name).name}')
 
@@ -679,13 +688,15 @@ class WebService:
 
     # Side panels.
 
-    async def panels(self, session: SessionChannel, *, origin: str) -> list[PanelInfo]:
-        """The side panels `session`'s plugins declare, as they are now there, for a page served from `origin`.
+    async def panels(self, conversation_id: str | None, *, origin: str) -> list[PanelInfo]:
+        """The side panels the session holding `conversation_id` declares, for a page served from `origin`.
 
-        Handled as `session`, so its project's plugins are listed and a process-scoped one's view follows it.
+        Handled as that session, so its project's plugins are listed and a process-scoped one's view follows it.
+        `None` lists the default session's, or the host's while no session is live.
         """
+        session = self._default() if conversation_id is None else self.session(conversation_id)
         found: list[PanelInfo] = []
-        with _handling(session.session):
+        with _handling(None if session is None else session.session):
             declared = {} if self.host.plugins is None else self.host.plugins.side_panels()
             for plugin, panels in declared.items():
                 for panel in panels:
@@ -846,15 +857,14 @@ class WebService:
     async def _close_idle(self, conversation_id: str) -> None:
         """Close the live session holding `conversation_id` while it is idle, so the catalog can archive or delete it.
 
-        Browsers keeping it do not hold it open. The terminal's, the default, and a busy one, as idle closing judges
-        it, a command, background `/fork`, or delegated task included, stay live, so the catalog refuses them.
+        Browsers keeping it do not hold it open. A `_kept` one, and a busy one, as idle closing judges it, a command,
+        background `/fork`, or delegated task included, stay live, so the catalog refuses them.
         """
         live = self.live
         if (
             isinstance(live, LiveRuntimes)
             and (holder := live.runtime(conversation_id)) is not None
-            and conversation_id not in (self.host.session_id, self.default_id())
-            and holder.live_session.id != live.focused
+            and not self._kept(self.channel(holder.live_session))
             and holder.idle
         ):
             await live.close(holder.live_session.id)
@@ -896,7 +906,7 @@ def _resolved(folders: Iterable[str], known: Mapping[str, ProjectIdentity]) -> d
     }
 
 
-def _handling(session: LiveSession) -> AbstractContextManager[None]:
+def _handling(session: LiveSession | None) -> AbstractContextManager[None]:
     """Handle the block as `session`, which a process-scoped plugin's host then follows, where Pax runs several."""
     return handling(session) if isinstance(session, LiveRuntime) else nullcontext()
 
