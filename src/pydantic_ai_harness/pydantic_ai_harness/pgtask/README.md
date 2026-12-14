@@ -190,6 +190,10 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   left after the current one; after that, the model error fails the attempt and pgtask's own retry
   applies. The suspension leaves `agent.run` as pgtask's own signal, so an `on_model_request_error`
   hook that handles every exception has to re-raise it.
+- A model request that streams again after pgtask retries the task, or after a `retry_after` wait,
+  reports a higher [`execution_attempt`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ModelResponseOrigin.execution_attempt) on the
+  [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses) of its events, so an `event_stream_handler` can drop the earlier
+  run's events. It adds the task's attempt to the waits the request already made, so it can skip numbers.
 
 ## Waiting for approvals and answers
 
@@ -251,7 +255,7 @@ call of a tool gets which number, so after a crash a call could get another call
 With the harness `CodeMode` capability, each tool call made from `run_code` is saved as its own step. After a
 crash the code in `run_code` runs again, but its tool calls return their saved results.
 
-## Tracing
+## Telemetry
 
 `PGTaskDurability` adds no spans of its own: the usual agent run, model request, and tool spans
 cover the work. pgtask carries the OpenTelemetry trace from the code that added the task to the

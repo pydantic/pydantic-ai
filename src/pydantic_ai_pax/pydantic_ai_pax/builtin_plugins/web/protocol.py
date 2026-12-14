@@ -7,6 +7,7 @@ Pure translation, with no server or plugin in it. Wire payloads are kw-only data
 import difflib
 import hashlib
 import json
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -51,6 +52,7 @@ from pydantic_ai_harness.file_system import (
 )
 from pydantic_ai_harness.permissions import PermissionAction
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
+from pydantic_ai_harness.shell._jobs import metadata_exit_code
 from pydantic_ai_harness.sub_agents import DelegationOutcome
 from pydantic_ai_pax.config import PermissionMode
 from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, PanelIcon, PluginOrigin, PluginStatus, QueuedInput
@@ -61,6 +63,7 @@ from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session import STEERING
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
@@ -148,7 +151,8 @@ class ApprovalInfo:
     """A tool call `/permissions` holds until the user approves it, which the browser shows as an approval card."""
 
     tool: str
-    action: PermissionAction | Literal['tool']
+    action: PermissionAction | Literal['tool'] | str
+    """Known actions are `'command'`, `'write'`, and `'tool'`; open on the wire so older clients degrade cleanly."""
     subject: str
     """The command, the path the call writes, or the tool call and its arguments."""
     reason: str
@@ -1083,7 +1087,10 @@ class CompletionInfo:
 
 def tool_result_text(part: ToolReturnPart) -> str:
     """What the model got back from a tool, cut to `RESULT_CHARS` for display."""
-    text = part.model_response_str(wrap_if_error=part.outcome != 'retried')
+    return _display_text(part.model_response_str(wrap_if_error=part.outcome != 'retried'))
+
+
+def _display_text(text: str) -> str:
     if len(text) > RESULT_CHARS:
         return text[:RESULT_CHARS] + f'\n… {len(text) - RESULT_CHARS:,} more characters'
     return text
@@ -1135,28 +1142,20 @@ def image_id(image: BinaryContent) -> str:
 
 
 class ImageIds:
-    """The transcript IDs of a live session's images, each hashed once while the session holds the image."""
+    """The transcript IDs of a live session's images, each hashed once and forgotten once nothing holds the image."""
 
     def __init__(self) -> None:
         """Start knowing no image."""
-        self._known: dict[int, tuple[BinaryContent, str]] = {}
-        """By `id()`, which stays unique as the image is kept here with its ID."""
+        self._known: dict[int, tuple[weakref.ref[BinaryContent], str]] = {}
+        """By `id()`, which stays unique while the image lives."""
 
     def __call__(self, image: BinaryContent) -> str:
         """The ID of `image`."""
-        known = self._known.get(id(image))
+        key = id(image)
+        known = self._known.get(key)
         if known is None:
-            known = self._known[id(image)] = (image, image_id(image))
+            known = self._known[key] = (weakref.ref(image, lambda _: self._known.pop(key, None)), image_id(image))
         return known[1]
-
-    def find(self, wanted: str) -> BinaryContent | None:
-        """The image whose ID is `wanted`, of those the transcript listed and the session still holds."""
-        return next((image for image, known in self._known.values() if known == wanted), None)
-
-    def keep(self, images: Sequence[BinaryContent]) -> None:
-        """Forget every image but `images`, those the session holds now."""
-        held = {id(image) for image in images}
-        self._known = {key: known for key, known in self._known.items() if key in held}
 
 
 def user_images(part: UserPromptPart) -> list[BinaryContent]:
@@ -1198,13 +1197,13 @@ def user_item(part: UserPromptPart, *, id: str, image_ids: ImageIds | None = Non
 
 
 def history_images(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
-    """Every image the prompts of a history carry."""
+    """Every image the typed prompts of a history carry, as its transcript lists them."""
     return [
         image
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart)
+        if is_typed_prompt(part)
         for image in user_images(part)
     ]
 
@@ -1265,6 +1264,17 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                     user_item(part, id=f'h{len(history.entries)}', image_ids=history.image_ids, run_id=run_id)
                 )
                 run_id = None
+            case ShellOutputPart():
+                history.entries.append(
+                    Item(
+                        id=f'h{len(history.entries)}',
+                        kind='tool',
+                        name='shell',
+                        args=json.dumps({'command': part.command}),
+                        exit_code=part.exit_code,
+                        text=_display_text(part.content),
+                    )
+                )
             case ToolReturnPart():
                 _join_tool_result(history, part)
             case _:
@@ -1277,6 +1287,7 @@ def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> 
         tool.text = tool_result_text(part)
         tool.state = tool_result_state(part)
         tool.diffs = _edit_diffs(history.edits.get(part.tool_call_id), part)
+        tool.exit_code = metadata_exit_code(part.metadata)
 
 
 def _add_response_entries(history: _HistoryEntriesContext, response: ModelResponse) -> None:
@@ -1394,7 +1405,10 @@ class EventTranslator:
         if isinstance(event, FunctionToolResultEvent):
             result = event.part
             state = tool_result_state(result)
-            return [ToolDone(id=result.tool_call_id, text=tool_result_text(result), state=state)]
+            messages: list[ItemMessage] = [ToolDone(id=result.tool_call_id, text=tool_result_text(result), state=state)]
+            if (exit_code := metadata_exit_code(result.metadata)) is not None:
+                messages.append(ShellDone(id=result.tool_call_id, exit_code=exit_code))
+            return messages
         return self._harness(event)
 
     def _start(self, event: PartStartEvent) -> list[ItemMessage]:
