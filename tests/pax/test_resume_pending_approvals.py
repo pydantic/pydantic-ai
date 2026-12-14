@@ -20,7 +20,6 @@ from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenie
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, ValidatedToolArgs
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
-    DeferredToolResultsEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -131,10 +130,8 @@ def _mixed_batch_agent(reads: list[str], ran: list[str], seen_returns: list[Mapp
             if isinstance(part, ToolReturnPart)
         }
         if 'run_command' in returns:
-            seen_returns.append(returns)  # pragma: no cover
-            return ModelResponse(
-                parts=[TextPart(f'read={returns.get("read_file")} cmd={returns["run_command"]}')]
-            )  # pragma: no cover
+            seen_returns.append(returns)
+            return ModelResponse(parts=[TextPart(f'read={returns.get("read_file")} cmd={returns["run_command"]}')])
         return ModelResponse(
             parts=[
                 ToolCallPart('read_file', {'path': 'notes.txt'}, tool_call_id='read-1'),
@@ -147,8 +144,8 @@ def _mixed_batch_agent(reads: list[str], ran: list[str], seen_returns: list[Mapp
         return f'contents of {path}'
 
     def run_command(command: str) -> str:
-        ran.append(command)  # pragma: no cover
-        return f'ran {command}'  # pragma: no cover
+        ran.append(command)
+        return f'ran {command}'
 
     shell_tool = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
     return Agent(streamed(respond), deps_type=type(None), tools=[Tool(read_file), shell_tool])
@@ -1898,20 +1895,22 @@ async def test_clear_retries_settle_on_still_pending_row_after_lock(
 
 
 async def test_inline_settle_without_saved_checkpoint_leaves_row_alone(tmp_path: Path) -> None:
-    """An inline results event with no saved checkpoint in this process leaves the row alone.
-
-    `_settle_saved_checkpoint` guards on `_pending_checkpoint`: a results event from a run whose
-    requests Pax never saved (no `DeferredToolRequestsEvent` preceded it in this process) must not
-    delete anything, so the owning run still settles its own row.
-    """
+    """An inline approval in a run that saved no checkpoint leaves another run's row alone."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
-    shell, _ = _shell(workspace, tmp_path / 'guard_db', _removing_agent([]))
+    reads: list[str] = []
+    ran: list[str] = []
+    seen: list[Mapping[str, object]] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        return PermissionDecision(approved=True)
+
+    shell, _ = _shell(
+        workspace, tmp_path / 'guard_db', _mixed_batch_agent(reads, ran, seen), plugins=(approval_handler(approve),)
+    )
     store = shell.session.pending_deferred_store
     assert store is not None
     conversation_id = shell.session.summary.id
-    # Simulate a checkpoint this process never saved: the guard must leave it (and the flag) alone
-    # when an inline results event arrives without `_pending_checkpoint` set.
     await store.save(
         conversation_id,
         run_id='foreign-run',
@@ -1920,53 +1919,68 @@ async def test_inline_settle_without_saved_checkpoint_leaves_row_alone(tmp_path:
         ),
         messages=[ModelRequest(parts=[UserPromptPart('held elsewhere')])],
     )
-    assert shell.session._pending_checkpoint is False  # pyright: ignore[reportPrivateUsage]
-    await shell.session._settle_saved_checkpoint(  # pyright: ignore[reportPrivateUsage]
-        DeferredToolResultsEvent(results=DeferredToolResults(approvals={'foreign-1': ToolApproved()}))
-    )
+    shell.send_input('go')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    await shell.close('exit')
+    assert ran == [COMMAND] and len(seen) == 1
     row = await store.get(conversation_id)
     assert row is not None and row.run_id == 'foreign-run'
-    assert shell.session._pending_checkpoint is False  # pyright: ignore[reportPrivateUsage]
-    await shell.close('exit')
 
 
-async def test_disjoint_inline_results_leave_checkpoint_alone(tmp_path: Path) -> None:
-    """An inline results event for other ids leaves a saved checkpoint for its own settle.
-
-    `_settle_saved_checkpoint` guards on `_pending_checkpoint` and on id overlap: a
-    `DeferredToolResultsEvent` whose settled ids are disjoint from `_checkpoint_ids` must not
-    delete a checkpoint saved for a different call (the still-pending call owns the row until
-    its own results arrive). This drives the disjoint branch directly, since a normal second
-    turn re-checkpoints before it settles and the overlap branch covers it.
-    """
+async def test_inline_settle_skips_flagged_row_it_did_not_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An inline approval never strictly deletes a flagged row it did not save, so a locked database cannot fail the turn."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
-    shell, _ = _shell(workspace, tmp_path / 'disjoint_db', _removing_agent([]))
-    store = shell.session.pending_deferred_store
-    assert store is not None
-    conversation_id = shell.session.summary.id
+    db_dir = tmp_path / 'flagged_db'
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')])
+
+    first, _ = _shell(workspace, db_dir, Agent(streamed(reply), deps_type=type(None)))
+    first.send_input('hello')
+    first.send_input('/exit')
+    assert await first.run() == 'exit'
+    await first.close('exit')
+    conversation_id = first.session.summary.id
+    store = first.session.pending_deferred_store
+    assert store is not None and first.session.summary.run_id is not None
     await store.save(
         conversation_id,
-        run_id='saved-run',
+        run_id=first.session.summary.run_id,
         requests=DeferredToolRequests(
             approvals=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='saved-1')]
         ),
-        messages=[ModelRequest(parts=[UserPromptPart('held elsewhere')])],
+        messages=[ModelRequest(parts=[UserPromptPart('hello')])],
     )
-    shell.session._pending_checkpoint = True  # pyright: ignore[reportPrivateUsage]
-    shell.session._checkpoint_ids = frozenset({'saved-1'})  # pyright: ignore[reportPrivateUsage]
-    # A results event for a different call must not delete the saved checkpoint.
-    await shell.session._settle_saved_checkpoint(  # pyright: ignore[reportPrivateUsage]
-        DeferredToolResultsEvent(results=DeferredToolResults(approvals={'other-1': ToolApproved()}))
-    )
-    row = await store.get(conversation_id)
-    assert row is not None and row.run_id == 'saved-run'
-    assert shell.session._pending_checkpoint is True  # pyright: ignore[reportPrivateUsage]
-    assert shell.session._checkpoint_ids == frozenset({'saved-1'})  # pyright: ignore[reportPrivateUsage]
-    # ...while a matching settle deletes it (the overlap branch the passing tests already cover).
-    await shell.session._settle_saved_checkpoint(  # pyright: ignore[reportPrivateUsage]
-        DeferredToolResultsEvent(results=DeferredToolResults(approvals={'saved-1': ToolApproved()}))
-    )
-    assert await store.get(conversation_id) is None
-    assert shell.session._pending_checkpoint is False  # pyright: ignore[reportPrivateUsage]
-    await shell.close('exit')
+    assert await store.settle(conversation_id)
+
+    reads: list[str] = []
+    ran: list[str] = []
+    seen: list[Mapping[str, object]] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        return PermissionDecision(approved=True)
+
+    resumed, _ = _shell(workspace, db_dir, _mixed_batch_agent(reads, ran, seen), plugins=(approval_handler(approve),))
+    resumed_store = resumed.session.pending_deferred_store
+    assert resumed_store is not None
+
+    async def locked_delete(target: str) -> None:
+        err = sqlite3.OperationalError('database is locked')
+        err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise err
+
+    monkeypatch.setattr(resumed_store, 'delete', locked_delete)
+    resumed.send_input(f'/resume {conversation_id}')
+    resumed.send_input('go')
+    resumed.send_input('/exit')
+    with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.session'):
+        assert await resumed.run() == 'exit'
+    await resumed.close('exit')
+    assert ran == [COMMAND] and len(seen) == 1
+    assert 'Could not delete the answered pending pause yet' in caplog.text
+    row = await resumed_store.get(conversation_id)
+    assert row is not None and row.cancelled
