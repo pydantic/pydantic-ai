@@ -19,8 +19,10 @@ from workflow_caches import GITHUB, CompositeAction, Job, Step, Workflow, load, 
 # `actions/stale` keeps its progress between runs in a cache, and no input turns that off.
 EXEMPT = {('stale.yml', 'stale')}
 
-# A secret other than `GITHUB_TOKEN`, however a job reaches it.
+# A `./` reference to a repository local action or to the gh-aw detector's checkout of one.
 DOT_SLASH_ACTION = re.compile(r'\./(?:\.gh-aw-detector/)?\.github/actions/([\w-]+)')
+
+# A secret other than `GITHUB_TOKEN`, however a job reaches it.
 SECRET = re.compile(r"secrets\.(?!GITHUB_TOKEN\b)|secrets\[|toJSON\(secrets|'secrets': 'inherit'")
 
 
