@@ -4527,6 +4527,10 @@ async def test_override_cannot_replace_a_bound_method_with_another_implementatio
 
 
 async def test_override_preserves_agent_for_run_replacements() -> None:
-    agent = Agent(TestModel(), name='keep_method', capabilities=[SpecializedForRun([]), RecordingDurability()])
+    bodies: list[str] = []
+    engine = RecordingDurability()
+    agent = Agent(TestModel(), name='keep_method', capabilities=[SpecializedForRun(bodies), engine])
     with agent.override(capabilities=[*agent.root_capability.capabilities, AbstractCapability[Any]()]):
         await agent.run('test')
+    assert bodies == ['replacement']
+    assert 'keep_method__capability__specialized_for_run.describe' in [name for name, _ in engine.calls]

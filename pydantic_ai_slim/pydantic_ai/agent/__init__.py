@@ -4316,11 +4316,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         retained: set[int] | None = None
         if override := self._override_root_capability.get():
             retained = set(override.value[1])
+            retained.add(id(self._event_hooks))
             retained.update(id(cap) for cap in self._root_capability.capabilities)
 
         async def resolve(cap: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
             if retained is not None and cap is base_capability and isinstance(cap, CombinedCapability):
-                return await cap._resolve_children(ctx._attributed_to(cap), retained)  # pyright: ignore[reportPrivateUsage]
+                resolved = await cap._resolve_children(ctx._attributed_to(cap), retained)  # pyright: ignore[reportPrivateUsage]
+                return cap._keep_authority(resolved)  # pyright: ignore[reportPrivateUsage]
             return await cap._for_run_keeping_authority(ctx)  # pyright: ignore[reportPrivateUsage]
 
         return await _utils.gather(*(resolve(cap) for cap in run_layers)), retained
