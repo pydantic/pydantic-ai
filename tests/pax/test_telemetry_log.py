@@ -20,6 +20,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.ui.telemetry_log import unhandled_log
 from tests.pax.test_app_edges import inputs
 
 _METRICS = 'opentelemetry.exporter.otlp.proto.http.metric_exporter'
@@ -261,3 +262,17 @@ async def test_an_unwritable_file_stays_quiet(
         text = await _chat(tmp_path, monkeypatch, ['/fail'])
         assert capsys.readouterr().err == ''
     assert 'Logfire or OpenTelemetry' not in text
+
+
+def test_a_dotted_logger_name_writes_to_a_new_directory(tmp_path: Path) -> None:
+    log = tmp_path / 'logs' / 'dotted.log'
+    with (
+        unconfigured_logging(),
+        unhandled_log(log, ('pax_test.dotted',), notice='Problems', console=Console(file=io.StringIO())),
+    ):
+        logging.getLogger('pax_test.dotted').warning('own')
+        logging.getLogger('pax_test.dotted.child').warning('child')
+    assert [line.split(' ', 2)[2] for line in log.read_text().splitlines()] == [
+        'WARNING pax_test.dotted: own',
+        'WARNING pax_test.dotted.child: child',
+    ]

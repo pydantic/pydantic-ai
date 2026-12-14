@@ -7,7 +7,7 @@ import io
 import os
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -659,19 +659,18 @@ def _protocol_stdout() -> Generator[TextIO | None]:
         yield None
         return
     sys.stdout.flush()
-    protocol_out = os.fdopen(os.dup(stdout_fd), 'w', encoding='utf-8')
-    restore_fd = os.dup(stdout_fd)
-    saved_stdout = sys.stdout
-    os.dup2(stderr_fd, stdout_fd)
-    sys.stdout = sys.stderr
-    try:
+    with ExitStack() as stack:
+        protocol_fd = os.dup(stdout_fd)
+        stack.callback(os.close, protocol_fd)
+        protocol_out = stack.enter_context(os.fdopen(protocol_fd, 'w', encoding='utf-8', closefd=False))
+        restore_fd = os.dup(stdout_fd)
+        stack.callback(os.close, restore_fd)
+        os.dup2(stderr_fd, stdout_fd)
+        stack.callback(os.dup2, restore_fd, stdout_fd)
+        stack.callback(setattr, sys, 'stdout', sys.stdout)
+        sys.stdout = sys.stderr
+        stack.callback(lambda: sys.stdout.flush())
         yield protocol_out
-    finally:
-        sys.stdout.flush()
-        os.dup2(restore_fd, stdout_fd)
-        os.close(restore_fd)
-        sys.stdout = saved_stdout
-        protocol_out.close()
 
 
 async def serve_acp(

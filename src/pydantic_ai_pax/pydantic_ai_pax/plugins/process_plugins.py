@@ -12,8 +12,8 @@ import hashlib
 import importlib
 import logging
 import os
-from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -721,9 +721,16 @@ class ProcessPlugins(Generic[DepsT]):
             binding.session, binding.holding = session, True
             session.adopt(loaded, holding=True)
 
-    def loading(self, name: str) -> Lock:
+    @asynccontextmanager
+    async def loading(self, name: str) -> AsyncGenerator[None]:
         """Held while a session loads `name`, so sessions load it one at a time and build a process plugin once."""
-        return self._loading.setdefault(name, Lock())
+        lock = self._loading.setdefault(name, Lock())
+        try:
+            async with lock:
+                yield
+        finally:
+            if not lock.locked() and not lock.statistics().tasks_waiting:
+                del self._loading[name]
 
     def bind(self, name: str, session: 'SessionPlugins[DepsT]') -> HostBinding[DepsT]:
         """Bind the process-scoped plugin `name` to `session`, which is loading it, until the plugin is dropped."""

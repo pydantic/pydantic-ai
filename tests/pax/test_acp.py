@@ -2170,3 +2170,33 @@ async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Pat
     async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
         response = await adapter.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None)
     assert not response.auth_methods
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX fd redirection test')
+def test_protocol_stdout_closes_its_fds_when_redirecting_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    r_out, w_out = os.pipe()
+    r_err, w_err = os.pipe()
+    duplicated: list[int] = []
+    dup = os.dup
+
+    def recording_dup(fd: int) -> int:
+        duplicated.append(new := dup(fd))
+        return new
+
+    def failing_dup2(fd: int, fd2: int) -> None:
+        raise OSError('dup2 failed')
+
+    with os.fdopen(w_out, 'w', encoding='utf-8') as out, os.fdopen(w_err, 'w', encoding='utf-8') as err:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, 'stdout', out)
+            patch.setattr(sys, 'stderr', err)
+            patch.setattr(os, 'dup', recording_dup)
+            patch.setattr(os, 'dup2', failing_dup2)
+            with pytest.raises(OSError, match='dup2 failed'), pax_acp._protocol_stdout():  # pyright: ignore[reportPrivateUsage]
+                pass  # pragma: no cover
+    os.close(r_out)
+    os.close(r_err)
+    assert len(duplicated) == 2
+    for fd in duplicated:
+        with pytest.raises(OSError):
+            os.fstat(fd)

@@ -33,6 +33,7 @@ class _LogFile(RotatingFileHandler):
         self.wrote = self.wrote or not self._failed
 
     def _open(self) -> TextIOWrapper:
+        Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
         # Exporter errors can quote endpoint details, so the file (and each rotation's new one) is owner-only.
         os.close(os.open(self.baseFilename, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600))
         os.chmod(self.baseFilename, 0o600)
@@ -42,13 +43,22 @@ class _LogFile(RotatingFileHandler):
         # The default prints a traceback to stderr, over the editor; losing the record is the lesser harm.
         self._failed = True
 
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Whether no logger on the record's path, besides this handler, writes it out."""
+        parts = record.name.split('.')
+        loggers = logging.root.manager.loggerDict
+        return not any(
+            isinstance(logger := loggers.get('.'.join(parts[:depth])), logging.Logger) and _writes(logger, self)
+            for depth in range(1, len(parts) + 1)
+        )
 
-def _writes(logger: logging.Logger) -> bool:
-    """Whether the logger has a handler that writes records out.
+
+def _writes(logger: logging.Logger, ignoring: logging.Handler | None = None) -> bool:
+    """Whether the logger has a handler, other than `ignoring`, that writes records out.
 
     A `NullHandler`, such as the one the `pax` entry point adds for the whole process, only discards them.
     """
-    return any(not isinstance(handler, logging.NullHandler) for handler in logger.handlers)
+    return any(handler is not ignoring and not isinstance(handler, logging.NullHandler) for handler in logger.handlers)
 
 
 def _shown(logger: logging.Logger | None) -> bool:
@@ -58,16 +68,6 @@ def _shown(logger: logging.Logger | None) -> bool:
             return True
         logger = logger.parent if logger.propagate else None
     return False
-
-
-def _unhandled_below(record: logging.LogRecord) -> bool:
-    """Whether no logger between the record's own and the top-level one it propagated to writes it out."""
-    parts = record.name.split('.')
-    loggers = logging.root.manager.loggerDict
-    return not any(
-        isinstance(logger := loggers.get('.'.join(parts[:depth])), logging.Logger) and _writes(logger)
-        for depth in range(2, len(parts) + 1)
-    )
 
 
 @contextmanager
@@ -94,7 +94,6 @@ def unhandled_log(path: Path, names: tuple[str, ...], *, notice: str, console: C
     handler = _LogFile(path, maxBytes=_MAX_BYTES, backupCount=1, encoding='utf-8', delay=True)
     handler.setLevel(logging.WARNING)
     handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s: %(message)s'))
-    handler.addFilter(_unhandled_below)
     # `lastResort` only fires when no handler at all is on a record's path, so a handler on these loggers is enough;
     # records still propagate, so a handler the application adds to the root later sees them too.
     loggers = [logger for name in names if not _shown(logger := logging.getLogger(name))]
