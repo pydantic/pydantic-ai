@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import (
     Hooks,
     WrapperCapability,
 )
+from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -631,9 +632,11 @@ async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports
     raised: list[Exception] = []
     original = _deferred_capability_loader._raise_load_failure  # pyright: ignore[reportPrivateUsage]
 
-    def record(ctx: RunContext[Any], capability_id: str, error: Exception) -> NoReturn:
+    def record(
+        ctx: RunContext[Any], capability_id: str, error: Exception, spec: DurabilityEngineSpec | None
+    ) -> NoReturn:
         raised.append(error)
-        original(ctx, capability_id, error)
+        original(ctx, capability_id, error, spec)
 
     # The model is only told the first failure's type, so capture the full error the load fails with.
     monkeypatch.setattr(_deferred_capability_loader, '_raise_load_failure', record)
