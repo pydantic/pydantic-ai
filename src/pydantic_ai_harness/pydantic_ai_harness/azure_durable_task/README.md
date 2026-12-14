@@ -341,10 +341,10 @@ For argument overrides, denial messages and externally executed calls, see
 
 ## Waiting for approvals and answers
 
-A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token)
-handler that takes a resume token, and [`AskUser`](ask-user.md), can get an answer on a deferred tool call
+A [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#a-handler-that-takes-a-token)
+handler that takes a resume token, and [`AskUser`](https://pydantic.dev/docs/ai/harness/ask-user/), can get an answer on a deferred tool call
 without ending the run, through
-[`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Inside an orchestration, the wait
+[`wait_for_external_event`](https://pydantic.dev/docs/ai/api/pydantic-ai/external_events/#pydantic_ai.external_events.wait_for_external_event). Inside an orchestration, the wait
 is an SDK external event, so the history records it and a person can take days to answer.
 
 - **The token names the orchestration**: it's `<instance ID>:<event key>`, where the event key is a UUID the
@@ -359,7 +359,7 @@ is an SDK external event, so the history records it and a person can take days t
   `fail_external_event(client, token, reason)` ends the wait without an answer. Durable Task buffers an event
   raised before the orchestration waits for it, so it doesn't matter whether the handler or the person answers
   first. An event that `resolve_external_event` didn't raise ends the wait with an
-  [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError] instead of an answer.
+  [`ExternalEventError`](https://pydantic.dev/docs/ai/api/pydantic-ai/external_events/#pydantic_ai.external_events.ExternalEventError) instead of an answer.
 - **A `timeout` is a durable timer**: when it fires, the wait raises `ExternalEventError`, and
   `HandleDeferredToolCalls` denies the pending calls. Without a `timeout`, the orchestration waits until the event
   arrives.
