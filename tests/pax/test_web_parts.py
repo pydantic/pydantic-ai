@@ -260,7 +260,10 @@ def test_a_streamed_cell_starts_with_its_arguments_so_far(args: str | dict[str, 
 
 
 def test_a_part_the_browser_does_not_show_takes_its_index_over() -> None:
-    """A later response's part at an earlier cell's or text's index does not stream into that item."""
+    """A later response's part at an earlier cell's or text's index does not stream into that item.
+
+    Not a VCR test: translation is in-process, and no recording reliably reuses an index this way.
+    """
     translate = EventTranslator().translate
     translate(PartStartEvent(index=0, part=ToolCallPart('run_code', '', tool_call_id='cell')))
     assert translate(PartStartEvent(index=0, part=ToolCallPart('shell', '', tool_call_id='c2'))) == []
@@ -270,12 +273,20 @@ def test_a_part_the_browser_does_not_show_takes_its_index_over() -> None:
     assert translate(PartDeltaEvent(index=1, delta=TextPartDelta('lost'))) == []
 
 
-def test_reset_forgets_the_turns_parts_and_writes_but_keeps_item_ids_unique() -> None:
+def test_reset_forgets_the_turns_parts_writes_and_cells_but_keeps_item_ids_unique() -> None:
+    """Not a VCR test: translation is in-process, and what a turn leaves behind is not in any recording."""
     translator = EventTranslator()
     translate = translator.translate
+    cell = ToolCallPart('run_code', '', tool_call_id='cell')
+    called = FunctionToolCallEvent(part=replace(cell, args={'code': 'x'}))
+    added = [ItemAdded(item=Item(id='cell', kind='tool', name='run_code', args='{"code":"x"}', state='running'))]
+    translate(PartStartEvent(index=1, part=cell))
+    assert translate(called) == [ToolArgs(id='cell', args='{"code":"x"}')]
+    assert translate(called) == added, 'a completed cell is no longer streamed'
     assert translate(PartStartEvent(index=0, part=TextPart(''))) == [
         ItemAdded(item=Item(id='live1', kind='assistant', text=''))
     ]
+    translate(PartStartEvent(index=1, part=cell))
     request = FileChangeRequestedEvent(
         tool_call_id='w1', path='n.py', root_dir='/w', operation='write', diff='+new', truncated=False
     )
@@ -283,6 +294,7 @@ def test_reset_forgets_the_turns_parts_and_writes_but_keeps_item_ids_unique() ->
     translator.reset()
     assert translate(PartDeltaEvent(index=0, delta=TextPartDelta('lost'))) == []
     assert translate(FileWrittenEvent(tool_call_id='w1', path='n.py', root_dir='/w', content_hash='h')) == []
+    assert translate(called) == added
     assert translate(PartStartEvent(index=0, part=TextPart(''))) == [
         ItemAdded(item=Item(id='live2', kind='assistant', text=''))
     ]

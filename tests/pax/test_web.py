@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import functools
 import gc
 import gzip
 import hashlib
@@ -39,13 +40,15 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 from websockets.typing import Origin
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentStreamEvent, PartDeltaEvent, PartStartEvent
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import (
     BinaryContent,
     FinalResultEvent,
     ModelMessage,
     ModelRequest,
+    ToolCallPart,
+    ToolCallPartDelta,
     UserContent,
     UserPromptPart,
 )
@@ -76,10 +79,10 @@ from pydantic_ai_pax.builtin_plugins.web.app import (
 )
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
+    ArgsDelta,
     DialogClosed,
     DialogOpened,
     DialogShown,
-    EventTranslator,
     ForkEntry,
     Item,
     ItemAdded,
@@ -88,6 +91,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     QuestionAsked,
     QuestionClosed,
     ServerMessage,
+    SessionMessage,
     SessionsChanged,
     Snapshot,
     StatusChanged,
@@ -737,22 +741,30 @@ def test_a_session_lets_go_of_the_images_its_history_drops(make_web: 'MakeWeb') 
     assert freed() is None, 'freed once only the session held it'
 
 
-def test_a_session_resets_its_translator_when_a_turn_ends_or_it_switches_conversation(
+def test_a_session_forgets_a_turns_parts_when_it_ends_or_switches_conversation(
     make_web: 'MakeWeb', monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Not a VCR test: no provider sends a delta at an ended turn's index, so this drives the events directly."""
     web_ = make_web(Agent(TestModel()))
     channel = web_.plugin.service.default()
-    resets: list[EventTranslator] = []
+    sent: list[SessionMessage] = []
+    monkeypatch.setattr(channel, 'publish', sent.append)
+    cell = PartStartEvent(index=0, part=ToolCallPart('run_code', '', tool_call_id='cell'))
+    args = PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{'))
 
-    def reset(self: EventTranslator) -> None:
-        resets.append(self)
+    def streams(*events: AgentStreamEvent) -> bool:
+        sent.clear()
+        for event in events:
+            web_.portal.call(functools.partial(channel.observe, event, usage=RunUsage(), messages=[]))
+        return any(isinstance(message, ArgsDelta) for message in sent)
 
-    monkeypatch.setattr(EventTranslator, 'reset', reset)
     web_.portal.call(channel.run_started, 'go')
+    assert streams(cell, args)
+    web_.portal.call(functools.partial(channel.conversation_changed, title='Renamed'))
+    assert streams(args), 'a retitle keeps the turn streaming'
     web_.portal.call(channel.run_ended, 'completed')
-    assert len(resets) == 1
-    web_.portal.call(lambda: channel.conversation_changed(title='Renamed'))
-    assert len(resets) == 1, 'not for a retitle'
+    assert not streams(args)
+    assert streams(cell, args)
     with web_.client.websocket_connect(
         f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
     ) as socket:
@@ -760,7 +772,7 @@ def test_a_session_resets_its_translator_when_a_turn_ends_or_it_switches_convers
         running = web_.run()
         web_.post('/api/input', {'text': '/new'})
         receive_until(socket, Snapshot)
-        assert len(resets) == 2
+        assert not streams(args)
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=READINESS_WAIT_TIMEOUT)
 
