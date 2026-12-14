@@ -306,30 +306,42 @@ def _spans(
     return spans
 
 
+def _redact_once(
+    text: str, compiled: tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...], placeholder: str
+) -> str:
+    """`text` with every pattern's matches on it and its fold merged and replaced in one pass."""
+    folding = fold_spans(text)
+    matches = sorted(
+        (start, rank, end, name)
+        for rank, (name, pattern, valid) in enumerate(compiled)
+        for start, end in _spans(text, folding, pattern, valid)
+    )
+    parts: list[str] = []
+    kept = 0
+    for start, _, end, name in matches:
+        if start >= kept:
+            parts += [text[kept:start], placeholder.replace('{name}', name)]
+        kept = max(kept, end)
+    return ''.join(parts) + text[kept:]
+
+
 def _redactor(
     compiled: tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...], placeholder: str
 ) -> TextDetector:
     """A detector that rewrites every match and allows text with none.
 
     Every pattern matches the unchanged text, so one redaction cannot hide part of another match. Overlapping
-    matches become one placeholder, named for the earliest, and on a tie for the pattern listed first.
+    matches become one placeholder, named for the earliest, and on a tie for the pattern listed first. The pass
+    repeats on its output, at most once per pattern, so a boundary a placeholder exposes is checked too.
     """
 
     def detect(text: object) -> GuardrailResult:
-        text = _require_text(text)
-        folding = fold_spans(text)
-        matches = sorted(
-            (start, rank, end, name)
-            for rank, (name, pattern, valid) in enumerate(compiled)
-            for start, end in _spans(text, folding, pattern, valid)
-        )
-        parts: list[str] = []
-        kept = 0
-        for start, _, end, name in matches:
-            if start >= kept:
-                parts += [text[kept:start], placeholder.replace('{name}', name)]
-            kept = max(kept, end)
-        cleaned = ''.join(parts) + text[kept:]
+        text = cleaned = _require_text(text)
+        for _ in compiled:
+            redacted = _redact_once(cleaned, compiled, placeholder)
+            if redacted == cleaned:
+                break
+            cleaned = redacted
         return GuardrailResult.replace(cleaned) if cleaned != text else GuardrailResult.allow()
 
     return detect

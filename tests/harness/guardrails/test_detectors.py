@@ -621,6 +621,11 @@ class TestUnicodeEvasion:
         text = 'ghp_' + 'A' * 20 + '\u200b' + 'xoxb-' + 'B' * 32
         assert redact_secrets(text).replacement == '[redacted:github_token]'
 
+    def test_a_secret_a_redaction_exposes_is_redacted_too(self):
+        """The JWT gains its leading boundary only once the key before it is replaced."""
+        jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.' + 'a' * 20
+        assert redact_secrets('AIza' + 'a' * 35 + jwt).replacement == '[redacted:google_api_key][redacted:jwt]'
+
     def test_an_empty_match_is_not_redacted(self):
         assert secret_data(only=[], extra={'empty': 'q*'})('abc').action == 'allow'
 
