@@ -5759,10 +5759,25 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
                 setup_user.close()
                 try:
-                    yield agent_run
+                    async with _stopping_work_on_failure(graph_deps.in_flight):
+                        yield agent_run
                 finally:
                     if agent_run.result is not None:
                         self.resolve_metadata(agent_run.ctx)
+
+
+@asynccontextmanager
+async def _stopping_work_on_failure(in_flight: InFlightRegistry) -> AsyncIterator[None]:
+    """Cancel the run's in-flight work as a run that fails, is cancelled, times out or is abandoned leaves this block.
+
+    Entered inside the run lifecycle, so the work stops before the capabilities' `wrap_run` unwinds: work the run won't
+    finish mustn't take another step while an outer wrapper releases what it uses. A normal end already drained it.
+    """
+    try:
+        yield
+    except BaseException:
+        await in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
+        raise
 
 
 @contextmanager
