@@ -200,13 +200,9 @@ def _done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('done')])
 
 
-async def _stream_done(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-    yield 'done'
-
-
 def _skills_agent(skills: bool) -> Agent[None, str]:
     return Agent(
-        FunctionModel(_done, stream_function=_stream_done),
+        FunctionModel(_done),
         name='skills_coder_agent',
         deps_type=type(None),
         capabilities=[
