@@ -255,7 +255,7 @@ class TestOutcomes:
             raise AssertionError
 
         worker = Agent(FunctionModel(stuck), name='worker')
-        listener, _ = await _run(_delegate_once(), SubAgents(agents=[OwnPostInit(worker, timeout_seconds=0.01)]))
+        listener, _ = await _run(_delegate_once(), SubAgents(agents=[OwnPostInit(worker, timeout=0.01)]))
 
         assert _pair(listener)[1].outcome == 'timeout'
 
