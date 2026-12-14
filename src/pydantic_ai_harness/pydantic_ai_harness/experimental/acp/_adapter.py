@@ -906,7 +906,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             return history
         _add_interrupted_pass_usage(usage, captured, history)
         committable = _committable_history(captured, turn.started)
-        return committable[:-1] if isinstance(exc, ContentFilterError) else committable
+        refused = [m for m in committable[-1:] if isinstance(m, ModelResponse) and m.finish_reason == 'content_filter']
+        return committable[:-1] if refused and isinstance(exc, ContentFilterError) else committable
 
     async def _commit_cancelled_turn(
         self, state: SessionState[AgentDepsT], turn: _TurnState, history: list[ModelMessage]
