@@ -5,7 +5,7 @@ the browser's question card both answer it; a typed answer denies the call with 
 plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` that asks it through
 harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
-`full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings always asks: see `protected_paths`.
+`full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks: see `protected_paths`.
 """
 
 import copy
@@ -70,7 +70,7 @@ MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
     'auto': (
         'Auto: file edits and commands run; commands that delete, push, install, or reach the network ask first, '
-        "changes to Pax's own settings or the web orchestrator's state always ask, and run_code gets the workspace read-only."
+        "changes to Pax's own settings always ask, and run_code gets the workspace read-only."
     ),
     'read-only': 'Read only: every file write and command asks first.',
 }
@@ -552,7 +552,7 @@ def without_interactive_handlers(
 def approval_question(request: PermissionRequest) -> AskUserRequest:
     """`request` as a question: approve once, approve for the session, or deny; a typed answer denies with it.
 
-    A change to Pax's own settings (`request.person_only`) is approved one call at a time, so it offers no
+    A change to Pax's own settings or the web orchestrator's state (`request.person_only`) is approved one call at a time, so it offers no
     approval for the session.
     """
     text = _question_text(request)
