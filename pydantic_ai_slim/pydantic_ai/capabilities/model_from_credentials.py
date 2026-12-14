@@ -177,8 +177,9 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
         """Return a copy for the run whose models are the candidates usable now."""
         usable = self._usable()
         if not usable:
-            # The run has a model of its own, as `get_model` would otherwise have raised, and nothing to fall back to:
-            # it runs as it would without this capability, with its model's errors raised as they are.
+            # The run has a model of its own (from the agent, the run, an override or another capability), as
+            # `_no_usable_model` would otherwise have raised before `for_run`, and nothing to fall back to: it runs as it
+            # would without this capability, with its model's errors raised as they are.
             return CombinedCapability([])
         return await super(ModelFromCredentials, replace_no_init(self, models=usable, _checked=True)).for_run(ctx)
 

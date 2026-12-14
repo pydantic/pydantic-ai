@@ -209,6 +209,27 @@ async def test_explicit_run_model_without_credentials():
             await agent.run('x')
 
 
+async def test_real_providers_decide(monkeypatch: pytest.MonkeyPatch):
+    """Without the stand-in providers, each candidate is checked with its real provider's reader."""
+    from pydantic_ai.providers import infer_provider_class
+
+    try:
+        infer_provider_class('anthropic')
+    except ImportError:  # pragma: no cover
+        pytest.skip('the `anthropic` provider needs an optional dependency')
+    monkeypatch.setattr('pydantic_ai.capabilities.model_from_credentials.infer_provider_class', infer_provider_class)
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret')
+    agent = Agent(
+        capabilities=[
+            ModelFromCredentials(
+                'gateway/anthropic:claude-sonnet-5-5', 'openai:gpt-6.1-sol', 'anthropic:claude-sonnet-5-5'
+            ),
+            ResolveModelId(lambda ctx, model_id: FunctionModel(_answer, model_name=model_id.split(':')[0])),
+        ]
+    )
+    assert answered_by(await agent.run('x')) == ['anthropic']
+
+
 async def test_another_capability_model_outranks_it_without_credentials():
     selected = FunctionModel(_answer, model_name='selected')
     agent = Agent(capabilities=[SelectModel(lambda ctx: selected), ModelFromCredentials()])

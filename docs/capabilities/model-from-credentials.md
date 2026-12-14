@@ -57,6 +57,8 @@ When the agent has no model and no candidate is usable, the run raises a `UserEr
 No model has credentials available: checked `gateway/anthropic:...` (`PYDANTIC_AI_GATEWAY_API_KEY` or `PAIG_API_KEY`), `anthropic:...` (`ANTHROPIC_API_KEY`), ... Set one of these environment variables, or give the agent a model.
 ```
 
+Until a candidate is usable, the capability's model is only picked during a run, so outside one, `agent.set_mcp_sampling_model()` needs a model passed to it, and resuming a suspended response needs the model that created it.
+
 ## With a model of its own
 
 As with `ModelFallback`, a model given to the agent, to [`agent.run(model=...)`][pydantic_ai.agent.AbstractAgent.run] or to [`Agent.override`][pydantic_ai.agent.Agent.override] is attempted first, and the usable candidates follow it as fallbacks. When none is usable, the run goes on with that model alone, as it would without `ModelFromCredentials`, so a test that overrides the model with a [`TestModel`](../testing.md) doesn't need any keys set.
