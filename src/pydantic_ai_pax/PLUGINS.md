@@ -1722,13 +1722,13 @@ instance `ResetCompaction` names in its notice, over a `SessionWorkLogStore` (`b
 each conversation's log in a `FileWorkLogStore` in `work-logs/` beside the settings database (in memory on a
 host that saves no conversations, such as `pax acp`), and a delegated task's, an ID `host.tasks` lists or
 `on_task_progress` reported running, in a folder beside the log of the conversation shown as it started, which
-`on_conversation_deleted` deletes with that conversation's log, keeping in memory what a task this session still
+the session deletes with that conversation's log once `on_conversation_deleted` stops writing them, keeping in memory what a task this session still
 runs logs after that. With another strategy, a capability function binds that `WorkLog` for each run whose history
 holds a `ResetNoticePart`, since an earlier reset's notice still names its tools. A fork's log starts with the entries its source logged up to the last one
 whose run the fork kept, copied when the session shows the fork (`on_session_start`, `on_conversation_changed`), or
 at its first run in a `before_run` hook for a fork that runs unshown. The source is read from the conversation ID
-the fork's copied messages carry, since no plugin moment reports a fork. `on_conversation_deleted` deletes a
-conversation's log whatever the strategy. A saved `reset` is tagged `compaction-reset` (only that value, so a
+the fork's copied messages carry, since no plugin moment reports a fork. The session deletes a
+conversation's log whatever the strategy, also with `compaction` off. A saved `reset` is tagged `compaction-reset` (only that value, so a
 build without it keeps a saved `truncation`). With `summarization` and `native` on (the default, tagged
 `compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
@@ -2308,9 +2308,9 @@ orchestrator's conversation picked the option `Destroy ID` for that workspace; t
 ask that way. Its questions show only in the orchestrator chat and only you answer them there,
 never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
-session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
-it and the model asks you to type it yourself. A settings dialog you open in the page never
-shows to the orchestrator.
+session with no one there to confirm it (`/workspaces destroy` there, for one), and a `!` shell line
+runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
+to run it yourself. A settings dialog you open in the page never shows to the orchestrator.
 
 **Approving is yours.** An approval a workspace's session asks for waits for you in that
 session's page or the terminal: a tool call `/permissions` holds, a `requires_approval=True` tool's
