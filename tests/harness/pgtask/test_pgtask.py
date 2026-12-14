@@ -10,7 +10,7 @@ from __future__ import annotations
 import gc
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Callable
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, cast
 
 import anyio
 import pytest
@@ -23,7 +23,7 @@ from fastmcp import FastMCP
 from inline_snapshot import snapshot
 from pgtask import Task, get_current_task
 
-from pydantic_ai import Agent, ToolReturn
+from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, RunCancelled, ToolFailed, UserError
 from pydantic_ai.mcp import MCPToolset
@@ -159,6 +159,36 @@ def _with_filters(filters: dict[str, str]) -> str:
     return 'ok'
 
 
+class _Named(BaseModel):
+    named: str
+
+
+class _NamedWithDefaults(BaseModel):
+    named: str
+    limit: int = 10
+
+
+def _with_same_named_model(named: _Named) -> str:
+    return 'ok'
+
+
+def _with_same_named_model_with_defaults(named: _NamedWithDefaults) -> str:  # pragma: no cover
+    return 'ok'
+
+
+def _search(**kwargs: object) -> str:
+    return 'ok'
+
+
+# A tool whose arguments aren't validated against a signature: they're what the caller sent.
+_SCHEMA_ONLY: Tool[object] = Tool[object].from_schema(
+    _search,
+    name='lookup',
+    description=None,
+    json_schema={'type': 'object', 'properties': {'query': {'type': 'string'}, 'limit': {'type': 'integer'}}},
+)
+
+
 def _with_set(tags: set[str]) -> str:
     return 'ok'
 
@@ -174,12 +204,27 @@ def _with_set_or_list(tags: set[int] | list[str]) -> str:
 # A tool as one deploy and the next define it, the arguments each deploy's model calls it with, and whether the
 # replay diverges from the recorded call.
 _REPLAYS: dict[
-    str, tuple[Callable[..., str], dict[str, object], Callable[..., str], dict[str, object] | None, bool]
+    str,
+    tuple[
+        Callable[..., str] | Tool[object],
+        dict[str, object],
+        Callable[..., str] | Tool[object],
+        dict[str, object] | None,
+        bool,
+    ],
 ] = {
     'nested-default-added': (_with_query, {'query': {'term': 'a'}}, _with_query_with_defaults, None, False),
     'nested-value-changed': (_with_query, {'query': {'term': 'a'}}, _with_query, {'query': {'term': 'b'}}, True),
     'union-variant-default-added': (_with_pet, {'pet': {'kind': 'dog'}}, _with_pet_with_defaults, None, False),
     'default-changed': (_with_limit, {}, _with_higher_limit, None, True),
+    'same-named-model-default-added': (
+        _with_same_named_model,
+        {'named': 'a'},
+        _with_same_named_model_with_defaults,
+        None,
+        False,
+    ),
+    'schema-only-argument-added': (_SCHEMA_ONLY, {'query': 'x'}, _SCHEMA_ONLY, {'query': 'x', 'limit': 5}, True),
     'mapping-key-added': (_with_filters, {'filters': {}}, _with_filters, {'filters': {'customer': 'other'}}, True),
     'zero-for-false-default': (_with_number_or_flag, {}, _with_number_or_flag, {'value': 0}, True),
     'one-model-default-added': (_with_one_model, {'term': 'a'}, _with_one_model_with_defaults, None, False),
@@ -609,13 +654,41 @@ class TestReplay:
         assert outputs == ['done', 'done']
         assert calls == ['a']
 
+    async def test_stored_arguments_are_hashed(self, pgtask_db: PGTaskDatabase) -> None:
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool_plain
+        def login(token: str) -> str:
+            return 'ok'
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('login', {'token': 'secret-value'}, 'c')),
+            name='hashed',
+            toolsets=[toolset],
+            capabilities=[PGTaskDurability()],
+        )
+
+        async def body(attempt: int) -> None:
+            await agent.run('go')
+
+        stored = (await checkpoints(pgtask_db, await run_in_task(pgtask_db, body)))[
+            ('hashed__function_toolset__tools.call_tool:login', 0)
+        ]
+        assert isinstance(stored, dict)
+        assert stored['__pydantic_ai_harness_tool_args__'] == {
+            'token': snapshot('f0033363de6ac37e8215dbffa7286b619daddc65d5b071d8f4ce2cde8e8adb52')
+        }
+        assert 'secret-value' not in repr(stored)
+
     @pytest.mark.parametrize('case', _REPLAYS)
     async def test_replay_compares_arguments_with_the_recorded_call(self, pgtask_db: PGTaskDatabase, case: str) -> None:
         """A replay diverges when a recorded argument differs, not when a field is new or a set's items are reordered."""
         before, before_args, after, after_args, diverges = _REPLAYS[case]
         tools = [FunctionToolset[object](id='tools'), FunctionToolset[object](id='tools')]
         for toolset, function in zip(tools, (before, after)):
-            toolset.add_function(function, name='lookup')
+            toolset.add_tool(
+                cast(Tool[object], function) if isinstance(function, Tool) else Tool[object](function, name='lookup')
+            )
         replayed = _tool_calling_model(ToolCallPart('lookup', after_args or before_args, 'c'))
         agents = [
             Agent(
@@ -1175,7 +1248,8 @@ class TestParallelExecutionMode:
 
 
 class TestMcp:
-    async def test_replay_with_an_added_argument_diverges(self, pgtask_db: PGTaskDatabase) -> None:
+    @pytest.mark.parametrize('kind', ['mcp', 'dynamic'])
+    async def test_replay_with_an_added_argument_diverges(self, pgtask_db: PGTaskDatabase, kind: str) -> None:
         """An MCP tool's arguments are what the caller sent, defaults unfilled, so a new key isn't a new optional field."""
         server: FastMCP[None] = FastMCP(name='search')
 
@@ -1186,7 +1260,11 @@ class TestMcp:
         agent = Agent(
             _tool_calling_model(ToolCallPart('search', {'query': 'x'}, 'c')),
             name='mcp_args',
-            toolsets=[MCPToolset[object](server, id='search')],
+            toolsets=[
+                MCPToolset[object](server, id='search')
+                if kind == 'mcp'
+                else DynamicToolset[object](lambda ctx: MCPToolset[object](server, id='inner'), id='search')
+            ],
             capabilities=[
                 PGTaskDurability(
                     models={'v2': _tool_calling_model(ToolCallPart('search', {'query': 'x', 'limit': 5}, 'c'))}

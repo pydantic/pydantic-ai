@@ -80,14 +80,14 @@
     },
     "analyst__function_toolset__findings.call_tool:report_finding": {
       "__pydantic_ai_harness_tool_args__": {
-        "title": "p99 up",
-        "severity": "high"
+        "title": "07d72186e412325267a81d4943c72327a6776b922118c02c20e957d7a7317d48",
+        "severity": "b57c4299afe3cda154124bdb96ceaf618a9d8d9cd8d2c8f6580ff26faa5fe5ca"
       },
       "checkpoint": "recorded p99 up (high)"
     },
     "analyst__function_toolset__metrics.call_tool:query_metrics": {
       "__pydantic_ai_harness_tool_args__": {
-        "query": "errors"
+        "query": "2af1a21f27599575cfde83c5270782de287338d14ee3677f2f1417a16a128847"
       },
       "checkpoint": {
         "rows": 7
@@ -118,14 +118,14 @@
     },
     "analyst__mcp_server__calc.call_tool": {
       "__pydantic_ai_harness_tool_args__": {
-        "a": 2,
-        "b": 3
+        "a": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+        "b": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce"
       },
       "checkpoint": 5
     },
     "analyst__function_toolset__knowledge.call_tool:search_knowledge": {
       "__pydantic_ai_harness_tool_args__": {
-        "term": "deploys"
+        "term": "254e59f8cc6a308b6e6965d8d9fef785d819b15a41c52809f7b7fd2b060323d3"
       },
       "checkpoint": {
         "hits": [
@@ -227,8 +227,8 @@
     },
     "analyst__function_toolset__findings.call_tool:report_finding": {
       "__pydantic_ai_harness_tool_args__": {
-        "title": "p99 up",
-        "severity": "bogus-high"
+        "title": "07d72186e412325267a81d4943c72327a6776b922118c02c20e957d7a7317d48",
+        "severity": "8d526cb77a11aa694531c452e38432605d7b01e0ea2075e4dbc7351a889500e6"
       },
       "checkpoint": {
         "__pydantic_ai_harness_absurd_control_flow__": {
@@ -262,14 +262,14 @@
     },
     "analyst__function_toolset__findings.call_tool:report_finding#2": {
       "__pydantic_ai_harness_tool_args__": {
-        "title": "p99 up",
-        "severity": "high"
+        "title": "07d72186e412325267a81d4943c72327a6776b922118c02c20e957d7a7317d48",
+        "severity": "b57c4299afe3cda154124bdb96ceaf618a9d8d9cd8d2c8f6580ff26faa5fe5ca"
       },
       "checkpoint": "recorded p99 up (high)"
     },
     "analyst__function_toolset__metrics.call_tool:query_metrics": {
       "__pydantic_ai_harness_tool_args__": {
-        "query": "errors"
+        "query": "2af1a21f27599575cfde83c5270782de287338d14ee3677f2f1417a16a128847"
       },
       "checkpoint": {
         "rows": 7
@@ -300,14 +300,14 @@
     },
     "analyst__mcp_server__calc.call_tool": {
       "__pydantic_ai_harness_tool_args__": {
-        "a": 2,
-        "b": 3
+        "a": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+        "b": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce"
       },
       "checkpoint": 5
     },
     "analyst__function_toolset__knowledge.call_tool:search_knowledge": {
       "__pydantic_ai_harness_tool_args__": {
-        "term": "deploys"
+        "term": "254e59f8cc6a308b6e6965d8d9fef785d819b15a41c52809f7b7fd2b060323d3"
       },
       "checkpoint": {
         "hits": [
