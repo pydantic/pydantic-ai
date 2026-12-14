@@ -24,7 +24,7 @@ from .._judge import (
     ask_claimed,
     claim_offset_limits,
     judge_span,
-    reported_confidence,
+    run_within,
     tool_call_prompt,
 )
 
@@ -150,6 +150,13 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
     May reference `{tool_name}`; literal braces must be doubled.
     """
 
+    timeout: float | None = None
+    """Seconds the whole judgement may take, the judge's own retries included, or `None` for no deadline.
+
+    When it passes, the judgement counts as a model failure and follows `on_uncertain`. Under durable
+    execution the timeout is recorded with the judgement, so a replay reuses it instead of asking again.
+    """
+
     on_verdict: Callable[[ToolCallVerdict], None] | None = field(default=None, repr=False)
     """Optional callback invoked with each verdict, for application code and tests.
 
@@ -209,6 +216,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
         conversation_window: int = 4_000,
         on_uncertain: Literal['block', 'allow', 'ask'] = 'block',
         denial_message: str = _DEFAULT_DENIAL_MESSAGE,
+        timeout: float | None = None,
         id: str | None = None,
         description: str | None = None,
         defer_loading: bool = False,
@@ -222,6 +230,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
             conversation_window=conversation_window,
             on_uncertain=on_uncertain,
             denial_message=denial_message,
+            timeout=timeout,
             id=id,
             description=description,
             defer_loading=defer_loading,
@@ -310,19 +319,22 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
             return verdict
 
     @durable_operation('judge')
-    async def _ask(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[JudgeAnswer, float | None]:
+    async def _ask(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[JudgeAnswer | None, float | None]:
         """Ask the judging model, as the durable operation `(id, 'judge')` inside a workflow or flow.
 
         The run's limits are raised by the request `_judge_call` claimed, which is already counted
-        in the `usage` a worker receives.
+        in the `usage` a worker receives. A passed `timeout` is returned as an answer of `None`, not raised,
+        so the engine records it instead of retrying the operation.
         """
         with second_model_prompt():
-            result = await self._judge.run(
-                prompt,
-                usage=ctx.usage,
-                usage_limits=claim_offset_limits(ctx.usage_limits),
+            return await run_within(
+                self.timeout,
+                lambda: self._judge.run(
+                    prompt,
+                    usage=ctx.usage,
+                    usage_limits=claim_offset_limits(ctx.usage_limits),
+                ),
             )
-        return result.output, reported_confidence(result.response.provider_details)
 
     def _verdict(
         self,

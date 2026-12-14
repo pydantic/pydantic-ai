@@ -6,7 +6,7 @@ import inspect
 import logging
 import operator
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 from unittest.mock import MagicMock
@@ -2094,7 +2094,7 @@ class TestEndToEnd:
 class TestRestateChangedInstructions:
     @staticmethod
     def _agent(
-        rules: dict[str, str],
+        rules: Mapping[str, str | None],
         *,
         capability: RestateChangedInstructions[None] | None = None,
         on_change: InstructionChangePolicy = 'append',
@@ -2111,7 +2111,7 @@ class TestRestateChangedInstructions:
             model, deps_type=type(None), capabilities=[capability or RestateChangedInstructions[None]()]
         )
 
-        def read(name: str) -> Callable[[], str]:
+        def read(name: str) -> Callable[[], str | None]:
             # Not a `functools.partial` of `dict.__getitem__`, which has no signature on Python 3.11.
             return lambda: rules[name]
 
@@ -2183,6 +2183,47 @@ class TestRestateChangedInstructions:
         ]
         agent.run_sync('five', message_history=history)
         assert _request_scoped_texts(seen[-1]) == []
+
+    @pytest.mark.parametrize('withdrawn', [None, ''])
+    def test_restates_a_withdrawn_instruction_until_it_returns(self, withdrawn: str | None):
+        rules: dict[str, str | None] = {'rule': 'Reply only in English.', 'other': 'Be brief.'}
+        agent, seen = self._agent(rules)
+        history = agent.run_sync('one').all_messages()
+
+        rules['rule'] = withdrawn
+        history = agent.run_sync('two', message_history=history).all_messages()
+        assert _request_scoped_texts(seen[-1][-1:]) == ['The earlier instruction `agent:rule` no longer applies.']
+
+        rules['rule'] = 'Reply only in English.'
+        agent.run_sync('three', message_history=history)
+        assert _request_scoped_texts(seen[-1][-1:]) == []
+
+    @pytest.mark.parametrize('withdrawn', [None, ''])
+    def test_stops_restating_a_withdrawn_instruction_once_the_instructions_are_reopened(self, withdrawn: str | None):
+        rules: dict[str, str | None] = {'rule': 'Reply only in English.', 'other': 'Be brief.'}
+        agent, seen = self._agent(rules)
+        history = agent.run_sync('one').all_messages()
+
+        rules['rule'] = withdrawn
+        history = agent.run_sync('two', message_history=history).all_messages()
+        history = agent.run_sync('three', message_history=history[-2:]).all_messages()
+        agent.run_sync('four', message_history=history)
+        assert _request_scoped_texts(seen[-1][-1:]) == []
+
+    def test_restates_a_run_instruction_a_later_run_leaves_out(self):
+        agent, seen = self._agent({})
+        units = InstructionPart(content='Use metric units.', name='units', on_change='append')
+        history = agent.run_sync('one', instructions=units).all_messages()
+        agent.run_sync('two', message_history=history)
+        assert _request_scoped_texts(seen[-1][-1:]) == ['The earlier instruction `run:units` no longer applies.']
+
+    def test_does_not_withdraw_an_instruction_that_moves_to_rewrite(self):
+        agent, seen = self._agent({})
+        units = InstructionPart(content='Use metric units.', name='units', on_change='append')
+        history = agent.run_sync('one', instructions=units).all_messages()
+        rewritten = InstructionPart(content='Use metric units.', name='units', on_change='rewrite')
+        agent.run_sync('two', message_history=history, instructions=rewritten)
+        assert _request_scoped_texts(seen[-1][-1:]) == []
 
     def test_restates_the_latest_value_of_an_instruction_changed_twice(self):
         rules = {'rule': 'A'}
