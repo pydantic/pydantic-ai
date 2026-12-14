@@ -28,6 +28,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 
+from .._inherited_settings import inherited_run_settings
 from .._judge import (
     TRANSCRIPT_FORMAT_NOTE,
     JudgeAnswer,
@@ -125,6 +126,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
     `None` uses a small model of the run's provider, picked by `cheap_model`
     when each review runs; the run's own model when its provider has no small model in that table.
+    The review keeps the run's data-handling settings, such as `openai_store=False`, as compaction does.
     Under durable execution the run's model doesn't reach the review, so a model is required there.
     """
 
@@ -292,6 +294,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             result = await self._reviewer.run(
                 prompt,
                 model=cheap_model(ctx) if self.model is None else None,
+                model_settings=inherited_run_settings(ctx.model_settings) if self.model is None else None,
                 usage=ctx.usage,
                 usage_limits=claim_offset_limits(ctx.usage_limits),
             )

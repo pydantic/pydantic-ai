@@ -17,7 +17,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.instrumented import InstrumentedModel
-from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel, OpenAIResponsesModelSettings
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.deepseek import DeepSeekProvider
@@ -25,6 +25,7 @@ from pydantic_ai.providers.gateway import gateway_provider
 from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.realtime.openai import OpenAIRealtimeModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.cheap_model import CHEAP_MODELS, cheap_model
@@ -67,13 +68,11 @@ class TestCheapModel:
         assert cheap.provider is provider
         assert cheap.base_url == 'https://gateway.example.com/proxy/anthropic/'
 
-    def test_the_run_models_settings_are_kept(self) -> None:
-        run_model = OpenAIResponsesModel(
-            'gpt-6.2-sol',
-            provider=OpenAIProvider(api_key='key'),
-            settings=OpenAIResponsesModelSettings(openai_store=False),
+    def test_the_run_models_settings_are_not_copied(self) -> None:
+        run_model = AnthropicModel(
+            'claude-opus-5-5', provider=AnthropicProvider(api_key='key'), settings=ModelSettings(max_tokens=100_000)
         )
-        assert cheap_model(_ctx(run_model)).settings == {'openai_store': False}
+        assert cheap_model(_ctx(run_model)).settings is None
 
     def test_a_server_other_than_the_providers_own_api_returns_the_run_model(self) -> None:
         ollama = OpenAIChatModel('llama4', provider=OpenAIProvider(base_url='http://localhost:11434/v1', api_key='k'))

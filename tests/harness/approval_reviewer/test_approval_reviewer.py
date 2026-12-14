@@ -42,9 +42,10 @@ from pydantic_ai.models.decision import (
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
@@ -837,12 +838,15 @@ class TestObservability:
 
 class TestCheapModelDefault:
     async def test_no_model_reviews_on_the_small_sibling_of_the_run_model(self) -> None:
+        """The review keeps the run's data-handling settings, not the ones tuned for the run's model."""
         seen: list[str] = []
+        reviews: list[dict[str, object]] = []
 
         def handler(request: httpx2.Request) -> httpx2.Response:
             body = json.loads(request.content)
             seen.append(body['model'])
             if body['model'] == 'gpt-6-luna':
+                reviews.append(body)
                 return _response(body['model'], _call('final_result', {'response': 'no'}))
             if any(item.get('type') == 'function_call_output' for item in body['input']):
                 return _response(
@@ -858,7 +862,9 @@ class TestCheapModelDefault:
             return _response(body['model'], _call('danger', {'x': 1}))
 
         client = AsyncOpenAI(api_key='key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
-        outer = OpenAIResponsesModel('gpt-6.2-sol', provider=OpenAIProvider(openai_client=client))
+        outer = OpenAIResponsesModel(
+            'gpt-6.2-sol', provider=OpenAIProvider(openai_client=client), settings=ModelSettings(max_tokens=50_000)
+        )
         agent = Agent(
             outer,
             capabilities=[ApprovalReviewer(question='Could this cause harm?')],
@@ -872,10 +878,12 @@ class TestCheapModelDefault:
             return 'ran'
 
         with override_allow_model_requests(True):
-            result = await agent.run('go')
+            result = await agent.run('go', model_settings=OpenAIResponsesModelSettings(openai_store=False))
         assert result.output == 'done'
         assert ran == [1]
         assert seen == ['gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.2-sol']
+        [review] = reviews
+        assert review['store'] is False and 'max_output_tokens' not in review
 
     async def test_no_model_reviews_on_the_run_model_without_a_small_sibling(self) -> None:
         reviews: list[str] = []

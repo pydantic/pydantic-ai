@@ -102,7 +102,7 @@ The small model comes from one table, keyed by the provider:
 | OpenAI | `{{ openai:small }}` |
 | Google (Gemini API) | `{{ google:small }}` |
 
-The small model keeps the run model's provider, gateway route and settings, such as `openai_store=False`. A run on any other provider or server, such as Bedrock, Vertex AI, Foundry, Azure OpenAI or an OpenAI-compatible server, on a `FallbackModel`, or behind a wrapper such as `ConcurrencyLimitedModel`, is reviewed by the run's own model. Pass a `model` to choose the reviewer yourself; a durable run needs one.
+The small model keeps the run model's provider and gateway route, and the review keeps the run's data-handling settings, such as `openai_store=False`, as compaction does; settings tuned for the larger model, such as `max_tokens` or reasoning, don't carry over. A run on any other provider or server, such as Bedrock, Vertex AI, Foundry, Azure OpenAI or an OpenAI-compatible server, on a `FallbackModel`, or behind a wrapper such as `ConcurrencyLimitedModel`, is reviewed by the run's own model. Pass a `model` to choose the reviewer yourself; a durable run needs one.
 
 The table is the public `pydantic_ai_harness.cheap_model.CHEAP_MODELS`, and `cheap_model(ctx)` builds the sibling of `ctx.model`, so a capability that makes its own model calls can use the same default. It looks through `InstrumentedModel` and returns a model of the same class on the same provider.
 

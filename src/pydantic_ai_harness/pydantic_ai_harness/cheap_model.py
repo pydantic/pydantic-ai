@@ -36,9 +36,9 @@ _API_HOSTS: Mapping[str, str] = {
 def cheap_model(ctx: RunContext[Any]) -> Model[Any]:
     """The small model of the run's provider, for a capability that makes its own model calls.
 
-    The returned model has the same class, provider instance and settings as the run's model, so it keeps
-    its credentials, any gateway route (`gateway/anthropic:` stays on the gateway) and settings such as
-    `openai_store=False`. `InstrumentedModel` is looked through.
+    The returned model has the same class and provider instance as the run's model, so it keeps its
+    credentials and any gateway route (`gateway/anthropic:` stays on the gateway), but none of its settings,
+    which were tuned for the larger model. `InstrumentedModel` is looked through.
 
     The run's model itself is returned when its provider has no entry in `CHEAP_MODELS` or doesn't send
     to that service's own API or the gateway, such as a Bedrock, Vertex AI, Foundry or Azure client or
@@ -66,12 +66,12 @@ def cheap_model(ctx: RunContext[Any]) -> Model[Any]:
         return run_model
     if model.model_name == cheap_name:
         return run_model
-    return _sibling(type(model), cheap_name, provider, model)
+    return _sibling(type(model), cheap_name, provider)
 
 
-def _sibling(model_cls: Callable[..., Model[Any]], name: str, provider: Provider[Any], model: Model[Any]) -> Model[Any]:
-    """A `model_cls` named `name` on `provider`, with `model`'s settings."""
-    return model_cls(name, provider=provider, settings=model.settings)
+def _sibling(model_cls: Callable[..., Model[Any]], name: str, provider: Provider[Any]) -> Model[Any]:
+    """A `model_cls` named `name` on `provider`."""
+    return model_cls(name, provider=provider)
 
 
 def _on_provider_api(provider: Provider[Any]) -> bool:
