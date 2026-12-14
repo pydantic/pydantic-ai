@@ -265,7 +265,10 @@ async def test_vercel_gpt_oss_output_tool_forcing_falls_back_to_auto(allow_model
 
 @pytest.mark.vcr(ignore_hosts=['ai-gateway.vercel.sh'])
 async def test_vercel_gpt_oss_explicit_tool_choice_required_is_unsupported(allow_model_requests: None):
-    """An explicit forcing `tool_choice` raises instead of being silently downgraded, and sends no request."""
+    """An explicit forcing `tool_choice` raises instead of being silently downgraded, and sends no request.
+
+    Not a VCR test: the guard raises before any request is sent, so there is no exchange to record.
+    """
     requests: list[httpx2.Request] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:  # pragma: no cover
