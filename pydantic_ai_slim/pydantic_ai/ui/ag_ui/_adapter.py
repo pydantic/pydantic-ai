@@ -144,7 +144,6 @@ try:
         MODEL_SETTINGS_DELTA_ACTIVITY_TYPE,
         MULTIMODAL_VERSION,
         REASONING_VERSION,
-        REPLAYED_PROVIDER_DETAILS,
         TOOL_AVAILABILITY_DELTA_ACTIVITY_TYPE,
         UPLOADED_FILE_ACTIVITY_TYPE,
         PartProviderMetadata,
@@ -835,12 +834,12 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
           `provider_url`, are lost.
         - `TextPart.id` and `.citations` are lost, and so are `.provider_name` and `.provider_details`
           when `ag_ui_version < '0.1.11'`. From 0.1.11 those two ride the `AssistantMessage`'s
-          `encrypted_value`, so Gemini's thought signatures come back. Only the `provider_details` keys a
-          model reads to send the part back ride along (`REPLAYED_PROVIDER_DETAILS`); the rest, such as a
-          text's citations, are lost.
+          `encrypted_value`, so Gemini's thought signatures come back. Only the `provider_details` that
+          [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] keeps for a client-held history ride
+          along; the rest, such as a text's citations, are lost.
         - Text parts dumped into one `AssistantMessage` reload as one `TextPart`. It keeps the
           `.provider_name` and `.provider_details` the parts that have either agree on, and none when
-          they differ. Parts that have neither don't count, nor does a part with no replay key beside one
+          they differ. Parts that have neither don't count, nor does a part with no kept key beside one
           that has some, so the merged text can carry fields that only some of its parts had.
         - The `.provider_name` and `.provider_details` of an empty `TextPart` beside tool calls are lost,
           and so is the part: a load only decorates the parts it builds without the carrier, so a signed
@@ -1452,7 +1451,7 @@ def _flush_assistant_content(context: _DumpResponseContext) -> None:
     # `_thought_signature_details` in `models/google.py`). Parts without fields don't count, so a signature Gemini
     # put on the last part of a text still comes back. Google also says not to merge a signed part with an unsigned
     # one; the text reloads as one part anyway, and keeping the signature is the chosen trade-off.
-    # A part left with no replay key doesn't count beside one that has some, as a part without provider fields doesn't.
+    # A part left with no kept key doesn't count beside one that has some, as a part without provider fields doesn't.
     providers = [provider for provider in context.text_providers if 'provider_details' in provider] or (
         context.text_providers
     )
@@ -1485,7 +1484,7 @@ def _dump_text_part(part: TextPart, index: int, context: _DumpResponseContext) -
     if provider := part_provider_metadata(
         part,
         canonical_system=part_canonical_system(context.msg, part.provider_name),
-        replayed_keys=REPLAYED_PROVIDER_DETAILS,
+        as_client_held=True,
     ):
         context.text_providers.append(provider)
 
@@ -1519,7 +1518,7 @@ def _dump_tool_call_part(part: ToolCallPart, context: _DumpResponseContext) -> N
         else part_provider_metadata(
             part,
             canonical_system=part_canonical_system(context.msg, part.provider_name),
-            replayed_keys=REPLAYED_PROVIDER_DETAILS,
+            as_client_held=True,
         )
     )
     context.tool_calls_list.append(

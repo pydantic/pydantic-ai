@@ -21,6 +21,7 @@ from ...messages import (
     ToolCallPart,
     ToolPartKind,
     ToolRetryCause,
+    _part_without_provider_state,  # pyright: ignore[reportPrivateUsage]
     _tool_return_text,  # pyright: ignore[reportPrivateUsage]
     parse_tool_kind,
     tool_return_content_ta,
@@ -205,41 +206,23 @@ class PartProviderMetadata(TypedDict, total=False):
     canonical_system: str
 
 
-REPLAYED_PROVIDER_DETAILS: Final = frozenset({'thought_signature', 'phase', 'extra_content', 'namespace'})
-"""The `provider_details` keys of a text or tool-call part that a model reads to send the part back.
-
-- `thought_signature`: `GoogleModel`, in `_decode_inline_thought_signature`.
-- `phase`: `OpenAIResponsesModel`, in `_map_response_text_part`, on text.
-- `namespace`: `OpenAIResponsesModel`, in `_map_response_function_call`, on a tool call.
-- `extra_content`: `OpenAIChatModel`, in `_map_response_tool_call_part`, on a tool call.
-
-No other key on a text or tool-call part can be replayed after an AG-UI round trip: the other readers also need
-`TextPart.id`, `TextPart.citations` or response-level data that AG-UI does not carry. Anything else there, such as a
-text's citations, stays off the client-visible carrier.
-"""
-
-
 def part_provider_metadata(
     part: TextPart | ThinkingPart | ToolCallPart,
     *,
     canonical_system: str | None,
-    replayed_keys: frozenset[str] | None = None,
+    as_client_held: bool = False,
 ) -> PartProviderMetadata:
     """Collect the provider fields of `part` that are set, for its `encrypted_value` carrier.
 
     They're what a model needs to send its own part data back, such as a Gemini thought signature: the data in
     `provider_details`, and the `provider_name` and `canonical_system` that say it goes back to the system that
-    issued it. With `replayed_keys`, only those keys of `provider_details` are kept.
+    issued it. With `as_client_held`, only the `provider_details` that `sanitize_messages` keeps for a client-held history are.
     """
     metadata: PartProviderMetadata = {}
     if part.provider_name is not None:
         metadata['provider_name'] = part.provider_name
     if part.provider_details is not None:
-        details = (
-            part.provider_details
-            if replayed_keys is None
-            else {key: value for key, value in part.provider_details.items() if key in replayed_keys}
-        )
+        details = _part_without_provider_state(part).provider_details if as_client_held else part.provider_details
         if details:
             metadata['provider_details'] = details
     if canonical_system is not None:

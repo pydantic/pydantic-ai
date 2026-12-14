@@ -3717,12 +3717,22 @@ async def test_dump_load_roundtrip_openai_responses_phase(allow_model_requests: 
     assert sent == await _openai_responses_phases(history)
 
 
-async def _openai_chat_tool_calls(history: list[ModelMessage]) -> list[object]:
-    """The tool calls `OpenAIChatModel` sends to continue `history`."""
+async def _openai_chat_tool_calls(
+    history: list[ModelMessage] | None = None, *, from_client: list[Message] | None = None
+) -> list[object]:
+    """The tool calls `OpenAIChatModel` sends to continue `history`, or after a client submits `from_client`.
+
+    A client's messages go through `AGUIAdapter.run_stream`, so what comes back is what reaches the model.
+    """
     client = MockOpenAI.create_mock(openai_completion_message(ChatCompletionMessage(content='Done.', role='assistant')))
-    await Agent(OpenAIChatModel('gemini-3.1-flash-lite', provider=OpenAIProvider(openai_client=client))).run(
-        'Again', message_history=history
-    )
+    agent = Agent(OpenAIChatModel('gemini-3.1-flash-lite', provider=OpenAIProvider(openai_client=client)))
+    if from_client is None:
+        await agent.run('Again', message_history=history)
+    else:
+        async for _ in AGUIAdapter(
+            agent, create_input(*from_client, UserMessage(id='u2', content='Again'))
+        ).run_stream():
+            pass
     return [
         message['tool_calls']
         for message in get_mock_chat_completion_kwargs(client)[0]['messages']
@@ -3736,7 +3746,8 @@ async def test_dump_load_roundtrip_openai_chat_extra_content(allow_model_request
     """A tool call's `extra_content`, where Gemini's OpenAI-compatible API puts its thought signature, is sent again.
 
     A hand-built history in the shape `OpenAIChatModel` records, with a mocked client: the claim is that the request
-    continuing the reloaded history sends what the request continuing the server's own history sends.
+    after a client submits the dumped history, through `AGUIAdapter.run_stream`, sends what the request continuing
+    the server's own history sends.
     """
     history = _openai_history(
         TextPart(content='Checking.'),
@@ -3748,9 +3759,9 @@ async def test_dump_load_roundtrip_openai_chat_extra_content(allow_model_request
             provider_details={'extra_content': {'google': {'thought_signature': 'c2ln'}}},
         ),
     )
-    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+    dumped = AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11')
 
-    sent = await _openai_chat_tool_calls(reloaded)
+    sent = await _openai_chat_tool_calls(from_client=dumped)
     assert sent == snapshot(
         [
             [
@@ -4382,26 +4393,35 @@ async def test_reload_keeps_the_signature_of_a_text_beside_a_part_with_no_replay
 
 @requires_ag_ui('0.1.11')
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
-async def test_reload_sends_a_tool_calls_namespace_and_drops_its_other_provider_details(
-    allow_model_requests: None, mocker: MockerFixture
+@pytest.mark.parametrize(
+    'details',
+    [
+        pytest.param({'namespace': 'secret-ns'}, id='namespace'),
+        pytest.param({'extra_content': {'item': 'secret-item'}}, id='other-extra-content'),
+        pytest.param(
+            {'extra_content': {'google': {'thought_signature': 'c2ln', 'other': 'secret-other'}}},
+            id='signature-and-other-extra-content',
+        ),
+    ],
+)
+async def test_a_tool_calls_provider_details_beyond_the_kept_set_stay_off_the_client(
+    details: dict[str, object], allow_model_requests: None
 ) -> None:
-    """OpenAI Responses reads a tool call's `namespace` to send the call back, so it rides the carrier alone."""
-    call = ToolCallPart(
-        'lookup',
-        {'q': 1},
-        tool_call_id='call-1',
-        provider_name='openai',
-        provider_details={'namespace': 'ns', 'other': 'dropped'},
+    """The dump carries only what `sanitize_messages` keeps for a client-held history, so nothing else reaches the client or the model."""
+    history = _openai_history(
+        TextPart(content='Checking.'),
+        ToolCallPart(
+            tool_name='lookup', args={'q': 1}, tool_call_id='call-1', provider_name='openai', provider_details=details
+        ),
     )
-    history = _issued_history([call], provider='openai')
 
     dumped = AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11')
-    assert 'dropped' not in json.dumps([message.model_dump(mode='json', by_alias=True) for message in dumped])
 
-    sent = await _request_to('openai-responses', AGUIAdapter.load_messages(dumped), mocker)
-    assert isinstance(sent, list)
-    sent_calls = [item for item in sent if isinstance(item, dict) and item.get('type') == 'function_call']
-    assert [sent_call.get('namespace') for sent_call in sent_calls] == ['ns']
+    assert 'secret' not in json.dumps([message.model_dump(mode='json', by_alias=True) for message in dumped])
+    assert 'c2ln' not in json.dumps([message.model_dump(mode='json', by_alias=True) for message in dumped])
+    assert await _openai_chat_tool_calls(from_client=dumped) == snapshot(
+        [[{'id': 'call-1', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{"q":1}'}}]]
+    )
 
 
 def _stamped_script(messages: list[ModelMessage]) -> list[ModelResponsePart]:
