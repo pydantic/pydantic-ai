@@ -576,8 +576,8 @@ class Job:
         attempts = 1
         while True:
             try:
-                data = await self.workspace.read_bytes(self.status_path)
-                text = data[: _STATUS_MAX_BYTES + 1].decode('utf-8', errors='replace')
+                data = await self._read_small(self.status_path)
+                text = '' if data is None else data.decode('utf-8', errors='replace')
                 break
             except FileNotFoundError:
                 return None
@@ -610,11 +610,8 @@ class Job:
             # Windows reuses PIDs soon, so identity is the start time the launcher recorded in
             # `wrapper.started` (as `Job.kill`'s stop script compares): a reused PID is not the supervisor.
             try:
-                started: int | None = int(
-                    (await self.workspace.read_bytes(self.workspace.paths.join(self.directory, 'wrapper.started')))
-                    .decode()
-                    .strip()
-                )
+                data = await self._read_small(self.workspace.paths.join(self.directory, 'wrapper.started'))
+                started: int | None = int((data or b'').decode().strip())
             except (FileNotFoundError, UnicodeDecodeError, ValueError):
                 # Unparsable `wrapper.started` (a command rewrote it): fall back to bare PID existence.
                 started = None
@@ -626,6 +623,13 @@ class Job:
             timeout=CONTROL_TIMEOUT,
         )
         return result.exit_code == 0
+
+    async def _read_small(self, path: str) -> bytes | None:
+        """`path`, a job file the command can rewrite, or `None` when it grew past what the wrappers publish."""
+        size = (await self.workspace.stat(path)).size
+        if size is not None and size > _STATUS_MAX_BYTES:
+            return None
+        return await self.workspace.read_bytes(path)
 
     async def size(self, path: str) -> int:
         try:
@@ -752,14 +756,12 @@ def metadata_exit_code(metadata: object) -> int | None:
 
 
 _STATUS_MAX_BYTES = 4096
-"""Larger than any `status.json` the wrappers publish; a rewritten bigger one reads as malformed, and stays too shallow to exhaust the JSON parser."""
+"""Larger than any `status.json` or `wrapper.started` the wrappers write; a command that rewrites one bigger is not read."""
 
 
 def _parse_exit_code(text: str | None) -> int | None:
     """The integer `exit_code` in a published `status.json`, or `None` while running or malformed."""
     if text is None:
-        return None
-    if len(text) > _STATUS_MAX_BYTES:
         return None
     try:
         payload: object = json.loads(text)

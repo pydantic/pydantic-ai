@@ -6,7 +6,7 @@ import os
 import shlex
 import signal
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal, NoReturn
@@ -83,6 +83,9 @@ class _WindowsWorkspaceBackend:
         self.started: bytes | None = b'134000000000000000'
         self.status: bytes = b'{"pid": 42, "exit_code": null}'
         self.commands: list[WorkspaceCommand] = []
+        self.reads: list[str] = []
+        self.liveness_at: list[int] = []
+        """`status.json` reads so far at each liveness check."""
         self.status_reads = 0
 
     async def working_dir(self) -> str:
@@ -98,6 +101,7 @@ class _WindowsWorkspaceBackend:
         return path.endswith('.gitignore')
 
     async def read_bytes(self, path: str) -> bytes:
+        self.reads.append(path)
         if path.endswith('status.json'):
             self.status_reads += 1
             return self.status
@@ -109,7 +113,10 @@ class _WindowsWorkspaceBackend:
         raise NotImplementedError
 
     async def stat(self, path: str) -> FileEntry:
-        raise FileNotFoundError(path)
+        if not path.endswith('status.json') and self.started is None:
+            raise FileNotFoundError(path)
+        data = self.status if path.endswith('status.json') else self.started
+        return FileEntry(name=path.rsplit('\\', 1)[-1], path=path, is_dir=False, size=len(data or b''))
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         raise NotImplementedError
@@ -129,6 +136,7 @@ class _WindowsWorkspaceBackend:
         if isinstance(command, str) and command.startswith('if (Get-Process -Id '):
             return CommandResult(stdout='', stderr='', exit_code=0 if self.alive else 1)
         if isinstance(command, str) and command.startswith('$started = 134000000000000000'):
+            self.liveness_at.append(self.status_reads)
             return CommandResult(stdout='', stderr='', exit_code=0 if self.alive else 1)
         return CommandResult(stdout='42 -\n', stderr='', exit_code=0)
 
@@ -424,22 +432,20 @@ class TestShellBackgroundEvents:
     async def test_windows_job_watcher_throttles_liveness_checks(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """`ShellJobWatcher` throttles `'windows'` `Get-Process` liveness checks to `liveness_check_interval`.
 
-        Not a VCR test: the poll loop runs on the watcher's real intervals against a fake `'windows'` backend,
-        so the run makes no provider request and there is no exchange to record. The liveness window reads a
-        fake clock this test steps deliberately; status reads (one per poll) mark each poll.
+        Not a VCR test: the watcher polls a fake `'windows'` backend, so there is no provider exchange to record. Its
+        poll sleep advances a fake clock by the delay asked for, so the throttle is asserted in polls, never wall time.
         """
-
-        # The liveness window reads `anyio.current_time()` in the watcher module; patch it with a fake
-        # clock the test advances per poll, so the throttle asserts in poll counts, never wall time.
         clock = [0.0]
-        monkeypatch.setattr('pydantic_ai_harness.shell._watcher.anyio.current_time', lambda: clock[0])
 
-        step = 0
+        async def advance(delay: float) -> None:
+            clock[0] += delay
+            await anyio.lowlevel.checkpoint()
+
+        monkeypatch.setattr('pydantic_ai_harness.shell._watcher.anyio.current_time', lambda: clock[0])
+        monkeypatch.setattr('pydantic_ai_harness.shell._watcher.anyio.sleep', advance)
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            nonlocal step
-            step += 1
-            if step == 1:
+            if len(messages) == 1:
                 return ModelResponse(
                     parts=[
                         ToolCallPart('shell', {'command': 'Start-Sleep 60', 'mode': 'background'}, tool_call_id='bg')
@@ -448,66 +454,36 @@ class TestShellBackgroundEvents:
             return ModelResponse(parts=[TextPart('started')])
 
         backend = _WindowsWorkspaceBackend()
+        # Binary-exact intervals: a liveness check every fourth poll.
         watcher = ShellJobWatcher(
             conversation_id=lambda: 'conv-win',
             can_wake=lambda: True,
             wake=lambda: None,
-            poll_min=0.01,
-            poll_max=0.01,
-            liveness_check_interval=0.2,
+            poll_min=0.25,
+            poll_max=0.25,
+            liveness_check_interval=1.0,
         )
-        agent = Agent(
-            streamed(respond),
-            capabilities=[
-                Shell(denied_commands=[], tools=['shell']),
-                watcher.reports(),
-            ],
-        )
+        agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell']), watcher.reports()])
 
-        def _liveness_calls() -> int:
-            return sum(
-                1
-                for cmd in backend.commands
-                if isinstance(cmd, str) and ('Get-Process -Id 42' in cmd or cmd.startswith('$started ='))
-            )
-
-        def _status_reads() -> int:
-            return backend.status_reads
-
-        async def _wait_polls_and_step(target: int, step_clock: float) -> None:
-            # The watcher's poll sleep is not injectable; the fake clock moves exactly once per observed poll.
+        async def until(done: Callable[[], bool]) -> None:
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                while (seen := _status_reads()) < target:
-                    while _status_reads() == seen:
-                        await anyio.lowlevel.checkpoint()
-                    clock[0] += step_clock
+                while not done():
+                    await anyio.lowlevel.checkpoint()
 
         async with watcher.opened():
             await agent.run('start windows job', workspace=backend, conversation_id='conv-win')
-            await _wait_polls_and_step(6, 0.02)
-            # Six polls inside the first liveness window (fake clock 0.0 -> 0.12 < 0.2) read only
-            # `status.json`: no liveness command runs, however long the run took on the wall clock.
-            assert _liveness_calls() == 0
-            assert _status_reads() >= 6
+            await until(lambda: len(backend.liveness_at) >= 3)
+            checks = backend.liveness_at[:3]
+            assert [b - a for a, b in zip(checks, checks[1:])] == [4, 4]
 
-            # Advancing the clock past the window lets exactly one liveness check run and resets it.
-            clock[0] += 0.2
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                while _liveness_calls() < 1:
-                    await anyio.lowlevel.checkpoint()
-            after_first = _status_reads()
-            # Three more polls inside the reset window stay throttled.
-            clock[0] += 0.1
-            await _wait_polls_and_step(after_first + 3, 0.01)
-            assert _liveness_calls() == 1
-
-            # Once the supervisor is gone and the next window elapses, the watch drops cleanly.
+            # Once the supervisor is gone, the next check drops the watch without a notice.
             backend.alive = False
-            clock[0] += 0.2
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                while _liveness_calls() < 2:
-                    await anyio.lowlevel.checkpoint()
-            assert _liveness_calls() == 2
+            seen = len(backend.liveness_at)
+            await until(lambda: len(backend.liveness_at) > seen)
+            dropped = backend.status_reads
+            for _ in range(10):
+                await anyio.lowlevel.checkpoint()
+            assert backend.status_reads == dropped
             assert not watcher.waiting('conv-win')
 
     async def test_oversized_or_deeply_nested_status_reads_as_running(self) -> None:
@@ -529,8 +505,10 @@ class TestShellBackgroundEvents:
         job = recorder.backgrounded[0].job
         assert job is not None
         for status in (b'[' * 20_000 + b']' * 20_000, b' ' * 5000 + b'{"pid": 42, "exit_code": 0}'):
+            backend.reads.clear()
             backend.status = status
             assert await job.status() == (True, None)
+            assert not backend.reads  # never loaded
 
     async def test_windows_liveness_without_a_readable_start_time_checks_the_pid(self) -> None:
         """Not a VCR test: an unreadable or rewritten `wrapper.started` falls back to `Get-Process` on the PID alone."""

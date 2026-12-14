@@ -41,6 +41,7 @@ from tests.harness.shell._context import (
     release_fifo as _release_fifo,
     streamed,
 )
+from tests.pax.test_live_prompt import editor
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -1504,3 +1505,47 @@ async def test_session_preserves_sole_combined_capability_plugin_with_shell_jobs
         'notify you automatically' not in part.content
         for part in (model.last_model_request_parameters.instruction_parts or ())
     )
+
+
+async def _pending_notice(shell: SessionRuntime[None, str]) -> str:
+    """Queue one finished-job notice for the shell's conversation; its ID."""
+
+    async def status_done() -> tuple[bool, int | None]:
+        return False, 0
+
+    conversation_id = shell.session.summary.id
+    shell.shell_jobs.on_job_started(_fake_job(job_id='8' * 32, conversation_id=conversation_id, status=status_done))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        while not shell.shell_jobs.waiting(conversation_id):
+            await anyio.lowlevel.checkpoint()
+    return conversation_id
+
+
+async def test_deleting_a_conversation_drops_its_pending_job_notice(tmp_path: Path) -> None:
+    """A deleted conversation's finished-job notice is dropped, so it never wakes or reaches a later run."""
+    shell = _make_shell(tmp_path, Agent(TestModel(), deps_type=type(None)))
+    async with shell.shell_jobs.opened():
+        conversation_id = await _pending_notice(shell)
+        await shell.session.deleted(conversation_id)
+        assert not shell.shell_jobs.waiting(conversation_id)
+    await shell.close('exit')
+
+
+async def test_attaching_an_editor_wakes_for_a_pending_job_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An editor attached while a finished-job notice waits wakes at once, so the automated turn runs."""
+    shell = _make_shell(tmp_path, Agent(TestModel(), deps_type=type(None)))
+    # Its wake does nothing: only the attach-time check can wake the editor.
+    shell.shell_jobs = ShellJobWatcher(
+        conversation_id=lambda: shell.session.summary.id, can_wake=lambda: True, wake=lambda: None
+    )
+    async with shell.shell_jobs.opened():
+        await _pending_notice(shell)
+        async with editor() as (live, _, _):
+            woken: list[bool] = []
+            monkeypatch.setattr(live, 'wake', lambda: woken.append(True))
+            shell.bind(live)
+            assert woken == [True]
+            shell.bind(None)
+    await shell.close('exit')
