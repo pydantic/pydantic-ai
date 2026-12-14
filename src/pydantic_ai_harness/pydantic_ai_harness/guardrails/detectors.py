@@ -31,7 +31,7 @@ for narrowing the defaults.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Literal
 
@@ -286,6 +286,26 @@ def _require_text(value: object) -> str:
     return value
 
 
+def _redact(
+    text: str,
+    fold: tuple[str, Sequence[int], Sequence[int]],
+    pattern: re.Pattern[str],
+    valid: Callable[[str], bool] | None,
+    out: str,
+) -> str:
+    """`text` with each valid match on its `fold` replaced by `out`, over the match's span of `text`."""
+    folded, starts, ends = fold
+    parts: list[str] = []
+    kept = 0
+    for match in pattern.finditer(folded):
+        start, end = match.span()
+        if start == end or (valid is not None and not valid(match.group())) or starts[start] < kept:
+            continue
+        parts += [text[kept : starts[start]], out]
+        kept = ends[end - 1]
+    return ''.join(parts) + text[kept:] if parts else text
+
+
 def _redactor(
     compiled: tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...], placeholder: str
 ) -> TextDetector:
@@ -294,18 +314,11 @@ def _redactor(
     def detect(text: object) -> GuardrailResult:
         text = _require_text(text)
         cleaned = text
+        fold = fold_spans(cleaned)
         for name, pattern, valid in compiled:
-            # Each pass folds afresh: the previous one changed the text.
-            folded, starts, ends = fold_spans(cleaned)
-            parts: list[str] = []
-            kept = 0
-            for match in pattern.finditer(folded):
-                start, end = match.span()
-                if start == end or (valid is not None and not valid(match.group())) or starts[start] < kept:
-                    continue
-                parts += [cleaned[kept : starts[start]], placeholder.replace('{name}', name)]
-                kept = ends[end - 1]
-            cleaned = ''.join(parts) + cleaned[kept:]
+            redacted = _redact(cleaned, fold, pattern, valid, placeholder.replace('{name}', name))
+            if redacted is not cleaned:
+                cleaned, fold = redacted, fold_spans(redacted)
         return GuardrailResult.replace(cleaned) if cleaned != text else GuardrailResult.allow()
 
     return detect
