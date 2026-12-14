@@ -112,7 +112,6 @@ from pydantic_ai_harness.compaction import (
     DeduplicateFileReads,
     FallbackCompaction,
     LimitWarningPart,
-    PinnedPart,
     ResetCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
@@ -4787,8 +4786,6 @@ def _pinned_texts(messages: list[ModelMessage]) -> list[str]:
         for part in message.parts:
             if isinstance(part, UserPromptPart) and is_pinned(part):
                 pins.append(_part_text(part))
-            elif isinstance(part, PinnedPart) and is_pinned(part):
-                pins.append(part.content)
     return pins
 
 
