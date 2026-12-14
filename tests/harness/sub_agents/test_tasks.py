@@ -2357,3 +2357,27 @@ async def test_delete_keeps_the_file_of_a_loaded_task_another_process_now_runs(t
         path.write_text(json.dumps(resumed))
         assert await owner.delete('gone') == [record.id]
         assert path.exists()
+
+
+async def test_delete_waits_for_a_save_already_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    writing, release = asyncio.Event(), asyncio.Event()
+    write_bytes = anyio.Path.write_bytes
+
+    async def paused(path: anyio.Path, data: bytes) -> int:
+        if not release.is_set():
+            writing.set()
+            await release.wait()
+        return await write_bytes(path, data)
+
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        (record,) = owner.records.values()
+        monkeypatch.setattr(anyio.Path, 'write_bytes', paused)
+        saving = asyncio.create_task(owner.save(record))
+        await writing.wait()
+        deleting = asyncio.create_task(owner.delete('gone'))
+        await asyncio.sleep(0)
+        release.set()
+        await saving
+        assert await deleting == [record.id]
+    assert list(tmp_path.glob('*.json')) == []

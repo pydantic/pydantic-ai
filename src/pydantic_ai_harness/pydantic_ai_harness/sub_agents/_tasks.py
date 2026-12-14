@@ -827,7 +827,7 @@ class DelegationTasks:
 
     def _release(self, record: DelegationTask) -> None:
         """Keep a settled, saved task's history in its file only."""
-        if self.directory is not None and record.status == 'finished':
+        if self.directory is not None and record.status == 'finished' and record.id not in self._deleted:
             record.messages = []
             self._history_on_disk[record.id] = _digest(record)
 
@@ -1230,6 +1230,11 @@ class DelegationTasks:
             self._history_on_disk.pop(task_id, None)
         self._queued = {enqueue_id: queued for enqueue_id, queued in self._queued.items() if queued[0] not in task_ids}
         if self.directory is not None:
+            for task_id in task_ids:
+                # A save already under way, which takes the lock before it yields, finishes first.
+                if (lock := self._save_locks.get(task_id)) is not None:
+                    async with lock:
+                        pass
             async with self._index_lock:
                 task_ids |= await self._delete_saved(self.directory, conversation_id, task_ids)
         return sorted(task_ids)
