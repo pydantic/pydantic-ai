@@ -168,11 +168,11 @@ class Planning(AbstractCapability[AgentDepsT]):
     _toolset: PlanningToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `planning` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
-    _run_plan: ClassVar[CapabilityState[RunPlan]] = CapabilityState(RunPlan, durable='snapshot')
+    _run_plan: ClassVar[CapabilityState[RunPlan]] = CapabilityState(RunPlan, tool_access='copy')
     """The run's plan when no `store` or `store_resolver` is configured.
 
-    A snapshot, so a plan tool that runs in a durable unit works on a copy and carries its change back in the unit's
-    recorded result: the next tool call, and a replay, see the plan it left.
+    Declared with `tool_access='copy'`, so a plan tool that runs in a durable unit works on a copy and carries its
+    change back in the unit's recorded result: the next tool call, and a replay, see the plan it left.
     """
 
     def __post_init__(self) -> None:
