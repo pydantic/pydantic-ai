@@ -1063,7 +1063,7 @@ CASES: dict[str, CapabilityCase] = {
             streams=True,
             dbos=_workspace_steps(21),
             temporal=(
-                *('capability__workspace__call',) * 10,
+                *('capability__workspace__call',) * 16,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 7,
             ),
