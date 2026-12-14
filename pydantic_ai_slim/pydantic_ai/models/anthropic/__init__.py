@@ -1533,9 +1533,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             or not issubclass(transformer, AnthropicJsonSchemaTransformer)
         ):
             return
+        strict_tools = [tool for tool in requested.declared_tool_defs.values() if tool.strict is True]
+        if not strict_tools:
+            return
         sent = self._tool_choice_declarations(model_settings, prepared)[0]
-        for tool in requested.declared_tool_defs.values():
-            if tool.strict is not True or tool.name not in sent:
+        for tool in strict_tools:
+            if tool.name not in sent:
                 continue
             # A second walk of the schema the request just walked, with schema counting on so that it doesn't repeat
             # that walk's other warnings.

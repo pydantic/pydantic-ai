@@ -520,7 +520,10 @@ def test_tool_choice_none_still_declares_the_tools_so_they_warn():
 
 
 def test_warning_is_filterable_by_class():
-    """The warning is a public class, so a filter on it silences it without touching other `UserWarning`s."""
+    """The warning is a public class, so a filter on it silences it without touching other `UserWarning`s.
+
+    Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
+    """
     parameters = ModelRequestParameters(function_tools=[_lookup('lookup_class', True)])
     with warnings.catch_warnings():
         warnings.simplefilter('error', UserWarning)
