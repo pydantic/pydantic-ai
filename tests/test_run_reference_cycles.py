@@ -20,7 +20,7 @@ from typing import Any, Literal, Never
 import anyio
 import pytest
 
-from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, _utils
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, EndStrategy, RunContext, _utils
 from pydantic_ai._utils import ScopedTask
 from pydantic_ai.capabilities import WrapModelRequestHandler, WrapRunHandler
 from pydantic_ai.capabilities.abstract import AbstractCapability, AgentNode, NodeResult, WrapNodeRunHandler
@@ -605,6 +605,7 @@ def failure_agent(
     model_failure: bool = False,
     async_model: bool = False,
     async_tool: bool = False,
+    end_strategy: EndStrategy = 'graceful',
 ) -> Agent[Deps, str]:
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if model_failure:
@@ -618,6 +619,7 @@ def failure_agent(
         FunctionModel(model_async if async_model else model),
         deps_type=Deps,
         capabilities=capabilities,
+        end_strategy=end_strategy,
     )
 
     def lookup(ctx: RunContext[Deps]) -> str:
@@ -649,6 +651,24 @@ FAILED_RUN_CASES: list[FailedRunCase] = [
     ),
     FailedRunCase(
         id='async_tool-run-none', agent_factory=partial(failure_agent, async_tool=True), origin='lookup', drive='run'
+    ),
+    FailedRunCase(
+        id='async_tool-run-early',
+        agent_factory=partial(failure_agent, async_tool=True, end_strategy='early'),
+        origin='lookup',
+        drive='run',
+    ),
+    FailedRunCase(
+        id='sync_tool-run-exhaustive',
+        agent_factory=partial(failure_agent, end_strategy='exhaustive'),
+        origin='lookup',
+        drive='run',
+    ),
+    FailedRunCase(
+        id='async_tool-run-exhaustive',
+        agent_factory=partial(failure_agent, async_tool=True, end_strategy='exhaustive'),
+        origin='lookup',
+        drive='run',
     ),
     FailedRunCase(
         id='async_tool-iter-passthrough',

@@ -76,12 +76,12 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 
 __all__ = (
@@ -144,7 +144,7 @@ class ScoreQuestion:
     """A question that scores the state against ordered levels."""
 
     criteria: list[JsonValue]
-    """One description per level, starting at zero."""
+    """One description per level, in level order. The first is the lowest level, whatever number the field gives it."""
     instructions: JsonValue = None
     """What to decide about the state."""
     type: Literal['score'] = 'score'
@@ -621,8 +621,8 @@ class DecisionModel(Model[InterfaceClient]):
     max_score_levels: ClassVar[int | None] = None
     """The most levels the backend accepts in one rubric, or `None` for no limit.
 
-    The profile's `decision_max_score_levels` takes precedence where it is set. Whole numbers from 0 with more levels than this are not a rubric, so a field of them is asked as a pick-one
-    instead, and counts against `max_choice_options`.
+    The profile's `decision_max_score_levels` takes precedence where it is set. A rubric with more levels than this is a [`UserError`][pydantic_ai.exceptions.UserError] before a request is sent.
+    Unmarked whole numbers from 0 with more levels than this are a pick-one, and count against `max_choice_options`.
     """
 
     requires_instructions: ClassVar[bool] = False
@@ -954,7 +954,7 @@ class DecisionModel(Model[InterfaceClient]):
             if isinstance(item, BinaryContent):
                 images.append(item)
             else:
-                downloaded = await download_item(item, data_format='bytes')
+                downloaded = await _download_item(item, data_format='bytes')
                 image = BinaryContent(
                     downloaded['data'], media_type=downloaded['data_type'], vendor_metadata=item.vendor_metadata
                 )
@@ -1359,7 +1359,7 @@ def _answers(
             case ChoiceQuestion(), ChoiceAnswer():
                 _read_choice(read, name, prop, properties[name], none_option, answer)
             case ScoreQuestion(), ScoreAnswer():
-                _read_score(read, name, answer)
+                _read_score(read, name, prop, answer)
             case _:
                 raise UnexpectedModelBehavior(f'Unexpected answer from the model for output field {name!r}: {answer!r}')
     _leave_out_unanswered(read.args, properties, defaulted)
@@ -1443,14 +1443,16 @@ def _read_choice(
     read.probabilities[name] = answer.probabilities
 
 
-def _read_score(read: _ReadAnswers, name: str, answer: ScoreAnswer) -> None:
+def _read_score(read: _ReadAnswers, name: str, prop: dict[str, Any], answer: ScoreAnswer) -> None:
     # `score` is a position along the rubric and falls between levels. The answer has to be one of them,
     # so it is rounded to the nearest; the likeliest level would throw away the ordering that makes a
-    # rubric a rubric. A half goes up, unlike `round`.
-    _set(read.args, name, min(int(answer.score + 0.5), max(answer.probabilities)))
+    # rubric a rubric. A half goes up, unlike `round`. The position counts from the lowest level, which is
+    # not 0 on a rubric numbered from 1, so it is shifted into the field's own numbers on the way out.
+    lowest = min(_options(prop) or {0: None})
+    _set(read.args, name, lowest + min(int(answer.score + 0.5), max(answer.probabilities)))
     read.confidence[name] = read.by_question[name] = answer.confidence
-    read.probabilities[name] = {str(level): p for level, p in answer.probabilities.items()}
-    read.scores[name] = answer.score
+    read.probabilities[name] = {str(lowest + level): p for level, p in answer.probabilities.items()}
+    read.scores[name] = lowest + answer.score
 
 
 def _route_picked(answer: object, routes: dict[str, ToolDefinition]) -> dict[str, Any]:
@@ -2188,13 +2190,56 @@ def _labelled(options: dict[Any, str | None]) -> dict[str, Any]:
     return labelled
 
 
-def _rubric(options: dict[Any, str | None], limits: _Limits) -> list[str] | None:
-    """A rubric's level descriptions in level order, or `None` when the options are not a rubric.
+def _whole_numbers(options: dict[Any, str | None]) -> bool:
+    """Whether every option is a whole number, which is what the levels of a rubric are."""
+    return all(isinstance(option, int) and not isinstance(option, bool) for option in options)
 
-    A rubric is ordered levels starting at zero, so the levels have to be exactly that, no more of them than the
-    model scores against, and every one of them has to say what it means: a rubric whose levels are unexplained is
-    not a rubric. Any other whole numbers -- status codes, levels with nothing said about them, more levels than the
-    model takes -- are labels, and are a pick-one instead.
+
+def _marked_rubric(prop: dict[str, Any], options: dict[Any, str | None] | None) -> bool:
+    """Whether a field says it is a rubric: described whole-number options with the lowest and highest as its bounds.
+
+    That is how `Rubric()` and `UseAsRubric` spell it in plain JSON Schema, which an `Annotated` `Field(ge=, le=)`
+    on a described whole-number field does too. Whole numbers without those bounds are a pick-one, and so are bounded
+    ones that are not all described: `{'enum': [1, 2, 3], 'minimum': 1, 'maximum': 3}` is a common way to write a
+    bounded choice by hand, in a tool's parameters from MCP or AG-UI as much as anywhere, and it says nothing a rubric
+    needs about its levels. `Rubric()` and `UseAsRubric` refuse to build a rubric with a level left undescribed, and
+    one with a gap or a single level, so a described set of that shape was written by hand and stays a pick-one.
+    """
+    if not (options and _whole_numbers(options) and all(options.values())):
+        return False
+    levels = sorted(options)
+    return (
+        len(levels) >= 2
+        and levels[-1] - levels[0] + 1 == len(levels)
+        and prop.get('minimum') == levels[0]
+        and prop.get('maximum') == levels[-1]
+    )
+
+
+def _rubric(name: str, prop: dict[str, Any], options: dict[Any, str | None], limits: _Limits) -> list[str] | None:
+    """A rubric's level descriptions in level order, or `None` when the options are a pick-one.
+
+    A rubric is marked as one, and a marked rubric the model cannot score is an error, not a pick-one: the field was
+    said to be ordered levels, and asking it as unrelated labels would answer a different question than the one
+    written. A marked rubric is two or more described levels without a gap, so the only way the model cannot score it
+    is having more levels than the model scores against.
+    """
+    if not _marked_rubric(prop, options):
+        return _inferred_rubric(options, limits)
+    levels = sorted(options)
+    if limits.score_levels is not None and len(levels) > limits.score_levels:
+        raise UserError(
+            f'Output field {name!r} is a rubric of {len(levels)} levels, and this model scores at most '
+            f'{limits.score_levels}.'
+        )
+    return [options[level] or '' for level in levels]
+
+
+def _inferred_rubric(options: dict[Any, str | None], limits: _Limits) -> list[str] | None:
+    """The level descriptions of whole numbers that were never marked as a rubric but look like one, else `None`.
+
+    Whole numbers from zero upwards, two or more, every one described and within the model's limit, were a rubric
+    before a rubric had to be spelled out. This keeps them one, with a deprecation warning, until v3.
     """
     if not _rubric_levels(options, limits):
         return None
@@ -2203,8 +2248,8 @@ def _rubric(options: dict[Any, str | None], limits: _Limits) -> list[str] | None
 
 
 def _rubric_levels(options: dict[Any, str | None], limits: _Limits) -> bool:
-    """Whether the options are levels a rubric can have: two or more whole numbers from zero, within the limit."""
-    if not all(isinstance(option, int) and not isinstance(option, bool) for option in options):
+    """Whether the options are levels an unmarked rubric can have: two or more whole numbers from zero, within the limit."""
+    if not _whole_numbers(options):
         return False
     levels = sorted(options)
     if levels != list(range(len(levels))) or len(levels) < 2:
@@ -2213,10 +2258,10 @@ def _rubric_levels(options: dict[Any, str | None], limits: _Limits) -> bool:
 
 
 def _with_none(
-    name: str, options: dict[Any, str | None] | None, none_option: dict[str, str], limits: _Limits
+    name: str, prop: dict[str, Any], options: dict[Any, str | None] | None, none_option: dict[str, str], limits: _Limits
 ) -> dict[Any, str | None]:
     """An optional field's options with "none of these" as one more, or a `UserError` saying why it cannot be one."""
-    if options is not None and _rubric(options, limits) is not None:
+    if options is not None and (_marked_rubric(prop, options) or _inferred_rubric(options, limits) is not None):
         raise UserError(
             f'Output field {name!r} is a rubric, and a rubric cannot be optional: its levels are ordered and '
             f'`None` is not one of them.'
@@ -2379,7 +2424,7 @@ def _field_questions(
         # asked with the field's question and the option's description.
         return _fan_out(name, ask, _list_options(name, prop))
     if options is not None:
-        return {name: _option_question(name, options, asked, limits)}
+        return {name: _option_question(name, prop, options, asked, limits)}
     if keys := _mapping_options(prop):
         # A mapping from options to yes/no asks the same thing per option a list of them does; what
         # differs is the answer, which keeps every option rather than only the ones that came back yes.
@@ -2408,22 +2453,34 @@ def _field_options(
         # `boolean` too. Two booleans that *are* described are that same yes/no with criteria, below.
         options = None
     if none_option:
-        options = _with_none(name, options, none_option, limits)
+        options = _with_none(name, prop, options, none_option, limits)
     return options
 
 
 def _option_question(
-    name: str, options: dict[Any, str | None], asked: JsonValue | None, limits: _Limits
+    name: str, prop: dict[str, Any], options: dict[Any, str | None], asked: JsonValue | None, limits: _Limits
 ) -> DecisionQuestion:
     """The question a field with options becomes: a rubric to score, a yes/no, or a choice."""
-    if (criteria := _rubric(options, limits)) is not None:
+    if (criteria := _rubric(name, prop, options, limits)) is not None:
+        if not _marked_rubric(prop, options):
+            warnings.warn(
+                'An output field is scored as a rubric only because its levels are the whole numbers from 0 up, '
+                'each described. Whole numbers are a pick-one in Pydantic AI v3, unless the field says it is a '
+                'rubric: build it with `Rubric(...)`, or mix `UseAsRubric` into the `IntEnum`. Until then it is '
+                'still scored.',
+                # No `stacklevel`: this runs while the request is prepared, well below anything the user wrote. The
+                # text is fixed, naming no field: a client can send the tool schema, as AG-UI does, and each distinct
+                # message would add an entry to the warning registry.
+                PydanticAIDeprecationWarning,
+            )
         return ScoreQuestion(instructions=asked, criteria=cast('list[JsonValue]', criteria))
     if _rubric_levels(options, limits) and any(options.values()):
         # Describing some levels says a rubric was meant, and a level whose description was left out (or whose
         # docstring could not be read) would otherwise turn it into a pick-one with nothing said.
         warnings.warn(
             f'Output field {name!r} has levels 0 to {len(options) - 1}, but not every level is described, so it '
-            'is asked as a pick-one rather than scored as a rubric. Describe every level to score it.',
+            'is asked as a pick-one rather than scored as a rubric. To score it, mix `UseAsRubric` into the '
+            '`IntEnum`, which requires every level to be described, or build it with `Rubric(...)`.',
             PartialRubricWarning,
         )
     if len(options) == 2 and all(isinstance(option, bool) for option in options):

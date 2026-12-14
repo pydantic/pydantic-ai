@@ -39,6 +39,8 @@ flowchart TB
 
 Injecting into the system prompt or instructions instead would sit at the front of the request, so every reminder would bust the cached prefix. This capability avoids that.
 
+For a rule that changes rather than one that has to keep holding, see [keeping a rule in force over a long conversation](../agent.md#keeping-a-rule-in-force).
+
 ## Usage
 
 Construct an `Agent` with `SystemReminders(...)` in its `capabilities`:
@@ -128,11 +130,11 @@ SystemReminders(
 )
 ```
 
-Every reminder is sent as a system prompt, so the model reads it with the authority of your instructions. Static `Reminder` content and a `str` a dynamic callable returns are operator text, sent in system voice as written: return only text you wrote yourself. Static `Reminder` content that looks like a framework frame, such as a `<system>` tag, raises `UserError` when the `Reminder` is created. The built-in dynamic reminders never put text they didn't write in system voice.
+A static `Reminder` and a `str` a dynamic callable returns are operator text, sent as a system prompt as written, so the model reads them with the authority of your instructions: return only text you wrote yourself. Static `Reminder` content that looks like a framework frame, such as a `<system>` tag, raises `UserError` when the `Reminder` is created. The built-in dynamic reminders never put text they didn't write in system voice: text a model wrote, such as an `LLMReminder`'s, is `'none'` even when you configured the model, because [text gets the authority of whoever wrote it](../capabilities/custom.md#where-the-content-came-from).
 
 `GoalReanchor` doesn't quote the user at all: it points the model back at the user's first request, which is already in the conversation. `LLMReminder` returns a `GeneratedReminder`, a distinct type rather than a `str`, so string operations can't turn the generated text into operator text; a wrapper that passes it through keeps it as data.
 
-`SystemReminders` sends a `GeneratedReminder` as a `GeneratedReminderPart`: the generated text on the user channel, behind a fixed note in the application's voice. The note says the reminder model wrote the text, not the user or the application, and ranks it below your instructions and the user's request. The note and the text are one record in the message history, so they are always sent, compacted, and summarized together. History that round-trips through a UI client is the exception: see [UI history](#ui-history).
+`SystemReminders` sends a `GeneratedReminder` as a `GeneratedReminderPart`: the generated text on the user channel, behind a fixed note in the application's voice. The note says the reminder model wrote the text, not the user or the application, ranks it below your instructions and the user's request, and says it can only correct how the model does the user's task, not ask for an action such as a tool call that the user didn't ask for. The note and the text are one record in the message history, so they are always sent, compacted, and summarized together. History that round-trips through a UI client is the exception: see [UI history](#ui-history).
 
 Text in the generated reminder that imitates a framing tag is marked as written by the reminder model, so it can't pose as system text. The transcript `LLMReminder` sends the reminder model starts at the latest native compaction boundary.
 
@@ -223,6 +225,8 @@ def mode() -> str:
 
 - **Cost:** after a change, one extra request-scoped part per request, at the tail and outside the cached prefix, carrying the instruction's text. It isn't kept in the model's later requests. For an instruction whose text changes on every request, such as one that includes the time, leave it out with `names=`.
 - **When it doesn't help:** if the static instructions contradict the change, the model still has two conflicting statements. Keep a rule that changes out of the static instructions and give it its own instruction function.
+- **With a capability that redacts instructions:** `RestateChangedInstructions` sits innermost (see [ordering constraints](../capabilities/custom.md#ordering)), so a capability that rewrites or redacts instructions in `before_model_request` runs before the text is copied, whatever the list order. The exception is another innermost capability listed after it.
+- **With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback]:** the reminder is built once per request, from the instructions as resolved for the first candidate, and every candidate the request falls back to gets that same reminder. An instruction whose text depends on `ctx.model` is repeated with the first candidate's value.
 
 ## Observing reminders
 
@@ -247,6 +251,10 @@ Migration: `on_fire` remains supported but is deprecated. Move its callback body
 subscription.
 
 Per-run state (the request counter and per-reminder fire counts) is isolated via `for_run`, so concurrent runs on the same agent never share fire state.
+
+## Telemetry
+
+An `LLMReminder`'s generation is an agent run named `system_reminders`, traced under the reminded run's instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, and not traced when the run isn't instrumented. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the generation follows the worker's own instrumentation, recording content only if the run allowed it. `SystemReminders` adds no spans of its own: see [Observing reminders](#observing-reminders) for `ReminderFiredEvent`.
 
 ## Caching
 
