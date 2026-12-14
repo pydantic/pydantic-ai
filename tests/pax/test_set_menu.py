@@ -10,6 +10,7 @@ from termflow.tui import MenuItem
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
+from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -66,7 +67,9 @@ def test_every_flag_and_enum_offers_its_choices(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.add_model(name='anthropic:saved-model')
     context.plugin_models = lambda: ('acme:plugin-model',)
-    context.settings = context.settings.model_copy(update={'chains': {'fast': ['openai:gpt-5']}})
+    context.settings = context.settings.model_copy(
+        update={'chains': {'fast': ['openai:gpt-5', 'anthropic:saved-model']}}
+    )
     rows = {row.key: row for row in SettingsSource(context).rows()}
     assert rows['run.permissions'].choices == ('full', 'auto', 'read-only')
     for key, name in SETTING_FIELDS.items():
@@ -80,9 +83,10 @@ def test_every_flag_and_enum_offers_its_choices(tmp_path: Path) -> None:
         assert tuple(set_completions([key, ''])) == expected, key
         assert key == 'run.instructions' or rows[key].choices == expected, key
     models = rows['model'].choices
-    assert models[0] == CODEX_MODELS[0]
-    assert {*CODEX_MODELS, 'anthropic:saved-model', 'acme:plugin-model', 'chain:fast'} <= set(models)
-    assert not any(model.endswith(':') for model in models), 'a bare provider prefix is not a model'
+    known = tuple(dict.fromkeys((*CODEX_MODELS, *known_model_names())))
+    assert models == (*known, 'acme:plugin-model', 'anthropic:saved-model', 'chain:fast')
+    context.set_setting(['model', known[-1]])
+    assert SettingsSource(context, keys=['model']).rows()[0].choices == models, 'saving a model keeps its place'
     completions = tuple(set_completions(['model', ''], saved_models=context.models()))
     assert {'chain:', 'chain:fast', 'anthropic:saved-model'} <= set(completions)
 
