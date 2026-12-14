@@ -146,26 +146,21 @@ def egress_fingerprint(proxy: EgressProxy) -> str:
     """An identifier a durable unit compares to check that its worker rebuilt the same proxy, credentials included.
 
     It covers the URL (path and query too), the password, every header name and value, and the TLS verification:
-    a bool, a CA bundle path (not its contents) or an `ssl.SSLContext`'s verify mode, hostname check, minimum
-    version and trust store size. What a worker's trust store holds beyond that count cannot be compared.
+    a bool or a CA bundle path (not its contents). A live `ssl.SSLContext` is refused: what its trust store holds
+    cannot be compared across processes, so two contexts that trust different CAs would match.
 
     The identifier carries no secret as such: the password and header values go through a slow, salted hash, so
     a strong secret cannot be recovered from it, though a guessable one could be tried offline.
     """
     if (cached := proxy.__dict__.get('_fingerprint')) is not None:
         return cached
+    if isinstance(proxy.verify, ssl.SSLContext):
+        raise UserError(
+            '`EgressProxy.verify` cannot be an `ssl.SSLContext` under durable execution: the trust store of a live '
+            'context cannot be compared across processes. Pass `True`, `False` or a CA bundle path instead.'
+        )
     parsed = urlsplit(proxy.url)
     headers = sorted((name.lower(), value) for name, value in (proxy.headers or {}).items())
-    verify: object
-    if isinstance(proxy.verify, ssl.SSLContext):
-        verify = (
-            proxy.verify.verify_mode.name,
-            proxy.verify.check_hostname,
-            proxy.verify.minimum_version.name,
-            sorted(proxy.verify.cert_store_stats().items()),
-        )
-    else:
-        verify = proxy.verify
     public = repr(
         (
             parsed.scheme.lower(),
@@ -176,7 +171,7 @@ def egress_fingerprint(proxy: EgressProxy) -> str:
             parsed.username,
             parsed.password is not None,
             [name for name, _ in headers],
-            verify,
+            proxy.verify,
         )
     )
     digest = hashlib.scrypt(

@@ -716,13 +716,13 @@ class TestEgressProxy:
         assert 'secret-pass' not in egress_fingerprint(base)
         assert 'reader' not in egress_fingerprint(base)
 
-        verifying = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        lax = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        lax.check_hostname = False
-        lax.verify_mode = ssl.CERT_NONE
-        tls = EgressProxy('https://proxy.internal:8443', verify=verifying)
-        assert egress_fingerprint(tls) != egress_fingerprint(EgressProxy('https://proxy.internal:8443', verify=lax))
-        assert egress_fingerprint(tls) != egress_fingerprint(EgressProxy('https://proxy.internal:8443'))
+        assert egress_fingerprint(EgressProxy('https://proxy.internal:8443')) != egress_fingerprint(
+            EgressProxy('https://proxy.internal:8443', verify=False)
+        )
+        with pytest.raises(UserError, match=r'cannot be an `ssl.SSLContext` under durable execution'):
+            egress_fingerprint(
+                EgressProxy('https://proxy.internal:8443', verify=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+            )
         assert egress_fingerprint(EgressProxy('https://proxy.internal:8443', verify='a.pem')) != egress_fingerprint(
             EgressProxy('https://proxy.internal:8443', verify='b.pem')
         )
@@ -737,7 +737,8 @@ class TestEgressProxy:
 
 
 @pytest.mark.skipif(importlib.util.find_spec('socksio') is None, reason='socksio is not installed')
-async def test_a_socks5h_proxy_receives_the_hostname_unresolved() -> None:
+@pytest.mark.parametrize('scheme', ['socks5', 'socks5h'])
+async def test_a_socks5_proxy_receives_the_hostname_unresolved(scheme: str) -> None:
     hostnames: list[str] = []
 
     async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -759,7 +760,7 @@ async def test_a_socks5h_proxy_receives_the_hostname_unresolved() -> None:
     server = await asyncio.start_server(serve, '127.0.0.1', 0)
     port = server.sockets[0].getsockname()[1]
     try:
-        response = await download_under_egress('http://origin.internal/hello', f'socks5h://127.0.0.1:{port}')
+        response = await download_under_egress('http://origin.internal/hello', f'{scheme}://127.0.0.1:{port}')
     finally:
         server.close()
         await server.wait_closed()
@@ -845,8 +846,15 @@ class TestDurableEgress:
             DurableRunContext.restore(serialized, deps=None, agent=worker, engine_spec=self.spec)
 
 
-def test_a_deferred_egress_is_refused() -> None:
+@pytest.mark.parametrize('container', ['plain', 'wrapper', 'group'])
+def test_a_deferred_egress_is_refused(container: str) -> None:
+    """`Egress` configures the whole run, also when a deferred wrapper or group holds it."""
     egress = Egress('http://127.0.0.1:4750')
-    egress.defer_loading = True
+    deferred: AbstractCapability[None] = {
+        'plain': egress,
+        'wrapper': WrapperCapability(egress),
+        'group': CombinedCapability([egress], id='group'),
+    }[container]
+    deferred.defer_loading = True
     with pytest.raises(UserError, match="can't be deferred"):
-        Agent(TestModel(), capabilities=[egress])
+        Agent(TestModel(), deps_type=type(None), capabilities=[deferred])

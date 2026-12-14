@@ -6333,7 +6333,7 @@ def _check_deferrable(cap: AbstractCapability[Any]) -> None:
             f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
             "can't be deferred. Remove `defer_loading=True`."
         )
-    if isinstance(cap, Egress):
+    if any(isinstance(_innermost_capability(leaf), Egress) for leaf in collect_leaves(cap)):
         raise exceptions.UserError(
             "`Egress` configures the run's network, which applies for the whole run, so it can't be deferred. "
             'Remove `defer_loading=True`.'

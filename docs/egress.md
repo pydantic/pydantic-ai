@@ -114,7 +114,8 @@ rebuilt with the run's: the URL (path included), the password, every header name
 A unit whose agent has no `Egress`, or a different proxy, raises [`UserError`][pydantic_ai.exceptions.UserError] rather
 than fetching directly, through another proxy, or with the worker's credentials. The digest is a slow, salted hash, so
 it does not reveal a strong secret, but a guessable one could be tried offline. A CA bundle is compared by path, not by
-contents, and an `ssl.SSLContext` by its verify mode, hostname check, minimum version and trust store size.
+contents. An `ssl.SSLContext` cannot be compared across processes, so durable execution refuses a proxy that uses one:
+pass `True`, `False` or a CA bundle path.
 
 ## Agent specs
 
