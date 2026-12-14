@@ -39,6 +39,7 @@ from .._judge import (
     reported_confidence,
     tool_call_prompt,
 )
+from .._models import is_request_response_model
 from ..cheap_model import cheap_model
 from ..permissions._capability import marks_reviewer_approvals, person_only_request, reviewed_approval_metadata
 
@@ -127,7 +128,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     `None` uses a small model of the run's provider, picked by `cheap_model`
     when each review runs; the run's own model when its provider has no small model in that table.
     The review keeps the run's data-handling settings, such as `openai_store=False`, as compaction does.
-    Under durable execution the run's model doesn't reach the review, so a model is required there.
+    Under durable execution or on a realtime model, `cheap_model` can't pick one, so a model is required there.
     """
 
     _: KW_ONLY
@@ -250,9 +251,13 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         return tool_def is not None and await matches_tool_selector(self.tools, ctx, tool_def)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Reject a model-less reviewer inside a durable workflow or flow, before any budget is spent."""
+        """Reject a model-less reviewer where the run's model can't pick one, before any budget is spent."""
         if self.model is None and ctx.durability.active:
             raise UserError('Under durable execution, `ApprovalReviewer` needs an explicit `model`.')
+        if self.model is None and not is_request_response_model(ctx.model):
+            raise UserError(
+                'On a realtime or other non-request-response model, `ApprovalReviewer` needs an explicit `model`.'
+            )
 
     async def _review_call(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ApprovalReview:
         """Ask the reviewer one typed question and map its answer to a decision.

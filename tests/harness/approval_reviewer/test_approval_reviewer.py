@@ -45,6 +45,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.realtime.openai import OpenAIRealtimeModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -930,6 +931,14 @@ class TestCheapModelDefault:
         with pytest.raises(UserError, match='explicit `model`'):
             await agent.run('go')
         assert requests == []
+
+    async def test_no_model_in_a_realtime_session_asks_for_an_explicit_model(self) -> None:
+        agent = Agent(capabilities=[ApprovalReviewer[None](question='Could this cause harm?')], deps_type=type(None))
+        realtime = OpenAIRealtimeModel('gpt-realtime-2.1', provider=OpenAIProvider(api_key='key'))
+
+        with pytest.raises(UserError, match='explicit `model`'):
+            async with agent.realtime(realtime).session():
+                pass  # pragma: no cover
 
     def test_from_spec_model_is_optional(self) -> None:
         reviewer = ApprovalReviewer[None].from_spec(question='Could this cause harm?')
