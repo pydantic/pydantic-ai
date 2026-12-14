@@ -152,7 +152,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         self._unsubscribe: list[Callable[[], None]] = []
         self._emails: dict[Path, str | None] = {}
         """With `git-email`, each live session workspace's email, `None` until Git answers: repositories can differ."""
-        self._identifying: set[Future[None]] = set()
+        self._identifying: set[asyncio.Task[None]] = set()
         self._httpx_instrumentors: list[HTTPXClientInstrumentor | HTTPX2ClientInstrumentor] = []
         token, send_to_logfire = _destination(settings, host)
         self._sending = send_to_logfire is not False
@@ -270,8 +270,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             )
         )
         if self.host.live is not None:
-            listener = partial(self._live_changed, self.host.live, asyncio.get_running_loop())
-            self._unsubscribe.append(self.host.live.subscribe(listener))
+            self._unsubscribe.append(self.host.live.subscribe(partial(self._live_changed, self.host.live)))
         if self.settings.ui_events:
             model: JsonValue = None
             with suppress(KeyError):
@@ -327,7 +326,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             live = [session for session in self.host.live.listing() if session.workspace == workspace]
             self._session_tracing.identify(_held(live), email)
 
-    def _live_changed(self, sessions: LiveSessions, loop: asyncio.AbstractEventLoop) -> None:
+    def _live_changed(self, sessions: LiveSessions) -> None:
         """End the roots of sessions that closed, and with `git-email` look up each new workspace's email."""
         live = sessions.listing()
         # The last session left: `on_session_end` ends its root with the reason.
@@ -338,7 +337,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             return
         for workspace in {session.workspace for session in live} - self._emails.keys():
             self._emails[workspace] = None
-            identifying = asyncio.run_coroutine_threadsafe(self._identify(workspace), loop)
+            identifying = asyncio.get_running_loop().create_task(self._identify(workspace))
             self._identifying.add(identifying)
             identifying.add_done_callback(self._identifying.discard)
 
