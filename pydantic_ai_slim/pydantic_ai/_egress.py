@@ -8,7 +8,6 @@ import re
 import ssl
 import sys
 from dataclasses import replace
-from functools import lru_cache
 from urllib.parse import urlsplit
 
 import httpx2
@@ -104,7 +103,7 @@ async def create_proxied_client(timeout: httpx2.Timeout, proxy: EgressProxy) -> 
     Proxy mode fails closed: the environment's proxy variables, `NO_PROXY` and `.netrc` are not consulted, and a
     proxy that refuses or cannot be reached is an error rather than a direct connection.
     """
-    if sys.platform == 'emscripten':
+    if sys.platform == 'emscripten':  # pragma: no cover
         raise UserError('Explicit egress proxies are not supported on Emscripten.')
     httpx_proxy = to_httpx2_proxy(await prepare_egress_proxy_for_async(proxy))
     # An explicit transport already ignores the proxy variables; its `trust_env` stays on for the destination's
@@ -153,6 +152,8 @@ def egress_fingerprint(proxy: EgressProxy) -> str:
     The identifier carries no secret as such: the password and header values go through a slow, salted hash, so
     a strong secret cannot be recovered from it, though a guessable one could be tried offline.
     """
+    if (cached := proxy.__dict__.get('_fingerprint')) is not None:
+        return cached
     parsed = urlsplit(proxy.url)
     headers = sorted((name.lower(), value) for name, value in (proxy.headers or {}).items())
     verify: object
@@ -178,10 +179,10 @@ def egress_fingerprint(proxy: EgressProxy) -> str:
             verify,
         )
     )
-    return _slow_digest(public, repr((parsed.password, headers)))
-
-
-@lru_cache(maxsize=64)
-def _slow_digest(public: str, secret: str) -> str:
-    """Hash `secret`, salted with `public`; cached because the fingerprint is computed for every durable unit."""
-    return hashlib.scrypt(secret.encode(), salt=public.encode(), n=2**14, r=8, p=1, dklen=32).hex()
+    digest = hashlib.scrypt(
+        repr((parsed.password, headers)).encode(), salt=public.encode(), n=2**14, r=8, p=1, dklen=32
+    ).hex()
+    # Kept on the proxy, which is a run's configuration, because a run asks for it before every durable unit and a
+    # cache keyed on the secret would hold the plaintext for the life of the process.
+    proxy.__dict__['_fingerprint'] = digest
+    return digest

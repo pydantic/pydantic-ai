@@ -91,8 +91,6 @@ class ProxyServer:
     async def stop(self) -> None:
         assert self.server is not None
         self.server.close()
-        for task in list(self.connections):
-            task.cancel()
         await asyncio.gather(*self.connections, return_exceptions=True)
         self.connections.clear()
         await self.server.wait_closed()
@@ -138,13 +136,6 @@ class ProxyServer:
                 await writer.drain()
         finally:
             upstream_writer.close()
-
-
-async def _pipe(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:
-    with suppress(OSError):
-        while chunk := await source.read(65_536):
-            sink.write(chunk)
-            await sink.drain()
 
 
 async def _read_head(reader: asyncio.StreamReader) -> bytes:
