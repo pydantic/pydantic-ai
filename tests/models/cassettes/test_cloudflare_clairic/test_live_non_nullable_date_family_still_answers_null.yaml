@@ -1,0 +1,102 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://api.cloudflare.com/client/v4/accounts/ACCOUNT/ai/run/@cf/cloudflare/clairic
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "400"
+      content-type:
+      - application/json
+      host:
+      - api.cloudflare.com
+    body:
+      type: json
+      content:
+        model: clairic
+        state: "Customer: Northwind Labs. No dates or durations are mentioned."
+        fields:
+          customer:
+            type: text
+            nullable: false
+            instructions: "Field: customer"
+          day:
+            type: date
+            nullable: false
+            instructions: "Field: day"
+          span:
+            type: duration
+            unit: seconds
+            nullable: false
+            instructions: "Field: span"
+        options:
+          return_state_text: true
+          include_quantiles: false
+  response:
+    status: 200
+    headers:
+      api-version:
+      - 2026-10-01.epoch
+      cache-control:
+      - no-store
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        result:
+          model: clairic-27b
+          answers:
+            customer:
+              type: text
+              value: Northwind Labs
+              valid: true
+              complete: true
+              decoder: parallel-ar-json-scalar-v1
+              tokens: 6
+              raw: "\"Northwind Labs\""
+              span:
+              - 10
+              - 24
+              grounding_method: literal_source
+              span_method: unique_literal_match
+              p_null: 0
+              p_null_method: schema_disallows_null
+              confidence: 0.5902302661443196
+              log_probability: -0.527242536621884
+              confidence_method: ar_sequence_probability
+            day:
+              type: date
+              p_null: 0.986977756023407
+              guess: 2016-03-06
+              confidence: 0.0003929787914489079
+              value: null
+            span:
+              type: duration
+              p_null: 0.9984318614006042
+              unit: seconds
+              guess: 100
+              confidence: 0.025523409061477747
+              value: null
+          truncated: false
+          usage:
+            state_tokens: 13
+            image_tokens: 0
+            schema_tokens: 334
+            input_tokens: 360
+            output_tokens: 6
+            passes: 6
+          state_text: "Customer: Northwind Labs. No dates or durations are mentioned."
+        success: true
+        errors: []
+        messages: []
+  recorded_at: 2026-12-14T18:20:36.229817+00:00

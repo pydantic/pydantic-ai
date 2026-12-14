@@ -12,11 +12,12 @@ import httpx2
 import pytest
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
-from pydantic_ai import Agent, BinaryContent, ImageUrl, NativeOutput, PromptedOutput, ToolOutput
+from pydantic_ai import Agent, BinaryContent, ImageUrl, NativeOutput, PromptedOutput, ToolOutput, capture_run_messages
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelHTTPError,
     ModelRequestRejectedError,
+    OutputRetriesExceeded,
     UnexpectedModelBehavior,
     UserError,
 )
@@ -1355,6 +1356,30 @@ async def test_live_scalar_controls(request_capture: RequestCapture):
     # The model's list answers are returned as they are: it missed the second amount and repeated a date.
     assert output.amounts == [120.5]
     assert output.days == [date(2026, 11, 2), date(2026, 11, 9), date(2026, 11, 10), date(2026, 11, 9)]
+
+
+@pytest.mark.vcr()
+async def test_live_non_nullable_date_family_still_answers_null(request_capture: RequestCapture):
+    class Absent(BaseModel):
+        customer: str
+        day: date
+        span: timedelta
+
+    model = live_model(http_client=request_capture.http_client(timeout=120))
+    with capture_run_messages() as messages, pytest.raises(OutputRetriesExceeded):
+        await Agent(model, output_type=Absent, retries={'output': 0}).run(
+            'Customer: Northwind Labs. No dates or durations are mentioned.'
+        )
+    fields = _sent_fields(request_capture.body('/ai/run/@cf/cloudflare/clairic'))
+    assert [fields[name]['nullable'] for name in ('customer', 'day', 'span')] == [False, False, False]
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.provider_details is not None
+    answers = TypeAdapter(dict[str, dict[str, JsonValue]]).validate_python(response.provider_details['answers'])
+    # Cloudflare enforces `nullable: false` for text, but a date or duration absent from the input still comes back null.
+    assert answers['customer']['p_null_method'] == 'schema_disallows_null'
+    assert answers['day']['value'] is None
+    assert answers['span']['value'] is None
 
 
 @pytest.mark.vcr()

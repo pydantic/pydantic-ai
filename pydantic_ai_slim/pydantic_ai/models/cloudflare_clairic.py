@@ -257,18 +257,27 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
 
     @property
     def client(self) -> httpx2.AsyncClient:
+        """The underlying HTTP client."""
         return self._provider.client
 
     @property
     def base_url(self) -> str:
+        """The account-scoped Cloudflare API base URL."""
         return self._provider.base_url
 
     @property
     def model_name(self) -> CloudflareClairicModelName:
+        """The Workers AI model ID."""
         return self._model_name
 
     @property
     def system(self) -> str:
+        """The system / model provider: `'cloudflare-clairic'`, whatever the provider is called.
+
+        It makes the model ID `cloudflare-clairic:<model name>`, which resolves back to this class, and keeps a
+        [`CloudflareChatModel`][pydantic_ai.models.cloudflare.CloudflareChatModel] continuing the conversation from
+        taking a Clairic response for one of its own.
+        """
         return 'cloudflare-clairic'
 
     def _provider_model_profile(self) -> ModelProfile:
@@ -668,7 +677,9 @@ def _clairic_fields(
         if 'anyOf' not in prop:
             # Only a nullable union can answer `null`: Cloudflare's `nullable` field flag defaults to true, and
             # `false` means the answer cannot be null (https://developers.cloudflare.com/workers-ai/models/clairic/schema-input.json).
-            # Accepted live on every field type on 2026-12-14.
+            # Accepted with HTTP 200 on every field type on 2026-12-14, but enforced only for text, number, boolean
+            # and enum (`p_null_method: schema_disallows_null`): a date, time, datetime or duration whose value is
+            # absent from the input still answers `null`.
             spec['nullable'] = False
         instructions = [instruction_text, output.description, f'Field: {name}', *_field_descriptions(schema, prop)]
         spec['instructions'] = '\n\n'.join(instruction for instruction in instructions if instruction)
