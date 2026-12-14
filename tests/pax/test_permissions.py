@@ -6,7 +6,7 @@ import json
 import re
 import warnings
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, get_args
@@ -466,6 +466,13 @@ def test_auto_holds_the_chromium_installer() -> None:
         pytest.param(
             "await shell(command='ls doomed')  # again", 'no', ['ls doomed'], 0, id='denied-in-an-earlier-cell'
         ),
+        pytest.param(
+            "try:\n    await shell(command='ls doomed')\nexcept Exception:\n    await shell(command='ls doomed')",
+            'yes',
+            ['ls doomed', 'ls doomed'],
+            1,
+            id='denied-in-the-running-cell',
+        ),
     ],
 )
 async def test_code_mode_holds_a_shell_call_from_run_code(
@@ -766,48 +773,22 @@ async def test_plan_mode_turned_on_during_the_review_sends_the_command_to_the_us
     assert not await permissions.review(ctx, call)
 
 
-async def test_a_cells_command_is_reviewed_by_its_own_cell_even_when_ids_collide(tmp_path: Path) -> None:
-    """A cell whose id is another cell's call id isn't taken for that call: the call's cell is its longest id prefix."""
-    (tmp_path / 'doomed').mkdir()
-    asked: list[PermissionRequest] = []
-    other = ToolCallPart('run_code', {'code': 'pass'}, tool_call_id='cell__1')
-    cell = ToolCallPart('run_code', {'code': "await shell(command='ls doomed')"}, tool_call_id='cell')
-    calls = iter([[other, cell]])
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if info.output_tools:
-            # Clear only the cell that holds the command, not the nested call on its own nor the other cell.
-            prompt = reviewer_prompt(messages)
-            answer = 'no' if 'run_code' in prompt and 'ls doomed' in prompt else 'yes'
-            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': answer})])
-        return ModelResponse(parts=next(calls, [TextPart('done')]))
-
-    permissions = session_permissions(lambda: 'auto', conversation_id=lambda: 'c')
-    granted = (Shell[object](tools=['shell'], denied_commands=[]), *permissions)
-    sandbox = speculative_capabilities(SpeculationCounters(), granted)
-    capabilities = [LocalWorkspace(tmp_path), *granted, approval_handler(recording_approver(asked)), *sandbox]
-    await Agent(streamed(respond, keep_ids=True), capabilities=capabilities).run('go', conversation_id='c')
-    assert asked == []
-
-
 @dataclass
 class _Started(AbstractCapability[object]):
-    """Sets `started`, and keeps the run context, when a `shell` call reaches its checks."""
+    """Sets `started` when a `shell` call reaches its checks."""
 
     started: anyio.Event
-    ctx: RunContext[object] | None = None
 
     async def before_tool_execute(
         self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
     ) -> dict[str, Any]:
         if call.tool_name == 'shell':
-            self.ctx = ctx
             self.started.set()
         return args
 
 
-async def test_a_command_a_cell_runs_while_it_streams_is_reviewed_with_the_whole_cell(tmp_path: Path) -> None:
-    """Eager code mode runs a closed statement before the response is recorded; its command waits for the cell."""
+async def test_a_command_a_cell_runs_while_it_streams_is_reviewed_with_the_cell_so_far(tmp_path: Path) -> None:
+    """Eager code mode runs a closed statement while the model writes the rest; the review sees the cell so far."""
     (tmp_path / 'doomed').mkdir()
     asked: list[PermissionRequest] = []
     reviewed: list[str] = []
@@ -817,7 +798,7 @@ async def test_a_command_a_cell_runs_while_it_streams_is_reviewed_with_the_whole
 
     def review(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         reviewed.append(prompt := reviewer_prompt(messages))
-        answer = 'no' if "print('rest')" in prompt else 'yes'
+        answer = 'no' if 'ls doomed' in prompt and "print('rest')" not in prompt else 'yes'
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': answer})])
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
@@ -837,60 +818,6 @@ async def test_a_command_a_cell_runs_while_it_streams_is_reviewed_with_the_whole
     capabilities = [_Started(started), LocalWorkspace(tmp_path), *granted, handler, *sandbox]
     await Agent(FunctionModel(review, stream_function=stream), capabilities=capabilities).run('go', conversation_id='c')
     assert asked == []
-    assert len(reviewed) == 1
-
-
-async def shell_context(tmp_path: Path, answers: list[str]) -> tuple[RunContext[object], list[str]]:
-    """A real run's context at a `shell` call, on a model that answers reviews with `answers` in turn."""
-    reviewed: list[str] = []
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if info.output_tools:
-            reviewed.append(reviewer_prompt(messages))
-            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': answers.pop(0)})])
-        done = isinstance(messages[-1].parts[-1], ToolReturnPart)
-        return ModelResponse(parts=[TextPart('done') if done else ToolCallPart('shell', {'command': 'ls'})])
-
-    captured = _Started(anyio.Event())
-    capabilities = [captured, LocalWorkspace(tmp_path), Shell[object](tools=['shell'], denied_commands=[])]
-    await Agent(FunctionModel(respond), capabilities=capabilities).run('go')
-    assert captured.ctx is not None
-    return captured.ctx, reviewed
-
-
-async def test_a_cells_command_waits_for_the_steps_response_and_then_reviews_the_cell(tmp_path: Path) -> None:
-    """Before the response holding its cell is recorded, a cell's command waits; then the whole cell is reviewed."""
-    ctx, reviewed = await shell_context(tmp_path, ['no'])
-    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('go')])]
-    ctx = replace(ctx, messages=messages, conversation_id='c')
-    cell = ToolCallPart('run_code', {'code': "await shell(command='ls doomed')"}, tool_call_id='cell')
-    [permissions, _, _] = session_permissions(lambda: 'auto', conversation_id=lambda: 'c')
-    assert permissions.review is not None
-    review = permissions.review
-    verdicts: list[bool] = []
-
-    async def run_review() -> None:
-        verdicts.append(await review(ctx, ToolCallPart('shell', {'command': 'ls doomed'}, 'cell__1')))
-
-    async with anyio.create_task_group() as tasks:
-        tasks.start_soon(run_review)
-        for _ in range(100):
-            await anyio.lowlevel.checkpoint()
-        assert verdicts == [] and reviewed == []
-        messages.append(ModelResponse(parts=[cell]))
-    assert verdicts == [True]
-    assert len(reviewed) == 1 and 'run_code' in reviewed[0]
-
-
-async def test_a_command_that_went_to_the_user_asks_again_without_another_review(tmp_path: Path) -> None:
-    """A retry, from a running cell or after compaction dropped the denial, isn't reviewed again but asks."""
-    ctx, reviewed = await shell_context(tmp_path, ['yes', 'no'])
-    call = ToolCallPart('shell', {'command': 'ls doomed'}, 'call')
-    ctx = replace(ctx, messages=[ModelRequest(parts=[UserPromptPart('go')]), ModelResponse(parts=[call])])
-    [permissions, _, _] = session_permissions(lambda: 'auto')
-    assert permissions.review is not None
-    assert not await permissions.review(ctx, call)
-    assert not await permissions.review(replace(ctx, run_step=ctx.run_step + 1), call)
     assert len(reviewed) == 1
 
 
@@ -1476,7 +1403,9 @@ async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
     returns: list[str] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del info
+        if info.output_tools:
+            # The `auto` reviewer: nothing the user didn't ask for.
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
         returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
         if returned:
             returns.append(str(returned[0].content))

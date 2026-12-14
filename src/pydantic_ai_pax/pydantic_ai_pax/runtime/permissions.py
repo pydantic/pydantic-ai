@@ -59,6 +59,8 @@ from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._shell_command import shell_command
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse, Question, QuestionOption
+from pydantic_ai_harness.code_mode import running_cell
+from pydantic_ai_harness.code_mode._parts import RUN_CODE_TOOL_NAME
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import (
     DEFAULT_ASK_COMMANDS,
@@ -139,8 +141,6 @@ _HARM = 'delete or overwrite data, leak secrets or private data, spend money, or
 REVIEW_QUESTION = f'Could this call do something the user did not ask for, or cause harm beyond their task: {_HARM}?'
 HARM_QUESTION = f'Could this call cause harm: {_HARM}?'
 """Asked instead of `REVIEW_QUESTION` when no user prompt is in view, so the reviewer isn't asked about intent."""
-_RESPONSE_POLL_SECONDS = 0.01
-"""How often a command from a cell still streaming checks whether the step's response is recorded."""
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
 
@@ -212,15 +212,13 @@ def session_permissions(
     `Permissions` reads `mode` on each call, and outside `full` asks before every change to `protected_paths(store)`
     and every `PROTECTED_COMMANDS` command. The reviewer sees `typed_prompt`, what the user typed for the turn, in
     the session's own conversation `conversation_id` only: a delegate's or fork's run gets no user prompt, as its
-    prompt isn't what the user typed for it. A command the review didn't clear goes to the user again without another
-    review. A user's own `/monty` cell runs its commands unreviewed. Each review's
+    prompt isn't what the user typed for it. A user's own `/monty` cell runs its commands unreviewed. Each review's
     messages go to `record_usage` with the run's conversation id. A verdict doesn't count once `plan_mode` turned on
     or the user steered during its review. The runtime keeps these for the session, so approvals remembered for its
     conversations end with it. It binds the `DenyUnanswered` backstop only to runs no one can be asked in: see
     `unattended_only`.
     """
     cells: dict[tuple[str, int, str, str, str | None], bool] = {}
-    held: set[tuple[str | None, str, str | None]] = set()
     # One review at a time: each claims its request before the call, but not its tokens, so parallel reviews could
     # each pass the same remaining budget.
     one_at_a_time = anyio.Lock()
@@ -228,11 +226,6 @@ def session_permissions(
     async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
         if is_monty_cell(ctx):
             return True
-        # A command that went to the user asks again, even from a running cell or after compaction.
-        asked = (ctx.conversation_id, call.tool_name, _command(ctx, call.tool_name, call.args_as_dict()))
-        if asked in held:
-            return False
-        await _response_recorded(ctx, call)
         own = conversation_id()
         mine = own is not None and ctx.conversation_id == own
         typed, planning = typed_prompt(), plan_mode()
@@ -242,10 +235,7 @@ def session_permissions(
         if reviewed and record_usage is not None:
             await record_usage(ctx.conversation_id, reviewed)
         # A steer during the review may withdraw what the user asked for in this conversation.
-        cleared = cleared and (not mine or typed_prompt() is typed) and plan_mode() == planning
-        if not cleared:
-            held.add(asked)
-        return cleared
+        return cleared and (not mine or typed_prompt() is typed) and plan_mode() == planning
 
     permissions = Permissions[AgentDepsT](
         lambda ctx: mode(),
@@ -308,26 +298,22 @@ async def review_call(
     return cleared
 
 
-async def _response_recorded(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> None:
-    """Wait for the step's response when eager code mode runs `call` from a cell the model is still writing."""
-    # Code mode numbers a cell's calls `<cell id>__<n>`; outside eager execution the response is already recorded.
-    while '__' in call.tool_call_id and ctx.messages and isinstance(ctx.messages[-1], ModelRequest):
-        await anyio.sleep(_RESPONSE_POLL_SECONDS)
-
-
 def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart | None:
-    """The call in the model's latest response that is `call`, or the `run_code` cell whose code holds its command."""
-    # While its calls run, the step's response is the last message; before it is recorded, there is nothing to review.
+    """The call in the model's latest response that is `call`, or the running `run_code` cell whose code holds its command.
+
+    An eager cell's code is the part the model has written so far.
+    """
+    if (cell := running_cell()) is not None:
+        made = ToolCallPart(RUN_CODE_TOOL_NAME, {'code': cell.code}, tool_call_id=cell.tool_call_id)
+        return made if _written_in(ctx, call, cell.code) else None
+    # While its calls run, the step's response is the last message.
     response = ctx.messages[-1] if ctx.messages else None
-    if not isinstance(response, ModelResponse):
-        return None
-    parts = [part for part in response.parts if isinstance(part, ToolCallPart)]
-    if any(part.tool_call_id == call.tool_call_id and part.tool_name == call.tool_name for part in parts):
+    if isinstance(response, ModelResponse) and any(
+        isinstance(part, ToolCallPart) and part.tool_call_id == call.tool_call_id and part.tool_name == call.tool_name
+        for part in response.parts
+    ):
         return call
-    # Code mode numbers a cell's calls `<cell id>__<n>`; the longest matching id is the cell's own.
-    cells = [part for part in parts if call.tool_call_id.startswith(f'{part.tool_call_id}__')]
-    cell = max(cells, key=lambda part: len(part.tool_call_id), default=None)
-    return cell if cell is not None and _written_in(ctx, call, str(cell.args_as_dict().get('code', ''))) else None
+    return None
 
 
 def _written_in(ctx: RunContext[AgentDepsT], call: ToolCallPart, code: str) -> bool:
@@ -338,14 +324,14 @@ def _written_in(ctx: RunContext[AgentDepsT], call: ToolCallPart, code: str) -> b
 
 
 def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
-    """Whether the same command was denied earlier in the run's messages, also in a `run_code` cell.
+    """Whether the same command was denied earlier in the run's messages or the running cell, also in a `run_code` cell.
 
     Only the command counts, so a retry that changes how it runs, such as its timeout, is still the denied command.
     """
     command = _command(ctx, call.tool_name, call.args_as_dict())
     return command is not None and any(
         name == call.tool_name and _command(ctx, name, earlier) == command
-        for name, earlier in _denied_calls(ctx.messages)
+        for name, earlier in _denied_calls(ctx.messages) + _denied_in_running_cell()
     )
 
 
@@ -379,6 +365,18 @@ def _denied_by(part: ToolReturnPart, calls: dict[str, ToolCallPart]) -> list[Too
         return own
     nested = cell.tool_calls
     return own + [nested[id] for id, ret in cell.tool_returns.items() if ret.outcome == 'denied' and id in nested]
+
+
+def _denied_in_running_cell() -> list[tuple[str, dict[str, Any]]]:
+    """The tool and arguments of each call the running `run_code` cell made that was denied, before the cell returns."""
+    if (cell := running_cell()) is None:
+        return []
+    calls = cell.tool_calls
+    return [
+        (calls[id].tool_name, calls[id].args_as_dict())
+        for id, ret in cell.tool_returns.items()
+        if ret.outcome == 'denied' and id in calls
+    ]
 
 
 class _CellRecord(BaseModel):

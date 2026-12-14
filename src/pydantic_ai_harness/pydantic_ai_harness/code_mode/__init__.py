@@ -22,6 +22,8 @@ from pydantic_ai_harness.code_mode._toolset import (
     CodeModeResourceLimits,
     CodeModeReturnSchemaWarning,
     CodeModeToolset,
+    RunningCell,
+    running_cell,
 )
 
 __all__ = [
@@ -39,6 +41,7 @@ __all__ = [
     'DiscoveryAnnouncementPart',
     'RunCodeArgs',
     'RunCodeCallPart',
+    'RunningCell',
     'SpeculationStats',
     'SpeculativeCallClaimedEvent',
     'SpeculativeCallEvictedEvent',
@@ -46,4 +49,5 @@ __all__ = [
     'SpeculativeCallMissedEvent',
     'SpeculativeCallSettledEvent',
     'SpeculativeCodeUpdateEvent',
+    'running_cell',
 ]

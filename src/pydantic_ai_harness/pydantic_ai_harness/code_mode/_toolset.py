@@ -8,6 +8,7 @@ import re
 import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Coroutine, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import islice
@@ -872,6 +873,8 @@ class RunCodeExecution:
     """
 
     parent_tool_call_id: str
+    code: str = ''
+    """The code fed so far: the whole snippet, or under eager execution the statements run while the model writes it."""
     capture: PrintCapture = field(default_factory=PrintCapture)
     call_count: int = 0
     budget_exhausted: bool = False
@@ -965,6 +968,36 @@ class RunCodeExecution:
                 'tool_returns': self.nested_returns,
             },
         )
+
+
+_RUNNING_CELL: ContextVar[RunCodeExecution | None] = ContextVar('code_mode_running_cell', default=None)
+
+
+@dataclass(frozen=True)
+class RunningCell:
+    """The `run_code` call a nested tool call runs inside, as `running_cell` returns it."""
+
+    tool_call_id: str
+    """The `run_code` call's id."""
+    code: str
+    """The code run so far: the whole snippet, or under eager execution the statements fed while the model writes it."""
+    tool_calls: Mapping[str, ToolCallPart]
+    """The nested calls the cell made so far, by id, as its `run_code` return's metadata records them."""
+    tool_returns: Mapping[str, ToolReturnPart]
+    """What those calls returned so far, by id."""
+
+
+def running_cell() -> RunningCell | None:
+    """The `run_code` cell the current tool call runs inside, for its hooks such as `before_tool_execute`.
+
+    `None` outside a cell, including for the `run_code` call itself.
+    """
+    execution = _RUNNING_CELL.get()
+    if execution is None:
+        return None
+    return RunningCell(
+        execution.parent_tool_call_id, execution.code, dict(execution.nested_calls), dict(execution.nested_returns)
+    )
 
 
 def _started_calls_note(execution: RunCodeExecution) -> str:
@@ -1742,6 +1775,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """
         if execution.output_accepted:
             return None
+        execution.code = f'{execution.code}\n{code}' if execution.code else code
         result: Any = None
         try:
             result = await self._run_feed(code, ctx, tool, execution)
@@ -2020,8 +2054,12 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             await speculation.report_miss(ctx, execution, sandbox_name, call_part)
         elif speculation is not None:
             guard = speculation.unsafe_call()
-        with guard:
-            return execution.finish(call_part, await run_nested_call(tool_manager, call_part))
+        token = _RUNNING_CELL.set(execution)
+        try:
+            with guard:
+                return execution.finish(call_part, await run_nested_call(tool_manager, call_part))
+        finally:
+            _RUNNING_CELL.reset(token)
 
     @staticmethod
     async def _submit_output(ctx: RunContext[AgentDepsT], execution: RunCodeExecution, call_part: ToolCallPart) -> None:

@@ -37,7 +37,7 @@ from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._monty_exec import MontyExecutor
-from pydantic_ai_harness.code_mode import CodeMode, CodeModeToolset
+from pydantic_ai_harness.code_mode import CodeMode, CodeModeToolset, RunningCell, running_cell
 from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -207,6 +207,62 @@ class TestEagerCodeMode:
         await agent.run('go')
 
         assert seen == ['search', 'run_code']
+
+    async def test_a_nested_call_sees_its_running_cell_as_written_so_far(self):
+        seen: list[RunningCell | None] = []
+        search_started = asyncio.Event()
+
+        class RecordCells(AbstractCapability[None]):
+            async def before_tool_execute(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+            ) -> ValidatedToolArgs:
+                seen.append(running_cell())
+                return args
+
+        async def search(query: str) -> str:
+            search_started.set()
+            return query
+
+        code = 'a = await search(query="alpha")\nb = await search(query="beta")\nx = 1\ny = 2\nb'
+
+        async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if prior_run_code_calls(messages):
+                yield 'done'
+                return
+            chunks = stream_json_args(code, chunk_size=4)
+            yield {1: DeltaToolCall(name='run_code', tool_call_id='cell')}
+            for chunk in chunks[:-1]:
+                yield {1: DeltaToolCall(json_args=chunk)}
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await search_started.wait()
+            yield {1: DeltaToolCall(json_args=chunks[-1])}
+
+        agent: Agent[None, str] = Agent(
+            FunctionModel(stream_function=stream_code),
+            deps_type=type(None),
+            capabilities=[CodeMode(eager=True), RecordCells()],
+        )
+        agent.tool_plain(search)
+
+        await agent.run('go')
+
+        # The `run_code` call itself runs in no cell.
+        assert None in seen
+        first, second = [cell for cell in seen if cell is not None]
+        assert (first.tool_call_id, first.code, dict(first.tool_returns)) == (
+            'cell',
+            'a = await search(query="alpha")',
+            {},
+        )
+        assert second.code.startswith('a = await search(query="alpha")\nb = await search(query="beta")')
+        assert [part.args_as_dict() for part in second.tool_calls.values()] == [{'query': 'alpha'}, {'query': 'beta'}]
+        assert [part.content for part in second.tool_returns.values()] == ['alpha']
+        assert running_cell() is None
 
     async def test_failure_preserves_state_and_reports_prior_output(self):
         bad = 'saved = 7\nprint("diagnostic")\nboom = 1 // 0\n"unused"'

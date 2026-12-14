@@ -716,6 +716,8 @@ agent = Agent('{{ anthropic:medium }}', capabilities=[CodeMode(), RecordSnippets
 
 `run_code` calls recorded before `CodeMode` declared this kind load as plain [`ToolCallPart`][pydantic_ai.messages.ToolCallPart]s; `ToolCallPart.narrow_type(part, tool_kind='code_mode.run_code')` promotes one.
 
+A hook on a tool the code calls can read the cell it runs inside with `running_cell()` (from `pydantic_ai_harness.code_mode`): the `run_code` call's `tool_call_id`, the `code` run so far (with `eager=True`, only the statements the model has written yet), and the cell's `tool_calls` and `tool_returns` so far. It returns `None` outside a cell.
+
 ## In practice
 
 Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, an agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
