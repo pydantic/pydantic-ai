@@ -1781,7 +1781,7 @@ async def test_a_queue_edit_kept_as_the_draft_folds_in_the_set_aside_composer(en
 
 @pytest.mark.parametrize(
     ('end', 'expected'),
-    [('interrupt', 'earlier'), ('rewind', 'rewound'), ('append', 'earlier\n\nappended'), ('handoff', 'earlier')],
+    [('interrupt', 'earlier'), ('rewind', 'rewound'), ('append', 'earlier\n\nappended')],
 )
 async def test_ending_a_queue_edit_restores_the_set_aside_composer(end: str, expected: str) -> None:
     async with editor() as (live, _, _):
@@ -1795,10 +1795,8 @@ async def test_ending_a_queue_edit_restores_the_set_aside_composer(end: str, exp
             live.feed('ctrl-c')
         elif end == 'rewind':
             live.restore_draft('rewound')
-        elif end == 'append':
-            assert live.append_to_draft('appended')
         else:
-            assert live.take_queued() == [entry]
+            assert live.append_to_draft('appended')
         assert live.buffer is earlier and earlier.text == expected
         live.buffer.replace('fresh')
         live.feed('enter')

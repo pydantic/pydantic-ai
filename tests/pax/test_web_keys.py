@@ -44,6 +44,7 @@ from pydantic_ai_pax.ui.menus.accounts_menu import ADD, AccountsSource, account_
 from pydantic_ai_pax.ui.menus.key_menu import KeysSource, keys_menu
 from pydantic_ai_pax.ui.prompt.line_input import read_line
 from tests.pax.dialog_script import Back, Confirm, Finish, Pick, ScriptedDialogs, Type
+from tests.pax.test_accounts import recorder
 from tests.pax.test_auth import CREDENTIALS, fake_browser, never_called_back, never_pasted, serve_codex_models
 from tests.pax.test_github_copilot import device_flow as device_flow
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, Web, make_web as make_web, receive_until
@@ -176,7 +177,7 @@ async def test_the_accounts_menu_signs_in_renames_reorders_and_signs_out(tmp_pat
 
     def menu_for() -> Callable[[str], Action]:
         menu = accounts_settings_menu(
-            store, sign_in=sign_in, plugins=lambda: {'claude': claude}, forget=forgotten.append
+            store, sign_in=sign_in, plugins=lambda: {'claude': claude}, forget=recorder(forgotten)
         )
         return lambda key: menu.actions[key]
 

@@ -6,6 +6,7 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from functools import partial
 from itertools import islice
 
 import anyio
@@ -17,6 +18,7 @@ from termflow.ansi.utils import visible_length
 from termflow.tui.completion import CompleteEvent, Completion, Document
 from termflow.tui.layout import truncate
 
+from pydantic_ai.messages import BinaryContent
 from pydantic_ai_pax.commands import Commands, expand_bare_command, is_command_input
 from pydantic_ai_pax.config.input_bindings import (
     BusyDelivery,
@@ -218,6 +220,9 @@ class LivePrompt:
         self._completion_owner = anyio.Lock()
         self._completion_scope: anyio.CancelScope | None = None
         self._completion_worker = CompletionWorker()
+        self._paste: asyncio.Task[None] | None = None
+        self._pasted_keys: list[tuple[str, str]] | None = None
+        """Keys typed while a paste reads its images, fed in order once they are attached."""
         self._completion_error = ''
         self._opened = False
         self._panel_shown = False
@@ -354,13 +359,28 @@ class LivePrompt:
         self._edit(None)
         self.restore_action_draft()
 
-    def take_queued(self) -> list[QueuedPrompt]:
-        """Remove pending entries without changing their IDs, as another session reads this editor next."""
-        self._end_edit()
-        queued = self.queued_prompts()
-        for entry in queued:
-            self._discard(entry)
-        return queued
+    def hand_off(self) -> tuple[list[QueuedPrompt], bool]:
+        """Clear the session state left here, as another session reads this editor next.
+
+        Returns the queued prompts, with their IDs, and whether a wakeup was pending. Drafts, overlays, completions
+        and unread Ctrl+C, Ctrl+D or rewinds are dropped: they were typed for a screen no longer shown.
+        """
+        self._edit(None)
+        queued, woken = self.queued_prompts(), self._wake_pending
+        self._submissions.clear()
+        self._submitted.clear()
+        self._wake_pending, self._editing_after = False, None
+        self.buffer = PromptBuffer(history=self.buffer.history)
+        self._action_draft, self._shelved_draft = None, ''
+        self._recall_queue, self._recall_target, self._search_target = [], None, None
+        self.notice, self._chord_prefix, self._last_escape = '', '', None
+        self.queue_panel.close()
+        self.delivery.close()
+        self.dismiss_completions()
+        self.calibration.end()
+        if queued:
+            self.queue_changed()
+        return queued, woken
 
     def submit(self, value: str | QueuedPrompt | KeyboardInterrupt | EOFError | PromptRewind) -> None:
         """Publish a submission without ending or replacing the editor."""
@@ -452,18 +472,35 @@ class LivePrompt:
         text = text or None
         self.images.retain(self.drafts)
         self.images.notice = ''
+        paths = pasted_paths(text) if text is not None else []
+        if text is not None and not paths:
+            self.buffer.insert(text, paste=True)
+            return
+        self._pasted_keys = []
+        self._paste = asyncio.create_task(
+            self._attach(partial(read_images, paths) if text is not None else clipboard_images)
+        )
+
+    async def _attach(self, read: Callable[[], list[BinaryContent]]) -> None:
+        """Attach the images `read` returns in a worker thread, as a clipboard command or a large image takes a while."""
         try:
-            paths = pasted_paths(text) if text is not None else []
-            if text is not None and not paths:
-                self.buffer.insert(text, paste=True)
-            else:
-                self.buffer.insert(self.images.attach(read_images(paths) if text is not None else clipboard_images()))
-                self.images.notice = ATTACHED.replace('Enter', self.key_label('send'))
+            self.buffer.insert(self.images.attach(await asyncio.to_thread(read)))
+            self.images.notice = ATTACHED.replace('Enter', self.key_label('send'))
         except (OSError, ValueError, NotImplementedError, Image.DecompressionBombError) as exc:
             self.images.paste_failed(exc, clock=self.clock)
+        finally:
+            # Also after an unexpected error, so no key typed meanwhile is lost; closing the editor drops them.
+            keys, self._pasted_keys = self._pasted_keys or [], None
+            self.refresh_completions()
+            for key, data in keys:
+                self.feed(key, data)
+        self.paint()
 
     def feed(self, key: str, data: str = '') -> None:
         """Route editing, completion and interrupts without rendering a widget tree."""
+        if self._pasted_keys is not None:
+            self._pasted_keys.append((key, data))
+            return
         if self.calibration.feed(key, data, draft=self.buffer):
             self.paint()
             return
@@ -1354,6 +1391,9 @@ class LivePrompt:
                         tasks.cancel_scope.cancel()
         finally:
             self._opened = False
+            if self._paste is not None:
+                self._paste.cancel()
+            self._pasted_keys = None
             self.keys.stop()
             self._completion_worker.close()
             self.console.file = original

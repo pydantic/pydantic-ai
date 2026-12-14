@@ -19,10 +19,9 @@ from anyio import to_thread
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.framing import register_tag, wrap
+from pydantic_ai.framing import register_tag, second_model_prompt, wrap
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
