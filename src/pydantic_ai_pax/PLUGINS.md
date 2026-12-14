@@ -1584,7 +1584,8 @@ and image markers out), or the command's own if a plugin rewrote the line. A ski
 takes the line's place in the prompt, as before. One whose `SKILL.md` has less than `'operator'`
 authority leaves the line and follows it as a `SkillCommandPart` with its `WorkspaceSource`, as
 data. A skill outside the repository (the git root above the launch directory), such as a personal
-one, is yours unless a `workspace.untrusted_paths` entry covers it. A run in another workspace, such
+one, is yours unless a `workspace.untrusted_paths` entry covers it; one linking into the repository
+has its target's authority there. A run in another workspace, such
 as a sandbox's, judges the `SKILL.md` in the launch directory with the folder's trust
 (`run_folder_authority`) and lowered paths. A cancelled turn sends nothing later.
 `TurnStart.text` is the command line (`/review app.py`), not the rendered `SKILL.md`, so `on_turn_start`

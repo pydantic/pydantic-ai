@@ -1054,6 +1054,7 @@ Review src/app.py "quoted" carefully.\
             ('personal-lowered-target', 'none'),
             ('personal-lowered-sandbox', 'none'),
             ('personal-linked-into-repository', 'none'),
+            ('personal-linked-into-repository-trusted', 'user'),
             ('linked', 'none'),
         ],
     )
@@ -1075,9 +1076,9 @@ Review src/app.py "quoted" carefully.\
             skill = write_skill(tmp_path / 'dotfiles' / 'skills', 'review', body='Old steps.')
             (home / '.agents').mkdir()
             (home / '.agents' / 'skills').symlink_to(tmp_path / 'dotfiles' / 'skills')
-        elif case == 'personal-linked-into-repository':
+        elif case.startswith('personal-linked-into-repository'):
             # A personal skill linking into the repository is the repository's.
-            skill = write_skill(project / 'vendor', 'review', body='Old steps.')
+            skill = write_skill(project / 'tools', 'review', body='Old steps.')
             (home / '.agents' / 'skills').mkdir(parents=True)
             (home / '.agents' / 'skills' / 'review').symlink_to(skill)
         else:
@@ -1090,6 +1091,7 @@ Review src/app.py "quoted" carefully.\
             'personal-lowered-linked': home / '.agents' / 'skills' / 'review',
             'personal-lowered-target': home / '.agents' / 'skills' / 'review',
             'personal-linked-into-repository': home / '.agents' / 'skills' / 'review',
+            'personal-linked-into-repository-trusted': home / '.agents' / 'skills' / 'review',
         }.get(case, skill.resolve())
         submitted: list[str] = []
         loaded, _ = await load_coder({'skill_folders': [library]}, submitted=submitted)
