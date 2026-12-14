@@ -45,6 +45,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserContent,
+    repair_messages,
 )
 from pydantic_ai.models import KnownModelName, Model, known_model_names
 from pydantic_ai.output import OutputDataT
@@ -679,8 +680,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
 
         Turns for a session are serialized. The turn runs in a cancellable task so a concurrent
         `session/cancel` (or a cancelled permission dialog) stops it promptly with a `cancelled`
-        stop reason; a cancelled turn's prompt and partial output are not committed to the
-        session history.
+        stop reason; the cancelled turn is committed as far as it got, with its last message marked
+        interrupted.
         """
         if self._conn is None:  # pragma: no cover - on_connect always runs first in practice
             raise RuntimeError('prompt() called before on_connect()')
@@ -806,11 +807,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         )
         # Recorded for replay only, never sent live: the client renders its own prompt during
         # the turn, but `session/load` must rebuild the user side of the conversation too.
-        # Going through `turn.updates` keeps the cancel semantics: a rolled-back turn does not
+        # Going through `turn.updates` keeps the error semantics: a rolled-back turn does not
         # persist its user message either.
         turn.updates.extend(acp.update_user_message(block) for block in prompt)
 
-        # The messages of the pass in flight, kept when a usage limit ends it (see below).
+        # The messages of the pass in flight, kept when a usage limit or cancellation ends it.
         captured: list[ModelMessage] = []
         try:
             while True:
@@ -848,10 +849,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         except (asyncio.CancelledError, _TurnCancelled):
             # The turn is ending without finishing its tool calls; close out any still shown as
             # pending/in_progress so the client stops rendering them as running. Shielded because an
-            # asyncio cancellation would otherwise abort the sends, and live-only: a cancelled turn
-            # never commits its transcript.
+            # asyncio cancellation would otherwise abort the sends.
             with anyio.CancelScope(shield=True):
-                await self._fail_outstanding_tool_calls(turn)
+                await self._fail_outstanding_tool_calls(turn, record=True)
+            await self._commit_cancelled_turn(state, turn, repair_messages(captured or history))
             raise
         except UsageLimitExceeded as exc:
             # ACP models a turn ending at a limit as a normal stop reason, not a request error.
@@ -871,8 +872,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             raise
 
         state.history = history
-        # Commit and persist this turn's updates alongside the history; a cancelled turn never
-        # reaches here, so only committed turns are persisted.
+        # Commit and persist this turn's updates alongside the history (a cancelled turn commits
+        # in its own handler above).
         if self._session_store is not None:
             state.transcript.extend(turn.updates)
             try:
@@ -887,6 +888,25 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 )
                 stop_reason = 'cancelled'
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
+
+    async def _commit_cancelled_turn(
+        self, state: SessionState[AgentDepsT], turn: _TurnState, history: list[ModelMessage]
+    ) -> None:
+        """Commit a cancelled turn's `history` and persist it, as a usage limit does.
+
+        The turn's tools may already have edited files. `history` is repaired, so calls that never
+        finished (including ones awaiting approval) are closed rather than replayed. A session closed
+        or reloaded meanwhile is discarded: committing would persist its orphaned history over the
+        live one. So is a turn cancelled before its prompt reached the run: the transcript would replay a
+        prompt the model never saw.
+        """
+        if self._sessions.get(state.session_id) is not state or history == state.history:
+            return
+        state.history = history
+        if self._session_store is not None:
+            state.transcript.extend(turn.updates)
+            with anyio.CancelScope(shield=True):
+                await self._persist(state)
 
     async def _forward_events(
         self, turn: _TurnState, stream: AsyncIterable[AgentStreamEvent | AgentRunResultEvent[object]]
@@ -914,7 +934,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         Called when a turn ends early, so a client does not keep rendering a `pending`/`in_progress`
         tool call as running. Sent best-effort: the connection may already be going away. Recorded
         for the transcript only when `record` is set, for a turn that is still committed (one ended
-        by a usage limit); a cancelled or failed turn's transcript is never persisted.
+        by a usage limit or cancellation); a failed turn's transcript is never persisted.
         """
         for tool_call_id in turn.started - turn.resulted:
             field_meta: dict[str, object] | None = (
