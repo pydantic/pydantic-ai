@@ -273,9 +273,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
       running the turn in the background and streaming `state_update`, `agent_message_chunk`,
       `agent_thought_chunk`, patch-based `tool_call_update`, and `terminal_update` /
       `terminal_output_chunk` notifications.
-    - Tool approvals via v2 `session/request_permission` (`CommandPermissionSubjectVariant` for
-      shell commands, `ToolCallPermissionSubjectVariant` for other tools) with `requires_action`
-      and `running` state transitions.
+    - Tool approvals via v2 `session/request_permission` with a `ToolCallPermissionSubjectVariant`
+      (shell commands included, with the command in `raw_input`), with `requires_action` and
+      `running` state transitions.
     - Session persistence and replay via `session/resume` with `replay_from` (`type='start'`) and
       `replay_complete`.
     - Model selection via `session/set_config_option` (`config_id='model'`).

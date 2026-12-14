@@ -786,7 +786,7 @@ class TestV2ToolsAndTerminalStreaming:
 
 
 class TestV2ApprovalsAndCancellation:
-    async def test_command_and_tool_call_permission_subjects_and_always_policies(self) -> None:
+    async def test_command_approvals_use_tool_call_subjects_and_always_policies(self) -> None:
         executed: list[str] = []
 
         turn_num = 0
