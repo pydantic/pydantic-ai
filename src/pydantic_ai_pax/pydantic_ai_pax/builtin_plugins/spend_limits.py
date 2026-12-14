@@ -28,7 +28,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_event
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.spend_limits import BudgetSpec, SpendLimitExceeded, SpendLimits, SpendRecordedEvent, Window
-from pydantic_ai_pax.plugins import Plugin, PluginHost, TurnEnd, TurnStart
+from pydantic_ai_pax.plugins import Plugin, PluginHost, TurnEnd
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
 from pydantic_ai_pax.ui.rendering import theme
@@ -133,6 +133,11 @@ class _SpendGauge(AbstractCapability[None]):
 
     readings: dict[tuple[str | None, str, str], _Reading]
 
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        # A new run's counter starts at zero; only this conversation's, so a `/fork` leaves the foreground's.
+        for key in [key for key in self.readings if key[0] == ctx.conversation_id and key[2] == 'run']:
+            del self.readings[key]
+
     @on_event(SpendRecordedEvent)
     async def _record(self, ctx: RunContext[None], event: SpendRecordedEvent) -> None:
         for status in event.budgets:
@@ -211,11 +216,6 @@ class SpendLimitsPlugin(Plugin[SpendLimitsSettings]):
 
     def settings_menu(self) -> SettingsMenu:
         return SettingsMenu(source=SpendLimitsSource(self.host))
-
-    async def on_turn_start(self, event: TurnStart) -> None:
-        # Each prompt is a new run, whose counter starts at zero.
-        for key in [key for key in self._readings if key[2] == 'run']:
-            del self._readings[key]
 
     async def on_turn_end(self, event: TurnEnd) -> None:
         if isinstance(event.error, SpendLimitExceeded):

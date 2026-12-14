@@ -120,11 +120,23 @@ async def test_a_run_budget_stops_the_run_that_crosses_it_and_resets_for_the_nex
         await session.prompt('go')
     assert footer(plugin) == 'spend: run $0.0101/$0.0100'
     # The next prompt is a new run, so it starts from zero and its one request goes through.
-    await plugin.dispatch(TurnStart(text='again'))
-    assert footer(plugin) == 'spend: run $0.0000/$0.0100'
     session.agent = agent(reply)
     await turn(plugin, session, 'again')
     assert footer(plugin) == 'spend: run $0.0101/$0.0100'
+
+
+async def test_a_fork_leaves_the_shown_conversation_s_run_figure() -> None:
+    session = Session(agent(reply), deps=None)
+    plugin = make_plugin(session, budgets=[{'usd': '1', 'window': 'run'}])
+    await turn(plugin, session, 'go')
+    shown = footer(plugin)
+    assert shown != 'spend: run $0.0000/$1.0000'
+    # A `/fork` runs another conversation through the same plugin.
+    fork = Session(agent(reply), deps=None)
+    fork.plugins = session.plugins
+    await turn(plugin, fork, 'side')
+    assert fork.conversation_id != session.conversation_id
+    assert footer(plugin) == shown
 
 
 async def test_a_token_ceiling_stops_the_run_too() -> None:
