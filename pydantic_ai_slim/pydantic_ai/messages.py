@@ -363,7 +363,7 @@ class FileUrl(ABC):
                 raise
         else:
             _record_file(dumped)
-            return dumped
+            return _with_set_file_fields(dumped, info, media_type=self._media_type, identifier=self._identifier)
         # A URL with no usable extension and no given media type: `media_type` raises, and the computed field
         # reads it before any serializer of its own could step in. Dumping must not raise, or a history that
         # ran can't be saved or sent to a frontend (https://github.com/pydantic/pydantic-ai/issues/8388).
@@ -878,12 +878,12 @@ class BinaryContent:
         return self._identifier or _multi_modal_content_identifier(self.data)
 
     @pydantic.model_serializer(mode='wrap')
-    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
+    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.SerializationInfo):
         # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
         serialized = handler(self)
         if _records_binary_files.get():
             _record_file(serialized)
-        return serialized
+        return _with_set_file_fields(serialized, info, identifier=self._identifier)
 
     @property
     def data_uri(self) -> str:
@@ -1164,11 +1164,11 @@ class UploadedFile:
         return self._identifier or _multi_modal_content_identifier(self.file_id)
 
     @pydantic.model_serializer(mode='wrap')
-    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
+    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.SerializationInfo):
         # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
         serialized = handler(self)
         _record_file(serialized)
-        return serialized
+        return _with_set_file_fields(serialized, info, media_type=self._media_type, identifier=self._identifier)
 
     @property
     def format(self) -> str:
@@ -1269,6 +1269,26 @@ _loaded_file_digests: ContextVar[frozenset[str] | _Unrecorded | _RebuildAll | No
 
 _records_binary_files: ContextVar[bool] = ContextVar('_records_binary_files', default=False)
 """Whether `BinaryContent` is recorded too, which only `_recording_files` asks for."""
+
+_keeps_set_file_fields: ContextVar[bool] = ContextVar('_keeps_set_file_fields', default=False)
+"""Whether a `round_trip` dump keeps the `media_type` and `identifier` a file item's caller set.
+
+Only the dump of durable function tool arguments sets it: see `FunctionSchema.dump_json_parameters`.
+"""
+
+
+def _with_set_file_fields(
+    serialized: Any, info: pydantic.SerializationInfo, *, media_type: str | None = None, identifier: str | None = None
+) -> Any:
+    """`serialized`, with the `media_type` and `identifier` the file item's caller set, when `_keeps_set_file_fields`.
+
+    A `round_trip` dump leaves out the computed fields that read them and the excluded fields that hold them, so
+    the item validated from it would infer both again, as a different identifier or a media type that raises.
+    """
+    if not (info.round_trip and _keeps_set_file_fields.get()):
+        return serialized
+    set_fields = {'media_type': media_type, 'identifier': identifier}
+    return serialized | {key: value for key, value in set_fields.items() if value is not None}
 
 
 def _file_digest(serialized: Mapping[str, Any]) -> str | None:

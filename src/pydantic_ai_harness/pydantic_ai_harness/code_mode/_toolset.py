@@ -94,6 +94,7 @@ from pydantic_ai_harness._mount_guard import requires_read_only_mounts
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     renamed_duration_limit,
+    renamed_selector,
     stacklevel_past_positional_shim,
     warn_argument_renamed,
 )
@@ -136,6 +137,7 @@ _SANDBOX_LIMIT_MARKERS = {
     'max_duration_seconds': 'time limit exceeded',
     'max_memory': 'memory limit exceeded',
     'max_suspensions': 'suspension limit ',
+    'max_recursion_depth': 'maximum recursion depth exceeded',
 }
 
 
@@ -413,6 +415,11 @@ class CodeModeResourceLimits(TypedDict, total=False):
 
     External calls, OS callbacks, name lookups and future resolutions consume this budget.
     Omission keeps Monty's finite default of 1,000; it cannot be disabled.
+    """
+    max_recursion_depth: int
+    """Deepest sandbox call stack before `RecursionError`. Omission keeps Monty's default of 1,000; it cannot be disabled.
+
+    Values passed to or from tools nested deeper than it arrive truncated to `'<deeply nested>'`.
     """
 
 
@@ -1092,7 +1099,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     """Implementation toolset for the `CodeMode` capability.
 
     Exposes a single `run_code` tool alongside any native (non-sandboxed) tools.
-    Tools selected by `tool_selector` are presented to the model as Python
+    Tools selected by `tools` are presented to the model as Python
     function signatures inside the `run_code` tool description and become
     callable from the sandbox at runtime. Non-selected tools remain visible
     to the model as normal tool calls.
@@ -1111,10 +1118,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     explicit selector can sandbox them for an agent with a `HandleDeferredToolCalls` handler.
 
     To keep a Tool Search corpus native even after discovery (e.g. for prompt-cache
-    stability), pass a `tool_selector` that excludes tools with `with_native` set.
+    stability), pass a `tools` selector that excludes tools with `with_native` set.
     """
 
-    tool_selector: ToolSelector[AgentDepsT] = 'all'
+    tools: ToolSelector[AgentDepsT] = 'all'
     """Which wrapped tools to sandbox inside `run_code`. Non-matching tools
     are exposed as native tools."""
 
@@ -1136,8 +1143,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     `None` applies a 30-second execution and 256 MiB heap backstop. `max_duration_seconds` is per
     snippet: no single `run_code` snippet runs longer than it, and it is not a run-wide budget.
-    `'unlimited'` removes the time and memory caps, but Monty's finite suspension budget still
-    applies. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
+    `'unlimited'` removes the time and memory caps, but Monty's finite suspension and recursion
+    caps still apply. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
     """
 
     os_access: CodeModeOS | None = None
@@ -1165,6 +1172,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     monty_sandbox_url: str | None = field(default=None, kw_only=True, repr=False)
     """Deprecated: pass `monty_sandbox=url` instead."""
+
+    tool_selector: ToolSelector[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
+    """Deprecated: renamed to `tools`."""
 
     dynamic_catalog: bool = False
     """Move the sandboxed-tool catalog out of `run_code.description` and into instructions.
@@ -1230,6 +1240,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     def __post_init__(self) -> None:
         # Converted once here, so the copies `for_run` and `for_run_step` make do not warn again.
+        self.tools, self.tool_selector = (
+            renamed_selector('CodeModeToolset', 'tool_selector', self.tool_selector, self.tools),
+            None,
+        )
         self.os_access = as_os_handler(self.os_access)
         self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeModeToolset')
         self.monty_sandbox_url = None
@@ -1514,10 +1528,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         return 'native'
 
     async def _selects(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
-        """Whether `tool_selector` sandboxes `tool_def`; `'all'` leaves `ToolDefinition.defer` tools native."""
-        if self.tool_selector == 'all' and tool_def.defer:
+        """Whether `tools` sandboxes `tool_def`; `'all'` leaves `ToolDefinition.defer` tools native."""
+        if self.tools == 'all' and tool_def.defer:
             return False
-        return await matches_tool_selector(self.tool_selector, ctx, tool_def)
+        return await matches_tool_selector(self.tools, ctx, tool_def)
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]

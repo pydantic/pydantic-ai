@@ -30,6 +30,8 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .test_plugin_loader import SEGMENT, Harness
 
+pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
+
 SSH_HELPER = Path(__file__).with_name('plugin_git_ssh.py')
 
 PLUGIN = """\
