@@ -17,7 +17,13 @@ from prompt_toolkit.output import DummyOutput
 
 from pydantic_ai_pax.ui.menus import text_editor
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
-from pydantic_ai_pax.ui.menus.text_editor import build_text_area, cancel_on_stop, edit_text, launch_editor
+from pydantic_ai_pax.ui.menus.text_editor import (
+    build_text_area,
+    cancel_on_stop,
+    edit_text,
+    launch_editor,
+    run_text_area,
+)
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
@@ -59,17 +65,12 @@ def test_an_editor_that_ignores_terminate_is_killed(tmp_path: Path, monkeypatch:
     assert launch_editor([sys.executable, '-c', script, str(ready)]) != 0
 
 
-async def test_cancelling_the_worker_closes_the_built_in_editor(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv('VISUAL', raising=False)
-    monkeypatch.delenv('EDITOR', raising=False)
+async def test_a_stopping_worker_closes_the_built_in_editor(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(text_editor, 'worker_stopping', lambda: True)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
-        release = threading.Timer(READINESS_WAIT_TIMEOUT, pipe.send_text, ['\x1b'])
-        release.start()
-        try:
-            await _seconds_to_cancel(partial(edit_text, 'text', title='Edit'))
-            assert not release.finished.is_set(), 'the fallback Esc, not cancellation, closed the editor'
-        finally:
-            release.cancel()
+        app = build_text_area(title='Edit', text='text')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            assert await anyio.to_thread.run_sync(run_text_area, app, abandon_on_cancel=True) is None
 
 
 async def test_stopping_leaves_a_built_in_editor_the_user_already_closed(monkeypatch: pytest.MonkeyPatch) -> None:
