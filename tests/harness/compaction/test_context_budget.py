@@ -333,6 +333,18 @@ class TestRequestModelIsTheOneResolved:
 
         assert 'Context window:' in ctx.enqueued[-1].content
 
+    async def test_limit_warner_context_window_overrides_the_model(self, monkeypatch: pytest.MonkeyPatch):
+        self._windows(monkeypatch, run=10_000_000, request=10_000_000)
+        capability: WarnNearLimits[None] = WarnNearLimits(
+            max_context_fraction=0.1, context_window=1_000, warning_threshold=0.5
+        )
+        request_context = _request_context([*_history(6), ModelRequest(parts=[UserPromptPart('next')])], self.REQUEST)
+
+        ctx = _ctx(self.RUN)
+        await capability.before_model_request(ctx, request_context)
+
+        assert 'Context window:' in ctx.enqueued[-1].content
+
     async def test_report_context_usage(self, monkeypatch: pytest.MonkeyPatch):
         self._windows(monkeypatch, run=10_000_000, request=1_000)
         seen: list[ContextUsage] = []

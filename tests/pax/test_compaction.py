@@ -487,6 +487,14 @@ def work_log_record(key: str) -> WorkLogRecord:
     )
 
 
+async def test_a_conversation_change_without_saved_sessions_keeps_no_log() -> None:
+    """Without saved sessions the work log lives in memory, so there is no log file to read again."""
+    loaded = make_plugin(Transcript(messages=[]), strategy='reset')
+    assert isinstance(loaded.plugin, CompactionPlugin)
+    await loaded.dispatch(ConversationChanged(conversation_id='c', title=None))
+    assert isinstance(loaded.plugin.work_log.store, SessionWorkLogStore)
+
+
 async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
     """A conversation shown again rereads its log, which another session may have written; deleting it deletes it."""
     database = tmp_path / 'config.db'

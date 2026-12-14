@@ -184,7 +184,7 @@ _pending_span_attributes: ContextVar[dict[str, AttributeValue] | None] = Context
 def record_span_attributes(attributes: Mapping[str, AttributeValue]) -> None:
     """Record *attributes* for the enclosing `compact_with_span`'s span; a no-op outside one."""
     pending = _pending_span_attributes.get()
-    if pending is not None:
+    if pending is not None:  # pragma: no branch -- strategies record them only inside `traced_compaction`
         pending.update(attributes)
 
 
@@ -284,15 +284,6 @@ def record_failed_compaction(
                 'compaction.tokens_before': estimate_token_count(messages, tokenizer),
             }
         )
-
-
-def strategy_id(strategy: object) -> str:
-    """The stable identifier *strategy*'s span attributes, receipts and compaction records carry."""
-    declared = getattr(strategy, 'strategy_id', None)
-    if isinstance(declared, str) and declared:
-        return declared
-    name = type(strategy).__name__.removesuffix('Compaction') or type(strategy).__name__
-    return ''.join(f'_{c.lower()}' if c.isupper() else c for c in name).lstrip('_')
 
 
 # ---------------------------------------------------------------------------
