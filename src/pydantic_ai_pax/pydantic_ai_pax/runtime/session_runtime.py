@@ -1701,7 +1701,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     return reason
         finally:
             self.session.delegations = None
-            await self.forks.close()
+            # Shielded, so forks finish their `turn_end`/`fork_end` before `close` ends plugins and models.
+            with CancelScope(shield=True):
+                await self.forks.close()
             if self.terminal is not None:
                 self.terminal.ended(self, reason)
 

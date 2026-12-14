@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import closing
 from functools import partial
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import ClassVar, Generic, TypeVar
 
 import anyio
 import pytest
@@ -29,9 +29,10 @@ from pydantic_ai_harness.step_persistence import conversations as conversations_
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.commands import Command, Commands
+from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, HostEvent, TurnEnd, TurnStart
+from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, HostEvent, Plugin, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.forks import USAGE, Forks, parse_fork_args
 from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
@@ -778,3 +779,47 @@ async def test_slash_fork_command_end_to_end_and_without_terminal(
         assert shell.session.messages[:2] == original_messages[:2]
     finally:
         await shell.close('exit')
+
+
+class SlowForkEnd(Plugin):
+    """Yields once during each `fork_end`, as a plugin saving state would."""
+
+    ends: ClassVar[list[ForkEnd]] = []
+
+    async def on_fork_end(self, event: ForkEnd) -> None:
+        await anyio.lowlevel.checkpoint()
+        self.ends.append(event)
+
+
+async def test_cancelled_loop_lets_forks_finish_their_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model, output = Model(), io.StringIO()
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=model.respond)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='slow', factory='tests.pax.test_forks:SlowForkEnd')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    await shell.commands.execute_async('/fork block')
+    await model.started.wait()
+
+    reading = anyio.Event()
+
+    async def read_until_cancelled() -> str:
+        reading.set()
+        await anyio.sleep_forever()
+        raise AssertionError  # pragma: no cover
+
+    monkeypatch.setattr(shell, '_read_loop', read_until_cancelled)
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(shell.loop)
+            await reading.wait()
+            scope.cancel()
+    assert [end.fork.status for end in SlowForkEnd.ends] == ['cancelled']
