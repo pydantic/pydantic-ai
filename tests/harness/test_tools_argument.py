@@ -27,7 +27,10 @@ def _renamed(owner: str, old: str) -> str:
 
 
 def _flag(owner: str, flag: str, *tools: str) -> str:
-    return re.escape(f'`{owner}({flag}=...)` is deprecated: pass `{owner}(tools={tools!r})` instead.')
+    return re.escape(
+        f'`{owner}({flag}=...)` is deprecated: pass `{owner}(tools={tools!r})` instead. '
+        'Update the call; this deprecated argument will be removed in a future release.'
+    )
 
 
 def test_tool_output_limits_tool_filter_is_renamed() -> None:
