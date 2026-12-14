@@ -129,15 +129,16 @@ def _error_model() -> FunctionModel:
     return FunctionModel(respond)
 
 
-def _hanging_model() -> FunctionModel:
-    """A reviewer whose request never answers, so only a deadline ends it.
+def _hanging_model(seen: list[str]) -> FunctionModel:
+    """A reviewer whose request never answers, so only a deadline ends it, recording when it starts and is cancelled."""
 
-    A `timeout=0` deadline ends the review before the model runs, so the body is never reached.
-    """
-
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
-        await anyio.sleep_forever()
-        raise AssertionError('unreachable')
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append('entered')
+        try:
+            await anyio.sleep_forever()
+        finally:
+            seen.append('cancelled')
+        raise AssertionError('unreachable')  # pragma: no cover
 
     return FunctionModel(respond)
 
@@ -660,7 +661,7 @@ class TestTimeout:
         ran: list[str] = []
         reviews: list[ApprovalReview] = []
         agent = _agent(
-            _reviewer(_hanging_model(), timeout=0, on_review=reviews.append), outer=_outer_model(_danger()), ran=ran
+            _reviewer(_hanging_model([]), timeout=0, on_review=reviews.append), outer=_outer_model(_danger()), ran=ran
         )
 
         result = await agent.run('go')
@@ -669,13 +670,26 @@ class TestTimeout:
         assert ran == []
         assert [(r.decision, r.answer) for r in reviews] == [('ask', None)]
 
-    async def test_the_span_records_a_timeout_as_a_timeout_error(self) -> None:
+    async def test_a_deadline_cancels_a_review_that_is_in_flight(self) -> None:
+        """The model starts, the deadline passes mid-request and cancels it, and the claimed request is released."""
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        agent = _agent(_reviewer(_hanging_model(), timeout=0), outer=_outer_model(_danger()), ran=[])
+        seen: list[str] = []
+        ran: list[str] = []
+        agent = _agent(
+            _reviewer(_hanging_model(seen), timeout=0.05),  # real-wait: the deadline elapsing is what this proves
+            outer=_outer_model(_danger()),
+            ran=ran,
+        )
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
-        await agent.run('go')
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert ran == []
+        assert seen == ['entered', 'cancelled']
+        assert result.usage.requests == 1, 'only the outer request is billed'
         [span] = _review_spans(exporter)
         attributes = span.attributes or {}
         assert attributes['approval_reviewer.model_result'] == 'error'
@@ -715,7 +729,7 @@ class TestTimeout:
 
         first = RecordingDurability()
         assert isinstance(
-            (await build(_reviewer(_hanging_model(), id='gate', timeout=0), first, []).run('go')).output,
+            (await build(_reviewer(_hanging_model([]), id='gate', timeout=0), first, []).run('go')).output,
             DeferredToolRequests,
         )
         recorded = {name: result for name, result in first.results if name.endswith('.review')}

@@ -103,15 +103,16 @@ def _error_model() -> FunctionModel:
     return FunctionModel(respond)
 
 
-def _hanging_model() -> FunctionModel:
-    """A judge whose request never answers, so only a deadline ends it.
+def _hanging_model(seen: list[str]) -> FunctionModel:
+    """A judge whose request never answers, so only a deadline ends it, recording when it starts and is cancelled."""
 
-    A `timeout=0` deadline ends the judgement before the model runs, so the body is never reached.
-    """
-
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
-        await anyio.sleep_forever()
-        raise AssertionError('unreachable')
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append('entered')
+        try:
+            await anyio.sleep_forever()
+        finally:
+            seen.append('cancelled')
+        raise AssertionError('unreachable')  # pragma: no cover
 
     return FunctionModel(respond)
 
@@ -645,7 +646,7 @@ class TestTimeout:
         ran: list[str] = []
         verdicts: list[ToolCallVerdict] = []
         agent = _agent(
-            _judge(_hanging_model(), timeout=0, on_uncertain=on_uncertain, on_verdict=verdicts.append),
+            _judge(_hanging_model([]), timeout=0, on_uncertain=on_uncertain, on_verdict=verdicts.append),
             _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
             ran=ran,
         )
@@ -656,16 +657,21 @@ class TestTimeout:
         assert ran == ran_after
         assert [(v.verdict, v.answer) for v in verdicts] == [(on_uncertain, None)]
 
-    async def test_the_span_records_a_timeout_as_a_timeout_error(self) -> None:
+    async def test_a_deadline_cancels_a_judgement_that_is_in_flight(self) -> None:
+        """The model starts, the deadline passes mid-request and cancels it, and the claimed request is released."""
         tracer, exporter = _recording_tracer()
-        judge = _judge(_hanging_model(), timeout=0)
+        seen: list[str] = []
+        judge = _judge(_hanging_model(seen), timeout=0.05)  # real-wait: the deadline elapsing is what this proves
+        ctx = _ctx(tracer=tracer)
         with pytest.raises(SkipToolExecution):
             await judge.before_tool_execute(
-                _ctx(tracer=tracer),
+                ctx,
                 call=ToolCallPart('danger', {'x': 1}, tool_call_id='call-1'),
                 tool_def=_tool_def(),
                 args={'x': 1},
             )
+        assert seen == ['entered', 'cancelled']
+        assert ctx.usage.requests == 0
         attributes = _only_span(exporter).attributes or {}
         assert attributes['tool_call_judge.model_result'] == 'error'
         assert attributes['tool_call_judge.error.type'] == 'TimeoutError'
@@ -680,6 +686,27 @@ class TestTimeout:
         )
         await agent.run('go')
         assert ran == ['danger:1']
+
+    async def test_a_timeout_error_the_model_raises_is_not_recorded_as_a_passed_deadline(self) -> None:
+        """Only the judgement's own deadline is a recorded result; a model's `TimeoutError` still fails the operation."""
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise TimeoutError('request timed out')
+
+        durability = RecordingDurability()
+        agent: Agent[None, str] = Agent(
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            name='judged',
+            deps_type=type(None),
+            capabilities=[_judge(FunctionModel(respond), id='gate', timeout=60), durability],
+        )
+
+        @agent.tool_plain
+        def danger(x: int) -> str:  # pragma: no cover
+            return 'danger ran'
+
+        assert (await agent.run('go')).output == 'done'
+        assert [name for name, _ in durability.results if name.endswith('.judge')] == []
 
     async def test_a_replay_reuses_the_recorded_timeout(self) -> None:
         """The timeout is the operation's result, so an engine journals it and a replay never asks again.
@@ -703,7 +730,7 @@ class TestTimeout:
             return agent
 
         first, first_ran = RecordingDurability(), list[str]()
-        await build(_judge(_hanging_model(), id='gate', timeout=0), first, first_ran).run('go')
+        await build(_judge(_hanging_model([]), id='gate', timeout=0), first, first_ran).run('go')
         recorded = {name: result for name, result in first.results if name.endswith('.judge')}
         assert list(recorded) == ['judged__capability__gate.judge']
         [result] = recorded.values()
