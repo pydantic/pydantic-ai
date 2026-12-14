@@ -34,7 +34,7 @@ from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import SessionStart
+from pydantic_ai_pax.plugins import SessionStart, SessionStartReason
 from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, agent_included
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.runtime.session import agent_capabilities
@@ -226,6 +226,16 @@ async def test_coder_binding_history_compaction_keeps_compaction_off(
         return (*get_capabilities(self), SlidingWindowCompaction[None]())
 
     monkeypatch.setattr(CoderPlugin, 'get_capabilities', compacting)
+    reasons: list[tuple[str, SessionStartReason]] = []
+    load = PluginLoader.load
+
+    async def recording(
+        self: PluginLoader[None], name: str, *, reason: SessionStartReason, fresh: bool = False
+    ) -> None:
+        reasons.append((name, reason))
+        await load(self, name, reason=reason, fresh=fresh)
+
+    monkeypatch.setattr(PluginLoader, 'load', recording)
     commands = Commands()
     plugins = PluginLoader[None](
         store=store,
@@ -246,6 +256,7 @@ async def test_coder_binding_history_compaction_keeps_compaction_off(
         assert store.plugins() == [], 'a refused enable or add saves nothing'
         await plugins.disable('coder')
         assert plugins.entries()[1].state == 'enabled, loaded' and 'compact' in commands
+        assert reasons[-1] == ('compaction', 'enabled'), 'released by the plugin that included it'
         await plugins.enable('coder')
         assert plugins.entries()[1].state == 'included in coder' and 'compact' not in commands
     finally:

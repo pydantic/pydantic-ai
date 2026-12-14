@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import io
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
@@ -76,7 +77,7 @@ async def main(root: Path, mode: str) -> None:
         'class Example(Plugin):\n'
         '    async def on_session_start(self, event):\n'
         '        assert isinstance(event, SessionStart)\n'
-        "        self.host.console.print(f\"plugin start {self.host.setting('model')} {self.host.setting('display.thinking')}\")\n"
+        "        self.host.console.print(f\"plugin start {self.host.setting('model')} {self.host.setting('display.thinking')} {event.reason}\")\n"
         '    async def on_session_end(self, event):\n'
         '        self.host.console.print("plugin end")\n'
         '    async def on_turn_start(self, event):\n'
@@ -227,6 +228,8 @@ async def main(root: Path, mode: str) -> None:
     assert ('Goodbye.' if mode == 'unchanged' else 'Updated goodbye.') in text, text
     assert text.count('plugin end') == 3, text
     assert text.count('plugin start test False') == 2, text
+    # Each `/reload`, failed or not, loads the plugin again in the session it ended in.
+    assert re.findall(r'plugin start \S+ \S+ (\w+)', text) == ['startup', 'reloaded', 'reloaded'], text
     assert all(f'plugin turn {prompt}' in text for prompt in ('first', 'second', 'third')), text
     assert 'plugin command' in text, text
     assert 'disabled: must_not_be_imported (disabled)' in text, text

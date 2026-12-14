@@ -39,7 +39,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   parameter, `Plugin[MySettings]`, and read self.settings.
 - Offer a settings menu: return SettingsMenu(source=ModelFieldSource(self.host, MySettings,
   title=..., rows=...), actions=...) from settings_menu() (subclass for custom rows); actions
-  ask via Dialogs (choose, text, confirm, wait). Override async configure() for terminal-only menus.
+  ask via Dialogs (choose, text, confirm, wait). Declare menus with settings_menu(); overriding configure() is deprecated.
 - Use a custom model/provider: return ModelProvider(prefix=..., resolve=...,
   models=...) from get_model_providers, where resolve returns a Pydantic AI
   Model, or supply a Pydantic AI Agent to chat from a Python launcher.
@@ -344,7 +344,7 @@ The Pax moments are async methods returning None:
 
 | Method | Event | Use |
 | --- | --- | --- |
-| on_session_start | SessionStart(agent, conversation_chosen) | Initialize session resources |
+| on_session_start | SessionStart(agent, conversation_chosen, reason) | Set up; fires each load |
 | on_session_end | SessionEnd(reason) | Clean up; reason is exit, eof, or error |
 | on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
