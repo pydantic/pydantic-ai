@@ -20,6 +20,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
@@ -28,6 +29,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount, file_sha256
 from pydantic_ai_pax.models import SignInCancelled
+from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handled_session
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
@@ -44,6 +46,7 @@ class ApprovingClient(RecordingClientBase):
         self._option_id = option_id
         self.asked: list[str | None] = []
         self.permission_requests: list[schema.ToolCallUpdate] = []
+        self.offered: list[list[str]] = []
 
     async def request_permission(
         self,
@@ -54,6 +57,7 @@ class ApprovingClient(RecordingClientBase):
     ) -> schema.RequestPermissionResponse:
         self.asked.append(tool_call.title)
         self.permission_requests.append(tool_call)
+        self.offered.append([option.option_id for option in options])
         return schema.RequestPermissionResponse(
             outcome=schema.AllowedOutcome(outcome='selected', option_id=self._option_id)
         )
@@ -1132,6 +1136,45 @@ def test_pax_acp_stock_and_launch_plugin_flags(
     assert calls == [(True, ()), (False, ('sandbox',))]
 
 
+@pytest.mark.parametrize('stock', [False, True])
+@pytest.mark.parametrize(
+    'call',
+    [
+        pytest.param(('write_file', {'path': '.git/config', 'content': '[core]'}), id='protected-path'),
+        pytest.param(('shell', {'command': 'git config core.hooksPath hooks'}), id='protected-command'),
+    ],
+)
+async def test_acp_asks_the_person_every_time_for_protected_changes(
+    tmp_path: Path, stock: bool, call: tuple[str, dict[str, str]]
+) -> None:
+    """A change to Pax's or Git's settings offers no "Always allow" and asks again, with or without `--stock`."""
+    workspace = tmp_path / 'work'
+    (workspace / '.git').mkdir(parents=True)
+    store = SettingsStore(tmp_path / 'config.db')
+    name, args = call
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if _answered(messages) is not None:
+            yield 'done'
+            return
+        yield {0: DeltaToolCall(name=name, json_args=json.dumps(args), tool_call_id=f'c{len(messages)}')}
+
+    async with open_acp_agent(
+        workspace=workspace,
+        model=FunctionModel(stream_function=stream),
+        store=store,
+        usage_limits=UsageLimits(),
+        stock=stock,
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient('allow_always')) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            for _ in range(2):
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('change it')])
+
+    assert client.offered == [['allow_once', 'reject_once']] * 2
+
+
 async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp_path: Path) -> None:
     """Plugins returning `ApprovalHandler` or `AskUser` (wrapped, combined, or callable) are stripped under ACP."""
     workspace = tmp_path / 'work'
@@ -1205,6 +1248,42 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
     assert 'DEFERRED_ONLY' not in seen_instructions[0]
     assert client.asked, 'expected write_file to reach ACP client request_permission'
     assert (workspace / 'hello.txt').read_text(encoding='utf-8') == 'from-acp'
+
+
+async def test_acp_session_holds_codex_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: entering and exiting the session's model sends no requests."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path, trusted=True)
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'end_model.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class EndModel(Plugin):\n'
+        '    async def on_session_end(self, event):\n'
+        '        await self.host.resolve_model("openai-codex:gpt-5")\n',
+        encoding='utf-8',
+    )
+    resolvers: list[ModelResolver] = []
+    expand = ModelResolver.expand
+
+    async def capture(resolver: ModelResolver, name: str) -> list[str]:
+        resolvers.append(resolver)
+        return await expand(resolver, name)
+
+    monkeypatch.setattr(ModelResolver, 'expand', capture)
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            resolver = resolvers[-1]
+            model = await resolver.resolve('openai-codex:gpt-5')
+            assert isinstance(model, OpenAICodexModel)
+            client = resolver.codex_providers['openai-codex'].client
+            async with model:
+                pass
+            assert not client.is_closed()
+            await conn.close_session(session_id=session.session_id)
+            assert client.is_closed()
+            assert not resolver.codex_providers
 
 
 async def test_acp_honors_explicit_settings_and_accounts_pool(tmp_path: Path) -> None:

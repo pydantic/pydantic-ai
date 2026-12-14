@@ -8,7 +8,7 @@ import difflib
 import hashlib
 import json
 import weakref
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Literal, assert_never
@@ -63,6 +63,8 @@ from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session import STEERING
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
+from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
@@ -1086,7 +1088,10 @@ class CompletionInfo:
 
 def tool_result_text(part: ToolReturnPart) -> str:
     """What the model got back from a tool, cut to `RESULT_CHARS` for display."""
-    text = part.model_response_str(wrap_if_error=part.outcome != 'retried')
+    return _display_text(part.model_response_str(wrap_if_error=part.outcome != 'retried'))
+
+
+def _display_text(text: str) -> str:
     if len(text) > RESULT_CHARS:
         return text[:RESULT_CHARS] + f'\n… {len(text) - RESULT_CHARS:,} more characters'
     return text
@@ -1125,6 +1130,14 @@ def _edit_diffs(call: EditFileCallPart | None, result: ToolReturnPart) -> list[D
             return []
         diffs.append(Diff(path=edit['path'], diff='\n'.join(hunk)))
     return diffs
+
+
+def _write_diff(saved: WriteDiff | None, result: ToolReturnPart) -> list[Diff]:
+    """A successful write's saved diff, as the live card received it."""
+    if saved is None or result.outcome != 'success':
+        return []
+    path, diff, truncated = saved
+    return [Diff(path=path, diff=diff, truncated=truncated)]
 
 
 def _lines(text: str) -> list[str]:
@@ -1204,18 +1217,29 @@ def history_images(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
     ]
 
 
-def history_items(messages: Sequence[ModelMessage], *, image_ids: ImageIds | None = None) -> list[Item]:
+def history_items(
+    messages: Sequence[ModelMessage],
+    *,
+    image_ids: ImageIds | None = None,
+    write_diffs: Mapping[str, WriteDiff] | None = None,
+) -> list[Item]:
     """The transcript items of a saved or finished history, without `history_entries`' usage lines."""
-    return [entry for entry in history_entries(messages, image_ids=image_ids) if isinstance(entry, Item)]
+    entries = history_entries(messages, image_ids=image_ids, write_diffs=write_diffs)
+    return [entry for entry in entries if isinstance(entry, Item)]
 
 
-def history_entries(messages: Sequence[ModelMessage], *, image_ids: ImageIds | None = None) -> list[Item | TurnSummary]:
+def history_entries(
+    messages: Sequence[ModelMessage],
+    *,
+    image_ids: ImageIds | None = None,
+    write_diffs: Mapping[str, WriteDiff] | None = None,
+) -> list[Item | TurnSummary]:
     """The transcript of a saved or finished history: its items, each turn followed by its usage line.
 
     Tool results join their calls; turns are grouped as `/usage` groups them. A live session passes its `image_ids`,
-    so prompts list their images; see `user_item`.
+    so prompts list their images; see `user_item`. `write_diffs` are the saved `write_file` diffs by call ID.
     """
-    history = _HistoryEntriesContext(image_ids=image_ids)
+    history = _HistoryEntriesContext(image_ids=image_ids, write_diffs=write_diffs or {})
     rewindable = {point.message_index for point in rewind_points(messages) if not point.reason}
     for index, message in enumerate(messages):
         if isinstance(message, ModelRequest):
@@ -1236,6 +1260,8 @@ class _HistoryEntriesContext:
     """What `history_entries` builds across a history's messages, and what a later message's parts are joined to."""
 
     image_ids: ImageIds | None
+    write_diffs: Mapping[str, WriteDiff]
+    """Each saved `write_file` diff, by its call ID."""
     entries: list[Item | TurnSummary] = field(default_factory=list[Item | TurnSummary])
     tools: dict[str, Item] = field(default_factory=dict[str, Item])
     """Each tool call's item, by its call ID."""
@@ -1260,6 +1286,17 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                     user_item(part, id=f'h{len(history.entries)}', image_ids=history.image_ids, run_id=run_id)
                 )
                 run_id = None
+            case ShellOutputPart():
+                history.entries.append(
+                    Item(
+                        id=f'h{len(history.entries)}',
+                        kind='tool',
+                        name='shell',
+                        args=json.dumps({'command': part.command}),
+                        exit_code=part.exit_code,
+                        text=_display_text(part.content),
+                    )
+                )
             case ToolReturnPart():
                 _join_tool_result(history, part)
             case _:
@@ -1271,7 +1308,9 @@ def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> 
     if tool := history.tools.get(part.tool_call_id):
         tool.text = tool_result_text(part)
         tool.state = tool_result_state(part)
-        tool.diffs = _edit_diffs(history.edits.get(part.tool_call_id), part)
+        tool.diffs = _edit_diffs(history.edits.get(part.tool_call_id), part) or _write_diff(
+            history.write_diffs.get(part.tool_call_id), part
+        )
         tool.exit_code = metadata_exit_code(part.metadata)
 
 

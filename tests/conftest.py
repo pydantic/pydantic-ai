@@ -5,6 +5,7 @@ import asyncio
 import dataclasses
 import importlib.util
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -75,7 +76,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, collection_guard, cost_guards, gc_isolation, span_schema
+from . import cassette_hooks, cost_guards, gc_isolation, span_schema
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -91,6 +92,13 @@ from .function_model_prefix import RequestRecorder, check_function_model_prefix_
 # BlockBuster reports: https://github.com/pydantic/pydantic-ai/issues/7446.
 with suppress(ImportError):
     import pandas  # pyright: ignore[reportUnusedImport] # noqa: F401
+
+# `httpx` guesses the content type of each multipart upload through `mimetypes`, whose first use reads
+# `/etc/mime.types` from disk. When that first use happens inside an async test with the detector armed, the
+# read is reported as blocking, and the failed `mimetypes.init()` leaves `mimetypes` uninitialized, so each later
+# upload fails the same way. Initializing it here keeps the read off the event loop:
+# https://github.com/pydantic/pydantic-ai/issues/17383.
+mimetypes.init()
 
 # `openai` reads `aiohttp` package metadata at import (`openai/_vendor/httpx_aiohttp/transport.py`), a disk
 # read the detector reports when the first import happens inside an async test:
@@ -145,10 +153,13 @@ def pytest_runtest_setup() -> None:
 
 
 os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
+# The built-in engines' conformance suites skip a case whose optional dependency isn't installed before the suite
+# would (the case's `requires`), and the CI jobs that run them install every extra, so a case the suite itself skips
+# for a missing module is a broken install: fail it instead.
+os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    config.pluginmanager.register(collection_guard, collection_guard.PLUGIN_NAME)
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
@@ -785,10 +796,13 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # Installed packages' metadata, logfire's configuration, and the banner's font are read once per process or session,
     # and logfire records a plugin that fails to load with its traceback, which reads the source files it quotes.
     ('pydantic_ai_pax/cli/self_update.py', 'installed'),
+    ('pydantic_ai_pax/cli/install.py', 'tool_extras'),
     ('pydantic_ai_pax/models/model_catalog.py', 'check_installed'),
     ('pydantic_ai_pax/builtin_plugins/logfire.py', '__init__'),
     ('pydantic_ai_pax/ui/telemetry.py', 'log_error'),
     ('pydantic_ai_pax/ui/rendering/branding.py', 'print_banner'),
+    # The welcome banner's first launch records that it announced the version check, in the check's small cache file.
+    ('pydantic_ai/_version_check.py', 'announce'),
     # Tests' stand-ins, and the plugins tests write, set up or record what happened in small files.
     ('tests/pax/test_live_runtimes.py', 'folder'),
     ('tests/pax/test_shell_passthrough.py', 'hold'),

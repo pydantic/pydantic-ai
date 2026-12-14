@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
+from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.settings import CacheRetention, ModelSettings
 from pydantic_ai_pax.models.custom_params import expand_params
 from pydantic_ai_pax.models.profiles import KEY_NAME, base_model, provider_of
@@ -353,14 +354,14 @@ def chosen_codex_speed(saved: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 def model_defaults(*, model: str, saved: Mapping[str, JsonValue] | None = None) -> dict[str, JsonValue]:
-    """Pax's prompt caching default for every model, reasoning defaults for GPT families, and Codex speeds.
+    """Pax's prompt caching default for every model, thinking defaults for Claude and GPT families, and Codex speeds.
 
     Caching uses the unified `cache` setting, which providers without configurable caching ignore. A
     saved `anthropic_cache*` override still applies, since provider-specific cache settings take
     precedence over it. A Codex model's speed follows a `service_tier` in `saved` that `/fast` writes,
     as older Pax builds also read it; without a saved tier, the Codex models that offer ultrafast use it.
     """
-    defaults: dict[str, JsonValue] = {'cache': True, **gpt_defaults(model=model)}
+    defaults: dict[str, JsonValue] = {'cache': True, **claude_defaults(model=model), **gpt_defaults(model=model)}
     if provider_of(model) == 'openai-codex':
         tier = (saved or {}).get('service_tier')
         if isinstance(tier, str) and tier in _TIER_SPEEDS:
@@ -370,10 +371,21 @@ def model_defaults(*, model: str, saved: Mapping[str, JsonValue] | None = None) 
     return defaults
 
 
+def claude_defaults(*, model: str) -> dict[str, JsonValue]:
+    """Adaptive thinking for Claude models that support it, on Anthropic's own APIs.
+
+    Generic `thinking`, which core sends as adaptive thinking on these models, so a capability's own
+    thinking or effort still applies and Anthropic's default effort is used otherwise.
+    """
+    if provider_of(model) not in ('anthropic', 'gateway/anthropic', 'claude-code'):
+        return {}
+    claude = anthropic_model_profile(_model_name(model)) or {}
+    return {'thinking': True} if claude.get('anthropic_supports_adaptive_thinking', False) else {}
+
+
 def gpt_defaults(*, model: str) -> dict[str, JsonValue]:
     """Pax's reasoning defaults for GPT-6 and GPT-5.6 families, whichever provider serves them."""
-    name = model.partition(':')[2] if ':' in model else model
-    name = name.rsplit('/', 1)[-1]
+    name = _model_name(model)
     if not re.match(r'^gpt-(?:6(?:\.\d+)?|5\.6)(?:$|[-:])', name):
         return {}
     return {
@@ -402,6 +414,12 @@ def default_model_settings(
         defaults.pop('codex_speed', None)
     defaults = {key: value for key, value in defaults.items() if key not in saved}
     return ModelSettingsForm.model_validate(defaults).to_model_settings()
+
+
+def _model_name(model: str) -> str:
+    """The name without provider or namespace: `openrouter:openai/gpt-6` gives `gpt-6`."""
+    name = model.partition(':')[2] if ':' in model else model
+    return name.rsplit('/', 1)[-1]
 
 
 def model_settings_from_json(values: dict[str, JsonValue], *, model: str | None = None) -> ModelSettingsForm:

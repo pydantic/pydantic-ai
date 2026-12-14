@@ -5705,3 +5705,18 @@ async def test_cloudflare_flux1_steps_sent_as_steps():
     body = json.loads(requests[0].content)
     assert body['steps'] == 8
     assert 'num_steps' not in body
+
+
+@pytest.mark.parametrize(
+    ('url', 'recorded'),
+    [
+        ('https://user:s3cret@proxy.example/v1/?key=abc', 'https://proxy.example/v1/?key=REDACTED-839e15dc'),
+        ('https://proxy.example/v1/', 'https://proxy.example/v1/'),
+    ],
+)
+def test_image_generation_result_records_provider_url_without_credentials(url: str, recorded: str):
+    """Unit test: the redaction is shared with `ModelResponse`, whose end-to-end run is covered in
+    `test_run_with_credential_in_base_url` in `tests/test_server_state.py`; no recording has a credential in its URL."""
+    image = GeneratedImage(content=BinaryImage(data=TINY_PNG, media_type='image/png'))
+    result = ImageGenerationResult([image], prompt='a', model_name='m', provider_name='p', provider_url=url)
+    assert result.provider_url == recorded
