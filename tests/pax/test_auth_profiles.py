@@ -7,7 +7,9 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from anthropic import AsyncAnthropic
 from inline_snapshot import snapshot
+from openai import AsyncOpenAI
 from pydantic import SecretStr
 from rich.console import Console
 
@@ -15,6 +17,7 @@ from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, override_allow_model_requests
+from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
@@ -246,7 +249,7 @@ async def test_core_providers_need_a_profile_and_an_api_key(monkeypatch: pytest.
         save_key_connection(account='openai@work', token=KeyReference(name='GONE'), value='{}')
 
 
-@pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'vllm'])
+@pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'anthropic-compatible', 'vllm'])
 @pytest.mark.parametrize('cancel', [False, True])
 async def test_connection_profiles_reuse_the_connection_prompt(
     monkeypatch: pytest.MonkeyPatch, provider: str, *, cancel: bool
@@ -257,8 +260,8 @@ async def test_connection_profiles_reuse_the_connection_prompt(
         assert console is shell, 'the sign-in prints through the shell console, into the transcript'
         return None if cancel else openrouter.Connection(token=SecretStr('or-key'))
 
-    async def compatible_prompt(provider: str) -> compatible.Connection | None:
-        assert provider == 'openai-compatible'
+    async def compatible_prompt(name: str) -> compatible.Connection | None:
+        assert name == ('anthropic-compatible' if provider == 'anthropic-compatible' else 'openai-compatible')
         return None if cancel else compatible.Connection(url='http://lab:8000/v1', token=SecretStr('lab-key'))
 
     monkeypatch.setattr(openrouter, 'prompt_connection', openrouter_prompt)
@@ -272,12 +275,13 @@ async def test_connection_profiles_reuse_the_connection_prompt(
     assert load_codex_credentials(account=provider) is None
     build = openrouter.model if provider == 'openrouter' else compatible.model
     built = build(f'{provider}@lab:openai/x')
-    assert isinstance(built, OpenAIChatModel)
+    assert isinstance(built, AnthropicModel if provider == 'anthropic-compatible' else OpenAIChatModel)
     assert built.model_name == 'openai/x'
+    assert isinstance(built.client, AsyncAnthropic | AsyncOpenAI)
     assert built.client.api_key == ('or-key' if provider == 'openrouter' else 'lab-key')
 
 
-@pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'vllm'])
+@pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'anthropic-compatible', 'vllm'])
 def test_connection_profile_errors_name_the_profile_login(provider: str) -> None:
     build = openrouter.model if provider == 'openrouter' else compatible.model
     with pytest.raises(UserError, match=f'Connect first through /login {provider}@lab'):
