@@ -13,7 +13,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import hosted
+from pydantic_ai_pax.models import CONNECTIONS, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, parse_model, with_profile
 from pydantic_ai_pax.plugins import (
     ModelProvider,
@@ -217,11 +217,13 @@ class ModelResolver:
             ref = _parse(name)
         provider = self.plugins().get(ref.provider)
         _check_built(ref.provider, built, plugin=provider is not None)
-        if ref.provider in ('openrouter', 'vllm', 'github-copilot'):
-            from pydantic_ai_pax.models import github_copilot, openrouter, vllm
+        if ref.provider in (*CONNECTIONS, 'github-copilot'):
+            from pydantic_ai_pax.models import compatible, github_copilot, openrouter
 
-            build = {'openrouter': openrouter.model, 'vllm': vllm.model, 'github-copilot': github_copilot.model}
-            return await to_thread.run_sync(partial(build[ref.provider], name, **endpoint), abandon_on_cancel=True)
+            build = {'openrouter': openrouter.model, 'github-copilot': github_copilot.model}.get(
+                ref.provider, compatible.model
+            )
+            return await to_thread.run_sync(partial(build, name, **endpoint), abandon_on_cancel=True)
         if ref.provider == 'openai-codex':
             auth = self.codex_auth()
             return await auth.model(name, **endpoint)
