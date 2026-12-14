@@ -122,7 +122,7 @@ def pixeltable_catalog(pixeltable_home: None) -> None:
     """
     import pixeltable as pxt
 
-    pxt.list_tables()  # Its first call in a process starts the catalog.
+    pxt.list_tables()
 
 
 @pytest.fixture(scope='session', autouse=True)
