@@ -450,6 +450,7 @@ class RenderParameterTransports(ParameterTransports):
 
     # `RenderFunctionCallTransport` dumps the arguments by alias.
     _function_args_by_alias = True
+    _function_args_round_trip = True
 
     def __init__(self, codec: Callable[[], RenderRunContextCodec[Any]], *, engine_spec: DurabilityEngineSpec) -> None:
         self._codec = codec
