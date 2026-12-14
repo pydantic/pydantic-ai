@@ -1722,10 +1722,12 @@ class TestProtectedCommandWords:
             'cmd.exe/c "echo x > .pax\\y"',
             'cmd /r "echo x > .pax\\y"',
             'cmd /c/q "echo x > .pax\\y"',
+            'C:\\Windows\\System32\\cmd.exe/c "echo x > .pax\\y"',
+            '"C:\\Windows\\System32\\cmd.exe"/c "echo x > .pax\\y"',
             'cmd /d/c "echo hi"',
             'cmd /q "echo x > .pax\\y"',
         ]
-        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:6]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:8]
 
     async def test_a_string_piped_into_invoke_expression_is_checked(self) -> None:
         commands = [

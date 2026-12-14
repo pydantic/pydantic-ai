@@ -91,8 +91,8 @@ _INVOKE_EXPRESSIONS = frozenset({'iex', 'invoke-expression'})
 _WINDOWS_SHELLS = _POWERSHELLS | _SHELLS | {'cmd'}
 """The programs on Windows whose scripts are looked into."""
 
-_CMD_SWITCHES = re.compile(r'(cmd(?:\.exe)?)?(?:/[a-z](?::[^/]*)?)+', re.IGNORECASE)
-"""`cmd`'s switches as it reads them, run together or after the program's name, as in `/d/c` or `cmd/c`."""
+_CMD_SWITCHES = re.compile(r'((?:[^/]*\\)?cmd(?:\.exe)?)?(?:/[a-z](?::[^/]*)?)+', re.IGNORECASE)
+"""`cmd`'s switches as it reads them, run together or after the program's name or path, as in `/d/c` or `cmd/c`."""
 
 _CMD_SCRIPT_SWITCHES = frozenset('ckr')
 """The `cmd` switches that run the command text that follows them: `/c`, `/k` and `/r`."""
@@ -761,7 +761,7 @@ def _tokens(command: str, *, posix: bool, grouping: bool = False, keep_quotes: b
 
 
 def _program(word: str) -> str:
-    """The program a Windows word names: its file name in lowercase, without `.exe`."""
+    """The program a Windows word names: its file name in lowercase, without `.exe`, or `cmd` for `cmd/c`."""
     if (switches := _CMD_SWITCHES.fullmatch(word)) and switches[1]:
         return 'cmd'
     return word.replace('\\', '/').rsplit('/', 1)[-1].lower().removesuffix('.exe')
