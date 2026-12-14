@@ -22,21 +22,42 @@ If you're using a web framework not based on Starlette (e.g. Django or Flask) or
 Besides the request, [`VercelAIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.dispatch_request] takes the agent, the same optional arguments as [`Agent.run_stream_events()`](../agent.md#running-agents), an optional `on_complete` callback for successful runs, and an optional `on_cancel` callback for cancelled runs. Both callbacks can optionally yield additional Vercel AI events.
 
 ```py {title="dispatch_request.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
 from pydantic_ai import Agent
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 agent = Agent('{{ openai:medium }}')
 
 app = FastAPI()
 
+store = InMemoryConversationStore()  # (1)!
+
+
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
+
+
 @app.post('/chat')
 async def chat(request: Request) -> Response:
-    return await VercelAIAdapter.dispatch_request(request, agent=agent)
+    user_id = authenticated_user_id(request)  # (2)!
+    return await VercelAIAdapter.dispatch_request(
+        request,
+        agent=agent,
+        conversation_store=store,  # (3)!
+        conversation_scope=user_id,
+    )
 ```
+
+1. Use a database-backed store in production; see [Persistence](../persistence.md).
+2. The signed-in user's stable ID from your own authentication, never an ID the client sends: the scope is what keeps one user from reading or appending to another's conversation.
+3. The default `request_limit` of 50 counts model requests across the whole conversation, not each turn, and a failed run isn't saved, so a conversation that reaches it can't continue. Pass `usage_limits` sized for a whole chat; see [Usage limits](./overview.md#saving-to-a-conversation-store). Whether the default should cap a whole stored conversation is an open question: [#16915](https://github.com/pydantic/pydantic-ai/issues/16915).
+
+The `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which we recommend over letting `useChat` hold it; see [why](./overview.md#keeping-the-history-on-the-server).
 
 ### Advanced Usage
 
@@ -49,15 +70,17 @@ If you're using a web framework not based on Starlette (e.g. Django or Flask) or
 3. The [`VercelAIAdapter.encode_stream()`][pydantic_ai.ui.UIAdapter.encode_stream] method encodes the stream of Vercel AI events as SSE (HTTP Server-Sent Events) strings, which you can then return as a streaming response.
     - You can also use [`VercelAIAdapter.streaming_response()`][pydantic_ai.ui.UIAdapter.streaming_response] to generate a Starlette/FastAPI streaming response directly from the Vercel AI event stream returned by `run_stream()`.
 
+To keep the history on the server here too, pass the same `conversation_store` and `conversation_scope` to the `VercelAIAdapter()` constructor, or to [`VercelAIAdapter.from_request()`][pydantic_ai.ui.UIAdapter.from_request].
+
 !!! note
     This example uses FastAPI, but can be modified to work with any web framework.
 
 ### Cancellation
 
-When a run ends in [first-party cancellation](../agent.md#cancelling-a-run) — `ctx.cancel()` from a tool, `AgentRun.cancel()`, a [`CancellationToken`][pydantic_ai.CancellationToken] your server wires to a cancel endpoint, or a [`timeout=`](../timeouts.md#bounding-a-whole-run) running out — the adapter emits a Vercel `abort` chunk, whose `reason` says whether the run was cancelled or timed out. [`useChat`](https://ai-sdk.dev/docs/reference/ai-sdk-ui/use-chat) keeps the partial message and reports `isAbort` to `onFinish` instead of entering an error state. Pass an `on_cancel` callback to persist the resumable message history, as shown in the example below.
+When a run ends in [first-party cancellation](../agent.md#cancelling-a-run) — `ctx.cancel()` from a tool, `AgentRun.cancel()`, a [`CancellationToken`][pydantic_ai.CancellationToken] your server wires to a cancel endpoint, or a [`timeout=`](../timeouts.md#bounding-a-whole-run) running out — the adapter emits a Vercel `abort` chunk, whose `reason` says whether the run was cancelled or timed out. [`useChat`](https://ai-sdk.dev/docs/reference/ai-sdk-ui/use-chat) keeps the partial message and reports `isAbort` to `onFinish` instead of entering an error state. Pass an `on_cancel` callback to persist the resumable message history, as shown in the example below. If `on_cancel` raises, an `error` chunk takes the place of `abort` (see [Usage with Starlette/FastAPI](./overview.md#usage-with-starlettefastapi)). The run was still cancelled, so no `finish` chunk follows, as after `abort`.
 
 !!! note "Client disconnects are external cancellation"
-    Calling `stop()` on the client aborts the browser's request, which the server sees as a *disconnect*, not a first-party cancellation. That tears the run down as an external `asyncio.CancelledError` (see [the two kinds of cancellation](../agent.md#cancelling-a-run)), so no `abort` chunk is emitted and `on_cancel` does not fire — and the client has disconnected anyway. To get the `abort` chunk and run `on_cancel` on a stop gesture, keep the stream connected and cancel the run *first-party*: give the run a [`CancellationToken`][pydantic_ai.CancellationToken] and expose a separate endpoint (e.g. `POST /chat/{id}/cancel`) that calls `token.cancel()`.
+    Calling `stop()` on the client aborts the browser's request, which the server sees as a *disconnect*, not a first-party cancellation. That tears the run down as an external `asyncio.CancelledError` (see [the two kinds of cancellation](../agent.md#cancelling-a-run)), so no `abort` chunk is emitted and `on_cancel` does not fire — and the client has disconnected anyway. To get the `abort` chunk and run `on_cancel` on a stop gesture, keep the stream connected and cancel the run *first-party*: give the run a [`CancellationToken`][pydantic_ai.CancellationToken] and expose a separate endpoint (e.g. `POST /chat/{id}/cancel`) that calls `token.cancel()`. To have `on_cancel` fire on a disconnect itself, as a server that stores partial turns needs, [detach the run from the request](./overview.md#handling-a-client-disconnect).
 
 !!! note
     The in-memory token registry below requires a single server process or sticky routing. In a multi-worker deployment, route the cancel request to the worker that owns the run using shared coordination such as a message broker.
@@ -186,6 +209,7 @@ The supported chunk types are [`DataChunk`][pydantic_ai.ui.vercel_ai.response_ty
 [`SourceDocumentChunk`][pydantic_ai.ui.vercel_ai.response_types.SourceDocumentChunk],
 and [`FileChunk`][pydantic_ai.ui.vercel_ai.response_types.FileChunk].
 Unlike emitted events, these are part of the message and survive a message-history round-trip, which is what you want for data the frontend must be able to rebuild, such as the source URLs behind an answer; the trade-off is that they are sent when the tool returns rather than while it runs.
+That includes a JSON round trip, such as [storing the history](../message-history.md#storing-and-loading-messages-to-json) or a [durable execution](../durable_execution/overview.md) engine journaling the tool result, which turns a chunk into a `dict`: the adapter validates a metadata `dict` with a `type` key back into its chunk. So a `dict` in `metadata` that matches one of these chunks' fields exactly is sent as that chunk, even if your application wrote it as a plain `dict`.
 
 ```python {title="vercel_ai_tool_chunks.py"}
 from pydantic_ai import Agent, ToolReturn
@@ -220,7 +244,7 @@ async def search_docs(query: str) -> ToolReturn:
 Vercel AI SDK [client-side tools](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-tool-usage#client-side-tools) run in the browser and submit their result back to the server, where Pydantic AI resolves them as [external tool calls](../deferred-tools.md#external-tool-execution). Such a tool can return a file by putting a shape in its output that matches one of Pydantic AI's [multimodal content types](../input.md); Pydantic AI deserializes it into that type (via the same `ToolReturnContent` union used for round-tripping) before the run continues. Use the type's snake_case field names — these are validated as Pydantic AI models, not Vercel-cased payloads, so `media_type` deserializes but `mediaType` stays an opaque dict. A URL shape may carry `media_type`; when it's absent, `null` or empty, the adapter infers one from the URL. A URL it can't infer a media type from reaches the agent as an ordinary mapping instead of as a file, unless `media_type` is `null`, which is how Pydantic AI itself dumps such a URL: then it's a file with no media type. An output that does spell out one of the shapes below *is* that file, and the keys the type doesn't declare are dropped with the mapping — so keep `kind` off any output you want handed back verbatim. Three shapes are supported:
 
 - **Inline bytes** — a [`BinaryContent`][pydantic_ai.messages.BinaryContent] shape, `{ kind: 'binary', media_type: 'image/png', data: <bytes> }` (image media types become [`BinaryImage`][pydantic_ai.messages.BinaryImage]). The `data` field accepts a base64 string, or the raw byte shapes a JavaScript frontend produces when it forwards a `Uint8Array` or Node `Buffer` through `JSON.stringify` without encoding it first (`{ "0": 137, "1": 80, ... }` or `{ "type": "Buffer", "data": [137, 80, ...] }`) — all normalized to bytes at the wire boundary, so a client-side tool can return binary data without base64-encoding it by hand.
-- **A file URL** — a [`FileUrl`][pydantic_ai.messages.FileUrl] shape such as `{ kind: 'image-url', url: 'https://example.com/chart.png' }` or `{ kind: 'document-url', url: 'https://example.com/report.pdf' }`. This is often more efficient than inlining the bytes, since only the reference crosses the wire and the provider fetches the file directly — a good fit when the file already lives at a URL the frontend trusts. The URL is honored only if its scheme passes the adapter's [`allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] allowlist (`http`/`https` by default); see the [trust model](#trust-model).
+- **A file URL** — a [`FileUrl`][pydantic_ai.messages.FileUrl] shape such as `{ kind: 'image-url', url: 'https://example.com/chart.png' }` or `{ kind: 'document-url', url: 'https://example.com/report.pdf' }`. This is often more efficient than inlining the bytes, since only the reference crosses the wire and the provider fetches the file directly — a good fit when the file already lives at a URL the frontend trusts. The URL is honored only if its scheme passes the adapter's [`allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] allowlist (`http`/`https` by default). A URL that names a file in the provider's storage, such as a Cloud Storage URL on `storage.googleapis.com`, a Gemini Files API URL or a URL without a scheme, or that the provider fetches with the application's credentials, such as a YouTube URL, is honored only when [`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files] is `True`, as for a provider-hosted file below; see the [trust model](#trust-model).
 - **A provider-hosted file** — an [`UploadedFile`][pydantic_ai.messages.UploadedFile] shape, `{ kind: 'uploaded-file', file_id: 'file-123', provider_name: 'openai' }`, referencing a file already uploaded to the provider's storage. Honored only when [`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files] is `True`, since the server resolves it against the provider's file API using its own credentials.
 
 ## Message metadata
@@ -239,7 +263,7 @@ When streaming, the timestamp is also emitted as a Vercel AI `message-metadata` 
 
 ## Trust model
 
-Vercel AI's request `messages` array is fully client-controlled, and the protocol round-trips approval responses and tool results through the message history. The [`VercelAIAdapter`][pydantic_ai.ui.vercel_ai.VercelAIAdapter] applies defaults to strip untrusted parts before the agent runs — see [Trust model for client-submitted messages](./overview.md#trust-model-for-client-submitted-messages) in the UI adapter overview, which covers system prompts, file URL schemes, uploaded files ([`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files]), workspace references ([`strip_workspace_refs`][pydantic_ai.ui.UIAdapter.strip_workspace_refs]), and unresolved tool calls. Those defaults don't make client-submitted history authentic — see [Trust boundary for client-supplied history](../message-history.md#trust-boundary-for-client-supplied-history).
+Vercel AI's request `messages` array is fully client-controlled (one more reason to [keep the history on the server](#keeping-the-history-on-the-server)), and the protocol round-trips approval responses and tool results through the message history. The [`VercelAIAdapter`][pydantic_ai.ui.vercel_ai.VercelAIAdapter] applies defaults to strip untrusted parts before the agent runs — see [Trust model for client-submitted messages](./overview.md#trust-model-for-client-submitted-messages) in the UI adapter overview, which covers system prompts, file URL schemes, uploaded files ([`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files]), workspace references ([`strip_workspace_refs`][pydantic_ai.ui.UIAdapter.strip_workspace_refs]), and unresolved tool calls. Those defaults don't make client-submitted history authentic — see [Trust boundary for client-supplied history](../message-history.md#trust-boundary-for-client-supplied-history).
 
 ## Keeping the history on the server
 
@@ -337,7 +361,7 @@ client-submitted history alone cannot resume a sandbox. See
 
 To enable tool approval streaming, pass `sdk_version=6` to `dispatch_request`:
 
-```py {test="skip" lint="skip"}
+```py {test="skip - fragment: app is your web app" lint="skip"}
 @app.post('/chat')
 async def chat(request: Request) -> Response:
     return await VercelAIAdapter.dispatch_request(request, agent=agent, sdk_version=6)
@@ -351,7 +375,7 @@ When `sdk_version=6`, the adapter will:
 
 On the frontend, AI SDK UI's [`useChat`](https://ai-sdk.dev/docs/reference/ai-sdk-ui/use-chat) hook handles the approval flow. You can use the [`Confirmation`](https://ai-sdk.dev/elements/components/confirmation) component from AI Elements for a pre-built approval UI, or build your own using the hook's `addToolApprovalResponse` function.
 
-Tool approval responses are trusted from the request by design, matching the protocol's round-trip through `useChat`'s `addToolApprovalResponse` and the reference Next.js backend. The decision itself must be an actual JSON boolean: `approved` is strictly typed, so any stand-in — `1` or `"true"` as much as `0` or `"false"` — fails request validation rather than being coerced into a decision. With [`manage_message_history='server'`](overview.md#keeping-the-history-on-the-server), which is recommended for approval-gated tools, an approval has to answer a tool call that the stored history is waiting on: a request with an approval for a call that isn't pending is rejected with an `error` chunk, and no tool runs. If your application needs the approval decision itself tied to server-side state rather than the request, intercept [`DeferredToolRequests`][pydantic_ai.DeferredToolRequests], persist the approval IDs server-side, and pass explicit `deferred_tool_results` when resuming.
+Tool approval responses are trusted from the request by design, matching the protocol's round-trip through `useChat`'s `addToolApprovalResponse` and the reference Next.js backend. The decision itself must be an actual JSON boolean: `approved` is strictly typed, so any stand-in — `1` or `"true"` as much as `0` or `"false"` — fails request validation rather than being coerced into a decision. A `toolCallId` answered more than once with different answers, such as `approved: false` and then `approved: true`, is rejected with an `error` chunk, and no tool runs, since no single answer can be taken from them. An `approval-responded` part whose message also holds an output part for the same `toolCallId` is ignored. A conversation restored from a snapshot taken while the approved tool ran can hold both, and the output is the call's current state. With [`manage_message_history='server'`](overview.md#keeping-the-history-on-the-server), which is recommended for approval-gated tools, an approval has to answer a tool call that the stored history is waiting on: a request with an approval for a call that isn't pending is rejected with an `error` chunk, and no tool runs. Repeating the same answer for a pending call is accepted. If your application needs the approval decision itself tied to server-side state rather than the request, intercept [`DeferredToolRequests`][pydantic_ai.DeferredToolRequests], persist the approval IDs server-side, and pass explicit `deferred_tool_results` when resuming.
 
 ## Tool input validation
 
@@ -359,7 +383,9 @@ Tool approval responses are trusted from the request by design, matching the pro
 
 When validation fails, the adapter emits `tool-input-error` instead of `tool-input-available`. The chunk carries the same `tool_call_id`, `tool_name`, and `input` (the raw arguments) plus an `error_text` field rendered from the message that will be sent back to the model. A [`'redacted'`](./overview.md#what-a-placeholder-replaces) tool's `error_text` is the placeholder instead, and a `'private'` tool's call isn't sent at all. When the validation failure is retryable, the agent retries the call (subject to the tool's `retries` setting) and emits a new `tool-input-(available|error)` for each attempt; when a custom validator raises [`ToolFailed`][pydantic_ai.exceptions.ToolFailed], the failure is terminal and no retry follows.
 
-A call that isn't executed because a final result was already processed (see [`end_strategy`](../output.md#parallel-output-tool-calls)) isn't validated either. It gets `tool-input-available` with its raw arguments, followed by `tool-output-available` carrying the "not executed" return recorded in message history.
+A call that isn't executed because a final result was already processed (see [`end_strategy`](../output.md#parallel-output-tool-calls)) isn't validated either. With `sdk_version=6` or later, it gets `tool-input-error` with its raw arguments, and the "not executed" return recorded in message history as its `error_text`. That includes a second output tool call, whose return reads "Output tool not used - a final result was already processed." With `sdk_version=5`, which has no `tool-input-error` chunk, such a call gets `tool-input-available` with its raw arguments, followed by `tool-output-available` carrying the "not executed" return. The return's [`outcome='skipped'`][pydantic_ai.messages.BaseToolReturnPart.outcome] rides the `tool-input-error` chunk's `providerMetadata` with `sdk_version=6` or later (the `tool-output-available` chunk of `sdk_version=5` has no slot for it), and `dump_messages` writes it into the part's metadata on every version. When the frontend sends the conversation back, the call loads again with `outcome='skipped'`, so a frontend can hide or style skipped calls by that field instead of matching the text.
+
+With `sdk_version=6` or later, a call that a run error cut off after its arguments were streamed but before it ran gets `tool-input-error` too, with "Tool execution was interrupted by an error." as its `error_text`. So does an output tool call that a cancellation cut off before it was validated, with "The tool call was interrupted before a result was produced." None of these calls reach the frontend's `onToolCall`: a `tool-input-available` without `providerExecuted` would have the frontend run a call the server discarded. A function tool call that a cancellation cut off before it ran isn't closed at all: the stream ends with an `abort` chunk, which doesn't run it either. When the frontend sends the conversation back, each call closed with `tool-input-error` loads with its arguments and the outcome recorded in message history.
 
 ## System prompts and instructions
 

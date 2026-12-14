@@ -25,6 +25,8 @@ from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.ui.menus.field_menu import is_save_and_close
 from pydantic_ai_pax.ui.menus.plugin_menu import Configure, PluginMenu, open_plugins_menu
 
+pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
+
 
 def unstyled(text: str) -> str:
     return re.sub(r'\x1b\[[0-9;]*m', '', text)
@@ -72,7 +74,7 @@ def make_loader(tmp_path: Path, *names: str, tuned: tuple[str, ...] = ()) -> Plu
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
 
 
@@ -111,6 +113,30 @@ def test_describe_reads_source_without_importing_it(tmp_path: Path, monkeypatch:
     assert text('clai_described:Plain') == 'The module.'
     assert text('clai_described:missing') == 'The module.'
     assert text('clai_described') == 'The module.'
+    (tmp_path / 'clai_bell.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin\nclass _Base(Plugin):\n    """Not this."""\n'
+        'class Bell(Plugin[None]):\n    """Ring the bell."""\n'
+    )
+    assert text('clai_bell') == 'Ring the bell.', 'a module-only factory reads its one plugin class'
+    (tmp_path / 'clai_bell_doc.py').write_text(
+        '"""The module."""\nfrom pydantic_ai_pax.plugins import Plugin\nclass Bell(Plugin):\n    """Ring."""\n'
+    )
+    assert text('clai_bell_doc') == 'The module.', "a module's own docstring wins over its plugin class's"
+    assert text('bell', path=tmp_path / 'clai_bell.py') == 'Ring the bell.'
+    (tmp_path / 'clai_pair.py').write_text(
+        'from pydantic_ai_pax import plugins\nclass A(plugins.Plugin):\n    """A."""\nclass B(plugins.Plugin):\n    """B."""\n'
+    )
+    assert text('clai_pair') == '', 'with several plugin classes, none is the description'
+    assert text('clai_pair:B') == 'B.'
+    (tmp_path / 'clai_alias.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin as PaxPlugin\nclass Bell(PaxPlugin):\n    """Aliased."""\n'
+    )
+    assert text('clai_alias') == 'Aliased.'
+    (tmp_path / 'clai_inherited.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin\nclass _Base(Plugin):\n    pass\n'
+        'class Bell(_Base):\n    """Inherited."""\n'
+    )
+    assert text('clai_inherited') == 'Inherited.'
     assert text('x', path=tmp_path / 'clai_described.py') == 'The module.'
     assert text('x', path=tmp_path / 'clai_removed.py') == ''
     assert text('clai_late') == ''
@@ -149,7 +175,7 @@ def test_listing_parses_each_source_once_until_it_changes(tmp_path: Path, monkey
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(PluginSettings(id='tools', factory='clai_listed_stock', enabled=False),),
     )
     parsed: list[str | bytes] = []
@@ -190,7 +216,7 @@ def test_remove_refreshes_the_restored_description(tmp_path: Path, monkeypatch: 
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(PluginSettings(id='tools', factory='clai_description_cache.stock', enabled=False),),
     )
     menu = PluginMenu(loader, apply=run_now)
@@ -510,7 +536,7 @@ def test_rows_name_the_origin_and_status(tmp_path: Path) -> None:
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(PluginSettings(id='shipped', factory='clai_missing.shipped'),),
         project=(PluginSettings(id='filed', factory='clai_missing.filed', enabled=False),),
     )

@@ -1,7 +1,7 @@
 from importlib.metadata import version as _metadata_version
 
 from ._cancel import CancellationToken
-from ._json_schema import UseEnumMemberDocstrings
+from ._json_schema import UseAsRubric, UseEnumMemberDocstrings
 from .agent import (
     Agent,
     AgentModelSettings,
@@ -17,7 +17,7 @@ from .agent import (
     capture_run_conversation,
     capture_run_messages,
 )
-from .agent.spec import AgentSpec
+from .agent.spec import AgentSpec, CapabilityNamespace
 from .capabilities import AgentCapability, AgentInstructions, Capability, CapabilityFunc, SourcedInstruction
 from .concurrency import (
     AbstractConcurrencyLimiter,
@@ -49,6 +49,8 @@ from .exceptions import (
     ModelConnectionError,
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
+    ModelFeature,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelInvalidResponseError,
     ModelNotFoundError,
@@ -62,9 +64,11 @@ from .exceptions import (
     ModelServerError,
     ModelTimeoutError,
     ModelUnavailableError,
+    OutputRetriesExceeded,
     OutputTokenLimitExceeded,
     PartialRubricWarning,
     PydanticAIDeprecationWarning,
+    RequestLimitApproachingWarning,
     RequestTimeoutSetting,
     RetryModelRequest,
     RunCancelled,
@@ -73,6 +77,7 @@ from .exceptions import (
     SkipToolExecution,
     SkipToolValidation,
     ToolFailed,
+    ToolRetriesExceeded,
     TransportPhase,
     UndrainedPendingMessagesError,
     UnexpectedModelBehavior,
@@ -90,6 +95,7 @@ from .images import (
     ImageGenerationSettings,
     ImageGenerator,
 )
+from .in_flight import InFlightWorkEvent
 from .messages import (
     AgentInstructionSource,
     AgentStreamEvent,
@@ -116,6 +122,7 @@ from .messages import (
     CitationAnchor,
     CitationSource,
     CompactionEndEvent,
+    CompactionKind,
     CompactionPart,
     CompactionReason,
     CompactionRecord,
@@ -123,6 +130,8 @@ from .messages import (
     ContentCitationAnchor,
     CustomEvent,
     DataCapabilityPart,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     DocumentCitationSource,
@@ -140,6 +149,7 @@ from .messages import (
     ImageFormat,
     ImageMediaType,
     ImageUrl,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionCapabilityPart,
     InstructionChangePolicy,
@@ -236,6 +246,7 @@ from .output import (
     NativeOutput,
     PendingModelResponse,
     PromptedOutput,
+    Rubric,
     StructuredDict,
     TextOutput,
     ToolOutput,
@@ -257,6 +268,7 @@ from .tools import (
     DeferredToolResults,
     RunContext,
     Tool,
+    ToolAnnotations,
     ToolApproved,
     ToolDefinition,
     ToolDenied,
@@ -291,6 +303,7 @@ __all__: tuple[str, ...] = (
     'AgentRetries',
     'CompactionOptions',
     'AgentSpec',
+    'CapabilityNamespace',
     'EndStrategy',
     'CallToolsNode',
     'ModelRequestNode',
@@ -344,16 +357,21 @@ __all__: tuple[str, ...] = (
     'ModelAuthenticationError',
     'ModelNotFoundError',
     'ModelSchemaTooComplexError',
+    'ModelFeature',
+    'ModelFeatureUnsupportedError',
     'ModelRequestTimeout',
     'ModelEmptyResponseError',
     'ModelInvalidResponseError',
     'FallbackExceptionGroup',
     'IncompleteToolCall',
     'OutputTokenLimitExceeded',
+    'OutputRetriesExceeded',
+    'ToolRetriesExceeded',
     'RunCancelled',
     'RunTimedOut',
     'MessageHistoryMutatedWarning',
     'DeprecatedModelWarning',
+    'RequestLimitApproachingWarning',
     'PartialRubricWarning',
     'EnumDocstringsUnavailableWarning',
     'PydanticAIDeprecationWarning',
@@ -392,6 +410,7 @@ __all__: tuple[str, ...] = (
     'DocumentCitationSource',
     'MarkerCitationAnchor',
     'WebCitationSource',
+    'CompactionKind',
     'CompactionPart',
     'CompactionReason',
     'CompactionRecord',
@@ -404,6 +423,7 @@ __all__: tuple[str, ...] = (
     'CapabilitySource',
     'CapabilityPartVoice',
     'Authority',
+    'ImportedSource',
     'ModelSource',
     'DataCapabilityPart',
     'InstructionCapabilityPart',
@@ -420,9 +440,12 @@ __all__: tuple[str, ...] = (
     'DocumentMediaType',
     'DocumentUrl',
     'EnqueuedMessagesEvent',
+    'InFlightWorkEvent',
     'FileUrl',
     'FilePart',
     'DeferredToolRequestsEvent',
+    'DeferredToolCallsWaitEndEvent',
+    'DeferredToolCallsWaitStartEvent',
     'DeferredToolResultsEvent',
     'FinalResultEvent',
     'FinishReason',
@@ -499,6 +522,7 @@ __all__: tuple[str, ...] = (
     # tools
     'AgentNativeTool',
     'Tool',
+    'ToolAnnotations',
     'ToolDefinition',
     'RunContext',
     'DeferredToolRequests',
@@ -506,6 +530,7 @@ __all__: tuple[str, ...] = (
     'ToolApproved',
     'ToolDenied',
     'UseEnumMemberDocstrings',
+    'UseAsRubric',
     # toolsets
     'AbstractToolset',
     'AgentToolset',
@@ -551,6 +576,7 @@ __all__: tuple[str, ...] = (
     'StructuredDict',
     'Choice',
     'Choices',
+    'Rubric',
     'BoolCriteria',
     # template
     'TemplateStr',

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage the repository workflow policy for the public engine. Its dependencies are in
-# `.github/workflows/shared/engine-zai-requirements.txt`, which `shared/engine-zai.md` installs.
+# Stage the repository workflow policy for the public engine. Its dependencies are in the runtime lock of
+# the engine definition `.github/workflows/shared/engine-refuseless.md` imports, which that definition installs.
 set -euo pipefail
 mkdir -p /tmp/gh-aw/workflow-python
 cp -R .github/scripts/pydantic_ai_gh_aw_shim /tmp/gh-aw/workflow-python/

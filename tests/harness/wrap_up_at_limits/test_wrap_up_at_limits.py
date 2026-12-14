@@ -34,7 +34,10 @@ from pydantic_ai.settings import ToolChoice, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import SubAgent, SubAgents, WrapUpAtLimits
+from pydantic_ai_harness.compaction import CompactOnRequest, SummarizingCompaction
 from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, wrapped_up_by
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness.compaction._compact import CompactPastMessages
 
 from ._messages import wrap_ups
 
@@ -122,14 +125,12 @@ class _Researcher:
                 yield {index: DeltaToolCall(part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id)}
 
 
-def _agent(
-    model: _Researcher, looked_up: list[str], capability: WrapUpAtLimits[None] | None = None
-) -> Agent[None, str]:
+def _agent(model: _Researcher, looked_up: list[str], *capabilities: WrapUpAtLimits[None]) -> Agent[None, str]:
     clock = model.clock
     agent = Agent(
         FunctionModel(model, stream_function=model.stream),
         deps_type=type(None),
-        capabilities=[*([clock] if clock else []), capability or WrapUpAtLimits()],
+        capabilities=[*([clock] if clock else []), *(capabilities or [WrapUpAtLimits()])],
     )
 
     @agent.tool_plain
@@ -253,6 +254,77 @@ class TestWrapUpAtLimits:
         )
 
         assert wrap_ups(result.new_messages()) == [('Stop and summarize.', 'request_limit')]
+
+    @pytest.mark.parametrize(
+        ('prompts', 'expected'),
+        [
+            pytest.param(('first', 'second'), 'second', id='both-custom'),
+            pytest.param(('first', None), 'first', id='custom-first'),
+            pytest.param((None, 'second'), 'second', id='custom-later'),
+            pytest.param((None, None), DEFAULT_WRAP_UP_PROMPT, id='both-default'),
+        ],
+    )
+    async def test_two_on_one_agent_combine_into_one_with_the_later_custom_prompt(
+        self, prompts: tuple[str | None, str | None], expected: str
+    ) -> None:
+        model = _Researcher()
+        looked_up: list[str] = []
+        capabilities = [
+            WrapUpAtLimits[None]() if prompt is None else WrapUpAtLimits[None](prompt=prompt) for prompt in prompts
+        ]
+        agent = _agent(model, looked_up, *capabilities)
+
+        result = await agent.run('Research', usage_limits=UsageLimits(tool_calls_limit=2))
+
+        # One wrap-up prompt on the final request, which turns the function tools off once, not one per instance.
+        assert wrap_ups(result.new_messages()) == [(expected, 'tool_calls_limit')]
+        assert sorted(looked_up) == ['a1', 'b1']
+        assert [choice for choice, _, _ in model.requests] == [None, 'none']
+
+    @pytest.mark.parametrize(
+        ('margins', 'looked_up_steps', 'limit'),
+        [
+            pytest.param((10.0, 30.0), 2, 'timeout', id='larger-later'),
+            pytest.param((30.0, 10.0), 2, 'timeout', id='larger-first'),
+            pytest.param((None, 30.0), 2, 'timeout', id='first-unset'),
+            pytest.param((30.0, None), 2, 'timeout', id='later-unset'),
+            pytest.param((None, None), 4, 'request_limit', id='none-set'),
+        ],
+    )
+    async def test_two_on_one_agent_wrap_up_with_the_larger_timeout_margin(
+        self, margins: tuple[float | None, float | None], looked_up_steps: int, limit: str
+    ) -> None:
+        looked_up: list[str] = []
+        capabilities = [WrapUpAtLimits[None](timeout_margin=margin) for margin in margins]
+
+        # As in `test_timeout_margin_keeps_time_in_reserve`: a 30s margin wraps up at the third request. Without any
+        # margin, neither wraps up for time, so the run goes on to its request limit.
+        result = await _agent(_Researcher(_Clock(model_seconds=5)), looked_up, *capabilities).run(
+            'Research', usage_limits=UsageLimits(request_limit=5), timeout=100
+        )
+
+        assert len(looked_up) == 2 * looked_up_steps
+        assert wrapped_up_by(result.new_messages()) == limit
+
+    async def test_run_capability_replaces_agent_capability(self) -> None:
+        looked_up: list[str] = []
+        agent = _agent(
+            _Researcher(_Clock(model_seconds=5)),
+            looked_up,
+            WrapUpAtLimits(prompt='agent', timeout_margin=30.0),
+        )
+
+        # The run's instance replaces the agent's rather than combining with it: the agent's 30s margin would wrap up
+        # after 2 steps, while the run's default 0s margin runs 3 steps and sends only the run's prompt.
+        result = await agent.run(
+            'Research',
+            usage_limits=UsageLimits(request_limit=5),
+            timeout=100,
+            capabilities=[WrapUpAtLimits(prompt='run')],
+        )
+
+        assert len(looked_up) == 6
+        assert wrap_ups(result.new_messages()) == [('run', 'timeout')]
 
     def test_prompt_that_looks_like_a_frame_is_refused(self) -> None:
         with pytest.raises(UserError, match=r'WrapUpAtLimits\.prompt'):
@@ -488,3 +560,35 @@ class TestWrapUpAtLimits:
         )
 
         assert await WrapUpAtLimits[None]().before_model_request(ctx, request_context) is request_context
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize('on_request', [False, True], ids=['automatic', 'on_request'])
+    async def test_counts_a_summary_compaction_listed_after_it(self, on_request: bool) -> None:
+        """A summary request charged to the run's usage is counted before deciding, whatever the listing order."""
+        summaries = 0
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal summaries
+            summaries += 1
+            return ModelResponse(parts=[TextPart('summary')])
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if (info.model_settings or {}).get('tool_choice') == 'none':
+                return ModelResponse(parts=[TextPart('wrapped up')])
+            return ModelResponse(parts=[ToolCallPart('compact_context' if on_request else 'step', {})])
+
+        summarizer = SummarizingCompaction(model=FunctionModel(summarize), keep_tokens=0)
+        trigger = CompactOnRequest() if on_request else CompactPastMessages(2)
+        agent = Agent(FunctionModel(respond), capabilities=[WrapUpAtLimits(), trigger, summarizer])
+
+        @agent.tool_plain
+        def step() -> str:
+            return 'ok'
+
+        # Room for the summary and a turn after it: with one request fewer, the summary declines to spend the
+        # run's last turn and the run wraps up without it.
+        result = await agent.run('go', usage_limits=UsageLimits(request_limit=4))
+
+        assert summaries == 1
+        assert result.output == 'wrapped up'
+        assert wrapped_up_by(result.new_messages()) == 'request_limit'

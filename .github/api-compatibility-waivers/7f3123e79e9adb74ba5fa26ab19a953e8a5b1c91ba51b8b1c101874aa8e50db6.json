@@ -1,5 +1,5 @@
 {
-  "against": "v2.77.0",
-  "reason": "Harness 0.x: background compaction is removed in favor of idle compaction (ruling on the compaction design, #11395); `FallbackCompaction.before_run` only rejected `background_start` under durable execution; the inherited `AbstractCapability.before_run` no-op remains.",
+  "against": "v2.81.0",
+  "reason": "Harness 0.x: experimental background compaction is removed (Mike, 12 Dec 2026, answering Douwe on #15401); compact between runs with `agent.compact_history()` instead. `FallbackCompaction(background_start=...)` now raises `TypeError`, and its background-only members (`background_conversations`, `take_background_compaction`, `discard_background_compaction`, `aclose`) and hooks (`before_model_request`, `before_run`, `wrap_run`, `after_run`) are gone.",
   "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15401"
 }

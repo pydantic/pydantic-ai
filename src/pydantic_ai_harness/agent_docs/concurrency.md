@@ -81,9 +81,9 @@ before writing cleanup.
   one scope for the per-tool timeout, so a longer per-tool value replaces the
   agent default instead of being capped by it. A harness toolset that owns a
   transport owns its own deadline at that transport: `ShellToolset` passes
-  `timeout_seconds` to `workspace.run`, `LocalStackContainer` applies
+  `timeout` to `workspace.run`, `LocalStackContainer` applies
   `_startup_timeout` around readiness, `SubAgentToolset` applies
-  `timeout_seconds` with `asyncio.wait_for` around the child run. Do not stack
+  `timeout` with `asyncio.wait_for` around the child run. Do not stack
   a second scope over one of these.
 - A deadline cannot interrupt blocking sync work. `anyio.to_thread.run_sync`
   shields its wait, so an enclosing `fail_after` returns late and raises only
