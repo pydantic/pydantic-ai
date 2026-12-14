@@ -207,6 +207,13 @@ with try_import() as google_imports_successful:
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
 
+with try_import() as google_native_imports_successful:
+    from google.genai.types import CodeExecutionResult, ExecutableCode, Language, Outcome
+
+    from pydantic_ai.capabilities import NativeTool
+    from pydantic_ai.native_tools import CodeExecutionTool
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
+
 with try_import() as bedrock_imports_successful:
     from pydantic_ai.models.bedrock import BedrockConverseModel
     from pydantic_ai.providers.bedrock import BedrockProvider
@@ -4144,6 +4151,88 @@ def test_reload_leaves_a_computer_call_without_its_replay_data(provider: str) ->
     assert reloaded_call('0.1.10').provider_details is None
     if provider == 'openai':
         assert openai_stored_computer_call(reloaded_call('0.1.11')) is None
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+@pytest.mark.skipif(not google_native_imports_successful(), reason='google-genai native types not installed')
+@pytest.mark.parametrize('issuer, target', [('api', 'cloud'), ('cloud', 'api')])
+@pytest.mark.parametrize('signed', ['text', 'call'])
+async def test_reload_sends_native_parts_to_the_other_google_transport_as_the_server_held_history_does(
+    allow_model_requests: None, mocker: MockerFixture, signed: str, issuer: str, target: str
+) -> None:
+    """Gemini API and Google Cloud are both `google`, told apart by `canonical_system`, which the reload restores.
+
+    A response that holds native code execution parts beside a signed text or function call goes to a model on the
+    other transport as it does without a round trip, and as it does without the carrier: the same request, so the
+    restored `canonical_system` decides nothing the original history didn't.
+    """
+
+    def google_model(kind: str) -> GoogleModel:
+        provider = (
+            GoogleProvider(api_key='test')
+            if kind == 'api'
+            else GoogleCloudProvider(project='test', location='us-central1')
+        )
+        return GoogleModel('gemini-3-flash-preview', provider=provider)
+
+    def responses(model: GoogleModel, *parts: Sequence[Part]) -> MagicMock:
+        return mocker.patch.object(
+            model.client.aio.models,
+            'generate_content',
+            side_effect=[
+                GenerateContentResponse(
+                    candidates=[Candidate(content=Content(parts=list(response), role='model'))],
+                    model_version='gemini-3-flash-preview',
+                )
+                for response in parts
+            ],
+        )
+
+    async def run(kind: str, history: list[ModelMessage] | None, *parts: Sequence[Part]) -> list[ModelMessage]:
+        model = google_model(kind)
+        generate = responses(model, *parts)
+        agent = Agent(model, capabilities=[NativeTool(CodeExecutionTool())])
+
+        @agent.tool_plain
+        def lookup(q: int) -> str:
+            return 'found'  # pragma: no cover
+
+        result = await agent.run('Again' if history else 'Go', message_history=history)
+        sent.append(as_json(generate.call_args.kwargs['contents']))
+        return result.all_messages()
+
+    def as_json(value: object) -> JsonValue:
+        return TypeAdapter(JsonValue).validate_python(to_jsonable_python(value))
+
+    sent: list[JsonValue] = []
+    answer = (
+        Part(text='It prints 1.', thought_signature=b'text-sig')
+        if signed == 'text'
+        else Part(
+            function_call=GeminiFunctionCall(name='lookup', args={'q': 1}, id='call-1'), thought_signature=b'call-sig'
+        )
+    )
+    history = await run(
+        issuer,
+        None,
+        [
+            Part(
+                executable_code=ExecutableCode(code='print(1)', language=Language.PYTHON), thought_signature=b'code-sig'
+            ),
+            Part(code_execution_result=CodeExecutionResult(outcome=Outcome.OUTCOME_OK, output='1')),
+            answer,
+        ],
+        [Part(text='Done.')],
+    )
+    sent.clear()
+    await run(target, history, [Part(text='Again.')])
+    reload_11 = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+    reload_10 = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.10'))
+    await run(target, reload_11, [Part(text='Again.')])
+    await run(target, reload_10, [Part(text='Again.')])
+    server_held, carried, uncarried = sent
+    assert carried == server_held == uncarried
 
 
 def _stamped_script(messages: list[ModelMessage]) -> list[ModelResponsePart]:
