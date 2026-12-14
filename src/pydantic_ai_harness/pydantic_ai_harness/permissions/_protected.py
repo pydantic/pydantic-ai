@@ -17,6 +17,9 @@ from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_segmen
 _OPERATORS = ';&|()<>'
 """Characters the shell reads as operators outside quotes, which split words like whitespace does."""
 
+_COMMAND_ENDS = ';&|()'
+"""The `_OPERATORS` that end a command; the rest, `<` and `>`, redirect."""
+
 _GROUPING_OPERATORS = ';&|<>'
 """`_OPERATORS` without parentheses, to read a pattern's group, as in `*(D)` or `@(.pax)`, as part of its word too."""
 
@@ -862,30 +865,51 @@ def _windows_scripts(words: list[str], raw: list[str]) -> list[str]:
     return positional
 
 
+def _is_operator(token: str) -> bool:
+    """Whether `token` is a shell operator, as `;`, `&&` or `>`."""
+    return bool(token) and set(token) <= set(_OPERATORS)
+
+
+def _is_redirection(token: str) -> bool:
+    """Whether `token` is a redirection operator, as `>`, `2>&1`'s `>&` or `<`, whose next token is its target."""
+    return _is_operator(token) and not set(token) <= set(_COMMAND_ENDS)
+
+
+def _encoded_value(lexed: list[str], switch: int) -> int | None:
+    """The index of the value of the `-EncodedCommand` at `switch`, after any redirection; `None` if it has none."""
+    at = switch + 1
+    while at < len(lexed) and _is_redirection(lexed[at]):
+        at += 2
+    return at if at < len(lexed) and not _is_operator(lexed[at]) else None
+
+
 def _encoded_scripts(lexed: list[str], raw: list[str]) -> list[str]:
     """The scripts that the `-EncodedCommand` values of every PowerShell among the `lexed` tokens hold, decoded.
 
     A value belongs to the nearest PowerShell before its switch, up to that PowerShell's `-Command` or `-File`, or an
-    operator that ends its command. `raw` holds the same tokens with their quotes.
+    operator that ends its command. A redirection and its target are skipped. PowerShell trims a switch's padding.
+    `raw` holds the same tokens with their quotes.
     """
     scripts: list[str] = []
     reading = False
-    value = -1
+    resume = -1
     for j, word in enumerate(lexed):
-        name = _powershell_switch(word)
-        if j == value:
+        if j <= resume:
             continue
-        if set(word) <= set(_OPERATORS):
+        name = _powershell_switch(word.strip())
+        if _is_redirection(word):
+            resume = j + 1
+        elif _is_operator(word):
             reading = False
         elif _program(word) in _POWERSHELLS:
             reading = True
         elif not (reading and name):
             continue
-        elif _is_encoded_command_switch(name) and j + 1 < len(lexed) and not set(lexed[j + 1]) <= set(_OPERATORS):
-            scripts.append(_decoded_script(_script_text(raw[j + 1])))
-            value = j + 1
-        elif _is_script_switch('pwsh', word) or 'file'.startswith(name):
-            reading = False
+        elif not _is_encoded_command_switch(name):
+            reading = not (_is_script_switch('pwsh', word.strip()) or 'file'.startswith(name))
+        elif (value := _encoded_value(lexed, j)) is not None:
+            scripts.append(_decoded_script(_script_text(raw[value])))
+            resume = value
     return scripts
 
 

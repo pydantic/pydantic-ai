@@ -1755,6 +1755,27 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:7]
 
+    async def test_a_redirection_between_a_powershell_and_its_encoded_command_does_not_stop_the_decode(self) -> None:
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [
+            f'pwsh > log.txt -e {write}',
+            f'pwsh 2>&1 -e {write}',
+            f'pwsh < nul -e {write}',
+            f'pwsh -e > log.txt {write}',
+            f'cmd /c pwsh >nul -e {write}',
+            f'pwsh >log.txt -e {write}',
+            'pwsh >log.txt -e @@@@',
+            f'pwsh > log.txt -e {other}',
+            f'pwsh -e > log.txt {other}',
+            f'pwsh >log.txt ; pwsh -e {other}',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:7]
+
+    async def test_a_padded_powershell_encoded_command_switch_is_read_as_powershell_reads_it(self) -> None:
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [f'pwsh " -e" {write}', f'pwsh "-EncodedCommand " {write}', f'pwsh " -e" {other}']
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
     async def test_the_text_a_powershell_encoded_command_decodes_to_counts_for_the_dot_options(self) -> None:
         commands = [f'pwsh -e {_encoded("echo dotglob")}', f'pwsh -e {_encoded("echo hi")}']
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:1]
