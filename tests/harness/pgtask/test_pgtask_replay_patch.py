@@ -8,20 +8,21 @@ first attempt takes the patch and a later one that finds no answer recorded keep
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 import pytest
 
 pytest.importorskip('pgtask')
 
-from pgtask import get_current_task
+from pgtask import Task, get_current_task
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.pgtask import PGTaskDurability, _capability  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_harness.pgtask import PGTaskDurability
 
 from ._task import PGTaskDatabase, checkpoints, run_in_task
 
@@ -61,6 +62,7 @@ def _agent(capability: _AsksReplayPatch, model: _CountingModel | None = None) ->
     return Agent(
         FunctionModel(model.respond, model_name='fn'),
         name='patched',
+        deps_type=type(None),
         capabilities=[capability, PGTaskDurability()],
     )
 
@@ -139,7 +141,8 @@ async def test_a_resume_after_a_sleep_is_a_later_attempt(pgtask_db: PGTaskDataba
         task = get_current_task()
         assert task is not None
         attempts.append(task.attempt)
-        await task.sleep_for('nap', 0.05)
+        # pgtask suspends at any sleep that isn't recorded yet, however short.
+        await task.sleep_for('nap', 0)
         assert (await agent.run('go')).output == 'done'
 
     task_id = await run_in_task(pgtask_db, body, attempts=2)
@@ -164,26 +167,37 @@ async def test_the_runs_of_an_attempt_share_one_marker(pgtask_db: PGTaskDatabase
     assert [key for key in await checkpoints(pgtask_db, task_id) if key[0].startswith('pydantic_ai:patch:')] == [MARKER]
 
 
-async def test_a_failed_recording_fails_later_asks_in_the_attempt(
+async def test_a_failed_recording_fails_later_asks_and_the_next_attempt_records_it(
     pgtask_db: PGTaskDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A failed recording took the marker's occurrence, so asking again in the attempt fails rather than recording
-    the marker at the next occurrence, where no later attempt would find it.
+    the marker at the next occurrence, where no later attempt would find it. The next attempt records it in place.
     """
+    real_step = Task.step
 
-    async def failing_record(*args: object) -> bool:
-        raise ValueError('checkpoint failed')
+    async def step(task: Task, name: str, operation: Callable[[], Awaitable[object]], occurrence: int = 0) -> object:
+        if name == MARKER[0] and task.attempt == 1:
+            raise ValueError('checkpoint failed')
+        return await real_step(task, name, operation, occurrence=occurrence)
 
-    monkeypatch.setattr(_capability, '_record_patch_answer', failing_record)
-    agent = _agent(_AsksReplayPatch())
+    monkeypatch.setattr(Task, 'step', step)
+    capability = _AsksReplayPatch()
+    agent = _agent(capability)
 
     async def body(attempt: int) -> None:
-        with pytest.raises(ValueError, match='checkpoint failed'):
-            await agent.run('go')
-        with pytest.raises(RuntimeError, match="replay patch 'tests:replay_patch' failed earlier in this attempt"):
-            await agent.run('go')
+        if attempt == 1:
+            with pytest.raises(ValueError, match='checkpoint failed'):
+                await agent.run('go')
+            with pytest.raises(RuntimeError, match="replay patch 'tests:replay_patch' failed earlier in this attempt"):
+                await agent.run('go')
+        else:
+            assert (await agent.run('go')).output == 'done'
 
-    await run_in_task(pgtask_db, body)
+    task_id = await run_in_task(pgtask_db, body, attempts=2)
+
+    # The recording only reached pgtask in the second attempt, which keeps the old path.
+    assert capability.answers == [False]
+    assert (await checkpoints(pgtask_db, task_id))[MARKER] is False
 
 
 async def test_the_patch_applies_outside_a_task() -> None:
