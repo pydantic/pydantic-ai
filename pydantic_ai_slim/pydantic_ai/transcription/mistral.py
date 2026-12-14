@@ -47,8 +47,6 @@ LatestMistralTranscriptionModelNames = Literal[
 MistralTranscriptionModelName = str | LatestMistralTranscriptionModelNames
 """Possible Mistral transcription model names."""
 
-_MISTRAL_NON_CONTENT_SETTINGS = frozenset({'mistral_temperature'})
-
 _FILE_EXTENSIONS: dict[str, str] = {
     'audio/flac': 'flac',
     'audio/x-flac': 'flac',
@@ -120,7 +118,6 @@ class MistralTranscriptionModel(TranscriptionModel):
             'supported_timestamp_granularities': frozenset({'segment'}),
             'supports_keyterms': True,
             'supports_prompt': False,
-            'non_content_settings': _MISTRAL_NON_CONTENT_SETTINGS,
         }
 
     @property

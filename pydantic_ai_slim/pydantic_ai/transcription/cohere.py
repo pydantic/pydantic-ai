@@ -56,8 +56,6 @@ _FILE_EXTENSIONS: dict[str, str] = {
     'audio/wave': 'wav',
 }
 
-_COHERE_NON_CONTENT_SETTINGS = frozenset({'cohere_temperature', 'cohere_transcript_mode'})
-
 
 class CohereTranscriptionSettings(TranscriptionSettings, total=False):
     """Settings used for a Cohere audio transcription request (`POST /v2/audio/transcriptions`)."""
@@ -117,7 +115,6 @@ class CohereTranscriptionModel(TranscriptionModel):
             'supported_timestamp_granularities': frozenset({'word'}) if supports_timestamps else frozenset(),
             'supports_keyterms': False,
             'supports_prompt': False,
-            'non_content_settings': _COHERE_NON_CONTENT_SETTINGS,
         }
 
     @property

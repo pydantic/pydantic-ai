@@ -43,21 +43,6 @@ LatestDeepgramTranscriptionModelNames = Literal[
 DeepgramTranscriptionModelName = str | LatestDeepgramTranscriptionModelNames
 """Possible Deepgram transcription model names."""
 
-_DEEPGRAM_NON_CONTENT_SETTINGS = frozenset(
-    {
-        'deepgram_smart_format',
-        'deepgram_punctuate',
-        'deepgram_utterances',
-        'deepgram_paragraphs',
-        'deepgram_detect_language',
-        'deepgram_multichannel',
-        'deepgram_redact',
-        'deepgram_redact_usage',
-        'deepgram_mip_opt_out',
-        'deepgram_encoding',
-        'deepgram_sample_rate',
-    }
-)
 _NUMBER_ONLY_REDACT_VALUES = frozenset({'numbers', 'aggressive_numbers'})
 _RESERVED_EXTRA_QUERY_KEYS = frozenset({'callback', 'callback_method'})
 
@@ -161,7 +146,6 @@ class DeepgramTranscriptionModel(TranscriptionModel):
             'supported_timestamp_granularities': frozenset({'word', 'segment'}),
             'supports_keyterms': is_nova3,
             'supports_prompt': False,
-            'non_content_settings': _DEEPGRAM_NON_CONTENT_SETTINGS,
         }
 
     @property

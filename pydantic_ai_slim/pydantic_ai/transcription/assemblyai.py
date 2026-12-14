@@ -3,11 +3,10 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal, Required, cast
+from typing import Any, Literal, cast
 
 import anyio
 import httpx2
-from typing_extensions import TypedDict
 
 from pydantic_ai import _model_errors
 from pydantic_ai.exceptions import ModelAPIError, ModelTimeoutError, UserError
@@ -39,42 +38,10 @@ AssemblyAITranscriptionModelName = str | LatestAssemblyAITranscriptionModelNames
 
 _TRANSCRIPT_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 
-_ASSEMBLYAI_NON_CONTENT_SETTINGS = frozenset(
-    {
-        'assemblyai_fallback_models',
-        'assemblyai_speakers_expected',
-        'assemblyai_multichannel',
-        'assemblyai_language_detection',
-        'assemblyai_redact_pii',
-        'assemblyai_redact_pii_policies',
-        'assemblyai_poll_interval',
-        'assemblyai_delete_after_transcribe',
-    }
-)
-
-_ASSEMBLYAI_SECRET_SETTINGS = frozenset({'assemblyai_webhook'})
-_WEBHOOK_EXTRA_BODY_KEYS = frozenset({'webhook_url', 'webhook_auth_header_name', 'webhook_auth_header_value'})
 _PII_EXTRA_BODY_PAIRS = (
     ('assemblyai_redact_pii', 'redact_pii'),
     ('assemblyai_redact_pii_policies', 'redact_pii_policies'),
 )
-
-
-class AssemblyAIWebhook(TypedDict, total=False):
-    """Webhook configuration for AssemblyAI completion notifications.
-
-    Bundling `url` and its authentication header in one mapping keeps destination and credentials
-    bound together across shallow settings merges (`merge_transcription_settings`).
-    """
-
-    url: Required[str]
-    """Webhook URL for completion notifications."""
-
-    auth_header_name: str
-    """Header name sent with webhook requests."""
-
-    auth_header_value: str
-    """Secret header value sent with webhook requests."""
 
 
 class AssemblyAITranscriptionSettings(TranscriptionSettings, total=False):
@@ -108,9 +75,6 @@ class AssemblyAITranscriptionSettings(TranscriptionSettings, total=False):
 
     assemblyai_delete_after_transcribe: bool
     """Delete the transcript and any temporary upload on AssemblyAI immediately after fetching the completed result."""
-
-    assemblyai_webhook: AssemblyAIWebhook
-    """Webhook configuration for completion notifications (always stripped from OpenTelemetry spans)."""
 
 
 @dataclass(init=False, eq=False)
@@ -162,8 +126,6 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
             'supported_timestamp_granularities': frozenset({'word', 'segment'}),
             'supports_keyterms': True,
             'supports_prompt': is_stt3,
-            'non_content_settings': _ASSEMBLYAI_NON_CONTENT_SETTINGS,
-            'secret_settings': _ASSEMBLYAI_SECRET_SETTINGS,
         }
 
     @property
@@ -385,11 +347,6 @@ def _build_submit_body(
     _apply_feature_body(body, settings)
     if isinstance(extra_body := settings.get('extra_body'), dict):
         extra = cast(dict[str, Any], extra_body)
-        if settings.get('assemblyai_webhook') is not None and not _WEBHOOK_EXTRA_BODY_KEYS.isdisjoint(extra):
-            raise UserError(
-                'Cannot combine `assemblyai_webhook` with raw `webhook_*` fields in `extra_body`; '
-                'configure the webhook URL and auth headers together in `assemblyai_webhook`.'
-            )
         for setting_key, wire_key in _PII_EXTRA_BODY_PAIRS:
             if settings.get(setting_key) is not None and wire_key in extra:
                 raise UserError(f'Cannot set both `{setting_key}` and `extra_body[{wire_key!r}]`.')
@@ -397,7 +354,7 @@ def _build_submit_body(
     if body.get('webhook_auth_header_value') is not None:
         webhook_url = body.get('webhook_url')
         if not isinstance(webhook_url, str) or httpx2.URL(webhook_url).scheme != 'https':
-            raise UserError('AssemblyAI webhooks with `auth_header_value` require an `https://` webhook URL.')
+            raise UserError('AssemblyAI webhooks with `webhook_auth_header_value` require an `https://` webhook URL.')
     return body
 
 
@@ -432,12 +389,6 @@ def _apply_feature_body(body: dict[str, Any], settings: AssemblyAITranscriptionS
         ('assemblyai_redact_pii_policies', 'redact_pii_policies'),
     )
     body.update({wire: val for key, wire in field_map if (val := settings.get(key)) is not None})
-    if webhook := settings.get('assemblyai_webhook'):
-        body['webhook_url'] = webhook['url']
-        if (header_name := webhook.get('auth_header_name')) is not None:
-            body['webhook_auth_header_name'] = header_name
-        if (header_value := webhook.get('auth_header_value')) is not None:
-            body['webhook_auth_header_value'] = header_value
 
 
 def _map_timestamps(

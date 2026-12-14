@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AudioUrl, SpeechTimestamp, UploadedFile, VideoUrl
+from pydantic_ai.messages import AudioUrl, SpeechTimestamp, SpeechTimestampGranularity, UploadedFile, VideoUrl
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import check_json_response, map_decode_errors
 from pydantic_ai.providers import Provider, infer_provider
@@ -40,8 +40,6 @@ LatestGroqTranscriptionModelNames = Literal[
 
 GroqTranscriptionModelName = str | LatestGroqTranscriptionModelNames
 """Possible Groq transcription model names."""
-
-_GROQ_NON_CONTENT_SETTINGS = frozenset({'groq_temperature', 'groq_response_format', 'groq_task'})
 
 _FILE_EXTENSIONS: dict[str, str] = {
     'audio/flac': 'flac',
@@ -130,7 +128,6 @@ class GroqTranscriptionModel(TranscriptionModel):
             'supported_timestamp_granularities': frozenset({'word', 'segment'}),
             'supports_keyterms': False,
             'supports_prompt': True,
-            'non_content_settings': _GROQ_NON_CONTENT_SETTINGS,
         }
 
     @property
@@ -212,7 +209,7 @@ class GroqTranscriptionModel(TranscriptionModel):
     def _map_response(
         self,
         response: GroqTranscription | GroqTranslation,
-        timestamps_setting: bool | Literal['word', 'segment'] | None,
+        timestamps_setting: bool | SpeechTimestampGranularity | None,
     ) -> TranscriptionResult:
         extra: dict[str, Any] = dict(response.model_extra or {})
         duration = extra.get('duration')
@@ -220,12 +217,13 @@ class GroqTranscriptionModel(TranscriptionModel):
         x_groq = extra.get('x_groq')
         provider_response_id: Any = cast(dict[str, Any], x_groq).get('id') if isinstance(x_groq, dict) else None
 
-        timestamps = _map_timestamps(extra, timestamps_setting)
+        timestamps, extra_timestamps = _map_timestamps(extra, timestamps_setting)
         provider_details: dict[str, Any] = {}
         if language is not None:
             provider_details['language'] = language
         if duration is not None:
             provider_details['duration'] = duration
+        provider_details.update(extra_timestamps)
 
         if isinstance(duration, (int, float)):
             usage = RequestUsage(audio_seconds=float(duration)) if duration > 0 else RequestUsage()
@@ -282,32 +280,55 @@ def _resolve_language(model_name: str, languages: list[str] | None) -> str | Not
     return languages[0]
 
 
+def _map_groq_words(words: list[dict[str, Any]]) -> list[SpeechTimestamp]:
+    return [
+        SpeechTimestamp(
+            text=str(word['word']),
+            start_ms=round(float(word['start']) * 1000),
+            duration_ms=max(0, round((float(word['end']) - float(word['start'])) * 1000)),
+            granularity='word',
+        )
+        for word in words
+    ]
+
+
+def _map_groq_segments(segments: list[dict[str, Any]]) -> list[SpeechTimestamp]:
+    return [
+        SpeechTimestamp(
+            text=str(segment['text']),
+            start_ms=round(float(segment['start']) * 1000),
+            duration_ms=max(0, round((float(segment['end']) - float(segment['start'])) * 1000)),
+            granularity='segment',
+        )
+        for segment in segments
+    ]
+
+
+def _groq_extra_details(
+    *,
+    segments: list[dict[str, Any]] | None = None,
+    words: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    extra: dict[str, Any] = {}
+    if segments:
+        extra['segments'] = segments
+    if words:
+        extra['words'] = words
+    return extra
+
+
 def _map_timestamps(
     extra: dict[str, Any],
-    timestamps_setting: bool | Literal['word', 'segment'] | None,
-) -> list[SpeechTimestamp]:
+    timestamps_setting: bool | SpeechTimestampGranularity | None,
+) -> tuple[list[SpeechTimestamp], dict[str, Any]]:
+    raw_words = extra.get('words')
+    raw_segments = extra.get('segments')
+    words = cast(list[dict[str, Any]], raw_words) if isinstance(raw_words, list) else None
+    segments = cast(list[dict[str, Any]], raw_segments) if isinstance(raw_segments, list) else None
     if timestamps_setting is False:
-        return []
-    words = extra.get('words')
-    segments = extra.get('segments')
-    if (timestamps_setting == 'word' or not segments) and isinstance(words, list):
-        return [
-            SpeechTimestamp(
-                text=str(word['word']),
-                start_ms=round(float(word['start']) * 1000),
-                duration_ms=max(0, round((float(word['end']) - float(word['start'])) * 1000)),
-                granularity='word',
-            )
-            for word in cast(list[dict[str, Any]], words)
-        ]
-    if isinstance(segments, list):
-        return [
-            SpeechTimestamp(
-                text=str(segment['text']),
-                start_ms=round(float(segment['start']) * 1000),
-                duration_ms=max(0, round((float(segment['end']) - float(segment['start'])) * 1000)),
-                granularity='segment',
-            )
-            for segment in cast(list[dict[str, Any]], segments)
-        ]
-    return []
+        return [], _groq_extra_details(segments=segments, words=words)
+    if words and (timestamps_setting == 'word' or not segments):
+        return _map_groq_words(words), _groq_extra_details(segments=segments)
+    if segments:
+        return _map_groq_segments(segments), _groq_extra_details(words=words)
+    return [], {}

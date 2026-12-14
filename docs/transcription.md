@@ -296,8 +296,8 @@ async def transcribe_english(audio: BinaryContent) -> str:
 
 Each adapter declares a [`TranscriptionModelProfile`][pydantic_ai.transcription.TranscriptionModelProfile] describing what
 the model supports (`supports_multiple_languages`, `supports_diarization`, `supports_timestamps`,
-`supported_timestamp_granularities`, `supports_keyterms`, `supports_url_passthrough`, `supports_uploaded_files`,
-`non_content_settings`, `secret_settings`). When a shared setting is unsupported by the active profile, Pydantic AI
+`supported_timestamp_granularities`, `supports_keyterms`, `supports_prompt`, `supports_url_passthrough`,
+`supports_uploaded_files`). When a shared setting is unsupported by the active profile, Pydantic AI
 emits [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning].
 
 You can override a model's profile — for example, when an Azure OpenAI deployment uses a custom name that serves a
@@ -406,14 +406,15 @@ Transcriber.instrument_all()
 ```
 
 Each call opens a span named `transcription {model}` carrying `gen_ai.operation.name='transcription'` and
-`gen_ai.output.type='text'`, with the model identity, usage, cost, and `timestamp_count`. `transcription` is a custom
-operation name: the OpenTelemetry GenAI conventions enumerate no value for speech-to-text. When
-[`include_content`][pydantic_ai.models.instrumented.InstrumentationSettings] is disabled, the transcript is omitted and
-only settings listed in the shared allowlist (`languages`, `timestamps`, `diarize`, `timeout`) or the model profile's
-`non_content_settings` are recorded. Settings listed in `profile['secret_settings']` or the shared secret denylist (such as webhook URLs and webhook auth
-headers), as well as audio bytes, request URLs, `extra_headers`, `extra_body`, and `extra_query`, are excluded from
-transcription span attributes even when `include_content` is enabled; an uncaught error's message (such as a failed URL
-download) is recorded only when `include_content` is enabled.
+`gen_ai.output.type='text'`, with the model identity, usage, cost, `timestamp_count`, and operational settings
+(`pydantic_ai.request.languages`, `pydantic_ai.request.timestamps`, `pydantic_ai.request.diarize`,
+`pydantic_ai.request.timeout`). `transcription` is a custom operation name: the OpenTelemetry GenAI conventions
+enumerate no value for speech-to-text. When
+[`include_content`][pydantic_ai.models.instrumented.InstrumentationSettings] is disabled, the transcript and
+`transcription_settings` dict are omitted while operational `pydantic_ai.request.*` attributes are still recorded.
+Audio bytes, request URLs, `extra_headers`, `extra_body`, and `extra_query` are excluded from transcription span
+attributes even when `include_content` is enabled; an uncaught error's message (such as a failed URL download) is
+recorded only when `include_content` is enabled.
 
 See the [Debugging and Monitoring guide](logfire.md) for more details on using Logfire with Pydantic AI.
 

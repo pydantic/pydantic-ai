@@ -50,7 +50,8 @@ class TranscriptionResult:
     """Timed spans of the transcript, if the provider returned them.
 
     Each entry is a [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] carrying millisecond offsets,
-    a `'segment'` or `'word'` granularity, and an optional `speaker` when diarization is enabled. Empty when
+    a `'segment'` or `'word'` granularity, and an optional
+    [`speaker_id`][pydantic_ai.messages.SpeechTimestamp.speaker_id] when diarization is enabled. Empty when
     the provider or requested settings don't produce timestamps.
     """
 

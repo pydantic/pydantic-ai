@@ -117,19 +117,6 @@ def _resolve_speech_http_client(
     return resolved_client, inherited
 
 
-_GOOGLE_NON_CONTENT_SETTINGS = frozenset(
-    {
-        'google_recognizer',
-        'google_location',
-        'google_processing_strategy',
-        'google_enable_automatic_punctuation',
-        'google_profanity_filter',
-        'google_multi_channel',
-        'google_poll_interval',
-    }
-)
-
-
 class GoogleTranscriptionSettings(TranscriptionSettings, total=False):
     """Settings used for a Google Cloud Speech-to-Text v2 transcription request."""
 
@@ -222,8 +209,6 @@ class GoogleTranscriptionModel(TranscriptionModel):
                 'supported_timestamp_granularities': frozenset({'word'}),
                 'supports_keyterms': True,
                 'supports_prompt': is_chirp3,
-                'non_content_settings': _GOOGLE_NON_CONTENT_SETTINGS,
-                'secret_settings': frozenset(),
             }
             if is_chirp
             else {
@@ -235,8 +220,6 @@ class GoogleTranscriptionModel(TranscriptionModel):
                 'supported_timestamp_granularities': frozenset({'word'}),
                 'supports_keyterms': True,
                 'supports_prompt': False,
-                'non_content_settings': _GOOGLE_NON_CONTENT_SETTINGS,
-                'secret_settings': frozenset(),
             }
         )
 

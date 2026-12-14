@@ -38,21 +38,6 @@ LatestElevenLabsTranscriptionModelNames = Literal[
 ElevenLabsTranscriptionModelName = str | LatestElevenLabsTranscriptionModelNames
 """Possible ElevenLabs transcription model names."""
 
-_ELEVENLABS_NON_CONTENT_SETTINGS = frozenset(
-    {
-        'elevenlabs_tag_audio_events',
-        'elevenlabs_num_speakers',
-        'elevenlabs_diarization_threshold',
-        'elevenlabs_timestamps_granularity',
-        'elevenlabs_use_multi_channel',
-        'elevenlabs_file_format',
-        'elevenlabs_enable_logging',
-        'elevenlabs_entity_detection',
-        'elevenlabs_temperature',
-        'elevenlabs_seed',
-    }
-)
-
 
 class ElevenLabsTranscriptionSettings(TranscriptionSettings, total=False):
     """Settings used for an ElevenLabs Scribe transcription request."""
@@ -139,7 +124,6 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
             'supported_timestamp_granularities': frozenset({'word'}),
             'supports_keyterms': is_v2_plus,
             'supports_prompt': False,
-            'non_content_settings': _ELEVENLABS_NON_CONTENT_SETTINGS,
         }
 
     @property

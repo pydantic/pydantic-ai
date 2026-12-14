@@ -46,7 +46,6 @@ from pydantic_ai.transcription import (
     TestTranscriptionModel,
     TranscriptionInput,
     TranscriptionModel,
-    TranscriptionModelProfile,
     TranscriptionResult,
     TranscriptionSettings,
     WrapperTranscriptionModel,
@@ -407,6 +406,7 @@ async def test_instrumentation(capfire: CaptureLogfire):
                 'gen_ai.output.type': 'text',
                 'gen_ai.provider.name': 'test',
                 'gen_ai.request.model': 'test',
+                'pydantic_ai.request.languages': ('en',),
                 'transcription_settings': {'languages': ['en']},
                 'logfire.json_schema': {
                     'type': 'object',
@@ -458,22 +458,19 @@ async def test_instrumentation_respects_content_and_request_parameter_flags(capf
     span = next(span for span in spans if 'transcription' in span['name'])
     assert 'transcript' not in span['attributes']
     assert 'transcription_settings' not in span['attributes']
+    assert span['attributes']['pydantic_ai.request.languages'] == ('en',)
     assert 'Book a table' not in str(span)
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 @requires_openai
 @pytest.mark.parametrize('include_content', [True, False])
-async def test_instrumentation_records_non_content_settings_only_when_content_disabled(
+async def test_instrumentation_records_settings_only_with_include_content(
     capfire: CaptureLogfire, include_content: bool
 ):
-    """When `include_content=False`, only allowlisted content-free settings are recorded (dropping prompts, keyterms, and secrets)."""
-    profile: TranscriptionModelProfile = {
-        'non_content_settings': frozenset({'openai_temperature', 'openai_response_format'}),
-        'secret_settings': frozenset({'custom_secret_token'}),
-    }
+    """Operational settings are always recorded as `pydantic_ai.request.*`; `transcription_settings` requires `include_content=True`."""
     transcriber = Transcriber(
-        TestTranscriptionModel(profile=profile),
+        TestTranscriptionModel(),
         instrument=InstrumentationSettings(include_content=include_content, include_model_request_parameters=True),
     )
 
@@ -481,36 +478,51 @@ async def test_instrumentation_records_non_content_settings_only_when_content_di
         TranscriptionSettings,
         {
             **OpenAITranscriptionSettings(
-                languages=['en'],
+                languages=['en', 'nl'],
+                timestamps='word',
                 diarize=True,
+                timeout=30.0,
                 keyterms=['Pydantic'],
                 openai_temperature=0.2,
                 openai_response_format='json',
                 openai_prompt='Pydantic',
+                extra_headers={'authorization': 'Bearer secret'},
+                extra_body={'raw': 'secret-body'},
                 extra_query={'token': 'secret'},
             ),
             'custom_provider_prompt': 'prior transcript',
-            'custom_secret_token': 'never-log-me',
         },
     )
     await transcriber.transcribe(AUDIO, settings=custom_settings)
 
     spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
     span = next(span for span in spans if 'transcription' in span['name'])
-    expected = (
-        {
-            'languages': ['en'],
+    attrs = span['attributes']
+    assert attrs['pydantic_ai.request.languages'] == ('en', 'nl')
+    assert attrs['pydantic_ai.request.timestamps'] == 'word'
+    assert attrs['pydantic_ai.request.diarize'] is True
+    assert attrs['pydantic_ai.request.timeout'] == 30.0
+    if include_content:
+        assert attrs['transcription_settings'] == {
+            'languages': ['en', 'nl'],
+            'timestamps': 'word',
             'diarize': True,
+            'timeout': 30.0,
             'keyterms': ['Pydantic'],
             'openai_temperature': 0.2,
             'openai_response_format': 'json',
             'openai_prompt': 'Pydantic',
             'custom_provider_prompt': 'prior transcript',
         }
-        if include_content
-        else {'languages': ['en'], 'diarize': True, 'openai_temperature': 0.2, 'openai_response_format': 'json'}
-    )
-    assert span['attributes']['transcription_settings'] == expected
+        assert 'transcription_settings' in attrs['logfire.json_schema']['properties']
+    else:
+        assert 'transcription_settings' not in attrs
+        assert 'transcription_settings' not in attrs['logfire.json_schema']['properties']
+        assert 'prior transcript' not in str(attrs)
+        assert 'Pydantic' not in str(attrs)
+    assert 'Bearer secret' not in str(attrs)
+    assert 'secret-body' not in str(attrs)
+    assert 'secret' not in str(attrs)
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
@@ -866,6 +878,65 @@ async def test_openai_verbose_json_without_timestamps_or_duration():
     assert result.text == ''
     assert result.timestamps == []
     assert result.usage == RequestUsage()
+
+    disabled = await model.transcribe(
+        AUDIO,
+        settings=OpenAITranscriptionSettings(openai_response_format='verbose_json', timestamps=False),
+    )
+    assert disabled.timestamps == []
+
+
+@requires_openai
+async def test_openai_verbose_json_keeps_single_granularity_and_moves_other_to_provider_details():
+    """Not a VCR test: pins single-granularity `timestamps` selection when `verbose_json` returns both `words` and `segments`."""
+    payload: dict[str, Any] = {
+        'task': 'transcribe',
+        'language': 'english',
+        'duration': 2.0,
+        'text': 'Hello world',
+        'segments': [
+            {
+                'id': 0,
+                'seek': 0,
+                'start': 0.0,
+                'end': 1.1,
+                'text': 'Hello world',
+                'tokens': [1],
+                'temperature': 0.0,
+                'avg_logprob': -0.1,
+                'compression_ratio': 1.0,
+                'no_speech_prob': 0.0,
+            }
+        ],
+        'words': [{'word': 'Hello', 'start': 0.0, 'end': 0.5}, {'word': 'world', 'start': 0.6, 'end': 1.1}],
+    }
+    model = _openai_model('whisper-1', _json_response(payload), [])
+
+    word_res = await model.transcribe(AUDIO, settings=OpenAITranscriptionSettings(timestamps='word'))
+    assert word_res.timestamps == [
+        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word'),
+        SpeechTimestamp(text='world', start_ms=600, duration_ms=500, granularity='word'),
+    ]
+    assert word_res.provider_details is not None
+    assert 'segments' in word_res.provider_details
+    assert 'words' not in word_res.provider_details
+
+    seg_res = await model.transcribe(AUDIO, settings=OpenAITranscriptionSettings(timestamps='segment'))
+    assert seg_res.timestamps == [
+        SpeechTimestamp(text='Hello world', start_ms=0, duration_ms=1100, granularity='segment'),
+    ]
+    assert seg_res.provider_details is not None
+    assert 'words' in seg_res.provider_details
+    assert 'segments' not in seg_res.provider_details
+
+    disabled_res = await model.transcribe(
+        AUDIO,
+        settings=OpenAITranscriptionSettings(openai_response_format='verbose_json', timestamps=False),
+    )
+    assert disabled_res.timestamps == []
+    assert disabled_res.provider_details is not None
+    assert 'segments' in disabled_res.provider_details
+    assert 'words' in disabled_res.provider_details
 
 
 @requires_openai
@@ -1271,31 +1342,32 @@ async def test_instrumentation_records_token_metrics(capfire: CaptureLogfire):
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
-async def test_instrumentation_strips_webhook_secrets_across_models(capfire: CaptureLogfire):
-    """Webhook URLs and auth headers are stripped from spans even with `include_content=True` and another model."""
+async def test_instrumentation_operational_setting_type_filtering(capfire: CaptureLogfire):
+    """Operational span attributes only record numbers, flags, or code strings/sequences."""
     transcriber = Transcriber(
         TestTranscriptionModel(text='ok'),
+        instrument=InstrumentationSettings(include_content=False),
+    )
+    await transcriber.transcribe(
+        AUDIO,
         settings=cast(
             TranscriptionSettings,
             {
-                'languages': ['en'],
-                'assemblyai_webhook': {
-                    'url': 'https://hook.example/cb?token=secret',
-                    'auth_header_name': 'X-Secret',
-                    'auth_header_value': 'super-secret',
-                },
+                'timeout': 'soon',
+                'diarize': 'please',
+                'languages': ['en', {'nested': 'x'}],
+                'timestamps': True,
             },
         ),
-        instrument=InstrumentationSettings(include_content=True),
     )
-    await transcriber.transcribe(AUDIO)
 
-    span = capfire.exporter.exported_spans_as_dict()[0]
-    recorded = str(span['attributes']['transcription_settings'])
-    assert 'en' in recorded
-    assert 'super-secret' not in recorded
-    assert 'hook.example' not in recorded
-    assert 'X-Secret' not in recorded
+    span = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)[0]
+    attrs = span['attributes']
+    assert attrs['pydantic_ai.request.timestamps'] is True
+    assert 'pydantic_ai.request.timeout' not in attrs
+    assert 'pydantic_ai.request.diarize' not in attrs
+    assert 'pydantic_ai.request.languages' not in attrs
+    assert 'transcription_settings' not in attrs
 
 
 @requires_openai

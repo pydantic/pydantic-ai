@@ -9,7 +9,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import _model_errors
 from pydantic_ai._gateway_cost import gateway_reported_cost
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import SpeechTimestamp, UploadedFile
+from pydantic_ai.messages import SpeechTimestamp, SpeechTimestampGranularity, UploadedFile
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import check_json_response, map_decode_errors
 from pydantic_ai.providers import Provider, infer_provider
@@ -31,7 +31,9 @@ try:
     from openai import NOT_GIVEN, APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, NotGiven, Omit
     from openai.types.audio import Transcription, TranscriptionVerbose
     from openai.types.audio.transcription import UsageDuration, UsageTokens
+    from openai.types.audio.transcription_segment import TranscriptionSegment
     from openai.types.audio.transcription_verbose import Usage as VerboseUsageDuration
+    from openai.types.audio.transcription_word import TranscriptionWord
 
     from pydantic_ai.models.openai import OMIT
 except ImportError as _import_error:
@@ -60,8 +62,6 @@ for available models.
 
 _MULTI_LANGUAGE_MODEL_PREFIXES = ('gpt-transcribe',)
 """OpenAI transcription model name prefixes that accept the multi-language `languages` request parameter."""
-
-_OPENAI_NON_CONTENT_SETTINGS = frozenset({'openai_temperature', 'openai_response_format'})
 
 _FILE_EXTENSIONS: dict[str, str] = {
     'audio/flac': 'flac',
@@ -195,7 +195,6 @@ class OpenAITranscriptionModel(TranscriptionModel):
             'supports_timestamps': is_whisper,
             'supported_timestamp_granularities': frozenset({'word', 'segment'}) if is_whisper else frozenset(),
             'supports_prompt': True,
-            'non_content_settings': _OPENAI_NON_CONTENT_SETTINGS,
         }
 
     @property
@@ -298,18 +297,27 @@ class OpenAITranscriptionModel(TranscriptionModel):
                 headers=dict(e.response.headers),
             ) from e
 
-        return self._map_response(check_json_response(self.model_name, response))
+        return self._map_response(
+            check_json_response(self.model_name, response),
+            timestamps_setting=settings.get('timestamps'),
+        )
 
-    def _map_response(self, response: Transcription | TranscriptionVerbose) -> TranscriptionResult:
+    def _map_response(
+        self,
+        response: Transcription | TranscriptionVerbose,
+        *,
+        timestamps_setting: bool | SpeechTimestampGranularity | None = None,
+    ) -> TranscriptionResult:
         timestamps: list[SpeechTimestamp] = []
         provider_details: dict[str, Any] = {}
         duration: float | None = None
         language: str | None = None
         if isinstance(response, TranscriptionVerbose):
-            timestamps = _map_verbose_timestamps(response)
+            timestamps, extra_details = _map_verbose_timestamps(response, timestamps_setting)
             language = response.language or None
             provider_details['language'] = response.language
             provider_details['duration'] = response.duration
+            provider_details.update(extra_details)
             duration = response.duration
         elif response.languages is not None:
             codes = [lang.code for lang in response.languages]
@@ -328,28 +336,54 @@ class OpenAITranscriptionModel(TranscriptionModel):
         )
 
 
-def _map_verbose_timestamps(response: TranscriptionVerbose) -> list[SpeechTimestamp]:
+def _map_verbose_segments(segments: list[TranscriptionSegment]) -> list[SpeechTimestamp]:
+    return [
+        SpeechTimestamp(
+            text=segment.text,
+            start_ms=round(segment.start * 1000),
+            duration_ms=max(0, round((segment.end - segment.start) * 1000)),
+            granularity='segment',
+        )
+        for segment in segments
+    ]
+
+
+def _map_verbose_words(words: list[TranscriptionWord]) -> list[SpeechTimestamp]:
+    return [
+        SpeechTimestamp(
+            text=word.word,
+            start_ms=round(word.start * 1000),
+            duration_ms=max(0, round((word.end - word.start) * 1000)),
+            granularity='word',
+        )
+        for word in words
+    ]
+
+
+def _dump_verbose_extras(
+    *,
+    segments: list[TranscriptionSegment] | None = None,
+    words: list[TranscriptionWord] | None = None,
+) -> dict[str, Any]:
+    extra: dict[str, Any] = {}
+    if segments:
+        extra['segments'] = [segment.model_dump() for segment in segments]
+    if words:
+        extra['words'] = [word.model_dump() for word in words]
+    return extra
+
+
+def _map_verbose_timestamps(
+    response: TranscriptionVerbose,
+    timestamps_setting: bool | SpeechTimestampGranularity | None = None,
+) -> tuple[list[SpeechTimestamp], dict[str, Any]]:
+    if timestamps_setting is False:
+        return [], _dump_verbose_extras(segments=response.segments, words=response.words)
+    if response.words and (timestamps_setting == 'word' or not response.segments):
+        return _map_verbose_words(response.words), _dump_verbose_extras(segments=response.segments)
     if response.segments:
-        return [
-            SpeechTimestamp(
-                text=segment.text,
-                start_ms=round(segment.start * 1000),
-                duration_ms=max(0, round((segment.end - segment.start) * 1000)),
-                granularity='segment',
-            )
-            for segment in response.segments
-        ]
-    if response.words:
-        return [
-            SpeechTimestamp(
-                text=word.word,
-                start_ms=round(word.start * 1000),
-                duration_ms=max(0, round((word.end - word.start) * 1000)),
-                granularity='word',
-            )
-            for word in response.words
-        ]
-    return []
+        return _map_verbose_segments(response.segments), _dump_verbose_extras(words=response.words)
+    return [], {}
 
 
 def _language_params(

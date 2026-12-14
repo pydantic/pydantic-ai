@@ -53,16 +53,6 @@ class TranscriptionModelProfile(TypedDict, total=False):
     supports_prompt: bool
     """Whether the model accepts a free-text prompt to guide style or spelling. Default: `False`."""
 
-    non_content_settings: frozenset[str]
-    """Provider-prefixed setting keys known to carry no user/transcript content, preserved on OpenTelemetry
-    spans even when `InstrumentationSettings(include_content=False)`. Default: empty `frozenset` (fails closed).
-    """
-
-    secret_settings: frozenset[str]
-    """Provider-prefixed setting keys that may carry credentials or tokens and are always stripped from
-    OpenTelemetry spans, even when `include_content=True`. Default: empty `frozenset`.
-    """
-
 
 DEFAULT_TRANSCRIPTION_PROFILE: TranscriptionModelProfile = {
     'supports_multiple_languages': False,
@@ -73,8 +63,6 @@ DEFAULT_TRANSCRIPTION_PROFILE: TranscriptionModelProfile = {
     'supported_timestamp_granularities': frozenset(),
     'supports_keyterms': False,
     'supports_prompt': False,
-    'non_content_settings': frozenset(),
-    'secret_settings': frozenset(),
 }
 """Default transcription model profile values."""
 

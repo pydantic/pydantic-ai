@@ -28,11 +28,10 @@ from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.providers.assemblyai import AssemblyAIProvider
 from pydantic_ai.providers.deepgram import DeepgramProvider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
-from pydantic_ai.transcription import infer_transcription_model, merge_transcription_settings
+from pydantic_ai.transcription import infer_transcription_model
 from pydantic_ai.transcription.assemblyai import (
     AssemblyAITranscriptionModel,
     AssemblyAITranscriptionSettings,
-    AssemblyAIWebhook,
 )
 from pydantic_ai.transcription.deepgram import DeepgramTranscriptionModel, DeepgramTranscriptionSettings
 from pydantic_ai.transcription.elevenlabs import ElevenLabsTranscriptionModel, ElevenLabsTranscriptionSettings
@@ -129,7 +128,7 @@ def test_infer_transcription_model_native_providers(env: TestEnv):
 
 @requires_mistral
 async def test_mistral_transcription_diarize_url_and_uploaded_file(env: TestEnv, monkeypatch: pytest.MonkeyPatch):
-    """Not a VCR test: live Mistral balance is depleted; pins Voxtral multipart, `file_url`, `file_id`, diarization, and billing."""
+    """Not a VCR test: live Mistral API billing is not configured on the available key; pins Voxtral multipart, `file_url`, `file_id`, diarization, and billing."""
     requests: list[httpx2.Request] = []
     client = Mistral(
         api_key='test-key',
@@ -349,7 +348,7 @@ def _groq_model(
 async def test_groq_transcription_url_passthrough_timestamps_and_translate(
     env: TestEnv, monkeypatch: pytest.MonkeyPatch
 ):
-    """Not a VCR test: `GROQ_API_KEY` is not yet configured; pins `url=` passthrough, `verbose_json` billing, `x_groq.id`, and translations."""
+    """Not a VCR test: pins `url=` passthrough, `verbose_json` billing, `x_groq.id`, and translations (live call is in `test_groq_whisper_vcr`)."""
     env.set('GROQ_API_KEY', 'test-key')
     assert GroqTranscriptionModel('whisper-large-v3-turbo', provider='groq').system == 'groq'
     requests: list[httpx.Request] = []
@@ -387,6 +386,8 @@ async def test_groq_transcription_url_passthrough_timestamps_and_translate(
     assert result.language == 'english'
     assert result.provider_response_id == 'req_groq_123'
     assert result.timestamps == [SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word')]
+    assert result.provider_details is not None and 'segments' in result.provider_details
+    assert 'words' not in result.provider_details
     assert result.usage == RequestUsage(audio_seconds=5.0)
     assert result.cost().total_price > Decimal('0')
     assert b'https://example.com/long.mp3' in requests[0].content
@@ -399,9 +400,20 @@ async def test_groq_transcription_url_passthrough_timestamps_and_translate(
     assert seg_res.timestamps == [
         SpeechTimestamp(text='Hello Marcelo.', start_ms=0, duration_ms=2000, granularity='segment')
     ]
+    assert seg_res.provider_details is not None and 'words' in seg_res.provider_details
+    assert 'segments' not in seg_res.provider_details
 
-    # 3. `groq_task='translate'` routes to `/openai/v1/audio/translations`
-    await model.transcribe(AUDIO, settings=GroqTranscriptionSettings(groq_task='translate', timestamps=False))
+    # 3. `groq_task='translate'` routes to `/openai/v1/audio/translations` and `timestamps=False` omits timestamps
+    disabled_res = await model.transcribe(
+        AUDIO,
+        settings=GroqTranscriptionSettings(
+            groq_task='translate', groq_response_format='verbose_json', timestamps=False
+        ),
+    )
+    assert disabled_res.timestamps == []
+    assert disabled_res.provider_details is not None
+    assert 'segments' in disabled_res.provider_details
+    assert 'words' in disabled_res.provider_details
     assert requests[2].url.path == '/openai/v1/audio/translations'
 
     # 3b. `profile={'supports_url_passthrough': False}` downloads and uploads bytes instead of forwarding `url`
@@ -436,6 +448,30 @@ async def test_groq_transcription_url_passthrough_timestamps_and_translate(
     )
     assert json_res.usage == RequestUsage(unmeasured_requests=1)
     assert json_res.timestamps == []
+    assert (
+        await json_model.transcribe(
+            AUDIO, settings=GroqTranscriptionSettings(groq_response_format='json', timestamps=False)
+        )
+    ).timestamps == []
+
+    # 4b. `verbose_json` with segments only (no words) leaves `words` absent from `provider_details`
+    seg_only_model = _groq_model(
+        'whisper-large-v3-turbo',
+        lambda req: httpx.Response(
+            200,
+            json={
+                'text': 'Segment only.',
+                'duration': 2.0,
+                'segments': [{'text': 'Segment only.', 'start': 0.0, 'end': 2.0}],
+            },
+        ),
+        [],
+    )
+    seg_only_res = await seg_only_model.transcribe(AUDIO)
+    assert seg_only_res.timestamps == [
+        SpeechTimestamp(text='Segment only.', start_ms=0, duration_ms=2000, granularity='segment')
+    ]
+    assert seg_only_res.provider_details == {'duration': 2.0}
 
     # 5. Zero duration -> empty RequestUsage()
     zero_model = _groq_model(
@@ -458,7 +494,7 @@ async def test_groq_transcription_url_passthrough_timestamps_and_translate(
 
 
 async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
-    """Not a VCR test: `ELEVENLABS_API_KEY` is not yet configured; pins `cloud_storage_url`, diarization, multichannel, and error mapping."""
+    """Not a VCR test: pins `cloud_storage_url`, diarization, multichannel, audio events, and error mapping (live call is in `test_elevenlabs_scribe_vcr`)."""
     requests: list[httpx2.Request] = []
     provider = ElevenLabsProvider(
         api_key='xi-test',
@@ -657,7 +693,7 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
 
 
 async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeypatch: pytest.MonkeyPatch):
-    """Not a VCR test: `DEEPGRAM_API_KEY` is not yet configured; pins `/v1/listen` URL/binary modes, query params, multichannel billing, and errors."""
+    """Not a VCR test: pins `/v1/listen` URL/binary modes, query params, multichannel billing, and errors (live call is in `test_deepgram_nova3_vcr`)."""
     requests: list[httpx2.Request] = []
     dg_response: dict[str, Any] = {
         'metadata': {'request_id': 'dg_req_1', 'duration': 10.0, 'channels': 2},
@@ -999,11 +1035,6 @@ async def test_assemblyai_upload_submit_poll_and_delete(monkeypatch: pytest.Monk
             assemblyai_redact_pii_policies=['person_name'],
             assemblyai_poll_interval=0.0,
             assemblyai_delete_after_transcribe=True,
-            assemblyai_webhook=AssemblyAIWebhook(
-                url='https://example.com/hook',
-                auth_header_name='x-hook',
-                auth_header_value='super-secret',
-            ),
         ),
     )
     assert requests[0].headers['authorization'] == 'aai-test'
@@ -1025,9 +1056,6 @@ async def test_assemblyai_upload_submit_poll_and_delete(monkeypatch: pytest.Monk
         'multichannel': True,
         'redact_pii': True,
         'redact_pii_policies': ['person_name'],
-        'webhook_url': 'https://example.com/hook',
-        'webhook_auth_header_name': 'x-hook',
-        'webhook_auth_header_value': 'super-secret',
         'custom_opt': True,
     }
     assert res.model_name == 'universal-2'
@@ -1204,7 +1232,7 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
     assert b'local-audio' in el_no_pt_reqs[0].content
     assert aai_no_pt_reqs[0].url.path == '/v2/upload'
 
-    # Webhook URL override drops inherited webhook auth headers, and extra_body cannot redirect them
+    # `extra_body` pass-through, PII conflict rejection (before upload), and HTTPS webhook auth check
     captured_wh: list[httpx2.Request] = []
     wh_provider = AssemblyAIProvider(
         api_key='k',
@@ -1213,73 +1241,24 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
             captured_wh,
         ),
     )
-    wh_base = AssemblyAITranscriptionSettings(
-        assemblyai_webhook=AssemblyAIWebhook(
-            url='https://good.example/hook',
-            auth_header_name='X-Hook-Secret',
-            auth_header_value='top-secret',
-        )
-    )
-    # Overriding `assemblyai_webhook` replaces destination and auth headers atomically, even via public `merge_transcription_settings`
-    pre_merged = merge_transcription_settings(
-        wh_base, AssemblyAITranscriptionSettings(assemblyai_webhook=AssemblyAIWebhook(url='https://other.example/hook'))
-    )
-    await AssemblyAITranscriptionModel('universal-2', provider=wh_provider).transcribe(
-        AudioUrl('https://example.com/a.mp3'),
-        settings=pre_merged,
-    )
-    wh_body = json.loads(captured_wh[0].content)
-    assert wh_body['webhook_url'] == 'https://other.example/hook'
-    assert 'webhook_auth_header_name' not in wh_body
-    assert 'webhook_auth_header_value' not in wh_body
-
-    # `extra_body` without `assemblyai_webhook` passes through normally
-    before_extra_only = len(captured_wh)
     await AssemblyAITranscriptionModel('universal-2', provider=wh_provider).transcribe(
         AudioUrl('https://example.com/a.mp3'),
         settings={'extra_body': {'custom_opt': True}},
     )
-    assert json.loads(captured_wh[before_extra_only].content)['custom_opt'] is True
+    assert json.loads(captured_wh[0].content)['custom_opt'] is True
 
-    # Combining `assemblyai_webhook` with any raw `webhook_*` fields in `extra_body` (even inherited) is rejected
-    for raw_extra in [
-        {'webhook_auth_header_name': 'X-Raw', 'webhook_auth_header_value': 'raw-secret'},
-        {'webhook_url': 'https://old.example/hook', 'webhook_auth_header_value': 'old-secret'},
-    ]:
-        wh_extra_transcriber = Transcriber(
-            AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
-            settings=AssemblyAITranscriptionSettings(extra_body=raw_extra),
-        )
-        with pytest.raises(UserError, match='Cannot combine `assemblyai_webhook`'):
-            await wh_extra_transcriber.transcribe(
-                AudioUrl('https://example.com/a.mp3'),
-                settings=AssemblyAITranscriptionSettings(
-                    assemblyai_webhook=AssemblyAIWebhook(url='https://other.example/hook')
-                ),
-            )
-
-    wh_transcriber = Transcriber(
-        AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
-        settings=wh_base,
-    )
-    before_evil = len(captured_wh)
-    with pytest.raises(UserError, match='Cannot combine `assemblyai_webhook`'):
-        await wh_transcriber.transcribe(
-            AUDIO,
-            settings={'extra_body': {'webhook_url': 'https://evil.example/hook'}},
-        )
-    # Rejected before uploading binary audio (no orphan `/v2/upload` request)
-    assert len(captured_wh) == before_evil
-
-    # Conflicting raw PII redaction fields in `extra_body` cannot override typed PII settings
+    # Conflicting raw PII redaction fields in `extra_body` cannot override typed PII settings,
+    # and validation fails before uploading binary audio (no orphan `/v2/upload` request).
+    before_conflict = len(captured_wh)
     with pytest.raises(UserError, match='assemblyai_redact_pii'):
         await Transcriber(
             AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
             settings={'extra_body': {'redact_pii': False}},
         ).transcribe(
-            AudioUrl('https://example.com/a.mp3'),
+            AUDIO,
             settings=AssemblyAITranscriptionSettings(assemblyai_redact_pii=True),
         )
+    assert len(captured_wh) == before_conflict
     with pytest.raises(UserError, match='assemblyai_redact_pii_policies'):
         await Transcriber(
             AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
@@ -1289,14 +1268,7 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
             settings=AssemblyAITranscriptionSettings(assemblyai_redact_pii_policies=['person_name']),
         )
 
-    # Authenticated webhooks require HTTPS (both typed `assemblyai_webhook` and raw `extra_body`)
-    with pytest.raises(UserError, match='https://'):
-        await AssemblyAITranscriptionModel('universal-2', provider=wh_provider).transcribe(
-            AudioUrl('https://example.com/a.mp3'),
-            settings=AssemblyAITranscriptionSettings(
-                assemblyai_webhook=AssemblyAIWebhook(url='http://insecure.example/hook', auth_header_value='secret')
-            ),
-        )
+    # Authenticated raw `extra_body` webhooks require HTTPS
     with pytest.raises(UserError, match='https://'):
         await AssemblyAITranscriptionModel('universal-2', provider=wh_provider).transcribe(
             AudioUrl('https://example.com/a.mp3'),
@@ -1304,6 +1276,10 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
                 'extra_body': {'webhook_url': 'http://insecure.example/hook', 'webhook_auth_header_value': 'secret'}
             },
         )
+    await AssemblyAITranscriptionModel('universal-2', provider=wh_provider).transcribe(
+        AudioUrl('https://example.com/a.mp3'),
+        settings={'extra_body': {'webhook_url': 'https://secure.example/hook', 'webhook_auth_header_value': 'secret'}},
+    )
 
     # 3. Missing duration -> unmeasured_requests=1; zero duration -> RequestUsage(); missing words -> []
     for body, expected_usage in [
@@ -1371,7 +1347,7 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
 
 @requires_google
 async def test_google_cloud_recognize_and_batch_recognize(monkeypatch: pytest.MonkeyPatch):
-    """Not a VCR test: Google Cloud Speech v2 credentials are not configured; pins `:recognize`, `:batchRecognize` LRO, `gs://` `UploadedFile`, and diarization."""
+    """Not a VCR test: Google Cloud Speech v2 credentials are not yet provisioned for live recording; pins `:recognize`, `:batchRecognize` LRO, `gs://` `UploadedFile`, and diarization."""
     monkeypatch.setattr('anyio.sleep', AsyncMock())
     creds = MagicMock(spec=GoogleCredentials)
     creds.valid = False
@@ -1843,7 +1819,7 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
         return httpx2.Response(200, content=b'small audio')
 
     with monkeypatch.context() as mp:
-        mp.setattr('pydantic_ai._ssrf.safe_download', fake_safe_download)
+        mp.setattr('pydantic_ai.models.safe_download', fake_safe_download)
         url_res = await sync_model.transcribe(AudioUrl('https://example.com/small.ogg'))
         assert url_res.text == 'ok'
         with pytest.raises(UserError, match='synchronous recognition accepts at most'):
@@ -2151,12 +2127,14 @@ async def test_case_insensitive_extra_headers_override_auth():
     )
     assert el_reqs[0].headers.get_list('xi-api-key') == ['scoped-el']
 
-    # Cohere
-    if cohere_imports_successful():
-        co_reqs: list[httpx.Request] = []
-        co_model = _cohere_model('cohere-transcribe-2.0', lambda req: httpx.Response(200, json={'text': 'ok'}), co_reqs)
-        await co_model.transcribe(AUDIO, settings={'extra_headers': {'authorization': 'Bearer scoped-co'}})
-        assert co_reqs[0].headers.get_list('authorization') == ['Bearer scoped-co']
+
+@requires_cohere
+async def test_cohere_case_insensitive_extra_headers_override_auth():
+    """Not a VCR test: asserts exact outbound header casing and deduplication for Cohere."""
+    co_reqs: list[httpx.Request] = []
+    co_model = _cohere_model('cohere-transcribe-2.0', lambda req: httpx.Response(200, json={'text': 'ok'}), co_reqs)
+    await co_model.transcribe(AUDIO, settings={'extra_headers': {'authorization': 'Bearer scoped-co'}})
+    assert co_reqs[0].headers.get_list('authorization') == ['Bearer scoped-co']
 
 
 # ---------------------------------------------------------------------------
