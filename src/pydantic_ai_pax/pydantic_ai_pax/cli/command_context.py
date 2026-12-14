@@ -193,7 +193,12 @@ class CommandContext:
         if key == 'sessions.naming_model' and settings.session_namer_model == '':
             # Not a `Settings` constraint, so an empty name saved by an older build still loads.
             raise ValueError('sessions.naming_model takes a model name, or null for the current model.')
-        if key in _MODEL_KEYS and (checked := getattr(settings, SETTING_FIELDS[key])):
+        checked = {
+            'model': settings.model,
+            'run.decision_model': settings.decision_model,
+            'sessions.naming_model': settings.session_namer_model,
+        }.get(key)
+        if checked:
             from pydantic_ai_pax.models.model_catalog import check_installed
 
             try:
@@ -309,8 +314,6 @@ class CommandContext:
 
 
 PROJECT_USAGE = 'Usage: /project [approve NAME...|all | revoke NAME...|all]'
-_MODEL_KEYS = frozenset({'model', 'run.decision_model', 'sessions.naming_model'})
-"""Settings naming a model whose provider SDK `validate` checks is installed."""
 
 
 def _one_line(path: Path) -> str:

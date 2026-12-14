@@ -1987,7 +1987,10 @@ def test_update_flag_reports_a_failed_check(
 
 
 def test_update_flag_ignores_the_project_file_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`updates.channel` is user-only, so a broken `.pax/settings.json` where `pax --update` runs does not stop it."""
+    """`updates.channel` is user-only, so a broken `.pax/settings.json` where `pax --update` runs does not stop it.
+
+    Not a VCR test: what's pinned is which settings pick the channel; the install itself is stubbed.
+    """
     context, _ = make_context(tmp_path)
     context.set_setting(['updates.channel', 'main'])
     (tmp_path / '.pax').mkdir()

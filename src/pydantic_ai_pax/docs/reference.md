@@ -2595,7 +2595,7 @@ All other choices come from Termflow's bundled registry, including
 no new palettes. `/theme NAME` and `/set display.theme NAME` apply the same
 validated preference immediately and save it for future sessions. Tab completes
 these names. The `/set` theme row also lets you reset immediately;
-`/config reset display.theme` removes the saved override for the next start or `/reload`.
+`/config reset display.theme` does the same.
 
 For a bundled palette, Markdown and newly opened menus use Termflow's
 `to_render_style()`, and shell roles use its colours. Where a role or code colour
@@ -5473,7 +5473,7 @@ After editing `pydantic_ai_pax` source, run `/reload` without arguments. It uses
 and session with the updated code. The Python process, agent, dependencies passed
 to `chat`, conversation messages, and the settings the session runs with, `/set`
 changes included, are kept. A setting saved since the session applied it, with
-`/config set`, `pax config set`, or `/set model` or `/set run.*` in another live
+`pax config set`, or `/set model` or `/set run.*` in another live
 session, applies as it would at a restart: a launch flag such as `--model`, or the
 project file, still wins. `/reload` keeps the project settings file it read at
 launch; a restart reads it again.
