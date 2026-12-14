@@ -1540,7 +1540,8 @@ async def test_idle_descriptions_and_queue_actions_without_a_turn() -> None:
         live.delivery.choose()
         await anyio.lowlevel.checkpoint()
         live.feed('x')
-        live.take_queued()
+        for entry in live.queued_prompts():
+            live.discard(entry)
         live.wake()
         with pytest.raises(PromptWakeup):
             await live.read()
