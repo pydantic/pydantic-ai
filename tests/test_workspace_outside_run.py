@@ -1,8 +1,10 @@
-"""Choosing an agent's workspace without a run (`pydantic_ai._workspace_outside_run`)."""
+"""Choosing an agent's workspace without a run (`pydantic_ai._workspace_outside_run`).
+
+Unit tests rather than VCR tests: choosing a workspace is local framework behavior that sends no provider request,
+so `TestModel` stands in for the model.
+"""
 
 from __future__ import annotations
-
-from typing import Any
 
 import pytest
 
@@ -18,8 +20,6 @@ from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from .harness._recording_durability import RecordingDurability
 from .workspace_fakes import FakeWorkspace, WorkspaceCapability
 
-pytestmark = pytest.mark.anyio
-
 _REF = WorkspaceRef(provider='fake', id='fake-capability')
 
 
@@ -27,17 +27,17 @@ def _history(ref: WorkspaceRef | None) -> list[ModelRequest | ModelResponse]:
     return [ModelRequest(parts=[UserPromptPart('go')]), ModelResponse(parts=[TextPart('done')], workspace_ref=ref)]
 
 
-class _RunHooks(AbstractCapability[Any]):
+class _RunHooks(AbstractCapability[None]):
     """Records the run lifecycle it sees: a workspace chosen outside a run must see none of it."""
 
     def __init__(self) -> None:
         self.seen: list[str] = []
 
-    async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
         self.seen.append('for_run')
         return self
 
-    async def before_run(self, ctx: RunContext[Any]) -> None:
+    async def before_run(self, ctx: RunContext[None]) -> None:
         self.seen.append('before_run')
 
 
@@ -68,7 +68,7 @@ async def test_a_capability_function_supplies_the_workspace() -> None:
     capability = WorkspaceCapability()
     calls: list[str] = []
 
-    def supply(ctx: RunContext[Any]) -> AbstractCapability[Any]:
+    def supply(ctx: RunContext[None]) -> AbstractCapability[None]:
         calls.append('called')
         return capability
 
