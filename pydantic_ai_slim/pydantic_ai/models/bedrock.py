@@ -1549,7 +1549,7 @@ class BedrockConverseModel(Model[BaseClient]):
             _provider_response_id=response.get('ResponseMetadata', {}).get('RequestId', None),
         )
         if dropped:
-            streamed_response.provider_details = {'input_transformations': [_THINKING_DROPPED]}
+            streamed_response.provider_details = {'input_transformations': [_THINKING_DROPPED.copy()]}
             _mark_dropped_stale_thinking_blocks(streamed_response)
         streamed_response.canonical_system = self._canonical_system_stamp
         try:
@@ -1594,7 +1594,7 @@ class BedrockConverseModel(Model[BaseClient]):
         if 'trace' in response:
             provider_details['trace'] = response['trace']
         if dropped_thinking:
-            provider_details['input_transformations'] = [_THINKING_DROPPED]
+            provider_details['input_transformations'] = [_THINKING_DROPPED.copy()]
         finish_reason = _FINISH_REASON_MAP.get(raw_finish_reason)
 
         model_response = ModelResponse(
