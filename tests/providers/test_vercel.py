@@ -188,6 +188,8 @@ def test_vercel_provider_model_profile(model_name: str, family_profile: ModelPro
 
     `pinned` holds fields the family profile sets differently from the unknown-vendor fallback, so a route that
     falls back fails even when the family helper itself changes.
+
+    Not a VCR test: `model_profile` is a pure function of the model name and sends no request.
     """
     profile = _vercel_profile(model_name)
     expected = _family_fields(family_profile)
