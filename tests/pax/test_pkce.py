@@ -17,7 +17,7 @@ from pydantic import SecretStr
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax import pkce
-from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import delete_credentials, load_credentials, save_credentials
 from pydantic_ai_pax.pkce import REFRESH_MARGIN, PKCEFlow, PKCESignIn, PublicClient, Tokens, refresh
 from tests._ports import reserve_loopback_port
 
@@ -111,7 +111,7 @@ def session(
 
 
 def store(tokens: Tokens) -> None:
-    save_codex_credentials(account=ACCOUNT, value=tokens.stored())
+    save_credentials(account=ACCOUNT, value=tokens.stored())
 
 
 def tokens(
@@ -195,7 +195,7 @@ async def test_an_already_approved_app_redirecting_at_once_is_not_lost() -> None
 async def test_cancelling_while_the_tokens_are_saved_waits_for_the_save(monkeypatch: pytest.MonkeyPatch) -> None:
     saving, release = threading.Event(), threading.Event()
     order: list[str] = []
-    real_save = pkce.save_codex_credentials
+    real_save = pkce.save_credentials
 
     def slow_save(*, account: str, value: str) -> None:
         saving.set()
@@ -203,7 +203,7 @@ async def test_cancelling_while_the_tokens_are_saved_waits_for_the_save(monkeypa
         real_save(account=account, value=value)
         order.append('saved')
 
-    monkeypatch.setattr(pkce, 'save_codex_credentials', slow_save)
+    monkeypatch.setattr(pkce, 'save_credentials', slow_save)
     sign_in = session(TokenEndpoint(granted()), open_browser=browser(approve))
     async with anyio.create_task_group() as group:
         group.start_soon(sign_in.sign_in)
@@ -257,7 +257,7 @@ async def test_denial_timeout_and_a_busy_port_are_explained_and_keep_the_earlier
         busy.listen()
         with pytest.raises(UserError, match=re.escape('Could not listen on http://127.0.0.1')):
             await session(TokenEndpoint(), app=app).sign_in()
-    assert Tokens.model_validate_json(load_codex_credentials(account=ACCOUNT) or '').access_token == SecretStr('at-old')
+    assert Tokens.model_validate_json(load_credentials(account=ACCOUNT) or '').access_token == SecretStr('at-old')
 
 
 async def test_waiting_for_the_port_gives_up_when_something_keeps_it() -> None:
@@ -329,7 +329,7 @@ async def test_a_refresh_that_narrows_the_scopes_is_saved_but_not_used() -> None
     store(tokens(expires_in=0))
     with pytest.raises(UserError, match='does not grant what this setup needs'):
         await session(endpoint).token()
-    saved = Tokens.model_validate_json(load_codex_credentials(account=ACCOUNT) or '')
+    saved = Tokens.model_validate_json(load_credentials(account=ACCOUNT) or '')
     assert saved.refresh_token == SecretStr('rt-new'), 'the rotated refresh token is kept, the old one is spent'
 
 
@@ -340,7 +340,7 @@ async def test_token_is_reused_until_close_to_expiry_then_refreshed_and_saved() 
     assert await sign_in.token() == 'at-old'
     store(tokens(expires_in=REFRESH_MARGIN - 60))
     assert await sign_in.token() == 'at-new'
-    saved = Tokens.model_validate_json(load_codex_credentials(account=ACCOUNT) or '')
+    saved = Tokens.model_validate_json(load_credentials(account=ACCOUNT) or '')
     assert saved.refresh_token == SecretStr('rt-new')
     assert await sign_in.token() == 'at-new'
     assert len(endpoint.forms) == 1
@@ -392,7 +392,7 @@ async def test_a_live_sign_in_without_a_refresh_token_saved_while_waiting_for_th
 )
 async def test_token_fails_closed_when_there_is_nothing_usable(saved: str | None, message: str) -> None:
     if saved is not None:
-        save_codex_credentials(account=ACCOUNT, value=saved)
+        save_credentials(account=ACCOUNT, value=saved)
     sign_in = session(TokenEndpoint())
     assert not sign_in.signed_in()
     with pytest.raises(UserError, match=message):
@@ -404,7 +404,7 @@ async def test_a_refused_refresh_asks_to_sign_in_again_and_keeps_the_tokens() ->
     sign_in = session(TokenEndpoint(httpx.Response(200, json={'ok': False, 'error': 'invalid_refresh_token'})))
     with pytest.raises(UserError, match=r'could not be renewed\. Run /plugins configure example to sign in again'):
         await sign_in.token()
-    assert load_codex_credentials(account=ACCOUNT) is not None
+    assert load_credentials(account=ACCOUNT) is not None
 
 
 async def test_signing_out_while_a_refresh_waits_leaves_nothing_to_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -433,4 +433,4 @@ def test_signed_in_counts_a_refreshable_or_live_sign_in_for_this_client() -> Non
     assert sign_in.signed_in()
     sign_in.sign_out()
     assert not sign_in.signed_in()
-    assert load_codex_credentials(account=ACCOUNT) is None
+    assert load_credentials(account=ACCOUNT) is None

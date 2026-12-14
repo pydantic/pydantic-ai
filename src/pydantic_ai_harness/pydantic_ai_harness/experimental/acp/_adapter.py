@@ -27,6 +27,7 @@ from acp.interfaces import Client
 
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, ToolDenied, UsageLimitExceeded, capture_run_messages
 from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FinishReason,
@@ -47,12 +48,13 @@ from pydantic_ai.messages import (
     UserContent,
     repair_messages,
 )
-from pydantic_ai.models import KnownModelName, Model, known_model_names
+from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, known_model_names
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness.compaction import DEFAULT_CONTEXT_WINDOW, estimate_context_tokens, resolve_context_window
 from pydantic_ai_harness.experimental.acp._content import PromptContentBlock, prompt_blocks_to_user_content
 from pydantic_ai_harness.experimental.acp._permission import (
     PermissionPolicy,
@@ -281,6 +283,19 @@ def _session_not_found(session_id: str, *, reason: str | None = None) -> acp.Req
 
 class _TurnCancelled(Exception):
     """Raised internally to unwind a turn the client cancelled mid-flight (e.g. via a permission dialog)."""
+
+
+@dataclass
+class _RequestModelTracker(Generic[AgentDepsT]):
+    """Record the model of the last request, after `SelectModel`, overrides and `model=` applied."""
+
+    model: Model | None = None
+
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.model = request_context.model
+        return request_context
 
 
 @dataclass(kw_only=True)
@@ -796,7 +811,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         stop_reason: schema.StopReason = 'end_turn'
         deferred_results: DeferredToolResults | None = None
         run_input: list[UserContent] | None = user_content
-        output_type = [self._agent.output_type, DeferredToolRequests]
+        model_tracker = _RequestModelTracker[AgentDepsT]()
+        model_hooks = Hooks[AgentDepsT](before_model_request=model_tracker.before_model_request)
         approval_names, known_non_approval_names = self._scan_approval_names(config)
         turn = _TurnState(
             conn=conn,
@@ -815,26 +831,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         captured: list[ModelMessage] = []
         try:
             while True:
-                with capture_run_messages() as captured:
-                    async with self._agent.run_stream_events(
-                        run_input,
-                        message_history=history,
-                        deferred_tool_results=deferred_results,
-                        output_type=output_type,
-                        deps=config.deps,
-                        capabilities=config.capabilities,
-                        toolsets=config.toolsets,
-                        workspace=config.workspace,
-                        # Per-run override for the client's model config choice; `None` uses the
-                        # agent's own model, never mutating the shared agent. A `model_resolver` (if
-                        # given) maps the advertised id to a pre-built `Model` for ids `infer_model`
-                        # can't parse.
-                        model=self._resolve_run_model(state.model),
-                        usage_limits=self._usage_limits,
-                    ) as stream:
-                        result = await self._forward_events(turn, stream)
-
-                assert result is not None, 'run_stream_events always yields a final result event'
+                result = await self._run_model_pass(
+                    state, turn, model_hooks, run_input, history, deferred_results, captured
+                )
                 history = result.all_messages()
                 usage += result.usage
                 output = result.output
@@ -887,7 +886,74 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                     'persisting ACP session %s was cancelled; durable state is now behind', state.session_id
                 )
                 stop_reason = 'cancelled'
+
+        stop_reason = await self._send_usage_update(turn, history, model_tracker.model, stop_reason)
+
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
+
+    async def _send_usage_update(
+        self,
+        turn: _TurnState,
+        history: list[ModelMessage],
+        run_model: Model | None,
+        stop_reason: schema.StopReason,
+    ) -> schema.StopReason:
+        """Send the committed history's context size with the serving model's context window.
+
+        Best-effort: the turn is already committed, so a client error does not fail it, and a cancel
+        landing here, as during the save, turns `stop_reason` into `cancelled`.
+        """
+        if run_model is None:
+            return stop_reason
+        window = resolve_context_window(run_model)
+        update = schema.UsageUpdate(
+            session_update='usage_update',
+            used=estimate_context_tokens(history),
+            size=window if window is not None else DEFAULT_CONTEXT_WINDOW,
+        )
+        try:
+            await turn.conn.session_update(session_id=turn.session_id, update=update)
+        except asyncio.CancelledError:
+            return 'cancelled'
+        except Exception:
+            pass
+        return stop_reason
+
+    async def _run_model_pass(
+        self,
+        state: SessionState[AgentDepsT],
+        turn: _TurnState,
+        model_hooks: Hooks[AgentDepsT],
+        run_input: list[UserContent] | None,
+        history: list[ModelMessage],
+        deferred_results: DeferredToolResults | None,
+        captured: list[ModelMessage],
+    ) -> AgentRunResult[object]:
+        config = state.config
+        with capture_run_messages() as pass_captured:
+            try:
+                async with self._agent.run_stream_events(
+                    run_input,
+                    message_history=history,
+                    deferred_tool_results=deferred_results,
+                    output_type=[self._agent.output_type, DeferredToolRequests],
+                    deps=config.deps,
+                    capabilities=[*(config.capabilities or ()), model_hooks],
+                    toolsets=config.toolsets,
+                    workspace=config.workspace,
+                    # Per-run override for the client's model config choice; `None` uses the
+                    # agent's own model, never mutating the shared agent. A `model_resolver` (if
+                    # given) maps the advertised id to a pre-built `Model` for ids `infer_model`
+                    # can't parse.
+                    model=self._resolve_run_model(state.model),
+                    usage_limits=self._usage_limits,
+                ) as stream:
+                    result = await self._forward_events(turn, stream)
+            finally:
+                captured[:] = pass_captured
+
+        assert result is not None, 'run_stream_events always yields a final result event'
+        return result
 
     async def _commit_cancelled_turn(
         self, state: SessionState[AgentDepsT], turn: _TurnState, history: list[ModelMessage]

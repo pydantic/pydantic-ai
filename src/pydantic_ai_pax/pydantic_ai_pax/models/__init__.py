@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 
-CLAI_PROVIDERS = frozenset(
+PAX_PROVIDERS = frozenset(
     {
         'anthropic-compatible',
         'chain',

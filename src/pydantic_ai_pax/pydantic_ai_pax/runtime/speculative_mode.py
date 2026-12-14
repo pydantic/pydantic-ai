@@ -43,7 +43,7 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapToolExecuteHandler,
 )
-from pydantic_ai.messages import AgentStreamEvent, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import AgentStreamEvent, InstructionPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition, ToolSelector
 from pydantic_ai.toolsets import (
     AbstractToolset,
@@ -524,16 +524,21 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
     """Where `WorkspaceCodeMode` keeps the session's REPL, so the guidance says whether state outlives the run."""
     permissions: _RunPermissions[AgentDepsT] = None
     """The run's `Permissions`, one or several; `read-only` mode and ask/deny rules restrict the mount for that run, as the guidance then says."""
+    id: str | None = field(default='speculative_execution', kw_only=True)
 
-    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str]:
-        """Code Puppy's guidance, with Pax's tool and argument names, the run's actual mount, and its REPL's lifetime."""
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], InstructionPart]:
+        """Code Puppy's guidance, with Pax's tool and argument names, the run's actual mount, and its REPL's lifetime.
 
-        def describe(ctx: RunContext[AgentDepsT]) -> str:
+        A change, such as `/permissions` narrowing the mount, is appended rather than rewriting the prompt.
+        """
+
+        def describe(ctx: RunContext[AgentDepsT]) -> InstructionPart:
             code_mode = next((cap for cap in ctx.capabilities.values() if isinstance(cap, WorkspaceCodeMode)), None)
             effective = _permitted(self.mount if code_mode is None else code_mode.mount_mode, self.permissions, ctx)
             keeps_state = self.repl_states is not None and self.repl_states.keeps(ctx)
             mount = effective if effective is None or is_local(ctx.workspace) else 'remote'
-            return guidance(mount, speculate=self.speculate, keeps_state=keeps_state)
+            text = guidance(mount, speculate=self.speculate, keeps_state=keeps_state)
+            return InstructionPart(text, dynamic=True, name='guidance', on_change='append')
 
         return describe
 
