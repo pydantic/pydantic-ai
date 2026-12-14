@@ -35,7 +35,7 @@ _ABSOLUTE = re.compile(r'[/~]|[A-Za-z]:')
 _REDIRECTION = re.compile(r'(?<!\d)\d*[<>]+&?\s*[^\s;&|<>()]*')
 _GLOB_LIMIT = 4096
 """Longer argument values aren't globbed, which could take quadratic time: ask and deny rules match them."""
-_COMMAND_LIMIT = 65536
+COMMAND_LIMIT = 65536
 """Longer commands aren't parsed: no rule allows them, and they ask when an ask or deny command rule applies."""
 _HARMLESS_REDIRECTS = frozenset({('>', '/dev/null'), *(('>&', str(fd)) for fd in range(10))})
 
@@ -201,14 +201,47 @@ def _loose(words: Iterable[str]) -> list[str]:
     return [part for word in words for part in _LOOSE_SPLIT.split(word) if part]
 
 
+def _assigned(words: Iterable[str]) -> list[str]:
+    """`words` with each `name=value` split, its value at whitespace too, as `git -c alias.x=config x` runs the value."""
+    parts: list[str] = []
+    for word in words:
+        name, assigns, value = word.partition('=')
+        parts += [name, *_loose([value.lstrip('!')])] if assigns else [word]
+    return parts
+
+
+def _readings(words: list[str], *, assigned: bool) -> tuple[list[str], ...]:
+    """`words`, and with `assigned` also `_assigned(words)`."""
+    return (words, _assigned(words)) if assigned else (words,)
+
+
 def _matches_word(word: str, expected: str) -> bool:
     """Whether `word` is `expected`, or a pattern with a literal character that could expand into it, such as `r[m]`.
 
     A bare wildcard such as `*` stands for any file, not for the program or flag a rule names.
     """
+    # A pattern needing more characters than `expected` has can't match; checking first keeps `fnmatch`, which
+    # reads to the word's end for each unclosed `[`, from taking quadratic time.
     return word == expected or (
-        _GLOB.search(word) is not None and _LITERAL.search(word) is not None and fnmatchcase(expected, word)
+        _shortest(word) <= len(expected)
+        and _GLOB.search(word) is not None
+        and _LITERAL.search(word) is not None
+        and fnmatchcase(expected, word)
     )
+
+
+def _shortest(pattern: str) -> int:
+    """How few characters `pattern` can match: one per character or bracket expression, none per `*`."""
+    count = i = 0
+    closed = True
+    while i < len(pattern):
+        if pattern[i] == '[' and closed:
+            end = pattern.find(']', i + 2 + (pattern[i + 1 : i + 2] == '!'))
+            closed = end != -1
+            i = end if closed else i
+        count += pattern[i] != '*'
+        i += 1
+    return count
 
 
 def _contains(words: Sequence[str], rule: Sequence[str]) -> bool:
@@ -250,11 +283,16 @@ def _as_data(rule: PermissionRule[Any] | None) -> PermissionRule[Any] | None:
     return replace(rule, verdict='ask') if rule is not None and rule.verdict == 'deny' else rule
 
 
-def _segment_rule(rules: Sequence[_CommandRule], segment: _Segment) -> PermissionRule[Any] | None:
-    """The strictest rule matching one simple command: allow rules by prefix, others in its words or a quoted one."""
+def _segment_rule(rules: Sequence[_CommandRule], segment: _Segment, *, assigned: bool) -> PermissionRule[Any] | None:
+    """The strictest rule matching one simple command: allow rules by prefix, others in its words or a quoted one.
+
+    With `assigned`, also in its words with each `name=value` split, as `_assigned` does.
+    """
     # A number before a redirection may be its file descriptor or an argument, so either reading can match.
     readings = (segment.words, [word for index, word in enumerate(segment.words) if index not in segment.descriptors])
     quoted = [_loose([word]) for word in segment.words if _LOOSE_SPLIT.search(word)]
+    if assigned and any('=' in word for word in segment.words):
+        quoted.append(_assigned(segment.words))
     matched = (_match(parsed, segment, readings, quoted) for parsed in rules)
     return _strictest(rule for rule in matched if rule is not None)
 
@@ -301,7 +339,7 @@ def _globbed_name(segments: Iterable[_Segment]) -> bool:
 
 
 def _unsplittable_rule(
-    rules: Sequence[PermissionRule[Any]], command: str, *, expands: bool, posix: bool = True
+    rules: Sequence[PermissionRule[Any]], command: str, *, expands: bool, assigned: bool, posix: bool = True
 ) -> PermissionRule[Any] | None:
     """Match a command too complex to split word by word, quotes removed; no rule allows it.
 
@@ -315,24 +353,29 @@ def _unsplittable_rule(
 
     def strictest_in(text: str) -> PermissionRule[Any] | None:
         words = _loose([fold(_REDIRECTION.sub(' ', text))])
-        return _strictest(rule for rule, rule_words in restrictive if _contains(words, rule_words))
+        readings = _readings(words, assigned=assigned)
+        return _strictest(
+            rule for rule, rule_words in restrictive if any(_contains(reading, rule_words) for reading in readings)
+        )
 
     everywhere = _as_data(strictest_in(re.sub(r'[\'"\\]', '', command)))
     found = _strictest(rule for rule in (strictest_in(_unquoted(command)), everywhere) if rule is not None)
     return found or (_UNSPLITTABLE_RULE if expands else None)
 
 
-def _command_rule(rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool) -> PermissionRule[Any] | None:
+def _command_rule(
+    rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool, assigned: bool = False
+) -> PermissionRule[Any] | None:
     """The rule deciding a shell command: the strictest any simple command matches, `'allow'` only if all do."""
-    if len(command) > _COMMAND_LIMIT:
+    if len(command) > COMMAND_LIMIT:
         return _UNSPLITTABLE_RULE if _restricts(rules) else None
     segments = _segments(command) if posix else None
     if segments is None:
-        return _unsplittable_rule(rules, command, expands=_expands(command), posix=posix)
+        return _unsplittable_rule(rules, command, expands=_expands(command), assigned=assigned, posix=posix)
     if _globbed_name(segments):
-        return _unsplittable_rule(rules, command, expands=True)
+        return _unsplittable_rule(rules, command, expands=True, assigned=assigned)
     parsed = [_CommandRule(rule, words := _words(rule.command or ''), _loose(words)) for rule in rules]
-    deciders = [_segment_rule(parsed, segment) for segment in segments]
+    deciders = [_segment_rule(parsed, segment, assigned=assigned) for segment in segments]
     restrictive = _strictest(rule for rule in deciders if rule is not None and rule.verdict != 'allow')
     if restrictive is not None or None in deciders:
         return restrictive
@@ -384,6 +427,21 @@ def decide(
         if decided is not None:
             found.append(decided)
     return _strictest(found)
+
+
+def command_matches(rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool) -> bool:
+    """Whether one of the ask `rules` matches `command`, not counting the ask for a command too complex to split."""
+    found = _command_rule(rules, command, posix=posix, assigned=True) if rules else None
+    return found is not None and found is not _UNSPLITTABLE_RULE
+
+
+def command_segments(command: str) -> list[tuple[list[str], bool]] | None:
+    """The simple commands in `command`, each with whether it redirects; `None` when it is too complex to split.
+
+    The caller checks `COMMAND_LIMIT` first: `Permissions` counts a longer command as protected without splitting it.
+    """
+    segments = _segments(command)
+    return None if segments is None else [(segment.words, segment.redirected) for segment in segments]
 
 
 _SHELL_NAMES = frozenset({'Bash', 'Shell'})

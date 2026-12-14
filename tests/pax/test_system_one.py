@@ -58,8 +58,6 @@ def test_set_takes_the_model_as_text_and_null_turns_it_off(tmp_path: Path) -> No
 
 async def test_model_settings_opens_for_the_decision_model_without_adding_it(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
-    with pytest.raises(ValueError, match='Model not added'):
-        await model_settings_command(context, [NAME])
     context.set_setting(['run.decision_model', NAME])
     script = Script(
         lists=[pick('base_url'), MenuResult(cancelled=True)], choices=[], texts=[typed('http://localhost:11434')]

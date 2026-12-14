@@ -18,7 +18,7 @@ from typing_extensions import TypeVar
 from pydantic_graph import End
 
 from . import _durable_replay, _utils
-from ._enqueue import run_queue
+from ._enqueue import PendingMessageQueue, run_queue
 from ._instrumentation import record_uncaught_errors
 from .exceptions import UserError
 from .messages import AgentStreamEvent, CapabilityEvent
@@ -48,7 +48,9 @@ InFlightOnEnd: TypeAlias = Literal['drain', 'cancel', 'detach']
 - `'drain'`: for work whose result belongs to this run. The run waits for it: when the run ends with output,
     until content has been queued or all draining work has finished, so the model gets another turn on what
     was queued; when the run pauses with [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] or a
-    [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse], until all of it has.
+    [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse], until all of it has. While it runs, an
+    output tool call doesn't end the run: it's refused, and the model gives its output again once it has the
+    work's result (see [`end_strategy`](../output.md#parallel-output-tool-calls)).
 - `'cancel'`: for best-effort work that is worthless once the run is over. The run cancels it when it ends.
 - `'detach'`: for work that lives in a resource that outlives the run, like a shell job, a process in a
     workspace that is kept, or a task an application-owned object runs. The run lists it while it lives, but
@@ -71,7 +73,8 @@ InFlightWorkPhase: TypeAlias = Literal['started', 'settled', 'draining', 'draine
 
 - `'started'`: a piece of work was started or registered.
 - `'settled'`: a piece of work finished, failed or was cancelled.
-- `'draining'`: the run is about to end and is waiting for its `'drain'` work.
+- `'draining'`: the run is waiting for its `'drain'` work: as it's about to end, or before the request after an
+    output tool call it refused a second time in a row while that work ran.
 - `'drained'`: the run stopped waiting.
 """
 
@@ -334,7 +337,15 @@ class InFlightRegistry:
         self._starting: set[str] = set()
         """The IDs of work `start()` is adding, which an eager task factory may run before it's added."""
         self._waited: dict[InFlightWork[Any], None] | None = None
-        """While the run waits to end, the draining work it waited for, including work started during the wait."""
+        """While the run waits, the draining work it waited for, including work started during the wait."""
+        self._hold_next_request = False
+        """Whether the step refused an output a second time in a row for the same work, with nothing queued yet.
+
+        The request after it then waits as the run's end does, so the model's next turn brings what arrived rather
+        than another chance at the same refusal.
+        """
+        self._refused_for: frozenset[str] | None = None
+        """The work the last step's output was refused for, with nothing queued, if it was."""
 
     def start(
         self,
@@ -576,6 +587,18 @@ class InFlightRegistry:
     def _draining(self) -> list[InFlightWork[Any]]:
         return [work for work in self._live.values() if work.on_end == 'drain']
 
+    def _record_refusal(self, work_ids: frozenset[str] | None) -> None:
+        """Record what a step that processed tool calls refused an output for, `None` if it refused none.
+
+        A refusal while work the step before was refused for is still pending holds the next request until work
+        queues a result or finishes: the model already had a turn to do something else, and refusals are free, so
+        another would be an unbounded retry loop. Work it started or replaced since doesn't lift the hold.
+        """
+        self._hold_next_request = (
+            work_ids is not None and self._refused_for is not None and not work_ids.isdisjoint(self._refused_for)
+        )
+        self._refused_for = work_ids
+
     async def _after_step(
         self,
         ctx: RunContext[Any],
@@ -585,18 +608,21 @@ class InFlightRegistry:
 
         Runs after every capability hook of the step and before the pending messages are drained, so the drain
         handles content the work queued while the run waited, as it does any content queued when a run ends.
+        The request after a second refusal in a row of an output while the same work ran waits the same way, so the
+        model's next turn brings the work's result instead of the same refusal.
         """
         self._raise_failure()
-        if not isinstance(result, End) or not (waiting := self._draining()):
-            return result
+        hold, self._hold_next_request = self._hold_next_request, False
+        if not (isinstance(result, End) or hold) or not (waiting := self._draining()):
+            return self._release_after_hold(run_queue(ctx), hold, result)
         # A pause hands control back to the caller without another model request, so no later step would take
         # a result that arrives after it. Ending with output, the model gets another turn as soon as content has
         # been queued, which work that keeps running after reporting may do. Work that settles without queuing
         # anything only wakes the wait: ending then would cancel the draining work that's still running.
-        pause = isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse))
+        pause = isinstance(result, End) and isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse))
         queue = run_queue(ctx)
         if not pause and queue:
-            return result
+            return self._release_after_hold(queue, hold, result)
         loop = asyncio.get_running_loop()
         with (
             _durable_replay.start_as_current_span(
@@ -620,6 +646,17 @@ class InFlightRegistry:
                 self._waited = None
             span.set_attribute('in_flight.waited', len(waited))
             self._emit('drained', tuple(waited))
+        return self._release_after_hold(queue, hold, result)
+
+    @staticmethod
+    def _release_after_hold(
+        queue: PendingMessageQueue,
+        hold: bool,
+        result: _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]],
+    ) -> _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]]:
+        """Send what work queued while the request was held with that request, `'when_idle'` content included."""
+        if hold:
+            queue.release_when_idle()
         return result
 
     @asynccontextmanager

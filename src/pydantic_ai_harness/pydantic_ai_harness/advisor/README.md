@@ -106,7 +106,7 @@ By default, a `Model` instance runs locally and keeps its own provider, client, 
 | `output_type` | `str` | Local advisor output specification. Non-default values require local execution. |
 | `max_uses` | `None` | Maximum consultations in one executor model request. An int must be at least `1`; a callable returns the limit for each request. |
 | `max_tokens` | `None` | Maximum output tokens for each consultation. Must be at least `1024`. |
-| `caching` | `None` | Native-only prompt-cache TTL: `'5m'` or `'1h'`. Supported by Anthropic; OpenRouter and the local fallback have no equivalent control. |
+| `caching` | `None` | Native-only prompt caching, as for `ModelSettings.cache`: a retention snaps down to `'5m'` or `'1h'`, `True` is `'5m'` and `False` turns it off, and unlike `None` it counts as stated in a merge. Supported by Anthropic; OpenRouter and the local fallback have no equivalent control. |
 | `forward_history` | `False` | Forward completed executor message history to local consultations. |
 | `id` | `'advisor'` | Capability and toolset ID. Advisors that share it merge into one. |
 | `defer_loading` | `False` | Make `Advisor` an on-demand capability: its tools stay hidden until the model loads it by `id`. |
@@ -142,7 +142,7 @@ The local advisor has its own instructions and no access to the executor's depen
 
 Local consultations go to the advisor model's provider. With `forward_history=True`, that request also carries the executor's earlier messages as structured message history, including any `system_prompt` parts, its tool calls, and their results. Native consultations stay with the executor's provider.
 
-## Usage, failures, and observability
+## Usage and failures
 
 Local advisor requests share the parent run's `RunUsage` and `UsageLimits`, so their requests and tokens count toward the agent tree's normal limits. With `count_tokens_before_request=True`, an advisor model that implements `count_tokens` has the consultation checked before it is sent. If the advisor model can't count tokens, such as an `openai-codex:` or `openai-chatgpt:` model, the consultation runs without the up-front count and the token and cost limits are checked against the advisor's response instead.
 
@@ -152,7 +152,9 @@ Native providers report advisor usage according to their own protocol. Anthropic
 
 Invalid option combinations fail when `Advisor` is constructed, or when merging two advisors produces one. Executor and provider compatibility is validated when a run prepares its model request. Anthropic reports native advisor errors as tool results so the executor can continue. If a local advisor produces invalid model behavior, the executor receives a normal tool retry, matching Pydantic AI's other subagent-backed tools. Local model resolution, authentication, provider, request, and usage-limit errors otherwise propagate and can stop the run. When a local call exceeds `max_uses`, the tool returns a bounded message telling the executor to continue without more advice.
 
-`Advisor` emits no spans of its own. With Pydantic AI instrumentation enabled globally, for example through `logfire.instrument_pydantic_ai()`, a local consultation appears as an agent run named `advisor`; per-agent `instrument=` on the executor does not reach that run. A native consultation is part of the executor's model request.
+## Telemetry
+
+`Advisor` emits no spans of its own. A local consultation appears as an agent run named `advisor`, traced under the executor run's instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, and not traced when the executor run isn't. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the consultation follows the worker's own instrumentation, recording content only if the run allowed it. A native consultation is part of the executor's model request.
 
 ## Composition
 
@@ -162,7 +164,7 @@ The built tool is named `advisor`; a `local=` replacement keeps its own name. Th
 
 Two `Advisor` capabilities with the same `id` merge into one:
 
-- An option left at `None` (`max_uses`, `max_tokens`, `caching`) takes the other instance's value.
+- An option left at `None` (`max_uses`, `max_tokens`, `caching`) takes the other instance's value. `caching=False` is stated, so it isn't filled in.
 - Two list `output_type`s are combined.
 - Every other option takes the later instance's value. `native` and `local` both default to `True`, so a later `Advisor` left at its defaults restores the built native advisor and local tool.
 - A merge that leaves an OpenRouter `Advisor` with `local=False`, the built native advisor, and a `max_uses` ignores `max_uses` with a `UserWarning`, since no single `Advisor` accepts that combination.

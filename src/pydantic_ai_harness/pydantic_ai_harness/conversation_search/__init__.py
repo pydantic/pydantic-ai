@@ -1,6 +1,7 @@
 """Conversation search capability: recall over persisted conversation history."""
 
 from pydantic_ai_harness.conversation_search._capability import ConversationSearch
+from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
     HistorySource,
@@ -8,7 +9,7 @@ from pydantic_ai_harness.conversation_search._source import (
     SnapshotHistorySource,
     SnapshotStore,
 )
-from pydantic_ai_harness.conversation_search._toolset import ConversationSearchToolset, SearchScope
+from pydantic_ai_harness.conversation_search._toolset import ConversationSearchToolset, SearchScope, SearchWhen
 
 __all__ = [
     'ConversationSearch',
@@ -16,7 +17,9 @@ __all__ = [
     'HistoryMatch',
     'HistorySource',
     'SearchScope',
+    'SearchWhen',
     'SearchableHistorySource',
     'SnapshotHistorySource',
     'SnapshotStore',
+    'SqliteIndexedHistorySource',
 ]

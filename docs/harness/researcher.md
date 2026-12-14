@@ -1,6 +1,6 @@
 ---
 title: Researcher
-description: "Build a web research agent with Pydantic AI Harness: Researcher combines web search, page fetching, and a research subagent to answer with cited sources."
+description: "Build a web research agent with Pydantic AI Harness: Researcher combines web search, page fetching, and a research sub-agent to answer with cited sources."
 ---
 
 # Researcher
@@ -126,6 +126,10 @@ agent = Agent(
 ```
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/researcher/).
+
+## Telemetry
+
+`Researcher` emits no spans of its own. It is a composite, so each part records its own signals: `WebSearch` and `WebFetch` run inside their tool calls, `delegate_task` runs the `researcher` sub-agent as a nested agent run under its tool span (see [Sub-agents](subagents.md)), and [Tool Output Limits](tool-output-limits.md) handles oversized results.
 
 ## API reference
 
