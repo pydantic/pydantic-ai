@@ -112,9 +112,10 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 - **What is loaded is read from the history**, never from memory in the process. On a restart from any point, the catalog, the loaded capabilities, and the instructions, tools and authority a capability contributes come out as they were in the original run at that point, as [the owning rule](../AGENTS.md#message-history-invariant-restart-from-any-point) requires.
 - A compaction that removes a load records it again, and states the capability's instructions on that same request, whether it runs as a capability, in the provider, or inside a model request. (#11394, #16752, #17171) One made inside a model request restores loads only for responses a run produced: a history rebuilt without `run_id`, as a UI adapter does, resets them. (#17171)
-- A call to a capability-owned tool is refused until its capability is loaded, and a call to a deferred tool until it has been revealed. (#7271) #16731 tracks ways a deferred capability's tools reach the model before the load, so don't rely on deferral to keep a tool from a run: use the toolset's filtering or approval.
+- A call to a capability-owned tool is refused until its capability is loaded, and a call to a deferred tool until it has been revealed. (#7271) A deferred capability's own tools aren't listed before the load, so a call to one is refused as an unknown tool, with a hint to call `load_capability` first. (#15346) #16731 tracks ways a deferred capability's tools reach the model before the load, so don't rely on deferral to keep a tool from a run: use the toolset's filtering or approval.
 - The catalog lists every deferred capability whether or not it's loaded, so loading one doesn't move the cached prefix. (#11103, #15774)
-- Before the load, a deferred capability's `prepare_tools` runs on its own tools only, and its other hooks don't run. (#16829)
+- Before the load, a deferred capability's toolsets aren't entered or listed, so a server that is down can't fail a run that never loads it. At the load, a failure entering or listing them is a failed load the model reads, not a failed run; a failure listing the run's other toolsets there is not. (#15346)
+- Before the load, a deferred capability's `prepare_tools` runs only over a tool listed outside the capability that claims it through `capability_id`, and its other hooks don't run. Its own tools first reach the model at the load, already prepared. (#16829, #15346)
 - A deferred group loads as one. A deferred capability inside another, a deferred one without an explicit `id`, and a deferred one that supplies the workspace are refused. (#10321)
 - A per-step factory may return only deferred capabilities. One it stops returning is unloaded with an appended record, never by rewriting earlier messages, and has to be loaded again if it comes back. The factory has to give the same answer for the same run context, since durable engines run it again. (#13342)
 
@@ -124,7 +125,7 @@ Bugs cluster in these classes. The issues and PRs cited are examples. A PR in th
 
 - **A wrapper or container that isn't transparent**: something reads the outer object and misses what it holds. #17518 (ordering dropped), #14427 and #16997 (`id` not adopted again after a rebind), #16995 (a lowered authority not applied to what a wrapped container holds), #17049 and #15347 (durable operations run as the wrong capability).
 - **A load or reveal lost when history is rewritten**: #11394, #11773 (tool search discoveries), #16752, #17171.
-- **A deferred capability acting before its load**: #16829, #7271, #16731, #17199.
+- **A deferred capability acting before its load**: #16829, #7271, #16731, #17199, #15346 (its toolsets entered at run start).
 - **A copy that loses state**: a merge, `for_run()` or `dataclasses.replace()` that drops a field with `init=False`, or keeps one derived from the old configuration. #9477, #16888.
 - **A hook result ignored or misread**: #16051, #15402 (history changes of a durable hook lost).
 - **State read from the wrong moment**: a cache keyed on too little, or a record taken before or after the hook that changes it. #8071 (tools cached for the step), #10528 (workspace chosen after `for_run()`), #13211 (a trimmed history recorded as the whole conversation).
