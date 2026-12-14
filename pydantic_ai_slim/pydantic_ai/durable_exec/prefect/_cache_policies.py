@@ -11,6 +11,7 @@ from prefect.utilities.importtools import to_qualified_name
 from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
+from pydantic_ai._egress import egress_fingerprint
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
 from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
@@ -197,6 +198,9 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # A tool reading `user_id` must not replay a result computed for another user. Projected only
         # when set, so the keys of runs without one are unchanged.
         **({'user_id': value.user_id} if value.user_id is not None else {}),
+        # A fetch routed through one egress proxy must not replay a result fetched through another. The fingerprint
+        # carries no credential. Projected only when a proxy is set, so the keys of runs without one are unchanged.
+        **({'network': egress_fingerprint(value.network.proxy)} if value.network.proxy is not None else {}),
     }
 
 

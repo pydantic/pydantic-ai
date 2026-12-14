@@ -1,0 +1,18 @@
+"""CDPBrowser refuses a run under `Egress`: its browser does not go through the egress proxy, so it would connect directly."""
+
+from __future__ import annotations
+
+import pytest
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability, Egress
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.cdp_browser import CDPBrowser
+
+
+async def test_cdp_browser_refuses_a_run_under_egress() -> None:
+    capabilities: list[AbstractCapability[None]] = [Egress('http://127.0.0.1:4750'), CDPBrowser()]
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=capabilities)
+    with pytest.raises(UserError, match='`CDPBrowser` cannot run under `Egress`'):
+        await agent.run('hi')

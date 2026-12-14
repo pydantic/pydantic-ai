@@ -3901,6 +3901,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
         'user_id',  # so keys of runs without one don't change
+        'network',  # projected as the egress proxy's fingerprint, so keys of runs without a proxy don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
@@ -7745,3 +7746,18 @@ async def test_prefect_agent_first_event_timeout_paused_after_first_event(monkey
         return await paused_first_event_prefect_agent.run('hello')
 
     assert (await run_agent()).output == 'partial answer'
+
+
+def test_cache_key_run_context_projection_forks_on_the_egress_proxy() -> None:
+    """A fetch routed through one egress proxy must not replay a result fetched through another."""
+    from pydantic_ai.network import EgressProxy, Network
+
+    def projected(network: Network) -> dict[str, Any]:
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), network=network)
+        return _replace_run_context({'ctx': ctx})['ctx']
+
+    assert 'network' not in projected(Network())
+    first = projected(Network(proxy=EgressProxy('http://user:secret@proxy-a.internal:3128')))
+    second = projected(Network(proxy=EgressProxy('http://user:secret@proxy-b.internal:3128')))
+    assert first['network'] != second['network']
+    assert 'secret' not in first['network']
