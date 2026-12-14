@@ -640,6 +640,11 @@ def google_realtime_model_profile(model_name: str) -> RealtimeModelProfile:
         # Gemini Live takes a tool's return schema natively, as the function declaration's
         # `response` schema (matching the classic `GoogleModel`'s `response_json_schema`).
         'supports_tool_return_schema': True,
+        # Content sent with `send_client_content(turn_complete=False)` ahead of a tool response is invisible to the
+        # generation the response starts (see `GoogleRealtimeConnection._send_tool_result`; checked live 2026-12-14 on
+        # `gemini-2.5-flash-native-audio-preview-09-2025`, whose reply's prompt didn't count a note sent that way), so
+        # a tool result's note goes inside the result instead (`test_framing_notes_ws.py`).
+        'context_reaches_tool_result_reply': False,
     }
     if thinking_levels is not None:
         profile['google_thinking_levels'] = thinking_levels

@@ -148,6 +148,8 @@ def test_profile() -> None:
             'supports_seeding_images': False,
             'supports_seeding_audio': False,
             'supports_appending_voice_instructions': False,
+            'webrtc_attach_applies_instructions': True,
+            'context_reaches_tool_result_reply': True,
             'async_tool_call_mode': 'never',
             'supports_tool_return_schema': False,
             'supports_tool_updates': False,

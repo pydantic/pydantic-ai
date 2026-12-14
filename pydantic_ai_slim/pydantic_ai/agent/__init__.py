@@ -86,6 +86,7 @@ from .._cancel import (
 )
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
+from .._framing import lookalike_note_announcement
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -5797,20 +5798,24 @@ def _realtime_connect_parameters(
     the instructions as resolved. A session with no instructions keeps opening with none, so a prompt the provider
     holds (an ElevenLabs agent's) isn't replaced by the announcement alone; the session sends it ahead of the first note
     instead.
-    So does a WebRTC `attached` session on a model whose attach doesn't apply the instructions it's given.
+    So does a WebRTC `attached` session on a model whose attach doesn't apply the instructions it's given
+    (`webrtc_attach_applies_instructions`). The announcement goes first, as a standard run's `'always'` puts it, so the
+    application's own instructions keep the last word.
     """
     framing_announcement = (session_settings or {}).get('framing_announcement')
+    profile = resolved.model_profile
     if (
         framing_announcement != 'always'
         or resolved.session_instructions is None
-        or (attached and resolved.model._webrtc_attach_ignores_connect_instructions)  # pyright: ignore[reportPrivateUsage]
+        or (attached and not profile.get('webrtc_attach_applies_instructions', True))
     ):
         return resolved.model_request_parameters, False
-    parameters = models._with_announcement_instruction(  # pyright: ignore[reportPrivateUsage]
-        resolved.model_request_parameters,
-        system_role=resolved.model_profile.get('supports_system_messages', False),
-    )
-    return parameters, True
+    parameters = resolved.model_request_parameters
+    announcement = lookalike_note_announcement(system_role=profile.get('supports_system_messages', False))
+    return replace(
+        parameters,
+        instruction_parts=[_messages.InstructionPart(content=announcement), *(parameters.instruction_parts or [])],
+    ), True
 
 
 def _merge_metadata(base: dict[str, object] | None, additional: dict[str, object] | None) -> dict[str, object] | None:

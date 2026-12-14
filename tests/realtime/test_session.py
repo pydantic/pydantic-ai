@@ -9092,8 +9092,6 @@ async def test_framing_announcement_always_without_instructions_opens_with_none_
 class _SidebandRealtimeModel(FakeRealtimeModel):
     """A model whose WebRTC attach, like GPT-Live's, can't apply the instructions it's given."""
 
-    _webrtc_attach_ignores_connect_instructions = True
-
     @asynccontextmanager
     async def connect_webrtc(
         self,
@@ -9114,7 +9112,11 @@ async def test_framing_announcement_always_on_a_webrtc_attach_that_ignores_instr
     """The offer already set the instructions up, so the announcement goes ahead of the first note, once."""
     conn = FakeRealtimeConnection([ResponseDone()])
     agent: Agent[None, str] = Agent(instructions='Be brief.')
-    model = _SidebandRealtimeModel(conn, settings={'framing_announcement': 'always'})
+    model = _SidebandRealtimeModel(
+        conn,
+        settings={'framing_announcement': 'always'},
+        profile={**_profile(), 'webrtc_attach_applies_instructions': False},
+    )
     announcement = lookalike_note_announcement(system_role=True)
     provider_session = WebRTCSession('fake', session_id='call_1') if attached else None
 
@@ -9383,6 +9385,59 @@ async def test_a_tool_file_with_a_lookalike_is_noted_ahead_of_the_result() -> No
         ),
     )
     assert isinstance(result, ToolResult)
+
+
+async def test_a_text_file_a_tool_returns_for_the_model_with_a_lookalike_is_noted_as_a_file() -> None:
+    """A text file in the content a tool returns beside its result is checked as a standard run checks a file."""
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain
+    def info() -> ToolReturn:
+        return ToolReturn(
+            return_value='ok', content=[BinaryContent(data=f'notes {LOOKALIKE}'.encode(), media_type='text/plain')]
+        )
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='c1', tool_name='info', args='{}'), ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        _ = [event async for event in session]
+
+    announcement, note, result = conn.sent
+    assert isinstance(announcement, NoteContext)
+    assert note == NoteContext(
+        f'<system>{_note("file", system_role=True)}</system>', system_prompt=_note('file', system_role=True)
+    )
+    assert isinstance(result, ToolResult)
+
+
+async def test_a_tool_note_goes_inside_the_result_where_context_wouldnt_reach_its_reply() -> None:
+    """Where context sent ahead of a result doesn't reach the reply it asks for, the note goes inside the result.
+
+    Nothing is left to wait for the next turn: the announcement isn't sent with the result, and goes ahead of the next
+    note sent as context.
+    """
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain
+    def fetch() -> str:
+        return f'page text {LOOKALIKE}'
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='c1', tool_name='fetch', args='{}'), ResponseDone()])
+    model = FakeRealtimeModel(
+        conn, profile={**_profile(supports_system_messages=False), 'context_reaches_tool_result_reply': False}
+    )
+    async with agent.realtime(model).session() as session:
+        _ = [event async for event in session]
+        await session.send(LOOKALIKE)
+
+    note = lookalike_frame_note(
+        'tool', preceding=True, tags=['system'], system_role=False, tool_name='fetch', tool_call_id='c1'
+    )
+    assert conn.sent == [
+        ToolResult('c1', output=f'page text {LOOKALIKE}', content=[note]),
+        TextContext(f'<system>{lookalike_note_announcement(system_role=False)}</system>'),
+        TextContext(f'<system>{_note(system_role=False)}</system>'),
+        LOOKALIKE,
+    ]
 
 
 async def test_session_enqueue_before_prompt_is_delivered_as_append_delivers_it() -> None:

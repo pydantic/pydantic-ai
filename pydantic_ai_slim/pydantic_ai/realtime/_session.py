@@ -2148,17 +2148,22 @@ class RealtimeSession:
 
         The announcement if it's due, then a note for each lookalike. It counts as announced once they are sent.
         """
-        system_role = self._profile.get('supports_system_messages', False)
         ahead: list[RealtimeInput] = []
         announcing = False
         if needs_announcement and (announcement := self._announcement()) is not None:
             ahead.append(announcement)
             announcing = True
-        for source, tags, naming in lookalikes:
-            note = lookalike_frame_note(
+        # The notes go out ahead of the text they describe.
+        ahead.extend(self._system_voice_context(note) for note in self._lookalike_notes(lookalikes, preceding=False))
+        return ahead, announcing
+
+    def _lookalike_notes(self, lookalikes: _LiveLookalikes, *, preceding: bool) -> list[str]:
+        """The note for each lookalike, `preceding` saying whether it comes after the text it describes."""
+        system_role = self._profile.get('supports_system_messages', False)
+        return [
+            lookalike_frame_note(
                 source,
-                # The note goes out ahead of the text it describes.
-                preceding=False,
+                preceding=preceding,
                 tags=tags,
                 system_role=system_role,
                 tool_name=naming.get('tool_name'),
@@ -2166,8 +2171,8 @@ class RealtimeSession:
                 author_name=naming.get('author_name'),
                 frame_tag=naming.get('frame_tag'),
             )
-            ahead.append(self._system_voice_context(note))
-        return ahead, announcing
+            for source, tags, naming in lookalikes
+        ]
 
     def _announcement(self) -> RealtimeInput | None:
         """The announcement of what lookalike notes mean, if the model hasn't had it and the setting allows it.
@@ -3324,6 +3329,13 @@ class RealtimeSession:
         update: UpdateTools | None = None,
         lookalikes: _LiveLookalikes | None = None,
     ) -> None:
+        lookalikes = lookalikes or []
+        if lookalikes and not self._profile.get('context_reaches_tool_result_reply', True):
+            # Context sent ahead of the result wouldn't reach the response it asks for, and would wait for the next
+            # turn instead, so the note goes inside the result, after the text it describes. The announcement waits
+            # for the next note sent as context: inside a tool's result, it would be the tool's text.
+            wire_content = [*wire_content, *self._lookalike_notes(lookalikes, preceding=True)]
+            lookalikes = []
         result = ToolResult(
             tool_call_id=call_part.tool_call_id, output=output, content=wire_content or None, failed=failed
         )
@@ -3332,7 +3344,7 @@ class RealtimeSession:
         await self._send_frame(
             *([update] if update is not None else []),
             result,
-            ahead=lambda: self._notes_ahead(lookalikes or [], needs_announcement=bool(lookalikes)),
+            ahead=lambda: self._notes_ahead(lookalikes, needs_announcement=bool(lookalikes)),
         )
 
     async def _send_failed_result(

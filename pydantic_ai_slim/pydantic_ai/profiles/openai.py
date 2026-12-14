@@ -921,6 +921,8 @@ def openai_live_model_profile(model_name: str) -> RealtimeModelProfile:
         'supports_appending_voice_instructions': True,
         # A server relays the browser's offer and attaches a sideband. Live has no client secrets.
         'supports_webrtc': True,
+        # An attached call keeps the instructions its offer was answered with: Live can't reconfigure it.
+        'webrtc_attach_applies_instructions': False,
         # Speech and delegated work run independently: the Live model can keep the conversation going
         # while the backend works, so a tool call doesn't hold up speech, and there's no mode that waits.
         'async_tool_call_mode': 'always',
