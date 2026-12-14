@@ -5,6 +5,7 @@ import json
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import ModuleType
 from typing import cast
 
 import anyio
@@ -25,6 +26,8 @@ from pydantic_ai_pax.cli import agent_import, cli, headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import Plugin, SessionStart
+from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -212,6 +215,47 @@ def test_cli_alias_and_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         cli.run()
     assert error.value.code == (130 if interrupt else 0)
     assert store.load().model == 'test'
+
+
+async def test_plugins_load_in_registration_order_and_the_run_sees_its_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shipped plugins load in declaration order and the agent run sees its session.
+
+    Offline: it checks local plugin loading and session binding, with no provider request to record.
+    """
+    log: list[object] = []
+    for name in ('zeta', 'alpha'):
+        module = ModuleType(f'order_probe_{name}')
+
+        class Probe(Plugin):
+            async def on_session_start(self, event: SessionStart, name: str = name) -> None:
+                log.append(name)
+
+        Probe.__module__ = module.__name__
+        module.__dict__['Probe'] = Probe
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(
+        headless,
+        'STOCK_PLUGINS',
+        tuple(PluginSettings(id=name, factory=f'order_probe_{name}') for name in ('zeta', 'alpha')),
+    )
+
+    async def request(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        log.append(handled_session() is not None)
+        yield 'done'
+
+    monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(FunctionModel(stream_function=request)))
+    assert (
+        await headless.run_headless(
+            text='hello',
+            settings=Settings(model=None),
+            store=SettingsStore(tmp_path / 'config.db'),
+            project=ProjectSettings(),
+        )
+        == 0
+    )
+    assert log == ['zeta', 'alpha', True]
 
 
 async def test_cancel_saves_history_and_closes_plugins(

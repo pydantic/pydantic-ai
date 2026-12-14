@@ -281,6 +281,7 @@ class Orchestrator:
         finally:
             self._stopping = True
             self._turn.clear()
+            self._translator.reset()
             try:
                 if messages is not saved.messages:  # Nothing ran, such as without a model: nothing to save.
                     self._saved = await to_thread.run_sync(
@@ -320,6 +321,7 @@ class Orchestrator:
             raise RuntimeError('Stop the orchestrator before starting a new chat.')
         await to_thread.run_sync(functools.partial(self.path.unlink, missing_ok=True))
         self._unsaved = None
+        self._translator.reset()
         self._send(await self.state())
 
     async def close(self) -> None:
