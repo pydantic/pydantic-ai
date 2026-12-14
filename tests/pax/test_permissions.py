@@ -648,7 +648,7 @@ def state_home(tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatc
         pytest.param('state/pydantic-ai-pax/workspaces/registry/ws/workspace.json', id='workspace-record'),
     ],
 )
-async def test_auto_asks_before_a_write_to_the_state_workspace_consent(
+async def test_auto_asks_before_a_write_to_the_orchestrator_chat_or_a_workspace_record(
     tmp_path: Path, state_home: Path, path: str
 ) -> None:
     (tmp_path / path).parent.mkdir(parents=True)

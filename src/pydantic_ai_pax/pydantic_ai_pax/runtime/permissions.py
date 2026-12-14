@@ -80,7 +80,9 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
-PROTECTED = "This may change Pax's own settings or session records, which only you can approve."
+PROTECTED = (
+    "This may change Pax's own settings, session records, or the web orchestrator's state, which only you can approve."
+)
 """The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
 
 _PROGRAMS = ('pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2', 'pydantic_ai_pax', 'pydantic_clai2')
@@ -146,8 +148,8 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's `.git/hooks/` and
     Git config files, including a submodule's, and the folders `pax sessions` finds live processes through, each as
     written and resolved. In Pax's state folder, the orchestrator's chat file, which `workspace_destroy` reads the
-    user's consent from, and the workspace registry, which it acts on. The rest of that folder stays open, as the
-    checkouts of a cloned workspace are under it.
+    user's consent from, and the workspace registry, which it acts on. Apart from `live/`, which the discovery
+    folders above cover, the rest of that folder stays open, as the checkouts of a cloned workspace are under it.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
