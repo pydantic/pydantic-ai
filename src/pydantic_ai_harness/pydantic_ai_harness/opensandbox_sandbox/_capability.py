@@ -122,7 +122,7 @@ class OpenSandbox(AbstractCapability[AgentDepsT]):
     """Environment variables every command gets, also in an attached sandbox; a command's `env` is layered on
     top. Nothing is read from the host."""
 
-    authority: Authority | Mapping[str, Authority] = 'operator'  # pyright: ignore[reportIncompatibleVariableOverride]
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the sandbox's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
     Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
@@ -144,7 +144,7 @@ class OpenSandbox(AbstractCapability[AgentDepsT]):
         reject_defer_loading('OpenSandbox', self.defer_loading)
         # Checked here rather than at the first workspace operation, so a bad value fails where it is written.
         check_working_dir(self.working_dir)
-        self.authority = workspace_authority('OpenSandbox', self.authority, self.path_authority)
+        self.authority = workspace_authority('OpenSandbox', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.path_authority = None
         check_integer('sandbox_timeout', self.sandbox_timeout, optional=True)
         check_env(self.env)

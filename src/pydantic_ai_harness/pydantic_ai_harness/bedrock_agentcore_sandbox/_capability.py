@@ -85,7 +85,7 @@ class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
     The agent's commands can read them.
     """
 
-    authority: Authority | Mapping[str, Authority] = 'operator'  # pyright: ignore[reportIncompatibleVariableOverride]
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the session's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
     Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
@@ -104,7 +104,7 @@ class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
         if self.session_timeout > MAX_SESSION_TIMEOUT:
             raise UserError(f'session_timeout must be at most {MAX_SESSION_TIMEOUT}, got {self.session_timeout!r}.')
         check_working_dir(self.working_dir)
-        self.authority = workspace_authority('BedrockAgentCoreSandbox', self.authority, self.path_authority)
+        self.authority = workspace_authority('BedrockAgentCoreSandbox', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.path_authority = None
         try:
             check_env(self.env)

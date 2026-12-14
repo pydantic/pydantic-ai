@@ -88,7 +88,7 @@ class KubernetesSandbox(AbstractCapability[AgentDepsT]):
     env: Mapping[str, str] | None = field(default=None, repr=False)
     """Environment variables every command gets, on top of the container's own; a command's `env` is layered on top."""
 
-    authority: Authority | Mapping[str, Authority] = 'operator'  # pyright: ignore[reportIncompatibleVariableOverride]
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the sandbox's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
     Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
@@ -112,7 +112,7 @@ class KubernetesSandbox(AbstractCapability[AgentDepsT]):
         # Checked here rather than at the first workspace operation, so a bad value fails where it is written.
         check_integer('sandbox_timeout', self.sandbox_timeout, optional=True)
         check_working_dir(self.working_dir)
-        self.authority = workspace_authority('KubernetesSandbox', self.authority, self.path_authority)
+        self.authority = workspace_authority('KubernetesSandbox', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.path_authority = None
         checked_desktop_size(self.desktop)
         try:

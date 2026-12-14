@@ -60,7 +60,7 @@ class SmolSandbox(AbstractCapability[AgentDepsT]):
     1280x800, or its `(width, height)`. Without an `image`, a new VM runs `debian:bookworm-slim`, and the first start
     installs the display programs, which needs `allow_internet_access`."""
 
-    authority: Authority | Mapping[str, Authority] = 'operator'  # pyright: ignore[reportIncompatibleVariableOverride]
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the sandbox's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
     Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
@@ -78,7 +78,7 @@ class SmolSandbox(AbstractCapability[AgentDepsT]):
         check_integer('cpus', self.cpus, optional=True)
         check_integer('memory_mb', self.memory_mb, optional=True)
         check_working_dir(self.working_dir)
-        self.authority = workspace_authority('SmolSandbox', self.authority, self.path_authority)
+        self.authority = workspace_authority('SmolSandbox', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.path_authority = None
         checked_desktop_size(self.desktop)
 

@@ -51,7 +51,7 @@ class LocalWorkspace(AbstractCapability[AgentDepsT]):
     read_only: bool = False
     """Whether to wrap the workspace in a [`ReadOnlyWorkspace`][pydantic_ai.workspaces.ReadOnlyWorkspace]."""
 
-    authority: Authority | Mapping[str, Authority] = 'operator'  # pyright: ignore[reportIncompatibleVariableOverride]
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the directory's files: `'user'` for the user's own files,
     `'none'` for files nobody on the application's side wrote. Anything below `'operator'` wraps the workspace in an
     [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
@@ -88,7 +88,7 @@ class LocalWorkspace(AbstractCapability[AgentDepsT]):
             authority = merge_path_authority(
                 (path if path == '.' else os.path.expanduser(path), level) for path, level in authority.items()
             )
-        self.authority = authority
+        self.authority = authority  # pyright: ignore[reportIncompatibleVariableOverride]
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:

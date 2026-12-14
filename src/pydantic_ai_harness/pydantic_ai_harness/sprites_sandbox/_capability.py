@@ -74,7 +74,7 @@ class SpritesSandbox(AbstractCapability[AgentDepsT]):
     """Give the Sprite a graphical display, for [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse]: `True`
     for 1280x800, or its `(width, height)`."""
 
-    authority: Authority | Mapping[str, Authority] = 'operator'  # pyright: ignore[reportIncompatibleVariableOverride]
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the sandbox's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
     Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
@@ -91,7 +91,7 @@ class SpritesSandbox(AbstractCapability[AgentDepsT]):
         reject_defer_loading('SpritesSandbox', self.defer_loading)
         # Checked here rather than at the first workspace operation, so a bad value fails where it is written.
         check_working_dir(self.working_dir)
-        self.authority = workspace_authority('SpritesSandbox', self.authority, self.path_authority)
+        self.authority = workspace_authority('SpritesSandbox', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.path_authority = None
         checked_desktop_size(self.desktop)
 

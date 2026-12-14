@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime
 from itertools import chain
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, Self, TypeAlias, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, Self, TypeAlias, cast, get_args
 
 from pydantic import ValidationError
 from typing_extensions import TypedDict, deprecated
@@ -739,7 +739,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         nothing about what it can say, so it carries no authority, rather than failing a capability that never
         enqueues a capability part.
         """
-        own = self.authority
+        # A subclass can declare `authority` as a mapping of paths to levels, which the base's type doesn't say.
+        own = cast('Authority | Mapping[str, Authority]', self.authority)
         if isinstance(own, Mapping):
             # A workspace capability's `authority` can map paths to levels: what it enqueues itself gets the working
             # directory's, `'.'`.

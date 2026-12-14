@@ -49,7 +49,7 @@ class SSHWorkspace(AbstractCapability[AgentDepsT]):
     id: str | None = 'ssh_workspace'
     """Fixed, so a later `SSHWorkspace` replaces an earlier one whole; pass distinct ids to keep both."""
 
-    authority: Authority | Mapping[str, Authority] = 'operator'  # pyright: ignore[reportIncompatibleVariableOverride]
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the remote host's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
     Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
@@ -64,7 +64,7 @@ class SSHWorkspace(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         reject_defer_loading('SSHWorkspace', self.defer_loading)
-        self.authority = workspace_authority('SSHWorkspace', self.authority, self.path_authority)
+        self.authority = workspace_authority('SSHWorkspace', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.path_authority = None
         # Surface an invalid destination, `env` or platform where the capability is written, not on the first run.
         self._configured()

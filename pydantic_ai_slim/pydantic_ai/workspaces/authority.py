@@ -51,7 +51,9 @@ class AuthorityWorkspace(WrapperWorkspace):
     ):
         super().__init__(wrapped)
         authority = with_path_authority(authority, path_authority, owner='AuthorityWorkspace', stacklevel=2)
-        self._authority, self._path_authority = authority_layer(authority)
+        layer = authority_layer(authority)
+        self._authority: Authority = layer[0]
+        self._path_authority: Mapping[str, Authority] = layer[1]
         if home_relative := [path for path in self._path_authority if path.startswith('~')]:
             # Read as relative, `~/x` would name `<working_dir>/~/x`, which the workspace's files can create.
             raise UserError(

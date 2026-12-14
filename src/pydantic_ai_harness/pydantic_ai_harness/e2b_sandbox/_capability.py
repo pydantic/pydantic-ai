@@ -83,7 +83,7 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
     The agent's commands can read them, and a new sandbox keeps them for every process it runs.
     """
 
-    authority: Authority | Mapping[str, Authority] = 'operator'  # pyright: ignore[reportIncompatibleVariableOverride]
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the sandbox's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
     Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
@@ -111,7 +111,7 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
         check_integer('sandbox_timeout', self.sandbox_timeout)
         check_integer('idle_timeout', self.idle_timeout, optional=True)
         check_working_dir(self.working_dir)
-        self.authority = workspace_authority('E2BSandbox', self.authority, self.path_authority)
+        self.authority = workspace_authority('E2BSandbox', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.path_authority = None
         checked_desktop_size(self.desktop)
         try:
