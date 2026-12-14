@@ -15,10 +15,10 @@ from rich.color import ColorSystem
 from rich.console import Console
 from rich.style import Style
 from rich.text import Text
-from termflow.ansi.utils import visible_length
 
 from pydantic_ai.messages import TextPart
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.cells import cell_breaks
 from pydantic_ai_pax.ui.rendering.recolor import recolor
 from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
 
@@ -107,16 +107,8 @@ def _encode(text: Text) -> str:
 def wrap(line: Text, *, width: int) -> tuple[str, ...]:
     """Split a styled line into rows of at most `width` cells, counting wide characters as two."""
     text = _clean(line)
-    offsets: list[int] = []
-    cells = 0
-    for index, char in enumerate(text.plain):
-        size = visible_length(char)
-        if cells and cells + size > width:
-            offsets.append(index)
-            cells = 0
-        cells += size
     rows: list[str] = []
-    for piece in text.divide(offsets):
+    for piece in text.divide(cell_breaks(text.plain, width)):
         piece.truncate(width, overflow='crop')
         rows.append(_encode(piece))
     return tuple(rows)
@@ -198,6 +190,8 @@ class _Line:
     def drop_rows(self) -> None:
         self._rows: tuple[tuple[int, str], tuple[str, ...]] = ((0, ''), ())
 
+    release = drop_rows
+
     def _themed(self) -> Text:
         """The line in the current theme, translated role by role from the theme that painted it."""
         current = theme.name()
@@ -268,7 +262,9 @@ class _Lines:
     def _write(self, text: str) -> None:
         started = self.pending_theme if self.pending else theme.painted_in()
         self.pending = _strip_terminal_controls(self.pending + text)
-        *done, self.pending = self.pending.split('\n')
+        *done, pending = self.pending.split('\n')
+        # A line shows only what follows its last carriage return, so a redraw replaces what it overwrites.
+        self.pending = pending[pending.rfind('\r', 0, len(pending) - 1) + 1 :]
         for line in done:
             decoded = self._decoder.decode_line(line.removesuffix('\r'))[-self.max_chars :]
             self.lines.append(_Line(decoded, theme_name=started))
@@ -366,6 +362,8 @@ class MarkdownBlock(io.StringIO):
         self._stream = _Lines(max_chars=max_chars, max_lines=max_lines)
         self.changed: Callable[[], None] = _ignore
         """Called once the block grows, freezes or ends; its transcript sets it."""
+        self.released: Callable[[], None] = _ignore
+        """Called once `release` drops the rows, so a renderer can drop what it cached too."""
         self.streaming = streaming
         """Until `end`, the stream's own rows show at every width, wrapped again if it changed."""
         self._resized_while_streaming = False
@@ -392,6 +390,7 @@ class MarkdownBlock(io.StringIO):
         vars(block).setdefault('part', None)
         vars(block).setdefault('_revision', 0)
         vars(block).setdefault('_extra_chars', 0)
+        vars(block).setdefault('released', _ignore)
         # Blocks from before a reload have no wrap flags, so render their rows again.
         block.drop_rows()
         return block
@@ -479,6 +478,11 @@ class MarkdownBlock(io.StringIO):
             for line in self._stream.lines:
                 line.drop_rows()
 
+    def release(self) -> None:
+        """Drop cached rows and whatever the renderer cached for them, for the transcript's memory limits."""
+        self.drop_rows()
+        self.released()
+
     def _lines(self, *, width: int) -> list[_Line]:
         key = (width, theme.name())
         render = self.expanded if self.details and self.expanded is not None else self._render
@@ -497,7 +501,7 @@ class MarkdownBlock(io.StringIO):
         """Rows at `width`; the cache follows theme, source, and `details`, not just width."""
         source = None if self.source is None else len(self.source)
         expanded = self.details and self.expanded is not None
-        key = (width, theme.name(), source, self._stream.revision, self._revision, self.streaming, expanded)
+        key = (width, theme.render_key(), source, self._stream.revision, self._revision, self.streaming, expanded)
         if self._rows[0] != key:
             lines = self._lines(width=width)
             self._rows = (key, tuple(row for line in lines for row in line.rows(width=width)))
@@ -620,7 +624,7 @@ class TranscriptBuffer:
         while self._lines > self.max_lines or self._chars > self.max_chars:
             self._first += 1
             item = self._items.popleft()
-            self._evict_cache(item)
+            self._evict_cache(item, release=True)
             dropped = _size(item)
             self._chars -= dropped[0]
             self._lines -= dropped[1]
@@ -638,7 +642,7 @@ class TranscriptBuffer:
         while self._cached_rows > self.max_lines and len(self._row_cache) > 1:
             evicted, evicted_count = self._row_cache.popitem(last=False)
             self._cached_rows -= evicted_count
-            evicted.drop_rows()
+            evicted.release()
 
     @contextmanager
     def painting(self) -> Generator[None]:
@@ -668,13 +672,16 @@ class TranscriptBuffer:
             if block in self._paint_reads:
                 continue
             self._cached_rows -= self._row_cache.pop(block)
-            block.drop_rows()
+            block.release()
         self._paint_reads = set()
 
-    def _evict_cache(self, item: _Item) -> None:
+    def _evict_cache(self, item: _Item, *, release: bool = False) -> None:
         self._cached_rows -= self._row_cache.pop(item, 0)
         self._paint_reads.discard(item)
-        item.drop_rows()
+        if release:
+            item.release()
+        else:
+            item.drop_rows()
 
     def _watch(self, block: MarkdownBlock, *, item: int) -> Callable[[], None]:
         """Keep the limits' counts current as the block with id `item` changes, then ask for a frame."""
