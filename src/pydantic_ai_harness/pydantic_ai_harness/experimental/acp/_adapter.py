@@ -900,7 +900,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         live one. So is a turn cancelled before its prompt reached the run: the transcript would replay a
         prompt the model never saw.
         """
-        if self._sessions.get(state.session_id) is not state or len(history) <= len(state.history):
+        if self._sessions.get(state.session_id) is not state or history == state.history:
             return
         state.history = history
         if self._session_store is not None:
