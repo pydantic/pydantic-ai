@@ -24,6 +24,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import (
+    APPEND_FILE_KIND,
     CREATE_DIRECTORY_KIND,
     EDIT_FILE_KIND,
     FILE_INFO_KIND,
@@ -35,6 +36,7 @@ from pydantic_ai_harness.file_system import (
     READ_FILE_KIND,
     SEARCH_FILES_KIND,
     WRITE_FILE_KIND,
+    AppendFileCallPart,
     CreateDirectoryCallPart,
     EditFileCallPart,
     FileInfoCallPart,
@@ -60,6 +62,7 @@ KINDS: dict[str, ToolKind] = {
     'file_info': FILE_INFO_KIND,
     'list_files': LIST_FILES_KIND,
     'grep': GREP_KIND,
+    'append_file': APPEND_FILE_KIND,
 }
 
 CALLS: dict[str, tuple[type[ToolCallPart], dict[str, object]]] = {
@@ -76,6 +79,7 @@ CALLS: dict[str, tuple[type[ToolCallPart], dict[str, object]]] = {
     'file_info': (FileInfoCallPart, {'path': 'a.txt'}),
     'list_files': (ListFilesCallPart, {'glob': '*.py'}),
     'grep': (GrepCallPart, {'pattern': 'x', 'ignore_case': True, 'literal': False, 'context': 2}),
+    'append_file': (AppendFileCallPart, {'path': 'a.txt', 'content': 'more\n'}),
 }
 
 

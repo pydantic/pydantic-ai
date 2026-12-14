@@ -32,7 +32,7 @@ from pydantic_ai_harness._shell_command import (
     starts_background_command,
 )
 from pydantic_ai_harness._typeguards import is_mapping, is_tool_return
-from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
+from pydantic_ai_harness.file_system._tool_kinds import APPEND_FILE_KIND, EDIT_FILE_KIND, WRITE_FILE_KIND
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
 from pydantic_ai_harness.shell._jobs import EXIT_CODE_METADATA_KEY, metadata_exit_code
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
@@ -105,7 +105,7 @@ _FAILED = (
 _CUT_TAIL = re.compile(re.escape(TRUNCATION_MARKER_START) + r', showing last (\d+) chars')
 _TRAILER_ROOM = 200
 """Characters a failure trailer needs at the end of a result: a tail cut shorter than this may have lost one."""
-_FILE_EDIT_KINDS = (WRITE_FILE_KIND.id, EDIT_FILE_KIND.id)
+_FILE_EDIT_KINDS = (WRITE_FILE_KIND.id, EDIT_FILE_KIND.id, APPEND_FILE_KIND.id)
 _SUPERVISOR = re.compile(r'PID: \d+ \(supervisor\b')
 """The handles header of the `shell` tool's result, before its output, log, and status lines."""
 

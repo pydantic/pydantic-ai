@@ -94,7 +94,7 @@ DEFAULT_TOOL_NAMES: tuple[str, ...] = (
 RIPGREP_TOOL_NAMES: tuple[str, ...] = ('list_files', 'grep')
 """Opt-in tools backed by the `rg` executable, which respects `.gitignore` and skips hidden files."""
 
-FILE_SYSTEM_TOOL_NAMES: tuple[str, ...] = (*DEFAULT_TOOL_NAMES, *RIPGREP_TOOL_NAMES)
+FILE_SYSTEM_TOOL_NAMES: tuple[str, ...] = (*DEFAULT_TOOL_NAMES, *RIPGREP_TOOL_NAMES, 'append_file')
 """Every tool `FileSystem` can register, in registration order."""
 
 _MAX_SEARCH_FILE_BYTES = 10 << 20
@@ -747,10 +747,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             'file_info': self._file_info_tool,
             'list_files': self._list_files_tool,
             'grep': self._grep_tool,
+            'append_file': self._append_file_tool,
         }
         for name in FILE_SYSTEM_TOOL_NAMES:
             if name in self._tools:
-                changes = name in {'write_file', 'edit_file', 'create_directory'}
+                changes = name in {'write_file', 'edit_file', 'append_file', 'create_directory'}
                 self.add_function(
                     registrations[name],
                     name=name,
@@ -1267,6 +1268,28 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             return
         check_expected_hash(path, current, guard)
 
+    async def _check_writable_target(self, scope: _Scope, resolved: str, path: str) -> FileEntry | None:
+        """Ensure `resolved` is not a directory and its parent directory exists, returning its `FileEntry` if present."""
+        entry = await self._stat(scope, resolved)
+        if entry is not None and entry.is_dir:
+            raise ModelRetry(f'Path {path!r} exists and is not a regular file.')
+
+        parent = scope.paths.dirname(resolved)
+        try:
+            parent_entry = await scope.workspace.stat(parent)
+        except FileNotFoundError as exc:
+            parent_rel = scope.relative(parent, scope.bounds.root)
+            raise FileNotFoundError(
+                f"Parent directory '{parent_rel}' does not exist. Create the parent directory first."
+            ) from exc
+        except NotADirectoryError as exc:
+            raise ModelRetry(f'Path {path!r} has a parent that is not a directory.') from exc
+        # Checked before the announcement, like `create_directory` does, so a
+        # listener is only asked about a write the filesystem would accept.
+        if not parent_entry.is_dir:
+            raise ModelRetry(f'Path {path!r} has a parent that is not a directory.')
+        return entry
+
     @_recoverable
     async def _write_file(
         self,
@@ -1279,24 +1302,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
     ) -> str:
         resolved, real = await self._safe_resolve_real(scope, path, write=True)
         async with self._changing(scope, real):
-            entry = await self._stat(scope, resolved)
-            if entry is not None and entry.is_dir:
-                raise ModelRetry(f'Path {path!r} exists and is not a regular file.')
-
-            parent = scope.paths.dirname(resolved)
-            try:
-                parent_entry = await scope.workspace.stat(parent)
-            except FileNotFoundError as exc:
-                parent_rel = scope.relative(parent, scope.bounds.root)
-                raise FileNotFoundError(
-                    f"Parent directory '{parent_rel}' does not exist. Create the parent directory first."
-                ) from exc
-            except NotADirectoryError as exc:
-                raise ModelRetry(f'Path {path!r} has a parent that is not a directory.') from exc
-            # Checked before the announcement, like `create_directory` does, so a
-            # listener is only asked about a write the filesystem would accept.
-            if not parent_entry.is_dir:
-                raise ModelRetry(f'Path {path!r} has a parent that is not a directory.')
+            entry = await self._check_writable_target(scope, resolved, path)
 
             # Outside a run nothing is announced: the diff is for listeners, and the
             # check of `expected_hash` just before the write is the whole contract.
@@ -1322,6 +1328,72 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if ctx is not None:
             await ctx.emit(FileWrittenEvent(**self._event_location(scope, resolved), content_hash=new_hash))
         return f'Wrote {len(content)} chars ({lines} lines) to {path}.{self._hash_suffix(new_hash)}'
+
+    async def append_file(self, path: str, content: str, *, workspace: WorkspaceBackend) -> str:
+        """Append text to a file in `workspace` directly, outside an agent run."""
+        return await self._append_file(await self._scope(workspace), None, path, content)
+
+    async def _append_file_tool(self, ctx: RunContext[AgentDepsT], path: str, content: str) -> str:
+        """Append text to the end of a file without reading it first.
+
+        Creates the file if it does not exist yet (its parent directory must already exist).
+        Appends `content` verbatim at the end of the file; if the last line has no trailing
+        newline, `content` is appended directly to that line without inserting a newline.
+
+        Args:
+            ctx: The current agent run context.
+            path: File path relative to the working directory.
+            content: The text content to append.
+
+        Returns:
+            Confirmation message with new hash.
+        """
+        return await self._append_file(
+            await self._scope(ctx.workspace), event_ctx(ctx, 'FileSystem', asks=True), path, content
+        )
+
+    @_recoverable
+    async def _append_file(
+        self,
+        scope: _Scope,
+        ctx: RunContext[AgentDepsT] | None,
+        path: str,
+        content: str,
+    ) -> str:
+        resolved, real = await self._safe_resolve_real(scope, path, write=True)
+        async with self._changing(scope, real):
+            entry = await self._check_writable_target(scope, resolved, path)
+            raw_existing = b''
+            if entry is not None:
+                raw_existing = await self._read_target(scope, resolved)
+                if is_binary(raw_existing):
+                    raise ValueError(f'{path} is a binary file; append_file only appends to text files.')
+
+            if ctx is not None:
+                old = (
+                    ''
+                    if entry is None
+                    else (
+                        raw_existing.decode('utf-8', errors='replace')
+                        if len(raw_existing) <= _DIFF_SOURCE_BYTES
+                        else None
+                    )
+                )
+                new_for_diff = content if old is None else old + content
+                change = Change.propose(
+                    **self._event_location(scope, resolved), operation='write', old=old, new=new_for_diff
+                )
+                if (refusal := await self._request(scope, ctx, change, path=path, resolved=resolved)) is not None:
+                    return refusal
+
+            raw_new = raw_existing + content.encode('utf-8')
+            await scope.workspace.write_bytes(resolved, raw_new)
+
+        new_hash = bytes_hash(raw_new)
+        lines = content.count('\n') + (content[-1:] not in ('', '\n'))
+        if ctx is not None:
+            await ctx.emit(FileWrittenEvent(**self._event_location(scope, resolved), content_hash=new_hash))
+        return f'Appended {len(content)} chars ({lines} lines) to {path}.{self._hash_suffix(new_hash)}'
 
     async def _request(
         self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, change: Change, *, path: str, resolved: str

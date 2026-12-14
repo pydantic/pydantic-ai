@@ -17,6 +17,7 @@ from pydantic_ai_harness.file_system._events import (
     SearchKind,
 )
 from pydantic_ai_harness.file_system._tool_kinds import (
+    APPEND_FILE_KIND,
     CREATE_DIRECTORY_KIND,
     EDIT_FILE_KIND,
     FILE_INFO_KIND,
@@ -27,6 +28,8 @@ from pydantic_ai_harness.file_system._tool_kinds import (
     READ_FILE_KIND,
     SEARCH_FILES_KIND,
     WRITE_FILE_KIND,
+    AppendFileArgs,
+    AppendFileCallPart,
     CreateDirectoryArgs,
     CreateDirectoryCallPart,
     EditFileArgs,
@@ -59,6 +62,7 @@ from pydantic_ai_harness.file_system._toolset import (
 )
 
 __all__ = [
+    'APPEND_FILE_KIND',
     'CREATE_DIRECTORY_KIND',
     'DEFAULT_TOOL_NAMES',
     'EDIT_FILE_KIND',
@@ -110,4 +114,6 @@ __all__ = [
     'SearchKind',
     'WriteFileArgs',
     'WriteFileCallPart',
+    'AppendFileArgs',
+    'AppendFileCallPart',
 ]

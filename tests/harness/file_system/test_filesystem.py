@@ -3482,3 +3482,153 @@ class TestReadFileInARun:
             'Shown downscaled from 1000x500 to 256x128 pixels.\n',
             image,
         ]
+
+
+class TestAppendFile:
+    def test_append_file_is_opt_in(self) -> None:
+        from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES
+
+        assert 'append_file' not in DEFAULT_TOOL_NAMES
+        assert 'append_file' not in READ_ONLY_TOOL_NAMES
+        assert 'append_file' in FILE_SYSTEM_TOOL_NAMES
+
+    async def test_append_file_tool_schema_has_no_expected_hash(self, tmp_path: Path) -> None:
+        model = TestModel(call_tools=[])
+        cap = FileSystem[object](tools=('read_file', 'append_file'), content_hashes=True)
+        await Agent(model, capabilities=[LocalWorkspace(tmp_path), cap]).run('check')
+        assert model.last_model_request_parameters is not None
+        tools = {t.name: t for t in model.last_model_request_parameters.function_tools}
+        assert set(tools) == {'read_file', 'append_file'}
+        assert set(tools['append_file'].parameters_json_schema['properties']) == {'path', 'content'}
+
+    async def test_append_file_excluded_when_read_only(self, tmp_path: Path) -> None:
+        model = TestModel(call_tools=[])
+        cap = FileSystem[object](tools=('read_file', 'append_file'), read_only=True)
+        await Agent(model, capabilities=[LocalWorkspace(tmp_path), cap]).run('check')
+        assert model.last_model_request_parameters is not None
+        assert [t.name for t in model.last_model_request_parameters.function_tools] == ['read_file']
+
+    async def test_append_to_existing_file(self, fs_root: Path, ws: LocalWorkspaceBackend) -> None:
+        toolset = FileSystem[None](tools=('read_file', 'append_file')).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        target = fs_root / 'log.txt'
+        target.write_text('line 1\n', encoding='utf-8')
+
+        result = await toolset.append_file('log.txt', 'line 2\n', workspace=ws)
+        assert 'Appended' in result
+        assert target.read_text(encoding='utf-8') == 'line 1\nline 2\n'
+
+    async def test_append_to_file_without_trailing_newline_concatenates_verbatim(
+        self, fs_root: Path, ws: LocalWorkspaceBackend
+    ) -> None:
+        toolset = FileSystem[None](tools=('append_file',)).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        target = fs_root / 'no_nl.txt'
+        target.write_text('hello', encoding='utf-8')
+
+        await toolset.append_file('no_nl.txt', ' world\n', workspace=ws)
+        assert target.read_text(encoding='utf-8') == 'hello world\n'
+
+    async def test_append_creates_new_file_when_missing(self, fs_root: Path, ws: LocalWorkspaceBackend) -> None:
+        toolset = FileSystem[None](tools=('append_file',)).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+
+        result = await toolset.append_file('brand_new.txt', 'first\n', workspace=ws)
+        assert 'Appended' in result
+        assert (fs_root / 'brand_new.txt').read_text(encoding='utf-8') == 'first\n'
+
+    async def test_append_missing_parent_retries(self, ws: LocalWorkspaceBackend) -> None:
+        toolset = FileSystem[None](tools=('append_file',)).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+
+        with pytest.raises(ModelRetry, match="Parent directory 'missing' does not exist"):
+            await toolset.append_file('missing/file.txt', 'hello', workspace=ws)
+
+    async def test_append_existing_directory_retries(self, fs_root: Path, ws: LocalWorkspaceBackend) -> None:
+        (fs_root / 'subdir').mkdir(exist_ok=True)
+        toolset = FileSystem[None](tools=('append_file',)).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+
+        with pytest.raises(ModelRetry, match="Path 'subdir' exists and is not a regular file"):
+            await toolset.append_file('subdir', 'hello', workspace=ws)
+
+    async def test_append_binary_file_retries(self, fs_root: Path, ws: LocalWorkspaceBackend) -> None:
+        toolset = FileSystem[None](tools=('append_file',)).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        (fs_root / 'bin.dat').write_bytes(b'\x00\x01\x02\x03')
+
+        with pytest.raises(ModelRetry, match='binary file'):
+            await toolset.append_file('bin.dat', 'text', workspace=ws)
+
+    async def test_append_respects_path_and_pattern_guards(self, fs_root: Path, ws: LocalWorkspaceBackend) -> None:
+        (fs_root / '.env').write_text('SECRET=1\n', encoding='utf-8')
+        toolset = FileSystem[None](tools=('append_file',)).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+
+        with pytest.raises(ModelRetry, match='protected'):
+            await toolset.append_file('.env', 'OTHER=2\n', workspace=ws)
+        with pytest.raises(ModelRetry, match='outside'):
+            await toolset.append_file('../escape.txt', 'x', workspace=ws)
+
+    async def test_concurrent_appends_keep_both(self, fs_root: Path) -> None:
+        target = fs_root / 'concurrent.log'
+        target.write_text('start\n', encoding='utf-8')
+
+        class YieldingWorkspace(LocalWorkspaceBackend):
+            async def read_bytes(self, path: str) -> bytes:
+                data = await super().read_bytes(path)
+                await anyio.lowlevel.checkpoint()
+                return data
+
+        ws = YieldingWorkspace(fs_root)
+        toolset = FileSystem[None](tools=('append_file',)).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(partial(toolset.append_file, 'concurrent.log', 'one\n', workspace=ws))
+            tg.start_soon(partial(toolset.append_file, 'concurrent.log', 'two\n', workspace=ws))
+
+        lines = target.read_text(encoding='utf-8').splitlines()
+        assert set(lines) == {'start', 'one', 'two'}
+        assert len(lines) == 3
+
+    async def test_append_announces_diff_and_emits_file_written_event(self, tmp_path: Path) -> None:
+        from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileWrittenEvent
+
+        target = tmp_path / 'notes.txt'
+        target.write_text('alpha\n', encoding='utf-8')
+
+        requested: list[FileChangeRequestedEvent] = []
+        written: list[FileWrittenEvent] = []
+
+        class Listener(AbstractCapability[object]):
+            @on_event(FileChangeRequestedEvent)
+            async def _on_req(self, ctx: RunContext[object], event: FileChangeRequestedEvent) -> None:
+                requested.append(event)
+
+            @on_event(FileWrittenEvent)
+            async def _on_written(self, ctx: RunContext[object], event: FileWrittenEvent) -> None:
+                written.append(event)
+
+        from collections.abc import AsyncIterator
+
+        from pydantic_ai.models.function import DeltaToolCall, DeltaToolCalls
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if len(messages) == 1:
+                yield {0: DeltaToolCall(name='append_file', json_args='{"path": "notes.txt", "content": "beta\\n"}')}
+            else:
+                yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[LocalWorkspace(tmp_path), FileSystem[object](tools=('append_file',)), Listener()],
+        )
+        await agent.run('append')
+
+        assert len(requested) == 1
+        assert requested[0].path == 'notes.txt'
+        assert '+beta' in requested[0].diff
+        assert len(written) == 1
+        assert written[0].path == 'notes.txt'
+        assert written[0].content_hash == hashlib.sha256(b'alpha\nbeta\n').hexdigest()[:12]

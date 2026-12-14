@@ -6,6 +6,7 @@ Renamed to the snake_case of its capability, `FileSystem`. Importing from here s
 
 from pydantic_ai_harness._warn import warn_class_renamed, warn_module_renamed
 from pydantic_ai_harness.file_system import (
+    APPEND_FILE_KIND,
     CREATE_DIRECTORY_KIND,
     DEFAULT_TOOL_NAMES,
     EDIT_FILE_KIND,
@@ -23,6 +24,8 @@ from pydantic_ai_harness.file_system import (
     RIPGREP_TOOL_NAMES,
     SEARCH_FILES_KIND,
     WRITE_FILE_KIND,
+    AppendFileArgs,
+    AppendFileCallPart,
     CreateDirectoryArgs,
     CreateDirectoryCallPart,
     DirectoryCreatedEvent,
@@ -62,6 +65,7 @@ from pydantic_ai_harness.file_system import (
 warn_module_renamed('filesystem', 'file_system')
 
 __all__ = [
+    'APPEND_FILE_KIND',
     'CREATE_DIRECTORY_KIND',
     'DEFAULT_TOOL_NAMES',
     'EDIT_FILE_KIND',
@@ -113,6 +117,8 @@ __all__ = [
     'SearchKind',
     'WriteFileArgs',
     'WriteFileCallPart',
+    'AppendFileArgs',
+    'AppendFileCallPart',
 ]
 
 

@@ -46,6 +46,15 @@ class WriteFileArgs(TypedDict):
     """The hash the file must have for the write to go ahead; only offered with `content_hashes=True`."""
 
 
+class AppendFileArgs(TypedDict):
+    """Arguments of an `append_file` call."""
+
+    path: str
+    """File path relative to the working directory."""
+    content: str
+    """The text content to append."""
+
+
 class ReplacementArgs(TypedDict):
     """One replacement in an `edit_file` call's `replacements`."""
 
@@ -150,6 +159,9 @@ WRITE_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'write_file', args=WriteFileArgs)
 EDIT_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'edit_file', args=EditFileArgs)
 """The kind of `FileSystem`'s `edit_file` tool, whatever it is named."""
 
+APPEND_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'append_file', args=AppendFileArgs)
+"""The kind of `FileSystem`'s `append_file` tool, whatever it is named."""
+
 LIST_DIRECTORY_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'list_directory', args=ListDirectoryArgs)
 """The kind of `FileSystem`'s `list_directory` tool, whatever it is named."""
 
@@ -193,6 +205,10 @@ class EditFileCallPart(ToolCallPart[EditFileArgs], kind=EDIT_FILE_KIND):
     """A call to `FileSystem`'s `edit_file` tool, under whatever name it was offered."""
 
 
+class AppendFileCallPart(ToolCallPart[AppendFileArgs], kind=APPEND_FILE_KIND):
+    """A call to `FileSystem`'s `append_file` tool, under whatever name it was offered."""
+
+
 class ListDirectoryCallPart(ToolCallPart[ListDirectoryArgs], kind=LIST_DIRECTORY_KIND):
     """A call to `FileSystem`'s `list_directory` tool, under whatever name it was offered."""
 
@@ -232,10 +248,13 @@ FILE_SYSTEM_TOOL_KINDS: dict[str, ToolKind] = {
     'file_info': FILE_INFO_KIND,
     'list_files': LIST_FILES_KIND,
     'grep': GREP_KIND,
+    'append_file': APPEND_FILE_KIND,
 }
 """The kind of each tool in `FILE_SYSTEM_TOOL_NAMES`, keyed by the name `FileSystem` registers it under."""
 
-WRITE_TOOL_KINDS: frozenset[str] = frozenset({WRITE_FILE_KIND.id, EDIT_FILE_KIND.id, CREATE_DIRECTORY_KIND.id})
+WRITE_TOOL_KINDS: frozenset[str] = frozenset(
+    {WRITE_FILE_KIND.id, EDIT_FILE_KIND.id, APPEND_FILE_KIND.id, CREATE_DIRECTORY_KIND.id}
+)
 """Tool kind IDs for tools that create or modify files or directories, such as `FileSystem`'s and the ACP editor's `write_file`."""
 
 
