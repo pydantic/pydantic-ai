@@ -56,14 +56,14 @@ You rarely write these tools yourself: [`Coder`](harness/coder.md), [`Shell`](ha
 tools that work in whatever workspace the run has.
 
 !!! warning "`LocalWorkspace(root)` does not confine commands to `root`"
-    With `capabilities=[LocalWorkspace(root), Coder()]`, only [`Coder`](harness/coder.md)'s file tools
-    (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root` (unless you pass
-    `unrestricted_filesystem=True`). `LocalWorkspace(root)` only sets where commands start and where
-    relative paths resolve, so `Coder`'s `shell` tool and any other commands can reach paths outside
-    `root`. When you need confinement, use a [sandbox workspace](#supported-workspaces) for isolation,
-    add [`Permissions`](harness/permissions.md) to require approval or rules for `shell` calls, or
-    compose [`FileSystem`](harness/filesystem.md) without [`Shell`](harness/shell.md) to limit the agent
-    to file tools scoped to `root`.
+With `capabilities=[LocalWorkspace(root), Coder()]`, only [`Coder`](harness/coder.md)'s file tools
+(`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root` (unless you pass
+`unrestricted_filesystem=True`). `LocalWorkspace(root)` only sets where commands start and where
+relative paths resolve, so `Coder`'s `shell` tool and any other commands can reach paths outside
+`root`. When you need confinement, use a [sandbox workspace](#supported-workspaces) for isolation,
+add [`Permissions`](harness/permissions.md) to require approval or rules for `shell` calls, or
+compose [`FileSystem`](harness/filesystem.md) without [`Shell`](harness/shell.md) to limit the agent
+to file tools scoped to `root`.
 
 ## Run it in a sandbox
 
@@ -117,24 +117,24 @@ workspace as well fails at its start. A capability you write follows the
 `LocalWorkspace` and `WindowsWorkspace` come with `pydantic-ai`. The rest come with
 [Pydantic AI Harness](harness/index.md), each behind its own install extra.
 
-| Workspace | Where commands run | Isolated from your machine | You need |
-|---|---|---|---|
-| [`LocalWorkspace`](#your-machine-or-a-sandbox) | A directory on this machine (macOS, Linux) | No | Nothing |
-| [`WindowsWorkspace`](#platforms) | A directory on this machine, in PowerShell | No | Windows |
-| [Docker Container](harness/docker-container.md) | A local Docker or Podman container | Yes, sharing your machine's kernel | Docker or Podman |
-| [Smol Sandbox](harness/smol-sandbox.md) | A smolvm microVM on this machine | Yes | Apple silicon Mac, or Linux with KVM |
-| [BoxLite Sandbox](harness/boxlite-sandbox.md) | A BoxLite micro-VM on this machine, with an optional egress allow-list | Yes | Apple silicon Mac, or Linux with KVM |
-| [OpenSandbox](harness/opensandbox-sandbox.md) | A sandbox on your own OpenSandbox server, on Docker or Kubernetes | Yes | An OpenSandbox server |
-| [Kubernetes Sandbox](harness/kubernetes-sandbox.md) | A pod from an agent-sandbox warm pool | Yes | A cluster with agent-sandbox |
-| [Modal Sandbox](harness/modal-sandbox.md) | A Modal cloud sandbox | Yes | A Modal account |
-| [E2B Sandbox](harness/e2b-sandbox.md) | An E2B cloud sandbox | Yes | An E2B account |
-| [Daytona Sandbox](harness/daytona-sandbox.md) | A Daytona cloud sandbox | Yes | A Daytona account |
-| [Render Sandboxes](harness/render-sandbox.md) | A Render sandbox | Yes | A Render workspace with Sandboxes access |
-| [Sprites Sandbox](harness/sprites-sandbox.md) | A persistent Fly.io Sprite | Yes | A Sprites API token |
-| [boxd Sandbox](harness/boxd-sandbox.md) | A boxd cloud machine | Yes | A boxd account |
-| [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session | Yes | An AWS account with AgentCore access |
-| [SSH Workspace](harness/ssh-workspace.md) | Another machine, over your `ssh` client | Yes, on another host, but not sandboxed there: commands run as your SSH user | SSH access |
-| [Bubblewrapped Workspace](harness/bubblewrap-sandbox.md) | Wraps another workspace and runs its commands in Linux `bwrap` | Best effort, not a security boundary | Linux with `bwrap` on that host |
+| Workspace                                                         | Where commands run                                                     | Isolated from your machine                                                   | You need                             |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------ |
+| [`LocalWorkspace`](#your-machine-or-a-sandbox)                    | A directory on this machine (macOS, Linux)                             | No                                                                           | Nothing                              |
+| [`WindowsWorkspace`](#platforms)                                  | A directory on this machine, in PowerShell                             | No                                                                           | Windows                              |
+| [Docker Container](harness/docker-container.md)                   | A local Docker or Podman container                                     | Yes, sharing your machine's kernel                                           | Docker or Podman                     |
+| [Smol Sandbox](harness/smol-sandbox.md)                           | A smolvm microVM on this machine                                       | Yes                                                                          | Apple silicon Mac, or Linux with KVM |
+| [BoxLite Sandbox](harness/boxlite-sandbox.md)                     | A BoxLite micro-VM on this machine, with an optional egress allow-list | Yes                                                                          | Apple silicon Mac, or Linux with KVM |
+| [OpenSandbox](harness/opensandbox-sandbox.md)                     | A sandbox on your own OpenSandbox server, on Docker or Kubernetes      | Yes                                                                          | An OpenSandbox server                |
+| [Kubernetes Sandbox](harness/kubernetes-sandbox.md)               | A pod from an agent-sandbox warm pool                                  | Yes                                                                          | A cluster with agent-sandbox         |
+| [Modal Sandbox](harness/modal-sandbox.md)                         | A Modal cloud sandbox                                                  | Yes                                                                          | A Modal account                      |
+| [E2B Sandbox](harness/e2b-sandbox.md)                             | An E2B cloud sandbox                                                   | Yes                                                                          | An E2B account                       |
+| [Daytona Sandbox](harness/daytona-sandbox.md)                     | A Daytona cloud sandbox                                                | Yes                                                                          | A Daytona account                    |
+| [Render Sandboxes](harness/render-sandbox.md)                     | A Render sandbox                                                       | Yes                                                                          | A Render workspace                   |
+| [Sprites Sandbox](harness/sprites-sandbox.md)                     | A persistent Fly.io Sprite                                             | Yes                                                                          | A Sprites API token                  |
+| [boxd Sandbox](harness/boxd-sandbox.md)                           | A boxd cloud machine                                                   | Yes                                                                          | A boxd account                       |
+| [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session                   | Yes                                                                          | An AWS account with AgentCore access |
+| [SSH Workspace](harness/ssh-workspace.md)                         | Another machine, over your `ssh` client                                | Yes, on another host, but not sandboxed there: commands run as your SSH user | SSH access                           |
+| [Bubblewrapped Workspace](harness/bubblewrap-sandbox.md)          | Wraps another workspace and runs its commands in Linux `bwrap`         | Best effort, not a security boundary                                         | Linux with `bwrap` on that host      |
 
 <span id="third-party-workspaces"></span>Other packages implement the same interface:
 [`pydantic-ai-backend`](https://github.com/vstorm-co/pydantic-ai-backend), a community package by
@@ -533,11 +533,11 @@ Anything you wrap around a workspace for one run would be dropped, so:
   capability instead.
 
 !!! warning "Adding a workspace with runs in flight"
-    Adding or removing a workspace capability changes what runs record, so runs started before the change
-    no longer match their history: Temporal replay fails with a nondeterminism error, and DBOS can't recover
-    the workflow. Let in-flight runs finish first, or deploy the change with Temporal worker versioning, a
-    new task queue, or a new DBOS application version. On Prefect, let running flows finish before you
-    deploy.
+Adding or removing a workspace capability changes what runs record, so runs started before the change
+no longer match their history: Temporal replay fails with a nondeterminism error, and DBOS can't recover
+the workflow. Let in-flight runs finish first, or deploy the change with Temporal worker versioning, a
+new task queue, or a new DBOS application version. On Prefect, let running flows finish before you
+deploy.
 
 ## Platforms
 
