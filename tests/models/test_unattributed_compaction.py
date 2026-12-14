@@ -649,11 +649,17 @@ async def test_other_compaction_parts_are_not_sent_as_text(allow_model_requests:
     [
         pytest.param(CompactionPart(content='s', provider_name='anthropic'), id='provider_name'),
         pytest.param(CompactionPart(content='s', id='c1'), id='id'),
-        pytest.param(CompactionPart(content='s', provider_details={'encrypted_content': 'x'}), id='provider_details'),
+        pytest.param(CompactionPart(content='s', provider_details={'k': 'x'}), id='provider_details'),
+        pytest.param(CompactionPart(content='s', provider_details={'encrypted_content': 'x'}), id='legacy-payload'),
+        pytest.param(CompactionPart(encrypted_content='x'), id='encrypted_content'),
+        pytest.param(CompactionPart(kind='opaque'), id='opaque'),
     ],
 )
 def test_a_request_side_part_carries_no_provider_data(part: CompactionPart):
-    with pytest.raises(ValueError, match='must not set `provider_name`, `id` or `provider_details`'):
+    with pytest.raises(
+        ValueError,
+        match="must not set `provider_name`, `id`, `encrypted_content` or `provider_details`, or be `'opaque'`",
+    ):
         ModelRequest(parts=[part])
 
 

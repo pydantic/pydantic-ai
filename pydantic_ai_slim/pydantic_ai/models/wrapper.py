@@ -282,6 +282,11 @@ class WrapperModel(Model):
     def _model_for_response(self, response: ModelResponse) -> Model:
         return self.wrapped._model_for_response(response)
 
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        return self.wrapped._durable_unit_messages(messages, model_settings)
+
     @property
     def model_id(self) -> str:
         # `Model.model_id` derives from `system` and `model_name`, which are forwarded above, so for

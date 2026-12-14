@@ -14,6 +14,7 @@ from rich.console import Console
 
 from pydantic_ai import Agent, RunContext, capture_run_messages
 from pydantic_ai.capabilities import (
+    AbstractCapability,
     AgentCapability,
     Capability,
     CombinedCapability,
@@ -24,11 +25,10 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.skills import Skills
+from pydantic_ai_harness.skills import SkillCatalog, Skills
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
-from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax import Session, chat
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderPlugin, CoderSettings, CoderSource
@@ -120,14 +120,12 @@ async def run_once(loaded: LoadedPlugin[None], workspace: Path) -> FirstRequest:
 
 
 def bound_types(loaded: LoadedPlugin[None]) -> list[type[object]]:
-    """The capability classes `loaded` binds, unwrapping grouped `Skills` and `WrapUpAtLimits`."""
+    """The capability classes `loaded` binds, unwrapping grouped `Skills`."""
     types: list[type[object]] = []
     for capability in loaded.capabilities:
         match capability:
             case WrapperCapability(wrapped=CombinedCapability(capabilities=[Skills()])):
                 types.append(Skills)
-            case WrapperCapability(wrapped=CombinedCapability(capabilities=[WrapUpAtLimits()])):
-                types.append(WrapUpAtLimits)
             case _:
                 types.append(type(capability))
     return types
@@ -164,13 +162,13 @@ def first_instructions(messages: Sequence[ModelMessage]) -> str:
 
 
 class TestSkillFolders:
-    def test_default_folders_are_project_then_home_agents_then_claude(self) -> None:
+    def test_default_folders_are_home_then_project_agents_then_claude(self) -> None:
         assert CoderSettings().skill_folders == list(DEFAULT_SKILL_FOLDERS)
         assert CoderSettings().skill_libraries(home=Path('/home/tester')) == [
-            '.agents/skills',
-            '.claude/skills',
             '/home/tester/.agents/skills',
             '/home/tester/.claude/skills',
+            '.agents/skills',
+            '.claude/skills',
         ]
 
     def test_folders_expand_home_and_keep_order_once(self) -> None:
@@ -186,7 +184,7 @@ class TestSkillFolders:
         host = PluginHost[object](name='coder', console=Console(file=io.StringIO()), settings={})
         source = CoderSource(host)
         row = next(row for row in source.rows() if row.key == 'skill_folders')
-        assert source.current(row) == '[".agents/skills", ".claude/skills", "~/.agents/skills", "~/.claude/skills"]'
+        assert source.current(row) == '["~/.agents/skills", "~/.claude/skills", ".agents/skills", ".claude/skills"]'
         assert source.apply(row, '[]') == 'Saved Skill folders.'
         assert host.settings(CoderSettings).skill_folders == []
         assert source.reset(row) == 'Reset Skill folders.'
@@ -352,6 +350,26 @@ class TestSkillFoldersAboveTheLaunchDirectory:
 
         assert [command.name for command in collect(plugin).commands] == ['release']
 
+    async def test_a_run_elsewhere_reads_its_own_repositorys_skills(self, tmp_path: Path, project: Path) -> None:
+        """A run whose local workspace is elsewhere, an ACP session's or a supplied agent's, walks up to its own git root."""
+        (project / '.git').mkdir()
+        write_skill(project / '.agents' / 'skills', 'launch', description='Launch repo.')
+        other = tmp_path / 'other'
+        (other / '.git').mkdir(parents=True)
+        write_skill(other / '.agents' / 'skills', 'session', description='Session repo.')
+        (other / 'sub').mkdir()
+        nested = other / 'nested'
+        (nested / '.git').mkdir(parents=True)
+        loaded, _ = await load_coder({'skill_folders': ['.agents/skills']})
+
+        seen = await run_once(loaded, other / 'sub')
+        assert '- session: Session repo.' in seen.instructions
+        assert 'Launch repo.' not in seen.instructions
+        assert 'Session repo.' not in (await run_once(loaded, nested)).instructions
+        # The git root is found again each run, as launching Pax there would.
+        (nested / '.git').rmdir()
+        assert '- session: Session repo.' in (await run_once(loaded, nested)).instructions
+
     async def test_the_walk_stops_at_the_git_root(self, tmp_path: Path, project: Path) -> None:
         write_skill(tmp_path / '.agents' / 'skills', 'outside')
         (project / '.git').mkdir()
@@ -395,14 +413,14 @@ class TestSkillFoldersAboveTheLaunchDirectory:
         settings = CoderSettings()
 
         assert settings.skill_libraries(home=Path('/home/tester'), parents=[Path('/repo/pkg'), Path('/repo')]) == [
+            '/home/tester/.agents/skills',
+            '/home/tester/.claude/skills',
             '.agents/skills',
             '.claude/skills',
             '/repo/pkg/.agents/skills',
             '/repo/pkg/.claude/skills',
             '/repo/.agents/skills',
             '/repo/.claude/skills',
-            '/home/tester/.agents/skills',
-            '/home/tester/.claude/skills',
         ]
 
     def test_relative_folders_expand_across_parents_in_place(self) -> None:
@@ -474,9 +492,9 @@ class TestSkillCatalog:
 
         seen = await run_once(loaded, project)
 
-        assert '- review: Project review.\n- release: Personal release.' in seen.instructions
+        assert '- release: Personal release.\n- review: Project review.' in seen.instructions
         assert 'load_capability' in seen.tools
-        assert [command.name for command in loaded.commands] == ['review', 'release']
+        assert [command.name for command in loaded.commands] == ['release', 'review']
         assert output.getvalue() == ''
 
     @pytest.mark.parametrize('settings', [{}, {'skill_folders': []}], ids=['no-skills-found', 'skills-off'])
@@ -488,9 +506,7 @@ class TestSkillCatalog:
         seen = await run_once(loaded, project)
 
         # A `Skills` that found nothing stays bound, so a skill added mid-session reaches the next turn's catalog.
-        assert bound_types(loaded) == (
-            [Coder, WrapUpAtLimits, WarnOnCacheBusts] if settings else [Coder, WrapUpAtLimits, WarnOnCacheBusts, Skills]
-        )
+        assert bound_types(loaded) == ([Coder, WarnOnCacheBusts] if settings else [Coder, WarnOnCacheBusts, Skills])
         assert list(loaded.commands) == []
         assert 'load_capability' not in seen.tools
         assert 'deferred' not in seen.instructions
@@ -505,13 +521,14 @@ class TestSkillCatalog:
         loaded, output = await load_coder()
 
         assert has_skills(loaded)
-        assert [command.name for command in loaded.commands] == ['review']
+        (command,) = loaded.commands
+        assert (command.name, command.description) == ('review', 'Skill: Personal review.')
         resolved_home = home.resolve()
         assert output.getvalue() == (
-            f'Skipping {resolved_home}/.agents/skills/review/SKILL.md: skill name '
-            f"'review' is already taken by {project.resolve()}/.agents/skills/review/SKILL.md.\n"
             f'Skipping {resolved_home}/.claude/skills/broken/SKILL.md: {resolved_home}/.claude/skills/broken/SKILL.md '
             'must start with YAML frontmatter delimited by `---`.\n'
+            f'Skipping {project.resolve()}/.agents/skills/review/SKILL.md: skill name '
+            f"'review' is already taken by {resolved_home}/.agents/skills/review/SKILL.md.\n"
         )
 
     async def test_control_characters_from_skill_files_are_made_inert(self, project: Path) -> None:
@@ -570,21 +587,63 @@ class TestSkillCatalog:
         assert [command.name for command in loaded.commands] == ['deploy']
         assert output.getvalue() == f'Skipping {skill.resolve()}: it is not readable.\n'
 
-    async def test_a_skill_folder_that_fails_to_load_turns_skills_off_but_keeps_coder(
+    async def test_a_skill_folder_that_fails_to_load_turns_skills_off_there_but_keeps_coder(
+        self, tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # `Skills` skips what it can't read, so an OS error it doesn't expect is simulated to reach the guard
+        # that keeps the file and shell tools loading.
+        write_skill(project / '.agents' / 'skills', 'review')
+        other, broken = tmp_path / 'other', tmp_path / 'broken'
+        write_skill(other / '.agents' / 'skills', 'deploy', description='Other deploy.')
+        write_skill(broken / '.agents' / 'skills', 'release')
+        for_run = Skills[None].for_run
+
+        async def fail_at_load(self: Skills[None], workspace: LocalWorkspaceBackend) -> SkillCatalog:
+            assert Path(await workspace.working_dir()) == project.resolve()
+            raise PermissionError(13, 'Permission denied')
+
+        async def fail_in_broken(self: Skills[None], ctx: RunContext[None]) -> AbstractCapability[None]:
+            if Path(await ctx.workspace.working_dir()) == broken.resolve():
+                raise PermissionError(13, 'Permission denied')
+            return await for_run(self, ctx)
+
+        monkeypatch.setattr(Skills, 'load', fail_at_load)
+        monkeypatch.setattr(Skills, 'for_run', fail_in_broken)
+        loaded, output = await load_coder()
+
+        assert bound_types(loaded)[:2] == [Coder, WarnOnCacheBusts]
+        assert output.getvalue().startswith('Skills are off: [Errno 13] Permission denied')
+        assert list(loaded.commands) == []
+        seen = await run_once(loaded, project)
+        assert 'review' not in seen.instructions
+        assert {'read_file', 'shell'} <= set(seen.tools)
+        # A run in another directory, such as an ACP session's, still reads its own skills.
+        assert '- deploy: Other deploy.' in (await run_once(loaded, other)).instructions
+        with pytest.warns(UserWarning, match=r'Skills are off: \[Errno 13\] Permission denied'):
+            assert 'release' not in (await run_once(loaded, broken)).instructions
+
+    async def test_another_skills_still_loads_beside_a_launch_folder_that_fails(
         self, project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Not a VCR test: no model request. `Skills` skips what it can't read, so an OS error it doesn't
-        # expect is simulated to reach the guard that keeps the file and shell tools loading.
-        write_skill(project / '.agents' / 'skills', 'review')
+        write_skill(project / '.agents' / 'skills', 'review', description='Project review.')
+        write_skill(project / 'team', 'deploy', description='Team deploy.')
 
         async def fail(self: Skills[None], workspace: object) -> None:
             raise PermissionError(13, 'Permission denied')
 
         monkeypatch.setattr(Skills, 'load', fail)
-        loaded, output = await load_coder()
+        coder, _ = await load_coder()
+        session = Session(
+            create_stock_agent(TestModel(call_tools=[], custom_output_text='done')),
+            deps=None,
+            workspace=project,
+            plugins=[*coder.capabilities, Skills[None](['team'])],
+        )
+        result = await session.prompt('go')
 
-        assert bound_types(loaded) == [Coder, WrapUpAtLimits, WarnOnCacheBusts]
-        assert output.getvalue().startswith('Skills are off: [Errno 13] Permission denied')
+        instructions = first_instructions(result.all_messages())
+        assert '- deploy: Team deploy.' in instructions
+        assert 'Project review.' not in instructions
 
     async def test_skills_are_off_where_clai_has_no_local_workspace(
         self, project: Path, monkeypatch: pytest.MonkeyPatch
@@ -594,7 +653,7 @@ class TestSkillCatalog:
 
         loaded, output = await load_coder()
 
-        assert bound_types(loaded) == [Coder, WrapUpAtLimits, WarnOnCacheBusts]
+        assert bound_types(loaded) == [Coder, WarnOnCacheBusts]
         assert (list(loaded.commands), output.getvalue()) == ([], '')
 
     @pytest.mark.parametrize('supplies_workspace', [False, True], ids=['no-workspace', 'sandbox'])
@@ -904,7 +963,7 @@ class TestSkillCommands:
 
     def test_load_plugin_refuses_a_plugin_it_cannot_prepare(self) -> None:
         host = PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings={})
-        with pytest.raises(TypeError, match=r'CoderPlugin overrides `prepare`.*await plugin.prepare\(\)'):
+        with pytest.raises(TypeError, match=r'CoderPlugin overrides `prepare`.*await prepare_plugin'):
             load_plugin(CoderPlugin, host)
 
     def test_submit_prompt_needs_a_shell(self) -> None:

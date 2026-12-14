@@ -4,6 +4,7 @@ import io
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import cast
 
 import anyio
 import pytest
@@ -297,8 +298,8 @@ _AGENTS: dict[str, Agent[None, object]] = {
 }
 
 
-def _import_agent(name: str) -> tuple[AbstractAgent[None, object], str | None]:
-    return _AGENTS[name], None
+def _import_agent(name: str) -> agent_import.ImportedAgent:
+    return agent_import.ImportedAgent(agent=cast('AbstractAgent[object, object]', _AGENTS[name]))
 
 
 def run_cli(

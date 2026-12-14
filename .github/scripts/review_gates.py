@@ -62,8 +62,8 @@ REVIEWER_LOGINS: dict[str, str] = {
 }
 # gh-aw reviews share `github-actions[bot]`; each run's receipt names its workflow.
 GH_AW_REVIEWERS: dict[str, str] = {
+    # Both retired, but an open PR's head can still carry their comments.
     'pydantic/pydantic-ai/pydantic-ai-pr-review': 'CI Review',
-    # Retired, but an open PR's head can still carry its comments.
     'pydantic/pydantic-ai/pydantic-ai-ui-security-review': 'UI security review',
 }
 # Resolving a thread settled a finding started before this time. GitHub records no resolution time.
@@ -451,7 +451,7 @@ def douwebot_approval(
         if marker and marker[2] == pull.head.sha:
             marked_ids.add(review.id)
             body = review.body[: marker.start()]
-            if (engine := marker[3]) in ('claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'):
+            if (engine := marker[3]) in REVIEW_ENGINES:
                 attributions = (REVIEW_ENGINES[engine], *EARLIER_REVIEW_ATTRIBUTIONS.get(engine, ()))
                 suffix = next((f'\n\n{text}' for text in attributions if body.endswith(f'\n\n{text}')), None)
                 if suffix:
@@ -1241,21 +1241,20 @@ def main() -> int:
             env['MERGE_GROUP_SHA'],
             lambda number, head, before, merge_base: merge_protected_files(remote, number, head, before, merge_base),
         )
-        merges = _VERIFIED_MERGES.dump_json(verified).decode()
-        # A job output holds at most 1 MB.
-        max_verification_bytes = 900_000
-        if len(merges) > max_verification_bytes:
-            print('The merged files of the group do not fit in a job output.')
-            return 1
-        with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-            output.write(f'merges={merges}\n')
+        Path(env['MERGE_VERIFICATION']).write_bytes(_VERIFIED_MERGES.dump_json(verified))
         return 0
     verified = None
-    if env.get('MERGE_GROUP_SHA') and env.get('VERIFY_RESULT') == 'success':
+    if (
+        env.get('MERGE_GROUP_SHA')
+        and env.get('VERIFY_RESULT') == 'success'
+        and env.get('DOWNLOAD_OUTCOME') == 'success'
+    ):
         try:
-            verified = _VERIFIED_MERGES.validate_json(env['MERGE_VERIFICATION'])
+            verified = _VERIFIED_MERGES.validate_json(Path(env['MERGE_VERIFICATION']).read_bytes())
+        except OSError as error:
+            print(f'Unreadable merge verification: {type(error).__name__}.')
         except ValidationError as error:
-            print(f'Unreadable merge verification: {error.error_count()} errors.')
+            print(f'Invalid merge verification: {error.error_count()} errors.')
     github = ReviewGhCli(repo, int(env.get('PR_NUMBER') or '0'), env['GATE_STATUS_TOKEN'], verified)
     return reconcile_reviews(github, env)
 

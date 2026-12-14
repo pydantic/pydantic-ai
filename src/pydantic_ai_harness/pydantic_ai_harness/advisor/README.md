@@ -106,7 +106,7 @@ By default, a `Model` instance runs locally and keeps its own provider, client, 
 | `output_type` | `str` | Local advisor output specification. Non-default values require local execution. |
 | `max_uses` | `None` | Maximum consultations in one executor model request. An int must be at least `1`; a callable returns the limit for each request. |
 | `max_tokens` | `None` | Maximum output tokens for each consultation. Must be at least `1024`. |
-| `caching` | `None` | Native-only prompt-cache TTL: `'5m'` or `'1h'`. Supported by Anthropic; OpenRouter and the local fallback have no equivalent control. |
+| `caching` | `None` | Native-only prompt caching, as for `ModelSettings.cache`: a retention snaps down to `'5m'` or `'1h'`, `True` is `'5m'` and `False` turns it off, and unlike `None` it counts as stated in a merge. Supported by Anthropic; OpenRouter and the local fallback have no equivalent control. |
 | `forward_history` | `False` | Forward completed executor message history to local consultations. |
 | `id` | `'advisor'` | Capability and toolset ID. Advisors that share it merge into one. |
 | `defer_loading` | `False` | Make `Advisor` an on-demand capability: its tools stay hidden until the model loads it by `id`. |
@@ -162,7 +162,7 @@ The built tool is named `advisor`; a `local=` replacement keeps its own name. Th
 
 Two `Advisor` capabilities with the same `id` merge into one:
 
-- An option left at `None` (`max_uses`, `max_tokens`, `caching`) takes the other instance's value.
+- An option left at `None` (`max_uses`, `max_tokens`, `caching`) takes the other instance's value. `caching=False` is stated, so it isn't filled in.
 - Two list `output_type`s are combined.
 - Every other option takes the later instance's value. `native` and `local` both default to `True`, so a later `Advisor` left at its defaults restores the built native advisor and local tool.
 - A merge that leaves an OpenRouter `Advisor` with `local=False`, the built native advisor, and a `max_uses` ignores `max_uses` with a `UserWarning`, since no single `Advisor` accepts that combination.

@@ -6,11 +6,11 @@ import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import (
     Agent,
@@ -18,11 +18,18 @@ from pydantic_ai import (
     Choices,
     ModelRetry,
     NativeOutput,
+    Rubric,
     ToolOutput,
     UnexpectedModelBehavior,
     UserError,
 )
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
@@ -36,7 +43,7 @@ INTENTS = {
 }
 
 
-def pick(key: str) -> FunctionModel:
+def pick(key: str | int) -> FunctionModel:
     """A model that fills the single output tool with `key`."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -103,6 +110,41 @@ def test_partially_described_choices_describe_only_what_was_described():
     assert schema['parameters']['properties']['response'] == snapshot(
         {'anyOf': [{'const': 'yes'}, {'const': 'no', 'description': 'Only when you are sure.'}], 'type': 'string'}
     )
+
+
+def test_whole_number_keys_are_an_integer_schema():
+    """Whole numbers keep their type on the wire, so the model picks the number itself, described or not.
+
+    Not a VCR test, like the whole-number tests below: the schema and the validation of a pick are built locally, and a
+    `FunctionModel` stands in for the provider, so there is no exchange a cassette could capture.
+    """
+    urgency = Choices({0: 'It can wait.', 1: 'Handle it today.', 2: 'Money is at risk.'}, description='How urgent?')
+    assert output_tool(urgency)['parameters']['properties']['response'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 0, 'description': 'It can wait.'},
+                {'const': 1, 'description': 'Handle it today.'},
+                {'const': 2, 'description': 'Money is at risk.'},
+            ],
+            'description': 'How urgent?',
+            'type': 'integer',
+        }
+    )
+    assert output_tool(Choices([200, 404]))['parameters']['properties']['response'] == snapshot(
+        {'enum': [200, 404], 'type': 'integer'}
+    )
+
+
+def test_a_whole_number_pick_is_the_number():
+    agent = Agent(pick(1), output_type=Choices({0: 'It can wait.', 1: 'Handle it today.'}))
+    assert agent.run_sync('The invoice run failed.').output == 1
+
+
+def test_a_whole_number_key_can_stand_for_an_action():
+    agent = Agent(
+        pick(1), output_type=Choices({0: 'Do nothing.', 1: Choice('Retry the run.', value=lambda: 'retried')})
+    )
+    assert agent.run_sync('The invoice run failed.').output == 'retried'
 
 
 def test_a_pick_is_the_key():
@@ -354,6 +396,77 @@ def test_choices_works_as_a_tool_parameter():
     )
 
 
+OUTCOME = Choices({200: 'It worked.', 404: 'There is nothing there.'}, description='What happened.')
+
+
+class Probe(BaseModel):
+    status: Annotated[int, OUTCOME]
+
+
+def test_whole_number_choices_work_as_an_annotated_model_field():
+    assert Probe.model_json_schema()['properties']['status'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 200, 'description': 'It worked.'},
+                {'const': 404, 'description': 'There is nothing there.'},
+            ],
+            'description': 'What happened.',
+            'title': 'Status',
+            'type': 'integer',
+        }
+    )
+    assert Probe(status=404).status == 404
+    with pytest.raises(ValidationError):
+        Probe(status=500)
+
+
+def test_whole_number_choices_work_as_an_annotated_tool_parameter():
+    captured: dict[str, Any] = {}
+    recorded: list[int] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not captured:
+            captured.update(info.function_tools[0].parameters_json_schema)
+            return ModelResponse(parts=[ToolCallPart('record', {'status': 500}, tool_call_id='off-list')])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('record', {'status': 404}, tool_call_id='on-list')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), output_type=str)
+
+    @agent.tool_plain
+    def record(status: Annotated[int, OUTCOME]) -> str:
+        recorded.append(status)
+        return f'recorded {status}'
+
+    result = agent.run_sync('x')
+    returns = {
+        part.tool_call_id: part.content
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert returns == snapshot(
+        {
+            'off-list': [
+                {'type': 'literal_error', 'loc': ['status'], 'msg': 'Input should be 200 or 404', 'input': 500}
+            ],
+            'on-list': 'recorded 404',
+        }
+    )
+    assert recorded == [404]
+    assert captured['properties']['status'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 200, 'description': 'It worked.'},
+                {'const': 404, 'description': 'There is nothing there.'},
+            ],
+            'description': 'What happened.',
+            'type': 'integer',
+        }
+    )
+
+
 def test_name_and_description_name_the_picked_field_not_the_tool():
     """`ToolOutput`'s own `name`/`description` describe the tool around the set, and take precedence."""
     schema = output_tool(
@@ -391,6 +504,16 @@ def test_choices_construction_is_checked():
     with pytest.raises(UserError, match='not a single string'):
         Choices('abc')
 
+    with pytest.raises(UserError, match=re.escape("all strings or all whole numbers, but got ['a', 1].")):
+        Choices({'a': 'A letter.', 1: 'A number.'})  # pyright: ignore[reportArgumentType, reportCallIssue]
+
+    with pytest.raises(UserError, match=re.escape('all strings or all whole numbers, but got [True, False].')):
+        Choices([True, False])
+
+    # A list is checked before its keys go into a dict, where `True` would merge into the `1` beside it.
+    with pytest.raises(UserError, match=re.escape('all strings or all whole numbers, but got [1, True].')):
+        Choices([1, True])
+
     with pytest.raises(UserError, match='requires some'):
         Choice('The Login button.', value=Screen(clicks=[]).click)
 
@@ -418,3 +541,85 @@ async def test_choices_round_trips_on_the_wire(allow_model_requests: None, model
     result = await agent.run('The blender arrived smashed. Please send me a replacement unit.')
     assert result.output in INTENTS
     assert result.output == pick
+
+
+def test_a_rubric_is_an_integer_schema_with_its_levels_as_bounds():
+    """The schema is plain JSON Schema: each level in an `anyOf`, and the lowest and highest as `minimum` and `maximum`."""
+    levels = ['It can wait.', 'Handle it today.', 'Money is at risk.']
+    expected = snapshot(
+        {
+            'anyOf': [
+                {'const': 0, 'description': 'It can wait.'},
+                {'const': 1, 'description': 'Handle it today.'},
+                {'const': 2, 'description': 'Money is at risk.'},
+            ],
+            'description': 'How urgent?',
+            'maximum': 2,
+            'minimum': 0,
+            'type': 'integer',
+        }
+    )
+    assert output_tool(Rubric(levels, description='How urgent?'))['parameters']['properties']['response'] == expected
+    mapped = Rubric(dict(enumerate(levels)), description='How urgent?')
+    assert output_tool(mapped)['parameters']['properties']['response'] == expected
+
+
+def test_a_rubric_keeps_the_numbers_of_its_scale():
+    schema = output_tool(Rubric({1: 'Poor.', 2: 'Fair.', 3: 'Good.'}))
+    assert schema['parameters']['properties']['response'] == snapshot(
+        {
+            'anyOf': [
+                {'const': 1, 'description': 'Poor.'},
+                {'const': 2, 'description': 'Fair.'},
+                {'const': 3, 'description': 'Good.'},
+            ],
+            'maximum': 3,
+            'minimum': 1,
+            'type': 'integer',
+        }
+    )
+
+
+def test_a_rubric_only_takes_its_levels():
+    assert Agent(pick(2), output_type=Rubric({1: 'Poor.', 2: 'Fair.'})).run_sync('x').output == 2
+    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+        Agent(pick(3), output_type=Rubric({1: 'Poor.', 2: 'Fair.'}), retries=0).run_sync('x')
+
+
+def test_a_rubric_works_as_a_model_field():
+    Quality = Rubric({1: 'Poor.', 2: 'Fair.'})
+
+    class Review(BaseModel):
+        quality: Annotated[int, Quality]
+
+    assert Review.model_json_schema()['properties']['quality']['minimum'] == 1
+    assert Review.model_validate({'quality': 2}).quality == 2
+    with pytest.raises(ValueError):
+        Review.model_validate({'quality': 0})
+
+
+def test_rubric_construction_is_checked():
+    with pytest.raises(UserError, match='not a single string'):
+        Rubric('abc')
+
+    with pytest.raises(UserError, match=re.escape('requires at least two levels')):
+        Rubric(['Only one.'])
+
+    with pytest.raises(UserError, match=re.escape('without gaps, but got [0, 2].')):
+        Rubric({0: 'Low.', 2: 'High.'})
+
+    # A wide gap is rejected from the endpoints, without building the levels in between.
+    with pytest.raises(UserError, match=re.escape('without gaps, but got [0, 1000000000000].')):
+        Rubric({0: 'Low.', 10**12: 'High.'})
+
+    with pytest.raises(UserError, match=re.escape('numbered with whole numbers, but got [True, False].')):
+        Rubric({True: 'Yes.', False: 'No.'})
+
+    with pytest.raises(UserError, match=re.escape("numbered with whole numbers, but got ['a', 'b'].")):
+        Rubric({'a': 'Low.', 'b': 'High.'})  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(UserError, match=re.escape('each need a description, but [1] lack one.')):
+        Rubric(['Low.', ' '])
+
+    with pytest.raises(UserError, match=re.escape('each need a description, but [1] lack one.')):
+        Rubric({0: 'Low.', 1: ''})

@@ -35,12 +35,14 @@ from pytest_mock import MockerFixture
 
 from pydantic_ai import (
     AbstractToolset,
+    Agent,
     BinaryImage,
     Citation,
     ContentCitationAnchor,
     DocumentCitationSource,
     DocumentUrl,
     FilePart,
+    FunctionToolset,
     ImageUrl,
     MarkerCitationAnchor,
     ModelHTTPError,
@@ -56,6 +58,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     ToolsetTool,
+    UserContent,
     UserPromptPart,
     WebCitationSource,
 )
@@ -64,7 +67,7 @@ from pydantic_ai._utils import group_by_temporal
 from pydantic_ai.capabilities import BatchModelRequests
 from pydantic_ai.embeddings import EmbeddingModel, infer_embedding_model
 from pydantic_ai.embeddings.test import TestEmbeddingModel
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.images import ImageGenerationModel, infer_image_generation_model
 from pydantic_ai.images.test import TestImageGenerationModel
 from pydantic_ai.models import KnownModelName, Model, ModelRequestParameters, infer_model
@@ -157,6 +160,7 @@ class ExamplesConfig(BaseExamplesConfig):
 
 RUNNABLE_HARNESS_PAGES = frozenset(
     {
+        'adaptive-reasoning.md',
         'artifact-scanning.md',
         'aws-lambda.md',
         'azure-durable-task.md',
@@ -166,6 +170,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'computer-use.md',
         'deny-unanswered.md',
         'detect-loops.md',
+        'firecrawl-search.md',
         'keenable-search.md',
         'memory.md',
         'pax.md',
@@ -174,6 +179,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'plan-mode.md',
         'report-remaining-budget.md',
         'report-tool-errors.md',
+        'skills.md',
         'smart-search.md',
         'timers.md',
         'tool-budgets.md',
@@ -753,8 +759,8 @@ def test_docs_examples(
                 raise KeyError(f'Example {req} not found, check the `requires` header of this example.')
 
     known_first_party = ['pydantic_ai', 'pydantic_evals', 'pydantic_graph']
-    if _is_harness_page(example.path):
-        # Harness pages group harness imports with Pydantic AI's, like their package READMEs.
+    if _is_harness_page(example.path) or example.path.name == 'build-coding-agent.md':
+        # Harness pages and the coding-agent guide group harness imports with Pydantic AI's, like their package READMEs.
         known_first_party.append('pydantic_ai_harness')
 
     ruff_ignore: list[str] = ['D', 'Q001']
@@ -805,11 +811,62 @@ def test_docs_examples(
         example.source = resolved = resolve_model_aliases(source)
         try:
             if eval_example.update_examples:  # pragma: lax no cover
-                eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
+                module_dict = eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
             else:
-                eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
+                module_dict = eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
+            _run_agent_setting(prefix_settings, module_dict)
         finally:
             example.source = restore_model_aliases(source, resolved, example.source)
+
+
+def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, Any]) -> list[ModelMessage] | None:
+    """Run the agent named by the fence's `run_agent` setting through `TestModel`.
+
+    This exercises what constructing the agent skips: capability and toolset assembly, tool-name
+    conflicts and model settings. `TestModel` calls no tools, since the arguments it would make up are
+    not ones the example's tools expect. The output is not compared with anything. `run_agent="skip - <reason>"`
+    opts out, and `run_prompt` overrides the default `'Hello'` prompt. Returns the run's messages, or `None`
+    when no agent was run.
+    """
+    name = prefix_settings.get('run_agent', '')
+    if not name or name.startswith('skip'):
+        return None
+    agent: Agent[Any, Any] | None = module_dict.get(name)
+    assert isinstance(agent, Agent), f'`run_agent="{name}"` must name a module-level `Agent`, got {agent!r}'
+    with agent.override(model=TestModel(call_tools=[])):
+        return agent.run_sync(prefix_settings.get('run_prompt', 'Hello')).all_messages()
+
+
+def test_run_agent_setting():
+    """Unit-test the `run_agent` fence helper directly.
+
+    No cassette is needed: the helper always runs the agent with `TestModel`, and its error branches (a missing or
+    non-`Agent` name, a tool-name conflict) are configuration errors that no provider request can reach.
+    """
+
+    def user_prompts(messages: list[ModelMessage] | None) -> list[str | Sequence[UserContent]]:
+        assert messages is not None
+        return [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+
+    agent = Agent()
+    assert _run_agent_setting({}, {}) is None
+    assert _run_agent_setting({'run_agent': 'skip - builds an agent to show configuration'}, {}) is None
+    assert user_prompts(_run_agent_setting({'run_agent': 'agent'}, {'agent': agent})) == ['Hello']
+    assert user_prompts(
+        _run_agent_setting({'run_agent': 'agent', 'run_prompt': 'Something else'}, {'agent': agent})
+    ) == ['Something else']
+    with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
+        _run_agent_setting({'run_agent': 'agent'}, {})
+    with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
+        _run_agent_setting({'run_agent': 'agent'}, {'agent': 'not an agent'})
+
+    def lookup(city: str) -> str:
+        return city  # pragma: no cover
+
+    # Constructing this agent succeeds; only running it assembles the toolsets and finds the conflict.
+    conflicting = Agent(tools=[lookup], toolsets=[FunctionToolset([lookup])])
+    with pytest.raises(UserError, match='lookup'):
+        _run_agent_setting({'run_agent': 'agent'}, {'agent': conflicting})
 
 
 def print_callback(s: str) -> str:
@@ -912,6 +969,9 @@ class MockMCPServer(AbstractToolset[Any]):
 text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'Write to me at [email].': 'I will.',
     # docs/models/openai.md
+    'Where is order 1234?': 'Order 1234 shipped yesterday and arrives on Friday.',
+    'What did we discuss last time?': 'We planned the Q3 launch and agreed to ship the beta first.',
+    'Summarize the next step.': 'Ship the beta to the first ten customers.',
     'Triage the open tickets.': 'The open tickets are triaged.',
     'Draft the replies.': 'The replies are drafted.',
     # docs/capabilities/thinking.md
@@ -925,6 +985,10 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     ),
     'Check fizzbuzz.py for bugs.': ToolCallPart(
         tool_name='read_file', args={'path': 'fizzbuzz.py'}, tool_call_id='pyd_ai_tool_call_id'
+    ),
+    # docs/agent.md (run user ID)
+    'How many open tickets do I have?': ToolCallPart(
+        tool_name='open_ticket_count', args={}, tool_call_id='pyd_ai_tool_call_id'
     ),
     # docs/capabilities/caching.md
     'Can I expense a home office chair?': 'Yes, up to $300 with manager approval.',
@@ -1223,6 +1287,9 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'The blender arrived smashed. Just send me another one.': ToolCallPart(
         tool_name='final_result', args={'response': 'replace'}
     ),
+    'Our payment run fails in an hour and finance is waiting on a fix.': ToolCallPart(
+        tool_name='final_result', args={'response': 3}
+    ),
     '4111 1111 1111 1111': ToolCallPart(tool_name='final_result', args={'response': 'visa'}),
     'Which one covers cookies?': ToolCallPart(tool_name='final_result', args={'response': 'rfc-6265'}),
     'Sign in as the admin.': ToolCallPart(tool_name='final_result', args={'response': 'login'}),
@@ -1290,6 +1357,10 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     ),
     'Summarize the key points from this text.': 'Pydantic AI is a Python agent framework that accepts multimodal input.',
     'Why did the total jump?': 'The cart total is now $949.00 because product 42 was added.',
+    # docs/models/anthropic.md
+    'Your question': 'Here is the answer to your question.',
+    'Follow-up question': 'Here is more on that.',
+    'What is your return policy?': 'Alice, you can return any item within 30 days for a full refund.',
     # docs/models/bedrock.md
     'Search for Python best practices': 'Follow PEP 8, write tests and use type hints.',
     'First question': 'The documentation answers it in its first section.',
@@ -1335,6 +1406,8 @@ model_routes: dict[str, str] = {
 }
 
 tool_responses: dict[tuple[str, str], str] = {
+    # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran, in a streamed run
+    ('issue_refund', 'Refunded $50 for order 1234'): "I've refunded $50 for order 1234.",
     (
         'weather_forecast',
         'The forecast in Paris on 2030-01-01 is 24°C and sunny.',
@@ -2201,6 +2274,9 @@ async def model_logic(  # noqa: C901
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'issue_refund':
         # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran
         return ModelResponse(parts=[TextPart("I've refunded $50 for order 1234.")])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'open_ticket_count':
+        # docs/agent.md: the run user ID
+        return ModelResponse(parts=[TextPart('You have 3 open tickets.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'calculate_answer':
         return ModelResponse(
             parts=[TextPart('The answer to the ultimate question of life, the universe, and everything is 42.')]

@@ -64,6 +64,19 @@ agent = Agent(model)
 ...
 ```
 
+#### API version
+
+`GoogleProvider` sends Gemini API requests to the `v1beta` API version, the `google-genai` 2 default. `google-genai` 3
+defaults to `v1`, which serves neither [context caching](#context-caching-google_cached_content) nor the
+[Live API](../realtime/gemini.md), nor the `-latest` model aliases and some preview models, as the
+[3.0.0 release notes](https://github.com/googleapis/python-genai/releases/tag/v3.0.0) say. With `google-genai` 3, set the
+`GOOGLE_GENAI_API_VERSION` environment variable to use another version.
+
+A client you pass as `GoogleProvider(client=...)` is sent to `v1beta` too when it's on the SDK's default version, from
+`google-genai` 3.7, which reports whether you set one. A version you set in its `HttpOptions` or with
+`GOOGLE_GENAI_API_VERSION` is kept. With `google-genai` 3.0 to 3.6, such a client stays on `v1`, so build it with
+`HttpOptions(api_version='v1beta')`.
+
 ### Google Cloud (Enterprise)
 
 See [Google Cloud](google-cloud.md) for Gemini and Claude access, authentication, and Model Garden setup.
@@ -368,15 +381,17 @@ requests, so the providers warn about it.
 `X-Server-Timeout` header: the client's read timeout, or 20 minutes if that's longer. A read timeout only bounds the wait between bytes, so a response that
 streams for longer than it isn't cut off by the server. A per-request [`timeout`][pydantic_ai.settings.ModelSettings.timeout]
 doesn't change the header. To set a different server deadline, send the header yourself in
-[`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers].
+[`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers]. `GoogleModel` and
+[`GoogleDecisionsModel`](#decisions-api) send that `timeout` in whole milliseconds, so anything under 1 ms, including
+`0`, is sent as 1 ms and times the request out almost at once.
 
 A user-agent you send in `extra_headers`, in any spelling, replaces Pydantic AI's on
 [`GoogleModel`][pydantic_ai.models.google.GoogleModel] and
 [`GoogleImageGenerationModel`][pydantic_ai.images.google.GoogleImageGenerationModel] requests. `google-genai` puts its
 own label in front of it, so it goes out as one `user-agent: google-genai-sdk/… gl-python/… <your value>` header. It
 also replaces a user-agent set on a client you pass. If that client spells the header other than `user-agent`, as in
-`HttpOptions(headers={'User-Agent': ...})`, `google-genai` keeps its own lowercase `user-agent` beside it, so your value
-goes out on both lines.
+`HttpOptions(headers={'User-Agent': ...})`, `google-genai` earlier than 3.4 keeps its own lowercase `user-agent` beside
+it, so your value goes out on both lines.
 
 The Google providers also accept a legacy `httpx.AsyncClient` during Pydantic AI v2, but emit a deprecation warning. Use `httpx2.AsyncClient` for new code; legacy HTTPX client support will be removed in Pydantic AI v3.
 
@@ -556,6 +571,10 @@ agent = Agent(model, model_settings=settings)
 
 `presence_penalty` and `frequency_penalty` aren't sent through the Gemini API, which rejects them for every model, or on Google Cloud for Gemini 3.5 Flash-Lite, Gemini 3.6 Flash and newer, and the Gemini 3 image models, which reject them too.
 
+`gemini-nano-banana-2.1` and `gemini-nano-banana-3` don't support function tools, so `GoogleModel` raises a
+`UserError` when the agent has one. A structured `output_type` works only through
+[`PromptedOutput`](../output.md#prompted-output).
+
 ### Configure thinking
 
 Use the provider-agnostic [`Thinking`][pydantic_ai.capabilities.Thinking] capability to enable thinking:
@@ -586,15 +605,16 @@ Pydantic AI resolves each model's supported levels from Google's documented thin
 requested effort to the nearest supported level. `gemini-3.1-flash-image` is the exception: Pydantic AI applies its
 levels only when the client talks to the Gemini API, and Vertex AI keeps the default levels. Google
 [documents](https://ai.google.dev/gemini-api/docs/image-generation) `minimal, high` for `gemini-3.1-flash-image`, but
-only the Gemini API enforces them. For a model id the table doesn't cover, declare its
+only the Gemini API enforces them. `gemini-nano-banana-2.1` works the same way: the Gemini API
+accepts `minimal`, `medium` and `high` for it. `gemini-nano-banana-3` takes `minimal`, `medium` and `high` on both
+APIs. For a model id the table doesn't cover, declare its
 levels with [`GoogleModelProfile.google_thinking_levels`][pydantic_ai.profiles.google.GoogleModelProfile.google_thinking_levels]
 (default: every level but `xhigh`); unsupported efforts resolve to the nearest supported level.
 
 `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-4-neon` support the `low`, `medium` and `high`
 levels, so `thinking=False` and `'minimal'` resolve to `low`. `gemini-4-hydrogen` and `gemini-4-neon` also support
 `xhigh`, their deepest reasoning, which `thinking='xhigh'` and `'max'` select; on models without it, they resolve to
-`high`. The
-`google-genai` SDK's `ThinkingLevel` enum doesn't list `XHIGH` yet, so the SDK warns
+`high`. `google-genai` earlier than 3.3 doesn't list `XHIGH` in its `ThinkingLevel` enum, so the SDK warns
 `XHIGH is not a valid ThinkingLevel` and sends the level anyway.
 
 On Google Cloud, `gemini-4-argon` rejects a `thinking_budget` in `google_thinking_config` with a 400 error: use
@@ -909,7 +929,7 @@ Image input works through [`BinaryContent`][pydantic_ai.BinaryContent], [`Binary
 `GoogleDecisionsModel` checks the API's request limits before sending a request or downloading image URLs:
 
 - **255 options in one pick-one question.** A pick-one field counts its own options, and the [route question](decision.md#routes-which-thing-to-do) counts every tool plus every output type. A question over the limit raises a [`UserError`][pydantic_ai.exceptions.UserError].
-- **255 levels in one rubric.** A field of more whole numbers from 0 becomes a [pick-one](decision.md#what-each-field-type-does) instead.
+- **255 levels in one rubric.** A [rubric](decision.md#what-each-field-type-does) of more levels is a `UserError` before any request is sent.
 - **1000 questions in one request.** A `list` or `dict` of options counts one question per option, and with tools or a union of output types, every route's fields can go in the same request as the route question when they fit the question cap and the [size cutoff](decision.md#routes-which-thing-to-do). Otherwise the model picks the route first and fills it in a second request. An initial request whose fields alone exceed the cap raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] before images are downloaded, so a [`FallbackModel`](overview.md#fallback-model) can take over.
 
 Every question goes with instructions, which the API requires: a pick-one, a rubric or a yes/no with described answers that has nothing else to ask is sent a generic question, and its options carry the meaning. An option's label can be up to 128 characters; a longer one fails the request with a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError].

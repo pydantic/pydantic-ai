@@ -1,6 +1,7 @@
 """The `/model add` menu: pick the model for the next prompt, or edit one model's settings."""
 
 import os
+import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
@@ -14,6 +15,7 @@ from termflow.tui.keys import Key
 from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import github_copilot, openrouter, vllm
@@ -29,10 +31,11 @@ from pydantic_ai_pax.models.model_settings import (
     with_codex_speed,
 )
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, parse_model, provider_of
-from pydantic_ai_pax.plugins.menus import Dialogs, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.custom_params import edit_custom_params
-from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldRow, Runners, first_error, shown
+from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
+from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
@@ -241,6 +244,11 @@ class ModelMenu:
         """Where models, their settings, and accounts are saved."""
         return self._context.store
 
+    @property
+    def settings(self) -> Settings:
+        """The session's settings, such as the accounts `accounts.list` sets."""
+        return self._context.settings
+
     def items(self) -> list[MenuItem]:
         """One row per model, marking the current one."""
         return [
@@ -362,7 +370,7 @@ def _run_provider(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
         if isinstance(value, str):
             from pydantic_ai_pax.ui.menus.accounts_menu import choose_account
 
-            name = choose_account(menu.store, value, runners)
+            name = choose_account(menu.store, value, runners, menu.settings.accounts)
             if name is None:
                 continue
             messages.append(menu.choose(name))
@@ -491,7 +499,7 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
         )
         if name is None:
             continue
-        accounts = await to_thread.run_sync(account_options, context.store, name)
+        accounts = await to_thread.run_sync(account_options, context.store, name, context.settings.accounts)
         if accounts:
             name = await dialogs.choose(title=f'Which {provider} account?', options=accounts)
             if name is None:
@@ -508,7 +516,17 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
         return '\n'.join(messages) or 'No changes.'
     name = args[0]
     if name not in configurable_models(context):
-        raise ValueError(f'Model not added: {name}. Use /model add {name} first.')
+        if (chain := chain_name(name)) is not None:
+            raise ValueError(f'No chain named `{chain}`. Create one with `/model chains`.')
+        await to_thread.run_sync(context.validate, 'model', name)
+        if not await TerminalDialogs(runners).confirm(
+            title=f'Create {name}?',
+            yes='Create model',
+            no='Cancel',
+            description='Add this model and open its settings.',
+        ):
+            return 'No changes.'
+        await to_thread.run_sync(partial(context.store.add_model, name=name))
     messages = await run_settings_menu(
         model_settings_menu(context.store, name, settings_as=context.settings_model(name)), runners
     )
@@ -520,16 +538,52 @@ def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | 
 
     Edits save under `model`, offering and validating the controls of `settings_as` (default `model`).
     """
+    source = ModelSettingsSource(store, model, settings_as=settings_as, offer_keys=True)
     return SettingsMenu(
-        source=ModelSettingsSource(store, model, settings_as=settings_as, offer_keys=True),
-        actions={'custom_params': partial(edit_custom_params, store=store, model=model)},
+        source=source,
+        actions={
+            'api_key': key_action(partial(_select_api_key, source)),
+            'custom_params': partial(edit_custom_params, store=store, model=model),
+        },
         searchable=False,
     )
 
 
+async def _select_api_key(source: ModelSettingsSource, dialogs: Dialogs) -> str:
+    """Choose a saved key, or create and select one, for this model."""
+    rows = await to_thread.run_sync(source.rows)
+    row = next((row for row in rows if row.key == 'api_key'), None)
+    if row is None:
+        raise ValueError('This model takes no API key from /model settings.')
+    current = await to_thread.run_sync(source.current, row)
+    chosen = await dialogs.choose(
+        title='Choose API Key',
+        options=[
+            *(Option(value=name, label=name) for name in row.choices),
+            Option(value=ADD, label='Add an API key'),
+        ],
+        current=current,
+    )
+    if chosen is None:
+        return ''
+    messages: list[str] = []
+    if chosen == ADD:
+        created = await create_key(dialogs)
+        if created is None:
+            return ''
+        chosen, message = created
+        messages.append(message)
+    try:
+        messages.append(await to_thread.run_sync(source.apply, row, chosen))
+    except (OSError, sqlite3.Error) as exc:
+        messages.append(f'Could not select API key `{chosen}` for `{source.model}`. Try again in `/model settings`.')
+        raise ValueError('\n'.join(messages)) from exc
+    return '\n'.join(messages)
+
+
 def configurable_models(context: CommandContext) -> list[str]:
     """The saved models, and the decision model, which is never a chat model and so is configured without being added."""
-    names = context.store.models()
+    names = context.models()
     decision = context.settings.decision_model
     return names if decision is None or decision in names else [*names, decision]
 

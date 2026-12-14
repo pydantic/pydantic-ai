@@ -187,6 +187,10 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   left after the current one; after that, the model error fails the attempt and pgtask's own retry
   applies. The suspension leaves `agent.run` as pgtask's own signal, so an `on_model_request_error`
   hook that handles every exception has to re-raise it.
+- A model request that streams again after pgtask retries the task, or after a `retry_after` wait, reports a higher
+  [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
+  [`origin`](../agent.md#replaced-responses) of its events, so an `event_stream_handler` can drop the earlier run's
+  events. It adds the task's attempt to the waits the request already made, so it can skip numbers.
 
 ## Waiting for approvals and answers
 
@@ -226,6 +230,12 @@ The suspension leaves `agent.run` as pgtask's own signal, as a durable sleep doe
 propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
 step names, so let in-flight tasks finish on the previous version before deploying it.
 
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so tasks already in flight that call `run_stream()` with such a capability resume
+with a different step sequence: let them finish on the previous version before upgrading.
+
 ## Running tools at the same time
 
 By default the agent runs tool calls one at a time, inside a task or not. To run the tool calls from
@@ -245,7 +255,7 @@ suspension ends the run, which would cancel background tasks and lose their resu
 With [Code Mode](code-mode.md), each tool call made from `run_code` is saved as its own step. After a
 crash the code in `run_code` runs again, but its tool calls return their saved results.
 
-## Tracing
+## Telemetry
 
 `PGTaskDurability` adds no spans of its own: the usual agent run, model request, and tool spans
 cover the work. pgtask carries the OpenTelemetry trace from the code that added the task to the

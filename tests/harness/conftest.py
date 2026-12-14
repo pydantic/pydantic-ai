@@ -19,7 +19,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
-from tests.conftest import try_import
+from tests.conftest import Instrumented, try_import
 from tests.temporal_utils import release_workflow_references
 
 with try_import() as openai_imports_successful:
@@ -59,6 +59,7 @@ __all__ = (
     'IsPartialDict',
     'IsStr',
     'agent_run_names',
+    'Instrumented',
     'openai_imports_successful',
     'openai_without_token_counting',
 )
@@ -114,7 +115,12 @@ def pixeltable_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
 
 @pytest.fixture(scope='session', autouse=True)
 def ipython_profile(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    """Keep every IPython kernel a test launches off the developer's profile, its startup scripts and its history."""
+    """Keep every IPython kernel a test launches off the developer's profile, its startup scripts and its history.
+
+    Otherwise every kernel on the machine writes its history to `~/.ipython/profile_default/history.sqlite`. A kernel
+    that hits a SQLite error there moves the file away, and a kernel whose history thread connects after the move
+    writes to a new file with no tables: the thread's error lands in the output of the cell that is running.
+    """
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv('IPYTHONDIR', str(tmp_path_factory.mktemp('ipython')))
         yield

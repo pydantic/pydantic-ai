@@ -80,6 +80,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 
@@ -143,6 +144,7 @@ class MyModel(Model):
                 input_audio_tokens=10,
                 cache_audio_read_tokens=5,
                 output_audio_tokens=30,
+                output_reasoning_tokens=30,
                 details={'reasoning_tokens': 30},
             ),
             model_name='gpt-4o-2024-11-20',
@@ -332,6 +334,7 @@ Fix the errors and try again.\
                     'gen_ai.usage.details.output_audio_tokens': 30,
                     'gen_ai.usage.input_tokens': 100,
                     'gen_ai.usage.output_tokens': 200,
+                    'gen_ai.usage.reasoning.output_tokens': 30,
                     'operation.cost': 0.002225,
                 },
             },
@@ -383,6 +386,31 @@ async def test_instrumented_model_malformed_base_url_port(capfire: CaptureLogfir
 
     [span] = capfire.exporter.exported_spans_as_dict()
     assert {k: v for k, v in span['attributes'].items() if k.startswith('server.')} == snapshot({})
+
+
+def test_agent_run_span_aggregates_reasoning_output_tokens(capfire: CaptureLogfire):
+    """The run span sums `gen_ai.usage.reasoning.output_tokens` under the aggregated namespace, like the other counts."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('done')],
+            usage=RequestUsage(input_tokens=10, output_tokens=200, output_reasoning_tokens=30),
+        )
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation()])
+    agent.run_sync('Hello')
+
+    spans = capfire.exporter.exported_spans_as_dict()
+    [run_span] = [span for span in spans if 'gen_ai.aggregated_usage.output_tokens' in span['attributes']]
+    assert {k: v for k, v in run_span['attributes'].items() if k.startswith('gen_ai.aggregated_usage.')} == snapshot(
+        {
+            'gen_ai.aggregated_usage.input_tokens': 10,
+            'gen_ai.aggregated_usage.output_tokens': 200,
+            'gen_ai.aggregated_usage.reasoning.output_tokens': 30,
+        }
+    )
+    [chat_span] = [span for span in spans if 'gen_ai.usage.output_tokens' in span['attributes']]
+    assert chat_span['attributes']['gen_ai.usage.reasoning.output_tokens'] == 30
 
 
 async def test_instrumented_model_wrapped_model_server_attributes(capfire: CaptureLogfire):
@@ -872,6 +900,7 @@ Fix the errors and try again.\
                     'gen_ai.system_instructions': [{'type': 'text', 'content': 'instructions'}],
                     'gen_ai.usage.input_tokens': 100,
                     'gen_ai.usage.output_tokens': 200,
+                    'gen_ai.usage.reasoning.output_tokens': 30,
                     'gen_ai.usage.cache_creation.input_tokens': 10,
                     'gen_ai.usage.cache_read.input_tokens': 20,
                     'gen_ai.usage.details.reasoning_tokens': 30,
@@ -1010,9 +1039,59 @@ def test_messages_to_otel_message_parts_tool_availability_delta(include_content:
     [system_message, user_message] = settings.messages_to_otel_messages(messages)
     assert system_message['role'] == 'system'
     assert system_message['parts'] == snapshot(
-        [{'type': 'text', 'content': 'Tool availability changed: +lookup_exchange_rate'}]
+        [
+            {
+                'type': 'text',
+                'content': 'Tool availability changed: +lookup_exchange_rate',
+                'kind': 'tool-availability-delta',
+            }
+        ]
     )
     assert user_message['role'] == 'user'
+
+
+async def test_tool_availability_announcement_on_a_model_without_tool_addition_is_not_marked(capfire: CaptureLogfire):
+    """A model with no native tool addition reads the reveal as a system prompt, which the request span records unmarked.
+
+    The span records the history `prepare_messages` produced, so the `ToolAvailabilityDeltaPart` is already the
+    announcement the model saw and carries no `kind`. Only the stored history's rendering of the delta does.
+    """
+    announcement = 'The following tool(s) are now available: `later`'
+
+    def later() -> str:
+        return 'later ran'  # pragma: no cover
+
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def unlock() -> str:
+        toolset.add_function(later, name='later')
+        return 'unlocked'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('unlock', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond, profile={'supports_inline_system_prompts': True}),
+        toolsets=[toolset],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(version=5))],
+    )
+    result = await agent.run('go')
+
+    stored = InstrumentationSettings(version=5).messages_to_otel_messages(result.all_messages())
+    assert [part for message in stored for part in message['parts'] if 'kind' in part] == snapshot(
+        [{'type': 'text', 'content': 'Tool availability changed: +later', 'kind': 'tool-availability-delta'}]
+    )
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    request_inputs = [
+        span['attributes']['gen_ai.input.messages'] for span in spans if 'gen_ai.input.messages' in span['attributes']
+    ]
+    sent = [part for message in request_inputs[-1] for part in message['parts'] if part.get('content') == announcement]
+    assert sent == [{'type': 'text', 'content': announcement}]
+    assert not [part for inputs in request_inputs for message in inputs for part in message['parts'] if 'kind' in part]
 
 
 def test_messages_to_otel_messages_leave_out_instruction_baselines():
@@ -1935,6 +2014,7 @@ async def test_response_cost_error(capfire: CaptureLogfire, monkeypatch: pytest.
                     },
                     'gen_ai.usage.input_tokens': 100,
                     'gen_ai.usage.output_tokens': 200,
+                    'gen_ai.usage.reasoning.output_tokens': 30,
                     'gen_ai.usage.cache_creation.input_tokens': 10,
                     'gen_ai.usage.cache_read.input_tokens': 20,
                     'gen_ai.usage.details.reasoning_tokens': 30,
@@ -3636,4 +3716,23 @@ def test_response_part_renders_as_classified(part_type: type, version: Literal[5
         lambda parts: ModelResponse(parts=parts),
         TextPart('It is sunny in Paris.'),
         version,
+    )
+
+
+async def test_instrumented_model_excludes_message_history(capfire: CaptureLogfire):
+    """`include_message_history=False` records only the current request's messages on a model request span.
+
+    Unit test because a cassette holds the request a provider served, not the span it ends.
+    """
+    model = InstrumentedModel(MyModel(), InstrumentationSettings(include_message_history=False))
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier')], timestamp=IsDatetime()),
+        ModelResponse(parts=[TextPart('Earlier answer')]),
+        ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime()),
+    ]
+    await model.request(messages, model_settings=None, model_request_parameters=ModelRequestParameters())
+
+    attrs = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)[0]['attributes']
+    assert attrs['gen_ai.input.messages'] == snapshot(
+        [{'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]}]
     )

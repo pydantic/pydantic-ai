@@ -1,8 +1,9 @@
 """How pgtask runs each capability case and scenario: the cells of its support table measured so far.
 
 pgtask doesn't run `DurableEngineSuite` yet (#12291), so it lists every cell measured elsewhere, `supported` ones
-included: `BackgroundTools`' scenarios, which its own engine tests measure. `scripts/durable_exec_support.py` renders
-the docs table from it, showing every other cell as untested. Plain data: it imports nothing from pgtask's SDK.
+included: `BackgroundTools`' scenarios, which its own engine tests measure, and `Timers`' refusal, which it makes under
+every engine. `scripts/durable_exec_support.py` renders the docs table from it, showing every other cell as untested.
+Plain data: it imports nothing from pgtask's SDK.
 """
 
 from __future__ import annotations
@@ -27,6 +28,11 @@ SUPPORT: Mapping[str, Support] = {
         f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait',
         check=ran_in_foreground,
         issue=13206,
+    ),
+    'Timers': Support(
+        'refused',
+        'in-process timers cannot survive replay or worker restart',
+        match='`Timers` does not support durable execution with',
     ),
 }
 """The cells measured so far, by case or scenario name."""

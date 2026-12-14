@@ -2333,7 +2333,13 @@ class DocumentUrlUploadCase:
                 b'\x00\x01\x02binary',
                 'https://93.184.215.14/file.bin',
                 'report',
-                'file-report',
+                'file-report.bin',
+            ),
+            id='unknown-application-media-type-uses-bin',
+        ),
+        pytest.param(
+            DocumentUrlUploadCase(
+                'text/x-pydantic-unknown', b'text', 'https://93.184.215.14/file', 'report', 'file-report'
             ),
             id='unknown-media-type-no-extension',
         ),

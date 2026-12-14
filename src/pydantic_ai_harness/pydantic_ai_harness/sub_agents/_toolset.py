@@ -422,8 +422,9 @@ def _local_abilities(ctx: RunContext[AgentDepsT], sub_agent: SubAgent[AgentDepsT
 def _in_flight(ctx: RunContext[Any], background: bool = False) -> tuple[bool, InFlightRegistry | None]:
     """`background`, and the run's in-flight registry, if it has one.
 
-    A durable run without a registry, as on DBOS until https://github.com/pydantic/pydantic-ai/issues/14500, can't
-    wait for a background delegation, so it runs it in the foreground.
+    A durable run without a registry, as on an engine that identifies recorded units by the order they start in until
+    https://github.com/pydantic/pydantic-ai/issues/14500, can't wait for a background delegation, so it runs it in the
+    foreground.
     """
     try:
         registry = ctx.in_flight
@@ -1448,6 +1449,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         event = await self._announce(ctx, owner, record, event_type(task_id=task_id, agent_name=record.agent_name))
         if event.vetoed:
             return _vetoed_reply('The cancellation was not sent', event)
+        canceller = DelegationTasks.child_id()
+        save = owner.cancelling(task_id, by=canceller)
         if force:
             await owner.cancel(task_id, user=False)
         elif record.agent_name in self._remote:
@@ -1455,11 +1458,16 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             await self._transport.send(event)
         else:
             owner.request_stop(task_id)
-        reporter = (
-            'you' if record.parent_id == DelegationTasks.child_id() else f'task {record.parent_id}, which started it'
+        if save and record.status == 'running':
+            # Saved once the stop is sent, so a slow or failing write can't delay it. A forced stop saved it settling.
+            await owner.save(record)
+        report = (
+            'You get its report only if it finishes before it stops.'
+            if record.parent_id == canceller
+            else f'Its report goes to task {record.parent_id}, which started it.'
         )
         resumable = 'It can be resumed afterwards.' if record.resumable else 'It is one-shot and cannot be resumed.'
-        return f'Cancelling task {task_id}. Its report goes to {reporter}. {resumable}'
+        return f'Cancelling task {task_id}. {report} {resumable}'
 
     async def create_agent(
         self, ctx: RunContext[AgentDepsT], name: str, description: str, instructions: str, model: str | None = None

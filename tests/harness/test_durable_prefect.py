@@ -185,7 +185,7 @@ class PrefectEngine:
 class TestPrefect(BuiltInEngineSuite):
     support = engine_table('prefect').support
     recovery = engine_table('prefect').recovery
-    cases = suite_cases(DURABLE_PREFECT)
+    cases = suite_cases(DURABLE_PREFECT, 'prefect')
     durable_steps = 'prefect'
     model_request_units = (
         'Model Request: function:respond:stream_response',

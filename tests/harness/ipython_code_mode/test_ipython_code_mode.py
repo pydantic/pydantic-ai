@@ -13,7 +13,7 @@ import json
 import math
 import os
 import time
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -87,19 +87,6 @@ class _OutsideRecordingDurability(RecordingDurability):
     @property
     def in_durable_context(self) -> bool:
         return False
-
-
-@pytest.fixture(scope='module', autouse=True)
-def ipython_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    """Gives this module's kernels their own IPython profile, so they share no history file with other processes.
-
-    Otherwise every kernel on the machine writes its history to `~/.ipython/profile_default/history.sqlite`. A kernel
-    that hits a SQLite error there moves the file away, and a kernel whose history thread connects after the move
-    writes to a new file with no tables: the thread's error lands in the output of the cell that is running.
-    """
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv('IPYTHONDIR', str(tmp_path_factory.mktemp('ipython')))
-        yield
 
 
 @pytest.fixture(scope='module')
@@ -871,6 +858,25 @@ class TestIPythonCodeModeKernelLifecycle:
             await kernel.shutdown()
         _assert_process_gone(pids[0])
 
+    async def test_shutdown_finishes_stopping_a_kernel_it_got_late_in_its_wait(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The wait for the lock bounds only the wait: stopping the kernel once the lock is held runs to the end,
+        # even when it outlasts what's left of the wait, as when a cell finishes just before the deadline.
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 0.2)
+        # jupyter-client leaves its methods untyped.
+        shutdown_kernel = AsyncKernelManager.shutdown_kernel  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+
+        async def slow_shutdown_kernel(manager: AsyncKernelManager, now: bool = False) -> None:
+            await anyio.sleep(0.5)  # real-wait: stopping must outlast the shutdown wait to show it isn't cut short
+            await shutdown_kernel(manager, now=now)
+
+        kernel = IPythonKernel()
+        [pid] = await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getpid()')
+        monkeypatch.setattr(AsyncKernelManager, 'shutdown_kernel', slow_shutdown_kernel)
+        await kernel.shutdown()
+        _assert_process_gone(pid)
+
     async def test_shutdown_returns_while_another_run_waits_on_a_tool(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 0.2)
         pids: list[int] = []
@@ -1094,4 +1100,24 @@ class TestIPythonCodeModeKernelLifecycle:
 
     async def test_the_kernel_runs_in_its_working_directory(self, tmp_path: Path) -> None:
         async with IPythonKernel(cwd=tmp_path) as kernel:
-            assert await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getcwd()') == [str(tmp_path)]
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                'import os\nos.getcwd()',
+                {'code': 'import os\nos.getcwd()', 'restart': True},
+            ) == [str(tmp_path), str(tmp_path)]
+
+    async def test_the_kernel_gets_only_the_environment_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
+        filtered_env = {key: value for key, value in os.environ.items() if key != 'IPYTHON_PARENT_ONLY'}
+        filtered_env['IPYTHON_CUSTOM_KEEP'] = 'from-env'
+        kernel = IPythonKernel(env=filtered_env)
+        assert 'from-env' not in repr(kernel)
+        async with kernel:
+            assert await _run(
+                IPythonCodeMode(kernel=kernel),
+                'import os\n(os.environ.get("IPYTHON_PARENT_ONLY"), os.environ.get("IPYTHON_CUSTOM_KEEP"))',
+                {
+                    'code': 'import os\n(os.environ.get("IPYTHON_PARENT_ONLY"), os.environ.get("IPYTHON_CUSTOM_KEEP"))',
+                    'restart': True,
+                },
+            ) == [[None, 'from-env'], [None, 'from-env']]
