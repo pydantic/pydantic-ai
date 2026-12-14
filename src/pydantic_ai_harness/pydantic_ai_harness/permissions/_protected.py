@@ -636,9 +636,10 @@ _PROVIDER = re.compile(r'^(?:microsoft\.powershell\.core\\)?filesystem::', re.IG
 def _matches_dots(command: str, words: list[str]) -> bool:
     """Whether `command` may let a pattern match a name's leading `.`, as `shopt -s dotglob` or `setopt GLOB_DOTS` does.
 
-    A persistent shell keeps such an option for the commands after, whose patterns are read as if it were off.
+    A persistent shell keeps such an option for the commands after, whose patterns are read as if it were off. The
+    words count as well as the command, so the text of an `-EncodedCommand` does too.
     """
-    folded = command.lower().translate(str.maketrans('', '', '_\\\'"'))
+    folded = ' '.join([command, *words]).lower().translate(str.maketrans('', '', '_\\\'"'))
     if any(option in folded for option in _DOT_OPTIONS):
         return True
     return any(_has_dot_qualifier(word) for word in words)
@@ -717,7 +718,7 @@ def _command_scripts(command: str, lexed: list[str], tokens: list[str], *, posix
         return scripts
     raw = _operands(_tokens(command, posix=posix, keep_quotes=True), of=lexed)
     try:
-        return list(dict.fromkeys([*scripts, *_windows_scripts(tokens, raw)]))
+        return list(dict.fromkeys([*scripts, *_windows_scripts(tokens, raw), *_encoded_scripts(tokens, raw)]))
     except _UndecodableScript:
         return None
 
@@ -860,6 +861,30 @@ def _windows_scripts(words: list[str], raw: list[str]) -> list[str]:
     return positional
 
 
+def _encoded_scripts(words: list[str], raw: list[str]) -> list[str]:
+    """The scripts that the `-EncodedCommand` values of every PowerShell among `words` hold, decoded.
+
+    A value belongs to the nearest PowerShell before its switch, up to that PowerShell's `-Command` or `-File`.
+    """
+    scripts: list[str] = []
+    reading = False
+    value = -1
+    for j, word in enumerate(words):
+        name = _powershell_switch(word)
+        if j == value:
+            continue
+        if _program(word) in _POWERSHELLS:
+            reading = True
+        elif not (reading and name):
+            continue
+        elif _is_encoded_command_switch(name) and j + 1 < len(words):
+            scripts.append(_decoded_script(_script_text(raw[j + 1])))
+            value = j + 1
+        elif _is_script_switch('pwsh', word) or 'file'.startswith(name):
+            reading = False
+    return scripts
+
+
 def _evaluated_scripts(program: str, raw: list[str], index: int) -> list[str] | None:
     """The scripts `eval` or `Invoke-Expression` at `index` runs; `None` for another program.
 
@@ -889,26 +914,17 @@ def _after_script_switch(program: str, words: list[str], raw: list[str], start: 
 def _positional_scripts(words: list[str], raw: list[str], start: int) -> tuple[list[str], int]:
     """The words after the PowerShell at index `start` that are no switch, up to a `-File`, and where that ends.
 
-    The script a `-EncodedCommand` value holds counts too, decoded, up to a `-Command`, whose words all count
-    elsewhere. With no such word, every word up to the end holds no other PowerShell's positional words either.
+    With no such word, every word up to the end holds no other PowerShell's positional words either.
     """
     scripts: list[str] = []
     end = len(words)
-    encoded_at = -1
     for j in range(start + 1, len(words)):
-        if j == encoded_at:
-            continue
         name = _powershell_switch(words[j])
         if name is None:
             scripts.append(_script_text(raw[j]))
         elif name and 'file'.startswith(name):
             end = j
             break
-        elif _is_script_switch('pwsh', words[j]):
-            break
-        elif _is_encoded_command_switch(name) and j + 1 < len(words):
-            scripts.append(_decoded_script(_script_text(raw[j + 1])))
-            encoded_at = j + 1
     return list(dict.fromkeys(scripts)), end
 
 

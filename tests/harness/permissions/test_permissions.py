@@ -1737,6 +1737,25 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:10]
 
+    async def test_a_powershell_encoded_command_is_decoded_wherever_a_powershell_names_it(self) -> None:
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [
+            f'pwsh -Command pwsh -e {write}',
+            f'cmd /c pwsh -Command pwsh -e {write}',
+            f'cmd /c "pwsh -Command pwsh -e {write}"',
+            f'pwsh -e {other} -e {write}',
+            f'pwsh -e {other} ; pwsh -e {write}',
+            f'pwsh -e {other} ; cmd /c pwsh -e {write}',
+            f'pwsh -e {_encoded(f"pwsh -e {write}")}',
+            f'pwsh -Command pwsh -e {other}',
+            f'pwsh -e {other} ; pwsh -e {other}',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:7]
+
+    async def test_the_text_a_powershell_encoded_command_decodes_to_counts_for_the_dot_options(self) -> None:
+        commands = [f'pwsh -e {_encoded("echo dotglob")}', f'pwsh -e {_encoded("echo hi")}']
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:1]
+
     async def test_a_powershell_encoded_command_that_cannot_be_decoded_is_protected(self) -> None:
         odd = base64.b64encode(b'abc').decode()
         surrogate = base64.b64encode('\ud800'.encode('utf-16-le', 'surrogatepass')).decode()
