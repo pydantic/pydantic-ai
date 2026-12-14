@@ -113,6 +113,7 @@ from tests.pax.decision_models import (
     BrokenDecisionModel,
     StubDecisionModel,
     decision_host,
+    http_judge,
     load_prepared,
 )
 from tests.pax.menu_script import Script, pick, typed
@@ -2150,6 +2151,14 @@ async def test_a_decision_model_puts_relevance_compaction_ahead_of_the_strategy(
     assert relevance.model is judge and relevance.keep_tokens == 9000
     assert (relevance.summarizer is not None) == (strategy == 'summarization')
     assert (relevance.target_fraction, relevance.target_tokens) == (0.425, None), 'half the threshold'
+
+
+async def test_the_decision_models_client_closes_at_session_end() -> None:
+    judge = http_judge()
+    loaded = await load_prepared(CompactionPlugin, decision_host('compaction', decision_model=NAME, judge=judge))
+    assert not judge.client.is_closed
+    await loaded.dispatch(SessionEnd(reason='exit'))
+    assert judge.client.is_closed
 
 
 async def test_relevance_compaction_triggers_at_the_token_count_too() -> None:

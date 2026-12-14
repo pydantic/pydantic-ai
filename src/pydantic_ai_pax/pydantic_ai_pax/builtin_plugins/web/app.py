@@ -745,7 +745,7 @@ def _git(app: FastAPI, service: WebService) -> None:
         return _run(lambda: service.session(conversation_id)).session.workspace
 
     def model(conversation_id: str) -> git_actions.ModelSource:
-        return _run(lambda: service.session(conversation_id)).session.conversation.resolved_model
+        return _run(lambda: service.session(conversation_id)).session.conversation
 
     @app.get('/api/sessions/{conversation_id}/git')
     async def status(conversation_id: str) -> GitStatus | None:

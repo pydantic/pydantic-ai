@@ -25,9 +25,16 @@ from pydantic_ai_pax.config.api_keys import save_key
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.model_options import model_options
 from pydantic_ai_pax.models.resolver import ModelResolver
-from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost
+from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd
 from pydantic_ai_pax.ui.menus.model_menu import model_settings_command
-from tests.pax.decision_models import NAME, BrokenDecisionModel, StubDecisionModel, decision_host, load_prepared
+from tests.pax.decision_models import (
+    NAME,
+    BrokenDecisionModel,
+    StubDecisionModel,
+    decision_host,
+    http_judge,
+    load_prepared,
+)
 from tests.pax.menu_script import Script, make_context, pick, typed
 
 
@@ -112,6 +119,14 @@ async def test_a_model_without_an_endpoint_fails_the_plugin_and_says_where_to_se
     monkeypatch.delenv('SYSTEM_ONE_BASE_URL', raising=False)
     with pytest.raises(UserError, match=r'Or set base_url in /model settings system-one:nimble\.$'):
         await load_prepared(SystemOnePlugin, decision_host('system_one', decision_model=NAME, judge=NAME))
+
+
+async def test_the_decision_models_client_closes_at_session_end() -> None:
+    judge = http_judge()
+    loaded = await load_prepared(SystemOnePlugin, decision_host('system_one', decision_model=NAME, judge=judge))
+    assert not judge.client.is_closed
+    await loaded.dispatch(SessionEnd(reason='exit'))
+    assert judge.client.is_closed
 
 
 @pytest.mark.parametrize('setting', [False, True])
