@@ -92,16 +92,16 @@ export interface ApprovalInfo {
   reason: string
   /** The change a file write would make. */
   diff: Diff | null
-  /** Only a person may approve it, so a model can't. */
-  person_only: boolean
 }
 
 export interface Questions {
   id: string
   questions: QuestionInfo[]
   asker: string | null
-  /** Set when the question asks to approve a held tool call: answer it with one of its labels, or a reason to deny. */
+  /** Details of a call `/permissions` holds, for its card: answer it with one of its labels, or a reason to deny. */
   approval: ApprovalInfo | null
+  /** Set on every approval the server asks for (a held tool call or a plan), which only the user answers. */
+  needs_user_approval: boolean
 }
 
 export interface SessionInfo {

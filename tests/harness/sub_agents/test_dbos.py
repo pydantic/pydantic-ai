@@ -19,13 +19,7 @@ from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, TaskControl
 from tests.conftest import try_import
 from tests.harness._deferred_tools import QUESTION, call_then_echo
-from tests.harness.sub_agents._background import (
-    WORKER_CALLS,
-    EventKinds,
-    background_parent,
-    background_worker,
-    reset_worker,
-)
+from tests.harness.sub_agents._background import EventKinds, background_parent
 from tests.harness.sub_agents._delegation import delegate_each, worker
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
 
@@ -116,12 +110,13 @@ async def test_durable_delegate_runs_as_a_child_workflow(dbos: DBOS) -> None:
     steps = await dbos.list_workflow_steps_async(workflow_id)
     child_name = 'dbos_delegator__function_toolset__sub_agents.call_tool__child_workflow'
     assert [step['function_name'] for step in steps] == [
+        'DBOS.patch-pydantic_ai:child_workflow_usage',
         'dbos_delegator__model.request',
         child_name,
         'DBOS.getResult',
         'dbos_delegator__model.request',
     ]
-    child_id = steps[1]['child_workflow_id']
+    child_id = steps[2]['child_workflow_id']
     assert child_id is not None
     child_steps = await dbos.list_workflow_steps_async(child_id)
     assert [step['function_name'] for step in child_steps] == ['dbos_worker__model.request']
@@ -160,15 +155,21 @@ async def test_child_workflow_rejects_options_that_need_the_parent_run(
         await workflow()
 
 
-async def test_background_task_survives_recovery(dbos: DBOS) -> None:
+async def test_background_task_runs_in_the_foreground_and_survives_recovery(dbos: DBOS) -> None:
+    """DBOS has no `ctx.in_flight` until #14500, so nothing would wait for a background task."""
     events = EventKinds()
-    worker = Agent(FunctionModel(background_worker), name='worker')
+    calls: list[str] = []
+
+    def work(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('worker')
+        return ModelResponse(parts=[TextPart('from the worker')])
+
     agent = Agent(
         background_parent(),
         name='subagents_background',
         deps_type=type(None),
         capabilities=[
-            SubAgents[None](agents=[SubAgent(worker)], task_control=TaskControl()),
+            SubAgents[None](agents=[SubAgent(Agent(FunctionModel(work), name='worker'))], task_control=TaskControl()),
             events,
             DBOSDurability[None](),
         ],
@@ -177,29 +178,22 @@ async def test_background_task_survives_recovery(dbos: DBOS) -> None:
     @DBOS.workflow(name='subagents_background')
     async def workflow() -> list[str]:
         events.kinds.clear()
-        return [(await agent.run('Delegate it')).output, *events.kinds]
+        result = await agent.run('Delegate it')
+        return [str(part.content) for part in result.new_messages()[2].parts if isinstance(part, ToolReturnPart)]
 
-    reset_worker()
     workflow_id = str(uuid.uuid4())
-    with SetWorkflowID(workflow_id):
-        output, *kinds = await workflow()
-    assert 'from the worker' in output
+    with SetWorkflowID(workflow_id), pytest.warns(UserWarning, match='runs a background delegation in the foreground'):
+        [returned] = await workflow()
+    assert returned.endswith('(ok):\nfrom the worker')
+    assert events.kinds == ['sub_agents.task_assigned', 'sub_agents.task_started', 'sub_agents.task_completed']
     steps = await dbos.list_workflow_steps_async(workflow_id)
-    assert 'subagents_background__capability__sub_agents.delegate' in {step['function_name'] for step in steps}
 
     # Re-execute the workflow function from its last step, the way recovery does.
-    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
-    recovered, *recovered_kinds = await handle.get_result(polling_interval_sec=0.01)
-    assert 'from the worker' in recovered
-    # DBOS doesn't journal how the task interleaves with the delegating tool call, which announces the backgrounding.
-    for order in (kinds, recovered_kinds):
-        assert [kind for kind in order if kind != 'sub_agents.task_backgrounded'] == [
-            'sub_agents.task_assigned',
-            'sub_agents.task_started',
-            'sub_agents.task_completed',
-        ]
-        assert order.count('sub_agents.task_backgrounded') == 1
-    assert WORKER_CALLS == ['worker'], 'recovery ran the background task again'
+    with pytest.warns(UserWarning, match='runs a background delegation in the foreground'):
+        handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+        [recovered] = await handle.get_result(polling_interval_sec=0.01)
+    assert recovered.endswith('(ok):\nfrom the worker')
+    assert calls == ['worker'], 'recovery ran the task again'
 
 
 async def test_parent_deny_unanswered_reaches_a_durable_child_in_the_workflow(dbos: DBOS) -> None:

@@ -6,6 +6,7 @@ import importlib.util
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass, field
+from functools import cached_property
 from typing import Any
 
 import anyio.to_thread
@@ -46,6 +47,10 @@ OnDetection = Callable[[RunContext[AgentDepsT], ToolCallPart, DefenseResult], No
 Called for each flagged verdict. A `ToolReturn` can produce separate verdicts for its
 return value and additional content. May be sync or async. Raising fails the run.
 """
+
+
+def _has_onnx_runtime() -> bool:
+    return importlib.util.find_spec('onnxruntime') is not None
 
 
 def _flagged(verdict: DefenseResult) -> bool:
@@ -142,6 +147,11 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     Provider-native tools (for example hosted web search) run server-side and never transit
     the client, so they are not classified here.
+
+    When the defense blocks (`block_high_risk=True` on the capability or on a supplied `defense`), `classify`
+    loads the classifier first and raises `UserError` if it can't: always with `semantic_detection=True`, and for
+    a supplied `defense` when the classifier's dependencies are installed.
+    A classifier failure on a result the defense doesn't already block fails the run too.
 
     Inside a durable workflow or flow, semantic warmup and, with `semantic_detection` or a supplied
     `defense`, classification are durable operations addressed by the capability's `id`. It has no
@@ -251,7 +261,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
                 )
             self._defense = self.defense
         else:
-            if self.semantic_detection and importlib.util.find_spec('onnxruntime') is None:
+            if self.semantic_detection and not _has_onnx_runtime():
                 # The ML extra skips ONNX Runtime on 3.15, which it has no wheels for yet (tracked in #9455).
                 # A conditional expression rather than an `if`, so branch coverage doesn't need one interpreter
                 # to take both arms of this version check.
@@ -270,6 +280,17 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
                 block_high_risk=bool(self.block_high_risk),
                 enable_tier2=self.semantic_detection,
             )
+
+    @cached_property
+    def _classifier_runtime_installed(self) -> bool:
+        """Whether the optional dependencies the semantic classifier loads with are installed.
+
+        Probed on first use rather than at construction, which can happen away from the worker that classifies,
+        and only once, since searching the import path is file I/O.
+        """
+        return _has_onnx_runtime() and all(
+            importlib.util.find_spec(name) is not None for name in ('tokenizers', 'numpy')
+        )
 
     def get_ordering(self) -> CapabilityOrdering:
         """Classify closest to tool execution, before other capabilities reshape the result."""
@@ -317,10 +338,43 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], payloads: list[object], tool_name: str
     ) -> list[DefenseResult]:
         """Classify as a durable operation, since the semantic classifier can't load in workflow code."""
+        # Here rather than in `before_run`, so the worker that classifies is the one that loads, and existing
+        # durable histories gain no operation. A no-op once loaded or without Tier 2.
+        if self._defense.get_config().block_high_risk and (
+            self.semantic_detection or self._classifier_runtime_installed
+        ):
+            try:
+                await anyio.to_thread.run_sync(self._defense.warmup_tier2)
+            except Exception as error:
+                # Durable engines don't retry a `UserError`: a bad model path or runtime fails the same way every time.
+                raise UserError(f'PromptInjectionDefender could not load the semantic classifier: {error}') from error
         return await self._defend(payloads, tool_name)
 
     async def _defend(self, payloads: list[object], tool_name: str) -> list[DefenseResult]:
-        return [await self._defense.defend_tool_result_async(payload, tool_name) for payload in payloads]
+        verdicts = [await self._defense.defend_tool_result_async(payload, tool_name) for payload in payloads]
+        # Report-only mode has nothing to withhold. Without the classifier's dependencies, pattern detection decides.
+        # A blocked part withholds the whole result, so it is reported rather than raised over.
+        if not self._defense.get_config().block_high_risk or any(not verdict.allowed for verdict in verdicts):
+            return verdicts
+        # `tier2_skip_reason` parts that mean there was no text to classify; any other part is a failure.
+        nothing_to_classify = {
+            'No strings found in tier2_fields',
+            'No strings extracted from tool result',
+            'Text below minTextLength',
+            'No classifiable sentences',
+        }
+        for verdict in verdicts:
+            reason = verdict.tier2_skip_reason
+            if reason is None:
+                continue
+            parts = reason.removeprefix('All strings skipped by classifier: ').split('; ')
+            # Probed last, so a clean verdict never searches the import path from workflow code.
+            if not nothing_to_classify.issuperset(parts) and self._classifier_runtime_installed:
+                if reason.startswith('multihead configured'):
+                    # A config error, so durable engines shouldn't retry it.
+                    raise UserError(f'PromptInjectionDefender cannot use this `multihead` config: {reason}')
+                raise RuntimeError(f'Semantic prompt injection detection failed: {reason}')
+        return verdicts
 
     async def _notify(self, ctx: RunContext[AgentDepsT], call: ToolCallPart, verdict: DefenseResult) -> None:
         _trace(ctx, call, verdict)

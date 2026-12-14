@@ -4630,8 +4630,8 @@ def test_model_connection_error(allow_model_requests: None) -> None:
 async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> None:
     """A connection that breaks off mid-stream surfaces as `ModelAPIError`, not the raw `httpx2` error.
 
-    The SDK wraps transport failures in `APIConnectionError` only until the response starts, and a cassette can't
-    replay a broken-off connection, so a mock transport raises it.
+    `anthropic` >= 2.17.0 wraps a mid-stream transport failure in `APIConnectionError`, earlier versions let it through.
+    A cassette can't replay a broken-off connection, so a mock transport raises it.
     """
     events: list[dict[str, Any]] = [
         {
@@ -4668,8 +4668,10 @@ async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> 
 
     assert type(exc_info.value) is ModelConnectionError
     assert exc_info.value.phase == 'read'
-    assert exc_info.value.message == 'connection reset'
-    assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
+    assert 'connection reset' in exc_info.value.message
+    cause = exc_info.value.__cause__
+    transport_error = cause.__cause__ if isinstance(cause, APIConnectionError) else cause
+    assert isinstance(transport_error, httpx2.ReadError)
 
 
 async def test_count_tokens_connection_error(allow_model_requests: None) -> None:
@@ -14770,7 +14772,7 @@ async def test_anthropic_callable_tool_search_is_stripped_for_capability_only_co
     requests = get_mock_chat_completion_kwargs(mock_client)
     for request in requests:
         assert [tool.get('name') or tool.get('type') for tool in request['tools']] == snapshot(
-            ['load_capability', 'lookup_refund_policy']
+            ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
         )
     # The gated tool is declared from the first turn with its schema withheld, so `tools` is
     # byte-identical across the reveal and the cached prefix survives it.
@@ -15387,6 +15389,11 @@ async def test_anthropic_deferred_capability_tool_callable_without_tool_search(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
+            ),
             ('lookup_refund_policy', True, ''),
         ]
     )
@@ -15468,6 +15475,11 @@ async def test_anthropic_deferred_capability_without_tool_search_across_models(
                 'load_capability',
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
+            ),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
             ),
             ('lookup_refund_policy', True, ''),
         ]
@@ -17112,18 +17124,32 @@ async def test_anthropic_compaction_round_trip(
     # The compaction block and the turns kept around it, as rendered onto the wire — the actual
     # subject of this test, which `result.output` alone doesn't pin.
     assert message_shape(request_capture.body()) == snapshot(
-        [('assistant', ['compaction', 'text']), ('user', ['text', 'text'])]
+        [('assistant', ['compaction', 'text']), ('user', ['text', 'text', 'text'])]
     )
     assert result.output
 
 
 @pytest.mark.parametrize(
-    ('provider_details', 'expected_encrypted_content'),
-    [({'encrypted_content': 'opaque-blob'}, 'opaque-blob'), (None, None)],
+    ('part', 'expected_encrypted_content'),
+    [
+        pytest.param(
+            CompactionPart(content='Summary.', encrypted_content='opaque-blob', provider_name='anthropic'),
+            'opaque-blob',
+            id='field',
+        ),
+        pytest.param(
+            CompactionPart(
+                content='Summary.', provider_name='anthropic', provider_details={'encrypted_content': 'legacy-blob'}
+            ),
+            'legacy-blob',
+            id='legacy-provider-details',
+        ),
+        pytest.param(CompactionPart(content='Summary.', provider_name='anthropic'), None, id='none'),
+    ],
 )
 async def test_anthropic_compaction_maps_encrypted_content(
     allow_model_requests: None,
-    provider_details: dict[str, Any] | None,
+    part: CompactionPart,
     expected_encrypted_content: str | None,
 ):
     """The API does not emit encrypted compaction content yet, so pin the rendered SDK parameter."""
@@ -17131,10 +17157,7 @@ async def test_anthropic_compaction_maps_encrypted_content(
     mock_client = MockAnthropic.create_mock(response)
     model = AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client))
     messages: list[ModelMessage] = [
-        ModelResponse(
-            parts=[CompactionPart(content='Summary.', provider_name='anthropic', provider_details=provider_details)],
-            provider_name='anthropic',
-        ),
+        ModelResponse(parts=[part], provider_name='anthropic'),
         ModelRequest.user_text_prompt('Continue'),
     ]
 
@@ -17372,6 +17395,9 @@ async def test_anthropic_compaction_in_response(allow_model_requests: None, encr
     assert len(compaction_parts) == 1
     assert compaction_parts[0].content == 'Summary of prior conversation.'
     assert compaction_parts[0].provider_name == 'anthropic'
+    assert compaction_parts[0].encrypted_content == encrypted_content
+    assert compaction_parts[0].kind == 'summary'
+    # The deprecated copy under the old key, for code that still reads it there.
     expected_provider_details = {'encrypted_content': encrypted_content} if encrypted_content is not None else None
     assert compaction_parts[0].provider_details == expected_provider_details
 
@@ -17450,11 +17476,13 @@ async def test_anthropic_compaction_streaming(allow_model_requests: None):
         [
             CompactionPart(
                 content='Updated summary of conversation.',
+                encrypted_content='opaque-blob',
                 provider_name='anthropic',
                 provider_details={'encrypted_content': 'opaque-blob'},
             ),
             CompactionPart(
                 content='Second summary.',
+                encrypted_content='start-only-opaque-blob',
                 provider_name='anthropic',
                 provider_details={'encrypted_content': 'start-only-opaque-blob'},
             ),

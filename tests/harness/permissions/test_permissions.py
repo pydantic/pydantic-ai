@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import glob
+import ntpath
 import re
+from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +15,7 @@ from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic_monty import MountDir
 
 from pydantic_ai import Agent, DeferredToolRequests, Tool
 from pydantic_ai.capabilities import (
@@ -34,7 +37,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.tools import DeferredToolResults, RunContext, ToolApproved, ToolDefinition
+from pydantic_ai.tools import DeferredToolResults, RunContext, RunDurability, ToolApproved, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -42,6 +45,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     WorkspaceBackend,
     WorkspaceCommand,
+    WorkspaceError,
     WorkspaceRef,
 )
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
@@ -55,15 +59,20 @@ from pydantic_ai_harness.permissions import (
     PermissionRule,
     Permissions,
     PermissionVerdict,
+    ProtectedMatch,
     RememberedApproval,
     approval_ask,
     approval_metadata,
     approved_by,
     ask_permissions,
+    parse_permission_rule,
+    parse_permission_rules,
     permission_requests,
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
+
+from .._recording_durability import RecordingDurability
 
 UNRECORDED = (
     "Only a person may approve this call, and its approval doesn't record that a person gave it, so it did not run."
@@ -86,11 +95,11 @@ def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-class _DBOSDurability(AbstractCapability[None]):
-    in_durable_context = True
+class _DBOSDurability(RecordingDurability):
+    """A durability capability whose durable container is always executing, as inside a DBOS workflow."""
 
-
-_DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
+    def __init__(self) -> None:
+        super().__init__(name='durable')
 
 
 def _return_metadata(messages: list[ModelMessage]) -> list[object]:
@@ -118,12 +127,13 @@ def _agent(
     mode: PermissionMode | Callable[[RunContext[None]], PermissionMode] = 'full',
     person: _Person | None = None,
     *,
+    rules: Sequence[PermissionRule[None]] = (),
     permissions: Permissions[None] | None = None,
     extra: Sequence[AbstractCapability[None]] = (),
 ) -> Agent[None, str | DeferredToolRequests]:
     """An agent with a workspace, files and a shell, under `permissions` or else `mode`, then `extra`, then `person`."""
     if permissions is None:
-        permissions = Permissions[None](mode)
+        permissions = Permissions[None](mode, rules=rules)
     handler = [] if person is None else [HandleDeferredToolCalls[None](approval_ask(person))]
     return Agent[None, 'str | DeferredToolRequests'](
         model,
@@ -637,6 +647,8 @@ class TestPermissionRules:
             ('rm -{rf,} build', [PermissionRule('deny', command='rm -rf')], 'ask'),
             ('/bin/r[m] -rf build', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('/bin/r[m] -f build', [PermissionRule('deny', command='rm -rf')], 'ask'),
+            ('git [c[][o[][n[][f[][i[][g[]* x', [PermissionRule('deny', command='git config')], 'deny'),
+            ('git [c[][o[][n[][f[][i[][g[]?* x', [PermissionRule('deny', command='git config')], 'allow'),
             ('ls *.py', [PermissionRule('deny', command='rm -rf')], 'allow'),
             ('echo $(date)', [PermissionRule('allow', tools=['run_command'])], 'allow'),
             (
@@ -649,8 +661,15 @@ class TestPermissionRules:
             ("'rm' -rf /\ntrue", [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('r\\m -rf /\ntrue', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('git commit -m "push the fix"', [PermissionRule('ask', command='git push')], 'allow'),
+            ('git log --grep=push', [PermissionRule('ask', command='git push')], 'allow'),
+            ('git log --grep=push "$X"', [PermissionRule('deny', command='git push')], 'ask'),
             ('git commit -m "stop using rm -rf in CI"', [PermissionRule('deny', command='rm -rf')], 'ask'),
             ('grep -rn "rm -rf" .', [PermissionRule('deny', command='rm -rf')], 'ask'),
+            (
+                'kubectl delete --namespace=production pod x\n',
+                [PermissionRule('deny', command='kubectl delete --namespace=production')],
+                'deny',
+            ),
         ],
     )
     async def test_unsplittable_commands_ask_when_command_rules_apply(
@@ -1119,6 +1138,41 @@ class TestProtectedPaths:
         assert isinstance(result.output, DeferredToolRequests)
         assert [request.person_only for request in permission_requests(result.output)] == [True]
 
+    async def test_the_request_says_which_protected_paths_matched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('PAX_TEST_SECRET', 'secret')
+        # As on a Windows host, which expands `%X%` for a POSIX workspace too.
+        monkeypatch.setattr('os.path.expandvars', ntpath.expandvars)
+        (tmp_path / '.pax').mkdir()
+        (tmp_path / 'link').symlink_to('.pax')
+        person = await _protected_run(
+            tmp_path,
+            ('write_file', {'path': 'link/settings.json', 'content': 'x'}),
+            ('run_command', {'command': 'cp hook .git/hooks/pre-commit .pax/x'}),
+            ('run_command', {'command': 'settings set model x'}),
+            ('run_command', {'command': 'touch .*'}),
+            ('run_command', {'command': 'touch .pax/$PAX_TEST_SECRET'}),
+            ('run_command', {'command': 'touch .pax/%PAX_TEST_SECRET%'}),
+            ('run_command', {'command': 'cp hook .git/'}),
+            protected_paths=('.pax/', '.git/hooks', '*/hooks'),
+            protected_commands=['settings set'],
+        )
+        pax, hooks = tmp_path / '.pax', tmp_path / '.git/hooks'
+        assert [asked.protected_matches for asked in person.asked] == [
+            (ProtectedMatch('.pax/', str(pax / 'settings.json')),),
+            (
+                ProtectedMatch('.git/hooks', str(hooks / 'pre-commit')),
+                ProtectedMatch('*/hooks', str(hooks / 'pre-commit')),
+                ProtectedMatch('.pax/', str(pax / 'x')),
+            ),
+            (),
+            (),
+            (),
+            (),
+            (ProtectedMatch('.git/hooks', str(tmp_path / '.git')),),
+        ]
+
     def test_from_spec_takes_the_protected_fields(self) -> None:
         permissions = Permissions[None].from_spec('auto', protected_paths=['.pax/*'], protected_commands=['pax config'])
         assert (permissions.protected_paths, permissions.protected_commands) == (['.pax/*'], ['pax config'])
@@ -1412,17 +1466,23 @@ async def _held(
 ) -> list[str]:
     """Make `calls` in `auto` under `protected_paths=paths`, and say which a person was asked about."""
     person = _Denier()
+    # A real engine refuses a workspace attached at run time ("no capability supplied workspaces when the agent
+    # was constructed"), so with a run workspace a durable run is spoofed instead of attaching an engine.
+    spoof_durable = durable and workspace is not None
     agent = Agent[None, str](
         _calls(*calls),
         deps_type=type(None),
         tools=[_SHELL_TOOL, _WRITE_TOOL],
         capabilities=[
-            *([_DBOSDurability()] if durable else []),
+            *([_DBOSDurability()] if durable and not spoof_durable else []),
             Permissions('auto', protected_paths=paths, protected_commands=commands),
             HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
         ],
     )
-    await agent.run('go', workspace=None if workspace is None else Workspace(workspace))
+    with pytest.MonkeyPatch.context() as patch:
+        if spoof_durable:
+            patch.setattr(RunDurability, 'active', property(lambda self: True))
+        await agent.run('go', workspace=None if workspace is None else Workspace(workspace))
     assert all(asked.person_only for asked in person.asked)
     return [asked.subject for asked in person.asked]
 
@@ -1444,6 +1504,16 @@ class TestDurableRunsDoNotExpandFromTheProcess:
             monkeypatch.setenv('HOME', home)
             monkeypatch.setenv('CONFIG_HOME', f'{home}/.config')
             decisions.append(await _held(_command(command), paths=self.CONFIG, durable=True))
+        assert decisions == [[command], [command]]
+
+    @pytest.mark.parametrize('command', ['cp x /home/me', 'cp /home/me/staging/.gitconfig /home/me'])
+    async def test_naming_the_home_folder_asks_whatever_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch, command: str
+    ) -> None:
+        decisions: list[list[str]] = []
+        for home in ('/home/me', '/home/elsewhere'):
+            monkeypatch.setenv('HOME', home)
+            decisions.append(await _held(_command(command), paths=['/home/me/.gitconfig'], durable=True))
         assert decisions == [[command], [command]]
 
     async def test_with_only_protected_commands_a_word_to_expand_runs(self) -> None:
@@ -1513,6 +1583,11 @@ class TestProtectedPathMatching:
         paths = ['/home/me/.pax/*', '/home/me/pax/*']
         assert await _held(*map(_command, commands), paths=paths) == commands[:2]
 
+    async def test_a_quoted_variable_names_its_literal_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv('HOME', '/home/me')
+        command = "printf x > '$HOME/settings.json'"
+        assert await _held(_command(command), paths=['$HOME/*']) == [command]
+
     async def test_a_command_that_only_reads_names_no_path(self) -> None:
         commands = ['cat .pax/x | grep a', 'cat .pax/x > out', 'cat $X .pax/x', './cat .pax/x', '/usr/bin/cat .pax/x']
         assert await _held(*map(_command, commands)) == commands[1:]
@@ -1549,8 +1624,10 @@ class TestProtectedCommandWords:
     async def test_posix_spellings(self, command: str) -> None:
         assert await _held(_command(command), paths=['/home/u/my dir/.pax/*']) == [command]
 
-    async def test_unbalanced_quotes_count_every_reading(self) -> None:
-        command = 'echo "x > /home/u/my dir/.pax/settings.json'
+    @pytest.mark.parametrize(
+        'command', ['echo "x > /home/u/my dir/.pax/settings.json', "printf x > .pa\\x/settings.json # '"]
+    )
+    async def test_unbalanced_quotes_count_every_reading(self, command: str) -> None:
         assert await _held(_command(command)) == [command]
 
     @pytest.mark.parametrize(
@@ -1639,6 +1716,7 @@ class TestProtectedCommandWords:
             'GLOBIGNORE=x cp dist/* out/',
             'shopt -s dot\\glob',
             'rm build/*(D)',
+            "zsh -c 'tee */settings.json(D) < x'",
             'ls *(D)',
             'rm -r *(/D)',
             'cp @(.pax)/settings.json x',
@@ -1659,6 +1737,7 @@ class TestProtectedCommandWords:
             'globignore',
             'escaped-dotglob',
             'zsh-qualifier',
+            'zsh-qualifier-on-a-later-name',
             'zsh-qualifier-alone',
             'zsh-qualifier-holding-a-slash',
             'extglob',
@@ -1695,6 +1774,10 @@ class TestProtectedCommandWords:
             'echo $((2*(3+4)))',
             'touch notes(1).txt',
             'git commit -m "(wip)"',
+            'git commit -m "Fix (Docs)"',
+            "git commit -m 'Bump deps (DX)'",
+            "sqlite3 app.db 'SELECT max(ID) FROM t'",
+            'python -c "df.groupby(Date)"',
             "touch '*(draft'",
         ]
         assert await _held(*map(_command, commands)) == []
@@ -1724,6 +1807,17 @@ class TestProtectedCommandWords:
         held = await _held(*map(_command, commands), workspace=_WindowsRepo(), paths=[*PROTECTED, '.git/config'])
         assert held == commands[:2]
 
+    async def test_a_windows_device_path_or_data_stream_names_the_file(self) -> None:
+        """A device path such as `//./C:/` names the same file as `C:/`, and `config::$DATA` is `config` on NTFS."""
+        commands = [
+            r'Set-Content \\.\C:\Users\me\pax\config.db x',
+            r'Set-Content \\?\C:\Users\me\pax\config.db x',
+            r'Set-Content .git\config::$DATA x',
+            r'Set-Content .git\notes:x y',
+        ]
+        held = await _held(*map(_command, commands), workspace=_WindowsRepo(), paths=['C:/Users/me/pax', '.git/config'])
+        assert held == commands[:3]
+
     async def test_a_word_with_many_wildcards_counts_as_protected_quickly(self) -> None:
         commands = ['cat a' + '*' * 65 + 'a > out', 'cat a' + '*' * 64 + 'a > out']
         assert await _held(*map(_command, commands)) == commands[:1]
@@ -1750,10 +1844,76 @@ class TestProtectedCommandWords:
         held = await _held(*map(_command, commands), workspace=LocalWorkspaceBackend(tmp_path), paths=paths)
         assert held == commands[:2]
 
+    async def test_pwd_without_a_working_directory_counts_as_protected(self, tmp_path: Path) -> None:
+        class NoWorkingDir(LocalWorkspaceBackend):
+            async def working_dir(self) -> str:
+                raise WorkspaceError('no working directory')
+
+        command = 'echo x > "$PWD/a"'
+        assert await _held(_command(command), workspace=NoWorkingDir(tmp_path)) == [command]
+
     async def test_a_quoted_bracket_is_matched_as_written(self) -> None:
         """Quoted, `[work]` is literal to the shell, so it names the protected folder as written, not as a pattern."""
         commands = ["cp x '/repo/[work]/config.db'", "cp x '/repo/[other]/config.db'"]
         assert await _held(*map(_command, commands), paths=[glob.escape('/repo/[work]/config.db')]) == commands[:1]
+
+    async def test_quoted_braces_are_matched_as_written(self) -> None:
+        """Quoted, `{old,new}` is literal to the shell, so it names the protected file as written, not expanded."""
+        commands = ["rm '/tmp/settings{old,new}.db'", "rm '/tmp/settings{a,b}.db'"]
+        assert await _held(*map(_command, commands), paths=['/tmp/settings{old,new}.db']) == commands[:1]
+
+    async def test_a_path_with_a_leading_double_slash_names_the_same_file(self) -> None:
+        commands = ['echo x > //home/alice/config.db', 'echo x > //home/alice/other.db']
+        assert await _held(*map(_command, commands), paths=['/home/alice/config.db']) == commands[:1]
+
+    async def test_an_unclosed_qualifier_past_the_length_limit_counts_as_protected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.permissions._protected._LENGTH_LIMIT', 32)
+        commands = ['echo x > out (' + 'D' * 40, 'echo x > out (' + 'D' * 4]
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_file_compile_mode_names_what_it_writes(self) -> None:
+        """`file -C` writes a compiled `.mgc` next to the magic file it names, so `file` alone isn't only a read."""
+        commands = ['file -C -m .pax/policy', 'file README.md']
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_quoted_literal_in_a_one_liner_is_a_path_whole(self) -> None:
+        """Parentheses and commas inside a one-liner's string are part of the path, not code around it."""
+        commands = [
+            "python -c \"open('/srv/team (prod)/pax/config.db', 'w')\"",
+            "python -c \"open('/srv/team (dev)/pax/config.db', 'w')\"",
+        ]
+        assert await _held(*map(_command, commands), paths=['/srv/team (prod)/pax']) == commands[:1]
+
+    async def test_the_home_folder_holding_a_protected_file_is_not_protected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Naming the home folder doesn't ask, but a copy or move that would land on its protected file does."""
+        monkeypatch.setenv('HOME', str(tmp_path))
+        commands = [
+            'cp x ~/.gitconfig',
+            'cp staging/.gitconfig ~',
+            f'mv .gitconfig {tmp_path}/',
+            'cp x ~',
+            f'cp x {tmp_path}/',
+        ]
+        assert await _held(*map(_command, commands), paths=[glob.escape(f'{tmp_path}/.gitconfig')]) == commands[:3]
+
+    async def test_the_working_directory_holding_a_protected_file_is_not_protected(self, tmp_path: Path) -> None:
+        """As for a project-local `pax --database`: naming `.` doesn't ask, but a copy onto its protected file does."""
+        project = glob.escape(str(tmp_path.resolve()))
+        commands = ['cp staging/pax.db .', 'git add .', 'cp a.txt ./', 'pytest .']
+        held = await _held(
+            *map(_command, commands),
+            workspace=LocalWorkspaceBackend(tmp_path),
+            paths=[f'{project}/pax.db*', f'{project}/plugins'],
+        )
+        assert held == commands[:1]
+
+    async def test_a_relative_posix_path_with_a_colon_matches_in_any_folder(self) -> None:
+        commands = ['echo x > /repo/v:1/settings.json', 'echo x > /repo/v:2/settings.json']
+        assert await _held(*map(_command, commands), paths=['v:1']) == commands[:1]
 
     async def test_a_command_whose_words_expand_too_far_counts_as_protected_quickly(self) -> None:
         braces = ''.join('{' + ','.join(f'{letter * 60}{i}' for i in range(8)) + '}' for letter in 'xy')
@@ -1765,6 +1925,20 @@ class TestProtectedCommandWords:
         """Each `[` that doesn't close is read to the word's end, so past the wildcard limit the word isn't read."""
         commands = ['echo x > a' + '[' * 65 + 'a', 'echo x > a' + '[' * 64 + 'a']
         assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_command_with_many_unclosed_bracket_words_counts_as_protected_quickly(self) -> None:
+        command = 'cp ' + ' '.join(['a' + '[' * 4000] * 15) + ' out'
+        assert await _held(_command(command)) == [command]
+
+    async def test_a_command_with_long_wildcard_words_counts_as_protected_quickly(self) -> None:
+        long = ' '.join(f'a{i}*' + 'b' * 3000 for i in range(3))
+        short = ' '.join(f'a{i}*' + 'b' * 3000 for i in range(2))
+        commands = [f'cp {long} out', f'cp {short} out']
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_protected_command_check_reads_a_bracket_heavy_word_quickly(self) -> None:
+        command = 'echo ' + 'a[' * 8000 + '*'
+        assert await _held(_command(command), paths=(), commands=['pax config']) == []
 
     async def test_a_command_with_many_wildcard_words_counts_as_protected_quickly(self) -> None:
         many = ' '.join(f'a{i}*b' for i in range(65))
@@ -1781,8 +1955,20 @@ class TestProtectedCommandWords:
         for root in ('C:\\', 'C:/'):
             assert await _held(_command(command), workspace=_WindowsRepo(), paths=[root]) == [command]
 
+    async def test_a_powershell_provider_prefix_names_the_same_file(self) -> None:
+        commands = [
+            'Set-Content -LiteralPath FileSystem::C:\\Repo\\.pax\\settings.json x',
+            'Set-Content -LiteralPath Microsoft.PowerShell.Core\\FileSystem::C:\\Repo\\.pax\\x y',
+            'Set-Content -LiteralPath FileSystem::C:\\Repo\\notes.txt x',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
     async def test_a_powershell_parameter_value_after_a_colon(self) -> None:
         commands = ['Set-Content -Path:.pax\\settings.json -Value:x', 'Set-Content -Path:notes.txt -Value:x']
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:1]
+
+    async def test_a_powershell_command_with_unbalanced_quotes(self) -> None:
+        commands = ['Set-Content -Path .pax/settings.json -Value "x', 'Set-Content -Path notes.txt -Value "x']
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:1]
 
     @pytest.mark.parametrize(
@@ -1897,6 +2083,301 @@ class _NoRealpath:
 
     async def realpath(self, path: str) -> str:
         raise OSError('cannot follow')
+
+
+class TestParsePermissionRule:
+    """Not VCR tests: rule parsing makes no provider request, and the agent runs here use `FunctionModel`."""
+
+    @pytest.mark.parametrize(
+        ('rule', 'verdict', 'expected'),
+        [
+            ('Bash(git push:*)', 'allow', PermissionRule('allow', command='git push')),
+            ('Shell(git push:*)', 'deny', PermissionRule('deny', command='git push')),
+            ('  Bash( git push :* )  ', 'allow', PermissionRule('allow', command='git push')),
+            ('Bash(git push)', 'ask', PermissionRule('ask', command='git push')),
+            ('Bash(rm -rf)', 'deny', PermissionRule('deny', command='rm -rf')),
+            ('Bash(echo (x):*)', 'allow', PermissionRule('allow', command='echo (x)')),
+            ('Bash', 'ask', PermissionRule('ask', tools={'code_arg_language': 'shell'})),
+            ('write_file', 'deny', PermissionRule('deny', tools=['write_file'])),
+            ('write_file(docs/**)', 'allow', PermissionRule('allow', tools=['write_file'], args={'path': 'docs/**'})),
+            ('write_file(a=b/c)', 'deny', PermissionRule('deny', tools=['write_file'], args={'a': 'b/c'})),
+            ('write_file(docs/a=b)', 'deny', PermissionRule('deny', tools=['write_file'], args={'path': 'docs/a=b'})),
+            (
+                'web_fetch(url=https://example.com/*)',
+                'ask',
+                PermissionRule('ask', tools=['web_fetch'], args={'url': 'https://example.com/*'}),
+            ),
+            ('mcp__github__create_issue', 'ask', PermissionRule('ask', tools=['mcp__github__create_issue'])),
+            ('read', 'deny', PermissionRule('deny', tools=['read'])),
+        ],
+    )
+    def test_compiles_to_a_rule(self, rule: str, verdict: PermissionVerdict, expected: PermissionRule[None]) -> None:
+        assert parse_permission_rule(rule, verdict) == expected
+
+    def test_keeps_the_reason(self) -> None:
+        assert parse_permission_rule('Bash(rm -rf)', 'deny', reason='No recursive deletes.') == PermissionRule(
+            'deny', command='rm -rf', reason='No recursive deletes.'
+        )
+
+    def test_an_exact_command_cannot_be_allowed(self) -> None:
+        with pytest.raises(UserError, match=r'write `Bash\(git status:\*\)` to allow them'):
+            parse_permission_rule('Bash(git status)', 'allow')
+
+    @pytest.mark.parametrize(
+        ('name', 'instead'),
+        [
+            ('Read', 'read_file'),
+            ('Edit', 'edit_file'),
+            ('MultiEdit', 'edit_file'),
+            ('Write', 'write_file'),
+            ('Glob', 'find_files'),
+            ('Grep', 'grep'),
+            ('WebFetch', 'web_fetch'),
+            ('WebSearch', 'web_search'),
+            ('PowerShell', 'Shell'),
+        ],
+    )
+    def test_claude_code_tool_names_name_the_tool_to_use(self, name: str, instead: str) -> None:
+        with pytest.raises(UserError, match=rf"Claude Code tool name '{name}': name `{instead}` instead"):
+            parse_permission_rule(f'{name}(.env)', 'deny')
+        with pytest.raises(UserError, match=rf"Claude Code tool name '{name}'"):
+            parse_permission_rule(name, 'deny')
+
+    @pytest.mark.parametrize(
+        'rule', ['', '   ', 'write_file()', 'Bash(  )', 'write file', 'write_file(docs', '(x)', 'write_file)']
+    )
+    def test_malformed_strings_raise(self, rule: str) -> None:
+        with pytest.raises(UserError, match=re.escape(f'Permission rule {rule!r} must be a tool name')):
+            parse_permission_rule(rule, 'deny')
+
+    @pytest.mark.parametrize('rule', ['shell(rm -rf:*)', 'run_command(git push:*)', 'bash(rm:*)'])
+    def test_a_command_pattern_on_another_name_raises(self, rule: str) -> None:
+        with pytest.raises(UserError, match=re.escape(f'Permission rule {rule!r} uses `:*`')):
+            parse_permission_rule(rule, 'deny')
+
+    @pytest.mark.parametrize('rule', ['bash(rm -rf)', 'SHELL(rm -rf)', 'run_command(rm -rf)', 'shell(rm)'])
+    def test_a_path_pattern_on_a_shell_tool_name_raises(self, rule: str) -> None:
+        with pytest.raises(UserError, match=re.escape(f'Permission rule {rule!r} matches a path')):
+            parse_permission_rule(rule, 'deny')
+
+    def test_a_named_argument_on_a_shell_tool_name_stays(self) -> None:
+        assert parse_permission_rule('run_command(command=rm *)', 'deny') == PermissionRule(
+            'deny', tools=['run_command'], args={'command': 'rm *'}
+        )
+
+    @pytest.mark.parametrize(
+        ('rule', 'args'),
+        [
+            ('web_fetch(url=http://localhost:*)', {'url': 'http://localhost:*'}),
+            ('deploy(target=prod:*)', {'target': 'prod:*'}),
+            ('web_fetch(url = https://example.com/*)', {'url': 'https://example.com/*'}),
+        ],
+    )
+    def test_a_named_argument_glob_matches_as_written(self, rule: str, args: dict[str, str]) -> None:
+        assert parse_permission_rule(rule, 'deny').args == args
+
+    def test_text_before_an_equals_sign_that_is_no_argument_name_is_part_of_the_path(self) -> None:
+        assert parse_permission_rule('write_file(9=x)', 'deny') == PermissionRule(
+            'deny', tools=['write_file'], args={'path': '9=x'}
+        )
+
+    @pytest.mark.parametrize('verdict', ['allow', 'deny'])
+    def test_a_trailing_space_star_is_the_same_as_colon_star(self, verdict: PermissionVerdict) -> None:
+        assert parse_permission_rule('Bash(git push *)', verdict) == parse_permission_rule('Bash(git push:*)', verdict)
+        assert parse_permission_rule('Bash(*)', verdict) == parse_permission_rule('Bash', verdict)
+
+    def test_a_star_inside_a_command_raises(self) -> None:
+        with pytest.raises(UserError, match='has a `\\*` that is not at its end'):
+            parse_permission_rule('Bash(git * main)', 'deny')
+
+    @pytest.mark.parametrize('rule', ['read_file(./.env)', 'read_file(././.env)', 'read_file(path=./.env)'])
+    def test_a_leading_dot_slash_is_dropped(self, rule: str) -> None:
+        assert parse_permission_rule(rule, 'deny') == PermissionRule('deny', tools=['read_file'], args={'path': '.env'})
+
+    @pytest.mark.parametrize('rule', ['list_dir(./)', 'list_dir(**/)', 'list_dir(path=./)'])
+    def test_a_path_of_only_dot_slash_is_everything(self, rule: str) -> None:
+        assert parse_permission_rule(rule, 'deny').args == {'path': '**'}
+
+    @pytest.mark.parametrize('rule', ['read_file(./)', 'read_file(path=./)', 'read_file(././)'])
+    def test_an_allow_of_only_dot_slash_raises(self, rule: str) -> None:
+        """`**` would allow `/etc/passwd` and `../secret` too, far more than the working directory the string names."""
+        with pytest.raises(UserError, match='which would allow every path, not only the working directory'):
+            parse_permission_rule(rule, 'allow')
+
+    @pytest.mark.parametrize(
+        ('rule', 'hint'),
+        [
+            ('write_file(secrets/)', 'write `secrets/\\*\\*` .* add `secrets`'),
+            ('read_file(./.git/)', 'write `.git/\\*\\*` .* add `.git`'),
+            ('read_file(**/.git/)', 'write `.git/\\*\\*` .* add `.git`'),
+        ],
+    )
+    def test_a_trailing_slash_raises(self, rule: str, hint: str) -> None:
+        """`secrets/**` misses a call on `secrets` itself, so a directory rule asks for both globs instead."""
+        with pytest.raises(UserError, match=f'ends its path with `/`: {hint}'):
+            parse_permission_rule(rule, 'deny')
+
+    async def test_a_directory_and_what_is_under_it_are_both_denied(self, tmp_path: Path) -> None:
+        (tmp_path / 'secrets').mkdir()
+        (tmp_path / 'secrets' / 'key').write_text('x')
+        rules = parse_permission_rules({'deny': ['list_directory(secrets)', 'list_directory(secrets/**)']})
+        calls = [('list_directory', {'path': 'secrets'}), ('list_directory', {'path': 'secrets/inner'})]
+        for call in calls:
+            result = await _agent(tmp_path, _calls(call), 'full', rules=rules).run('go')
+            assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
+
+    def test_other_arguments_keep_their_glob_as_written(self) -> None:
+        assert parse_permission_rule('web_fetch(url=./x)', 'deny').args == {'url': './x'}
+
+    @pytest.mark.parametrize('rule', ['read_file(secrets\\**)', 'read_file(path=.\\.env)'])
+    def test_a_backslash_in_a_path_raises(self, rule: str) -> None:
+        with pytest.raises(UserError, match='separate it with `/`'):
+            parse_permission_rule(rule, 'deny')
+
+    @pytest.mark.parametrize(
+        'rule',
+        ['read_file(/secrets/**)', 'read_file(~/.ssh/*)', 'read_file(path=/etc/*)', 'read_file(C:/work/secrets/**)'],
+    )
+    def test_an_absolute_or_home_path_raises(self, rule: str) -> None:
+        with pytest.raises(UserError, match='which matches the end of a longer path too'):
+            parse_permission_rule(rule, 'deny')
+        with pytest.raises(UserError, match='which matches only a call that passes a relative path'):
+            parse_permission_rule(rule, 'allow')
+
+    @pytest.mark.parametrize(
+        ('rule', 'match'),
+        [
+            ('Bash(git add . && git push)', 'one simple command'),
+            ('Shell(ls; rm -rf x)', 'one simple command'),
+            ('Bash(cat x | sh)', 'one simple command'),
+            ('Bash(git push > out)', 'one simple command'),
+            ('Bash(echo x>out)', 'one simple command'),
+            ('Bash(ls 2>/dev/null)', 'one simple command'),
+            ('Bash(run_in_background:*)', 'background flag'),
+        ],
+    )
+    def test_a_compound_or_background_command_raises(self, rule: str, match: str) -> None:
+        with pytest.raises(UserError, match=match):
+            parse_permission_rule(rule, 'deny')
+
+    def test_a_quoted_operator_is_one_command(self) -> None:
+        assert parse_permission_rule('Bash(grep "a|b")', 'deny').command == 'grep "a|b"'
+
+    @pytest.mark.parametrize('rule', ['deploy(env=)', 'web_fetch(url = )', 'read_file(path=)'])
+    def test_a_named_argument_without_a_glob_raises(self, rule: str) -> None:
+        with pytest.raises(UserError, match='but gives no glob for it'):
+            parse_permission_rule(rule, 'deny')
+
+    @pytest.mark.parametrize('rule', ['mcp__github__*', 'mcp__github__create_?', 'tool[s]', 'mcp__*(x)'])
+    def test_a_wildcard_in_a_tool_name_raises(self, rule: str) -> None:
+        with pytest.raises(UserError, match='has a wildcard in its tool name'):
+            parse_permission_rule(rule, 'deny')
+
+    @pytest.mark.parametrize('rule', ['mcp__github', 'mcp__github(x)'])
+    def test_a_claude_code_mcp_server_rule_raises(self, rule: str) -> None:
+        with pytest.raises(UserError, match='names an MCP server the way Claude Code does'):
+            parse_permission_rule(rule, 'deny')
+
+    def test_a_full_mcp_tool_name_stays_literal(self) -> None:
+        assert parse_permission_rule('mcp__github__create_issue', 'deny') == PermissionRule(
+            'deny', tools=['mcp__github__create_issue']
+        )
+
+    @pytest.mark.parametrize(
+        ('rule', 'glob'), [('read_file(**/.env)', '.env'), ('read_file(**/**/secrets/*)', 'secrets/*')]
+    )
+    def test_a_leading_double_star_is_dropped_for_ask_and_deny(self, rule: str, glob: str) -> None:
+        assert parse_permission_rule(rule, 'deny').args == {'path': glob}
+        assert parse_permission_rule(rule, 'ask').args == {'path': glob}
+
+    def test_an_allow_keeps_its_leading_double_star(self) -> None:
+        """Kept, it allows less, not more: a call at the top isn't allowed by the rule, so the mode decides."""
+        assert parse_permission_rule('read_file(**/.env)', 'allow').args == {'path': '**/.env'}
+        assert parse_permission_rule('read_file(./**/.env)', 'allow').args == {'path': '**/.env'}
+
+    def test_an_unknown_verdict_raises(self) -> None:
+        with pytest.raises(UserError, match="has the verdict 'denny'"):
+            parse_permission_rule('read_file', 'denny')  # pyright: ignore[reportArgumentType]
+
+    def test_an_empty_command_raises(self) -> None:
+        with pytest.raises(UserError, match='must be a shell command'):
+            parse_permission_rule('Bash(:*)', 'allow')
+
+
+class TestParsePermissionRules:
+    """Not VCR tests: rule parsing makes no provider request, and the agent runs here use `FunctionModel`."""
+
+    def test_parses_each_verdict(self) -> None:
+        assert parse_permission_rules(
+            {
+                'allow': ['Bash(git status:*)', 'write_file(docs/**)'],
+                'ask': ['Bash(git push)'],
+                'deny': ['Bash(rm -rf)'],
+            }
+        ) == [
+            PermissionRule('allow', command='git status'),
+            PermissionRule('allow', tools=['write_file'], args={'path': 'docs/**'}),
+            PermissionRule('ask', command='git push'),
+            PermissionRule('deny', command='rm -rf'),
+        ]
+
+    def test_an_unknown_key_raises(self) -> None:
+        with pytest.raises(UserError, match="has the verdict 'denny'"):
+            parse_permission_rules({'denny': ['read_file']})  # pyright: ignore[reportArgumentType]
+        with pytest.raises(UserError, match="has the verdict 'denny'"):
+            parse_permission_rules({'denny': []})  # pyright: ignore[reportArgumentType]
+
+    @pytest.mark.parametrize('strings', ['read_file', [42], [None], None])
+    def test_anything_but_a_list_of_strings_raises(self, strings: object) -> None:
+        with pytest.raises(UserError, match="for 'deny' must be a list of strings"):
+            parse_permission_rules({'deny': strings})  # pyright: ignore[reportArgumentType]
+
+    def test_any_sequence_of_strings_parses(self) -> None:
+        assert parse_permission_rules({'deny': UserList(['read_file'])}) == [
+            PermissionRule('deny', tools=['read_file'])
+        ]
+
+    async def test_a_recursive_deny_refuses_a_file_at_the_top(self, tmp_path: Path) -> None:
+        (tmp_path / 'app').mkdir()
+        for path in (tmp_path / '.env', tmp_path / 'app' / '.env'):
+            path.write_text('SECRET=1')
+        rules = parse_permission_rules({'deny': ['read_file(**/.env)']})
+        for path in ('.env', 'app/.env', str(tmp_path / '.env')):
+            result = await _agent(tmp_path, _calls(('read_file', {'path': path})), 'read-only', rules=rules).run('go')
+            assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
+
+    async def test_rules_decide_real_shell_and_file_calls(self, tmp_path: Path) -> None:
+        (tmp_path / 'docs').mkdir()
+        (tmp_path / 'kept').mkdir()
+        rules = parse_permission_rules(
+            {'allow': ['Bash(echo:*)', 'write_file(docs/**)'], 'deny': ['Bash(rm -rf)', 'write_file(secrets/*)']}
+        )
+
+        ran = await _agent(tmp_path, _calls(('run_command', {'command': 'echo hi'})), 'read-only', rules=rules).run(
+            'go'
+        )
+        assert isinstance(ran.output, str) and 'hi' in ran.output
+
+        denied = await _agent(
+            tmp_path, _calls(('run_command', {'command': 'rm -rf kept'})), 'read-only', rules=rules
+        ).run('go')
+        assert denied.output == 'A permission rule denied this command, so it did not run. Do not retry it.'
+        assert (tmp_path / 'kept').is_dir()
+
+        await _agent(
+            tmp_path, _calls(('write_file', {'path': 'docs/a.md', 'content': 'x'})), 'read-only', rules=rules
+        ).run('go')
+        assert (tmp_path / 'docs' / 'a.md').read_text() == 'x'
+
+        refused = await _agent(
+            tmp_path, _calls(('write_file', {'path': 'secrets/key', 'content': 'x'})), 'read-only', rules=rules
+        ).run('go')
+        assert refused.output == 'A permission rule denied this file write, so it did not run. Do not retry it.'
+
+        held = await _agent(
+            tmp_path, _calls(('write_file', {'path': 'notes.md', 'content': 'x'})), 'read-only', rules=rules
+        ).run('go')
+        assert isinstance(held.output, DeferredToolRequests)
 
 
 MODES: tuple[PermissionMode, ...] = ('full', 'auto', 'read-only')
@@ -2621,3 +3102,74 @@ class TestPermissionsTelemetry:
             ('allow', 'approved'),
             ('allow', 'remembered'),
         ]
+
+
+_WRITE_THROUGH_MOUNT = """
+import pathlib
+try:
+    pathlib.Path('/work/file.txt').write_text('changed')
+    out = 'wrote'
+except PermissionError:
+    out = 'blocked'
+out
+"""
+
+
+class TestCodeExecution:
+    @pytest.mark.parametrize(
+        ('mode', 'code', 'reason'),
+        [
+            ('read-only', "open({note!r}, 'w').write('x')", 'Read-only mode asks before every IPython cell.'),
+            (
+                'auto',
+                '!git push',
+                'Auto mode asks before IPython cells that delete, push, install, or reach the network.',
+            ),
+            # The whole cell is searched, Python included: a name matching a pattern asks too.
+            (
+                'auto',
+                'dd = 1',
+                'Auto mode asks before IPython cells that delete, push, install, or reach the network.',
+            ),
+        ],
+    )
+    async def test_an_ipython_cell_asks_as_a_command_does(
+        self, tmp_path: Path, mode: PermissionMode, code: str, reason: str
+    ) -> None:
+        pytest.importorskip('jupyter_client')
+        from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode
+
+        # An absolute path: the kernel's working directory is not the workspace's.
+        code = code.format(note=str(tmp_path / 'note.txt'))
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_code', {'code': code})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), IPythonCodeMode(), Permissions(mode)],
+        )
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        [request] = permission_requests(result.output)
+        assert (request.action, request.subject, request.reason) == ('command', code, reason)
+        assert not (tmp_path / 'note.txt').exists()
+
+    @pytest.mark.parametrize(
+        ('mode', 'out', 'content'), [('read-only', 'blocked', 'keep'), ('auto', 'wrote', 'changed')]
+    )
+    async def test_read_only_makes_code_mode_read_write_mounts_read_only(
+        self, tmp_path: Path, mode: PermissionMode, out: str, content: str
+    ) -> None:
+        (tmp_path / 'file.txt').write_text('keep')
+        agent = Agent[None, str](
+            _calls(('run_code', {'code': _WRITE_THROUGH_MOUNT})),
+            deps_type=type(None),
+            capabilities=[
+                CodeMode(mount=MountDir(virtual_path='/work', host_path=str(tmp_path), mode='read-write')),
+                Permissions(mode),
+            ],
+        )
+
+        assert out in (await agent.run('go')).output
+        assert (tmp_path / 'file.txt').read_text() == content

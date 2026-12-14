@@ -18,29 +18,34 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRu
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
-from pydantic_ai.output import OutputContext
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
     stacklevel_past_positional_shim,
+    warn_argument_renamed,
 )
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
 from pydantic_ai_harness.sub_agents._control import (
-    RUN_OWNER,
     DynamicAgents,
     DynamicAgentSpec,
     RemoteSubAgent,
     TaskControl,
-    run_owned,
 )
 from pydantic_ai_harness.sub_agents._deferred import DeferredStateStore, InMemoryDeferredStateStore
 from pydantic_ai_harness.sub_agents._disk import AgentOverride, DiskDefinition, load_definitions
 from pydantic_ai_harness.sub_agents._models import ModelOption, as_option, model_label, validate_restriction
-from pydantic_ai_harness.sub_agents._tasks import DelegationTask, DelegationTasks, enqueue_while_open, isolated
+from pydantic_ai_harness.sub_agents._tasks import (
+    RUN_OWNER,
+    DelegationTask,
+    DelegationTasks,
+    enqueue_while_open,
+    isolated,
+    run_owned,
+)
 from pydantic_ai_harness.sub_agents._toolset import (
     CONTROL_TOOL_NAMES,
     CREATE_AGENT_TOOL_NAME,
@@ -85,6 +90,14 @@ _SELF_DESCRIPTION = (
     'Use it to hand off a self-contained part of the work.'
 )
 """How the running agent is described in the prompt listing when `include_self` is on."""
+
+
+class _Unset:
+    """`SubAgents.tool_retries` when not passed: `None` is one of its values."""
+
+
+_UNSET = _Unset()
+_DEFAULT_MAX_RETRIES = 2
 
 _MERGEABLE_FIELDS = frozenset({'agents', 'models', 'include_self'})
 """The only fields a merge composes: the roster (including whether it lists the running agent),
@@ -158,6 +171,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     )
     ```
     """
+
+    telemetry_namespace = 'sub_agents'
 
     agents: Sequence[SubAgent[AgentDepsT]] = ()
     """The sub-agents to expose, each a `SubAgent` pairing an agent with its
@@ -248,7 +263,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     compose with another that does the same.
     """
 
-    tool_retries: int | None = 2
+    max_retries: int | None = _DEFAULT_MAX_RETRIES
     """Retries for the delegate tool -- how many extra attempts it gets after a
     sub-agent error before the parent run aborts. A sub-agent failure (e.g. it
     exhausts its own output retries) surfaces to the parent as a tool retry it
@@ -257,6 +272,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     not total ones. Defaults to `2` (pydantic-ai's per-tool default is `1`) so a
     repeated flaky sub-agent does not abort the parent run on its first repeat;
     set `None` to inherit the parent agent's default tool retries instead."""
+
+    tool_retries: int | None | _Unset = field(default=_UNSET, repr=False)
+    """Deprecated: renamed to `max_retries`."""
 
     contain_errors: bool = False
     """Default for `SubAgent.contain_errors`: whether an unexpected sub-agent crash
@@ -402,6 +420,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     toolset and cleared per run in `wrap_run`."""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.tool_retries, _Unset):
+            if self.max_retries != _DEFAULT_MAX_RETRIES:
+                raise TypeError('Pass `max_retries` only: `tool_retries` is its deprecated name.')
+            warn_argument_renamed('SubAgents', 'tool_retries', 'max_retries', stacklevel=4)
+            self.max_retries, self.tool_retries = self.tool_retries, _UNSET
         if self.inherit_tools:
             warnings.warn(
                 '`SubAgents(inherit_tools=True)` is deprecated and will be removed in a future release. It passes '
@@ -698,33 +721,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                 'task-control tools. Give the delegates to one of them.'
             )
 
-    async def after_output_process(
-        self, ctx: RunContext[AgentDepsT], *, output_context: OutputContext, output: Any
-    ) -> Any:
-        """Keep a top-level run with its own owner going while its background tasks work.
-
-        The run waits until they settle, or one asks a question, and their reports become its next request.
-        """
-        entry = RUN_OWNER.get()
-        # Only the run that opened the owner waits: not its delegations, nor runs its tools start.
-        if (
-            self.task_control is None
-            or entry is None
-            or entry[0] != (ctx.run_id or '')
-            or ctx.partial_output
-            or isinstance(output, DeferredToolRequests)
-        ):
-            return output
-        owner = entry[1]
-        # The run's own owner, so its top-level tasks are this run's.
-        if running := sum(record.parent_id is None and record.status == 'running' for record in owner.records.values()):
-            with ctx.tracer.start_as_current_span(
-                'sub_agents wait for tasks', attributes={'sub_agents.running_tasks': running}
-            ):
-                await owner.wait_children(None)
-        owner.queue_reports(conversation_id=ctx.conversation_id or ctx.run_id or '', parent_id=None)
-        return output
-
     def _require_bound_to(self, agent: Agent[Any, Any] | None) -> None:
         """Refuse a run where delegating to `agent` would not bring this capability along.
 
@@ -845,7 +841,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             shared_capabilities=self.shared_capabilities,
             event_stream_handler=self.event_stream_handler,
             tool_name=self.tool_name,
-            tool_retries=self.tool_retries,
+            tool_retries=self.max_retries,
             contain_errors=self.contain_errors,
             call_counts=self._call_counts,
             models=self._menu,
