@@ -2289,7 +2289,7 @@ class _OperatorNote(InstructionCapabilityPart, namespace='test_input_guardrail',
     pass
 
 
-class TestEveryUserPartThatEntersIsScreenedOnce:
+class TestInputGuardrailEnteringParts:
     """Input guardrails screen every part at `'user'` authority that enters a model request, each once."""
 
     @staticmethod
