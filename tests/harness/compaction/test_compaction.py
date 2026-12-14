@@ -4792,6 +4792,12 @@ def _pinned_texts(messages: list[ModelMessage]) -> list[str]:
     return pins
 
 
+def _pinned_parts(messages: list[ModelMessage]) -> list[ModelRequestPart]:
+    return [
+        part for message in messages if isinstance(message, ModelRequest) for part in message.parts if is_pinned(part)
+    ]
+
+
 class TestPinning:
     def test_pin_wraps_and_is_detected(self):
         part = pin('keep me')
@@ -4999,7 +5005,7 @@ class TestPinning:
             FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart('S')])), keep_messages=1
         )
         summarized = await compacted(comp, [loaded[0], _assistant('a'), _user('b'), _assistant('c')])
-        assert _pinned_texts(summarized) == ['tool-fact', 'model-fact']
+        assert _pinned_parts(summarized) == [tool_pin, model_pin]
 
         work_log = WorkLog[None](InMemoryWorkLogStore())
         reset = ResetCompaction(work_log=work_log, keep_messages=1)
@@ -5008,7 +5014,7 @@ class TestPinning:
             deps_type=type(None),
             capabilities=[work_log, CompactPastMessages[None](4), reset],
         ).run('next', message_history=[loaded[0], _assistant('a'), _user('b'), _assistant('c')])
-        assert _pinned_texts(reset_result.all_messages()) == ['tool-fact', 'model-fact']
+        assert _pinned_parts(reset_result.all_messages()) == [tool_pin, model_pin]
 
 
 # ---------------------------------------------------------------------------
