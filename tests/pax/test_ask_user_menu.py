@@ -938,8 +938,18 @@ def test_idle_polls_neither_repaint_nor_build_consoles(monkeypatch: pytest.Monke
     monkeypatch.setattr(menu, 'frame', counted)
     monkeypatch.setattr(question_menu, 'Console', console_built)
     question_menu._measure.cache_clear()  # pyright: ignore[reportPrivateUsage]
-    assert menu.run(console=console, key_source=iter(['', '', '', '', 'enter']).__next__) == ('Refactor',)
-    assert len(frames) == 1
+
+    def keys() -> Generator[str]:
+        yield from ('', '')
+        assert len(frames) == 1, 'idle polls reuse the rows'
+        yield from ('down', '')
+        assert len(frames) == 2, 'a key rebuilds them'
+        console.size = (60, 24)
+        yield from ('', '')
+        assert len(frames) == 3, 'so does a resize'
+        yield 'enter'
+
+    assert menu.run(console=console, key_source=keys().__next__) == ('Patch',)
     menu.frame(width=80, height=24)
     assert len(built) == 1, 'wrapping reuses one console'
     question_menu._measure.cache_clear()  # pyright: ignore[reportPrivateUsage]

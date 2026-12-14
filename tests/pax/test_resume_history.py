@@ -351,7 +351,16 @@ async def test_fork_replay_on_released_compact_surface_prints_every_reply(tmp_pa
     assert surface.transcript.printed(width=80) == ''
 
 
-async def test_saved_shell_output_follows_the_tool_call_group_before_it() -> None:
+@pytest.mark.parametrize(
+    'saved',
+    [
+        ShellOutputPart(
+            command='git status', exit_code=0, content='Exit code 0', source=ToolResultSource(tool_name='user_shell')
+        ),
+        MontyCell(code='x = 1', returned='Exit code 0').part(),
+    ],
+)
+async def test_saved_user_output_follows_the_tool_call_group_before_it(saved: ShellOutputPart | MontyCellPart) -> None:
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('look')], run_id='a'),
         ModelResponse(
@@ -365,16 +374,7 @@ async def test_saved_shell_output_follows_the_tool_call_group_before_it() -> Non
             parts=[ToolReturnPart('shell', 'x', tool_call_id='s1'), ToolReturnPart('shell', 'y', tool_call_id='s2')],
             run_id='a',
         ),
-        ModelRequest(
-            parts=[
-                ShellOutputPart(
-                    command='git status',
-                    exit_code=0,
-                    content='Exit code 0',
-                    source=ToolResultSource(tool_name='user_shell'),
-                )
-            ]
-        ),
+        ModelRequest(parts=[saved]),
     ]
     output = io.StringIO()
     console = Console(file=output, width=80)
