@@ -2598,8 +2598,8 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   The name is a `/keys` label only; Pax does not read the environment
   variable. The token is looked up on every run, so replacing it in `/keys`
   reaches the next run, and deleting it makes runs fail with a message until
-  you save it again. Rename, replace, or delete keys in `/keys`. Plugins that
-  name the same key share one value.
+  you save it again. Replace or delete keys in `/keys`; a key Day AI uses
+  cannot be renamed. Plugins that name the same key share one value.
 - **Browser sign-in**, the default. This keeps the tokens in the OS keyring
   (credential `mcp-day_ai`), the way `/mcp` signs in to an OAuth server, so
   later sessions reuse and refresh them. It is saved as `{"auth": "oauth"}` and

@@ -13,6 +13,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import keys as keys_module
 from pydantic_ai_pax.plugins.keys import KeySlot, choose_key, on_loop
 from pydantic_ai_pax.plugins.menus import Option
@@ -195,7 +196,7 @@ async def test_the_flows_result_is_returned() -> None:
     assert await to_thread.run_sync(on_loop, answered, asyncio.get_running_loop()) == 'done'
 
 
-async def test_key_slot_lifecycle_and_notes() -> None:
+async def test_key_slot_lifecycle_and_notes(store: SettingsStore) -> None:
     slot = KeySlot('demo-slot', default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
     assert await to_thread.run_sync(slot.load) is None
     assert await to_thread.run_sync(slot.resolve) is None
@@ -251,11 +252,11 @@ async def test_key_slot_lifecycle_and_notes() -> None:
         await to_thread.run_sync(lambda: api_keys.rename_key(name='OTHER_KEY', new_name='MOVED_KEY'))
         == 'Renamed OTHER_KEY to MOVED_KEY.'
     )
-    assert await keys_command(['forget', 'demo-slot']) == 'Forgot plugin key slot demo-slot.'
+    assert await keys_command(['forget', 'demo-slot'], store=store) == 'Forgot plugin key slot demo-slot.'
     assert await to_thread.run_sync(slot.load) is None
 
 
-async def test_orphaned_third_party_key_slot_can_be_forgotten_through_keys_command() -> None:
+async def test_orphaned_third_party_key_slot_can_be_forgotten_through_keys_command(store: SettingsStore) -> None:
     await to_thread.run_sync(lambda: api_keys.save_key(name='ORPHAN_KEY', value='secret'))
     slot = KeySlot('removed-plugin', default_name='ORPHAN_KEY', service='Removed', setup='Run /removed key.')
     await to_thread.run_sync(slot.save, KeyReference(name='ORPHAN_KEY'))
@@ -265,7 +266,7 @@ async def test_orphaned_third_party_key_slot_can_be_forgotten_through_keys_comma
         await to_thread.run_sync(lambda: api_keys.rename_key(name='ORPHAN_KEY', new_name='RENAMED_KEY'))
 
     # `/keys forget` removes only the orphaned slot reference, leaving the key intact and renameable.
-    assert await keys_command(['forget', 'removed-plugin']) == 'Forgot plugin key slot removed-plugin.'
+    assert await keys_command(['forget', 'removed-plugin'], store=store) == 'Forgot plugin key slot removed-plugin.'
     assert await to_thread.run_sync(slot.load) is None
     assert (
         await to_thread.run_sync(lambda: api_keys.rename_key(name='ORPHAN_KEY', new_name='RENAMED_KEY'))
@@ -276,7 +277,7 @@ async def test_orphaned_third_party_key_slot_can_be_forgotten_through_keys_comma
     # Forgetting a nonexistent slot fails cleanly without touching provider logins of the same name.
     await to_thread.run_sync(lambda: save_codex_credentials(account='openai', value='{"token": "provider-login"}'))
     with pytest.raises(ValueError, match="No saved plugin key slot named 'openai'"):
-        await keys_command(['forget', 'openai'])
+        await keys_command(['forget', 'openai'], store=store)
     assert await to_thread.run_sync(lambda: load_codex_credentials(account='openai')) == '{"token": "provider-login"}'
 
 

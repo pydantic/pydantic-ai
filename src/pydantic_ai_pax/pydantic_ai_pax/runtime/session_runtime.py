@@ -539,7 +539,7 @@ def create_shell(
             description='Manage saved API keys',
             handler=partial(keys_command, store=store),
             during_turn=True,
-            menu=partial(keys_menu, store),
+            menu=partial(keys_menu, store=store),
         )
     )
     commands.register(

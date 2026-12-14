@@ -230,8 +230,8 @@ async def test_keys_command_in_shell(tmp_path: Path, monkeypatch: pytest.MonkeyP
     )
     original = key_menu.run_keys_flow
 
-    async def scripted(*, runners: Runners = script.runners) -> None:
-        await original(runners=runners)
+    async def scripted(*, store: SettingsStore, runners: Runners = script.runners) -> None:
+        await original(store=store, runners=runners)
 
     monkeypatch.setattr(key_menu, 'run_keys_flow', scripted)
     output = io.StringIO()

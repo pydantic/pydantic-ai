@@ -267,10 +267,10 @@ def _key_users_with_setup(*, name: str, store: SettingsStore | None) -> list[_Ke
     for account, is_plugin_slot in candidates:
         if (entry := _key_user_entry(account=account, is_plugin_slot=is_plugin_slot, name=name)) is not None:
             users.append(entry)
-    return users if store is None else [*users, *_settings_key_users(name, store)]
+    return users if store is None else [*users, *_settings_key_users(name, store=store)]
 
 
-def _settings_key_users(name: str, store: SettingsStore) -> list[_KeyUser]:
+def _settings_key_users(name: str, *, store: SettingsStore) -> list[_KeyUser]:
     """Models and plugins whose settings in `store` name the key."""
     models = [
         _KeyUser(label=f'model {model}', setup='/model settings')
@@ -280,16 +280,16 @@ def _settings_key_users(name: str, store: SettingsStore) -> list[_KeyUser]:
     plugins = [
         _KeyUser(label=f'plugin {plugin.id}', setup=f'/plugins configure {plugin.id}')
         for plugin in store.plugins()
-        if _names_key(plugin.settings, name)
+        if _names_key(plugin.settings, name=name)
     ]
     return [*models, *plugins]
 
 
-def _names_key(value: JsonValue, name: str) -> bool:
+def _names_key(value: JsonValue, *, name: str) -> bool:
     """Whether `value` holds a `KeyReference` to `name` at any depth."""
     if isinstance(value, dict):
-        return value == {'name': name} or any(_names_key(item, name) for item in value.values())
-    return isinstance(value, list) and any(_names_key(item, name) for item in value)
+        return value == {'name': name} or any(_names_key(item, name=name) for item in value.values())
+    return isinstance(value, list) and any(_names_key(item, name=name) for item in value)
 
 
 def key_users(*, name: str, store: SettingsStore | None = None) -> list[str]:
