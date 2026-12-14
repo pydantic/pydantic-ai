@@ -17,9 +17,10 @@ from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, TypedDict, TypeGuard
+from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
+from typing_extensions import TypedDict
 
 from pydantic_ai.capabilities import (
     AbstractCapability,
