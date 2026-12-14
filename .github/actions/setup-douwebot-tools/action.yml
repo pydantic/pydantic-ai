@@ -36,8 +36,8 @@ runs:
         python3 -m pip install --quiet --require-hashes --no-deps --target "$tools/python" \
           -r "$GITHUB_ACTION_PATH/../../scripts/requirements.txt"
 
-    # Outside the cached tools, so no cache holds it. Only `vibe` goes on `bin`:
-    # the virtual environment's own `python3` must not shadow the runner's.
+    # Writes into the cached tools' `bin`, so a caller that saves the cache must not pass `vibe`.
+    # Only `vibe` goes on `bin`: the virtual environment's own `python3` must not shadow the runner's.
     - name: Install Vibe
       if: inputs.vibe == 'true'
       shell: bash

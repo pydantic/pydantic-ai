@@ -729,7 +729,10 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
     for caller in ('ci.yml', 'community-demand.yml', 'feature-digest.yml', 'shared/engine-refuseless.md'):
         text = (WORKFLOW.parent / caller).read_text(encoding='utf-8')
         assert "actions/setup-douwebot-tools/package-lock.json'" in text
-        assert "github.ref == 'refs/heads/main'" in text or caller == 'ci.yml'
+        if caller != 'ci.yml':
+            assert "github.ref == 'refs/heads/main'" in text
+    warm = yaml.safe_load((WORKFLOW.parent / 'ci.yml').read_text(encoding='utf-8'))['jobs']['warm-douwebot-tools']
+    assert warm['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 
     manifest = json.loads((SETUP_TOOLS / 'package.json').read_text())
     lock = json.loads((SETUP_TOOLS / 'package-lock.json').read_text())
