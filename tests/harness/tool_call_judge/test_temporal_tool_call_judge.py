@@ -13,7 +13,6 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.harness._temporal_cases import RUNNER, temporal_durability
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytest.importorskip('temporalio')
@@ -24,6 +23,7 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
 from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin
+from tests.harness._temporal_cases import RUNNER, temporal_durability
 
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
 
