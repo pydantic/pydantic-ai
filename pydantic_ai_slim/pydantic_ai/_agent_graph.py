@@ -4658,7 +4658,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         try:
             # A load from code in `process_history` or `before_model_request` is recorded on the request being
             # prepared, below.
-            with capability_load_window(run_context.pending_messages):
+            with (
+                capability_load_window(run_context.pending_messages),
+                _enqueue.recording_hook_enqueues(_enqueue.run_queue(run_context)) as hook_enqueue_ids,
+            ):
                 processed_context = await ctx.deps.root_capability._before_model_request_step(  # pyright: ignore[reportPrivateUsage]
                     run_context, request_context
                 )
@@ -4670,9 +4673,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         persistent_messages_after_processing = len(ctx.state.message_history)
         # The drain capability ran ahead of the other hooks, so `'asap'` content a `before_model_request` hook
         # enqueued would wait for the next request. Delivering it now puts it in this request and in history with
-        # one call, which is what a request-scoped reminder needs.
+        # one call, which is what a request-scoped reminder needs. Only what the hooks enqueued themselves: content
+        # enqueued from outside while they ran (say, while an input guardrail awaited its verdict) was never seen by
+        # them, so it waits for the next request, whose hooks see it.
         if not _enqueue.resumes_suspended_response(processed_context):
-            processed_context = _enqueue.deliver_asap_messages(run_context, processed_context)
+            processed_context = _enqueue.deliver_asap_messages(
+                run_context, processed_context, enqueue_ids=hook_enqueue_ids
+            )
         # Content enqueued during a tool call replaces the request it went into with a copy. Keep this node on the
         # copy, so what's recorded on its request below, like the instructions sent, lands in history.
         self.request = _enqueue.run_queue(run_context).request_in_history(self.request)

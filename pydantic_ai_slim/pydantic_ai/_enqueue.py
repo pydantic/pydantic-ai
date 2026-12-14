@@ -7,7 +7,7 @@ state for the pending message queue, not part of the wire-serializable message h
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -497,9 +497,18 @@ class PendingMessageQueue(list[PendingMessage]):
             super().insert(index, pending)
             self._call_order[pending.enqueue_id] = call_order
 
-    def pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
+    def pop_priority(
+        self, priority: PendingMessagePriority, enqueue_ids: Collection[str] | None = None
+    ) -> list[PendingMessage]:
+        """Remove and return the queued messages with `priority`, only those in `enqueue_ids` when it's given."""
         with self._lock:
-            return self._pop_priority(priority)
+            if enqueue_ids is None:
+                return self._pop_priority(priority)
+            selected = [
+                pending for pending in self if pending.priority == priority and pending.enqueue_id in enqueue_ids
+            ]
+            self[:] = [pending for pending in self if not any(pending is chosen for chosen in selected)]
+            return selected
 
     def dequeue(self, enqueue_id: str) -> bool:
         """Remove the queued message `enqueue_id`, or return `False` if it isn't queued (any more).
@@ -833,8 +842,42 @@ def resumes_suspended_response(request_context: ModelRequestContext) -> bool:
     return bool(messages) and isinstance(last := messages[-1], ModelResponse) and last.state == 'suspended'
 
 
-def deliver_asap_messages(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
-    """Deliver the queued `'asap'` messages into the request being prepared.
+_HOOK_ENQUEUES: ContextVar[tuple[list[PendingMessage], set[str]] | None] = ContextVar(
+    'pydantic_ai.hook_enqueues', default=None
+)
+
+
+@contextmanager
+def recording_hook_enqueues(queue: PendingMessageQueue) -> Generator[set[str]]:
+    """Collect the `enqueue_id`s of what code running inside queues on `queue` through a `RunContext`.
+
+    That's `RunContext.enqueue`, and the container queueing what a durable unit (such as a durable hook) enqueued.
+
+    Around the request hooks, so content they enqueue themselves is delivered into the request they prepare, while
+    content enqueued from outside in the meantime (with `AgentRun.enqueue`, or by a task started earlier) waits for
+    the next request, whose hooks see it. `queue` is compared by identity, so a run nested in a hook keeps its own.
+    """
+    enqueue_ids: set[str] = set()
+    # Restored with `set` rather than `reset`, as in `recording_unit_side_effects`.
+    previous = _HOOK_ENQUEUES.get()
+    _HOOK_ENQUEUES.set((queue, enqueue_ids))
+    try:
+        yield enqueue_ids
+    finally:
+        _HOOK_ENQUEUES.set(previous)
+
+
+def record_hook_enqueue(queue: list[PendingMessage], enqueue_id: str) -> None:
+    """Note that a `RunContext` is about to queue `enqueue_id` on `queue`; see `recording_hook_enqueues`."""
+    recording = _HOOK_ENQUEUES.get()
+    if recording is not None and recording[0] is queue:
+        recording[1].add(enqueue_id)
+
+
+def deliver_asap_messages(
+    ctx: RunContext[Any], request_context: ModelRequestContext, *, enqueue_ids: Collection[str] | None = None
+) -> ModelRequestContext:
+    """Deliver the queued `'asap'` messages into the request being prepared, only those in `enqueue_ids` when it's given.
 
     Content placed `'before_prompt'` goes into the request being sent, which ends the history, right before its
     [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], when it holds one. Content tied to a tool call (see
@@ -852,7 +895,7 @@ def deliver_asap_messages(ctx: RunContext[Any], request_context: ModelRequestCon
     back in that order, so the client's history renders like the server's.
     """
     queue = run_queue(ctx)
-    drained = queue.pop_priority('asap')
+    drained = queue.pop_priority('asap', enqueue_ids)
     if not drained:
         return request_context
 

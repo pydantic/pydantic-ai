@@ -2390,6 +2390,50 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
         assert 'FORBIDDEN' not in ModelMessagesTypeAdapter.dump_json(result.all_messages()).decode()
         assert 'FORBIDDEN: second' in seen
 
+    async def test_a_message_enqueued_from_outside_while_the_guard_screens_is_screened_before_it_is_sent(self) -> None:
+        """Content `AgentRun.enqueue` adds while the request hooks run waits for the next request's hooks."""
+        seen: list[str] = []
+        sent: list[list[str]] = []
+        runs: list[Any] = []
+
+        async def guard(prompt: str) -> GuardrailResult:
+            seen.append(prompt)
+            if prompt == 'check this' and seen.count('check this') == 1:
+                runs[0].enqueue('FORBIDDEN sneaked in')
+            await asyncio.sleep(0)
+            return GuardrailResult.block('no') if 'FORBIDDEN' in prompt else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(
+                [
+                    p.content
+                    for m in messages
+                    if isinstance(m, ModelRequest)
+                    for p in m.parts
+                    if isinstance(p, UserPromptPart) and isinstance(p.content, str)
+                ]
+            )
+            if len(sent) == 1:
+                return ModelResponse(parts=[ToolCallPart('queue', '{}', tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
+
+        @agent.tool
+        def queue(ctx: RunContext[object]) -> str:
+            ctx.enqueue('check this')
+            return 'ok'
+
+        async with agent.iter('hello') as run:
+            runs.append(run)
+            async for _ in run:
+                pass
+
+        assert seen == snapshot(['hello', 'check this', 'FORBIDDEN sneaked in'])
+        assert sent == snapshot([['hello'], ['hello', 'check this']])
+        assert run.result is not None
+        assert run.result.output == snapshot('no')
+
     async def test_a_blocked_multimodal_queued_message_ends_the_run_with_the_refusal_and_is_withheld_in_history(
         self,
     ) -> None:

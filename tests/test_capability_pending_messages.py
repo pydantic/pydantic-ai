@@ -1579,10 +1579,50 @@ async def test_late_enqueue_from_an_earlier_call_with_a_reused_id_is_its_own_req
 
 
 async def test_tool_call_content_delivered_in_two_drains_keeps_enqueue_order():
-    """Content a call enqueues after the first delivery of the step still lands after what that delivery put in.
+    """Content for a call enqueued after the first delivery of the step still lands after what that delivery put in.
 
-    A task the tool started enqueues `b` while a `before_model_request` hook runs, between the delivery ahead of
-    the hooks and the one after them.
+    A `before_model_request` hook enqueues `b` through the tool call's own context, between the delivery ahead of the
+    hooks and the one after them.
+    """
+    tool_contexts: list[RunContext[Any]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(msg, ModelResponse) for msg in messages):
+            return ModelResponse(parts=[TextPart(content='done')])
+        return ModelResponse(parts=[ToolCallPart(tool_name='inject_msg', args='{}', tool_call_id='call-1')])
+
+    @dataclass
+    class EnqueueForTheCall(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if tool_contexts and any(isinstance(part, ToolReturnPart) for part in ctx.messages[-1].parts):
+                tool_contexts.pop().enqueue('b')
+            return request_context
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[EnqueueForTheCall()])
+
+    @agent.tool
+    async def inject_msg(ctx: RunContext[object]) -> str:
+        ctx.enqueue('a')
+        tool_contexts.append(ctx)
+        return 'ok'
+
+    result = await agent.run('Hello')
+    tool_request = result.all_messages()[2]
+    assert isinstance(tool_request, ModelRequest)
+    assert [part.content for part in tool_request.parts if isinstance(part, ToolReturnPart | UserPromptPart)] == [
+        'ok',
+        'a',
+        'b',
+    ]
+
+
+async def test_content_a_task_enqueues_while_the_request_hooks_run_waits_for_the_next_request():
+    """Content a tool's task enqueues while a `before_model_request` hook runs isn't put into the request it prepares.
+
+    The task enqueues `b` between the delivery ahead of the hooks and the one after them, which delivers only what
+    the hooks enqueued themselves, so `b` goes to the next request, whose hooks see it.
     """
     first_delivered, b_enqueued = anyio.Event(), anyio.Event()
 
@@ -1618,13 +1658,49 @@ async def test_tool_call_content_delivered_in_two_drains_keeps_enqueue_order():
             return 'ok'
 
         result = await agent.run('Hello')
-        tool_request = result.all_messages()[2]
-        assert isinstance(tool_request, ModelRequest)
-        assert [part.content for part in tool_request.parts if isinstance(part, ToolReturnPart | UserPromptPart)] == [
-            'ok',
-            'a',
-            'b',
-        ]
+        assert [
+            [part.content for part in message.parts if isinstance(part, ToolReturnPart | UserPromptPart)]
+            for message in result.new_messages()
+            if isinstance(message, ModelRequest)
+        ] == [['Hello'], ['ok', 'a'], ['b']]
+
+
+async def test_outside_enqueue_while_the_request_hooks_run_lands_one_request_later():
+    """`AgentRun.enqueue` while `before_model_request` runs waits for the next request; the hook's own content doesn't."""
+    sent: list[list[str]] = []
+    runs: list[Any] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(
+            [
+                part.content
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+            ]
+        )
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    @dataclass
+    class EnqueueBoth(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if ctx.run_step == 1:
+                ctx.enqueue('from the hook')
+                runs[0].enqueue('from outside')
+                await anyio.sleep(0)
+            return request_context
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[EnqueueBoth()])
+
+    async with agent.iter('Hello') as agent_run:
+        runs.append(agent_run)
+        async for _ in agent_run:
+            pass
+
+    assert sent == [['Hello', 'from the hook'], ['Hello', 'from the hook', 'from outside']]
 
 
 @pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)

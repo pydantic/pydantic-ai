@@ -35,6 +35,7 @@ from ._enqueue import (
     QueueChangeMethod,
     delivers_unit_events_live,
     hand_built_capability_speech,
+    record_hook_enqueue,
     recorded_unit_side_effects,
     remove_pending,
     set_pending_priority,
@@ -1507,6 +1508,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)
         queue = self.pending_messages
         assert queue is not None
+        record_hook_enqueue(queue, pending.enqueue_id)
         if call_order is not None and isinstance(queue, PendingMessageQueue):
             queue.append_in_call_order(pending, call_order)
         else:
