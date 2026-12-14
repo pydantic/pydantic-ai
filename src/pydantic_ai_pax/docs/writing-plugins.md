@@ -1038,7 +1038,8 @@ complete example. In the terminal the whole menu, its actions' dialogs included,
 keeps the screen to itself until it closes.
 
 Overriding `configure()` for a terminal-only menu is deprecated: it warns when the class
-is defined, and an override is ignored from 1.0. Calling `self.configure()` to open the
+is defined (Pax hides warnings unless it runs with `-W default` or `PYTHONWARNINGS`; tests
+show them), and an override is ignored from 1.0. Calling `self.configure()` to open the
 declared menu, as a command can, stays supported. Declare every menu with
 `settings_menu()`; an action can open further dialogs through the `Dialogs` it is given.
 
