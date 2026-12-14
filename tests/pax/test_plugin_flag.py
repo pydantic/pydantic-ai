@@ -923,9 +923,9 @@ def test_a_kept_plugin_never_takes_the_project_s_own_declaration(
         project=project,
         headless=True,
         load_plugins=load_plugins,
+        kept_plugins=frozenset({'probe'}),
         only_plugins=only_plugins,
     )
-    shell.loader.kept = frozenset({'probe'})
     expected = ([ENABLED.factory] if load_plugins else []) + ([PROBE.factory] if shipped else [])
     assert [entry.declaration.factory for entry in shell.loader.entries()] == expected
 
@@ -994,9 +994,9 @@ async def test_a_plugin_enabled_elsewhere_stays_out_of_a_session_that_keeps_only
         project=ProjectSettings(),
         headless=True,
         load_plugins=False,
+        kept_plugins=frozenset({'web'}),
         process=first.process,
     )
-    own.loader.kept = frozenset({'web'})
     await first.loader.load_all()
     await own.loader.load_all()
     await first.loader.enable('probe')

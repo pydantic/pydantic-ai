@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
 
 import pytest
-from pydantic import Discriminator, TypeAdapter, ValidationError
+from pydantic import Discriminator, JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai import (
     Agent,
@@ -30,6 +30,7 @@ from pydantic_ai import (
     durable_exec,
 )
 from pydantic_ai._agent_graph import GraphAgentState
+from pydantic_ai._run_context import durable_unit_scope
 from pydantic_ai._tool_execution import _ToolCallProcessor  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import get_union_args
 from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, WrapperCapability, durable_operation
@@ -1518,13 +1519,25 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         outside.nondeterminism_error_types,
         outside.name,
         outside.container_noun,
-    ) == (False, False, True, False, False, (), None, None)
+        outside.waits_for_external_events,
+        outside.keeps_tasks_across_waits,
+    ) == (False, False, True, False, False, (), None, None, True, True)
+
+    # The defaults: no waiter, so a wait is refused, and a run that isn't ended to park keeps its tasks.
+    plain = RunDurability(JournalDurability())
+    assert (plain.waits_for_external_events, plain.keeps_tasks_across_waits) == (False, True)
 
     class Suspended(Exception):
         pass
 
     class Diverged(Exception):
         pass
+
+    class Waiter(durable_exec.ExternalEventWaiter):
+        async def wait(
+            self, name: str, *, ask: Callable[[str], Awaitable[JsonValue]], timeout: timedelta | None
+        ) -> JsonValue:
+            raise NotImplementedError
 
     class UnusualJournalDurability(JournalDurability):
         """Every spec field `RunDurability` reads set away from its default, so each property's mapping is pinned."""
@@ -1538,7 +1551,28 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
             control_flow_error_types=(Suspended,),
             wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
             nondeterminism_error_types=(Diverged,),
+            _suspends_by_ending_run=True,
         )
+
+        def external_event_waiter(self) -> Waiter:
+            return Waiter()
+
+    class InactiveJournalDurability(JournalDurability):
+        """No waiter and parks by ending the run, but this code runs outside its container."""
+
+        engine_spec = replace(JournalDurability.engine_spec, _suspends_by_ending_run=True)
+
+        @property
+        def in_durable_context(self) -> bool:
+            return False
+
+    # Outside the container the engine's waiter and spec don't apply: the run waits in process.
+    inactive = RunDurability(InactiveJournalDurability())
+    assert (inactive.active, inactive.waits_for_external_events, inactive.keeps_tasks_across_waits) == (
+        False,
+        True,
+        True,
+    )
 
     durability = RunDurability(UnusualJournalDurability())
     assert (
@@ -1550,7 +1584,33 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         durability.nondeterminism_error_types,
         durability.name,
         durability.container_noun,
-    ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger')
+        durability.waits_for_external_events,
+        durability.keeps_tasks_across_waits,
+    ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger', True, False)
+
+
+async def test_run_durability_patched_asks_the_engine_only_in_its_container() -> None:
+    """`RunDurability._patched` is `True` where nothing replays the code, and the engine's answer in its container.
+
+    An engine with no way to tell a run recorded before a patch apart keeps the base answer, `True`. Not a VCR
+    test: it asks a stub engine, with no model request.
+    """
+
+    class RecordedBeforeThePatch(JournalDurability):
+        """Answers as an engine replaying a run recorded before every patch would."""
+
+        async def _patched(self, patch_id: str) -> bool:
+            self.recorded_names.append(patch_id)
+            return False
+
+    assert await RunDurability(None)._patched('tests:patch')  # pyright: ignore[reportPrivateUsage]
+    assert await RunDurability(JournalDurability())._patched('tests:patch')  # pyright: ignore[reportPrivateUsage]
+
+    replaying = RecordedBeforeThePatch()
+    assert not await RunDurability(replaying)._patched('tests:patch')  # pyright: ignore[reportPrivateUsage]
+    with durable_unit_scope():
+        assert await RunDurability(replaying)._patched('tests:in-unit')  # pyright: ignore[reportPrivateUsage]
+    assert replaying.recorded_names == ['tests:patch']
 
 
 _NON_USER_CONTENT_ITEMS = [

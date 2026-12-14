@@ -14,9 +14,10 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import anyio
+from pydantic import AliasChoices, Field
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
@@ -25,14 +26,13 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
 from pydantic_ai_harness._events import event_ctx
-from pydantic_ai_harness._output import truncate_tail
+from pydantic_ai_harness._output import TRUNCATED_METADATA_KEY, TRUNCATION_MARKER_START, truncate_tail
 from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
 from pydantic_ai_harness.shell._events import (
     CommandBackgroundedEvent,
     CommandCollectedEvent,
-    make_background_shell_job,
 )
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT, Job, past_secrets, secret_spans, settle_job, track_job
 from pydantic_ai_harness.shell._limits import (
@@ -46,6 +46,7 @@ from pydantic_ai_harness.shell._limits import (
 from pydantic_ai_harness.shell._persistent import (
     MAX_FOREGROUND_WAIT,
     CommandMode,
+    backgrounded_event,
     run_persistent_command,
     stop_failed_call,
 )
@@ -229,6 +230,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 metadata: dict[str, Any] = (
                     command_metadata.copy() if name in ('run_command', 'start_command', PERSISTENT_TOOL_NAME) else {}
                 )
+                if name == 'start_command':
+                    metadata['starts_background_command'] = True
                 if name in ('run_command', PERSISTENT_TOOL_NAME):
                     metadata['temporal'] = {'start_to_close_timeout': timedelta(seconds=MAX_FOREGROUND_WAIT + 30)}
                 self.add_function(registrations[name], name=name, metadata=metadata or None)
@@ -316,8 +319,17 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return result
         if self._secret_values:
             text = self._redact_tail(text)
-        text = truncate_tail(text, self._max_output_chars)
-        return replace(result, return_value=text) if is_tool_return(result) else text
+        capped = truncate_tail(text, self._max_output_chars)
+        # A cap too small for the marker leaves a bare tail, which reads as a command's own output.
+        bare_tail = capped != text and not capped.startswith(TRUNCATION_MARKER_START)
+        if is_tool_return(result):
+            if bare_tail:
+                kept: dict[str, object] = {**(result.metadata or {}), TRUNCATED_METADATA_KEY: True}
+                return replace(result, return_value=capped, metadata=kept)
+            return replace(result, return_value=capped)
+        if bare_tail:
+            return ToolReturn(capped, metadata={TRUNCATED_METADATA_KEY: True})
+        return capped
 
     def _redact_tail(self, text: str) -> str:
         """`text` masked, or as much of its end as the output cap needs, so masking a large output costs little.
@@ -531,20 +543,25 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
 
     @recoverable
     async def run_command(
-        self, ctx: RunContext[AgentDepsT], command: str, *, timeout_seconds: float | None = None
+        self,
+        ctx: RunContext[AgentDepsT],
+        command: str,
+        *,
+        # `timeout_seconds`, the former name, still validates so calls recorded before the rename do too.
+        timeout: Annotated[float | None, Field(validation_alias=AliasChoices('timeout', 'timeout_seconds'))] = None,
     ) -> str:
         """Execute a shell command and return its output.
 
         Args:
             ctx: The current agent run context.
             command: The shell command to run.
-            timeout_seconds: Maximum seconds to wait (default: 30).
+            timeout: Maximum seconds to wait (default: 30).
 
         Returns:
             Labeled stdout/stderr output with exit code on non-zero exit.
         """
         self._check_command(command)
-        timeout = timeout_seconds if timeout_seconds is not None else self._default_timeout
+        timeout = timeout if timeout is not None else self._default_timeout
 
         marker = f'__harness_cwd_{uuid.uuid4().hex}_'
         interrupted = False
@@ -648,27 +665,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         try:
             await _emit_best_effort(
                 ctx,
-                CommandBackgroundedEvent(
-                    tool_call_id=ctx.tool_call_id,
-                    job_id=command_id,
-                    command=command,
-                    pid=job.pid,
-                    launch_tool='start_command',
-                    output_path=job.output_path,
-                    status_path=job.status_path,
-                    job=make_background_shell_job(
-                        job_id=command_id,
-                        command=command,
-                        pid=job.pid,
-                        launch_tool='start_command',
-                        tool_call_id=ctx.tool_call_id,
-                        conversation_id=ctx.conversation_id,
-                        output_path=job.output_path,
-                        status_path=job.status_path,
-                        status=job.status,
-                        is_alive=job.is_alive,
-                    ),
-                ),
+                backgrounded_event(ctx, job, command_id, command, 'start_command'),
             )
         except BaseException as error:
             # No ID can be returned, so the launch must not outlive the call (mirrors `run_persistent_command`).

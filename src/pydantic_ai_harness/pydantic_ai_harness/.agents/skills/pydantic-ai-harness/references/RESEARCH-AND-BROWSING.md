@@ -57,17 +57,16 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 
 from pydantic_ai_harness import Researcher
-from pydantic_ai_harness.researcher import DEFAULT_RESEARCHER_INSTRUCTIONS
 
 agent = Agent('test', capabilities=[LocalWorkspace('.'), Researcher()])
 
-custom = Researcher(instructions=DEFAULT_RESEARCHER_INSTRUCTIONS + 'Answer in French.\n')
+custom = Researcher(instructions='Answer in French.')
 ```
 
-`Researcher(*, instructions=DEFAULT_RESEARCHER_INSTRUCTIONS, subagents=None, store=None)`:
+`Researcher(*, instructions='', sub_agents=None, store=None)`:
 
-- `instructions`: replace the defaults with a string, or `None` for no instructions.
-- `subagents`: `None` = the built-in `researcher` delegate; `[]` disables delegation; or your own
+- `instructions`: appended to `DEFAULT_RESEARCHER_INSTRUCTIONS`, as on `Coder`.
+- `sub_agents`: `None` = the built-in `researcher` delegate; `[]` disables delegation; or your own
   `SubAgent` entries.
 - `store`: overflow store for `ToolOutputLimits`. `None` spills into the run's workspace under
   `.pydantic-ai-harness/tool-output/`.
@@ -115,7 +114,7 @@ head kept), `text_summary=False` (`True` or a format string prepends a `Summary:
 
 `ExaAgent` fields: `effort=None` (an `exa_py` `AgentEffort`, e.g. `'low'` or `'auto'`), `execution='inline'`
 (polls to completion inside the run) or `'external'`, `output_schema=None` (Pydantic model class, validated;
-or dict schema, not validated), `system_prompt=None`, `poll_interval=1000` ms and `timeout_ms=3_600_000`
+or dict schema, not validated), `system_prompt=None`, `poll_interval=1000` ms and `timeout=3600` s
 (both positive; the timeout applies to each run), `guidance=None`, `runs=None`.
 
 Gotchas:
@@ -415,7 +414,7 @@ Playwright routes service-worker requests through the guards unless
 `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Connections opened before attachment bypass
 them, as does a new WebSocket opened through the native `WebSocket` constructor that script running
 before attachment kept, and a page loaded before attachment can register a worker until it navigates.
-Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket`, `WebSocketStream`, and `WebTransport` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets and WebTransport that setup misses, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, and browser-generated reports and payment manifests stay outside the policy.
+Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket`, `WebSocketStream`, and `WebTransport` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets and WebTransport that setup misses, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, payment manifests, reports from a launched browser whose Playwright `--disable-features` list could not be read, and reports from a browser reached over `cdp_url` stay outside the policy.
 
 `EgressPolicy` (from `pydantic_ai_harness.playwright`) fields: `allowed_domains=None`,
 `blocked_domains=None`, `block_private_addresses=True`, `include_subdomains=True`,
@@ -487,9 +486,10 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 - Uploads are off by default: `FILE_UPLOAD_CDP_METHODS` (`DOM.setFileInputFiles`, `Page.setInterceptFileChooserDialog`,
   `Input.dispatchDragEvent`) are not in `DEFAULT_ALLOWED_CDP_METHODS`. To allow them, add them to `allowed_methods` and
   check each call with `await uploads_outside(method, params, root=root)` (e.g. in `before_tool_execute`), since a page
-  can send an uploaded file anywhere it may reach. It returns an `OutsideUpload` per file from outside `root`, following
-  symlinks, retrying relative and NUL paths, and counting network paths as outside without resolving them. Raise
-  `ModelRetry` (refuse) or `ApprovalRequired` (ask) when it is non-empty; the docs page has a `Hooks` example.
+  can send an uploaded file anywhere it may reach. It returns an `OutsideUpload` per file from outside `root` (every
+  file, with `root=None`), following symlinks, retrying relative and NUL paths, and counting network paths as outside
+  without resolving them. Raise `ModelRetry` (refuse) or `ApprovalRequired` (ask) when it is non-empty; the docs page
+  has a `Hooks` example.
 - By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
   run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome
   launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.

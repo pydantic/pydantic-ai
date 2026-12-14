@@ -383,37 +383,25 @@ class TestCodeMode:
         assert 'With `print()` output and a multimodal final expression' in description
 
     async def test_run_code_function_examples_are_expressions(self) -> None:
-        """Async, sync, and mixed function examples do not end on assignments."""
-        cases: list[tuple[FunctionToolset[object], tuple[str, ...], bool]] = [
-            (_build_function_toolset(add), ('e.g. `await tool_name(arg=value)`.',), True),
-            (
-                FunctionToolset[object](tools=[Tool(add, sequential=True)]),
-                ('e.g. `tool_name(arg=value)`.',),
-                False,
-            ),
-            (
-                FunctionToolset[object](tools=[Tool(add, sequential=True), Tool(greet)]),
-                ('e.g. `await tool_name(arg=value)`.', 'e.g. `tool_name(arg=value)`.'),
-                True,
-            ),
+        """Function examples, with or without `sequential` tools, do not end on assignments."""
+        cases: list[FunctionToolset[object]] = [
+            _build_function_toolset(add),
+            FunctionToolset[object](tools=[Tool(add, sequential=True)]),
+            FunctionToolset[object](tools=[Tool(add, sequential=True), Tool(greet)]),
         ]
 
-        for toolset, expected_examples, has_async in cases:
+        for toolset in cases:
             wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(toolset)
             assert isinstance(wrapper, CodeModeToolset)
 
             description = (await wrapper.get_tools(build_run_context(None)))['run_code'].tool_def.description
 
             assert description is not None
-            assert all(example in description for example in expected_examples)
+            assert 'e.g. `await tool_name(arg=value)`.' in description
             assert 'e.g. `result =' not in description
-            if has_async:
-                assert 'call them by name without redefining or importing them.' in description
-                assert '\n\nTo run' in description
-                assert 'concurrently, first `import asyncio`, then use `await asyncio.gather(...)`' in description
-            else:
-                assert 'Call them directly (do **not** redefine or import them).' in description
-                assert 'asyncio.gather' not in description
+            assert 'call them by name without redefining or importing them.' in description
+            assert '\n\nTo run' in description
+            assert 'concurrently, first `import asyncio`, then use `await asyncio.gather(...)`' in description
 
     async def test_run_code_executes_call_through_monty(self) -> None:
         """End-to-end: `run_code` runs Python in Monty and dispatches to a sync wrapped tool."""
@@ -1170,6 +1158,7 @@ class TestCodeMode:
             ),
             'max_memory': ({'max_memory': 8 * 1024 * 1024}, 'x = [0] * 50_000_000\nlen(x)'),
             'max_suspensions': ({'max_suspensions': 2}, 'await add(a=3, b=4)'),
+            'max_recursion_depth': ({'max_recursion_depth': 10}, 'def f(n):\n    return f(n + 1)\nf(0)'),
         }
         assert set(exhaust_by_limit) == set(CodeModeResourceLimits.__annotations__) - {'max_duration_secs'}, (
             'a new resource limit needs a case here, so that exhausting it is shown to still '
@@ -1506,9 +1495,9 @@ class TestCodeMode:
         assert 'Account for all 30 before retrying' in message
 
     async def test_exhausted_budget_on_sequential_tool_preserves_completed_calls(self) -> None:
-        """The budget refusal reaches the sandbox for inline-resolved tools too.
+        """The budget refusal reaches the sandbox for sequential tools too.
 
-        A `sequential=True` tool is rendered as `def` and resolved inline rather than deferred,
+        A `sequential=True` tool is settled when called rather than deferred to the await,
         so it takes a different dispatch path than the parallel case.
         """
         executed: list[int] = []
@@ -1532,7 +1521,7 @@ class TestCodeMode:
                     'done = []\n'
                     'for i in range(6):\n'
                     '    try:\n'
-                    '        done.append(record(value=i))\n'
+                    '        done.append(await record(value=i))\n'
                     '    except Exception:\n'
                     '        break\n'
                     'done'
@@ -1578,6 +1567,35 @@ class TestCodeMode:
             result = await wrapper.call_tool('run_code', {'code': 'await add(a=2, b=3)'}, ctx, tools['run_code'])
             assert result.return_value == 5
 
+    async def test_max_recursion_depth_caps_sandbox_call_depth(self) -> None:
+        wrapper = CodeMode[object](resource_limits={'max_recursion_depth': 10}).get_wrapper_toolset(
+            _build_function_toolset(add)
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+        recurse = 'def depth(n):\n    return 0 if n == 0 else 1 + depth(n - 1)\n'
+        result = await wrapper.call_tool('run_code', {'code': f'{recurse}depth(5)'}, ctx, tools['run_code'])
+        assert result.return_value == 5
+        with pytest.raises(ModelRetry, match='maximum recursion depth exceeded'):
+            await wrapper.call_tool('run_code', {'code': 'depth(20)'}, ctx, tools['run_code'])
+
+    async def test_max_recursion_depth_truncates_deeply_nested_tool_arguments(self) -> None:
+        received: list[object] = []
+
+        def save(items: list[object]) -> None:
+            """Record `items`."""
+            received.append(items)
+
+        wrapper = CodeMode[object](resource_limits={'max_recursion_depth': 3}).get_wrapper_toolset(
+            _build_function_toolset(save)
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+        await wrapper.call_tool('run_code', {'code': 'await save(items=[[[[1]]]])'}, ctx, tools['run_code'])
+        assert received == [[[['<deeply nested>']]]]
+
     def test_max_duration_secs_is_a_deprecated_alias(self) -> None:
         renamed = r"resource_limits=\{'max_duration_secs': \.\.\.\}\)` has been renamed"
         with pytest.warns(HarnessDeprecationWarning, match=rf'`CodeMode\({renamed}'):
@@ -1603,7 +1621,7 @@ class TestCodeMode:
         stale.resource_limits = {'max_duration_secs': 5}
         with pytest.raises(
             UserError,
-            match=r"key\(s\): \['max_duration_secs'\]\. Valid keys are \['max_duration_seconds', 'max_memory', 'max_suspensions'\]",
+            match=r"key\(s\): \['max_duration_secs'\]\. Valid keys are \['max_duration_seconds', 'max_memory', 'max_recursion_depth', 'max_suspensions'\]",
         ):
             await stale.__aenter__()
 
@@ -1630,6 +1648,9 @@ class TestCodeMode:
             ({'max_suspensions': 10.0}, '`max_suspensions` must be an integer of at least 1 and below'),
             ({'max_suspensions': True}, '`max_suspensions` must be an integer of at least 1 and below'),
             ({'max_suspensions': None}, '`max_suspensions` must be an integer of at least 1 and below'),
+            ({'max_recursion_depth': 0}, '`max_recursion_depth` must be an integer of at least 1 and below'),
+            ({'max_recursion_depth': None}, '`max_recursion_depth` must be an integer of at least 1 and below'),
+            ({'max_recursion_depth': True}, '`max_recursion_depth` must be an integer of at least 1 and below'),
             ({'max_memory': 256.0}, '`max_memory` must be a positive integer number of bytes below'),
             ({'max_memory': True}, '`max_memory` must be a positive integer number of bytes below'),
             ({'max_duration_seconds': True}, '`max_duration_seconds` must be a positive number of seconds below'),
@@ -3997,7 +4018,7 @@ class TestCodeMode:
 
         async def runner() -> None:
             with scope:
-                code = 'a = blocker()\nb = cleanup_tool()\nbarrier()'
+                code = 'a = blocker()\nb = cleanup_tool()\nawait barrier()'
                 await wrapper.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
 
         task = asyncio.create_task(runner())
@@ -4046,9 +4067,9 @@ class TestCodeMode:
     # Sequential tool resolution
     # ---------------------------------------------------------------------------
 
-    async def test_sequential_tool_rendered_as_sync_and_resolved_inline(self) -> None:
-        """A tool with `sequential=True` is rendered as `def` (sync) and
-        resolved inline at FunctionSnapshot via `resume({'return_value': ...})`."""
+    async def test_sequential_tool_rendered_as_async_and_awaited(self) -> None:
+        """A tool with `sequential=True` is rendered as `async def` like any other, and `await` returns
+        its value (#17251)."""
 
         class _SeqToolset(AbstractToolset[object]):
             """Marks add as sequential; greet stays parallel."""
@@ -4077,17 +4098,14 @@ class TestCodeMode:
         tools = await seq_wrapper.get_tools(ctx)
         run_code = tools['run_code']
 
-        # Sequential tool rendered as `def`, parallel tool as `async def`.
         desc = run_code.tool_def.description or ''
-        assert 'def add(' in desc
-        assert 'async def add(' not in desc
+        assert 'async def add(' in desc
         assert 'async def greet(' in desc
 
-        # Sequential tool called without `await`, parallel with `await`.
         result = await seq_wrapper.call_tool(
             'run_code',
             {
-                'code': 'result_add = add(a=1, b=2)\nresult_greet = await greet(name="World")\n[result_add, result_greet]'
+                'code': 'result_add = await add(a=1, b=2)\nresult_greet = await greet(name="World")\n[result_add, result_greet]'
             },
             ctx,
             run_code,
@@ -4134,14 +4152,14 @@ class TestCodeMode:
         ctx = await build_ctx(None, seq_wrapper)
         tools = await seq_wrapper.get_tools(ctx)
 
-        # Start a parallel call (greet, async def), then call a sequential tool (add, def).
+        # Start a parallel call (greet), then call a sequential tool (add).
         # The barrier should await greet before dispatching add.
         result = await seq_wrapper.call_tool(
             'run_code',
             {
                 'code': (
                     'future_greet = greet(name="World")\n'
-                    'result_add = add(a=1, b=2)\n'
+                    'result_add = await add(a=1, b=2)\n'
                     'result_greet = await future_greet\n'
                     '[result_add, result_greet]'
                 )
@@ -4151,7 +4169,7 @@ class TestCodeMode:
         )
         assert result.return_value == [3, 'Hello, World!']
 
-        # Both calls recorded in metadata -- greet resolved at barrier, add resolved inline.
+        # Both calls recorded in metadata -- greet resolved at barrier, add settled at its call.
         assert result.metadata['code_mode'] is True
         calls = result.metadata['tool_calls']
         returns = result.metadata['tool_returns']
@@ -4164,8 +4182,53 @@ class TestCodeMode:
         for tc_id in calls:
             assert returns[tc_id].content in (3, 'Hello, World!')
 
+    async def test_sequential_tool_result_and_error_arrive_at_the_await(self) -> None:
+        """A sequential tool's result and error are delivered at the `await`, not at the call.
+
+        That it finishes at its call, before the next call starts, is pinned by the Temporal activity order
+        in `test_remote_turns_resume_calls_in_place`.
+        """
+
+        async def first() -> str:
+            """Returns a value."""
+            return 'one'
+
+        async def broken() -> str:
+            """Fails."""
+            raise ValueError('boom')
+
+        wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(
+            FunctionToolset[object](tools=[Tool(first, sequential=True), Tool(broken, sequential=True)])
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        run_code = (await wrapper.get_tools(ctx))['run_code']
+
+        result = await wrapper.call_tool('run_code', {'code': 'pending = first()\nawait pending'}, ctx, run_code)
+
+        assert result.return_value == 'one'
+
+        result = await wrapper.call_tool(
+            'run_code',
+            {
+                'code': (
+                    'pending = broken()\n'
+                    'where = "at the call"\n'
+                    'try:\n'
+                    '    await pending\n'
+                    'except ValueError:\n'
+                    '    where = "at the await"\n'
+                    'where'
+                )
+            },
+            ctx,
+            run_code,
+        )
+
+        assert result.return_value == 'at the await'
+
     async def test_sequential_tool_error_surfaces_as_model_retry(self) -> None:
-        """An error from a sequential tool (resolved inline) surfaces as ModelRetry."""
+        """An error from an awaited sequential tool surfaces as ModelRetry."""
 
         class _SeqToolset(AbstractToolset[object]):
             def __init__(self) -> None:
@@ -4189,10 +4252,10 @@ class TestCodeMode:
         tools = await seq_wrapper.get_tools(ctx)
         run_code = tools['run_code']
         # Make a successful call so the REPL is no longer fresh (type checking skipped).
-        await seq_wrapper.call_tool('run_code', {'code': 'add(a=1, b=2)'}, ctx, run_code)
+        await seq_wrapper.call_tool('run_code', {'code': 'await add(a=1, b=2)'}, ctx, run_code)
         # Now bad args go through the runtime path in sequential resolution.
         with pytest.raises(ModelRetry, match='Runtime error'):
-            await seq_wrapper.call_tool('run_code', {'code': "add(a='bad', b=3)"}, ctx, run_code)
+            await seq_wrapper.call_tool('run_code', {'code': "await add(a='bad', b=3)"}, ctx, run_code)
 
     async def test_global_sequential_mode_forces_sequential_resolution(self) -> None:
         """When the parallel execution mode is `sequential`, tool calls inside the
@@ -4221,7 +4284,7 @@ class TestCodeMode:
 
     async def test_global_sequential_overrides_per_tool_sequential(self) -> None:
         """When global sequential mode is active AND a tool has `sequential=True`,
-        the tool is deferred (not resolved inline) and handled via FutureSnapshot."""
+        the tool is still rendered as `async def` and awaited."""
 
         class _SeqToolset(AbstractToolset[object]):
             def __init__(self) -> None:
@@ -4247,13 +4310,10 @@ class TestCodeMode:
             tools = await seq_wrapper.get_tools(ctx)
             run_code = tools['run_code']
 
-            # Per-tool sequential renders as `def`, but global mode uses deferred path.
             desc = run_code.tool_def.description or ''
-            assert 'def add(' in desc
-            assert 'async def add(' not in desc
+            assert 'async def add(' in desc
 
-            # The tool still works -- global sequential resolves at FutureSnapshot.
-            result = await seq_wrapper.call_tool('run_code', {'code': 'add(a=5, b=7)'}, ctx, run_code)
+            result = await seq_wrapper.call_tool('run_code', {'code': 'await add(a=5, b=7)'}, ctx, run_code)
             assert result.return_value == 12
 
     async def test_restart_with_invalid_code_clears_repl_for_retry(self) -> None:
