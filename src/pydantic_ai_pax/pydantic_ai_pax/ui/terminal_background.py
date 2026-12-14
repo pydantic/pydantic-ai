@@ -5,6 +5,7 @@ import re
 import select
 import sys
 import time
+from typing import NamedTuple
 
 from prompt_toolkit.application.current import get_app_session
 from prompt_toolkit.input.typeahead import store_typeahead
@@ -29,9 +30,20 @@ _TIMEOUT = 0.5
 """How long to wait for a terminal that answers neither query, such as one behind a slow SSH link."""
 
 
-def terminal_background() -> str | None:
-    """The background as `#RRGGBB`: what the terminal reports, else what `COLORFGBG` says, else `None` (unknown)."""
-    return _reported() or _from_colorfgbg(os.getenv('COLORFGBG', ''))
+class TerminalBackground(NamedTuple):
+    """The terminal's background, and whether the terminal itself said so."""
+
+    colour: str | None
+    """`#RRGGBB`, or `None` when unknown."""
+    reported: bool
+    """Whether `colour` is the terminal's OSC 11 answer, not a guess from `COLORFGBG`, which says only light or dark."""
+
+
+def terminal_background() -> TerminalBackground:
+    """The background: what the terminal reports, else what `COLORFGBG` says, else unknown."""
+    if (reported := _reported()) is not None:
+        return TerminalBackground(colour=reported, reported=True)
+    return TerminalBackground(colour=_from_colorfgbg(os.getenv('COLORFGBG', '')), reported=False)
 
 
 def _reported() -> str | None:
@@ -63,7 +75,7 @@ def _read(*, query: bytes, timeout: float) -> bytes:
     saved = termios.tcgetattr(0)
     modes = termios.tcgetattr(0)
     modes[3] &= ~(termios.ICANON | termios.ECHO)  # The reply is read as it comes, and is not echoed.
-    modes[0] &= ~termios.ICRNL  # Enter typed meanwhile stays Enter for the prompt, not Ctrl-J.
+    modes[0] &= ~termios.ICRNL  # Enter typed meanwhile stays Enter for the prompt, not Ctrl+J.
     termios.tcsetattr(0, termios.TCSANOW, modes)
     try:
         os.write(1, query)

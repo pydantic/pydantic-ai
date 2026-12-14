@@ -39,6 +39,7 @@ from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, model_setti
 from pydantic_ai_pax.ui.prompt.live_prompt import PromptWakeup
 from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.block_diff import BlockDiffRenderer
 from tests.pax.menu_script import Script, pick, typed
 from tests.pax.test_tasks import task
 
@@ -140,7 +141,7 @@ async def test_plugin_commands_wait_for_a_running_delegated_task(
 async def test_double_interrupt_during_a_background_report_turn_exits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A settled background report starts a turn on its own; pressing Ctrl-C twice there quits Pax."""
+    """A settled background report starts a turn on its own; pressing Ctrl+C twice there quits Pax."""
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'Reading the report'
@@ -195,7 +196,9 @@ async def test_model_string_and_non_command_plugin(tmp_path: Path, monkeypatch: 
     )
 
 
-@pytest.mark.parametrize('provider', ['openrouter', 'vllm', 'github-copilot'])
+@pytest.mark.parametrize(
+    'provider', ['openrouter', 'openai-compatible', 'anthropic-compatible', 'vllm', 'github-copilot']
+)
 async def test_connected_provider_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
     inputs(monkeypatch, ['hello', '/exit'])
     loop_thread = threading.get_ident()
@@ -205,7 +208,8 @@ async def test_connected_provider_resolution(tmp_path: Path, monkeypatch: pytest
         assert name == f'{provider}:test'
         return TestModel(custom_output_text='Connected response')
 
-    monkeypatch.setattr(f'pydantic_ai_pax.models.{provider.replace("-", "_")}.model', model)
+    module = {'openrouter': 'openrouter', 'github-copilot': 'github_copilot'}.get(provider, 'compatible')
+    monkeypatch.setattr(f'pydantic_ai_pax.models.{module}.model', model)
     output = io.StringIO()
     await chat(
         Agent(TestModel()),
@@ -316,7 +320,7 @@ async def test_codex_login_and_turns_share_lazy_auth(tmp_path: Path, monkeypatch
         instances.append(self)
         return 'Signed in.'
 
-    def model(self: CodexAuth, name: str) -> TestModel:
+    async def model(self: CodexAuth, name: str) -> TestModel:
         assert name == 'openai-codex:test'
         instances.append(self)
         return TestModel(custom_output_text='Connected response')
@@ -383,3 +387,24 @@ async def test_banner_keeps_brand_colours_under_every_theme(
         line.get_style_at_offset(console, len(line.plain) - len(line.plain.lstrip())).color for line in logo_rows
     ]
     assert colours == [Color.parse(colour) for colour in expected]
+
+
+@pytest.mark.parametrize(('commands', 'filled'), [([], False), (['/set display.diff_blocks true'], True)])
+async def test_set_diff_blocks_fills_the_next_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[str], filled: bool
+) -> None:
+    """`/set display.diff_blocks` reaches the renderer the shell paints its next diff with."""
+    renderers: list[type] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        renderers.append(type(theme.diff_renderer(width=20)))
+        yield 'done'
+
+    inputs(monkeypatch, [*commands, 'edit', '/exit'])
+    await chat(
+        Agent(FunctionModel(stream_function=respond)),
+        deps=None,
+        console=Console(file=io.StringIO()),
+        store=SettingsStore(tmp_path / 'config.db'),
+    )
+    assert [renderer is BlockDiffRenderer for renderer in renderers] == [filled]

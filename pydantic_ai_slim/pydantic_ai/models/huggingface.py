@@ -9,11 +9,16 @@ from typing import Any, Literal, assert_never, cast, overload
 
 from typing_extensions import TypedDict
 
-from .. import ModelAPIError, UnexpectedModelBehavior, _model_errors, _utils, usage
+from .. import ModelAPIError, _model_errors, _utils, usage
 from .._run_context import RunContext
 from .._thinking_part import split_content_into_text_and_thinking
 from .._utils import guard_tool_call_id as _guard_tool_call_id
-from ..exceptions import ModelHTTPError, ModelOverloadedError
+from ..exceptions import (
+    ModelEmptyResponseError,
+    ModelHTTPError,
+    ModelOverloadedError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
+)
 from ..messages import (
     AudioUrl,
     BinaryContent,
@@ -205,6 +210,7 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
     _unsupported_file_inputs = frozenset({'document', 'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
 
     unsupported_settings = frozenset(
         {'extra_headers', 'max_retries', 'parallel_tool_calls', 'service_tier', 'timeout', 'top_k'}
@@ -347,6 +353,11 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
 
     def _process_response(self, response: ChatCompletionOutput) -> ModelResponse:
         """Process a non-streamed response, and prepare a message to return."""
+        if not response.choices:
+            # `huggingface_hub`'s inference types subclass `dict`, so the response serves as the body as is.
+            raise ModelEmptyResponseError(
+                self.model_name, f'Empty response from {self.system}: no choices', body=response
+            )
         choice = response.choices[0]
         content = choice.message.content
         tool_calls = choice.message.tool_calls
@@ -392,9 +403,7 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
         with _map_api_errors(self.model_name), map_decode_errors(self.model_name):
             first_chunk = await peekable_response.peek()
         if isinstance(first_chunk, _utils.Unset):
-            raise UnexpectedModelBehavior(  # pragma: no cover
-                'Streamed response ended without content or tool calls'
-            )
+            raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
 
         # huggingface_hub types streaming responses as AsyncIterable, but the stream=True
         # response is an async generator at runtime.
@@ -546,7 +555,7 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
             if isinstance(part, SystemPromptPart):
                 yield ChatCompletionInputMessage.parse_obj_as_instance({'role': 'system', 'content': part.content})  # pyright: ignore[reportUnknownMemberType]
             elif isinstance(part, UserPromptPart):
-                yield await self._map_user_prompt(part)
+                yield await self._map_user_prompt(part, model_name=self.model_name)
             elif isinstance(part, ToolReturnPart):
                 tool_text, tool_file_content = part.model_response_str_and_user_content()
                 file_content.extend(tool_file_content)
@@ -567,10 +576,10 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
             else:
                 assert_never(part)
         if file_content:
-            yield await self._map_user_prompt(UserPromptPart(content=file_content))
+            yield await self._map_user_prompt(UserPromptPart(content=file_content), model_name=self.model_name)
 
     @staticmethod
-    async def _map_user_prompt(part: UserPromptPart) -> ChatCompletionInputMessage:
+    async def _map_user_prompt(part: UserPromptPart, *, model_name: str) -> ChatCompletionInputMessage:
         content: str | list[ChatCompletionInputMessageChunk]
         if isinstance(part.content, str):
             content = part.content
@@ -585,13 +594,21 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
                     case BinaryContent():
                         content.append(HuggingFaceModel._map_binary_content(item))
                     case AudioUrl():
-                        raise NotImplementedError('AudioUrl is not supported for Hugging Face')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            model_name, 'audio_input', 'AudioUrl is not supported for Hugging Face'
+                        )
                     case DocumentUrl():
-                        raise NotImplementedError('DocumentUrl is not supported for Hugging Face')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            model_name, 'document_input', 'DocumentUrl is not supported for Hugging Face'
+                        )
                     case VideoUrl():
-                        raise NotImplementedError('VideoUrl is not supported for Hugging Face')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            model_name, 'video_input', 'VideoUrl is not supported for Hugging Face'
+                        )
                     case UploadedFile():
-                        raise NotImplementedError('UploadedFile is not supported for Hugging Face')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            model_name, 'uploaded_file_input', 'UploadedFile is not supported for Hugging Face'
+                        )
                     case CachePoint():
                         # Hugging Face doesn't support prompt caching via CachePoint
                         pass

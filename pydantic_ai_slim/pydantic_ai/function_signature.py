@@ -23,15 +23,18 @@ __all__ = (
 import keyword
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal, TypeAlias, assert_never, cast
 
-# Set during rendering and consulted by TypeSignature.display_name. Not being empty means some names had to change,
-# so a type uses the name `get_conflicting_type_names` stored on it. The mapping (e.g. {'User': 'tool_a_User'}) is only
-# the fallback for a set of names that call didn't resolve.
-_type_name_overrides: ContextVar[dict[str, str]] = ContextVar('_type_name_overrides', default={})
+# Set during rendering and consulted by `TypeSignature.display_name`. A type uses the name `get_conflicting_type_names`
+# gave it when rendering with the set that call returned. The mapping (e.g. {'User': 'tool_a_User'}) covers the types
+# such a set has no name for, and all of them when rendering with any other set.
+_type_name_overrides: ContextVar[tuple[_RenamedTypes, dict[str, str]]] = ContextVar(
+    '_type_name_overrides', default=({}, {})
+)
 
 # =============================================================================
 # Type expression tree
@@ -189,16 +192,14 @@ class TypeSignature:
 
     fields: dict[str, TypeFieldSignature] = field(default_factory=dict[str, TypeFieldSignature])
     kind: Literal['type'] = 'type'
-    # Set by `FunctionSignature.get_conflicting_type_names` when this type's name has to change.
-    # Left out of `__init__`, `repr` and `==`: it comes from the signatures rendered together, not from the type.
-    _resolved_name: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def display_name(self) -> str:
         """The type name, or the one rendering context calls for when some names have to change."""
-        overrides = _type_name_overrides.get()
-        if overrides and self._resolved_name:
-            return self._resolved_name
+        renamed, overrides = _type_name_overrides.get()
+        entry = renamed.get(id(self))
+        if entry is not None and entry[0] is self:
+            return entry[1]
         return overrides.get(self.name, self.name)
 
     def __str__(self) -> str:
@@ -213,12 +214,12 @@ class TypeSignature:
         Args:
             owner_name: The owning tool name, used to build prefixed type names
                 for conflicting types (e.g. `get_user_Address`).
-            conflicting_type_names: The set returned by a `get_conflicting_type_names` call made
-                just before rendering. Only effective when `owner_name` is also provided.
+            conflicting_type_names: The set returned by `get_conflicting_type_names`.
+                Only effective when `owner_name` is also provided.
         """
         if owner_name and conflicting_type_names:
             overrides = {n: f'{owner_name}_{n}' for n in conflicting_type_names}
-            token = _type_name_overrides.set(overrides)
+            token = _type_name_overrides.set((_renamed_types(conflicting_type_names), overrides))
             try:
                 return self._render_definition()
             finally:
@@ -267,6 +268,22 @@ class TypeSignature:
             if str(f.type) != str(other_f.type):
                 return False
         return True
+
+
+# New names by the `id` of the type they're for. The type is kept next to its name because a copy of the mapping still
+# has the original types' ids, which can belong to other types by then.
+_RenamedTypes: TypeAlias = Mapping[int, tuple[TypeSignature, str]]
+
+
+class _ResolvedTypeNames(frozenset[str]):
+    """The set `get_conflicting_type_names` returns, with the name it gave each type it renamed."""
+
+    renamed: _RenamedTypes = MappingProxyType({})
+    """Empty for a set built by calling this type, like `type(names)(names)`, which carries no new names."""
+
+
+def _renamed_types(conflicting_type_names: frozenset[str]) -> _RenamedTypes:
+    return conflicting_type_names.renamed if isinstance(conflicting_type_names, _ResolvedTypeNames) else {}
 
 
 @dataclass(kw_only=True)
@@ -337,13 +354,13 @@ class FunctionSignature:
             name: The function name (also used for dedup prefix resolution). Falls back to `self.name`.
             description: Optional docstring to include. Falls back to `self.description`.
             is_async: Override async rendering. If `None`, uses `self.is_async`.
-            conflicting_type_names: The set returned by a `get_conflicting_type_names` call made just before rendering.
-                Types named by the last such call use those names whenever any non-empty set is passed.
+            conflicting_type_names: The set returned by `get_conflicting_type_names`, whose names the types use.
+                With any other set, a type whose name is in the set takes the function name as a prefix.
         """
         render_name = name or self.name
         description = description if description is not None else self.description
         overrides = {n: f'{render_name}_{n}' for n in conflicting_type_names}
-        token = _type_name_overrides.set(overrides)
+        token = _type_name_overrides.set((_renamed_types(conflicting_type_names), overrides))
         try:
             return self._render(body, name=render_name, description=description, is_async=is_async)
         finally:
@@ -452,11 +469,13 @@ class FunctionSignature:
         A type keeps its name unless a different type has it too. Then it takes the name of the
         first tool using it as a prefix (e.g. `get_user_Address`), and a number if that is taken.
 
-        The new names are stored on the types, and apply when this set is passed on to
-        `FunctionSignature.render(conflicting_type_names=...)`. Render straight after this
-        call, as resolving a signature again, among other signatures, replaces them.
+        Returns the set of type names that had to change. It carries the new names, which apply
+        when this set itself is passed on to `FunctionSignature.render(conflicting_type_names=...)`.
+        A set derived from it, like `names | other` or `frozenset(names)`, carries no new names:
+        rendering with one prefixes each type in it with the name of the function rendered.
 
-        Returns the set of type names that had to change.
+        Render before resolving any of these signatures again, among other signatures: that can
+        replace their types with identical ones this set has no names for.
 
         Use `collect_unique_referenced_types()` when rendering to emit each
         definition once.
@@ -469,17 +488,19 @@ class FunctionSignature:
 
         # Names that stay are taken before any is generated, so a generated name can't take a real one.
         used = counts.keys() - conflicting
+        renamed: dict[int, tuple[TypeSignature, str]] = {}
         for type_sig in types:
-            resolved = None
             if type_sig.name in conflicting:
                 base = resolved = f'{owners[id(type_sig)]}_{type_sig.name}'
                 suffix = 2
                 while resolved in used:
                     resolved, suffix = f'{base}_{suffix}', suffix + 1
                 used.add(resolved)
-            # The only place that sets this attribute: resolving names is this method's job.
-            type_sig._resolved_name = resolved  # pyright: ignore[reportPrivateUsage]
-        return frozenset(conflicting)
+                renamed[id(type_sig)] = (type_sig, resolved)
+
+        resolved_names = _ResolvedTypeNames(conflicting)
+        resolved_names.renamed = renamed
+        return resolved_names
 
     @staticmethod
     def _unify_identical_types(signatures: list[FunctionSignature]) -> None:
@@ -541,11 +562,11 @@ class FunctionSignature:
     ) -> list[str]:
         """Render unique TypedDict definitions for a set of function signatures.
 
-        A type whose name had to change uses the one `get_conflicting_type_names` stored on it:
+        A type whose name had to change uses the one `get_conflicting_type_names` gave it:
         a tool-name prefix (e.g. `get_user_Address`), and a number if that is taken too.
 
         Args:
-            signatures: The function signatures, straight after `get_conflicting_type_names`.
+            signatures: The function signatures passed to `get_conflicting_type_names`.
             conflicting_type_names: The set returned by `get_conflicting_type_names`.
 
         Returns:

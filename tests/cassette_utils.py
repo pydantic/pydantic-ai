@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard
@@ -129,15 +129,23 @@ def canonical_prefix_blocks(body: dict[str, Any], url: str) -> tuple[str, list[P
         # must not be pooled with it, so match the endpoint exactly rather than as a substring. The
         # trailing segment keeps every host's create endpoint (`api.openai.com`, Azure, OpenRouter).
         # Imported here because the benchmarks load this module and must not depend on the OpenAI profile.
-        from pydantic_ai.profiles.openai import _GPT_6_2_MODEL_PREFIXES  # pyright: ignore[reportPrivateUsage]
+        from pydantic_ai.profiles.openai import (
+            _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+        )
 
-        # `gpt-6.2-sol` and `gpt-6.2-astra` put the top-level `instructions` after `input`, outside the cached prefix.
-        if not str(body.get('model', '')).startswith(_GPT_6_2_MODEL_PREFIXES):
+        # `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra` put the top-level `instructions` after `input`, outside the
+        # cached prefix.
+        if not str(body.get('model', '')).startswith(_INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES):
             add('system', body.get('instructions'))
         add('tools', body.get('tools'))
         input_ = body.get('input')
         add('messages', input_ if isinstance(input_, list) else [input_] if input_ is not None else None)
         return 'openai-responses', blocks
+    if path.endswith('/interactions'):
+        add('tools', body.get('tools'))
+        add('system', body.get('system_instruction'))
+        add('messages', body.get('input'))
+        return 'google-interactions', blocks
     if 'generativelanguage' in host or ':generateContent' in path or ':streamGenerateContent' in path:
         add('tools', body.get('tools'))
         add('system', body.get('systemInstruction') or body.get('system_instruction'))
@@ -180,6 +188,8 @@ def is_new_user_turn(block: str) -> bool:
         message = json.loads(block)
     except json.JSONDecodeError:
         return False
+    if is_str_dict(message) and message.get('type') == 'user_input':
+        return True
     if not is_str_dict(message) or message.get('role') != 'user':
         return False
     content = message.get('content')
@@ -622,3 +632,8 @@ class CassetteContext:
                 f'but expected after index {last_index} (ordering violation)'
             )
             last_index = current_index
+
+
+def sse_event(event: str, data: Mapping[str, object]) -> str:
+    """One server-sent event, as a mock transport streams it."""
+    return f'event: {event}\ndata: {json.dumps(data)}\n\n'

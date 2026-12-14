@@ -40,7 +40,6 @@ from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu, open_plugins_menu
 from tests.pax.conftest import stored_accounts
 from tests.pax.dialog_script import Answer, Asked, Back, Confirm, Finish, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
-from tests.pax.test_workspace_defaults import per_run
 
 Vault = dict[tuple[str, str], str]
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'notion')
@@ -107,7 +106,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, width=200, force_terminal=True, color_system=None),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 
@@ -123,7 +122,8 @@ class Shell:
     async def capability(self) -> Notion[None] | None:
         """What a run gets from the per-run factory the plugin registers."""
         [capability] = self.loader.capabilities()
-        result = per_run(capability)(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
+        assert callable(capability)
+        result = capability(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
         assert inspect.isawaitable(result)
         connected = await result
         assert connected is None or (isinstance(connected, Notion) and connected.defer_loading)
@@ -485,7 +485,7 @@ async def test_invalid_selection_fails_closed_and_the_menu_offers_a_new_choice(t
     save_codex_credentials(account='notion', value='{"token": "ntn-inline"}')
     shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('notion')
-    with pytest.raises(UserError, match='selection is invalid'):
+    with pytest.raises(UserError, match='key choice is invalid'):
         await shell.built()
     assert shell.output.getvalue() == '', 'the run reports the invalid selection instead'
     menu = source(auth='key')

@@ -17,6 +17,7 @@ import anyio
 from typing_extensions import TypeVar
 
 from .._http import AsyncHTTPClient
+from .._utils import redact_url
 from ..exceptions import UserError
 from ..profiles import ModelProfile
 
@@ -77,6 +78,12 @@ class Provider(ABC, Generic[InterfaceClient]):
     _own_client_loop: asyncio.AbstractEventLoop | None = None
     _entered_count: int = 0
     _model_id_namespace: str | None = None
+    _pricing_provider: str | None = None
+    """The `genai-prices` provider this provider's responses are priced as, when it isn't `name`.
+
+    Set for a Pydantic AI Gateway route that speaks another provider's API, like the OpenAI-compatible
+    `doubleword` route: its responses keep `name` as their `provider_name`, which history replay keys on.
+    """
 
     @functools.cached_property
     def _enter_lock(self) -> anyio.Lock:
@@ -84,6 +91,31 @@ class Provider(ABC, Generic[InterfaceClient]):
         # it's first used; deferring creation until first access ensures it binds to the correct
         # running loop and avoids issues with Temporal's workflow sandbox.
         return anyio.Lock()
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        """The name this provider class has in an [agent spec](../agent-spec.md#models-with-a-configured-provider).
+
+        Defaults to the class name without its `Provider` suffix, like `'OpenAICompatible'` for
+        [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider].
+        Return `None` to opt out of spec-based construction.
+        """
+        return cls.__name__.removesuffix('Provider')
+
+    @classmethod
+    def from_spec(cls, *args: Any, **kwargs: Any) -> Self:
+        """Create the provider from the arguments in an agent spec. Defaults to `cls(*args, **kwargs)`.
+
+        The spec's JSON schema is derived from the parameters of this method if it's overridden, and from
+        `__init__` otherwise, including in a subclass that redefines `__init__` but not this method. A spec can
+        only set named parameters with type annotations, and its arguments are validated against those types.
+        Parameters whose types have no JSON schema, like client objects, are left out. A parameter that accepts a
+        [`SecretStr`][pydantic.SecretStr] can only be set from an environment variable, as `{env: VAR_NAME}`, and
+        receives the value as a `SecretStr`.
+
+        Override this when `__init__` takes parameters a spec shouldn't set.
+        """
+        return cls(*args, **kwargs)
 
     @property
     @abstractmethod
@@ -150,10 +182,13 @@ class Provider(ABC, Generic[InterfaceClient]):
         client tool calls, is sent either way.
 
         Defaults to comparing `provider_url` with [`base_url`][pydantic_ai.providers.Provider.base_url], ignoring
-        the case of the scheme and host, a default port and a trailing `/`. Override this when two URLs reach the
-        same stored state, like a proxy alias for the API.
+        the case of the scheme and host, a default port, a trailing `/` and user info. Query values are compared by
+        the short digests that `provider_url` records in their place, so two values with the same digest count as
+        one endpoint, and a value already in the `REDACTED-<8 hex>` form stands for itself. The path is compared as
+        recorded, and `provider_url` records it as is. Override this when two URLs reach the same stored state, like a
+        proxy alias for the API.
         """
-        return _normalized_url(provider_url) == _normalized_url(self.base_url)
+        return _normalized_url(redact_url(provider_url)) == _normalized_url(redact_url(self.base_url))
 
     @property
     def model_id_namespace(self) -> str:
@@ -245,13 +280,15 @@ class Provider(ABC, Generic[InterfaceClient]):
         if self._entered_count == 0:
             # No matching `__aenter__` - keep this a no-op so the provider can be re-entered cleanly.
             return
-        async with self._enter_lock:
-            self._entered_count -= 1
-            if self._entered_count == 0 and self._own_http_client is not None:
-                await self._own_http_client.aclose()
+        # Shielded so an exit inside a cancelled scope still releases its entry and closes the client.
+        with anyio.CancelScope(shield=True):
+            async with self._enter_lock:
+                self._entered_count -= 1
+                if self._entered_count == 0 and self._own_http_client is not None:
+                    await self._own_http_client.aclose()
 
     def __repr__(self) -> str:
-        return f'{self.__class__.__name__}(name={self.name}, base_url={self.base_url})'  # pragma: lax no cover
+        return f'{self.__class__.__name__}(name={self.name}, base_url={redact_url(self.base_url)})'
 
 
 def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
@@ -281,7 +318,7 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .deepseek import DeepSeekProvider
 
             return DeepSeekProvider
-        case 'openrouter':
+        case 'openrouter' | 'openrouter-decisions':
             from .openrouter import OpenRouterProvider
 
             return OpenRouterProvider
@@ -293,7 +330,7 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .azure import AzureProvider
 
             return AzureProvider
-        case 'google' | 'google-decisions':
+        case 'google' | 'google-interactions' | 'google-decisions':
             from .google import GoogleProvider
 
             return GoogleProvider
@@ -333,6 +370,10 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .system_one import SystemOneProvider
 
             return SystemOneProvider
+        case 'cloudflare' | 'cloudflare-decisions':
+            from .cloudflare import CloudflareProvider
+
+            return CloudflareProvider
         case 'crusoe':
             from .crusoe import CrusoeProvider
 
@@ -373,6 +414,7 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .ollama import OllamaProvider
 
             return OllamaProvider
+        # TODO(v3): remove `GitHubProvider`
         case 'github':
             from .github import GitHubProvider  # pyright: ignore[reportDeprecated]
 

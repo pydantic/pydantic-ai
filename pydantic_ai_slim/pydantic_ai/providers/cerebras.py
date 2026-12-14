@@ -4,7 +4,10 @@ import os
 from collections.abc import Callable
 from typing import overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
@@ -78,6 +81,14 @@ class CerebrasProvider(_OpenAISDKProvider):
         # message content, not in a separate `reasoning` field; gpt-oss follows Harmony rules and keeps `'auto'`.
         # https://inference-docs.cerebras.ai/capabilities/reasoning
         send_back_thinking_parts = 'tags' if model_name_lower.startswith('zai') else 'auto'
+        # Only gpt-oss gets `reasoning_format='hidden'` here. GLM 5.3 Flash also supports it but is served only on
+        # dedicated endpoints addressed by endpoint ID, and Qwen, Kimi and Gemma don't support `hidden`.
+        # https://inference-docs.cerebras.ai/capabilities/reasoning
+        omit_thinking_profile = (
+            OpenAIModelProfile(openai_chat_thinking_summary_false_body={'reasoning_format': 'hidden'})
+            if model_name_lower.startswith('gpt-oss')
+            else None
+        )
         reasoning_efforts = (
             OpenAIModelProfile(
                 openai_reasoning_efforts=frozenset(('low', 'high', 'max')),
@@ -99,6 +110,7 @@ class CerebrasProvider(_OpenAISDKProvider):
                 thinking_always_enabled=is_always_on_reasoning,
                 openai_chat_send_back_thinking_parts=send_back_thinking_parts,
             ),
+            omit_thinking_profile,
             reasoning_efforts,
             special_token_route_profile('cerebras', model_name),
         )
@@ -107,10 +119,12 @@ class CerebrasProvider(_OpenAISDKProvider):
     def __init__(self, *, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, base_url: str | None = None) -> None: ...
+    def __init__(self, *, api_key: str | SecretStr, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, base_url: str | None = None, http_client: _OpenAIHTTPClient) -> None: ...
+    def __init__(
+        self, *, api_key: str | SecretStr, base_url: str | None = None, http_client: _OpenAIHTTPClient
+    ) -> None: ...
 
     @overload
     def __init__(self, *, base_url: str | None = None, http_client: _OpenAIHTTPClient) -> None: ...
@@ -121,7 +135,7 @@ class CerebrasProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
@@ -135,6 +149,7 @@ class CerebrasProvider(_OpenAISDKProvider):
             openai_client: An existing `AsyncOpenAI` client to use. If provided, `api_key`, `base_url` and `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
+        api_key = secret_value(api_key)
         api_key = api_key or os.getenv('CEREBRAS_API_KEY')
         if not api_key and openai_client is None:
             raise UserError(

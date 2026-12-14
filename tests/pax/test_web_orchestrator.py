@@ -11,7 +11,7 @@ from starlette.testclient import WebSocketTestSession
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_pax.builtin_plugins.web.orchestrator import Orchestrator
+from pydantic_ai_pax.builtin_plugins.web.orchestrator import HISTORY, Orchestrator, read_saved
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
     ItemAdded,
@@ -25,6 +25,11 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     TurnStarted,
 )
 from pydantic_ai_pax.config import PluginSettings
+from tests.harness.step_persistence._histories import (
+    assert_record_less_tool_files_loaded,
+    record_less_json,
+    tool_files_history,
+)
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, Web, make_web, receive_until
 
 __all__ = ('make_web',)
@@ -125,7 +130,7 @@ def test_the_orchestrator_chat_streams_asks_and_is_saved(make_web: MakeWeb, tmp_
         ['user', 'tool', 'tool', 'assistant'],
     )
     assert state['items'][-1]['text'] == 'All set.'
-    saved = tmp_path / 'state' / 'pydantic-clai2' / 'orchestrator.json'
+    saved = tmp_path / 'state' / 'pydantic-ai-pax' / 'orchestrator.json'
     assert saved.is_file() and saved.stat().st_mode & 0o777 == 0o600
     # A restarted Pax reads the same conversation; the session's own stays empty.
     again = Orchestrator(service=web_.plugin.service)
@@ -191,7 +196,7 @@ def test_stopping_failing_and_starting_over(make_web: MakeWeb, tmp_path: Path) -
 
         assert web_.post('/api/orchestrator/clear').status_code == 204
         assert orchestrator_until(socket, OrchestratorState)[1].items == []
-    assert not (tmp_path / 'state' / 'pydantic-clai2' / 'orchestrator.json').exists()
+    assert not (tmp_path / 'state' / 'pydantic-ai-pax' / 'orchestrator.json').exists()
 
     # `/web stop` stops a running turn: no page is left to watch or answer it.
     web_.post('/api/orchestrator/input', {'text': 'Work until I stop you'})
@@ -257,6 +262,13 @@ def test_a_conversation_it_cannot_read_or_without_a_model(make_web: MakeWeb) -> 
         assert web_.post('/api/orchestrator/input', {'text': 'Hi'}).status_code == 204
         ended = orchestrator_until(socket, TurnEnded)[1]
     assert ended == TurnEnded(outcome='failed', error='Choose a model with /model first.')
+
+
+def test_a_chat_saved_without_tool_file_records_loads_by_the_default_rules(tmp_path: Path) -> None:
+    """A chat saved before tool results recorded their files loads them as any record-less history does."""
+    path = tmp_path / HISTORY
+    path.write_text(record_less_json(tool_files_history()))
+    assert_record_less_tool_files_loaded(read_saved(path).messages)
 
 
 def test_a_turn_another_clai_overtook_is_not_kept(make_web: MakeWeb) -> None:

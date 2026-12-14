@@ -1,12 +1,11 @@
 """Regression tests for PR Guard's issue-assignment rule.
 
-`.github/workflows/pr-guard.yml` closes an outside contributor's pull request unless it links an
-open issue assigned to them. It triggers on `pull_request_target`, and GitHub runs such a workflow
-from the **default branch of the base repository**, so the PR that edits the guard never exercises
-its own change — these tests are the only place its logic runs before `main`.
+`.github/scripts/pr_guard.sh` closes an outside contributor's pull request unless it links an
+open issue assigned to them. `.github/workflows/pr-guard.yml` runs it on a schedule from the
+**default branch**, so the PR that edits the guard never exercises its own change — these tests
+are the only place its logic runs before `main`.
 
-As in `test_protect_github_dir.py`, the tests extract the guard's `run:` block straight from the
-YAML and execute it against a stubbed `gh`, so they track the file that Actions actually runs.
+The tests execute that script against a stubbed `gh`, so they track the file that Actions runs.
 """
 
 from __future__ import annotations
@@ -20,24 +19,39 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
-import yaml
 
 REPO = 'pydantic/pydantic-ai'
 PR_NUMBER = 1234
 ISSUE_NUMBER = 1200
 CONTRIBUTOR = 'outside-contributor'
-WORKFLOW = Path(__file__).parent.parent / 'workflows' / 'pr-guard.yml'
+GUARD = Path(__file__).with_name('pr_guard.sh')
 
-# Each login's `role_name` on the repo. The role lookup fails for a login missing here, as it
+# Each built-in repo role, lowest first, and the permission flag the API sets for it and every role above it.
+PERMISSION_FLAGS = {'read': 'pull', 'triage': 'triage', 'write': 'push', 'maintain': 'maintain', 'admin': 'admin'}
+
+
+def _role(name: str, *, base: str | None = None) -> dict[str, object]:
+    """The permission endpoint's answer for a role. A custom role has its own name and its `base` role's flags."""
+    levels = list(PERMISSION_FLAGS)
+    level = levels.index(base or name)
+    flags = {flag: levels.index(role) <= level for role, flag in PERMISSION_FLAGS.items()}
+    return {'role_name': name, 'user': {'permissions': flags}}
+
+
+# Each login's role on the repo. The role lookup fails for a login missing here, as it
 # does for a bot (GitHub answers 404) or for any login during a rate limit or outage.
 ROLES = {
-    CONTRIBUTOR: 'read',
-    'reporter': 'read',
-    'drive-by': 'read',
-    'triager': 'triage',
-    'writer': 'write',
-    'lead': 'maintain',
-    'owner': 'admin',
+    CONTRIBUTOR: _role('read'),
+    'reporter': _role('read'),
+    'drive-by': _role('read'),
+    'triager': _role('triage'),
+    'writer': _role('write'),
+    'lead': _role('maintain'),
+    'owner': _role('admin'),
+    # #15444's author holds this role.
+    'custom-maintainer': _role('maintain_with_advisories', base='maintain'),
+    'custom-triager': _role('triage_with_discussions', base='triage'),
+    'custom-reader': _role('read_with_discussions', base='read'),
 }
 
 # The guard parses timestamps with GNU `date -d`. macOS ships BSD `date`, and coreutils installs
@@ -93,9 +107,9 @@ elif args[:1] == ['api']:
         role = state['roles'].get(endpoint.split('/')[-2])
         if role is None:
             not_found()
-        respond({'role_name': role})
+        respond(role)
     elif endpoint == f'repos/{repo}/issues/{pr}/timeline':
-        respond([])
+        respond(state['pr_timeline'])
     elif endpoint == f'repos/{repo}/issues/{issue}/timeline':
         if state['issue_timeline'] is None:
             not_found()
@@ -128,6 +142,7 @@ class Case:
 
     id: str
     closed: bool
+    author: str = CONTRIBUTOR
     # `None` makes the timeline unreadable.
     issue_timeline: list[dict[str, object]] | None = field(default_factory=list[dict[str, object]])
     issue_author: str = CONTRIBUTOR
@@ -136,6 +151,7 @@ class Case:
     fails: bool = False
     # A closing reference to a pull request links no issue.
     issue_is_pull_request: bool = False
+    pr_timeline: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
 
 PYDANTY_TRIAGE = [
@@ -179,6 +195,17 @@ CASES: list[Case] = [
     ),
     Case(id='issue-author-labeled-by-a-maintainer', closed=False, issue_timeline=[_event('labeled', 'lead')]),
     Case(
+        id='issue-author-commented-on-by-a-custom-role-that-can-write',
+        closed=False,
+        issue_timeline=[_event('commented', 'custom-maintainer')],
+    ),
+    # Engagement needs write: a custom role that can triage counts no more than the built-in triage role.
+    Case(
+        id='issue-author-commented-on-by-a-custom-role-that-cannot-write',
+        closed=True,
+        issue_timeline=[_event('commented', 'custom-triager'), _event('labeled', 'custom-reader')],
+    ),
+    Case(
         id='issue-author-whose-issue-an-admin-assigned-to-someone-else',
         closed=False,
         issue_timeline=[_event('assigned', 'owner')],
@@ -201,16 +228,38 @@ CASES: list[Case] = [
         issue_author='reporter',
         issue_timeline=[_event('commented', 'writer')],
     ),
+    # Each case runs the guard as the contributor, as the sweep does when the author's event in its window is the
+    # latest, even when a maintainer reopened the PR after it.
+    Case(id='reopened-by-a-maintainer', closed=False, pr_timeline=[_event('reopened', 'lead')]),
+    Case(id='reopened-only-by-its-author', closed=True, pr_timeline=[_event('reopened', CONTRIBUTOR)]),
+    Case(id='reopened-by-a-triager', closed=False, pr_timeline=[_event('reopened', 'triager')]),
+    # A custom role reports its own `role_name`, so the guard reads its permissions instead (#15444).
+    Case(
+        id='reopened-by-a-custom-role-that-can-triage',
+        closed=False,
+        pr_timeline=[_event('reopened', 'custom-maintainer')],
+    ),
+    Case(
+        id='reopened-by-a-custom-role-that-cannot-triage',
+        closed=True,
+        pr_timeline=[_event('reopened', 'custom-reader')],
+    ),
+    Case(
+        id='unreadable-role-of-a-reopener',
+        closed=False,
+        fails=True,
+        pr_timeline=[_event('reopened', 'unresolvable-login')],
+    ),
+    # The PR's author is not the issue's, and the issue is assigned to nobody.
+    Case(id='authored-by-a-triager', closed=False, author='triager'),
+    Case(id='authored-by-a-custom-role-that-can-triage', closed=False, author='custom-maintainer'),
+    Case(id='authored-by-a-custom-role-that-cannot-triage', closed=True, author='custom-reader'),
+    Case(id='unreadable-role-of-the-author', closed=False, fails=True, author='unresolvable-login'),
 ]
 
 
 def _run_guard(case: Case, tmp_path: Path) -> tuple[subprocess.CompletedProcess[str], list[dict[str, str]]]:
-    """Execute the guard's `run:` block for one case; return the result and the PR actions it took."""
-    script = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))['jobs']['guard']['steps'][0]['run']
-    assert isinstance(script, str)
-    script_path = tmp_path / 'guard.sh'
-    script_path.write_text(script, encoding='utf-8')
-
+    """Execute the guard for one case; return the result and the PR actions it took."""
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     gh = bin_dir / 'gh'
@@ -230,12 +279,13 @@ def _run_guard(case: Case, tmp_path: Path) -> tuple[subprocess.CompletedProcess[
             **({'pull_request': {}} if case.issue_is_pull_request else {}),
         },
         'issue_timeline': case.issue_timeline,
+        'pr_timeline': case.pr_timeline,
         'roles': ROLES,
         'files': [{'filename': 'pydantic_ai_slim/pydantic_ai/agent.py'}],
     }
     actions_path = tmp_path / 'actions.jsonl'
     result = subprocess.run(
-        ['bash', str(script_path)],
+        ['bash', str(GUARD)],
         capture_output=True,
         text=True,
         env={
@@ -244,9 +294,9 @@ def _run_guard(case: Case, tmp_path: Path) -> tuple[subprocess.CompletedProcess[
             'GH_TOKEN': 'stub-token',
             'REPO': REPO,
             'DEFAULT_BRANCH': 'main',
-            'GITHUB_EVENT_SENDER_LOGIN': CONTRIBUTOR,
+            'GITHUB_EVENT_SENDER_LOGIN': case.author,
             'GITHUB_EVENT_PULL_REQUEST_NUMBER': str(PR_NUMBER),
-            'GITHUB_EVENT_PULL_REQUEST_USER_LOGIN': CONTRIBUTOR,
+            'GITHUB_EVENT_PULL_REQUEST_USER_LOGIN': case.author,
             'GITHUB_EVENT_PULL_REQUEST_AUTHOR_ASSOCIATION': 'CONTRIBUTOR',
             'GITHUB_EVENT_PULL_REQUEST_CREATED_AT': '2026-11-04T04:30:55Z',
             'GITHUB_EVENT_PULL_REQUEST_DRAFT': 'false',

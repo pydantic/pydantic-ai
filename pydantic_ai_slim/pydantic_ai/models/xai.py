@@ -17,11 +17,12 @@ from ..exceptions import (
     ModelAPIError,
     ModelConnectionError,
     ModelContextWindowExceededError,
+    ModelEmptyResponseError,
     ModelHTTPError,
     ModelTimeoutError,
     TransportPhase,
-    UnexpectedModelBehavior,
     UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
 from ..messages import (
     AudioUrl,
@@ -43,6 +44,7 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -63,13 +65,13 @@ from ..models import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from ..native_tools import (
     AbstractNativeTool,
@@ -389,6 +391,7 @@ class XaiModel(Model[AsyncClient]):
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
 
     # Every Grok model rejects `presence_penalty` and `frequency_penalty` with a 400 (verified live 2026-11-04).
     unsupported_settings = frozenset(
@@ -560,6 +563,16 @@ class XaiModel(Model[AsyncClient]):
         ):  # pragma: no branch
             xai_messages.append(user_msg)
         return xai_messages
+
+    def _user_files_named_by_identifier(self, part: UserPromptPart) -> Sequence[MultiModalContent]:
+        """The documents of user prompt `part`, which `_map_user_prompt` uploads under their identifier."""
+        if isinstance(part.content, str):
+            return ()
+        return [
+            item
+            for item in part.content
+            if isinstance(item, DocumentUrl) or (isinstance(item, BinaryContent) and item.is_document)
+        ]
 
     def _map_response_parts(self, response: ModelResponse) -> list[chat_types.chat_pb2.Message]:
         """Map ModelResponse parts to xAI assistant messages (one message per part).
@@ -824,11 +837,15 @@ class XaiModel(Model[AsyncClient]):
             case BinaryContent():
                 return await self._map_binary_content(item)
             case AudioUrl():
-                raise NotImplementedError('AudioUrl is not supported in xAI user prompts')
+                raise _FeatureUnsupportedNotImplementedError(
+                    self.model_name, 'audio_input', 'AudioUrl is not supported in xAI user prompts'
+                )
             case DocumentUrl():
                 return await self._map_document_url(item)
             case VideoUrl():
-                raise NotImplementedError('VideoUrl is not supported in xAI user prompts')
+                raise _FeatureUnsupportedNotImplementedError(
+                    self.model_name, 'video_input', 'VideoUrl is not supported in xAI user prompts'
+                )
             case UploadedFile():
                 self._validate_uploaded_file_provider(item)
                 return file(item.file_id)
@@ -846,7 +863,7 @@ class XaiModel(Model[AsyncClient]):
             detail = item.vendor_metadata['detail']
         image_url = item.url
         if item.force_download:
-            downloaded = await download_item(item, data_format='base64_uri', type_format='extension')
+            downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
             image_url = downloaded['data']
         return image(image_url, detail=detail)
 
@@ -858,25 +875,29 @@ class XaiModel(Model[AsyncClient]):
                 image_detail = item.vendor_metadata['detail']
             return image(item.data_uri, detail=image_detail)
         elif item.is_audio:
-            raise NotImplementedError('BinaryContent with audio is not supported in xAI user prompts')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'audio_input', 'BinaryContent with audio is not supported in xAI user prompts'
+            )
         elif item.is_document:
             # Upload document to xAI files API and reference it
             filename = item.identifier or f'document.{item.format}'
             file_id = await self._upload_file_to_xai(item.data, filename)
             return file(file_id)
         elif item.is_video:
-            raise NotImplementedError('BinaryContent with video is not supported in xAI user prompts')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'video_input', 'BinaryContent with video is not supported in xAI user prompts'
+            )
         else:  # pragma: no cover
             raise RuntimeError(f'Unsupported binary content type: {item.media_type}')
 
     async def _map_document_url(self, item: DocumentUrl) -> chat_types.Content:
         # Download on every request, so each one is checked against its own `force_download` permission,
         # then upload to xAI files API (skipped when these bytes were uploaded before)
-        downloaded = await download_item(item, data_format='bytes')
+        downloaded = await _download_item(item, data_format='bytes')
         filename = item.identifier or 'document'
-        # Add the document extension for the downloaded media type, when one is known
+        # Add the document extension for the downloaded media type, when one is known and the identifier lacks it
         extension = _document_format(downloaded['data_type'])
-        if extension:
+        if extension and not filename.lower().endswith(f'.{extension}'):
             filename = f'{filename}.{extension}'
 
         file_id = await self._upload_file_to_xai(downloaded['data'], filename)
@@ -1201,7 +1222,7 @@ class XaiModel(Model[AsyncClient]):
         with _map_api_errors(self.model_name):
             first_item = await peekable_response.peek()
         if isinstance(first_item, _utils.Unset):
-            raise UnexpectedModelBehavior('Streamed response ended without content or tool calls')
+            raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
 
         first_response, _ = first_item
 
@@ -1825,7 +1846,7 @@ def _get_tool_result_content(content: str) -> dict[str, Any] | str | None:
     if content:
         try:
             return json.loads(content)
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
             return content
     return None
 
@@ -1841,7 +1862,7 @@ def _parse_tool_args(arguments: str) -> dict[str, Any]:
     """
     try:
         return json.loads(arguments)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
         return {}
 
 

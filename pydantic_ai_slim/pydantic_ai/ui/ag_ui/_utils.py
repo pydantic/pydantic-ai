@@ -105,6 +105,9 @@ CONVERSATION_SAVED_EVENT_NAME: Final[str] = 'pydantic_ai_conversation_saved'
 MODEL_SETTINGS_DELTA_ACTIVITY_TYPE: Final[str] = 'pydantic_ai_model_settings_delta'
 """Activity type for changes to the thinking effort in effect stored as AG-UI ActivityMessages."""
 
+MODEL_RESPONSE_REJECTED_EVENT_NAME: Final[str] = 'pydantic_ai_model_response_rejected'
+"""`CustomEvent` name for a streamed response that was rejected, naming the assistant message that streamed it."""
+
 ENQUEUED_MESSAGES_ACTIVITY_TYPE: Final[str] = 'pydantic_ai_enqueued_messages'
 """Activity type for messages delivered into the run by `RunContext.enqueue`, stored as AG-UI ActivityMessages."""
 
@@ -240,7 +243,7 @@ def parse_part_provider_metadata(payload: object) -> PartProviderMetadata:
 
 def tool_kind_encrypted_value(
     tool_kind: ToolPartKind | None,
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] | None = None,
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] | None = None,
     retry: RetryInfo[ToolRetryCause] | None = None,
     provider: PartProviderMetadata | None = None,
 ) -> str | None:
@@ -287,13 +290,13 @@ def tool_kind_encrypted_value_kwargs(
     tool_kind: ToolPartKind | None,
     *,
     supported: bool,
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] | None = None,
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] | None = None,
     retry: RetryInfo[ToolRetryCause] | None = None,
     provider: PartProviderMetadata | None = None,
 ) -> _EncryptedValueKwargs:
     """`ToolCall`/`ToolMessage` kwargs carrying claims as an `encrypted_value`, or empty to omit it.
 
-    Carries `tool_kind`, an `'interrupted'` result outcome and a tool call's provider fields (see
+    Carries `tool_kind`, a non-`'success'` result outcome and a tool call's provider fields (see
     `tool_kind_encrypted_value`).
     Empty when the target version predates the `encrypted_value` field (`supported=False`) or the part
     has nothing to carry, so — like the streaming carrier — the field is only ever set when there's a
@@ -428,7 +431,7 @@ def parse_encrypted_tool_call_provider_metadata(encrypted_value: str | None) -> 
 
 def parse_encrypted_outcome(
     encrypted_value: str | None,
-) -> Literal['failed', 'denied', 'interrupted', 'retried'] | None:
+) -> Literal['failed', 'denied', 'interrupted', 'retried', 'skipped'] | None:
     """Read an outcome claim from the `pydantic_ai` namespace of an AG-UI `encrypted_value` blob.
 
     Only non-`'success'` outcomes are ever carried (`'success'` is the default), so an absent or
@@ -439,7 +442,7 @@ def parse_encrypted_outcome(
     if namespaced is None:
         return None
     outcome = namespaced.get('outcome')
-    if outcome == 'failed' or outcome == 'denied' or outcome == 'interrupted' or outcome == 'retried':
+    if outcome in ('failed', 'denied', 'interrupted', 'retried', 'skipped'):
         return outcome
     return None
 

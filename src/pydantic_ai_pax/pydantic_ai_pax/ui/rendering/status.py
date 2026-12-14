@@ -18,6 +18,8 @@ from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolRes
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
+    ModelResponsePart,
+    NativeToolCallPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -25,9 +27,10 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolCallPartDelta,
 )
-from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, FooterField
+from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, FooterField, PermissionMode, TrustLevel
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_stream_event
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS, DEFAULT_SPINNER, Spinner
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import format_cost
@@ -35,7 +38,31 @@ from pydantic_ai_pax.ui.rendering.usage_report import format_cost
 TEXT_TIME = 'clai2_last_text_at'
 """Local text-observation time stored in response metadata, not sent to the provider."""
 
-StatusSegment = Callable[[], str]
+LINK_MARK = '↗'
+"""Follows a link's text in the status row, so it reads as clickable."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class StatusLink:
+    """A status-row fragment that opens `url` when clicked; the row shows `text` followed by `LINK_MARK`."""
+
+    text: str
+    url: str
+
+
+class LinkText(str):
+    """Toolbar text that a click opens; every painter that ignores links sees a plain string."""
+
+    url: str
+
+    def __new__(cls, text: str, *, url: str) -> Self:
+        """Keep `url` beside the text."""
+        linked = super().__new__(cls, text)
+        linked.url = url
+        return linked
+
+
+StatusSegment = Callable[[], str | StatusLink]
 """One short status-row fragment supplied by a plugin; see `PluginHost.status_segment`."""
 
 
@@ -47,15 +74,27 @@ class Status:
     clock: Callable[[], float] = time.time
     text_updates: int = 0
     last_text_at: float | None = None
-    """Main-assistant text time, independent of the subagent whose figures are shown."""
-    updates: StatusSegment = lambda: ''
-    live: StatusSegment = lambda: ''
+    """Main-assistant text time, independent of the sub-agent whose figures are shown."""
+    updates: Callable[[], str] = lambda: ''
+    live: Callable[[], str] = lambda: ''
     queued: Callable[[], int] = lambda: 0
+    queued_at: Callable[[], float | None] = lambda: None
+    """When the oldest queued input was entered; its wait shows in whole minutes once it reaches one."""
     _text_response: ModelResponse | None = field(default=None, init=False, repr=False)
     _streamed_text: bool = field(default=False, init=False, repr=False)
+    _seen_native_calls: set[str] = field(default_factory=set[str], init=False, repr=False)
+    _native_replacement: str | None = field(default=None, init=False, repr=False)
     model: str = 'agent default'
     workspace: str = ''
     """The session's working directory; hidden while empty."""
+    trust: Callable[[], TrustLevel | None] = lambda: None
+    """Whether you trust the session's directory, painted after it; hidden for `None`, as for a host that decides."""
+    permissions: Callable[[], PermissionMode | None] = lambda: None
+    """The session's `/permissions` mode, read on each paint; hidden for `None`, as for a host without one."""
+    unwrapped: Callable[[], bool] = lambda: False
+    """Whether commands run straight in the session's directory, with no sandbox around them; `auto` says so."""
+    plan_mode: Callable[[], bool] = lambda: False
+    """Whether plan mode is active, painted in the permissions slot while on."""
     context_tokens: int | None = None
     context_estimated: bool = False
     """`context_tokens` is a character estimate, made before any response reported usage; painted with `~`."""
@@ -75,9 +114,9 @@ class Status:
     status_segments: tuple[StatusSegment, ...] = ()
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
-    """The subagent these figures belong to, painted before the model; empty for the main conversation."""
+    """The sub-agent these figures belong to, named after the activity; empty for the main conversation."""
     subagent: 'Callable[[], Status | None]' = lambda: None
-    """The running subagent whose figures replace these on the row until it settles; see `Tasks.focused`."""
+    """The running sub-agent whose figures replace these on the row until it settles; see `Tasks.focused`."""
 
     FIT_STEPS: ClassVar[tuple[tuple[Literal['shorten', 'hide'], FooterField], ...]] = (
         ('shorten', 'workspace'),
@@ -89,14 +128,15 @@ class Status:
         ('hide', 'live'),
         ('hide', 'workspace'),
         ('hide', 'plugins'),
+        ('hide', 'permissions'),
         ('shorten', 'context'),
         ('hide', 'model'),
     )
     """How a footer too wide for the terminal gives way, first step first.
 
     `workspace` shortens to its last folder and `context` to its bare figure. `activity` is never
-    hidden, nor is `context`'s figure: they say whether Pax is working and how full the conversation
-    is. `model` goes last because it names a focused subagent whose figures are shown.
+    hidden, nor is `context`'s figure: they say whether Pax is working, for which agent, and how
+    full the conversation is. `model` goes last because it says whose model the figures measure.
     """
 
     def clear_conversation(self) -> None:
@@ -112,6 +152,8 @@ class Status:
         self.last_text_at = None
         self._text_response = None
         self._streamed_text = False
+        self._seen_native_calls.clear()
+        self._native_replacement = None
 
     def restore_text_age(self, messages: Sequence[ModelMessage], *, keep_live: bool = True) -> None:
         """Restore from the last textual response's local receipt time, retaining an observed live delta time.
@@ -144,6 +186,11 @@ class Status:
             self.last_text_at = response.timestamp.timestamp()
 
     @property
+    def agent_activity(self) -> str:
+        """`activity`, followed by the sub-agent it belongs to, such as `running: grep (Explore [abcd1234])`."""
+        return f'{self.activity} ({self.agent})' if self.agent else self.activity
+
+    @property
     def window(self) -> int | None:
         """The window to show: the latest request's, or the selected model's before a request resolved one."""
         return self.model_window if self.context_window is None else self.context_window
@@ -157,17 +204,40 @@ class Status:
             self.text_updates += 1
             self._streamed_text = True
 
+    def _observe_part_start(self, part: ModelResponsePart) -> None:
+        if isinstance(part, (TextPart, ThinkingPart)):
+            self.streamed_chars += len(part.content)
+            self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
+        elif isinstance(part, ToolCallPart):
+            self.streamed_chars += len(part.args_as_json_str())
+            self.activity = f'tool: {part.tool_name}'
+        elif isinstance(part, NativeToolCallPart):
+            if part.tool_call_id not in self._seen_native_calls:
+                self._seen_native_calls.add(part.tool_call_id)
+                if isinstance(part.args, str):
+                    self.streamed_chars += len(part.args)
+                elif part.args is not None:
+                    self.streamed_chars += len(part.args_as_json_str())
+            self.activity = f'tool: {native_call(part).tool_name}'
+
+    def _settle_native_replacement(self, event: AgentStreamEvent) -> None:
+        if self._native_replacement is None:
+            return
+        pending, self._native_replacement = self._native_replacement, None
+        if not (
+            isinstance(event, PartStartEvent)
+            and isinstance(event.part, NativeToolCallPart)
+            and event.part.tool_call_id == pending
+        ):
+            self._seen_native_calls.discard(pending)
+
     def observe(self, event: AgentStreamEvent) -> None:
         """Include text, thinking, and streamed tool arguments in the estimate."""
         self._observe_text(event)
+        event = native_stream_event(event) or event
+        self._settle_native_replacement(event)
         if isinstance(event, PartStartEvent):
-            part = event.part
-            if isinstance(part, (TextPart, ThinkingPart)):
-                self.streamed_chars += len(part.content)
-                self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
-            elif isinstance(part, ToolCallPart):
-                self.streamed_chars += len(part.args_as_json_str())
-                self.activity = f'tool: {part.tool_name}'
+            self._observe_part_start(event.part)
         elif isinstance(event, PartDeltaEvent):
             delta = event.delta
             if isinstance(delta, (TextPartDelta, ThinkingPartDelta)):
@@ -175,6 +245,8 @@ class Status:
             elif isinstance(delta, ToolCallPartDelta) and isinstance(delta.args_delta, str):
                 self.streamed_chars += len(delta.args_delta)
         elif isinstance(event, FunctionToolCallEvent):
+            if event.part.tool_call_id in self._seen_native_calls:
+                self._native_replacement = event.part.tool_call_id
             self.activity = f'running: {event.part.tool_name}'
         elif isinstance(event, FunctionToolResultEvent):
             self.activity = 'working'
@@ -198,57 +270,63 @@ class Status:
             output = f'{shown.output_tokens:,}'
             output_label = 'output tokens'
         cost = '' if shown.cost is None else f'{">=" if shown.cost_is_lower_bound else ""}{format_cost(shown.cost)}'
-        named = [(theme.INFO, shown.agent)] if shown.agent else []
-        if shown.agent and shown.model:
-            named.append((theme.MUTED, ': '))
         activity = [(theme.MUTED, shown.activity)]
         if shown.activity.startswith(('tool: ', 'running: ')):
             label, _, tool = shown.activity.partition(': ')
             activity = [(theme.MUTED, label + ': '), (theme.THINKING, tool)]
+        if shown.agent:
+            activity += [(theme.MUTED, ' ('), (theme.INFO, shown.agent), (theme.MUTED, ')')]
         age = (
             'last text: ' + format_duration(self.clock() - self.last_text_at, started_at=self.last_text_at)
             if self.last_text_at is not None
             else ''
         )
-        queued = self.queued()
         # A POSIX path can contain terminal controls; sanitize it on every painter.
         path = _short_path(terminal_text(shown.workspace, keep=''))
         folder = f'…/{PurePath(path).name}'
         figure = (theme.WARNING if shown.context_alert else theme.MUTED, context)
+        trust = shown.trust()
+        trust_parts = [(theme.WARNING if trust == 'untrusted' else theme.MUTED, trust)] if trust is not None else []
+        short_path = folder if cell_len(folder) < cell_len(path) else path
         shorter: dict[FooterField, list[tuple[str, str]]] = {
-            'workspace': [(theme.MUTED, folder if cell_len(folder) < cell_len(path) else path)],
+            'workspace': _workspace_with_trust(short_path, trust_parts),
             'context': [figure],
         }
         return {
-            'model': [*named, (theme.MUTED, shown.model)],
-            'workspace': [(theme.MUTED, path)],
+            'model': [(theme.MUTED, shown.model)],
+            'workspace': _workspace_with_trust(path, trust_parts),
             'context': [(theme.MUTED, 'context: '), figure, (theme.MUTED, ' tokens')],
             'output': [(theme.LITHIUM, output), (theme.MUTED, f' {output_label}')],
             'cost': [(theme.MUTED, cost)],
             'activity': activity,
-            'plugins': [(theme.MUTED, self._plugin_text().removeprefix(' | '))],
+            'plugins': self._plugin_fragments(),
             'updates': [(theme.MUTED, self.updates())],
             'live': [(theme.MUTED, self.live())],
-            'queued': [(theme.MUTED, f'queued: {queued}' if queued else '')],
+            'queued': [(theme.MUTED, self._queued_text())],
             'assistant_age': [(theme.MUTED, age)],
+            'permissions': _permission_fragments(
+                self.permissions(), plan_mode=self.plan_mode(), unwrapped=self.unwrapped
+            ),
         }, shorter
 
-    def _plugin_text(self) -> str:
-        """Plugin fragments, separated and prefixed; a fragment that raises or returns a non-string is reported."""
-        shown: list[str] = []
-        for segment in self.status_segments:
-            try:
-                # Plugins may be untyped, so validate the runtime result despite the callable's contract.
-                text = cast(object, segment())
-                if not isinstance(text, str):
-                    # A non-string cannot be joined; report its type instead of raising out of the painter.
-                    text = f'!{type(text).__name__}' if text else ''
-                if text:
-                    # Sanitized here rather than only in the row painter: the toolbar draws fragments too.
-                    shown.append(_printable(text))
-            except Exception as exc:  # noqa: BLE001 -- a plugin fragment must not take down the footer.
-                shown.append(f'!{type(exc).__name__}')
-        return '' if not shown else ' | ' + ' | '.join(shown)
+    def _queued_text(self) -> str:
+        """The queued count, with the oldest entry's wait in whole minutes once it reaches one."""
+        if not (count := self.queued()):
+            return ''
+        if (queued_at := self.queued_at()) is None or (waited := self.clock() - queued_at) < 60:
+            return f'queued: {count}'
+        return f'queued: {count}, oldest waiting {format_duration(waited // 60 * 60)}'
+
+    def _plugin_fragments(self) -> list[tuple[str, str]]:
+        """Plugin fragments separated by ` | `: plain text runs as one fragment, and each link as its own, keeping its URL."""
+        texts: list[str] = []
+        for text in filter(None, map(_segment_text, self.status_segments)):
+            for piece in (' | ', text) if texts else (text,):
+                if texts and not isinstance(texts[-1], LinkText) and not isinstance(piece, LinkText):
+                    texts[-1] += piece
+                else:
+                    texts.append(piece)
+        return [(theme.MUTED, text) for text in texts]
 
     def text(self, frame: str = '') -> str:
         """Show compact used/max context, with `?` for unknown counts."""
@@ -324,7 +402,7 @@ class StatusLine:
             task.cancel()
             try:
                 # `asyncio.wait` never forwards our cancellation to the animation, so a
-                # `CancelledError` here is ours and propagates: Ctrl-C must still abort.
+                # `CancelledError` here is ours and propagates: Ctrl+C must still abort.
                 await asyncio.wait({task})
                 with contextlib.suppress(asyncio.CancelledError):
                     task.result()  # Surface an animation failure; its cancellation was ours.
@@ -364,7 +442,7 @@ class StatusLine:
         if rows == 4:
             inner_width = width - 3
             glyph = self.spinner().frame(self.clock())
-            hint = set_cell_size(f'> Working {glyph} Ctrl-C to interrupt', inner_width)
+            hint = set_cell_size(f'> Working {glyph} Ctrl+C to interrupt', inner_width)
             border = '─' * inner_width
             for row, line in enumerate((f'┌{border}┐', f'│{hint}│', f'└{border}┘'), start=height - 3):
                 prefix += f'\x1b[{row};1H\x1b[2K{theme.sgr(theme.MUTED)}{line}\x1b[0m'
@@ -376,6 +454,32 @@ class StatusLine:
             # Refresh live counts at least ten times a second, whatever the spinner's speed.
             self._draw()
             await anyio.sleep(max(0, min(0.1, self.spinner().interval)))
+
+
+_PERMISSION_LABELS: dict[PermissionMode, str] = {'full': 'full access', 'auto': 'auto mode', 'read-only': 'read-only'}
+
+
+def _permission_fragments(
+    mode: PermissionMode | None, *, unwrapped: Callable[[], bool], plan_mode: bool = False
+) -> list[tuple[str, str]]:
+    """The mode's label; `plan mode` takes the slot in accent colour while active, and `full access` uses warning.
+
+    `auto` adds `(no sandbox)` while commands run straight in the session's directory: the commands it runs
+    without asking then reach the whole machine.
+    """
+    if plan_mode:
+        return [(theme.ACCENT, 'plan mode')]
+    if mode is None:
+        return []
+    if mode == 'auto' and unwrapped():
+        return [(theme.MUTED, f'{_PERMISSION_LABELS[mode]} (no sandbox)')]
+    return [(theme.WARNING if mode == 'full' else theme.MUTED, _PERMISSION_LABELS[mode])]
+
+
+def _workspace_with_trust(path: str, trust: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    if path and trust:
+        return [(theme.MUTED, path), (theme.MUTED, ' | '), *trust]
+    return trust or [(theme.MUTED, path)]
 
 
 def _join(fields: dict[FooterField, list[tuple[str, str]]], order: Sequence[FooterField]) -> list[tuple[str, str]]:
@@ -409,5 +513,21 @@ def _short_path(path: str, limit: int = 40) -> str:
     return path if len(path) <= limit else '…' + path[-(limit - 1) :]
 
 
+def _segment_text(segment: StatusSegment) -> str:
+    """A plugin fragment's sanitized text, a link's as `LinkText`; one that raises or returns another type is reported."""
+    try:
+        # Plugins may be untyped, so validate the runtime result despite the callable's contract.
+        shown = cast(object, segment())
+        if isinstance(shown, StatusLink):
+            return LinkText(f'{_printable(shown.text)} {LINK_MARK}', url=_printable(shown.url))
+    except Exception as exc:  # noqa: BLE001 -- a plugin fragment must not take down the footer.
+        return f'!{type(exc).__name__}'
+    if isinstance(shown, str):
+        # Sanitized here rather than only in the row painter: the toolbar draws fragments too.
+        return _printable(shown)
+    # Another type cannot be joined; report its type instead of raising out of the painter.
+    return f'!{type(shown).__name__}' if shown else ''
+
+
 def _printable(text: str) -> str:
-    return ''.join(char if char.isascii() and char.isprintable() else '?' for char in text)
+    return ''.join(char if (char.isascii() and char.isprintable()) or char == LINK_MARK else '?' for char in text)

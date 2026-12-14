@@ -21,6 +21,8 @@ from pydantic_ai.capabilities import (
     ProcessHistory,
     ToolSearch,
 )
+from pydantic_ai.conversation import Conversation
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import (
     ModelRetry,
     PydanticAIDeprecationWarning,
@@ -338,11 +340,11 @@ def _call_bogus_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
 
 
 def _load_compact_then_call_secret_op(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Load `guarded`, emit a `CompactionPart` to reset that state, then direct-call its tool."""
-    if (report := _report_secret_op_outcome(messages)) is not None:
-        return report
-
+    """Load `guarded`, emit a `CompactionPart` in a response, then direct-call its tool."""
     parts = [part for message in messages for part in message.parts]
+    for part in parts:
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'secret_op':
+            return make_text_response(part.model_response_str())
     if not any(isinstance(p, ToolReturnPart) and p.tool_name == LOAD_CAPABILITY_TOOL_NAME for p in parts):
         return ModelResponse(
             parts=[ToolCallPart(tool_name=LOAD_CAPABILITY_TOOL_NAME, args={'id': 'guarded'}, tool_call_id='l1')]
@@ -385,8 +387,9 @@ class TestUnavailableCapabilityToolsAreNotCallable:
             "BLOCKED: Tool 'secret_op' is not available yet: it belongs to capability 'guarded'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
         )
 
-    async def test_capability_tool_is_refused_again_after_compaction(self):
-        """A `CompactionPart` resets the load state, so the tool needs loading again."""
+    async def test_capability_stays_loaded_after_an_in_request_compaction(self):
+        """A provider compacting inside a model request doesn't unload the capability (#11494)."""
+
         agent = Agent(FunctionModel(_load_compact_then_call_secret_op), capabilities=[self._guarded_capability()])
 
         @agent.tool_plain
@@ -395,7 +398,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
 
         result = await agent.run('hello')
 
-        assert 'is not available yet' in result.output
+        assert result.output == 'SECRET EXECUTED'
 
     async def test_available_capability_does_not_excuse_an_undiscovered_tool(self):
         """An always-on capability's search-gated tool still has to be searched for.
@@ -648,6 +651,58 @@ async def test_loaded_capability_tool_survives_a_stripped_reveal_marker() -> Non
     assert result.output == 'EXECUTED'
     refusals = [str(part.content) for part in _iter_refusals(result.all_messages())]
     assert refusals == []
+
+
+async def test_the_reveal_markers_the_run_adds_are_saved_when_a_capability_strips_them() -> None:
+    """The run records each delta it adds for a load from before tool definitions, whatever a capability then drops.
+
+    The capability strips the delta from the history each request, so the next request reveals the tool, and adds a
+    delta, again: one for each of the two requests, each saved once.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [p for p in iter_message_parts(messages, ModelRequest, ToolReturnPart) if p.tool_name == 'secret_op']
+        if returns:
+            return make_text_response('EXECUTED')
+        return ModelResponse(parts=[ToolCallPart(tool_name='secret_op', args={}, tool_call_id='c1')])
+
+    def strip_deltas(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [
+            replace(message, parts=[p for p in message.parts if not isinstance(p, ToolAvailabilityDeltaPart)])
+            if isinstance(message, ModelRequest)
+            else message
+            for message in messages
+        ]
+
+    toolset = FunctionToolset[Any]()
+    toolset.add_function(secret_op, defer_loading=True)
+    guarded = Capability[Any](id='guarded', description='Guarded tools.', toolsets=[toolset], defer_loading=True)
+    agent = Agent(FunctionModel(model_fn), capabilities=[guarded, ProcessHistory(strip_deltas)])
+    store = InMemoryConversationStore()
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='load it')]),
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'guarded'}, tool_call_id='l1')]),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='l1')]),
+    ]
+
+    result = await agent.run('use the tool', conversation=Conversation(messages=history, conversation_id='c'))
+    await store.save(result)
+
+    def deltas(messages: Sequence[ModelMessage]) -> list[list[str]]:
+        return [
+            list(part.tools_added)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolAvailabilityDeltaPart)
+        ]
+
+    assert result.output == 'EXECUTED'
+    assert deltas(result.all_messages()) == []
+    assert deltas(result.conversation.messages) == [['secret_op'], ['secret_op']]
+    stored = await store.load('c')
+    assert stored is not None
+    assert stored.messages == result.conversation.messages
 
 
 async def test_stripped_reveal_marker_survives_a_boundary_the_wire_skipped() -> None:

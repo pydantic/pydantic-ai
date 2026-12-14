@@ -17,7 +17,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext, Tool, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, Capability, ToolSearch, Toolset
+from pydantic_ai.capabilities import AbstractCapability, Capability, CompactionThreshold, ToolSearch, Toolset
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CompactionPart,
@@ -135,12 +135,12 @@ def _judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 STRATEGIES = [
     pytest.param(
-        partial(SummarizingCompaction[None], max_messages=6, keep_messages=1, model=FunctionModel(_summarize)),
+        partial(SummarizingCompaction[None], keep_messages=1, model=FunctionModel(_summarize)),
         id='summarizing',
     ),
-    pytest.param(partial(SlidingWindowCompaction[None], max_messages=6, keep_messages=1), id='sliding'),
+    pytest.param(partial(SlidingWindowCompaction[None], keep_messages=1), id='sliding'),
     pytest.param(
-        partial(RelevanceCompaction[None], FunctionModel(_judge), max_tokens=1, keep_tokens=1),
+        partial(RelevanceCompaction[None], FunctionModel(_judge), target_tokens=1, keep_tokens=1),
         id='relevance-dropping',
         marks=pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY),
     ),
@@ -148,8 +148,8 @@ STRATEGIES = [
         partial(
             RelevanceCompaction[None],
             FunctionModel(_judge),
-            summarizer=SummarizingCompaction(model=FunctionModel(_summarize), max_messages=1),
-            max_tokens=1,
+            summarizer=SummarizingCompaction(model=FunctionModel(_summarize)),
+            target_tokens=1,
             keep_tokens=1,
         ),
         id='relevance-summarizing',
@@ -212,7 +212,9 @@ class TestToolDiscoveriesAcrossCompaction:
         history = await discover()
         later_turn = _LaterTurn()
         result = await Agent(
-            FunctionModel(later_turn), deps_type=type(None), capabilities=[*_capabilities(), make()]
+            FunctionModel(later_turn),
+            deps_type=type(None),
+            capabilities=[*_capabilities(), CompactionThreshold(tokens=1), make()],
         ).run('And in Oslo?', message_history=history)
 
         # The first request after the compaction still offers the discovered tool, and the model's call to it runs.
@@ -228,13 +230,12 @@ class TestToolDiscoveriesAcrossCompaction:
             deps_type=type(None),
             capabilities=[
                 *_capabilities(),
-                SummarizingCompaction[None](max_messages=6, keep_messages=1, model=FunctionModel(_summarize)),
+                SummarizingCompaction[None](keep_messages=1, model=FunctionModel(_summarize)),
             ],
-        ).run('And in Oslo?', message_history=await _searched())
+        ).run('And in Oslo?', message_history=await _searched(), compact=True)
 
         assert _shape(result.all_messages()) == snapshot(
             [
-                "request: user 'Weather in Athens?'",
                 'request: compaction',
                 "request: reveal ['get_forecast']",
                 "request: user 'And in Oslo?'",
@@ -245,12 +246,14 @@ class TestToolDiscoveriesAcrossCompaction:
         )
 
     async def test_a_recorded_discovery_is_recorded_again_by_the_next_compaction(self) -> None:
-        compaction = SummarizingCompaction[None](max_messages=6, keep_messages=1, model=FunctionModel(_summarize))
+        compaction = SummarizingCompaction[None](keep_messages=1, model=FunctionModel(_summarize))
         history = await _searched()
         for city in ['Oslo', 'Paris']:
             later_turn = _LaterTurn(city)
             result = await Agent(
-                FunctionModel(later_turn), deps_type=type(None), capabilities=[*_capabilities(), compaction]
+                FunctionModel(later_turn),
+                deps_type=type(None),
+                capabilities=[*_capabilities(), CompactionThreshold(tokens=1), compaction],
             ).run(f'And in {city}?', message_history=history)
             history = result.all_messages()
             assert 'get_forecast' in later_turn.tools[0]
@@ -262,7 +265,7 @@ class TestToolDiscoveriesAcrossCompaction:
         history = await _searched()
         # Keeping everything after the first prompt keeps the search, so nothing is lost.
         compacted = await compact_now(
-            SlidingWindowCompaction[None](max_messages=1, keep_messages=len(history)),
+            SlidingWindowCompaction[None](keep_messages=len(history)),
             [*history, ModelRequest(parts=[UserPromptPart('And in Oslo?')])],
             model=FunctionModel(_summarize),
         )
@@ -296,13 +299,19 @@ class TestToolDiscoveriesAcrossCompaction:
         assert [part.tools_added for part in _reveals(first.all_messages())] == [['get_forecast']]
         next_prompt = ModelRequest(parts=[UserPromptPart('And in Oslo?')])
         compacted = await compact_now(
-            SummarizingCompaction[None](max_messages=1, keep_messages=1, preserve_loaded_capabilities=False),
+            SummarizingCompaction[None](keep_messages=1),
             [*first.all_messages(), next_prompt],
             model=FunctionModel(_summarize),
         )
 
-        # The opt-out unloads the capability, so its tool isn't revealed again as if it had been discovered.
-        assert _reveals(compacted) == []
+        # The load is recorded again with the tool it revealed, right after its delta, and the tool isn't revealed
+        # again on its own as if it had been discovered.
+        [record] = [message for message in compacted if _reveals([message])]
+        assert [(type(part).__name__, getattr(part, 'loaded', None)) for part in record.parts] == [
+            ('CapabilityLoadDeltaPart', ['weather']),
+            ('ToolAvailabilityDeltaPart', None),
+        ]
+        assert [part.tools_added for part in _reveals(compacted)] == [['get_forecast']]
 
     @pytest.mark.parametrize(
         'make',
@@ -347,7 +356,7 @@ class TestToolDiscoveriesAcrossCompaction:
         second = await Agent(
             FunctionModel(answer),
             deps_type=type(None),
-            capabilities=capabilities(make(max_messages=1, keep_messages=1)),
+            capabilities=capabilities(CompactionThreshold(tokens=1), make(keep_messages=1)),
             tools=[open_style],
         ).run('Hello?', message_history=first.all_messages())
         # Whether or not there's a compaction part to go after, the reveal goes ahead of the load's record.
@@ -362,25 +371,15 @@ class TestToolDiscoveriesAcrossCompaction:
             CapabilityLoadDeltaPart(loaded=['style']),
         ]
 
-        # The next run merges the two records into one request. Unloading the capability leaves the tool discovered.
-        later_turn = _LaterTurn()
-        await Agent(
-            FunctionModel(later_turn),
-            deps_type=type(None),
-            capabilities=capabilities(make(max_messages=1, keep_messages=1, preserve_loaded_capabilities=False)),
-            tools=[open_style],
-        ).run('And in Oslo?', message_history=second.all_messages())
-        assert 'get_forecast' in later_turn.tools[0]
-
     @pytest.mark.parametrize('discover', DISCOVERIES)
     async def test_recording_again_on_its_own_result_changes_nothing(self, discover: Discover) -> None:
         original = [*await discover(), ModelRequest(parts=[UserPromptPart('And in Oslo?')])]
         compacted = await compact_now(
-            SummarizingCompaction[None](max_messages=1, keep_messages=1), original, model=FunctionModel(_summarize)
+            SummarizingCompaction[None](keep_messages=1), original, model=FunctionModel(_summarize)
         )
         assert ToolAvailabilityDeltaPart(tools_added=['get_forecast']) in _reveals(compacted)
 
         compacted_again = await compact_now(
-            SummarizingCompaction[None](max_messages=1, keep_messages=1), compacted, model=FunctionModel(_summarize)
+            SummarizingCompaction[None](keep_messages=1), compacted, model=FunctionModel(_summarize)
         )
         assert _reveals(compacted_again) == _reveals(compacted)

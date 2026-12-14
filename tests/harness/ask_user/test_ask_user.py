@@ -21,6 +21,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
+from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
     HandleDeferredToolCalls,
@@ -611,6 +612,11 @@ class TestDeferred:
     def test_a_timeout_needs_an_answerer(self) -> None:
         with pytest.raises(UserError, match='cannot be combined with `answerer=None`'):
             AskUser(answerer=None, timeout=5)
+
+    def test_a_spec_offers_timeout_only_as_null(self) -> None:
+        """A spec's `answerer` can only be `None`, so its schema offers `timeout` only as `null`."""
+        schema = AgentSpec.model_json_schema_with_capabilities([AskUser])
+        assert schema['$defs']['spec_params_AskUser']['properties']['timeout'] == {'title': 'Timeout', 'type': 'null'}
 
     @pytest.mark.parametrize('timeout', [0, -1])
     def test_a_timeout_must_be_positive(self, timeout: float) -> None:
@@ -1332,10 +1338,8 @@ class TestAnswerNotes:
         ]
         compacted = await compact_now(
             SummarizingCompaction(
-                max_messages=3,
                 # Leave room for the note copy: with two slots the newer 'next' turn displaces it.
                 keep_messages=3,
-                preserve_first_user_message=False,
                 keep_user_messages=keep_user_messages,
                 bridge_prefix=False,
             ),
@@ -1660,6 +1664,15 @@ class TestAnswerNotes:
                     'provider-uploaded file references',
                 )
                 for url_type in (DocumentUrl, ImageUrl, AudioUrl, VideoUrl)
+            ],
+            *[
+                ((DocumentUrl(url),), 'provider-uploaded file references')
+                for url in (
+                    'https://generativelanguage.googleapis.com/v1/files/private-upload',
+                    'https://GenerativeLanguage.googleapis.com/v1beta/files/private-upload',
+                    'https://storage.googleapis.com/private-bucket/note.txt',
+                    'https://private-bucket.storage.googleapis.com/note.txt',
+                )
             ],
         ],
     )

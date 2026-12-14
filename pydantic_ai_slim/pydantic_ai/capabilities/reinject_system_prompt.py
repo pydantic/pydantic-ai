@@ -37,10 +37,15 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
     or [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue]) are kept.
 
     The UI adapters automatically add this capability in `manage_system_prompt='server'` mode
-    with `replace_existing=True`. Add it explicitly with
+    with `replace_existing=True`. They strip the client's system prompts themselves, so their
+    reinjector replaces only the system prompts the history opens with, every rendering of the
+    agent's dynamic system prompts and any copy of its configured prompt, and keeps server-side
+    history's other system prompts. Add it explicitly with
     `Agent(..., capabilities=[ReinjectSystemPrompt()])` or per-run via the `capabilities=`
-    argument on [`Agent.run`][pydantic_ai.agent.AbstractAgent.run] to get the same behavior
-    anywhere.
+    argument on [`Agent.run`][pydantic_ai.agent.AbstractAgent.run] to reinject the system prompt
+    anywhere. An instance you add with `replace_existing=True` can't tell a client's system prompt
+    from one an earlier server-side run persisted, so it replaces every system prompt in the
+    history the run starts with, including one an earlier run enqueued.
     """
 
     replace_existing: bool = False
@@ -59,30 +64,45 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
     """
 
     _history_parts: list[SystemPromptPart] = field(default_factory=list[SystemPromptPart], init=False, repr=False)
-    """With `replace_existing=True`, the system prompt parts in the history this run started with."""
+    """With `replace_existing=True`, the system prompt parts in the history this run started with that it replaces."""
+
+    _spared_parts: list[SystemPromptPart] = field(default_factory=list[SystemPromptPart], init=False, repr=False)
+    """With `replace_existing=True`, the other system prompt parts in the history this run started with, which it
+    keeps unless they repeat the configured prompt."""
 
     _head: list[SystemPromptPart] | None = field(default=None, init=False, repr=False)
     """The parts this run last put at the head of the history, or `None` while the head is still the
     agent's own system prompt, opening the first request of a fresh conversation."""
+
+    _reinjected: bool = field(default=False, init=False, repr=False)
+    """With `replace_existing=True`, whether this run has put the system prompt at the head of the history yet."""
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> ReinjectSystemPrompt[AgentDepsT]:
         if not self.replace_existing:
             return self
         # Only the history the run starts with can carry a system prompt the caller didn't author
         # (e.g. one a UI client sent), so that's what gets replaced. It can't tell a client's
-        # prompt from one an earlier server-side run persisted, so it replaces both.
+        # prompt from one an earlier server-side run persisted, so it replaces both, unless a
+        # caller that can tell them apart spares the server's in `_spared_history_parts`.
         run_capability = replace(self)
+        spared = self._spared_history_parts(ctx.messages)
+        spared_ids = {id(part) for part in spared}
+        run_capability._spared_parts = spared
         run_capability._history_parts = [
             part
             for message in ctx.messages
             if isinstance(message, ModelRequest)
             for part in message.parts
-            if isinstance(part, SystemPromptPart)
+            if isinstance(part, SystemPromptPart) and id(part) not in spared_ids
         ]
         # With a history, the agent adds no system prompt, so the head only holds the parts
         # snapshotted above and any added since (e.g. a compaction summary), which are kept.
         run_capability._head = [] if ctx.messages else None
         return run_capability
+
+    def _spared_history_parts(self, messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
+        """The system prompt parts of the history the run starts with that `replace_existing=True` keeps: none."""
+        return []
 
     async def before_model_request(
         self,
@@ -125,15 +145,21 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
             model_settings=cast('ModelSettings | None', ctx.model_settings),
         )
         if self.replace_existing:
+            if self._keeps_head(sys_parts, request_messages, persistent_messages):
+                # What this capability put at the head on an earlier step is still there and renders the same.
+                # Leaving the request as it is keeps it the object the run's message tracking holds.
+                return request_context
             # A head part matching the configured prompt is that prompt, e.g. as another
             # reinjector already prepended it this step, unlike a summary a capability put there.
+            # So is a spared part of the starting history that repeats it.
             configured = {(part.content, part.dynamic_ref) for part in sys_parts}
             replaceable += [
                 part
-                for part in _standing_system_prompt(persistent_messages)
+                for part in [*_standing_system_prompt(persistent_messages), *self._spared_parts]
                 if (part.content, part.dynamic_ref) in configured
             ]
             self._head = sys_parts
+            self._reinjected = True
             request_messages = _without_parts(request_messages, replaceable)
             persistent_messages = _without_parts(persistent_messages, replaceable)
         request_context.messages = _reinject_system_prompt(
@@ -143,6 +169,25 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
             persistent_messages, sys_parts, replace_existing=self.replace_existing
         )
         return request_context
+
+    def _keeps_head(
+        self,
+        sys_parts: Sequence[SystemPromptPart],
+        request_messages: Sequence[ModelMessage],
+        persistent_messages: Sequence[ModelMessage],
+    ) -> bool:
+        """Whether the head this capability put there on an earlier step is in place in both histories and unchanged."""
+        head = self._head
+        if not self._reinjected or head is None or len(sys_parts) != len(head):
+            return False
+        # Rendered again, the prompt is a new part, equal to the one put there in everything but its timestamp.
+        if any(replace(part, timestamp=put.timestamp) != put for part, put in zip(sys_parts, head)):
+            return False
+        return all(
+            len(standing := _standing_system_prompt(messages)) == len(head)
+            and all(kept is put for kept, put in zip(standing, head))
+            for messages in (request_messages, persistent_messages)
+        )
 
 
 def _has_system_prompt(messages: Sequence[ModelMessage]) -> bool:
@@ -167,19 +212,20 @@ def _without_parts(messages: Sequence[ModelMessage], parts: Sequence[SystemPromp
     """
     dynamic_refs = {part.dynamic_ref for part in parts if part.dynamic_ref is not None}
 
-    def drop(part: ModelRequestPart) -> bool:
-        return isinstance(part, SystemPromptPart) and (part in parts or part.dynamic_ref in dynamic_refs)
-
     kept: list[ModelMessage] = []
     for msg in messages:
         if isinstance(msg, ModelRequest):
-            filtered_parts = [p for p in msg.parts if not drop(p)]
+            filtered_parts = [p for p in msg.parts if not _is_dropped(p, parts, dynamic_refs)]
             if not filtered_parts:
                 continue
             if len(filtered_parts) != len(msg.parts):
                 msg = replace(msg, parts=filtered_parts)
         kept.append(msg)
     return kept
+
+
+def _is_dropped(part: ModelRequestPart, parts: Sequence[SystemPromptPart], dynamic_refs: set[str]) -> bool:
+    return isinstance(part, SystemPromptPart) and (part in parts or part.dynamic_ref in dynamic_refs)
 
 
 def _reinject_system_prompt(

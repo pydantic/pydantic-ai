@@ -83,6 +83,7 @@ from ._openai_protocol import (
     INPUT_AUDIO_BUFFER_APPEND_EVENT,
     INPUT_AUDIO_BUFFER_CLEAR_EVENT,
     INPUT_AUDIO_BUFFER_COMMIT_EVENT,
+    INPUT_AUDIO_BUFFER_COMMITTED_EVENT,
     INPUT_AUDIO_BUFFER_TIMEOUT_TRIGGERED_EVENT,
     INPUT_TRANSCRIPT_DONE_TYPES,
     RESPONSE_CANCEL_EVENT,
@@ -141,6 +142,7 @@ from ._utils import (
     require_pcm_audio,
     resolve_advertised_tools,
     session_instructions,
+    with_long_running_tools_note,
 )
 from .codec import (
     AudioDelta,
@@ -159,6 +161,7 @@ from .codec import (
     ToolCall,
     ToolResult,
     TruncateOutput,
+    UpdateTools,
 )
 from .model import RealtimeClientSecret, RealtimeModel, RealtimeProviderSession, WebRTCAnswer
 from .profiles import DEFAULT_AUDIO_SAMPLE_RATE, RealtimeModelProfileSpec
@@ -499,8 +502,12 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         prune_tool_items: bool = False,
         keep_tool_items: AbstractSet[str] = frozenset(),
         manual_turns: bool = False,
+        session_config: dict[str, Any] | None = None,
     ) -> None:
         self._ws = ws
+        # The `session.update` the handshake configured the session with, which a re-dial sends again: `UpdateTools`
+        # rewrites its `tools` in place, so a reconnect advertises the tools revealed since.
+        self._session_config: dict[str, Any] = session_config if session_config is not None else {}
         # See `OpenAIRealtimeModelSettings.openai_prune_tool_items` and `openai_keep_tool_items`.
         self._prune_tool_items = prune_tool_items
         self._keep_tool_items = keep_tool_items
@@ -537,6 +544,14 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         # a re-dial replays the finalized call but never re-asks for the answer the caller is waiting on.
         self._response_started = False
         self._pending_response = False
+        # Whether a deferred request is one the caller asked for (anything but the automatic follow-up to a
+        # tool-call batch, see `_answer_tool_call_batch_if_complete`): that is always sent.
+        self._deferred_explicit = False
+        # Whether something joined the conversation since the last `response.create` we sent: an item of ours
+        # (a message or tool output, or an audio commit) or a spoken turn the provider committed. A response
+        # answers the conversation as it stands when it starts, so an automatic follow-up asked for while
+        # nothing did is redundant (see `_skip_stale_followup`). Responses' own output items don't count.
+        self._conversation_changed = True
         # Every `send()` call is numbered (see `InputRejected.input_index`), and the frames a refusal can
         # take back carry the numbers of the inputs they serve in their `event_id` (`client_event_id`).
         # A response request covers the inputs that asked for it: the one that sent it, or every input
@@ -643,8 +658,8 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         """Send content to the OpenAI Realtime API.
 
         Accepts `BinaryAudio` (raw PCM16, 24kHz, mono), a `str` text turn, `TextContext` (text added
-        without soliciting a reply), `BinaryImage`, `ToolResult`, and the control verbs `CommitAudio`, `ClearAudio`, `CreateResponse`,
-        `CancelResponse`, and `TruncateOutput`.
+        without soliciting a reply), `BinaryImage`, `ToolResult`, `UpdateTools`, and the control verbs `CommitAudio`,
+        `ClearAudio`, `CreateResponse`, `CancelResponse`, and `TruncateOutput`.
         """
         input_index = self._inputs_received
         self._inputs_received += 1
@@ -715,8 +730,22 @@ class OpenAIRealtimeConnection(RealtimeConnection):
                     self._output_speech_clear_sent = True
             case TruncateOutput():
                 await self._truncate_output(content)
+            case UpdateTools():
+                await self._update_tools(content)
             case _:
                 raise UserError(f'{self._provider_label} does not support {type(content).__name__} input.')
+
+    async def _update_tools(self, content: UpdateTools) -> None:
+        tools = [tool_def_to_openai(tool) for tool in content.tools]
+        # Only the tools: the rest of the configuration stands, and once the model has spoken OpenAI refuses an
+        # update that sends its voice again. The GA configuration needs its `type`, which xAI's and Voice Live's lack.
+        session: dict[str, Any] = {'tools': tools}
+        if (session_type := self._session_config.get('type')) is not None:
+            session['type'] = session_type
+        # Kept before it goes out, so a re-dial after the send fails advertises them too.
+        self._session_config['tools'] = tools
+        # No waiting for `session.updated`: the frames that follow on this socket are taken after it.
+        await self._send_event({'type': SESSION_UPDATE_EVENT, 'session': session})
 
     async def _truncate_output(self, content: TruncateOutput) -> None:
         if content.item_id is None:
@@ -839,7 +868,7 @@ class OpenAIRealtimeConnection(RealtimeConnection):
             del self._tool_call_batches[response_id]
             # One input names the request, as the batch gets one reply; the response answers every output.
             request = self._solicit_response if solicited else self._request_response
-            await request((batch.inputs[-1],), answers=batch.inputs)
+            await request((batch.inputs[-1],), answers=batch.inputs, automatic=True)
 
     async def _send_text(self, text: str, *, role: Literal['user', 'system'], respond: bool, input_index: int) -> None:
         self._lifecycle.message_sent(input_index)
@@ -859,7 +888,7 @@ class OpenAIRealtimeConnection(RealtimeConnection):
             await self._solicit_response((input_index,))
 
     async def _solicit_response(
-        self, input_indexes: Sequence[int], *, answers: Sequence[InputId] | None = None
+        self, input_indexes: Sequence[int], *, answers: Sequence[InputId] | None = None, automatic: bool = False
     ) -> None:
         """Request a response for a caller's `send()`, which is told when the request didn't go out.
 
@@ -870,7 +899,7 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         """
         ws = self._ws
         try:
-            await self._request_response(input_indexes, answers=answers)
+            await self._request_response(input_indexes, answers=answers, automatic=automatic)
         except self.transport_errors:
             # Only a request that went straight out can fail here; a deferred one sends nothing yet. If
             # the link was replaced meanwhile, the active response is the new socket's, not this one.
@@ -879,15 +908,17 @@ class OpenAIRealtimeConnection(RealtimeConnection):
             raise
 
     async def _request_response(
-        self, input_indexes: Sequence[int], *, answers: Sequence[InputId] | None = None
+        self, input_indexes: Sequence[int], *, answers: Sequence[InputId] | None = None, automatic: bool = False
     ) -> None:
         """Ask the model to respond now, or defer until the active response completes.
 
-        `answers` are the inputs the response answers, when not just `input_indexes`.
+        `answers` are the inputs the response answers, when not just `input_indexes`. `automatic` is for the
+        follow-up to a tool-call batch, which is skipped if deferred and nothing new joined the conversation.
         """
         answers = input_indexes if answers is None else answers
         if self._response_active:
             self._pending_response = True
+            self._deferred_explicit = self._deferred_explicit or not automatic
             self._deferred_response_inputs.extend(input_indexes)
             self._deferred_response_answers.extend(answers)
         else:
@@ -895,6 +926,7 @@ class OpenAIRealtimeConnection(RealtimeConnection):
 
     async def _create_response(self, input_indexes: Sequence[int], answers: Sequence[InputId]) -> None:
         """Send the `response.create` for `input_indexes`, making it the active response."""
+        self._conversation_changed = False
         self._response_active = True
         self._active_response_id = None
         self._response_request_inputs = tuple(input_indexes)
@@ -911,6 +943,7 @@ class OpenAIRealtimeConnection(RealtimeConnection):
     def _take_deferred_response_inputs(self) -> tuple[tuple[int, ...], tuple[InputId, ...]]:
         """Clear the deferred response request, returning the inputs it was made for and those it answers."""
         self._pending_response = False
+        self._deferred_explicit = False
         inputs = tuple(self._deferred_response_inputs)
         answers = tuple(self._deferred_response_answers)
         self._deferred_response_inputs.clear()
@@ -918,6 +951,8 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         return inputs, answers
 
     async def _send_event(self, event: dict[str, Any]) -> None:
+        if event['type'] in (CONVERSATION_ITEM_CREATE_EVENT, INPUT_AUDIO_BUFFER_COMMIT_EVENT):
+            self._conversation_changed = True
         if event['type'] != INPUT_AUDIO_BUFFER_COMMIT_EVENT:
             await self._ws.send(to_json(event).decode())
             if event['type'] == INPUT_AUDIO_BUFFER_APPEND_EVENT:
@@ -1099,6 +1134,8 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         if event_type in CONVERSATION_ITEM_ADDED_EVENTS:
             # (The beta protocol, which Azure's preview deployments speak, acknowledges items as created.)
             self._track_tool_item(data)
+        if event_type == INPUT_AUDIO_BUFFER_COMMITTED_EVENT:
+            self._conversation_changed = True
         self._lifecycle.before_frame(event_type, data)
         try:
             after = self._lifecycle.frame(event_type, data)
@@ -1352,6 +1389,7 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         status: ResponseStatus = (
             response.status if response.status in ('cancelled', 'failed', 'incomplete') else 'completed'
         )
+        self._skip_stale_followup(response, ended_response_id)
         self._lifecycle.response_done(
             ended_response_id or None,
             status=status,
@@ -1372,6 +1410,39 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         )
         return events, superseded
 
+    def _matches_active_response(self, response_id: str | None) -> bool:
+        # OpenAI response events always carry an ID. Keep the ID-less fallback for compatible protocol
+        # implementations and defensive unit inputs that predate response tracking. An *unknown* active
+        # id matches too — the window between `response.create` and its `response.created`, which a
+        # protocol clone that omits the id never leaves — since a done that can't be proven stale must
+        # still settle the response, exactly as `superseded` in `_settle_response` refuses to prove
+        # staleness from it.
+        return not isinstance(response_id, str) or (
+            self._response_active and self._active_response_id in (None, response_id)
+        )
+
+    def _skip_stale_followup(self, response: ProtocolResponse, ended_response_id: str | None) -> None:
+        """Drop a held-back follow-up to a tool-call batch that the response now ending already answered.
+
+        A response answers the conversation as it stands when it starts, so when nothing joined the conversation
+        since the last `response.create` (see `_conversation_changed`) the follow-up would only make the model
+        repeat itself, its last tool call included. Only a completed response answered the conversation, and a
+        request the caller asked for is always sent: `create_response()` can ask for a greeting with nothing new.
+
+        The ending response claims the follow-up's inputs, ahead of its `ResponseEnded`, which settles them as
+        a request merged into it would.
+        """
+        if (
+            self._pending_response
+            and not self._deferred_explicit
+            and not self._conversation_changed
+            and response.status == 'completed'
+            and ended_response_id is not None
+            and self._matches_active_response(response.id)
+            and self._lifecycle.answers_claimed(ended_response_id, self._deferred_response_answers)
+        ):
+            self._take_deferred_response_inputs()
+
     async def _settle_response(
         self, response: ProtocolResponse, *, ended_response_id: str | None, was_cancelled_response: bool
     ) -> tuple[bool, bool]:
@@ -1381,14 +1452,7 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         Returns `(matches_active_response, superseded)`, as `_handle_response_done` uses them.
         """
         response_id = response.id
-        # OpenAI response events always carry an ID. Keep the ID-less fallback for compatible protocol
-        # implementations and defensive unit inputs that predate response tracking. An *unknown* active
-        # id matches too — the window between `response.create` and its `response.created`, which a
-        # protocol clone that omits the id never leaves — since a done that can't be proven stale must
-        # still settle the response, exactly as `superseded` below refuses to prove staleness from it.
-        matches_active_response = not isinstance(response_id, str) or (
-            self._response_active and self._active_response_id in (None, response_id)
-        )
+        matches_active_response = self._matches_active_response(response_id)
         # Superseded only when a *different, known* response is active — a late/cancelled completion after
         # a new turn began. When the active id is unknown (`None`, e.g. an id-less `response.created`), this
         # done can't be proven stale, so don't suppress its turn-completion.
@@ -1695,6 +1759,7 @@ class OpenAIRealtimeModel(RealtimeModel):
         advertised_tools, tool_choice = resolve_advertised_tools(tools, model_settings.get('tool_choice'))
         if advertised_tools:
             config['tools'] = [tool_def_to_openai(t) for t in advertised_tools]
+            config['instructions'] = with_long_running_tools_note(instructions, advertised_tools)
         # Note: GA realtime sessions have no `temperature` field, so it is intentionally not forwarded.
         if (max_tokens := model_settings.get('max_tokens')) is not None:
             config['max_output_tokens'] = max_tokens
@@ -1898,6 +1963,7 @@ class OpenAIRealtimeModel(RealtimeModel):
                 prune_tool_items=settings.get('openai_prune_tool_items', False),
                 keep_tool_items=settings.get('openai_keep_tool_items', frozenset()),
                 manual_turns=config_has_manual_turns(session_config),
+                session_config=session_config,
             )
             connection._history_items_sent(seed)  # pyright: ignore[reportPrivateUsage]
             yield connection
@@ -2011,4 +2077,5 @@ class OpenAIRealtimeModel(RealtimeModel):
             prune_tool_items=settings.get('openai_prune_tool_items', False),
             keep_tool_items=settings.get('openai_keep_tool_items', frozenset()),
             manual_turns=config_has_manual_turns(session_config),
+            session_config=session_config,
         )

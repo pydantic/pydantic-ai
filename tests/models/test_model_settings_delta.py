@@ -294,7 +294,12 @@ def test_openai_profile_gate():
                     'messages': [
                         {'role': 'user', 'content': 'Where is item 12?'},
                         {'role': 'assistant', 'content': 'Item 0012 is on shelf 12, in bin 1.'},
-                        {'role': 'user', 'content': 'And item 40?'},
+                        {
+                            'role': 'user',
+                            'content': [
+                                {'type': 'text', 'text': 'And item 40?', 'cache_control': {'type': 'ephemeral'}}
+                            ],
+                        },
                         {'role': 'system', 'content': '', 'configuration_update': {'reasoning': {'effort': 'high'}}},
                     ],
                 }
@@ -888,7 +893,7 @@ def _fallback_model(kind: str, *, fails: bool) -> tuple[Any, Any]:
                 (
                     [
                         (
-                            {'type': 'adaptive'},
+                            {'type': 'adaptive', 'display': 'summarized'},
                             {'effort': 'low'},
                             True,
                             [{'role': 'system', 'content': [], 'output_config': {'effort': 'xhigh'}}],
@@ -917,7 +922,7 @@ def _fallback_model(kind: str, *, fails: bool) -> tuple[Any, Any]:
                     ],
                     [
                         (
-                            {'type': 'adaptive'},
+                            {'type': 'adaptive', 'display': 'summarized'},
                             {'effort': 'low'},
                             True,
                             [{'role': 'system', 'content': [], 'output_config': {'effort': 'xhigh'}}],
@@ -934,13 +939,13 @@ def _fallback_model(kind: str, *, fails: bool) -> tuple[Any, Any]:
                 (
                     [
                         (
-                            {'type': 'adaptive'},
+                            {'type': 'adaptive', 'display': 'summarized'},
                             {'effort': 'low'},
                             True,
                             [{'role': 'system', 'content': [], 'output_config': {'effort': 'xhigh'}}],
                         )
                     ],
-                    [({'type': 'enabled', 'budget_tokens': 32768}, None, False, [])],
+                    [({'type': 'enabled', 'budget_tokens': 32768, 'display': 'summarized'}, None, False, [])],
                 )
             ),
             id='anthropic-to-anthropic-without-channel',
