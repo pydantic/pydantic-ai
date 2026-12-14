@@ -3421,6 +3421,42 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
     assert await _trusted_run(checkout, session.messages[:started], database) == ['none']
 
 
+async def test_a_sandbox_started_untrusted_keeps_the_folder_s_trust(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """`/workspace` records and saves the launch folder's trust, so resuming before any turn can't raise it."""
+    database = tmp_path / 'settings.db'
+    loaded = load(checkout, database=database)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    shell.commands.register_many(plugin_of(loaded).get_commands())
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    for line in ('/workspace fake', '/computer-use on', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    recorded = [m.metadata for m in shell.session.messages if isinstance(m, ModelResponse)]
+    assert [metadata and metadata[SANDBOX_AUTHORITY] for metadata in recorded] == ['none', 'none']
+    assert await _trusted_run(checkout, shell.session.messages[:2], database) == ['none']
+
+
+async def test_a_shell_line_saves_the_trust_it_holds_the_sandbox_to(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A `!` line run after the folder lost its trust saves that trust before it runs, as a run does."""
+    database = tmp_path / 'settings.db'
+    loaded = load(checkout, database=database)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    await plugin_of(loaded).command(['fake'])
+    started = shell.session.messages[:]
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    for line in ('!pwd', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert await _trusted_run(checkout, started, database) == ['none']
+
+
 async def _respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     yield 'done'
 
