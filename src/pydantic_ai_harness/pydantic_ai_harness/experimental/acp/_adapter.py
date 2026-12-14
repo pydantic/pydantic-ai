@@ -897,9 +897,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         The turn's tools may already have edited files. `history` is repaired, so calls that never
         finished (including ones awaiting approval) are closed rather than replayed. A session closed
         or reloaded meanwhile is discarded: committing would persist its orphaned history over the
-        live one.
+        live one. So is a turn cancelled before its prompt reached the run: the transcript would replay a
+        prompt the model never saw.
         """
-        if self._sessions.get(state.session_id) is not state:
+        if self._sessions.get(state.session_id) is not state or len(history) <= len(state.history):
             return
         state.history = history
         if self._session_store is not None:

@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import FrozenInstanceError, dataclass, fields
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from uuid import uuid4
 
 import acp
@@ -1733,6 +1733,32 @@ class TestCancellation:
         history = adapter.session_history(session_id)
         assert history is not None and _user_texts(history) == ['go']
         assert (await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)).stop_reason == 'end_turn'
+
+    async def test_cancel_before_the_prompt_reaches_the_run_commits_nothing(self) -> None:
+        store = InMemorySessionStore()
+        entered = asyncio.Event()
+
+        class _SlowEntryToolset(FunctionToolset[None]):
+            async def __aenter__(self) -> Self:
+                entered.set()
+                await asyncio.Event().wait()  # still connecting when the cancel lands
+                raise AssertionError('unreachable')  # pragma: no cover
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel()),
+            session_store=store,
+            session_config=lambda _s: ACPSessionConfig(deps=None, toolsets=[_SlowEntryToolset()]),
+        )
+        session_id = await _start(adapter, FakeClient())
+
+        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        await asyncio.wait_for(entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.cancel(session_id=session_id)
+        assert (await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)).stop_reason == 'cancelled'
+
+        assert adapter.session_history(session_id) == []
+        stored = await store.load(session_id)
+        assert stored is not None and stored.messages == [] and stored.updates == []
 
     async def test_cancelled_turn_with_a_store_persists_what_it_did(self) -> None:
         store = InMemorySessionStore()
