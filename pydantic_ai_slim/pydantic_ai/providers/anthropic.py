@@ -27,7 +27,7 @@ from pydantic_ai.providers import Provider, missing_api_key_error
 from pydantic_ai.providers._bedrock_model_names import split_bedrock_model_id
 from pydantic_ai.providers._model_deprecations import ANTHROPIC_MODEL_DEPRECATIONS
 
-from .._json_schema import JsonSchema, JsonSchemaTransformer
+from .._json_schema import JsonSchema, JsonSchemaTransformer, decode_json_pointer_token as _decode_json_pointer_token
 from .._json_schema_keywords import SUBSCHEMA_KEYWORDS, Subschema, iter_subschemas
 from .._utils import is_str_dict
 from ..exceptions import UserError
@@ -549,7 +549,7 @@ class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyrigh
             if isinstance(node, dict):
                 if isinstance(ref := node.get('$ref'), str) and ref.startswith('#/definitions/'):
                     token, slash, rest = ref.removeprefix('#/definitions/').partition('/')
-                    if (name := token.replace('~1', '/').replace('~0', '~')) in definitions:
+                    if (name := _decode_json_pointer_token(token)) in definitions:
                         yield node, name, f'{slash}{rest}'
                 pending.extend(iter_subschemas(node))
 
