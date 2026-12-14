@@ -810,9 +810,9 @@ def _is_encoded_command_switch(name: str) -> bool:
 
 
 def _decoded_script(value: str) -> str:
-    """The script a PowerShell `-EncodedCommand` `value` holds, base64 of UTF-16LE text."""
+    """The script a PowerShell `-EncodedCommand` `value` holds, base64 of UTF-16LE text, whitespace skipped as .NET does."""
     try:
-        return base64.b64decode(value, validate=True).decode('utf-16-le')
+        return base64.b64decode(''.join(value.split()), validate=True).decode('utf-16-le')
     except ValueError as error:
         raise _UndecodableScript from error
 
@@ -894,8 +894,11 @@ def _positional_scripts(words: list[str], raw: list[str], start: int) -> tuple[l
     """
     scripts: list[str] = []
     end = len(words)
+    value = -1
     for j in range(start + 1, len(words)):
         name = _powershell_switch(words[j])
+        if j == value:
+            continue
         if name is None:
             scripts.append(_script_text(raw[j]))
         elif name and 'file'.startswith(name):
@@ -905,6 +908,7 @@ def _positional_scripts(words: list[str], raw: list[str], start: int) -> tuple[l
             break
         elif _is_encoded_command_switch(name) and j + 1 < len(words):
             scripts.append(_decoded_script(_script_text(raw[j + 1])))
+            value = j + 1
     return list(dict.fromkeys(scripts)), end
 
 
