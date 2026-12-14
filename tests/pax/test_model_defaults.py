@@ -320,6 +320,24 @@ def test_claude_thinking_default_follows_adaptive_support(model: str, expected: 
     assert model_defaults(model=model) == {'cache': True, **expected}
 
 
+def test_claude_thinking_default_has_an_editable_row(tmp_path: Path) -> None:
+    """The Claude thinking default shows in `/model settings`, and a saved `thinking: false` replaces it.
+
+    Not a VCR test: the editor and settings merging make no provider request.
+    """
+    context, _ = make_context(tmp_path)
+    model = 'anthropic:claude-opus-5-5'
+    source = ModelSettingsSource(context.store, model)
+    row = FieldMenu(source, searchable=False).row_for('thinking')
+    assert row is not None
+    assert source.current(row) == 'true'
+    assert source.apply(row, 'false').startswith('Saved')
+    assert context.model_settings(model) == {'cache': True, 'thinking': False}
+    source.reset(row)
+    assert source.current(row) == 'true'
+    assert FieldMenu(ModelSettingsSource(context.store, 'anthropic:claude-haiku-4-5')).row_for('thinking') is None
+
+
 def test_saved_claude_thinking_mode_kept_beside_default(tmp_path: Path) -> None:
     """A saved native mode and effort are merged beside the generic thinking default.
 
