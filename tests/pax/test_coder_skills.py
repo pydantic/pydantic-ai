@@ -699,16 +699,20 @@ class TestSkillCatalog:
         assert '- deploy: Team deploy.' in instructions
         assert 'Project review.' not in instructions
 
-    async def test_skills_are_off_where_clai_has_no_local_workspace(
+    async def test_skills_load_through_the_windows_backend_on_windows(
         self, project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        class Windows(LocalWorkspaceBackend):
+            """Stands in for `WindowsWorkspaceBackend`, which runs only on Windows."""
+
         write_skill(project / '.agents' / 'skills', 'review')
         monkeypatch.setattr('pydantic_ai_pax.runtime.session.sys.platform', 'win32')
+        monkeypatch.setattr('pydantic_ai_pax.runtime.session.WindowsWorkspaceBackend', Windows)
 
         loaded, output = await load_coder()
 
-        assert bound_types(loaded) == [Coder, WarnOnCacheBusts]
-        assert (list(loaded.commands), output.getvalue()) == ([], '')
+        assert Skills in bound_types(loaded)
+        assert ([command.name for command in loaded.commands], output.getvalue()) == (['review'], '')
 
     @pytest.mark.parametrize('supplies_workspace', [False, True], ids=['no-workspace', 'sandbox'])
     async def test_skills_load_beside_a_plugin_capability_function(

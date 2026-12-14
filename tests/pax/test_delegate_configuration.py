@@ -210,6 +210,21 @@ async def test_review_rejects_missing_parent_workspace_and_keeps_read_only(tmp_p
     ).working_dir() == str(tmp_path)
 
 
+async def test_review_keeps_a_windows_parents_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Windows(LocalWorkspaceBackend):
+        """Stands in for `WindowsWorkspaceBackend`, which runs only on Windows."""
+
+    monkeypatch.setattr('pydantic_ai_pax.runtime.tasks.WindowsWorkspaceBackend', Windows)
+    picked = tmp_path / 'picked'
+    picked.mkdir()
+    ctx = RunContext(
+        deps=object(), model=TestModel(), usage=RunUsage(), workspace=ReadOnlyWorkspace(Workspace(Windows(tmp_path)))
+    )
+    review = await review_workspace(ctx, DelegationWorkspaceRequest(agent_name='Review', directory=str(picked)))
+    assert isinstance(review.backend, Windows)
+    assert await review.working_dir() == str(picked)
+
+
 @pytest.mark.parametrize('read_only', [False, True])
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
 async def test_review_workspace_has_at_most_the_parents_authority(

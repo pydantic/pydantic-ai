@@ -34,6 +34,7 @@ from pydantic_ai.workspaces import (
     AuthorityWorkspace,
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
+    WindowsWorkspaceBackend,
     Workspace,
     WorkspaceError,
 )
@@ -102,7 +103,7 @@ async def review_workspace(ctx: RunContext[object], request: DelegationWorkspace
         raise ModelRetry('Only Review accepts `working_directory`; omit it for other delegates.')
     # `backend` unwraps policy layers; replacing it must not discard a sandbox.
     if any(
-        layer not in (LocalWorkspaceBackend, ReadOnlyWorkspace, AuthorityWorkspace)
+        layer not in (LocalWorkspaceBackend, WindowsWorkspaceBackend, ReadOnlyWorkspace, AuthorityWorkspace)
         for layer in workspace_layers(ctx.workspace)
     ):
         raise ModelRetry(
@@ -112,7 +113,10 @@ async def review_workspace(ctx: RunContext[object], request: DelegationWorkspace
     if not directory.strip() or '\x00' in directory:
         raise ModelRetry('Choose an existing directory for Review.')
     path = Path(directory).expanduser()
-    workspace = Workspace(LocalWorkspaceBackend(await ctx.workspace.resolve(path.as_posix())))
+    local = (
+        WindowsWorkspaceBackend if isinstance(ctx.workspace.backend, WindowsWorkspaceBackend) else LocalWorkspaceBackend
+    )
+    workspace = Workspace(local(await ctx.workspace.resolve(path.as_posix())))
     try:
         await workspace.working_dir()
     except (OSError, WorkspaceError) as exc:

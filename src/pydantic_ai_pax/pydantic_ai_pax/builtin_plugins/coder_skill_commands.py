@@ -20,10 +20,15 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import RunContext
-from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
+from pydantic_ai.workspaces import AuthorityWorkspace, Workspace
 from pydantic_ai_harness.skills import SkillCatalog
 from pydantic_ai_pax.plugins import DepsT
-from pydantic_ai_pax.runtime.session import folder_lowered_paths, run_folder_authority
+from pydantic_ai_pax.runtime.session import (
+    LocalBackend,
+    folder_lowered_paths,
+    local_workspace_backend,
+    run_folder_authority,
+)
 
 
 @dataclass(kw_only=True)
@@ -105,7 +110,7 @@ class SkillCommands(AbstractCapability[DepsT]):
         """The source of the `SKILL.md` at `path` when it has less than `'operator'` authority; `None` when it's yours."""
         if await self._yours(path):
             return None
-        here = isinstance(ctx.workspace.backend, LocalWorkspaceBackend) and (
+        here = isinstance(ctx.workspace.backend, LocalBackend) and (
             await anyio.Path(await ctx.workspace.working_dir()).resolve() == anyio.Path(self.project)
         )
         # Elsewhere the skill path is not the run's: the project directory names it, with the folder's trust.
@@ -113,7 +118,7 @@ class SkillCommands(AbstractCapability[DepsT]):
             ctx.workspace
             if here
             else AuthorityWorkspace(
-                Workspace(LocalWorkspaceBackend(self.project)),
+                Workspace(local_workspace_backend(self.project)),
                 authority=run_folder_authority(),
                 path_authority=folder_lowered_paths(),
             )
