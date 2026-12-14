@@ -2395,10 +2395,31 @@ class Session(Generic[DepsT, OutputT]):
         """
         if self._running:
             raise RuntimeError('A conversation can only run one prompt at a time')
-        # Set synchronously: an await here would open a window where a second prompt, `clear()` or
-        # `fork()` also sees no turn running and starts beside this one.
-        self._running = self._in_turn = True
         previous = self._messages
+        try:
+            result = await self._prompt(text, images=images, model=model, model_settings=model_settings)
+        except Exception:
+            await self._replaced_since(previous)
+            raise
+        await self._replaced_since(previous)
+        return result
+
+    async def _replaced_since(self, previous: Sequence[ModelMessage]) -> None:
+        """Report a turn whose compaction replaced messages it started with."""
+        if self._messages[: len(previous)] != previous:
+            await self._replaced()
+
+    async def _prompt(
+        self,
+        text: str | None,
+        *,
+        images: Sequence[BinaryContent],
+        model: str | None,
+        model_settings: AgentModelSettings[DepsT] | None,
+    ) -> AgentRunResult[OutputT]:
+        # Set synchronously, as `prompt` awaits this at once: an await here would open a window where a second
+        # prompt, `clear()` or `fork()` also sees no turn running and starts beside this one.
+        self._running = self._in_turn = True
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
@@ -2406,9 +2427,9 @@ class Session(Generic[DepsT, OutputT]):
             submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
             self._accepting_steering = True
             with session_context(self.summary.id), self._folder_authority():
-                result = await self._execute_prompt_turn(
+                return await self._execute_prompt_turn(
                     text,
-                    previous=previous,
+                    previous=self._messages,
                     submitted=submitted,
                     content=content,
                     model=model,
@@ -2426,10 +2447,6 @@ class Session(Generic[DepsT, OutputT]):
             await self._end_turn_models()
             # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
             release_freed_memory_soon()
-        # The turn's compaction replaced older messages.
-        if self._messages[: len(previous)] != previous:
-            await self._replaced()
-        return result
 
     async def _execute_prompt_turn(
         self,

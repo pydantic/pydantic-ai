@@ -1,5 +1,6 @@
 """Edit and Retry of an earlier prompt from the browser, which rewind the conversation as the terminal's Esc Esc does."""
 
+from collections.abc import AsyncIterator
 from typing import ClassVar
 
 import anyio
@@ -9,6 +10,7 @@ from starlette.testclient import WebSocketTestSession
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ProcessHistory
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
@@ -235,17 +237,22 @@ def test_history_replaced_outside_a_turn_reaches_the_browser(make_web: MakeWeb) 
         assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
 
 
-def test_a_turn_that_compacts_its_history_sends_the_browser_a_snapshot(make_web: MakeWeb) -> None:
-    """Prompts a turn's compaction drops leave the browser, which no longer offers to edit them."""
+@pytest.mark.parametrize('fails', [False, True])
+def test_a_turn_that_compacts_its_history_sends_the_browser_a_snapshot(make_web: MakeWeb, fails: bool) -> None:
+    """Prompts a turn's compaction drops leave the browser, which no longer offers to edit them, even if the turn fails."""
 
     def compact(messages: list[ModelMessage]) -> list[ModelMessage]:
         return messages[-1:] if len(messages) > 3 else messages
 
-    agent = Agent(
-        TestModel(call_tools=[], custom_output_text='done'),
-        deps_type=type(None),
-        capabilities=[ProcessHistory(compact)],
-    )
+    answered: list[None] = []
+
+    async def answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        answered.append(None)
+        if fails and len(answered) == 3:
+            raise RuntimeError('provider down')
+        yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=answer), deps_type=type(None), capabilities=[ProcessHistory(compact)])
     web_ = make_web(agent)
 
     def turn(text: str) -> list[Snapshot]:
