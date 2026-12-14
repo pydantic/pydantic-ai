@@ -41,6 +41,7 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import (
 from pydantic_ai_pax.plugins import PluginHost, load_plugin
 from pydantic_ai_pax.plugins.loader import plugin_summary
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallStartedEvent
+from pydantic_ai_pax.ui.menus import question_menu
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
 from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER, INLINE_OFF, LEAVE, MODES_OFF, PromptSurface
@@ -916,3 +917,27 @@ async def test_answer_questions_uses_the_answerers_console_by_default() -> None:
     )
     assert response.answers == (AskUserAnswer(header='Approach', selected=('Patch',)),)
     assert 'How should we do it?' in output.getvalue()
+
+
+def test_idle_polls_neither_repaint_nor_build_consoles(monkeypatch: pytest.MonkeyPatch) -> None:
+    console = Console(file=PromptSurface(output=io.StringIO(), size=lambda: (80, 24)))
+    menu = QuestionMenu(question=APPROACH, position=1, total=1)
+    frames: list[int] = []
+    frame = menu.frame
+
+    def counted(*, width: int, height: int) -> tuple[str, ...]:
+        frames.append(1)
+        return frame(width=width, height=height)
+
+    built: list[int] = []
+
+    def console_built() -> Console:
+        built.append(1)
+        return Console()
+
+    monkeypatch.setattr(menu, 'frame', counted)
+    monkeypatch.setattr(question_menu, 'Console', console_built)
+    assert menu.run(console=console, key_source=iter(['', '', '', '', 'enter']).__next__) == ('Refactor',)
+    assert len(frames) == 1
+    menu.frame(width=80, height=24)
+    assert len(built) <= 1, 'wrapping reuses one console'

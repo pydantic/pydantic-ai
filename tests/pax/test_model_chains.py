@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from rich.text import Text
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInput, TextInputResult
 
@@ -316,3 +317,15 @@ async def test_configured_chains_are_listed_but_changed_only_in_settings(tmp_pat
         assert await model_command(context, [], console=QUIET, runners=runners) == 'No changes.'
         assert 'chain:other (settings)' in shown[0] and refused in shown[1]
     assert 'other' not in context.store.chains()
+
+
+def test_picker_footer_fits_the_terminal_and_keeps_esc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv('COLUMNS', '80')
+    keys(monkeypatch, 'model_picker', ['escape'])
+    assert build_model_picker(chain_context(tmp_path)).run().cancelled
+    footer = next(
+        line for line in Text.from_ansi(capsys.readouterr().out).plain.splitlines() if 'Enter select -' in line
+    )
+    assert len(footer.rstrip()) <= 79 and footer.rstrip().endswith('Esc close')

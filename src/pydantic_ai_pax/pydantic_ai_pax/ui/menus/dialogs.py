@@ -173,7 +173,7 @@ class TerminalDialogs:
             MenuBuilder(title)
             .style(markdown_style())
             .items([MenuItem('Cancel', value=None)])
-            .preview(lambda item: _linked('\n\n'.join([description, *shown]), width=_preview_width()))
+            .preview(lambda item: _linked('\n\n'.join([description, *shown]), width=preview_width()))
             .footer_hint(_footer('wait', ('cancel',)))
             .key_source(read_key)
             .build()
@@ -195,7 +195,7 @@ class TerminalDialogs:
         return True
 
 
-def _preview_width() -> int:
+def preview_width() -> int:
     """The width of the preview pane termflow lays out beside a list of its default width.
 
     This mirrors `Menu._frame` and `layout.two_columns` in termflow-md 1.0.0, which pass the preview no

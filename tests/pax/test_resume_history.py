@@ -328,3 +328,36 @@ async def test_fork_replay_on_released_compact_surface_prints_every_reply(tmp_pa
     assert plain.index('first reply') < plain.index('> second prompt') < plain.index('second reply')
     assert 'third prompt' not in plain and 'third reply' not in plain
     assert surface.transcript.printed(width=80) == ''
+
+
+async def test_saved_shell_output_follows_the_tool_call_group_before_it() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('look')], run_id='a'),
+        ModelResponse(
+            parts=[
+                ToolCallPart('shell', {'command': 'ls'}, tool_call_id='s1'),
+                ToolCallPart('shell', {}, tool_call_id='s2'),
+            ],
+            run_id='a',
+        ),
+        ModelRequest(
+            parts=[ToolReturnPart('shell', 'x', tool_call_id='s1'), ToolReturnPart('shell', 'y', tool_call_id='s2')],
+            run_id='a',
+        ),
+        ModelRequest(
+            parts=[
+                ShellOutputPart(
+                    command='git status',
+                    exit_code=0,
+                    content='Exit code 0',
+                    source=ToolResultSource(tool_name='user_shell'),
+                )
+            ]
+        ),
+    ]
+    output = io.StringIO()
+    console = Console(file=output, width=80)
+    renderer = StreamRenderer(console, stop_loading=lambda: None, smooth=False, tool_calls='grouped')
+    await render_history(messages, console=console, renderer=renderer)
+    text = Text.from_ansi(output.getvalue()).plain
+    assert text.index('● shell 2') < text.index('Exit code 0')

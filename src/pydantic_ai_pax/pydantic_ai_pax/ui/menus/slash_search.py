@@ -34,6 +34,8 @@ class _SlashSearch:
         """Mirrors termflow's query, which its public API does not expose."""
         self.edited = False
         """Whether the query was edited; only then has the cursor lost its place in the full list."""
+        self.homed = False
+        """Whether the cursor just went to the first row, which may be a disabled heading."""
 
     def build(self, builder: MenuBuilder) -> Menu:
         for key, handler in self.hotkeys.items():
@@ -42,6 +44,9 @@ class _SlashSearch:
         return self.menu
 
     def read_key(self) -> str:
+        homed, self.homed = self.homed, False
+        if homed and (row := self.menu.highlighted) is not None and row.disabled:
+            return Key.DOWN
         key = self.key_source()
         return self.searching(key) if self.mode == 'search' else self.browsing(key)
 
@@ -83,7 +88,7 @@ class _SlashSearch:
             self.on_query_change()
         self.menu.clear_search()
         moved = self.edited
-        self.mode, self.query, self.edited = 'browse', '', False
+        self.mode, self.query, self.edited, self.homed = 'browse', '', False, moved
         return Key.HOME if moved else ''
 
 

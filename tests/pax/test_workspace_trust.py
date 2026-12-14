@@ -1245,3 +1245,18 @@ async def test_trust_prompt_run_handles_transcript_keys_and_default_target(monke
     # Rich 15.0.0's `from_ansi` drops a row's text before a `\r`, which the prompt writes after each row:
     # https://github.com/Textualize/rich/issues/4090
     assert 'Trust this folder? Yes / No' in Text.from_ansi(compat_output.getvalue().replace('\r', '')).plain
+
+
+def test_trust_prompt_idle_polls_do_not_repaint(monkeypatch: pytest.MonkeyPatch) -> None:
+    console = Console(file=io.StringIO(), force_terminal=True, width=80, height=24)
+    prompt = TrustPrompt(target='~/src/foo', detail='No keeps this folder untrusted.')
+    frames: list[int] = []
+    frame = prompt.frame
+
+    def counted(*, width: int) -> tuple[str, str]:
+        frames.append(1)
+        return frame(width=width)
+
+    monkeypatch.setattr(prompt, 'frame', counted)
+    assert prompt.run(console=console, key_source=iter(['', '', '', 'y']).__next__) is True
+    assert len(frames) == 1

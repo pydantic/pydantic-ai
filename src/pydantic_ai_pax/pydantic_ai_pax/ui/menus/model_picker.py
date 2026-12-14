@@ -9,11 +9,13 @@ from anyio import to_thread
 from rich.console import Console
 from termflow.tui import MenuBuilder, MenuItem
 from termflow.tui.menu import Menu, MenuResult
+from termflow.tui.terminal import terminal_size
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
@@ -61,7 +63,7 @@ _USAGE = (
 _DELETE_DETAILS = (
     'Remove this saved model and its\nper-model settings.\n\nProvider credentials are kept.\nThis cannot be undone.'
 )
-_HINT = 'type to filter - Enter select - Ctrl+E edit chain - Ctrl+R rename chain - Ctrl+D/Del delete - Esc close'
+_HINTS = ('type to filter', 'Enter select', 'Ctrl+E edit chain', 'Ctrl+R rename chain', 'Ctrl+D/Del delete')
 
 
 def model_completions(context: CommandContext, args: list[str]) -> list[str]:
@@ -127,7 +129,7 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
         .on_key('delete', _delete_key)
         .on_key('ctrl-e', partial(_chain_key, EditChain))
         .on_key('ctrl-r', partial(_chain_key, RenameChain))
-        .footer_hint(_HINT)
+        .footer_hint(fit_hints(_HINTS, width=terminal_size()[0] - 1, last='Esc close'))
         .key_source(menu_key)
         .build()
     )
