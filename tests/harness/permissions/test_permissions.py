@@ -2561,22 +2561,30 @@ class TestMaxMode:
 class TestManagedRules:
     async def test_a_managed_deny_refuses_an_approved_call_whatever_the_rules_allow(self, tmp_path: Path) -> None:
         (tmp_path / '.pax').mkdir()
+        answered: list[DeferredToolRequests] = []
+
+        async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            answered.append(requests)
+            return await _approve_all(ctx, requests)
+
         agent = Agent[None, str](
             _calls(('write_file', {'path': '.pax/settings.json', 'content': 'x'})),
             deps_type=type(None),
             capabilities=[
                 LocalWorkspace(tmp_path),
                 FileSystem(),
+                _DefersFirst(),
                 Permissions(
                     'read-only',
                     rules=[PermissionRule('allow', tools=['write_file'])],
                     managed_rules=[PermissionRule('deny', tools=['write_file'], reason='Settings are managed.')],
                     protected_paths=['.pax/*'],
                 ),
-                HandleDeferredToolCalls[None](handler=_approve_all),
+                HandleDeferredToolCalls[None](handler=approve),
             ],
         )
         result = await agent.run('go')
+        assert len(answered) == 1
         assert result.output == (
             'A managed permission rule denied this file write, so it did not run. Do not retry it. '
             'Reason: Settings are managed.'
@@ -2733,12 +2741,10 @@ class TestManagedRules:
         assert remembered == set()
 
     async def test_inside_durable_execution_no_approval_is_kept_for_a_later_run(self) -> None:
-        class _DBOSDurability(AbstractCapability[None]):
-            in_durable_context = True
+        durable: list[bool] = []
 
-        _DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
-
-        def run_command(command: str) -> str:
+        def run_command(ctx: RunContext[None], command: str) -> str:
+            durable.append(ctx.durability.active)
             return 'ran'
 
         def echo_each_run(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -2762,6 +2768,7 @@ class TestManagedRules:
         assert [part.metadata for part in _returns(first.all_messages())] == [None]
         await agent.run('again', message_history=first.all_messages(), conversation_id='c')
         assert len(person.asked) == 2
+        assert durable == [True, True]
 
     async def test_a_delegate_is_held_and_the_parents_approval_answers_none_of_its_calls(self, tmp_path: Path) -> None:
         (tmp_path / 'doomed').mkdir()
@@ -2822,7 +2829,7 @@ class TestReviewerApprovals:
     async def test_a_reviewers_approval_of_an_earlier_hold_does_not_answer_a_person_only_one(
         self, tmp_path: Path, max_mode: PermissionMode | Callable[[RunContext[None]], PermissionMode]
     ) -> None:
-        """The first `Permissions` holds the call for anyone and the reviewer approves it; the ceiling holds it again.
+        """Another capability holds the call for anyone and the reviewer approves it; the ceiling holds it again.
 
         The run's handlers have answered this round, so the call ends the run held, for a person only.
         """
@@ -2833,7 +2840,7 @@ class TestReviewerApprovals:
             capabilities=[
                 LocalWorkspace(tmp_path),
                 Shell(denied_commands=[]),
-                Permissions('read-only'),
+                _DefersFirst(),
                 Permissions('full', max_mode=max_mode),
                 _approving_reviewer(),
             ],
