@@ -16,6 +16,7 @@ from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.models.google_decisions import GoogleDecisionsModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
@@ -83,6 +84,10 @@ class TestCheapModel:
             AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='key')), limiter=1
         )
         assert cheap_model(_ctx(limited)) is limited
+
+    def test_a_decision_model_returns_the_run_model(self) -> None:
+        decisions = GoogleDecisionsModel('gemini-decision-1', provider=GoogleProvider(api_key='key'))
+        assert cheap_model(_ctx(decisions)) is decisions
 
     def test_wrapper_models_are_looked_through(self) -> None:
         provider = AnthropicProvider(api_key='key')

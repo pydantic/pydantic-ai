@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
+from pydantic_ai.models.decision import DecisionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers import Provider
@@ -42,9 +43,9 @@ def cheap_model(ctx: RunContext[Any]) -> Model[Any]:
 
     The run's model itself is returned when its provider has no entry in `CHEAP_MODELS` or doesn't send
     to that service's own API or the gateway, such as a Bedrock, Vertex AI, Foundry or Azure client or
-    an OpenAI-compatible server; when another wrapper, such as `ConcurrencyLimitedModel`, adds behaviour
-    a sibling would skip; for a `FallbackModel`, which has no single provider; and when it is already
-    the small model.
+    an OpenAI-compatible server; for a `DecisionModel`, which takes its own model ids; when another
+    wrapper, such as `ConcurrencyLimitedModel`, adds behaviour a sibling would skip; for a `FallbackModel`,
+    which has no single provider; and when it is already the small model.
 
     Args:
         ctx: The run context, whose `model` the sibling is derived from.
@@ -59,7 +60,8 @@ def cheap_model(ctx: RunContext[Any]) -> Model[Any]:
     while isinstance(model, InstrumentedModel):
         model = model.wrapped
     provider = model.provider
-    if isinstance(model, WrapperModel) or provider is None:
+    # A `DecisionModel` takes its own model ids, not the language models in `CHEAP_MODELS`.
+    if isinstance(model, WrapperModel | DecisionModel) or provider is None:
         return run_model
     cheap_name = CHEAP_MODELS.get(provider.canonical_system)
     if cheap_name is None or not _on_provider_api(provider):
