@@ -264,9 +264,17 @@ async def test_missing_program_is_reported(tmp_path: Path, monkeypatch: pytest.M
 @pytest.mark.parametrize(
     ('value', 'expected'),
     [
-        ('C:\\Windows\\notepad.exe --wait', ['C:\\Windows\\notepad.exe', '--wait']),
-        ('"C:\\Program Files\\x.exe" --wait', ['C:\\Program Files\\x.exe', '--wait']),
+        (r'C:\Windows\notepad.exe --wait', ['C:\\Windows\\notepad.exe', '--wait']),
+        (r'"C:\Program Files\x.exe" --wait', ['C:\\Program Files\\x.exe', '--wait']),
+        (r"'C:\Program Files\x.exe' --wait", ['C:\\Program Files\\x.exe', '--wait']),
         ('code --wait', ['code', '--wait']),
+        ("'code' --wait", ['code', '--wait']),
+        ('--user-data-dir="C:/My Profile" --wait', ['--user-data-dir=C:/My Profile', '--wait']),
+        (r'C:\\Windows\\notepad.exe --wait', ['C:\\Windows\\notepad.exe', '--wait']),
+        (r'C:/Program\ Files/x.exe -w', ['C:/Program Files/x.exe', '-w']),
+        (r'--title="say \"hi\""', ['--title=say "hi"']),
+        ('C:/My\u00a0Tools/edit.exe --wait', ['C:/My\u00a0Tools/edit.exe', '--wait']),
+        (r"'\\server\share\ed.exe' -w", ['\\\\server\\share\\ed.exe', '-w']),
         ('', []),
     ],
 )
@@ -276,6 +284,12 @@ def test_editor_command_on_windows_keeps_backslashes(
     monkeypatch.delenv('EDITOR', raising=False)
     monkeypatch.setenv('VISUAL', value)
     assert editor_command(windows=True) == expected
+
+
+def test_editor_command_on_windows_rejects_an_unclosed_quote(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('VISUAL', 'code "unclosed')
+    with pytest.raises(ValueError, match='No closing quotation'):
+        editor_command(windows=True)
 
 
 def test_editor_command_on_posix_still_reads_backslashes_as_escapes(monkeypatch: pytest.MonkeyPatch) -> None:

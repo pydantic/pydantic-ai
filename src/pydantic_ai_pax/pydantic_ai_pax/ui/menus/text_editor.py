@@ -5,6 +5,7 @@ owns the terminal. Termflow has no multi-line input, so the built-in editor is a
 """
 
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -26,6 +27,10 @@ TextAreaRunner = Callable[[EditorApp], str | None]
 BUILT_IN_KEYS = 'Ctrl+S save - Esc cancel'
 
 
+_KEEP = re.compile(r""""(?:[^"\\]|\\.)*"|'[^']*'|\\[ \t\r\n"'\\]|\\""", re.S)
+"""Quoted spans, escapes POSIX honours, or a lone backslash; only the lone one is doubled for Windows."""
+
+
 class TextEditor(Protocol):
     """Edit `text` under `title`; the result, or `None` when the user cancelled."""
 
@@ -35,14 +40,15 @@ class TextEditor(Protocol):
 def editor_command(*, default: str = '', windows: bool = os.name == 'nt') -> list[str]:
     r"""`$VISUAL`, else `$EDITOR`, else `default`, split as a shell would; empty when none is set.
 
-    On Windows a backslash is a path separator, so only quotes group: `"C:\Program Files\x.exe" --wait` starts.
+    On Windows a backslash before an ordinary character is kept, as in `C:\Windows\notepad.exe --wait`, where a shell
+    would drop it. Everything else splits as on POSIX. Quote a UNC path (`'\\server\share\ed.exe'`): unquoted, its
+    leading `\\` is read as an escaped backslash.
     Raises `ValueError` for a value a shell could not split either, such as one with an unclosed quote.
     """
     value = os.environ.get('VISUAL') or os.environ.get('EDITOR') or default
-    if not windows:
-        return shlex.split(value)
-    # `posix=False` keeps the quotes around a quoted token, and a token that opens with one also closes with it.
-    return [token[1:-1] if token[0] in '"\'' else token for token in shlex.split(value, posix=False)]
+    if windows:
+        value = _KEEP.sub(lambda match: '\\\\' if match[0] == '\\' else match[0], value)
+    return shlex.split(value)
 
 
 def launch_editor(command: Sequence[str]) -> int:
