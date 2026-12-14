@@ -641,11 +641,12 @@ def test_the_live_channel_neutralizes_framing_tags_only_in_bodies_below_operator
     ],
 )
 @pytest.mark.parametrize('standalone', [True, False])
-def test_the_live_channel_neutralizes_every_spelling_the_lookalike_check_reads_as_a_frame(
+def test_the_live_channel_neutralizes_every_unescaped_spelling_the_lookalike_check_reads_as_a_frame(
     forged: str, neutralized: str, standalone: bool
 ) -> None:
-    """Every spelling the lookalike check reads as a frame is neutralized, in a structured content body's text too.
+    """Every unescaped spelling the lookalike check reads as a frame is neutralized, in a structured content body's text too.
 
+    An entity-encoded tag like `&lt;system>` is already escaped, so it's left as written and the pass stays idempotent.
     Any other tag is left as written.
     """
     body = StructuredContent({'page': 1}, content=forged)
