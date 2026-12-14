@@ -2600,17 +2600,17 @@ class Session(Generic[DepsT, OutputT]):
     ) -> AsyncIterable[AgentStreamEvent]:
         """`events` as they pass, reported to the observers the shell set.
 
-        `on_usage` hears of each new response, `on_context_usage` of the context size, `on_stream_event` of each event.
+        `on_usage` and `on_context_usage` hear of each new response, `on_stream_event` of each event.
         """
         reported: ModelResponse | None = None
         async for event in events:
-            if self.on_usage is not None:
-                latest = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
-                if latest is not None and latest is not reported:
-                    reported = latest
+            latest = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
+            if latest is not None and latest is not reported:
+                reported = latest
+                if self.on_usage is not None:
                     self.on_usage(ctx.messages)
-            if self.on_context_usage is not None:
-                _report_context_usage(ctx.messages, self.on_context_usage)
+                if self.on_context_usage is not None:
+                    _report_context_usage(ctx.messages, self.on_context_usage)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event

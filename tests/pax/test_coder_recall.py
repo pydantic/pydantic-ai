@@ -819,7 +819,7 @@ async def test_step_cache_stays_bounded_across_uncompacted_turns_and_new_convers
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Cumulative per-run histories don't pile up in the source across searches and `/new`."""
-    monkeypatch.setattr(coder_recall, '_STEP_CACHE_MAX_MESSAGES', 50)
+    monkeypatch.setattr(coder_recall, '_CACHE_MAX_MESSAGES', 50)
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
     repo = _init_repo(tmp_path / 'repo')
@@ -1172,3 +1172,20 @@ async def test_step_store_without_sessions_uses_conversation_scope_and_stock_age
     assert 'search_conversation_history' not in {
         tool.name for tool in stock_model.last_model_request_parameters.function_tools
     }
+
+
+async def test_saved_history_cache_stays_within_its_message_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(coder_recall, '_CACHE_MAX_MESSAGES', 10)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    repo = _init_repo(tmp_path / 'repo')
+    source = RepoHistorySource(
+        step_store=None, sessions=_StoreCatalog(store), workspace=lambda: repo, conversation_id=lambda: 'current'
+    )
+    for n in range(5):
+        history = [message for turn in range(4) for message in _exchange(f'conv-{n}-{turn}', 'ok')]
+        await store.save(summary=ConversationSummary(id=f'conv-{n}', workspace=str(repo)), messages=history)
+    assert len(await _search(source)) == 5
+    cached = source._saved_cache.values()  # pyright: ignore[reportPrivateUsage]
+    assert 0 < sum(len(messages) for _, messages in cached) <= 10

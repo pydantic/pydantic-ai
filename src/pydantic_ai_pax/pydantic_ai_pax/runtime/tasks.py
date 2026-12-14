@@ -786,12 +786,13 @@ class Tasks:
             await self.owner.save(record)
 
     async def stop_prompts(self) -> None:
-        """Stop the runs `prompt` started, which stops their tasks, before this session closes."""
+        """Stop the runs `prompt` started, which stops their tasks, and the usage reads, before this session closes."""
         self._closes += 1
-        runs = list(self._prompts.values())
+        runs = [*self._prompts.values(), *self._usage_reads.values()]
         for run in runs:
             run.cancel()
         await asyncio.gather(*runs, return_exceptions=True)
+        self._usage_reads.clear()
 
     def steer(self, task_id: str, text: str) -> bool:
         return self.owner.steer(self._record(task_id).id, text)

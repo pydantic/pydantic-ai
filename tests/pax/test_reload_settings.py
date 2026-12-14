@@ -241,6 +241,32 @@ async def test_exit_stops_import_warming_and_reload_does_not(
     assert warming.stopped.is_set()
 
 
+async def test_a_failed_run_stops_import_warming(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    warmings: list[warm_imports.Warming] = []
+    start = warm_imports.start
+
+    def recorded(modules: Sequence[str] = ()) -> warm_imports.Warming:
+        warmings.append(warming := start(()))
+        return warming
+
+    async def broken(self: SessionRuntime[None, str]) -> str:
+        raise RuntimeError('broken run')
+
+    monkeypatch.setattr(warm_imports, 'start', recorded)
+    monkeypatch.setattr(SessionRuntime, 'run', broken)
+    with pytest.raises(RuntimeError, match='broken run'):
+        await app.chat(
+            Agent(TestModel()),
+            deps=None,
+            settings=Settings(model='test'),
+            console=Console(file=io.StringIO()),
+            store=SettingsStore(tmp_path / 'config.db'),
+            builtin_plugins=[],
+        )
+    [warming] = warmings
+    assert warming.stopped.is_set()
+
+
 _ReloadT = TypeVar('_ReloadT')
 
 

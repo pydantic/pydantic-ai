@@ -46,11 +46,19 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import CommandEnd, Plugin, SessionEnd, SessionEndReason, TaskProgress, git as plugin_git
+from pydantic_ai_pax.plugins import (
+    CommandEnd,
+    Plugin,
+    SessionEnd,
+    SessionEndReason,
+    TaskProgress,
+    TurnStart,
+    git as plugin_git,
+)
 from pydantic_ai_pax.runtime import memory as runtime_memory
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
-from pydantic_ai_pax.runtime.session import resolve_model_name
+from pydantic_ai_pax.runtime.session import Session, resolve_model_name
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
@@ -654,3 +662,26 @@ async def test_an_answer_to_a_question_not_waited_on_ends_no_wait(tmp_path: Path
     assert list(status.waits['run']) == ['asked']
     await status.on_event(ctx, event=AskUserAnsweredEvent(request_id='asked', response=cancelled))
     assert status.waits['run'] == {}
+
+
+async def test_a_settled_turn_keeps_no_stream_renderer(tmp_path: Path) -> None:
+    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    runtime, _ = runtime_over(process, tmp_path / 'project')
+    try:
+        assert (await runtime.run_turn(TurnStart(text='hello'))).outcome == 'completed'
+        assert runtime.session.on_stream_event is None
+    finally:
+        await runtime.close('exit')
+
+
+async def test_context_usage_is_reported_per_response_not_per_streamed_delta() -> None:
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        for word in ('one ', 'two ', 'three ', 'four ', 'five '):
+            yield word
+
+    session = Session(Agent(FunctionModel(stream_function=stream)), deps=None)
+    await session.prompt('first')
+    reports: list[int] = []
+    session.on_context_usage = reports.append
+    await session.prompt('second')
+    assert len(reports) == 1

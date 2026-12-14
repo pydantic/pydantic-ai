@@ -2242,6 +2242,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             )
             self.console.print()
             return TurnEnd(text=start.text, outcome='cancelled')
+        await self.speculation.close_unused()
         self.session.plugins = self.run_plugins()
         session_model = self.session.model or _model_label(self.agent)
         prepared = await self._prepare_turn(start, session_model=session_model, images=images, automated=automated)
@@ -2684,6 +2685,7 @@ async def _run_prompt(
             console.print()
             return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
         finally:
+            session.on_stream_event = None
             if tasks is not None:
                 tasks.sink = None
                 tasks.render_sink = None

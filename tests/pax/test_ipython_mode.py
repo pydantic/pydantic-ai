@@ -866,3 +866,26 @@ class TestIPythonKernelLifecycle:
             _assert_process_gone(child_pid)
         finally:
             await shell.close('exit')
+
+
+@requires_ipython
+@pytest.mark.parametrize('setting', [('run.code_mode_backend', 'monty'), ('run.code_mode', 'false')])
+async def test_leaving_ipython_code_mode_shuts_its_kernel_down_by_the_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: tuple[str, str]
+) -> None:
+    shell = _make_shell(tmp_path, Agent(TestModel(call_tools=[])), code_mode=True, backend='ipython')
+    try:
+        shell.run_plugins()
+        kernel = shell.speculation._ipython_kernel  # pyright: ignore[reportPrivateUsage]
+        assert kernel is not None
+        closed: list[bool] = []
+
+        async def close() -> None:
+            closed.append(True)
+
+        monkeypatch.setattr(kernel, 'close', close)
+        shell.context.set_setting(list(setting))
+        await shell.run_turn(TurnStart(text='hello'), headless=True)
+        assert closed == [True]
+    finally:
+        await shell.close('exit')

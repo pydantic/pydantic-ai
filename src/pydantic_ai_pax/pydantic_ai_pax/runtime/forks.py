@@ -15,7 +15,9 @@ exiting or reloading Pax cancels them too.
 
 import asyncio
 import copy
+import logging
 import time
+import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -100,6 +102,20 @@ def _activity_style(activity: str) -> str:
     if activity == 'responding':
         return theme.sgr(theme.SUCCESS)
     return theme.sgr(theme.MUTED)
+
+
+def _clear_frames(task: 'asyncio.Task[None]') -> None:
+    """Clear the frames an ended fork's exception keeps, which would hold its session as long as its record."""
+    try:
+        error = task.exception()
+    except asyncio.CancelledError as cancelled:
+        error = cancelled
+    else:
+        if error is not None:
+            logging.getLogger(__name__).error('A fork failed reporting its end', exc_info=error)
+    while error is not None:
+        traceback.clear_frames(error.__traceback__)
+        error = error.__context__
 
 
 def failure_line(error: BaseException) -> str:
@@ -265,6 +281,7 @@ class Forks(Generic[DepsT, OutputT]):
             task=asyncio.create_task(self._run(fork_id, session, prompt), name=f'fork-{fork_id}'),
             progress=progress,
         )
+        record.task.add_done_callback(_clear_frames)
         self._records[fork_id] = record
         return (
             f'fork #{fork_id} ({record.model}) started in the background. '
@@ -294,9 +311,13 @@ class Forks(Generic[DepsT, OutputT]):
     async def _run(self, fork_id: int, session: Session[DepsT, OutputT], prompt: str) -> None:
         with session_context(session.summary.id):
             try:
-                result = await session.prompt(prompt)
-                # A fork gets no next prompt or runtime close, so retry a locked end-of-turn save now.
-                await session.save_unsaved_turn()
+                try:
+                    result = await session.prompt(prompt)
+                    # A fork gets no next prompt or runtime close, so retry a locked end-of-turn save now.
+                    await session.save_unsaved_turn()
+                finally:
+                    with move_on_after(5, shield=True):
+                        await session.close_models()
             except asyncio.CancelledError:
                 record = self._finish(fork_id, 'cancelled', session)
                 self._notify(f'{record.tag} cancelled after {record.elapsed:.1f}s', theme.MUTED)

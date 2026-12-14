@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -126,3 +127,11 @@ def test_releasing_memory_does_nothing_where_it_cannot(
     monkeypatch.setattr(memory.sys, 'platform', platform)
     memory.release_freed_memory()
     assert loaded == expected_loads
+
+
+def test_releasing_memory_soon_starts_no_thread_off_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    thread = Mock()
+    monkeypatch.setattr(memory.threading, 'Thread', thread)
+    monkeypatch.setattr(memory.sys, 'platform', 'darwin')
+    memory.release_freed_memory_soon()
+    thread.assert_not_called()
