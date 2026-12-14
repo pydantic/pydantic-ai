@@ -655,7 +655,7 @@ async def test_a_managed_deny_reaches_acp_sessions(tmp_path: Path, point_at: Poi
     assert 'SECRET' not in answer
 
 
-async def test_a_denied_plain_ask_tells_the_model_and_a_rule_reason_is_shown(tmp_path: Path) -> None:
+async def test_a_denied_plain_ask_tells_the_model(tmp_path: Path) -> None:
     managed = await anyio.to_thread.run_sync(
         loaded, tmp_path, {'requirements': {'permission_rules': {'ask': ['lookup']}}}
     )

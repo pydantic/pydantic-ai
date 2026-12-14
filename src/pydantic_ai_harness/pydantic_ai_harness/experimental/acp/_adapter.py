@@ -1143,7 +1143,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             if isinstance(decision, ToolDenied):
                 turn.denied.add(call.tool_call_id)
             else:
-                # The client's user answered just now, so a call only a person may approve can run.
+                # The client's user approved this call, now or with an earlier 'always', so record it as the person's.
+                # A `person_only` call never takes a remembered decision.
                 results.metadata[call.tool_call_id] = approval_metadata('person')
                 await self._update_status(turn, call.tool_call_id, 'in_progress')
         return results
