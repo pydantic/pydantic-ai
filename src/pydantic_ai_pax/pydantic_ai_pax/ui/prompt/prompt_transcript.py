@@ -6,7 +6,9 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import IO, Protocol, cast
+from functools import wraps
+from threading import RLock
+from typing import IO, Concatenate, ParamSpec, Protocol, TypeVar, cast
 
 from rich.ansi import AnsiDecoder
 from rich.color import ColorSystem
@@ -298,6 +300,21 @@ class Render(Protocol):
     def __call__(self, *, source: str, width: int) -> str: ...
 
 
+_P = ParamSpec('_P')
+_T = TypeVar('_T')
+
+
+def _locked(method: 'Callable[Concatenate[MarkdownBlock, _P], _T]') -> 'Callable[Concatenate[MarkdownBlock, _P], _T]':
+    """Change a block under its transcript's lock, so a paint on another thread never sees it half done."""
+
+    @wraps(method)
+    def locked(block: 'MarkdownBlock', *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        with block.lock:
+            return method(block, *args, **kwargs)
+
+    return locked
+
+
 class MarkdownBlock(io.StringIO):
     """One assistant text or thinking part, kept as Markdown so a new width or theme renders it again.
 
@@ -317,9 +334,11 @@ class MarkdownBlock(io.StringIO):
         max_lines: int,
         streaming: bool = False,
         expanded: Render | None = None,
+        lock: RLock,
     ) -> None:
-        """Start empty; `streaming` is for a part still arriving."""
+        """Start empty; `streaming` is for a part still arriving, and `lock` is its transcript's."""
         super().__init__()
+        self.lock = lock
         self.source: str | None = ''
         self._render = render
         self.expanded = expanded
@@ -342,8 +361,9 @@ class MarkdownBlock(io.StringIO):
         self._extra_chars = 0
 
     @classmethod
-    def rebind(cls, block: 'MarkdownBlock') -> 'MarkdownBlock':
+    def rebind(cls, block: 'MarkdownBlock', *, lock: RLock) -> 'MarkdownBlock':
         block.__class__ = cls
+        block.lock = lock
         block._stream = _Lines.rebind(block._stream)
         # Its old callback held the surface from before the reload.
         vars(block).pop('_changed', None)
@@ -359,6 +379,7 @@ class MarkdownBlock(io.StringIO):
         block.drop_rows()
         return block
 
+    @_locked
     def extend(self, markdown: str) -> None:
         """Record source as it arrives, ahead of the smoothed rendering."""
         if self.source is not None:
@@ -378,6 +399,7 @@ class MarkdownBlock(io.StringIO):
         # A preview is left out: it lasts until its closing fence, and its own limits bound it.
         return len(self.source or '') + self._stream.chars + len(self._stream.pending) + self._extra_chars
 
+    @_locked
     def write(self, text: str) -> int:
         """Receive the stream's rendered ANSI."""
         self._stream.write(text)
@@ -389,21 +411,25 @@ class MarkdownBlock(io.StringIO):
     def flush(self) -> None:
         """Painting is the panel's job."""
 
+    @_locked
     def end(self) -> None:
         """The part is complete, so a new width or theme renders its whole source once."""
         self.streaming = False
         self.changed()
 
+    @_locked
     def freeze(self) -> None:
         """Keep only what was shown, as an aborted stream never rendered the rest of its source."""
         self.source = None
         self.changed()
 
+    @_locked
     def abort(self) -> None:
         """Freeze a cancelled part, keeping its preview: nothing will replace it now."""
         self._stream.keep_preview()
         self.freeze()
 
+    @_locked
     def invalidate(self, *, extra_chars: int | None = None) -> None:
         """Mark a renderer-backed block dirty so the next frame renders it again without growing `source`."""
         if extra_chars is not None:
@@ -411,6 +437,7 @@ class MarkdownBlock(io.StringIO):
         self._revision += 1
         self.changed()
 
+    @_locked
     def clear(self) -> None:
         """Drop this block's rows, e.g. when provisional text folds into a compact process block."""
         self.source = None
@@ -503,6 +530,8 @@ class TranscriptBuffer:
         """Blocks read since the outermost paint opened; not evicted until it closes."""
         self.changed: Callable[[], None] = _ignore
         """Asks for a frame once a Markdown part changes; the surface showing the transcript sets it."""
+        self.lock = RLock()
+        """Held by the surface's paints and writes and by every Markdown part's changes, which run on different threads."""
         self._pending = ''
         self._pending_theme = theme.painted_in()
         """The theme the unfinished line started in, which its completion keeps."""
@@ -533,6 +562,7 @@ class TranscriptBuffer:
         vars(transcript).setdefault('_pending_theme', theme.name())
         vars(transcript).setdefault('details', False)
         vars(transcript).setdefault('changed', _ignore)
+        vars(transcript).setdefault('lock', RLock())
         transcript._row_cache = OrderedDict()
         transcript._cached_rows = 0
         transcript._paint_depth = 0
@@ -540,7 +570,7 @@ class TranscriptBuffer:
         for index, item in enumerate(transcript._items):
             # StringIO is a stable dependency type across Pax reloads.
             if isinstance(item, io.StringIO):
-                MarkdownBlock.rebind(item)
+                MarkdownBlock.rebind(item, lock=transcript.lock)
                 item.changed = transcript._watch(item, item=transcript._first + index)
             else:
                 _Line.rebind(item)
@@ -695,6 +725,7 @@ class TranscriptBuffer:
             max_lines=self.max_lines,
             streaming=streaming,
             expanded=expanded,
+            lock=self.lock,
         )
         block.details = self.details
         block.changed = self._watch(block, item=self.end)
