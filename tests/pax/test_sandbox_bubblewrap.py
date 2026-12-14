@@ -471,7 +471,7 @@ async def test_a_shell_line_runs_where_the_agents_workspace_is(
     assert await shell.run() == 'exit'
 
     assert remote.backend.commands == ['touch ran']
-    assert 'Runs in Remote; command and output saved for the next prompt' in output.getvalue()
+    assert 'Runs in FakeWorkspace; command and output saved for the next prompt' in output.getvalue()
     assert [part.command for part in saved_shell_outputs(shell)] == ['touch ran']
     assert not (folder / 'ran').exists()
 
@@ -493,11 +493,26 @@ async def test_a_shell_line_makes_no_environment_that_no_run_records(folder: Pat
     assert await shell.run() == 'exit'
 
     assert (
-        "This conversation's commands run in Remote, which your first prompt sets up. Nothing ran." in output.getvalue()
+        "This conversation's commands run in FakeWorkspace, which your first prompt sets up. Nothing ran."
+        in output.getvalue()
     )
     assert remote.backend.create_calls == 1
     assert remote.backend.commands == ['echo later']
     assert not (folder / 'ran').exists()
+
+
+async def test_a_shell_line_chooses_the_workspace_on_the_sessions_model(folder: Path, tmp_path: Path) -> None:
+    """An agent with no model of its own is asked on the session's, as its runs are."""
+    remote = Remote()
+    agent = Agent(None, deps_type=type(None), capabilities=[remote])
+    shell, _ = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    shell.session.model = 'test'
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert remote.backend.commands == ['touch ran']
 
 
 class _OwnRuns(WrapperAgent[None, str]):

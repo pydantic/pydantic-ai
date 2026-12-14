@@ -62,6 +62,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -2256,15 +2257,22 @@ class Session(Generic[DepsT, OutputT]):
         none, such as for an agent that chooses its workspace in its own runs, or when it doesn't exist yet: a line
         must not create an environment that no run records, such as a sandbox before the first prompt.
         """
-        name = type(supplier).__name__
         models = await self._models()
-        model = await self._session_model(models[0]) if models else None
+        # A name Pax leaves to core, as a run's `SessionModels` does, is inferred from the name itself.
+        model = (await self._session_model(models[0]) or models[0]) if models else None
         with self.shell_line_scope():
             workspace = await select_workspace_outside_run(
                 self.agent, deps=self.deps, message_history=self.messages, capabilities=run_level, model=model
             )
         if workspace is None:
-            raise UserError(f"This conversation's commands run in {name}, which `!` lines cannot reach. Nothing ran.")
+            raise UserError(
+                f"This conversation's commands run in {type(supplier).__name__}, which `!` lines cannot reach. "
+                'Nothing ran.'
+            )
+        # Named after the backend chosen, which follows the history's ref, not necessarily `supplier`: its first
+        # public class, so `SSHWorkspaceBackend` reads as the `SSHWorkspace` you registered.
+        backend = workspace_layers(workspace)[-1]
+        name = next(cls for cls in backend.__mro__ if not cls.__name__.startswith('_')).__name__.removesuffix('Backend')
         if workspace.ref is None:
             raise UserError(
                 f"This conversation's commands run in {name}, which your first prompt sets up. Nothing ran."
