@@ -2355,8 +2355,11 @@ async def test_a_cancelled_menu_still_loads_its_saved_settings(tmp_path: Path, m
     assert entry.loaded is not None and entry.loaded.plugin.settings == entry.loaded.plugin.settings_type(level=7)
 
 
-async def test_a_menu_reload_waits_for_another_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The reload after a menu waits for a change another session is making.
+@pytest.mark.parametrize('case', ['saved', 'unchanged', 'disabled meanwhile'])
+async def test_a_menu_reload_waits_for_another_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Only a menu that saved waits for a change another session is making, then reloads unless turned off meanwhile.
 
     Not a VCR test: loading plugins makes no model request.
     """
@@ -2365,20 +2368,27 @@ async def test_a_menu_reload_waits_for_another_change(tmp_path: Path, monkeypatc
     harness.store.save_plugin(PluginSettings(id='levels', factory='clai_levels'))
     await harness.loader.load_all()
     [entry] = harness.loader.entries()
-    before, changing = entry.loaded, harness.loader.process.changing
+    before, changing, closed = entry.loaded, harness.loader.process.changing, anyio.Event()
 
     async def edit(menu: SettingsMenu) -> str:
         [row] = menu.source.rows()
-        return menu.source.apply(row, '7')
+        return 'Kept.' if case == 'unchanged' else menu.source.apply(row, '7')
+
+    async def close_menu() -> None:
+        await harness.loader.edit_settings('levels', edit)
+        closed.set()
 
     async with anyio.create_task_group() as tasks:
         await changing.acquire()
-        tasks.start_soon(harness.loader.edit_settings, 'levels', edit)
+        tasks.start_soon(close_menu)
         await anyio.wait_all_tasks_blocked()
+        assert closed.is_set() == (case == 'unchanged')
         assert harness.loader.entries()[0].loaded is before
+        if case == 'disabled meanwhile':
+            [saved] = harness.store.plugins()
+            harness.store.save_plugin(saved.model_copy(update={'enabled': False}))
         changing.release()
-    [entry] = harness.loader.entries()
-    assert entry.loaded is not None and entry.loaded is not before
+    assert (harness.loader.entries()[0].loaded is before) == (case != 'saved')
 
 
 async def test_a_failed_menu_reload_still_reaches_the_other_sessions(

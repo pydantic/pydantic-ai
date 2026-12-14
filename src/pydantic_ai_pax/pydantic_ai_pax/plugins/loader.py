@@ -801,7 +801,7 @@ class SessionPlugins(Generic[DepsT]):
         await self._unload_included(entry, loaded)
 
     async def join_shared(self, name: str, loaded: LoadedPlugin[DepsT]) -> None:
-        """`attach`, reporting a failure here, as at startup."""
+        """`attach`, printing a failure on this session's console instead of raising it."""
         try:
             await self.attach(name, loaded)
         except PluginError as exc:
@@ -1237,18 +1237,23 @@ class SessionPlugins(Generic[DepsT]):
         finally:
             editing.discard(name)
             # Also when the menu fails after saving, so the running plugin matches what is saved.
-            with CancelScope(shield=True):
-                async with nullcontext() if locked else self._process.changing:
-                    entry = next((entry for entry in self.entries() if entry.name == name), None)
-                    if (
-                        entry is not None
-                        and self.wanted(entry)
-                        and entry.included_in is None
-                        and entry.declaration.settings != before
-                    ):
-                        await self._process.followed(
-                            name, lambda: self._load_again(name, reason='reloaded'), origin=self, again=True
-                        )
+            if self._reload_due(name, before):
+                with CancelScope(shield=True):
+                    async with nullcontext() if locked else self._process.changing:
+                        if self._reload_due(name, before):
+                            await self._process.followed(
+                                name, lambda: self._load_again(name, reason='reloaded'), origin=self, again=True
+                            )
+
+    def _reload_due(self, name: str, before: Mapping[str, JsonValue]) -> bool:
+        """Whether `name` is still wanted, not included, and saved with settings other than `before`."""
+        entry = next((entry for entry in self.entries() if entry.name == name), None)
+        return (
+            entry is not None
+            and self.wanted(entry)
+            and entry.included_in is None
+            and entry.declaration.settings != before
+        )
 
     def listing(self) -> list[PluginInfo]:
         """Every plugin as `/plugins` shows it, for `host.plugins`; see `PluginCatalog`."""
