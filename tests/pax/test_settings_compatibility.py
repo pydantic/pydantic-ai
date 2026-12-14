@@ -2829,7 +2829,10 @@ def test_settings_store_uses_sqlite_creation_without_chmod_on_windows(
 def test_saved_read_only_choice_survives_the_read_only_default(
     tmp_path: Path, name: str, saved: dict[str, JsonValue], read_only: bool
 ) -> None:
-    """Declarations saved before tools defaulted to read-only keep an explicit `read_only: false`."""
+    """Declarations saved before tools defaulted to read-only keep an explicit `read_only: false`.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
     store = SettingsStore(tmp_path / 'config.db')
     store.save_plugin(
         PluginSettings(id=name, factory=f'pydantic_ai_pax.builtin_plugins.{name}', enabled=True, settings=saved)

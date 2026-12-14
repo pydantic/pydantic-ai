@@ -344,18 +344,18 @@ class TestSettingsMenu:
         loaded = make_plugin(terminal=True)
         script = Script(
             lists=[pick('read_only'), pick('include_instructions'), pick('auth'), CLOSE],
-            choices=[pick('true'), pick('false'), pick('browser'), UNTIL_CLOSED],
+            choices=[pick('false'), pick('false'), pick('browser'), UNTIL_CLOSED],
             texts=[],
         )
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
         assert (await loaded.plugin.configure()).splitlines() == [
-            'Pylon read-only tools: true. Applies from the next run.',
+            'Pylon read-only tools: false. Applies from the next run.',
             'Pylon server instructions: false. Applies from the next run.',
             CHOSE_BROWSER,
             'Signed in to Pylon.',
         ]
         assert loaded.host.settings(pylon.PylonSettings) == pylon.PylonSettings(
-            auth='browser', read_only=True, include_instructions=False
+            auth='browser', read_only=False, include_instructions=False
         )
         assert SignIn.attempts == 1
 
@@ -390,24 +390,24 @@ class TestSettingsMenu:
         api_keys.save_key(name='SHARED_PYLON', value='secret')
         save_codex_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
         loaded = make_plugin(terminal=True)
-        script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('true')], texts=[])
+        script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('false')], texts=[])
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
-        assert await command(loaded) == 'Pylon read-only tools: true. Applies from the next run.'
-        assert (await built(loaded)).read_only, 'no reload needed'
+        assert await command(loaded) == 'Pylon read-only tools: false. Applies from the next run.'
+        assert not (await built(loaded)).read_only, 'no reload needed'
 
 
 class TestShellIntegration:
     async def test_enabling_opens_the_settings_menu(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'settings.db')
-        script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('true')], texts=[])
+        script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('false')], texts=[])
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
         plugins = loader(store, terminal=True)
         assert await plugins.command(['enable', 'pylon']) == (
-            'Enabled pylon.\nPylon read-only tools: true. Applies from the next run.'
+            'Enabled pylon.\nPylon read-only tools: false. Applies from the next run.'
         )
         assert len(plugins.capabilities()) == 1
         [saved] = store.plugins()
-        assert saved.enabled and pylon.PylonSettings.model_validate(saved.settings).read_only
+        assert saved.enabled and not pylon.PylonSettings.model_validate(saved.settings).read_only
 
     async def test_configure_reopens_the_settings_menu(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         plugins = loader(SettingsStore(tmp_path / 'settings.db'), terminal=True)

@@ -187,7 +187,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     shown = script(
         monkeypatch,
         lists=[pick('key'), pick('auth'), pick('read_only'), pick('include_instructions')],
-        choices=[pick('key'), pick('true'), pick('false')],
+        choices=[pick('key'), pick('false'), pick('false')],
         texts=[typed(' ntn-new ')],
     )
     shell = Shell(tmp_path)
@@ -204,10 +204,10 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     assert shown.opened == ['list', 'text', 'list', 'choice', 'list', 'choice', 'list', 'choice', 'list']
     assert api_keys.load_keys()['NOTION_API_KEY'].get_secret_value() == 'ntn-new'
     assert load_codex_credentials(account='notion') == '{"token":{"name":"NOTION_API_KEY"}}'
-    assert shell.saved() == {'auth': 'key', 'read_only': True, 'include_instructions': False}
+    assert shell.saved() == {'auth': 'key', 'read_only': False, 'include_instructions': False}
     assert 'ntn-new' not in repr(shell.store.plugins())
     capability = await shell.built()
-    assert (capability.auth, capability.read_only, capability.include_instructions) == ('ntn-new', True, False)
+    assert (capability.auth, capability.read_only, capability.include_instructions) == ('ntn-new', False, False)
 
 
 async def test_reopening_repicks_a_saved_key_and_resets_options_without_reinstalling(
@@ -518,7 +518,7 @@ async def test_settings_cannot_hold_a_secret_or_unknown_options(tmp_path: Path, 
 async def test_plugins_menu_enabling_opens_the_settings_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     await store_sign_in()
     shell = Shell(tmp_path)
-    script(monkeypatch, lists=[pick('read_only')], choices=[pick('true')])
+    script(monkeypatch, lists=[pick('read_only')], choices=[pick('false')])
     notices: list[str | None] = []
 
     def run(menu: PluginMenu[None]) -> MenuResult:
@@ -535,7 +535,7 @@ async def test_plugins_menu_enabling_opens_the_settings_menu(tmp_path: Path, mon
 
     assert await open_plugins_menu(shell.loader, run=run) == 'Saved Tools.'
     assert notices == [None, 'Saved Tools.']
-    assert (await shell.built()).read_only
+    assert not (await shell.built()).read_only
 
 
 async def test_configure_needs_a_loaded_plugin_with_a_menu(tmp_path: Path) -> None:
