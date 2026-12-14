@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, ca
 from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from pydantic_ai._capability_loads import is_load_part
 from pydantic_ai._capability_parts import effective_authority
-from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
@@ -29,6 +28,7 @@ from pydantic_ai.exceptions import (
     UnexpectedModelBehavior,
     UserError,
 )
+from pydantic_ai.framing import neutralize_tags, second_model_prompt
 from pydantic_ai.messages import (
     CapabilityPart,
     CompactionPart,

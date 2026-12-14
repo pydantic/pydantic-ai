@@ -19,7 +19,7 @@ from opentelemetry.trace import Span
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import AgentRunResult
-from pydantic_ai._framing import neutralize_tags
+from pydantic_ai.framing import neutralize_tags
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequestPart,
