@@ -12,6 +12,7 @@ in after the check is not read. This follows Code Puppy's `/mcp trust`.
 import hashlib
 import os
 import stat
+from contextlib import suppress
 from pathlib import Path
 from typing import Literal
 
@@ -87,6 +88,11 @@ class MCPStore:
         """Where the server's stderr and lifecycle lines go."""
         return self.logs / f'{name}.log'
 
+    def forget_log(self, name: str) -> None:
+        """Remove the server's log; one a running process still holds open on Windows stays."""
+        with suppress(OSError):
+            self.log_path(name).unlink(missing_ok=True)
+
     def load(self) -> UserFile:
         """The saved file, or an empty one. A malformed file fails loudly with its path."""
         try:
@@ -106,12 +112,11 @@ class MCPStore:
         self.save(data.model_copy(update={'servers': {**data.servers, name: server}}))
 
     def delete(self, name: str) -> bool:
-        """Forget one user server and its log; `False` when there was none."""
+        """Forget one user server; `False` when there was none."""
         data = self.load()
         if name not in data.servers:
             return False
         self.save(data.model_copy(update={'servers': {k: v for k, v in data.servers.items() if k != name}}))
-        self.log_path(name).unlink(missing_ok=True)
         return True
 
     def project_files(self) -> list[Path]:

@@ -6,6 +6,7 @@ in the Pax that opens them, in its checkout, as any other session does.
 
 import secrets
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -100,7 +101,8 @@ class Workspaces:
         try:
             return await self._save(workspace)
         except BaseException:
-            with CancelScope(shield=True):
+            # A refused rollback must not hide why the save failed.
+            with CancelScope(shield=True), suppress(ValueError):
                 await self.backend.destroy(workspace, branch=True)
             raise
 

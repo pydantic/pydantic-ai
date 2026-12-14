@@ -224,6 +224,7 @@ class MCPServers:
             raise ValueError(reason)
         await self.disconnect(name)
         self.store.delete(name)
+        await to_thread.run_sync(self.store.forget_log, name)
         await to_thread.run_sync(TokenStore(name).forget)
 
     async def sync(self) -> None:
