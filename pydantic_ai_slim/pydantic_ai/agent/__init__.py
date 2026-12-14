@@ -23,6 +23,7 @@ from contextlib import (
     ExitStack,
     asynccontextmanager,
     contextmanager,
+    suppress,
 )
 from contextvars import ContextVar
 from copy import copy
@@ -5314,8 +5315,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
                 capability = self._effective_root_capability()
                 override_model = self._override_model.get()
-                # An override wins, so a capability that picks the model isn't asked for one.
-                capability_model = None if override_model is not None else capability.get_model()
+                capability_model = None
+                # An override wins, so a capability that picks the model isn't asked for one. One that can't pick a
+                # model yet leaves it to the run, which may be given a model and otherwise raises the same error.
+                if override_model is None:
+                    with suppress(exceptions.UserError):
+                        capability_model = capability.get_model()
                 if override_model is not None:
                     static_selection = override_model.value
                 elif callable(capability_model) and not _is_model(capability_model):

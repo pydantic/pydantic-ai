@@ -201,6 +201,11 @@ async def test_explicit_run_model_without_credentials():
         assert (await agent.run('x')).output == 'overridden'
         async with agent:
             assert (await agent.run('x')).output == 'overridden'
+    # Entering the agent, as to start its MCP servers, doesn't need a model when the run is given one.
+    async with agent:
+        assert answered_by(await agent.run('x', model=FunctionModel(_answer, model_name='run'))) == ['run']
+        with pytest.raises(UserError, match='No model has credentials available'):
+            await agent.run('x')
 
 
 async def test_explicit_run_model_falls_back_to_usable_candidates(monkeypatch: pytest.MonkeyPatch):
