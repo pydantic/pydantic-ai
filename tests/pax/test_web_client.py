@@ -17,7 +17,7 @@ from pydantic_ai.capabilities import Capability
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
-from pydantic_ai_pax.builtin_plugins.web.app import HEADER
+from pydantic_ai_pax.builtin_plugins.web.app import FORMER_HEADER, HEADER
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     ApprovalInfo,
@@ -239,6 +239,12 @@ async def test_refusals(tmp_path: Path) -> None:
         await stranger.__aexit__(None, None, None)
     with pytest.raises(ValueError, match='http://HOST:PORT/'):
         WebClient(url='ws://127.0.0.1:1/', token='x')
+
+
+def test_requests_carry_the_token_under_both_header_names() -> None:
+    """So a Pax from before the `pax` name, which reads only the former header, still lets the client in."""
+    headers = WebClient(url='http://127.0.0.1:1/', token='x')._http.headers  # pyright: ignore[reportPrivateUsage]
+    assert (headers[HEADER], headers[FORMER_HEADER]) == ('x', 'x')
 
 
 def test_errors_map_as_the_app_raised_them() -> None:

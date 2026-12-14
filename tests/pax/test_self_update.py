@@ -774,6 +774,7 @@ async def test_command_refuses_while_other_processes_run_from_the_install(tmp_pa
     assert await updated.command([]) == 'Updated Pax to 9e08a34ee (main). Exiting; start pax again to use it.'
     assert len(ran) == 1
     assert sorted(path.name for path in running.iterdir()) == ['1.lock', Path(held.name).with_suffix('.lock').name]
+    assert list(former.iterdir()) == [], 'the older build exited too'
     held.close()
     # uv cannot say where its tools live: nothing to check.
     uv.write_text('#!/bin/sh\nexit 2\n')

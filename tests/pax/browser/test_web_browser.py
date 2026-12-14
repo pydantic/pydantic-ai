@@ -297,7 +297,7 @@ async def test_hostile_markdown_and_external_links(page: Page, web_ui: WebUI) ->
     assert await opened.evaluate('window.opener === null')
     assert len(requests) == 1
     assert 'referer' not in requests[0]
-    assert 'x-pax-token' not in requests[0]
+    assert 'x-pax-token' not in requests[0] and 'x-clai-token' not in requests[0]
 
 
 async def test_single_line_breaks_survive_like_the_tui(page: Page, web_ui: WebUI) -> None:
@@ -1669,18 +1669,17 @@ async def test_sidebar_ignores_saved_state_of_another_shape(page: Page, web_ui: 
 async def test_page_state_saved_under_former_names_moves_to_pax_names(page: Page, web_ui: WebUI) -> None:
     """What a page from before the `pax` name kept under `clai-*` keys is read under `pax-*` ones, never over them."""
     await page.add_init_script("""
-      localStorage.setItem('clai-probe', 'old');
-      localStorage.setItem('clai-kept', 'old');
-      localStorage.setItem('pax-kept', 'new');
+      for (const storage of [localStorage, sessionStorage]) {
+        storage.setItem('clai-probe', 'old');
+        storage.setItem('clai-kept', 'old');
+        storage.setItem('pax-kept', 'new');
+      }
     """)
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     keys = ['pax-probe', 'clai-probe', 'pax-kept', 'clai-kept']
-    assert await page.evaluate('(keys) => keys.map((key) => localStorage.getItem(key))', keys) == [
-        'old',
-        None,
-        'new',
-        None,
-    ]
+    for storage in ('localStorage', 'sessionStorage'):
+        stored = await page.evaluate(f'(keys) => keys.map((key) => {storage}.getItem(key))', keys)
+        assert stored == ['old', None, 'new', None], storage
 
 
 def git(*args: str) -> str:
