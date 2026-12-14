@@ -4381,6 +4381,7 @@ build that predates it ignores it.
   keeps running until `/workspace delete`.
 - **Permissions**: the model gets the `computer` tool only under `/permissions full`, since the screen can
   change anything. Under another mode it is told the desktop needs `/permissions full`, and `/computer-use` says so too.
+  Leaving `full` while a turn runs keeps the tool declared for that turn but refuses its calls.
 - `local smol` needs `smolmachines` for a desktop (`pydantic-ai-pax[local]`, on macOS Apple silicon
   or Linux), so not on Windows. `opensandbox` has no desktop.
 

@@ -16,7 +16,7 @@ from typing import Any
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DynamicCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import InstructionPart, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.workspaces import UnavailableWorkspace, Workspace
@@ -292,6 +292,7 @@ class IPythonExecution(AbstractCapability[AgentDepsT]):
     """Fold `FOLDED_CODE_TOOLS` into `IPythonCodeMode` and provide IPython code-mode instructions."""
 
     session_kernel: SessionIPythonKernel | None = None
+    id: str | None = 'ipython_execution'
     _prior_call_ids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
@@ -299,11 +300,17 @@ class IPythonExecution(AbstractCapability[AgentDepsT]):
         run_copy._prior_call_ids = _run_code_call_ids(ctx.messages)
         return run_copy
 
-    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str]:
-        def describe(ctx: RunContext[AgentDepsT]) -> str:
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], InstructionPart]:
+        """The kernel's guidance; a restart notice is appended rather than rewriting the prompt."""
+
+        def describe(ctx: RunContext[AgentDepsT]) -> InstructionPart:
             if self.session_kernel is not None and self.session_kernel.keeps(ctx):
-                return ipython_guidance(keeps_state=True, restarted=self.session_kernel.restarted(ctx))
-            return ipython_guidance(keeps_state=False, restarted=_has_prior_code(ctx.messages, self._prior_call_ids))
+                text = ipython_guidance(keeps_state=True, restarted=self.session_kernel.restarted(ctx))
+            else:
+                text = ipython_guidance(
+                    keeps_state=False, restarted=_has_prior_code(ctx.messages, self._prior_call_ids)
+                )
+            return InstructionPart(text, dynamic=True, name='guidance', on_change='append')
 
         return describe
 
