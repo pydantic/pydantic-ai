@@ -243,6 +243,11 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
         self._coverage.report(ctx, self.tools, owner='ToolCallJudge', prefix='tool_call_judge')
         return result
 
+    async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
+        """Report a failed run's coverage too, then let the error propagate."""
+        self._coverage.report(ctx, self.tools, owner='ToolCallJudge', prefix='tool_call_judge')
+        raise error
+
     async def before_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],

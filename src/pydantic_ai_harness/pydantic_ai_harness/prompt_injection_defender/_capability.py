@@ -340,6 +340,11 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         self._coverage.report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
         return result
 
+    async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
+        """Report a failed run's coverage too, then let the error propagate."""
+        self._coverage.report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
+        raise error
+
     async def after_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],

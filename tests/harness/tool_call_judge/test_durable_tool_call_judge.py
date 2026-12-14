@@ -89,6 +89,27 @@ async def _workflow() -> str:
     return (await _agent.run('refund the customer')).output
 
 
+_misnamed_agent: Agent[None, str] = Agent(
+    FunctionModel(_respond),
+    name='misnamed_judge',
+    deps_type=type(None),
+    capabilities=[
+        ToolCallJudge[None](FunctionModel(_judge_respond), id='misnamed', tools=['refund'], question='Harmful?'),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@_misnamed_agent.tool_plain(name='issue_refund')
+def _misnamed_refund(amount: int) -> str:
+    return f'refunded {amount}'
+
+
+@DBOS.workflow(name='misnamed_judge')
+async def _misnamed_workflow() -> str:
+    return (await _misnamed_agent.run('refund the customer')).output
+
+
 def test_the_judge_has_no_default_id() -> None:
     """A default would merge two judges on one agent, so durability needs an explicit one."""
     assert ToolCallJudge(FunctionModel(_judge_respond), question='Would this cause harm?').id is None
@@ -129,3 +150,10 @@ async def test_dbos_replays_the_recorded_verdict(dbos: DBOS) -> None:
 
     assert _judge_calls == 1, 'the replay asked the judging model again'
     assert [v.verdict for v in _verdicts] == ['allow', 'allow'], '`on_verdict` fires on every replay'
+
+
+@pytest.mark.anyio
+async def test_dbos_warns_about_a_tool_the_run_never_had(dbos: DBOS) -> None:
+    """The per-run coverage copy is seen through DBOS: the misnamed judge checks nothing and says so."""
+    with SetWorkflowID(str(uuid.uuid4())), pytest.warns(UserWarning, match="names 'refund'"):
+        assert await _misnamed_workflow() == 'done'

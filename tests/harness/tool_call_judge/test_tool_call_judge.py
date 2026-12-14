@@ -508,6 +508,14 @@ class TestToolSelection:
         assert ran == ['danger:1']
         assert verdicts == []
 
+    async def test_a_failed_run_still_warns(self) -> None:
+        def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('model down')
+
+        agent = _agent(_judge(_judge_model('yes'), tools=['run_danger']), FunctionModel(fail), ran=[])
+        with pytest.warns(UserWarning, match="names 'run_danger'"), pytest.raises(RuntimeError, match='model down'):
+            await agent.run('go')
+
     async def test_a_tool_offered_only_on_a_later_step_does_not_warn(self) -> None:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:

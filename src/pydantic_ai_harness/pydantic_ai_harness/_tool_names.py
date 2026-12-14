@@ -21,12 +21,17 @@ class SelectorCoverage:
 
     offered: set[str] = field(default_factory=set[str])
     matched: int = 0
+    reported: bool = False
 
     def report(self, ctx: RunContext[Any], selector: ToolSelector[Any], *, owner: str, prefix: str) -> None:
         """Warn about listed names no tool in the run had, and record the matched count as a `<prefix> coverage` span.
 
-        `prefix` is the capability's `telemetry_namespace`.
+        `prefix` is the capability's `telemetry_namespace`. Reports once, so a run that fails and is then
+        recovered by another capability's `on_run_error` is not reported again from `after_run`.
         """
+        if self.reported:
+            return
+        self.reported = True
         if selector != 'all' and not callable(selector) and not isinstance(selector, Mapping):
             listed = {selector} if isinstance(selector, str) else set(selector)
             if missing := sorted(listed - self.offered):
