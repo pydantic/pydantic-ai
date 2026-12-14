@@ -132,7 +132,7 @@ class WebService:
         self.files = WorkspaceFiles()
         """Each session folder's files, for the composer's `@` picker."""
         self.frames = FrameCheck()
-        """Which side panel pages this page can frame; each page's headers are read once."""
+        """Which side panel pages this page can frame; each page's headers are reused for `HEADERS_FOR`."""
         self.version = installed().label
         self.update: UpdateInfo | None = None
         """`/update` installing a newer Pax, until the install ends; a browser that connects meanwhile sees it."""
