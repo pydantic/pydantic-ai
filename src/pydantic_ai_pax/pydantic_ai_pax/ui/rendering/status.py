@@ -520,7 +520,7 @@ def _segment_text(segment: StatusSegment) -> str:
         # Plugins may be untyped, so validate the runtime result despite the callable's contract.
         shown = cast(object, segment())
         if isinstance(shown, StatusLink):
-            return LinkText(f'{_printable(shown.text)} {LINK_MARK}', url=_printable(shown.url))
+            return LinkText(f'{_printable(shown.text)} {LINK_MARK}', url=_printable(shown.url, ascii_only=True))
     except Exception as exc:  # noqa: BLE001 -- a plugin fragment must not take down the footer.
         return f'!{type(exc).__name__}'
     if isinstance(shown, str):
@@ -530,5 +530,6 @@ def _segment_text(segment: StatusSegment) -> str:
     return f'!{type(shown).__name__}' if shown else ''
 
 
-def _printable(text: str) -> str:
-    return ''.join(char if char.isprintable() else '?' for char in text)
+def _printable(text: str, *, ascii_only: bool = False) -> str:
+    """Replace unprintable characters with `?`; `ascii_only` for a URL, which OSC 8 limits to ASCII."""
+    return ''.join(char if char.isprintable() and (char.isascii() or not ascii_only) else '?' for char in text)

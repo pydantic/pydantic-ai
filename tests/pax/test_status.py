@@ -716,14 +716,14 @@ def test_a_link_segment_shows_its_text_and_keeps_its_url_apart() -> None:
         fields=lambda: ('plugins',),
         status_segments=(
             lambda: 'docker sandbox',
-            lambda: StatusLink(text='watch live', url='https://desktop.example/?token=t\x1b'),
+            lambda: StatusLink(text='watch live', url='https://dеsktop.example/?token=t\x1b'),
             lambda: 'last',
         ),
     )
     assert status.text() == 'docker sandbox | watch live ↗ | last'
     assert status.toolbar() == [(MUTED, 'docker sandbox | '), (MUTED, 'watch live ↗'), (MUTED, ' | last')]
     [link] = [text for _, text in status.toolbar() if isinstance(text, LinkText)]
-    assert link.url == 'https://desktop.example/?token=t?', 'a URL cannot carry terminal controls'
+    assert link.url == 'https://d?sktop.example/?token=t?', 'a URL carries neither terminal controls nor non-ASCII'
 
 
 def test_a_failing_segment_reports_itself_instead_of_breaking_the_row() -> None:
@@ -767,7 +767,7 @@ async def test_plugin_segments_are_painted_muted(monkeypatch: pytest.MonkeyPatch
             121,
             'm | …' + 'a' * 39 + ' | context: ?/? tokens | ~0 streamed tokens | ready | café ✓?',
         ),
-        (Status(model='m', activity='漢' * 80), 61, '?/? | ' + '漢' * 27),
+        (Status(model='m', activity='漢' * 80), 62, '?/? | ' + '漢' * 27 + ' '),
     ],
 )
 async def test_the_row_paints_unicode_once_per_fragment_and_cuts_by_cells(
