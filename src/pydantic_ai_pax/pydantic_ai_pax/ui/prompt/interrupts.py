@@ -1,6 +1,7 @@
 """Separate terminal interrupts from cancellation of the application task."""
 
 import asyncio
+import contextlib
 import signal
 import socket
 import threading
@@ -25,10 +26,10 @@ class Interrupts:
         self._clock = clock
         self._last: float | None = None
         self.exit_requested = False
-        self._cancel: Callable[[bool], None] | None = None
+        self._runs: list[tuple[Callable[[bool], None], float]] = []
+        """How to cancel each operation `run` awaits, and when it started, newest last; runs can end in any order."""
         self._handler: _Handler | None = None
         """The Ctrl+C handler of the operation `run` awaits now."""
-        self._started: float | None = None
 
     def press(self) -> bool:
         """Share the double-press window between running and input modes."""
@@ -40,18 +41,18 @@ class Interrupts:
     @property
     def active(self) -> bool:
         """Whether an operation currently accepts editor cancellation."""
-        return self._cancel is not None
+        return bool(self._runs)
 
     @property
     def elapsed(self) -> float:
         """Seconds the operation `run` awaits now has been running; `0` when none is."""
-        return 0 if self._started is None else self._clock() - self._started
+        return self._clock() - self._runs[-1][1] if self._runs else 0
 
     def cancel(self, *, exit_on_repeat: bool = True) -> bool:
         """Interrupt active work from an editor key without sending a process signal."""
-        if self._cancel is None:
+        if not self._runs:
             return False
-        self._cancel(exit_on_repeat)
+        self._runs[-1][0](exit_on_repeat)
         return True
 
     def focus(self, *, signals: bool) -> None:
@@ -86,8 +87,8 @@ class Interrupts:
 
         outer, self._handler = self._handler, _Handler(handle=on_signal, loop=loop)
         handler = self._handler
-        self._cancel = cancel
-        self._started = self._clock()
+        entry = (cancel, self._clock())
+        self._runs.append(entry)
         try:
             self._take(handler)
             try:
@@ -96,15 +97,17 @@ class Interrupts:
                 await asyncio.wait({task})
             except asyncio.CancelledError:
                 task.cancel()
-                await asyncio.wait({task})
+                # Cancelled again during its cleanup, it still holds Ctrl+C until it ends.
+                while not task.done():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.wait({task})
                 raise
             if interrupted and task.cancelled():
                 return False
             await task  # Re-raise the operation's failure, or a cancellation that was not ours.
             return True
         finally:
-            self._cancel = None
-            self._started = None
+            self._runs.remove(entry)
             self._give(handler)
             self._handler = outer
 
@@ -166,7 +169,6 @@ def _wake(loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
         reader.close()
         writer.close()
         return _no_wakeup
-    loop.add_reader(reader, reader.recv, 4096)
 
     def stop() -> None:
         if (current := signal.set_wakeup_fd(-1)) != writer.fileno():
@@ -176,7 +178,18 @@ def _wake(loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
         reader.close()
         writer.close()
 
+    try:
+        loop.add_reader(reader, _drain, reader)
+    except BaseException:
+        stop()
+        raise
     return stop
+
+
+def _drain(reader: socket.socket) -> None:
+    """Empty the wakeup socket; a spurious wakeup finds it empty."""
+    with contextlib.suppress(BlockingIOError):
+        reader.recv(4096)
 
 
 _SignalHandler: TypeAlias = Callable[[int, FrameType | None], object] | int | signal.Handlers | None

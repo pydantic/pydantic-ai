@@ -57,6 +57,8 @@ async def test_overlapping_runs_give_ctrl_c_back_whichever_ends_first() -> None:
         assert wakeup_fd() != -1
         finish[index].set()
         assert await runs[index]
+        # Ctrl+C cancels whichever run is still going, as long as one is.
+        assert interrupts.active == (index != 1)
     assert signal.getsignal(signal.SIGINT) is original
     assert wakeup_fd() == original_wakeup_fd
 
@@ -203,6 +205,71 @@ async def test_external_cancellation_propagates() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert cleaned.is_set()
+
+
+async def test_repeated_external_cancellation_waits_for_cleanup() -> None:
+    """A second cancellation during the operation's cleanup still waits for it before giving Ctrl+C back."""
+    original = signal.getsignal(signal.SIGINT)
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def operation() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    task = asyncio.create_task(Interrupts().run(operation()))
+    await started.wait()
+    task.cancel()
+    await cleaning.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    assert signal.getsignal(signal.SIGINT) is not original
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert signal.getsignal(signal.SIGINT) is original
+
+
+async def test_a_nested_run_leaves_the_outer_one_cancellable() -> None:
+    now = 0.0
+    interrupts = Interrupts(clock=lambda: now)
+
+    async def inner() -> None:
+        assert interrupts.elapsed == 0
+
+    async def outer() -> None:
+        nonlocal now
+        now = 1.0
+        assert await interrupts.run(inner())
+        now = 3.0
+        assert interrupts.active
+        assert interrupts.elapsed == 3
+        assert interrupts.cancel(exit_on_repeat=False)
+        await asyncio.Event().wait()
+
+    assert not await interrupts.run(outer())
+    assert not interrupts.active
+    assert interrupts.elapsed == 0
+
+
+async def test_a_wakeup_reader_that_cannot_be_added_restores_the_wakeup_fd(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = wakeup_fd()
+
+    def refuse(*args: object) -> None:
+        raise RuntimeError('no reader')
+
+    monkeypatch.setattr(asyncio.get_running_loop(), 'add_reader', refuse)
+
+    async def operation() -> None:
+        return
+
+    with pytest.raises(RuntimeError, match='no reader'):
+        await Interrupts().run(operation())
+    assert wakeup_fd() == original
 
 
 def test_double_press_window() -> None:
