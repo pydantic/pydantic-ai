@@ -1060,12 +1060,32 @@ def _load_checked_greeting(spec: AgentSpec) -> None:
     )
 
 
-def test_a_policy_checks_shared_arguments_once_per_object():
-    """YAML aliases share one object across paths; the checks count it once and get to the argument check."""
-    spec = _aliased_greeting_spec('l0: &l0 ["a"]\nl1: [*l0, *l0, *l0]')
+def _count_enumerations(monkeypatch: pytest.MonkeyPatch, is_shared: Callable[[Any], bool]) -> list[object]:
+    """Record each time the policy's walk enumerates the children of an object `is_shared` picks out."""
+    from pydantic_ai.agent import spec as spec_module
+
+    enumerated: list[object] = []
+    original = spec_module._template_children  # pyright: ignore[reportPrivateUsage]
+
+    def counting(item: Any) -> Any:
+        if is_shared(item):
+            enumerated.append(item)
+        return original(item)
+
+    monkeypatch.setattr(spec_module, '_template_children', counting)
+    return enumerated
+
+
+def test_a_policy_checks_shared_arguments_once_per_object(monkeypatch: pytest.MonkeyPatch):
+    """YAML aliases share one object across paths; the checks enumerate it a fixed number of times, not per reference."""
+    enumerated = _count_enumerations(monkeypatch, lambda item: item == ['a'])
+    spec = _aliased_greeting_spec('l0: &l0 ["a"]\nl1: [' + ', '.join(['*l0'] * 40) + ']')
 
     with pytest.raises(UserError, match='does not allow the arguments'):
         _load_checked_greeting(spec)
+
+    # Twice for the limit check, once for the template check; not once per each of the 40 references.
+    assert len(enumerated) == 3
 
 
 def test_a_policy_refuses_arguments_that_expand_past_the_limit():
@@ -1079,22 +1099,15 @@ def test_a_policy_refuses_arguments_that_expand_past_the_limit():
 
 def test_a_policy_enumerates_a_shared_mapping_once_not_once_per_reference(monkeypatch: pytest.MonkeyPatch):
     """Copying a wide mapping's keys and values for every reference would be quadratic in the spec's size."""
-    from pydantic_ai.agent import spec as spec_module
+    enumerated = _count_enumerations(monkeypatch, lambda item: isinstance(item, dict) and 'k0' in item)
+    wide = '{' + ', '.join(f'k{i}: {i}' for i in range(50)) + '}'
+    spec = _aliased_greeting_spec(f'wide: &wide {wide}\nrefs: [' + ', '.join(['*wide'] * 40) + ']')
 
-    wide = {f'k{i}': i for i in range(50)}
-    enumerated: list[object] = []
-    original = spec_module._template_children  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(UserError, match='does not allow the arguments'):
+        _load_checked_greeting(spec)
 
-    def counting(item: Any) -> Any:
-        if item is wide:
-            enumerated.append(item)
-        return original(item)
-
-    monkeypatch.setattr(spec_module, '_template_children', counting)
-
-    assert spec_module._expands_within([wide] * 40, 100_000)  # pyright: ignore[reportPrivateUsage]
-    # Once to push its children and once to add up their sizes, not once per reference.
-    assert len(enumerated) == 2
+    # Twice for the limit check (to push its children, then to add up their sizes) and once for the template check.
+    assert len(enumerated) == 3
 
 
 def test_a_policy_refuses_arguments_that_refer_to_themselves():
