@@ -45,7 +45,7 @@ KEY_NAME = 'PYLON_ACCESS_TOKEN'
 """The `/keys` label for a new token: harness `Pylon`'s documented variable name, used as a label only."""
 
 ACCOUNT = 'pylon'
-"""The credential account holding the key reference, beside the `vllm` and `openrouter` connections."""
+"""The credential account holding the key reference, beside the `openai-compatible` and `openrouter` connections."""
 
 TOKEN_ACCOUNT = 'plugin_pylon'
 """Browser tokens are stored as `mcp-plugin_pylon`; `/mcp` server names cannot contain `_`, so none shares them."""
@@ -71,7 +71,7 @@ class PylonSettings(BaseModel):
     auth: Literal['key', 'browser'] = Field(
         default='key', description='Connect with a named key from /keys, or sign in through the browser.'
     )
-    read_only: bool = Field(default=False, description="Keep only the tools Pylon's server labels read-only.")
+    read_only: bool = Field(default=True, description="Keep only the tools Pylon's server labels read-only.")
     include_instructions: bool = Field(default=True, description="Pass Pylon's own server instructions to the agent.")
 
 
@@ -111,7 +111,7 @@ class PylonSource:
                 key='read_only',
                 label='Read-only tools',
                 description="Keep only the tools Pylon's server labels read-only.",
-                default='false',
+                default='true',
                 choices=('true', 'false'),
                 allow_custom=False,
             ),

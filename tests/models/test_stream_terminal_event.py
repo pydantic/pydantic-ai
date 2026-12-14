@@ -21,6 +21,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import ExternalToolset
 
+from ..cassette_utils import sse_event
 from ..conftest import try_import
 
 with try_import() as anthropic_available:
@@ -38,10 +39,6 @@ with try_import() as mistral_available:
 with try_import() as openai_available:
     from pydantic_ai.models.openai import OpenAIResponsesModel
     from pydantic_ai.providers.openai import OpenAIProvider
-
-
-def _sse(event: str, data: dict[str, Any]) -> str:
-    return f'event: {event}\ndata: {json.dumps(data)}\n\n'
 
 
 def _anthropic(http_client: httpx2.AsyncClient) -> Model:
@@ -91,7 +88,7 @@ def _openai_response(status: str, output: list[dict[str, Any]]) -> dict[str, Any
 
 
 _ANTHROPIC_EVENTS = (
-    _sse(
+    sse_event(
         'message_start',
         {
             'type': 'message_start',
@@ -107,17 +104,17 @@ _ANTHROPIC_EVENTS = (
             },
         },
     ),
-    _sse(
+    sse_event(
         'content_block_start',
         {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}},
     ),
-    _sse(
+    sse_event(
         'content_block_delta',
         {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'Hello, th'}},
     ),
 )
-_ANTHROPIC_CONTENT_BLOCK_STOP = _sse('content_block_stop', {'type': 'content_block_stop', 'index': 0})
-_ANTHROPIC_MESSAGE_DELTA = _sse(
+_ANTHROPIC_CONTENT_BLOCK_STOP = sse_event('content_block_stop', {'type': 'content_block_stop', 'index': 0})
+_ANTHROPIC_MESSAGE_DELTA = sse_event(
     'message_delta',
     {
         'type': 'message_delta',
@@ -125,7 +122,7 @@ _ANTHROPIC_MESSAGE_DELTA = _sse(
         'usage': {'output_tokens': 4},
     },
 )
-_ANTHROPIC_MESSAGE_STOP = _sse('message_stop', {'type': 'message_stop'})
+_ANTHROPIC_MESSAGE_STOP = sse_event('message_stop', {'type': 'message_stop'})
 
 _GOOGLE_TEXT_CHUNK: dict[str, Any] = {
     'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hello, th'}]}, 'index': 0}],
@@ -201,7 +198,7 @@ CASES = [
         id='openai-responses',
         model=_openai_responses,
         events=(
-            _sse(
+            sse_event(
                 'response.created',
                 {
                     'type': 'response.created',
@@ -209,7 +206,7 @@ CASES = [
                     'response': _openai_response('in_progress', []),
                 },
             ),
-            _sse(
+            sse_event(
                 'response.output_item.added',
                 {
                     'type': 'response.output_item.added',
@@ -218,7 +215,7 @@ CASES = [
                     'item': {**_OPENAI_MESSAGE, 'status': 'in_progress', 'content': []},
                 },
             ),
-            _sse(
+            sse_event(
                 'response.content_part.added',
                 {
                     'type': 'response.content_part.added',
@@ -229,7 +226,7 @@ CASES = [
                     'part': {'type': 'output_text', 'text': '', 'annotations': []},
                 },
             ),
-            _sse(
+            sse_event(
                 'response.output_text.delta',
                 {
                     'type': 'response.output_text.delta',
@@ -243,11 +240,11 @@ CASES = [
             ),
         ),
         terminal_events=(
-            _sse(
+            sse_event(
                 'response.output_item.done',
                 {'type': 'response.output_item.done', 'sequence_number': 4, 'output_index': 0, 'item': _OPENAI_MESSAGE},
             ),
-            _sse(
+            sse_event(
                 'response.completed',
                 {
                     'type': 'response.completed',
@@ -327,7 +324,7 @@ async def test_stream_response_again_after_cut_off_stream(allow_model_requests: 
 
 def _anthropic_tool_use(index: int, tool_call_id: str, tool_name: str, args: str) -> tuple[str, ...]:
     return (
-        _sse(
+        sse_event(
             'content_block_start',
             {
                 'type': 'content_block_start',
@@ -335,7 +332,7 @@ def _anthropic_tool_use(index: int, tool_call_id: str, tool_name: str, args: str
                 'content_block': {'type': 'tool_use', 'id': tool_call_id, 'name': tool_name, 'input': {}},
             },
         ),
-        _sse(
+        sse_event(
             'content_block_delta',
             {
                 'type': 'content_block_delta',
@@ -343,7 +340,7 @@ def _anthropic_tool_use(index: int, tool_call_id: str, tool_name: str, args: str
                 'delta': {'type': 'input_json_delta', 'partial_json': args},
             },
         ),
-        _sse('content_block_stop', {'type': 'content_block_stop', 'index': index}),
+        sse_event('content_block_stop', {'type': 'content_block_stop', 'index': index}),
     )
 
 

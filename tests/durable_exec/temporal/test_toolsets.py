@@ -15,13 +15,14 @@ from typing import Annotated, Any, cast
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel, Field, Json, SecretStr, TypeAdapter, computed_field
+from pydantic import BaseModel, ConfigDict, Field, Json, SecretStr, TypeAdapter, computed_field
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import (
     AbstractToolset,
     Agent,
     AgentStreamEvent,
+    BinaryContent,
     BinaryImage,
     CombinedToolset,
     DocumentUrl,
@@ -45,6 +46,7 @@ from pydantic_ai import (
     ToolReturn,
     ToolReturnPart,
     ToolsetTool,
+    UploadedFile,
     UserPromptPart,
 )
 from pydantic_ai._run_context import get_current_run_context
@@ -1690,7 +1692,7 @@ def sum_batch(batch: Batch) -> int:
 
 def tally(lines: list[Line], label: str) -> int:
     """Tally lines."""
-    _received_json_args.append(('tally', ([(line.image.media_type, line.nums) for line in lines], label)))
+    _received_json_args.append(('tally', ([(line.image.media_type, line.nums, line.count) for line in lines], label)))
     return len(lines)
 
 
@@ -1743,8 +1745,8 @@ async def test_json_args_reach_the_activity(client: Client, path: str):
 
     A validated `Json` value is the parsed list, which the tool's schema rejects with `json_type` when the
     activity validates it again, so the workflow ships it as a JSON string again, at the top level and nested in
-    a model. The rest of the argument ships as before, so the `ImageUrl` media types, computed fields that
-    `round_trip=True` would leave out, still reach the tool.
+    a model. The `ImageUrl` media types the model set, which `round_trip=True` leaves out with the computed fields,
+    still reach the tool.
     """
     _received_json_args.clear()
     async with Worker(
@@ -1764,7 +1766,112 @@ async def test_json_args_reach_the_activity(client: Client, path: str):
     assert sorted(_received_json_args, key=lambda call: call[0]) == [
         ('sum_batch', [3, 4]),
         ('sum_nums', [1, 2]),
-        ('tally', ([('image/png', [7]), ('image/gif', None)], 'images')),
+        ('tally', ([('image/png', [7], 1), ('image/gif', None, 0)], 'images')),
+    ]
+
+
+class StrictOrder(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    qty: int
+
+    @computed_field
+    @property
+    def doubled(self) -> int:
+        return self.qty * 2
+
+
+_received_computed_args: list[tuple[str, object]] = []
+"""The arguments `place_order` and `show_file` ran with, recorded in the activity."""
+
+
+def place_order(order: StrictOrder) -> str:
+    """Place an order."""
+    _received_computed_args.append(('place_order', (order, order.doubled)))
+    return 'Placed.'
+
+
+def show_file(image: ImageUrl, note: BinaryContent, derived: BinaryContent, upload: UploadedFile) -> str:
+    """Show a file."""
+    _received_computed_args.append(
+        ('show_file', (image.media_type, note.identifier, derived.identifier, upload.media_type, upload.identifier))
+    )
+    return 'Shown.'
+
+
+def _computed_args_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('place_order', {'qty': 2}, tool_call_id='c1'),
+                ToolCallPart(
+                    'show_file',
+                    {
+                        'image': {'url': 'https://example.com/a', 'media_type': 'image/png'},
+                        'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
+                        'derived': {'data': 'aGk=', 'media_type': 'text/plain'},
+                        'upload': {
+                            'file_id': 'file-abc',
+                            'provider_name': 'openai',
+                            'media_type': 'image/png',
+                            'identifier': 'upload-1',
+                        },
+                    },
+                    tool_call_id='c2',
+                ),
+            ]
+        )
+    return ModelResponse(parts=[TextPart('Done.')])
+
+
+_computed_args_durable_agent = Agent(
+    FunctionModel(_computed_args_model),
+    name='computed_args_durable',
+    tools=[place_order, show_file],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+_computed_args_wrapped_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(FunctionModel(_computed_args_model), name='computed_args_wrapped', tools=[place_order, show_file]),
+    activity_config=BASE_ACTIVITY_CONFIG,
+)
+
+
+@workflow.defn
+class ComputedArgsWorkflow:
+    @workflow.run
+    async def run(self, path: str) -> str:
+        agent = _computed_args_durable_agent if path == 'durability' else _computed_args_wrapped_agent
+        result = await agent.run('Place the order.')
+        return result.output
+
+
+@pytest.mark.parametrize('path', ['durability', 'temporal_agent'])
+async def test_computed_field_args_reach_the_activity(client: Client, path: str):
+    """Arguments with computed fields run in the activity with the values the workflow validated.
+
+    The computed field of a model with `extra='forbid'` is left out, which the activity's validation would reject
+    with `extra_forbidden`, and computed again there. The `ImageUrl` media type, `BinaryContent` identifier and
+    `UploadedFile` media type and identifier the model set are kept, so the URL with no extension has a media type
+    and the identifiers aren't derived from the data or file ID instead.
+    """
+    _received_computed_args.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ComputedArgsWorkflow],
+        plugins=[AgentPlugin(_computed_args_durable_agent if path == 'durability' else _computed_args_wrapped_agent)],
+    ):
+        output = await client.execute_workflow(
+            ComputedArgsWorkflow.run,
+            args=[path],
+            id=f'{ComputedArgsWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert output == 'Done.'
+    assert sorted(_received_computed_args, key=lambda call: call[0]) == [
+        ('place_order', (StrictOrder(qty=2), 4)),
+        ('show_file', ('image/png', 'note-1', 'c22b5f', 'image/png', 'upload-1')),
     ]
 
 

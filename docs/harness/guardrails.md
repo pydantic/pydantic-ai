@@ -74,7 +74,7 @@ agent = Agent(
 )
 ```
 
-A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. Any other return value is read for truthiness with a `HarnessDeprecationWarning`, so a classifier label such as `'unsafe'` lets the value through; a future release will raise `UserError`. Wrap NumPy or tensor score comparisons in `bool(...)`.
+A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. Any other return value raises `UserError`, since a classifier label such as `'unsafe'` read for truthiness would let the value through. Wrap NumPy or tensor score comparisons in `bool(...)`.
 
 `OutputGuardrail` receives the output unchanged, not stringified. A typed output arrives as the Pydantic model instance, so read a field or call `output.model_dump_json()`; `str(MyModel(...))` gives a repr that hides field contents from regex checks.
 
@@ -249,7 +249,7 @@ OutputGuardrail(guard=must_cite_sources)
 A guard may take a [`RunContext`][pydantic_ai.tools.RunContext] first for run state, such as `deps` for tenant- or role-aware policy or message history. It is detected from the signature:
 
 - A required second positional parameter, or `*args` alongside another parameter, means `RunContext` comes first.
-- If the second parameter has a default, the first one's annotation decides: `RunContext` (also in a union or `Annotated`) means the run context, any other type the guarded value. No annotation, `Any`, `object`, or an unresolvable type still gets `RunContext`, with a `HarnessDeprecationWarning` unless the unresolved annotation names `RunContext`.
+- If the second parameter has a default, the first one's annotation decides: `RunContext` (also in a union or `Annotated`) means the run context, any other type the guarded value. No annotation, `Any`, `object`, or an unresolvable type raises `UserError`, unless the unresolved annotation names `RunContext`: annotate the first parameter.
 - Keyword-only parameters are left to the guard. A guard that needs only the prompt declares no `RunContext`.
 
 ```python
@@ -563,6 +563,8 @@ Tool spans add a `guardrail.tool` attribute. `approve` records `guardrail deferr
 - For a request rebuilt with a new prompt part, only the part sent to the model is rewritten.
 
 `ToolGuardrail` is also `position='innermost'`: last among argument hooks, so it sees arguments after every other capability modified them, and first among result hooks, so it sees the raw result before a capability such as [`ToolOutputLimits`](tool-output-limits.md) truncates or offloads it. Its `result_guard` also screens `ModelRetry` messages from capabilities ordered inside it (such as another `position='innermost'` capability listed after it), except those from their error hooks; retries from capabilities ordered outside it are not screened.
+
+With `defer_loading=True` on its own, `ToolGuardrail` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
 
 ## Relationship to `pydantic-ai-shields`
 

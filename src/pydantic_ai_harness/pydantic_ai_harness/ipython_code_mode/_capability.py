@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, ToolSearch
 from pydantic_ai.tools import AgentDepsT, ToolSelector
+from pydantic_ai_harness._code_tools import check_native_capabilities
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness.ipython_code_mode._kernel import IPythonKernel
@@ -60,6 +62,14 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
 
     _: KW_ONLY
 
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = ()
+    """Capability classes whose tools stay regular tool calls, whatever `tools` selects.
+
+    A tool matches when the capability that contributed it, or one it wraps (as `PrefixTools` does), is an
+    instance of a listed class. A deferred `CombinedCapability` contributes its children's tools itself, so
+    list the group's own class to keep them native. Takes classes, so an agent spec can't set it.
+    """
+
     max_tool_calls: int = 100
     """Maximum function calls one `run_code` call may make; calls past it raise `ToolCallError` in the kernel."""
 
@@ -92,21 +102,26 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
         id: str | None = None,
         description: str | None = None,
         defer_loading: bool = False,
+        native_capabilities: tuple[()] = (),
         max_tool_calls: int = 100,
         timeout: float | None = 60.0,
         kernel: None = None,
     ) -> IPythonCodeMode[AgentDepsT]:
-        """Build from an agent spec, where `tools` takes names or metadata and `kernel` can only be `None`."""
+        """Build from an agent spec, where `tools` takes names or metadata, and `native_capabilities` and `kernel` stay unset."""
         return cls(
             tools,
             max_retries,
             id=id,
             description=description,
             defer_loading=defer_loading,
+            native_capabilities=native_capabilities,
             max_tool_calls=max_tool_calls,
             timeout=timeout,
             kernel=kernel,
         )
+
+    def __post_init__(self) -> None:
+        check_native_capabilities(self.native_capabilities)
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
@@ -125,6 +140,7 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
         return IPythonCodeModeToolset(
             wrapped=toolset,
             tool_selector=self.tools,
+            native_capabilities=self.native_capabilities,
             max_retries=self.max_retries,
             max_tool_calls=self.max_tool_calls,
             timeout=self.timeout,

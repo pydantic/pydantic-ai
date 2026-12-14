@@ -26,7 +26,7 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets import WrapperToolset
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
-from pydantic_ai_harness._code_tools import is_code_execution_tool, reserve_nested_call
+from pydantic_ai_harness._code_tools import is_code_execution_tool, reserve_nested_call, strictest_ui_visibility
 from pydantic_ai_harness._tool_return_guard import is_tool_return
 
 SEARCH_TOOL_NAME = 'tool_search'
@@ -133,6 +133,7 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
                 native[name] = tool
         # `sequential` only decides how calls are scheduled, so changing it leaves the provider's tool list as it was.
         sequential = any(tool.tool_def.sequential for tool in bridged.values())
+        visibility = strictest_ui_visibility(tool.tool_def for tool in bridged.values())
         for name, (description, schema, validator) in _DISPATCHERS.items():
             native[name] = _DispatcherTool(
                 toolset=self,
@@ -142,6 +143,7 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
                     parameters_json_schema=schema,
                     sequential=sequential and name == CALL_TOOL_NAME,
                     tool_kind=TOOL_CALL_KIND if name == CALL_TOOL_NAME else None,
+                    ui_visibility=visibility if name == CALL_TOOL_NAME else None,
                 ),
                 max_retries=self.max_retries if self.max_retries is not None else ctx.max_retries,
                 args_validator=validator,
