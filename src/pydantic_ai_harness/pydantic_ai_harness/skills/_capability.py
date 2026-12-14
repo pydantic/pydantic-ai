@@ -489,7 +489,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         if self.is_bundled_default() and not await replay_patched(ctx, _BUNDLED_PATCH):
             return CombinedCapability([])  # A durable run recorded before `Coder` bundled skills replays without them.
         if any(source.workspace is None for source in self._sources):
-            if self._sources[0].confine_to_working_dir and not ctx.workspace.attached:
+            if self.is_bundled_default() and not ctx.workspace.attached:
                 return CombinedCapability([])  # Leave workspace validation to Coder.
             require_workspace(ctx.workspace, 'Skills', ctx.messages)
         entries, skipped = await self._read(ctx.workspace)

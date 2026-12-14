@@ -1454,19 +1454,19 @@ def _in_a_bundle(capability: AbstractCapability[Any]) -> AbstractCapability[Any]
 
 
 @pytest.mark.parametrize(
-    ('agent_text', 'run_text', 'yields', 'expected'),
+    ('agent_text', 'run_text', 'bundled', 'expected'),
     [
         ('agent', 'bundled', True, 'agent'),
         ('agent', 'run', False, 'run'),
         (None, 'bundled', True, 'bundled'),
     ],
-    ids=['yields', 'overrides', 'alone'],
+    ids=['bundled', 'overrides', 'alone'],
 )
-@pytest.mark.parametrize('wrap', [_in_a_bundle, WrapperCapability], ids=['bundled', 'wrapped'])
-async def test_a_run_capability_that_yields_keeps_the_agents_namesake(
+@pytest.mark.parametrize('wrap', [_in_a_bundle, WrapperCapability], ids=['combined', 'wrapped'])
+async def test_a_run_level_bundled_default_keeps_the_agents_namesake(
     agent_text: str | None,
     run_text: str,
-    yields: bool,
+    bundled: bool,
     expected: str,
     wrap: Callable[[AbstractCapability[Any]], AbstractCapability[Any]],
 ) -> None:
@@ -1478,14 +1478,14 @@ async def test_a_run_capability_that_yields_keeps_the_agents_namesake(
 
         _: KW_ONLY
 
-        yields: bool = False
+        bundled: bool = False
         id: str | None = 'hint'
 
         def get_instructions(self) -> str:
             return self.text
 
         def is_bundled_default(self) -> bool:
-            return self.yields
+            return self.bundled
 
     seen: list[str | None] = []
 
@@ -1497,6 +1497,6 @@ async def test_a_run_capability_that_yields_keeps_the_agents_namesake(
 
     agent = Agent(FunctionModel(model_fn), capabilities=[] if agent_text is None else [Hint(agent_text)])
 
-    await agent.run('hi', capabilities=[wrap(Hint(run_text, yields=yields))])
+    await agent.run('hi', capabilities=[wrap(Hint(run_text, bundled=bundled))])
 
     assert seen == [expected]

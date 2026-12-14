@@ -6108,7 +6108,7 @@ def _combine_layer_duplicates(
 def _without_bundled_defaults(
     agent_layer: AbstractCapability[AgentDepsT], run_layer: Sequence[AbstractCapability[AgentDepsT]]
 ) -> list[AbstractCapability[AgentDepsT]]:
-    """`run_layer` without what yields to an agent-level namesake that doesn't, settled before `for_run` builds it."""
+    """`run_layer` without its bundled defaults that an agent-level namesake overrides, before `for_run` builds them."""
     ids = {leaf.id for leaf in leaf_capabilities(agent_layer) if leaf.id is not None and not leaf.is_bundled_default()}
     if not ids:
         return list(run_layer)
