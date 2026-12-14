@@ -216,12 +216,11 @@ never approve tools. Approvals require explicit focus before choosing an
 approval option. The live composer uses one input reader for all these controls;
 standalone answerers keep their exclusive picker handoff.
 
-/input configures send, steer, newline, question and queue bindings and Mac/PC/neutral labels.
-Labels do not detect key transport or recover modifiers lost over SSH. /input test
-shows decoded keys/actions without submitting, interrupting, or
-showing draft/paste contents. Ctrl+G closes testing. Ctrl+J is the newline
-fallback in the composer and custom answers, never question confirmation, except
-on Windows, where Ctrl+Enter and Ctrl+J steer.
+/input sets send, steer, newline, question and queue keys and Mac/PC/neutral labels.
+Labels cannot recover modifiers lost over SSH. /input test shows decoded keys and actions
+without submitting, interrupting or revealing drafts or pastes. Ctrl+G exits the test.
+Ctrl+J inserts a newline in the composer and custom answers, never confirms questions,
+and steers on Windows like Ctrl+Enter. Alt+M steers (Option+M needs Option as Alt).
 F4 (configurable) shows the queue's Edit, Remove and Steer actions. See the reference's
 Keyboard setup and Prompt area sections for the complete controls.
 
@@ -350,7 +349,7 @@ The Pax moments are async methods returning None:
 | on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
 | on_conversation_changed | ConversationChanged(conversation_id, title) | Follow /new, /clear, /resume, and retitles |
-| on_conversation_deleted | ConversationDeleted(conversation_id, reason) | Drop state (`deleted` or `reused`) |
+| on_conversation_deleted | ConversationDeleted(conversation_id, reason, workspace) | Drop state (`deleted`/`reused`) |
 | on_command_end | CommandEnd(text, output, error) | Show a /command's result somewhere else |
 | on_task_progress | TaskProgress(task, event) | Follow a delegated task's run, as /tasks does |
 
@@ -718,7 +717,7 @@ pydantic_ai_pax, which supplies the stock coder and ask_user plugins and lets
 /plugins manage them. A fully custom protocol belongs in a Pydantic AI Model and
 Provider implementation, not a terminal plugin. See
 https://pydantic.dev/docs/ai/models/overview/ and inspect installed core abstract
-classes for required methods. Supply that Model instance to Agent as above.
+classes for required methods. Supply that Model to Agent.
 To run an existing Agent without a launcher, pass pax --agent MODULE:ATTR (or
 -a), e.g. pax --agent pydantic_ai.main:my_cool_agent, or a .yaml/.yml/.json
 agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR names
@@ -730,9 +729,9 @@ or deps_schema and no deps is refused at launch. For that session only (without
 changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
 user, or project plugins) and /plugins reports them off. The agent keeps its
 model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
-not). Code mode starts off until /set run.code_mode true. -p and --resume work
-as usual; --worktree, config and plugins reject --agent. Use a launcher to pass
-plugins or builtin_plugins. Pax adds no workspace: use LocalWorkspace('.').
+not). Code mode starts off until /set run.code_mode true. --worktree/config/
+plugins reject --agent. Use a launcher to pass plugins/builtin_plugins.
+Pax adds no workspace: use LocalWorkspace('.').
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
@@ -768,12 +767,12 @@ followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
 Pax runs (openai-chat, deepinfra, orcarouter, refuseless, synthetic) raises
 ValueError.
 
-`/effort` shows the active model's configured reasoning effort and supported values.
-`/effort high` (or another listed value) saves it for that model; `/effort reset`
-removes the native effort override. Custom parameters stay unchanged: remove any
-that override effort with `/model settings` first. Models without an effort
-control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
-model's next request.
+`/effort` shows the model's reasoning effort and options. `/effort high` saves
+it for that model; `/effort reset` removes it. Custom parameters stay
+unchanged: remove any that override effort with `/model settings` first.
+Models without one say so. Both `/effort` and `/fast` run mid-turn and apply
+to the active model's next request. `$MODEL[+EFFORT]` or a bare `+EFFORT`
+applies to that turn only. See the reference's Models and accounts section.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs

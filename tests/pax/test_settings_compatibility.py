@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -37,6 +38,7 @@ from pydantic_ai_pax.config import (
     PluginSettings,
     Settings,
     features,
+    settings_store,
 )
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.input_bindings import InputBindings
@@ -1544,37 +1546,40 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
 
 
 @pytest.mark.parametrize(
-    ('stored', 'supported', 'expected'),
-    [
-        ('{"threshold": 0.7}', True, False),
-        ('{"threshold": 0.7, "search_history": true}', True, True),
-        ('{"threshold": 0.7, "search_history": true}', False, False),
-    ],
-    ids=['saved-before-search-history', 'this-build', 'build-without-search-history'],
+    ('setting', 'feature', 'chosen'),
+    [('search_history', 'compaction-search-history', True), ('native', 'compaction-native', False)],
 )
-async def test_saved_search_history_loads_in_builds_with_and_without_the_feature(
+@pytest.mark.parametrize(
+    ('saved_it', 'supported'),
+    [(False, True), (True, True), (True, False)],
+    ids=['saved-before-the-setting', 'this-build', 'build-without-the-feature'],
+)
+async def test_saved_feature_settings_load_in_builds_with_and_without_the_feature(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    stored: str,
+    setting: str,
+    feature: str,
+    chosen: bool,
+    saved_it: bool,
     supported: bool,
-    expected: bool,
 ) -> None:
-    """A build lacking the feature drops a saved `search_history` and keeps the saved row intact."""
+    """A build lacking the feature drops the saved setting and keeps the saved row intact."""
     store = SettingsStore(tmp_path / 'settings.db')
+    stored = {'threshold': 0.7, **({setting: chosen} if saved_it else {})}
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
             'INSERT INTO plugins VALUES (?, ?)',
             (
                 'compaction',
                 '{"id": "compaction", "factory": "pydantic_clai2.builtin_plugins.compaction", "enabled": true, '
-                f'"settings": {stored}}}',
+                f'"settings": {json.dumps(stored)}}}',
             ),
         )
-    if 'search_history' in stored:
-        store.save_plugin(store.plugins()[0], requires={'search_history': frozenset({'compaction-search-history'})})
+    if saved_it:
+        store.save_plugin(store.plugins()[0], requires={setting: frozenset({feature})})
     saved = store.plugins()
     if not supported:
-        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-search-history'})
+        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {feature})
     loader: PluginLoader[None] = PluginLoader(
         store=store,
         console=Console(file=io.StringIO(), width=200),
@@ -1586,11 +1591,9 @@ async def test_saved_search_history_loads_in_builds_with_and_without_the_feature
 
     [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    assert entry.loaded.plugin.settings.search_history is expected
+    assert getattr(entry.loaded.plugin.settings, setting) is (chosen if saved_it and supported else not chosen)
     assert entry.ignored == (
-        None
-        if supported
-        else 'compaction: ignored saved search_history (needs compaction-search-history); using defaults.'
+        None if supported else f'compaction: ignored saved {setting} (needs {feature}); using defaults.'
     )
     assert store.plugins() == saved
     await loader.close('exit')
@@ -2724,3 +2727,97 @@ async def test_saved_report_stale_files_loads_in_builds_with_and_without_the_fea
     )
     assert store.plugins() == saved
     await second.close('exit')
+
+
+def test_settings_store_creates_owner_only_directory_and_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'nested' / 'pax' / 'config.db'
+    real_connect = sqlite3.connect
+    checked = False
+
+    def connect(database: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
+        nonlocal checked
+        if not checked:
+            checked = True
+            assert database == path
+            if os.name != 'nt':  # pragma: no branch
+                assert path.is_file() and path.stat().st_size == 0
+                assert path.parent.stat().st_mode & 0o777 == 0o700
+                assert path.stat().st_mode & 0o777 == 0o600
+        return real_connect(database, timeout=timeout)
+
+    monkeypatch.setattr(settings_store.sqlite3, 'connect', connect)
+    previous_umask = os.umask(0o022)
+    try:
+        store = SettingsStore(path)
+    finally:
+        os.umask(previous_umask)
+    assert checked
+    assert store.load() == Settings()
+    if os.name != 'nt':  # pragma: no branch
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_settings_store_tightens_existing_permissions_without_losing_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SettingsStore()
+    path = store.path
+    store.set('model', 'test')
+    store.save_model_settings('test', {'max_tokens': 64})
+    path.parent.chmod(0o755)
+    path.chmod(0o644)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settings_store.os, 'close', None)
+        reopened = SettingsStore()
+    assert reopened.load().model == 'test'
+    assert reopened.model_settings('test') == {'max_tokens': 64}
+    if os.name != 'nt':  # pragma: no branch
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_settings_store_preserves_existing_custom_database_permissions(tmp_path: Path) -> None:
+    shared = tmp_path / 'shared'
+    shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
+    path = shared / 'config.db'
+    previous_umask = os.umask(0o022)
+    try:
+        store = SettingsStore(path)
+    finally:
+        os.umask(previous_umask)
+    store.set('model', 'test')
+    if os.name != 'nt':  # pragma: no branch
+        assert shared.stat().st_mode & 0o777 == 0o755
+        assert path.stat().st_mode & 0o777 == 0o600
+
+    path.chmod(0o644)
+    reopened = SettingsStore(path)
+    assert reopened.load().model == 'test'
+    if os.name != 'nt':  # pragma: no branch
+        assert shared.stat().st_mode & 0o777 == 0o755
+        assert path.stat().st_mode & 0o777 == 0o644
+
+
+def test_settings_store_uses_sqlite_creation_without_chmod_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'windows' / 'config.db'
+    existed_before_connect: list[bool] = []
+    real_connect = sqlite3.connect
+
+    def connect(database: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
+        existed_before_connect.append(path.exists())
+        return real_connect(database, timeout=timeout)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'name', 'nt')
+        patch.setattr(Path, 'chmod', None)
+        patch.setattr(settings_store.sqlite3, 'connect', connect)
+        store = SettingsStore(path)
+    assert existed_before_connect == [False]
+    assert store.load() == Settings()

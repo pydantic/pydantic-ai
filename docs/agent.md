@@ -1281,6 +1281,33 @@ except UsageLimitExceeded as e:
 
 Tools and [capabilities](capabilities/overview.md) can read the run's limits from [`ctx.usage_limits`][pydantic_ai.tools.RunContext.usage_limits] (alongside [`ctx.usage`][pydantic_ai.tools.RunContext.usage] for usage so far), so a budget-aware tool or capability can disclose or adapt to the remaining budget without being configured with a duplicate copy of the limits. It reflects what the run is already enforcing and is read-only by convention.
 
+##### Raising the request limit for long agentic runs {#raising-the-request-limit}
+
+A run that's passed no `usage_limits` gets the default [`UsageLimits`][pydantic_ai.usage.UsageLimits], whose `request_limit` is 50. That's a backstop against a model that loops on tool calls, but coding, research and other long agentic runs that read, search, edit and re-run can legitimately make more requests. To let one run longer, pass a higher limit:
+
+```python {title="long_run_limit.py"}
+from pydantic_ai import Agent, UsageLimits
+
+agent = Agent('{{ anthropic:medium }}')
+
+result = agent.run_sync(
+    'Find and fix the failing tests.',
+    usage_limits=UsageLimits(request_limit=200),
+)
+print(result.output)
+#> Fixed the two failing tests in `test_parser.py`.
+```
+
+A run on the default limits that is about to make its 40th request, 80% of the limit, emits a [`RequestLimitApproachingWarning`][pydantic_ai.exceptions.RequestLimitApproachingWarning], once per run, so reaching the limit isn't a surprise. A run you pass `usage_limits` to never emits it, whatever its `request_limit`. In a [durable](durable_execution/overview.md) run, a request that Temporal replays doesn't warn again. Under Temporal and the harness's AWS Lambda engine, a filter that turns the warning into an error is dropped, since the error would fail the workflow task and retry it forever; under other engines it's raised as usual. To keep the default limit without the warning, use a warnings filter:
+
+```python {title="silence_request_limit_warning.py"}
+import warnings
+
+from pydantic_ai import RequestLimitApproachingWarning
+
+warnings.filterwarnings('ignore', category=RequestLimitApproachingWarning)
+```
+
 ##### Wrapping up before the request limit {#wrapping-up-before-the-request-limit}
 
 A run that reaches its `request_limit` raises instead of returning output, even when the model has already gathered what it needs. To have the model wrap up in time, a [capability](capabilities/custom.md) can compare the requests made so far with the limit, tell the model how many requests it has left, and take its function tools away on the last request, so the only thing left for it to do is produce its output:
@@ -1544,6 +1571,36 @@ print(result.output)
 print(result.metadata)
 #> {'tenant': 'tenant-123', 'num_requests': 1}
 ```
+
+#### Run user ID
+
+Pass `user_id` to say which end user a run is for. Tools, hooks and other code read it as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id], and it is carried into [durable execution](durable_execution/overview.md) activities, tasks and steps.
+
+```python {title="run_user_id.py"}
+from pydantic_ai import Agent, RunContext
+
+agent = Agent('{{ openai:medium }}')
+
+OPEN_TICKETS = {'user-42': 3}
+
+
+@agent.tool
+def open_ticket_count(ctx: RunContext) -> str:
+    count = OPEN_TICKETS.get(ctx.user_id or '', 0)
+    return f'{ctx.user_id} has {count} open tickets.'
+
+
+result = agent.run_sync('How many open tickets do I have?', user_id='user-42')
+print(result.output)
+#> You have 3 open tickets.
+```
+
+`user_id` is accepted by `run`, `run_sync`, `run_stream`, `run_stream_sync`, `run_stream_events`, `iter`, [`compact_history()`][pydantic_ai.agent.AbstractAgent.compact_history] and [`realtime()`](realtime/overview.md), and by the server-side entry points of the [UI adapters](ui/overview.md). It's identity, not authority: it names the user, but doesn't change what anyone or anything is allowed to do.
+
+- **Set it from your own authentication.** It's only ever taken from the run argument, never from message history, [run metadata](#run-metadata) or anything a client sends. The UI adapters take it as a server-side argument and ignore any `user_id` in the request body, `forwarded_props` or message metadata.
+- **Runs started from a run inherit it.** A tool or [delegate](harness/subagents.md) that calls `agent.run(...)` without its own `user_id` gets the outer run's, fixed for that run. An explicit `user_id` on the nested run wins. Runs started elsewhere, such as in another process, aren't affected: pass `user_id` to each.
+
+If you've been putting a user ID in [run metadata](#run-metadata), pass `user_id` instead.
 
 #### Concurrency Limiting
 
@@ -2131,7 +2188,7 @@ Instructions that Pydantic AI and [Pydantic AI Harness](harness/index.md) comput
 
 Instructions are sent with every request, but in a long conversation a rule competes with everything the model reads after it: the user's later requests, tool output, and the model's own earlier turns. Smaller and faster models tend to lose track of it first; frontier models hold it longer. Two mechanisms help, both in the application's voice:
 
-- **When the rule changes**, models differ in which version they follow. Some follow the latest update in the conversation: for those, give the instruction a `name` and `on_change='append'`, so the new text is sent after the latest message, as described [above](#appending-instruction-changes). Others follow the instructions at the front of the request and drift back from an appended change a turn or two later: for those, keep the default `on_change='rewrite'`, which changes the cached prefix on every change. To check which your model does, change the rule partway through a test conversation and see whether the next few replies keep following the new version.
+- **When the rule changes**, give the instruction a `name` and `on_change='append'`, as recommended [above](#appending-instruction-changes) for operator state that changes partway through a conversation. The new text is sent after the latest message, and the earlier replies stay next to the version they were given under, so the history doesn't show the model ignoring a rule it was never given. If your model drifts back to the earlier version a few turns after a change, restate the current rule with a [dynamic reminder](harness/system-reminders.md#dynamic-reminders) from the Harness's [`SystemReminders`](harness/system-reminders.md) that returns its latest text, so it never restates the version it was built with.
 - **When the rule stays the same but has to keep holding**, keep it in the instructions and restate it with the Harness's [`SystemReminders`](harness/system-reminders.md). A request-scoped `Reminder` on a cadence (`interval=`) adds recency: the model sees it only on the requests it fires on. With `scope='conversation'`, the restatement stays in front of the model for the rest of the conversation, and each firing adds another copy that later requests send again: set `skip_unchanged=True` to keep a single copy (see [lasting reminders](harness/system-reminders.md#lasting-reminders)). A [dynamic reminder](harness/system-reminders.md#dynamic-reminders) returns the rule only when the run calls for it, such as after compaction or once the conversation has grown past a length you choose. Each firing is a system prompt at the tail of that request: a native system message where the model supports one, and a `<system>` block otherwise.
 
 #### Instructions for specific models {#model-specific-instructions}
@@ -2205,8 +2262,8 @@ This is one of [several layers that can retry](retries.md) during a run, each wi
 
 Pydantic AI enforces the output retry budget differently depending on how the model returns its final output:
 
-- **Text output path** (`output_type=str`, text-only outputs, empty or unusable model responses): a single global budget is shared across the whole run. Each invalid response consumes one unit of the budget; when it's exhausted, the run raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] with message `'Exceeded maximum output retries (N)'`.
-- **Tool output path** ([`output_type=ToolOutput(...)`](output.md#tool-output), structured outputs): the output retry budget is the *default per-tool limit*. See [Tool Output](output.md#tool-output) for per-tool overrides via [`ToolOutput(max_retries=N)`][pydantic_ai.output.ToolOutput.max_retries].
+- **Text output path** (`output_type=str`, text-only outputs, empty or unusable model responses): a single global budget is shared across the whole run. Each invalid response consumes one unit of the budget; when it's exhausted, the run raises [`OutputRetriesExceeded`][pydantic_ai.exceptions.OutputRetriesExceeded], a subclass of [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], with message `'Exceeded maximum output retries (N)'`.
+- **Tool output path** ([`output_type=ToolOutput(...)`](output.md#tool-output), structured outputs): the output retry budget is the *default per-tool limit*. See [Tool Output](output.md#tool-output) for per-tool overrides via [`ToolOutput(max_retries=N)`][pydantic_ai.output.ToolOutput.max_retries]. When an output tool exhausts its limit, the run raises [`OutputRetriesExceeded`][pydantic_ai.exceptions.OutputRetriesExceeded], with the output tool's name as `tool_name`.
 
 For how the budget appears inside [output validators](output.md#output-validator-functions) — including what `ctx.max_retries` and `ctx.retry` reflect on each path — see the [Output validators](output.md#output-validator-functions) section.
 
@@ -2317,7 +2374,7 @@ Pydantic AI's instrumentation is built on [OpenTelemetry](https://opentelemetry.
 
 ## Model errors
 
-If models behave unexpectedly (e.g., the retry limit is exceeded, or their API returns `503`), agent runs will raise [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior].
+If models behave unexpectedly (e.g., the retry limit is exceeded, or their API returns `503`), agent runs will raise [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior]. When a retry limit is exceeded, the error is a subclass that says which one: [`ToolRetriesExceeded`][pydantic_ai.exceptions.ToolRetriesExceeded] when a tool ran out of retries, and [`OutputRetriesExceeded`][pydantic_ai.exceptions.OutputRetriesExceeded] when the model's output did.
 
 In these cases, [`capture_run_messages`][pydantic_ai.capture_run_messages] can be used to access the messages exchanged during the run to help diagnose the issue.
 

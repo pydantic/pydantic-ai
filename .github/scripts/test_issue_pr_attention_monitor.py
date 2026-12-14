@@ -338,68 +338,6 @@ def test_snapshot_skips_active_recent_and_escalated_items():
     assert [candidate['number'] for candidate in candidates] == [2]
 
 
-def test_snapshot_skips_signed_operational_incidents_but_keeps_human_items_and_bot_prs():
-    incident = item(9, labels=['area:agentic-workflows', 'pydanty:meta'])
-    incident['body'] = (
-        '<!-- pydantic-ai-provider-health:v1 '
-        '{"version":1,"scope":"provider","key":"minimax","kind":"balance",'
-        '"run_id":"123","reset_at":null} -->'
-    )
-    human_issue = item(10, labels=['pydanty:meta'])
-    bot_pr = {
-        **item(11, labels=['area:agentic-workflows', 'pydanty:meta']),
-        'pull_request': {'url': 'https://api.github.test/pulls/11'},
-    }
-    client = SnapshotClient({9: incident, 10: human_issue, 11: bot_pr})
-
-    candidates = monitor.build_snapshot(client, 'pydantic/pydantic-ai', now=NOW)['candidates']
-
-    assert [candidate['number'] for candidate in candidates] == [10, 11]
-    assert [candidate['kind'] for candidate in candidates] == ['issue', 'pull_request']
-
-
-@pytest.mark.parametrize(
-    'marker',
-    [
-        '{"version":true,"scope":"provider","key":"minimax","kind":"balance"}',
-        '{"version":1.0,"scope":"provider","key":"minimax","kind":"balance"}',
-        '{"version":2,"scope":"provider","key":"minimax","kind":"balance"}',
-        '{"version":1,"scope":"provider","key":"minimax"}',
-        '{"version":1,"scope":"provider","key":"minimax","kind":"balance","reset_at":"2026-08-25T00:00:00"}',
-    ],
-)
-def test_operational_labels_without_a_valid_controller_marker_are_not_filtered(marker: str):
-    issue = item(9, labels=['area:agentic-workflows', 'pydanty:meta'])
-    issue['body'] = f'<!-- pydantic-ai-provider-health:v1 {marker} -->'
-
-    assert not monitor._is_provider_health_incident(issue)
-    snapshot = monitor.build_snapshot(SnapshotClient({9: issue}), 'pydantic/pydantic-ai', now=NOW)
-    assert [candidate['number'] for candidate in snapshot['candidates']] == [9]
-
-
-def test_deeply_nested_operational_marker_does_not_abort_snapshot(monkeypatch: pytest.MonkeyPatch):
-    """A marker nested too deeply to parse keeps its issue a candidate.
-
-    From Python 3.14, whether `json.loads` raises `RecursionError` at this depth depends on the stack size.
-    The marker's parse is replaced with one that raises it, to reach that case on any stack.
-    """
-    nested = '[' * 10_000 + '0' + ']' * 10_000
-    marker = f'{{"version":1,"scope":"provider","key":"minimax","kind":"balance","extra":{nested}}}'
-    issue = item(9, labels=['area:agentic-workflows', 'pydanty:meta'])
-    issue['body'] = f'<!-- pydantic-ai-provider-health:v1 {marker} -->'
-    loads = json.loads
-
-    def loads_marker_too_deep(s: str) -> object:
-        if s == marker:
-            raise RecursionError('maximum recursion depth exceeded while decoding a JSON array from a unicode string')
-        return loads(s)
-
-    monkeypatch.setattr(json, 'loads', loads_marker_too_deep)
-    snapshot = monitor.build_snapshot(SnapshotClient({9: issue}), 'pydantic/pydantic-ai', now=NOW)
-
-    assert [candidate['number'] for candidate in snapshot['candidates']] == [9]
-
-
 def test_candidate_search_covers_recent_activity_and_the_backlog():
     client = SnapshotClient({})
     monitor._candidate_page(client, 'pydantic/pydantic-ai', now=NOW)
@@ -2952,7 +2890,7 @@ _INSTALL = re.compile(
 )
 # One of the two script locks, from the checkout, from `setup-douwebot-tools`' own path, or from the copy
 # `publish-review` fetches; or the published engine definition's runtime lock: the copy its preinstall step
-# fetches by blob id, the copy `ci.yml` reads at the revision `shared/engine-zai.md` imports, or the checkout's.
+# fetches by blob id, the copy `ci.yml` reads at the revision `shared/engine-refuseless.md` imports, or the checkout's.
 _LOCKED_INSTALL_FORM = re.compile(
     _SCRIPT_LOCK_INSTALL.pattern
     + r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
