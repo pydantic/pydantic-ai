@@ -83,6 +83,7 @@ async def test_unprojected_instruction_delta_raises():
 
 
 def test_function_tools_raise():
+    """Not a VCR test: the request is rejected before `create_message` is called, so there is nothing to record."""
     create_message = AsyncMock()
     agent = Agent(MCPSamplingModel(fake_session(create_message)))
 
@@ -97,6 +98,7 @@ def test_function_tools_raise():
 
 
 def test_tool_output_raises():
+    """Not a VCR test: the request is rejected before `create_message` is called, so there is nothing to record."""
     create_message = AsyncMock()
     agent = Agent(MCPSamplingModel(fake_session(create_message)), output_type=ToolOutput(int))
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
