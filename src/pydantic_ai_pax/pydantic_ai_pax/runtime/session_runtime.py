@@ -662,10 +662,7 @@ def create_shell(
     )
 
     def reset_screen() -> None:
-        _clear_screen(console)
-        # Forget the old output too, or a resize or the exit printout would show it again.
-        if shell.terminal is not None:
-            shell.terminal.transcript.clear()
+        _clear_screen(console, shell.transcript)
         print_welcome(project, console)
 
     async def clear(_: list[str]) -> str:
@@ -990,12 +987,17 @@ _DROPPED_SHOWN = 20
 _PREVIEW_CHARS = 200
 
 
-def _clear_screen(console: Console) -> None:
-    """Clear the screen; Rich's clear controls never reach the terminal through the live panel."""
+def _clear_screen(console: Console, transcript: TranscriptBuffer | None) -> None:
+    """Clear the screen and forget `transcript`, or a resize or the exit printout would show the old output again.
+
+    Rich's clear controls never reach the terminal through the live panel, so it clears itself.
+    """
     if isinstance(console.file, PromptSurface):
         console.file.clear()
-    else:
-        console.clear()
+        return
+    console.clear()
+    if transcript is not None:
+        transcript.clear()
 
 
 def _preview(text: str) -> str:
