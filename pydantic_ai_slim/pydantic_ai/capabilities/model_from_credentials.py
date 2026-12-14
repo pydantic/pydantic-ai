@@ -5,8 +5,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from opentelemetry.trace import get_current_span
-
 from pydantic_ai._fallback import FallbackOn, spec_exception_types, spec_list
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.exceptions import (
@@ -26,11 +24,28 @@ from .model_fallback import _SPEC_FALLBACK_ERRORS, ModelFallback, _SpecFallbackE
 
 __all__ = ('ModelFromCredentials',)
 
-_SPAN_ATTRIBUTE = 'pydantic_ai.usable_models'
+_USABLE_MODELS_ATTRIBUTE = 'pydantic_ai.usable_models.models'
 
 
 def _unusable() -> None:
     return None
+
+
+def _credential_key(provider: str) -> str:
+    return 'gateway' if provider.startswith('gateway/') else provider
+
+
+def _provider_credentials(provider: str) -> tuple[tuple[str, ...] | None, Callable[[], object]]:
+    """The variables a provider reads its key from and its reader; `None` variables if its package isn't installed."""
+    if provider.startswith('gateway/'):
+        return gateway.API_KEY_ENV_VARS, gateway.api_key_from_env
+    try:
+        provider_class = infer_provider_class(provider)
+    except ValueError:
+        return (), _unusable
+    except ImportError:
+        return None, _unusable
+    return provider_class.credential_env_vars, provider_class.credential_from_env
 
 
 @dataclass(init=False)
@@ -73,6 +88,8 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
     credentials: dict[str, tuple[str, ...]]
     """The environment variables that hold the credentials of the providers given, by model ID provider prefix."""
 
+    telemetry_namespace: ClassVar[str | None] = 'usable_models'
+
     _checked: bool = field(repr=False)
     """Whether `models` holds only the usable candidates, as on the copy `for_run` returns."""
 
@@ -97,11 +114,10 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
             models: The candidates, in order of preference. A model ID is usable when its provider's credentials
                 are set in the environment. A `Model` instance is always usable: it was given its credentials when
                 it was built. Defaults to `default_models`.
-            credentials: The environment variables that hold the credentials of a provider that declares none in
-                [`Provider.credential_env_vars`][pydantic_ai.providers.Provider.credential_env_vars], or that
-                replace a provider's, keyed by the provider prefix of a model ID, like
-                `{'ollama': 'OLLAMA_BASE_URL'}`. Any of a provider's variables being set makes its candidates
-                usable.
+            credentials: The environment variables that say a provider that declares none in
+                [`Provider.credential_env_vars`][pydantic_ai.providers.Provider.credential_env_vars] is set up,
+                keyed by the provider prefix of a model ID, like `{'ollama': 'OLLAMA_BASE_URL'}`. Any of them being
+                set makes its candidates usable.
             fallback_on: Conditions that trigger fallback to the next usable model, as for
                 [`ModelFallback`][pydantic_ai.capabilities.ModelFallback].
             sticky: Whether a conversation that fell back keeps using the candidate that answered, as for
@@ -124,6 +140,18 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
             for provider, env_vars in (credentials or {}).items()
         }
         self._checked = False
+        if declared := [
+            model
+            for model in self.models
+            if isinstance(model, str)
+            and (provider := parse_model_id(model)[0]) is not None
+            and _credential_key(provider) in self.credentials
+            and _provider_credentials(provider)[0]
+        ]:
+            raise UserError(
+                f'`ModelFromCredentials` checks {", ".join(f"`{m}`" for m in declared)} with the variables its '
+                'provider reads its key from, so `credentials` can only name providers that declare none.'
+            )
         unknown = [model for model in self.models if isinstance(model, str) and self._credentials(model)[0] == ()]
         if unknown:
             raise UserError(
@@ -148,33 +176,22 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
         return await super(ModelFromCredentials, replace_no_init(self, models=usable, _checked=True)).for_run(ctx)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Record the run's usable candidates on the agent run span."""
-        span = get_current_span()
-        if span.is_recording():
-            span.set_attribute(
-                _SPAN_ATTRIBUTE, [model if isinstance(model, str) else model.model_id for model in self.models]
-            )
+        """Record the run's usable candidates."""
+        ctx.instrumentation.record_decision(
+            'usable models',
+            attributes={
+                _USABLE_MODELS_ATTRIBUTE: [model if isinstance(model, str) else model.model_id for model in self.models]
+            },
+        )
 
     def _credentials(self, model_id: str) -> tuple[tuple[str, ...] | None, Callable[[], object]]:
-        """The variables holding the credentials of the model ID's provider, and how the provider reads them.
-
-        The variables are `None` when the provider's package isn't installed.
-        """
+        """The variables holding the credentials of the model ID's provider, and how the provider reads them."""
         provider, _ = parse_model_id(model_id)
         if provider is None:
             return (), _unusable
-        key = 'gateway' if provider.startswith('gateway/') else provider
-        if (env_vars := self.credentials.get(key)) is not None:
+        if (env_vars := self.credentials.get(_credential_key(provider))) is not None:
             return env_vars, lambda: any(os.environ.get(env_var) for env_var in env_vars)
-        if key == 'gateway':
-            return gateway.API_KEY_ENV_VARS, gateway.api_key_from_env
-        try:
-            provider_class = infer_provider_class(provider)
-        except ValueError:
-            return (), _unusable
-        except ImportError:
-            return None, _unusable
-        return provider_class.credential_env_vars, provider_class.credential_from_env
+        return _provider_credentials(provider)
 
     def _is_usable(self, model: Model | str) -> bool:
         return isinstance(model, Model) or bool(self._credentials(model)[1]())

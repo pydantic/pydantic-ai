@@ -331,19 +331,17 @@ async def test_uninstalled_provider_is_unusable(monkeypatch: pytest.MonkeyPatch)
         await Agent(capabilities=[ModelFromCredentials('anthropic:claude-sonnet-5-5')]).run('x')
 
 
-async def test_credentials_replace_a_providers_own(monkeypatch: pytest.MonkeyPatch):
-    anthropic = FunctionModel(_answer, model_name='anthropic')
-    agent = Agent(
-        capabilities=[
-            ModelFromCredentials('anthropic:claude-sonnet-5-5', credentials={'anthropic': 'MY_ANTHROPIC_KEY'}),
-            ResolveModelId(lambda ctx, model_id: anthropic),
-        ]
+def test_credentials_cannot_name_a_declaring_provider():
+    with pytest.raises(UserError) as exc_info:
+        ModelFromCredentials(
+            'anthropic:claude-sonnet-5-5',
+            'gateway/anthropic:claude-sonnet-5-5',
+            credentials={'anthropic': 'MY_ANTHROPIC_KEY', 'gateway': 'MY_GATEWAY_KEY'},
+        )
+    assert str(exc_info.value) == snapshot(
+        '`ModelFromCredentials` checks `anthropic:claude-sonnet-5-5`, `gateway/anthropic:claude-sonnet-5-5` with the '
+        'variables its provider reads its key from, so `credentials` can only name providers that declare none.'
     )
-    monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret')
-    with pytest.raises(UserError, match=r'`anthropic:claude-sonnet-5-5` \(`MY_ANTHROPIC_KEY`\)'):
-        await agent.run('x')
-    monkeypatch.setenv('MY_ANTHROPIC_KEY', 'secret')
-    assert answered_by(await agent.run('x')) == ['anthropic']
 
 
 @pytest.mark.parametrize('model', ['unlisted:model', 'no-provider-prefix'])
@@ -403,15 +401,15 @@ def test_agent_with_a_model_gets_no_model_from_the_capability(monkeypatch: pytes
         pytest.param(
             {
                 'ModelFromCredentials': {
-                    'models': ['openai:gpt-6.1-sol', 'anthropic:claude-sonnet-5-5'],
-                    'credentials': {'anthropic': ['MY_ANTHROPIC_KEY']},
+                    'models': ['openai:gpt-6.1-sol', 'ollama:qwen3'],
+                    'credentials': {'ollama': ['OLLAMA_BASE_URL']},
                     'fallback_on': ['ModelRateLimitError'],
                     'sticky': True,
                     'passes': 2,
                 }
             },
-            'anthropic',
-            'MY_ANTHROPIC_KEY',
+            'ollama',
+            'OLLAMA_BASE_URL',
             id='mapping',
         ),
     ],
@@ -422,6 +420,7 @@ async def test_spec(spec: str | dict[str, Any], answered: str, env_var: str, mon
     by_provider = {
         'anthropic': FunctionModel(_answer, model_name='anthropic'),
         'openai': FunctionModel(_answer, model_name='openai'),
+        'ollama': FunctionModel(_answer, model_name='ollama'),
     }
     resolve = ResolveModelId(lambda ctx, model_id: by_provider[model_id.split(':')[0]])
     agent = Agent.from_spec({'capabilities': [spec]}, capabilities=[resolve])
@@ -468,7 +467,7 @@ async def test_usable_candidates_are_recorded_on_the_run_span(capfire: CaptureLo
         ],
     )
     await agent.run('x')
-    run_spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'invoke_agent agent']
-    assert [span['attributes']['pydantic_ai.usable_models'] for span in run_spans] == [
+    run_spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'usable models']
+    assert [span['attributes']['pydantic_ai.usable_models.models'] for span in run_spans] == [
         ('alpha:model', 'function:instance')
     ]

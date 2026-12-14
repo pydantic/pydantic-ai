@@ -55,6 +55,7 @@ class OpenAIProvider(_OpenAISDKProvider):
     See [OpenAI-compatible models](https://pydantic.dev/docs/ai/models/openai/#openai-compatible-models).
     """
 
+    # Not read through `credential_from_env()`: the OpenAI SDK reads the variable itself, as it always has.
     credential_env_vars = ('OPENAI_API_KEY',)
 
     @property

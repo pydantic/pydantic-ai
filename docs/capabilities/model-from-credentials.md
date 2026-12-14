@@ -30,7 +30,7 @@ A model ID is usable when one of the environment variables its provider reads it
 
 The environment variables are the ones the model ID's provider reads its API key from, its [`credential_env_vars`][pydantic_ai.providers.Provider.credential_env_vars]: Anthropic's `ANTHROPIC_API_KEY`, OpenAI's `OPENAI_API_KEY`, Google's `GOOGLE_API_KEY` or `GEMINI_API_KEY`, xAI's `XAI_API_KEY`, and so on. A `gateway/...` model ID is usable when the Gateway's key is set, read as [`gateway_provider()`][pydantic_ai.providers.gateway.gateway_provider] reads it: `PYDANTIC_AI_GATEWAY_API_KEY`, or `PAIG_API_KEY` when that isn't set.
 
-Providers that authenticate in other ways, like Bedrock's and Google Cloud's credential chains, declare no variables, and neither do local servers like Ollama, which need no key. To use one, pass the environment variables that say it's set up as `credentials`, keyed by the model ID's provider prefix. The same argument replaces a provider's own variables:
+Providers that authenticate in other ways, like Bedrock's and Google Cloud's credential chains, declare no variables, and neither do local servers like Ollama, which need no key. To use one, pass the environment variables that say it's set up as `credentials`, keyed by the model ID's provider prefix. A provider that declares its own variables is always checked with them, so naming it in `credentials` raises a [`UserError`][pydantic_ai.exceptions.UserError]:
 
 ```python {title="model_from_credentials_credentials.py"}
 from pydantic_ai import Agent
@@ -63,7 +63,7 @@ As with `ModelFallback`, a model given to the agent, to [`agent.run(model=...)`]
 
 ## Telemetry
 
-When the agent is [instrumented](../logfire.md), the agent run span lists the run's usable candidates, in order, in its `pydantic_ai.usable_models` attribute. Each model request span names the model that answered, and lists the attempts that failed before it, as described in [Failed attempts and telemetry](model-fallback.md#failed-attempts-and-telemetry).
+When the agent is [instrumented](../logfire.md), the run records a `usable models` span listing the run's usable candidates, in order, in its `pydantic_ai.usable_models.models` attribute. Each model request span names the model that answered, and lists the attempts that failed before it, as described in [Failed attempts and telemetry](model-fallback.md#failed-attempts-and-telemetry).
 
 ## In agent specs {#agent-specs}
 
