@@ -217,7 +217,7 @@ def snapshots_before_a_notice(web_: Web, socket: WebSocketTestSession) -> list[S
 
 
 def test_history_replaced_outside_a_turn_reaches_the_browser(make_web: MakeWeb) -> None:
-    """A terminal `!` line, and a replacement as `/compact` and the terminal's rewind commit, send browsers a snapshot."""
+    """A terminal `!` line and a between-turn `commit_messages`, as the terminal's rewind makes, send browsers a snapshot."""
     web_ = make_web(Agent(TestModel(call_tools=[], custom_output_text='done'), deps_type=type(None)))
     with web_.client.websocket_connect(f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers=ORIGIN) as socket:
         socket.receive_text()
