@@ -470,9 +470,9 @@ async def test_openrouter_unified_cache_adds_cache_control(allow_model_requests:
     }
 
 
-async def test_openrouter_chat_cache_point_dropped_for_openai_models(allow_model_requests: None):
-    """`OpenRouterModel` translates `CachePoint` into `cache_control`, which is dropped for
-    providers without `cache_control` support; the OpenAI breakpoint mapping never applies."""
+async def test_openrouter_chat_cache_point_sends_cache_control_for_openai_models(allow_model_requests: None):
+    """`OpenRouterModel` translates `CachePoint` into `cache_control` on GPT-5.6+, which OpenRouter turns into the
+    OpenAI breakpoint; the native `prompt_cache_breakpoint` mapping never applies."""
     c = chat.ChatCompletion.model_validate({**chat_completion().model_dump(), 'provider': 'OpenAI'})
     mock_client = AsyncOpenAI(api_key='test-key')
     create = AsyncMock(return_value=c)
@@ -483,7 +483,13 @@ async def test_openrouter_chat_cache_point_dropped_for_openai_models(allow_model
 
     request = create.call_args.kwargs
     assert request['messages'] == [
-        {'role': 'user', 'content': [{'type': 'text', 'text': 'Stable context.'}, {'type': 'text', 'text': 'Use it.'}]}
+        {
+            'role': 'user',
+            'content': [
+                {'type': 'text', 'text': 'Stable context.', 'cache_control': {'type': 'ephemeral'}},
+                {'type': 'text', 'text': 'Use it.'},
+            ],
+        }
     ]
 
 

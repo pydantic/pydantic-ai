@@ -2,14 +2,14 @@
 
 `tests/harness/test_durable_tool_io.py` runs the suite under DBOS, and `tests/harness/test_durable_temporal_replay.py`
 under Temporal. `BuiltInEngineSuite` feeds them every case D1 applies to and every scenario the public `SCENARIO_RUNS`
-scripts, and pins the units each case records to its `durable_steps`.
+and `TEST_SCENARIO_RUNS` script, and pins the units each case records to its `durable_steps`.
 """
 
 from __future__ import annotations
 
 import os
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from typing import ClassVar, Literal, ParamSpec, TypeVar
@@ -18,12 +18,12 @@ from unittest.mock import patch
 import pytest
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.capabilities.conformance import Calls
+from pydantic_ai.capabilities.conformance import SCENARIO_RUNS, Calls, ScenarioRun
 from pydantic_ai_harness.conformance import HarnessDurableEngineSuite
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import Contract, Engine
+from ..capability_cases import TEST_SCENARIO_RUNS, Contract, Engine, refusing_file_downloads
 from ._contracts import CASES, PUBLIC, case_marks
 from ._counting_clients import AWS_CLI_COUNT_VARIABLE, REQUESTS
 from .computer_use.display_fakes import ScreenBackend
@@ -114,10 +114,22 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
     """The `DurableSteps` field that pins the units each case records under the engine."""
     model_request_units: ClassVar[tuple[str, str]]
     """The engine's unit for a model request, and for a streamed one."""
+    scenarios: ClassVar[Mapping[str, ScenarioRun]] = {**SCENARIO_RUNS, **TEST_SCENARIO_RUNS}
+    """The public scenarios, and the ones that check this repository's own tool-result handling."""
 
     @pytest.fixture
     def count_requests(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[], Mapping[str, int]]:
         return counting_requests(monkeypatch, tmp_path)
+
+    @pytest.fixture(autouse=True)
+    def no_file_downloads(self, request: pytest.FixtureRequest) -> Iterator[None]:
+        """A scenario's run, and its recovery, download no file: an attempt fails the cell."""
+        if 'scenario_name' not in request.fixturenames:
+            yield
+            return
+        with refusing_file_downloads() as attempted:
+            yield
+        assert attempted == [], f'the run downloaded {attempted}'
 
     def expected_units(self, name: str) -> Sequence[str] | None:
         case = CASES.get(name)

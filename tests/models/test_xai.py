@@ -68,7 +68,7 @@ from pydantic_ai import (
     WebSearchTool,
 )
 from pydantic_ai.capabilities import NativeTool
-from pydantic_ai.exceptions import ModelEmptyResponseError, ModelHTTPError
+from pydantic_ai.exceptions import ModelEmptyResponseError, ModelFeatureUnsupportedError, ModelHTTPError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CachePoint,
@@ -2494,8 +2494,10 @@ async def test_xai_audio_url_not_supported(allow_model_requests: None):
 
     audio_url = AudioUrl(url='https://example.com/audio.mp3')
 
-    with pytest.raises(NotImplementedError, match='AudioUrl is not supported in xAI user prompts'):
+    with pytest.raises(NotImplementedError, match='AudioUrl is not supported in xAI user prompts') as exc_info:
         await agent.run(['What is in this audio?', audio_url])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'audio_input'
 
 
 async def test_xai_video_url_not_supported(allow_model_requests: None):
@@ -2507,8 +2509,10 @@ async def test_xai_video_url_not_supported(allow_model_requests: None):
 
     video_url = VideoUrl(url='https://example.com/video.mp4')
 
-    with pytest.raises(NotImplementedError, match='VideoUrl is not supported in xAI user prompts'):
+    with pytest.raises(NotImplementedError, match='VideoUrl is not supported in xAI user prompts') as exc_info:
         await agent.run(['What is in this video?', video_url])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'video_input'
 
 
 async def test_xai_binary_content_audio_not_supported(allow_model_requests: None):
@@ -2523,8 +2527,12 @@ async def test_xai_binary_content_audio_not_supported(allow_model_requests: None
         media_type='audio/mpeg',
     )
 
-    with pytest.raises(NotImplementedError, match='BinaryContent with audio is not supported in xAI user prompts'):
+    with pytest.raises(
+        NotImplementedError, match='BinaryContent with audio is not supported in xAI user prompts'
+    ) as exc_info:
         await agent.run(['What is in this audio?', audio_content])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'audio_input'
 
 
 async def test_xai_binary_content_unknown_media_type_raises(allow_model_requests: None):
@@ -2536,8 +2544,12 @@ async def test_xai_binary_content_unknown_media_type_raises(allow_model_requests
 
     # Video binary content is not supported by xAI SDK
     bc = BinaryContent(b'123', media_type='video/mp4')
-    with pytest.raises(NotImplementedError, match='BinaryContent with video is not supported in xAI user prompts'):
+    with pytest.raises(
+        NotImplementedError, match='BinaryContent with video is not supported in xAI user prompts'
+    ) as exc_info:
         await agent.run(['hello', bc])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'video_input'
 
 
 async def test_xai_stream_empty_response_raises(allow_model_requests: None):
