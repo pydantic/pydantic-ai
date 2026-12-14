@@ -621,7 +621,8 @@ _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', defa
 
 # The most inline `$ref` resolutions one `from_schema` call takes. A chain of defs that each refer to the next twice
 # takes 2**(n + 1) - 1 of them for n levels, and the work and the rendered text grow with their number, so a `$ref`
-# past the budget resolves to `Any` where it is.
+# past the budget resolves to `Any` where it is. Each resolution counts as one whatever the def renders to, so the
+# bound holds the work only for defs of a constant size.
 _MAX_INLINE_RESOLUTIONS = 8_192
 
 
@@ -633,13 +634,6 @@ class _InlineResolutions:
 
 
 _inline_resolutions: ContextVar[_InlineResolutions] = ContextVar('_inline_resolutions')
-
-
-def _spend_inline_resolution() -> bool:
-    """Count one inline resolution in the `from_schema` call, and say whether it is within `_MAX_INLINE_RESOLUTIONS`."""
-    resolutions = _inline_resolutions.get()
-    resolutions.count += 1
-    return resolutions.count <= _MAX_INLINE_RESOLUTIONS
 
 
 def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
@@ -844,7 +838,9 @@ def _ref_to_expr(
                 # A self-referential non-object def has no finite inline expression and no
                 # TypedDict to name, so `Any` keeps the rendered signature self-contained.
                 return _ANY
-            if not _spend_inline_resolution():
+            resolutions = _inline_resolutions.get()
+            resolutions.count += 1
+            if resolutions.count > _MAX_INLINE_RESOLUTIONS:
                 return _ANY
             token = _resolving_refs.set(resolving | {ref_name})
             try:

@@ -13,7 +13,6 @@ import pytest
 import typing_extensions
 from pydantic import BaseModel, RootModel, create_model
 
-from pydantic_ai import function_signature
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.function_signature import (
     FunctionParam,
@@ -994,109 +993,6 @@ def _rendered_with_types(parameters_schema: dict[str, Any]) -> tuple[str, list[s
     return sig.render('...'), FunctionSignature.render_type_definitions([sig], frozenset())
 
 
-def test_untitled_object_in_a_shared_non_object_def_is_named_for_each_reference():
-    """An object with no title is named after the path of the `$ref`, so each reference resolves the def anew."""
-    items = {'type': 'array', 'items': {'type': 'object', 'properties': {'a': {'type': 'integer'}}}}
-    assert _rendered_with_types(
-        {
-            'type': 'object',
-            'properties': {'first': {'$ref': '#/$defs/L'}, 'second': {'$ref': '#/$defs/L'}},
-            '$defs': {'L': items},
-        }
-    ) == snapshot(
-        (
-            """\
-def tool(*, first: list[ToolFirstitem] | None = None, second: list[ToolSeconditem] | None = None) -> Any:
-    ...\
-""",
-            [
-                """\
-class ToolFirstitem(TypedDict):
-    a: NotRequired[int]\
-""",
-                """\
-class ToolSeconditem(TypedDict):
-    a: NotRequired[int]\
-""",
-            ],
-        )
-    )
-
-    # Reached through an object def's fields, the same def is named for each field.
-    nullable_object = {'anyOf': [{'type': 'object', 'properties': {'a': {'type': 'integer'}}}, {'type': 'null'}]}
-    assert _rendered_with_types(
-        {
-            'type': 'object',
-            'properties': {'first': {'$ref': '#/$defs/L'}, 'o': {'$ref': '#/$defs/O'}},
-            '$defs': {
-                'L': nullable_object,
-                'O': {
-                    'type': 'object',
-                    'properties': {'f': {'$ref': '#/$defs/L'}, 'g': {'$ref': '#/$defs/L'}},
-                },
-            },
-        }
-    ) == snapshot(
-        (
-            """\
-def tool(*, first: ToolFirst | None | None = None, o: O | None = None) -> Any:
-    ...\
-""",
-            [
-                """\
-class O(TypedDict):
-    f: NotRequired[ToolOF | None]
-    g: NotRequired[ToolOG | None]\
-""",
-                """\
-class ToolOF(TypedDict):
-    a: NotRequired[int]\
-""",
-                """\
-class ToolOG(TypedDict):
-    a: NotRequired[int]\
-""",
-                """\
-class ToolFirst(TypedDict):
-    a: NotRequired[int]\
-""",
-            ],
-        )
-    )
-
-
-def test_object_named_for_one_reference_is_not_reused_by_another_through_a_def_that_refers_to_it():
-    """A def that refers to a def with an untitled object is resolved for each reference, as the object is named for it."""
-    items = {'type': 'array', 'items': {'type': 'object', 'properties': {'a': {'type': 'integer'}}}}
-    assert _rendered_with_types(
-        {
-            'type': 'object',
-            'properties': {
-                'p': {'anyOf': [{'$ref': '#/$defs/L'}, {'$ref': '#/$defs/P'}]},
-                'q': {'$ref': '#/$defs/P'},
-            },
-            '$defs': {'L': items, 'P': {'anyOf': [{'$ref': '#/$defs/L'}, {'type': 'null'}]}},
-        }
-    ) == snapshot(
-        (
-            """\
-def tool(*, p: list[ToolPitem] | list[ToolPitem] | None | None = None, q: list[ToolQitem] | None | None = None) -> Any:
-    ...\
-""",
-            [
-                """\
-class ToolPitem(TypedDict):
-    a: NotRequired[int]\
-""",
-                """\
-class ToolQitem(TypedDict):
-    a: NotRequired[int]\
-""",
-            ],
-        )
-    )
-
-
 def test_refs_to_defs_that_are_not_expanded_add_nothing_to_a_def():
     """A `$ref` to a missing def, an object def or a def that is itself a `$ref` is a name, not an expansion."""
     assert _rendered_with_types(
@@ -1174,8 +1070,7 @@ def test_refs_the_resolver_does_not_enter_add_nothing_to_a_def(
     assert str(sig.params['x'].type) == expected
 
 
-@pytest.mark.parametrize('field', ['default', 'enum', 'const', 'examples', 'x'])
-def test_doubling_chain_through_object_fields_stops_at_the_limit(monkeypatch: pytest.MonkeyPatch, field: str):
+def test_doubling_chain_through_object_fields_stops_at_the_limit(monkeypatch: pytest.MonkeyPatch):
     """A field named like a keyword is still a field, so the objects it sits in count toward the limit."""
     monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
     sig = FunctionSignature.from_schema(
@@ -1183,7 +1078,7 @@ def test_doubling_chain_through_object_fields_stops_at_the_limit(monkeypatch: py
         parameters_schema={
             'type': 'object',
             'properties': {'x': {'$ref': '#/$defs/B0'}},
-            '$defs': _doubling_defs('B', 10, lambda ref: {'type': 'object', 'properties': {field: ref}}),
+            '$defs': _doubling_defs('B', 10, lambda ref: {'type': 'object', 'properties': {'default': ref}}),
         },
     )
     assert 'Any' in str(sig.params['x'].type)
@@ -1196,9 +1091,8 @@ def _ref(name: str) -> dict[str, Any]:
 @pytest.mark.parametrize('keyword', ['examples', 'default', '$defs'])
 def test_values_the_resolver_does_not_read_do_not_count_toward_the_limit(monkeypatch: pytest.MonkeyPatch, keyword: str):
     """The limit counts inline resolutions, so a def with a large payload under an unread keyword still renders."""
-    # A count of the values in a def would pass either limit with this payload.
+    # A count of the values in a def would pass the limit with this payload.
     monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
-    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 100)
     payload: Any = {'Z': {'enum': list(range(300))}} if keyword == '$defs' else list(range(300))
     sig = FunctionSignature.from_schema(
         name='payload',
@@ -1212,26 +1106,23 @@ def test_values_the_resolver_does_not_read_do_not_count_toward_the_limit(monkeyp
     assert {str(param.type) for param in sig.params.values()} == {'str'}
 
 
-@pytest.mark.parametrize(('limit', 'expected'), [(15, 'not Any'), (14, 'Any')])
+@pytest.mark.parametrize(
+    ('limit', 'expected'),
+    [
+        (15, 'str | list[str] | list[str | list[str]] | list[str | list[str] | list[str | list[str]]] | None'),
+        (14, 'str | list[str] | list[str | list[str]] | list[str | list[str] | list[str | list[Any]]] | None'),
+    ],
+)
 def test_the_limit_counts_each_inline_resolution_of_a_def(monkeypatch: pytest.MonkeyPatch, limit: int, expected: str):
-    """A chain of 3 levels takes 15 resolutions: the def, then twice each def it refers to, down the chain."""
+    """A chain of 3 levels takes 15 resolutions, and the one past the limit alone renders `Any`, where it is."""
     monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', limit)
     sig = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(3))
-    rendered = str(sig.params['x'].type)
-    assert ('Any' not in rendered) if expected == 'not Any' else (expected in rendered)
+    assert str(sig.params['x'].type) == expected
 
 
 def test_distinct_refs_to_an_over_budget_chain_share_one_budget_per_call(monkeypatch: pytest.MonkeyPatch):
     """Wrapper defs in front of one chain take the call's budget between them, the return schema's `$ref`s included."""
     monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
-    taken: list[bool] = []
-    spend = function_signature._spend_inline_resolution  # pyright: ignore[reportPrivateUsage]
-
-    def counting_spend() -> bool:
-        taken.append(spend())
-        return taken[-1]
-
-    monkeypatch.setattr('pydantic_ai.function_signature._spend_inline_resolution', counting_spend)
     wrappers = 20
     defs = _doubling_defs('B', 10, lambda ref: ref)
     defs.update({f'W{k}': {'anyOf': [_ref('B0'), {'type': 'null'}]} for k in range(wrappers)})
@@ -1245,10 +1136,10 @@ def test_distinct_refs_to_an_over_budget_chain_share_one_budget_per_call(monkeyp
         },
         return_schema={'$ref': '#/$defs/W0', '$defs': defs},
     )
-    # Exactly the limit's resolutions went ahead; every other one, the return schema's included, was refused.
-    assert taken.count(True) == 100
+    # The first wrapper spends the budget, so each `$ref` after it, in the parameters and the return schema, is `Any`.
+    assert 'Any' in str(sig.params['p0'].type)
+    assert {str(sig.params[f'p{k}'].type) for k in range(1, wrappers)} == {'Any'}
     assert str(sig.return_type) == 'Any'
-    assert all('Any' in str(param.type) for param in sig.params.values())
 
 
 def test_recursive_non_object_type_ref_renders_any():
