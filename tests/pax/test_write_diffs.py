@@ -1,4 +1,4 @@
-"""`WriteDiffs`: announced writes are committed, stamped at save, and restored on reload."""
+"""`WriteDiffs`: announced writes are committed, saved beside the history, and stamped for display."""
 
 import json
 from collections.abc import AsyncIterator
@@ -9,16 +9,24 @@ import anyio
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import AbstractCapability
-from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelRequest, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import ToolDefinition, ToolReturn
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileSystem
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs, apply_saved_write_diffs, stamped_history
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, SqliteWriteDiffs, WriteDiffs, stamped_history
 
 
-async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
-    """A committed write stamps its diff, while a cancelled write, a write invalidated by a concurrent change, a write rejected before announcement, and edits stay unstamped."""
+class Recorder(AbstractCapability[None]):
+    def __init__(self, write_diffs: WriteDiffs) -> None:
+        self.write_diffs = write_diffs
+
+    async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
+        self.write_diffs.record(event)
+
+
+async def test_only_successful_writes_are_committed(tmp_path: Path) -> None:
+    """A committed write keeps its diff; a cancelled write, a write invalidated by a concurrent change, a write rejected before announcement, and edits do not."""
     (tmp_path / 'committed.py').write_text('a\n', encoding='utf-8')
     (tmp_path / 'cancelled.py').write_text('a\n', encoding='utf-8')
     (tmp_path / 'raced.py').write_text('a\n', encoding='utf-8')
@@ -69,28 +77,16 @@ async def test_only_committed_writes_are_stamped(tmp_path: Path) -> None:
     agent = Agent(
         FunctionModel(stream_function=turns),
         deps_type=type(None),
-        capabilities=[FileSystem(root_dir=tmp_path), write_diffs, CancelA()],
+        capabilities=[FileSystem(root_dir=tmp_path), Recorder(write_diffs), CancelA()],
     )
     result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
-    write_diffs.commit(list(result.all_messages()))
-    write_diffs.stamp(list(result.all_messages()))
-    returns = {
-        part.tool_call_id: part
-        for message in result.all_messages()
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    }
+    write_diffs.commit(result.all_messages())
     assert [outcome for _, outcome in seen] == [False, True]
-    assert returns['wok'].metadata is not None and WRITE_DIFF in returns['wok'].metadata
-    assert returns['wcancel'].metadata is None
-    assert returns['wfail'].metadata is None
-    assert returns['wraced'].outcome != 'success'
-    assert returns['wraced'].metadata is None
-    assert returns['e1'].metadata is None
+    assert list(write_diffs.committed_entries()) == ['wok']
 
 
 async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Path) -> None:
-    """Pre-existing return metadata survives the save-time stamp; a successful write shows its persisted diff only after the stamp, and opaque metadata is left untouched."""
+    """The display copy adds the diff beside existing return metadata, leaves opaque metadata alone, and the history stays clean."""
     call_metadata: dict[str, object] = {'none': None, 'dict': {'other': 1}, 'opaque': 'keep'}
     for kind in call_metadata:
         (tmp_path / f'{kind}.py').write_text('a\n', encoding='utf-8')
@@ -124,20 +120,14 @@ async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Pat
     agent = Agent(
         FunctionModel(stream_function=turns),
         deps_type=type(None),
-        capabilities=[FileSystem(root_dir=tmp_path), WrapReturn(), write_diffs],
+        capabilities=[FileSystem(root_dir=tmp_path), WrapReturn(), Recorder(write_diffs)],
     )
     result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+    write_diffs.commit(result.all_messages())
+    stamped = stamped_history(result.all_messages(), write_diffs.committed_entries())
     returns = {
-        part.tool_call_id: part
-        for message in result.all_messages()
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
+        part.tool_call_id: part for message in stamped for part in message.parts if isinstance(part, ToolReturnPart)
     }
-    assert returns['none'].metadata is None
-    assert returns['dict'].metadata == {'other': 1}
-    assert returns['opaque'].metadata == 'keep'
-    write_diffs.commit(list(result.all_messages()))
-    write_diffs.stamp(list(result.all_messages()))
     assert returns['none'].metadata == {
         WRITE_DIFF: {'path': 'none.py', 'diff': '--- a/none.py\n+++ b/none.py\n@@ -1 +1 @@\n-a\n+b', 'truncated': False}
     }
@@ -150,14 +140,17 @@ async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Pat
         },
     }
     assert returns['opaque'].metadata == 'keep'
-    write_diffs.unstamp(list(result.all_messages()))
-    assert returns['dict'].metadata == {'other': 1}
-    assert returns['none'].metadata is None
-    assert returns['opaque'].metadata == 'keep'
+    original = {
+        part.tool_call_id: part.metadata
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert original == {'none': None, 'dict': {'other': 1}, 'opaque': 'keep'}
 
 
 async def test_unbound_write_diffs_commit_accepted_and_drop_cancelled(tmp_path: Path) -> None:
-    """An unbound recorder commits the accepted write, drops the cancelled one, and stamps only the live copy."""
+    """An unbound recorder commits the accepted write and drops the cancelled one."""
     (tmp_path / 'kept.py').write_text('b\n', encoding='utf-8')
     (tmp_path / 'refused.py').write_text('b\n', encoding='utf-8')
 
@@ -184,7 +177,7 @@ async def test_unbound_write_diffs_commit_accepted_and_drop_cancelled(tmp_path: 
     agent = Agent(
         FunctionModel(stream_function=probe),
         deps_type=type(None),
-        capabilities=[FileSystem(root_dir=tmp_path), bare],
+        capabilities=[FileSystem(root_dir=tmp_path), Recorder(bare)],
     )
 
     @agent.on_event(FileChangeRequestedEvent)
@@ -195,23 +188,11 @@ async def test_unbound_write_diffs_commit_accepted_and_drop_cancelled(tmp_path: 
     result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
     assert (tmp_path / 'kept.py').read_text(encoding='utf-8') == 'z\n'
     assert (tmp_path / 'refused.py').read_text(encoding='utf-8') == 'b\n'
-    messages = list(result.all_messages())
-    bare.commit(messages)
+    bare.commit(result.all_messages())
     entries = bare.committed_entries()
     assert entries == {'w1': ('kept.py', '--- a/kept.py\n+++ b/kept.py\n@@ -1 +1 @@\n-b\n+z', False)}
-    bare.sync_store()  # unbound: no-op
-    assert bare.load_store() == entries
-    stamped = stamped_history(messages, entries)
-    parts = {
-        part.tool_call_id: part for message in stamped for part in message.parts if isinstance(part, ToolReturnPart)
-    }
-    kept_metadata = parts['w1'].metadata
-    assert isinstance(kept_metadata, dict) and WRITE_DIFF in kept_metadata
-    refused_metadata = parts['w2'].metadata
-    assert refused_metadata is None or WRITE_DIFF not in refused_metadata
-    bare.unstamp(stamped)
-    kept_after = parts['w1'].metadata
-    assert kept_after is None
+    bare.sync_store()
+    assert bare.committed_entries() == entries
 
 
 async def test_commit_drops_pending_write_absent_from_messages(tmp_path: Path) -> None:
@@ -235,15 +216,35 @@ async def test_commit_drops_pending_write_absent_from_messages(tmp_path: Path) -
 
     bare = WriteDiffs()
     agent = Agent(
-        FunctionModel(stream_function=probe), deps_type=type(None), capabilities=[FileSystem(root_dir=tmp_path), bare]
+        FunctionModel(stream_function=probe),
+        deps_type=type(None),
+        capabilities=[FileSystem(root_dir=tmp_path), Recorder(bare)],
     )
     await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
     bare.commit([])
     assert bare.committed_entries() == {}
 
 
-async def test_empty_side_store_entries_leave_history_unstamped() -> None:
-    """An empty side-store entry set stamps nothing, and an unbound recorder loads its empty cache."""
-    apply_saved_write_diffs([], {})
+def test_stamped_history_of_nothing_is_empty() -> None:
     assert stamped_history([], {}) == []
-    assert WriteDiffs().load_store() == {}
+
+
+def test_store_round_trip_writes_only_changes(tmp_path: Path) -> None:
+    """A bound recorder writes changed entries, `retain` prunes calls gone from the history, and `load` reads them back."""
+    store = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id='c')
+    recorder = WriteDiffs()
+    recorder.bind_store(store, load=True)
+    assert recorder.committed_entries() == {}
+    recorder.seed_committed({'w1': ('a.py', '-a', False), 'w2': ('b.py', '-b', True)})
+    recorder.sync_store()
+    assert store.load() == {'w1': ('a.py', '-a', False), 'w2': ('b.py', '-b', True)}
+    kept = [ModelRequest(parts=[ToolReturnPart(tool_name='write_file', content='ok', tool_call_id='w1')])]
+    recorder.retain(kept)
+    recorder.retain(kept)
+    recorder.sync_store()
+    assert store.load() == {'w1': ('a.py', '-a', False)}
+    store.replace({'w3': ('c.py', '-c', False)})
+    recorder.sync_store()
+    assert store.load() == {'w3': ('c.py', '-c', False)}
+    store.delete()
+    assert store.load() == {}

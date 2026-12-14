@@ -28,12 +28,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence import StepStore
-from pydantic_ai_harness.step_persistence.conversations import (
-    ConversationOrder,
-    ConversationSummary,
-    SavedConversation,
-    SqliteSessionStore,
-)
+from pydantic_ai_harness.step_persistence.conversations import ConversationOrder, ConversationSummary, SavedConversation
 from pydantic_ai_harness.sub_agents import DelegationOutcome
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
@@ -55,6 +50,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     merge_auxiliary_usage,
     usage_from_messages,
 )
+from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
@@ -235,6 +231,10 @@ class Conversation(Protocol):
         """Auxiliary model usage (such as compaction summaries or naming) recorded for this conversation."""
         ...
 
+    def write_diff_entries(self) -> dict[str, WriteDiff]:
+        """The `write_file` diffs to show in the transcript, by tool-call ID."""
+        ...
+
     async def record_usage(
         self,
         source: str,
@@ -309,9 +309,8 @@ class SessionCatalog(Protocol):
         """
         ...
 
-    @property
-    def store(self) -> SqliteSessionStore:
-        """The saved conversations' store, whose `database` the web transcript reads write diffs from."""
+    async def write_diffs(self, conversation_id: str) -> dict[str, WriteDiff]:
+        """A saved conversation's `write_file` diffs, by tool-call ID."""
         ...
 
     async def saved(self, conversation_id: str) -> SavedConversation:
@@ -787,6 +786,10 @@ class Transcript:
     def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
         """Auxiliary model usage recorded for this transcript."""
         return tuple(self._auxiliary_usage.values())
+
+    def write_diff_entries(self) -> dict[str, WriteDiff]:
+        """None: a transcript records no write diffs."""
+        return {}
 
     async def record_usage(
         self,

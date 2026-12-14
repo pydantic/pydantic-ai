@@ -123,11 +123,8 @@ class SessionChannel:
     def snapshot(self) -> Snapshot:
         conversation = self.session.conversation
         messages = conversation.messages
-        write_diffs = getattr(conversation, 'write_diffs', None)
-        if write_diffs is not None:
-            entries = dict(write_diffs.committed_entries())
-            if entries:
-                messages = stamped_history(messages, entries)
+        if entries := conversation.write_diff_entries():
+            messages = stamped_history(messages, entries)
         items = history_entries(messages, image_ids=self._image_ids)
         if self.running:
             items += self._turn.items.values()

@@ -46,7 +46,6 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     TextPart,
-    ToolReturnPart,
 )
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.settings import ModelSettings
@@ -165,7 +164,6 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     trust_folder,
     trust_scope,
 )
-from pydantic_ai_pax.runtime.write_diffs import WriteDiffs
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
@@ -1103,8 +1101,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _identity_pending: bool = field(default=False, init=False)
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
-    _write_diffs: WriteDiffs[DepsT] = field(init=False, repr=False)
-    """The same instance the session stamps from; bound in `__post_init__`."""
     _measured_model: str | None = field(default=None, init=False, repr=False)
     """The model whose completed turn measured the status row's figures; `None` once the model changes."""
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
@@ -1313,9 +1309,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._redrawn.set()
         self._question_status = QuestionStatus(self.live_session)
         if self.session.write_diffs is None:
-            self.session.write_diffs = WriteDiffs()
-            self.session._bind_write_diff_store()  # pyright: ignore[reportPrivateUsage]
-        self._write_diffs = self.session.write_diffs
+            self.session.track_write_diffs()
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
         self.tasks = Tasks(
@@ -1431,7 +1425,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def fork_session(self, model: str | None, history: Sequence[ModelMessage]) -> Session[DepsT, OutputT]:
         """A separately saved session configured like the foreground one, seeded with `history`."""
-        child_write_diffs: WriteDiffs[DepsT] = WriteDiffs()
         child = Session(
             self.agent,
             deps=self.session.deps,
@@ -1447,19 +1440,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.instructions = self.session.instructions
         child.trust = self.session.trust
         child.folder_trust = self.session.folder_trust
-        child.write_diffs = child_write_diffs
-        child._bind_write_diff_store()  # pyright: ignore[reportPrivateUsage]
-        if True:
-            kept = {
-                part.tool_call_id
-                for message in history
-                if isinstance(message, ModelRequest)
-                for part in message.parts
-                if isinstance(part, ToolReturnPart)
-            }
-            child_write_diffs.seed_committed(
-                {k: v for k, v in self._write_diffs.committed_entries().items() if k in kept}
-            )
+        child.track_write_diffs(self.session.write_diff_entries())
         child.agent_folder = self.session.agent_folder
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model

@@ -45,6 +45,7 @@ from pydantic_ai_pax.runtime.imported_sessions import (
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.session import Session, fork_summary, interrupted_history
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionNamer, generate_name
+from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.rendering.usage_report import cost_line, session_usage, usage_command
@@ -334,6 +335,10 @@ class Sessions(Generic[DepsT, OutputT]):
         """A saved conversation and its history, without switching to it."""
         return await self.store.get(conversation_id=conversation_id)
 
+    async def write_diffs(self, conversation_id: str) -> dict[str, WriteDiff]:
+        """A saved conversation's `write_file` diffs, by tool-call ID."""
+        return await run_sync(SqliteWriteDiffs(database=self.store.database, conversation_id=conversation_id).load)
+
     async def rename(self, conversation_id: str, title: str) -> None:
         """Retitle a saved conversation as a rename in `/resume` does, telling plugins when it is the current one."""
         title = ' '.join(title.split())
@@ -540,10 +545,11 @@ class Sessions(Generic[DepsT, OutputT]):
         return entries if archived else [entry for entry in entries if entry.archived_at is None]
 
     async def _delete(self, source: ConversationSummary) -> None:
-        """Delete a saved session, then its auxiliary usage and `run_code` REPL; one another live session holds is refused."""
+        """Delete a saved session, then its auxiliary usage, write diffs and `run_code` REPL; one another live session holds is refused."""
         with self.session.claim(source.id):
             await self.store.delete(source=source)
         await self.namer.auxiliary_usage.delete(source.id)
+        await run_sync(SqliteWriteDiffs(database=self.store.database, conversation_id=source.id).delete)
         if self.session.repl_states is not None:
             await run_sync(self.session.repl_states.delete, source.id)
 

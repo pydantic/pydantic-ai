@@ -54,7 +54,6 @@ from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import resolve_model_name
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
-from pydantic_ai_pax.runtime.write_diffs import WriteDiffs
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
@@ -660,10 +659,10 @@ async def test_an_answer_to_a_question_not_waited_on_ends_no_wait(tmp_path: Path
 
 def test_a_runtime_keeps_a_preset_write_diffs_recorder(tmp_path: Path) -> None:
     """A runtime built over a session that already has a recorder keeps that instance."""
-    preset = WriteDiffs()
     agent: Agent[None, str] = Agent(TestModel())
     session = Session(agent, deps=None, workspace=tmp_path)
-    session.write_diffs = preset
+    session.track_write_diffs()
+    preset = session.write_diffs
     process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     fresh = SessionRuntime(

@@ -70,7 +70,7 @@ from pydantic_ai_pax.runtime.session import (
     SessionStepStore,
 )
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, SqliteWriteDiffs, WriteDiffs
+from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.pax.test_session_browser import repository
 
@@ -1294,37 +1294,27 @@ async def test_sessions_of_a_session_without_a_repl_fork_and_delete(
         sessions.close()
 
 
-async def test_unsaved_session_adopts_history_unstamped_and_clear_resets_write_diffs() -> None:
-    """An unsaved session adopts history unstamped through `replace_messages`, and `clear` resets the recorder."""
-    session = Session(
-        Agent(TestModel()),
-        deps=None,
-        message_history=[ModelRequest(parts=[UserPromptPart('hi')])],
-    )
-    session.write_diffs = WriteDiffs()
-    session.write_diffs.seed_committed({'w1': ('a.py', '-a\n+b', False)})
-    part = ToolReturnPart(
-        tool_name='write_file',
-        tool_call_id='w1',
-        content='ok',
-        metadata={WRITE_DIFF: {'path': 'a.py', 'diff': '-a\n+b', 'truncated': False}, 'exit_code': 0},
-    )
-    session.replace_messages([ModelRequest(parts=[part])])
-    [adopted_part] = [p for p in session.messages[0].parts if isinstance(p, ToolReturnPart)]
-    assert adopted_part.metadata == {'exit_code': 0}
+async def test_unsaved_session_retains_write_diffs_on_replace_and_clear_resets_them() -> None:
+    """`replace_messages` keeps only the diffs whose call survives, and `clear` resets the recorder."""
+    write = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
+    session = Session(Agent(TestModel()), deps=None, message_history=[write])
+    session.track_write_diffs({'w1': ('a.py', '-a', False), 'gone': ('b.py', '-b', False)})
+    assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
+    session.replace_messages([ModelRequest(parts=[UserPromptPart('summary')])])
+    assert session.write_diff_entries() == {}
+    session.track_write_diffs({'w1': ('a.py', '-a', False)})
     await session.clear(notify=False)
-    assert session.write_diffs.committed_entries() == {}
+    assert session.write_diff_entries() == {}
     assert session.messages == []
 
 
 async def test_unsaved_clear_with_id_skips_write_diff_store() -> None:
     """Clearing an unsaved session under an explicit ID has no side store to delete."""
     session = Session(Agent(TestModel()), deps=None, message_history=[ModelRequest(parts=[UserPromptPart('hi')])])
-    session.write_diffs = WriteDiffs()
-    session.write_diffs.seed_committed({'w1': ('a.py', '-a\n+b', False)})
+    session.track_write_diffs()
     await session.clear('fresh-id', notify=False)
     assert session.summary.id == 'fresh-id'
-    assert session.write_diffs.committed_entries() == {}
+    assert session.write_diff_entries() == {}
 
 
 async def test_fork_without_write_diff_recorder_skips_store_copy(tmp_path: Path) -> None:
@@ -1337,3 +1327,34 @@ async def test_fork_without_write_diff_recorder_skips_store_copy(tmp_path: Path)
     assert forked.id != source
     store = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=forked.id)
     assert await anyio.to_thread.run_sync(store.load) == {}
+
+
+async def test_clear_to_a_saved_id_deletes_its_write_diffs(tmp_path: Path) -> None:
+    """Clearing to an explicit ID drops any write diffs a deleted conversation left under it."""
+    session = saved_session(tmp_path)
+    session.track_write_diffs()
+    stale = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id='fresh-id')
+    await anyio.to_thread.run_sync(stale.replace, {'w1': ('a.py', '-a', False)})
+    await session.clear('fresh-id', notify=False)
+    assert await anyio.to_thread.run_sync(stale.load) == {}
+    assert session.write_diff_entries() == {}
+
+
+async def test_busy_resume_fork_copies_the_write_diffs_still_in_its_history(tmp_path: Path) -> None:
+    """Resuming a busy session as a fork copies the source's write diffs whose calls the fork keeps."""
+    write = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
+    first = saved_session(tmp_path)
+    assert first.conversations is not None
+    head = await first.conversations.save(
+        summary=replace(first.summary, outcome='running', owner_pid=os.getpid()), messages=[write]
+    )
+    database = tmp_path / 'sessions.db'
+    source = SqliteWriteDiffs(database=database, conversation_id=head.id)
+    await anyio.to_thread.run_sync(source.replace, {'w1': ('a.py', '-a', False), 'gone': ('b.py', '-b', False)})
+    second = saved_session(tmp_path)
+    second.track_write_diffs()
+    assert 'Resumed a fork of it instead' in await second.resume(head.id)
+    assert second.summary.id != head.id
+    assert second.write_diff_entries() == {'w1': ('a.py', '-a', False)}
+    fork = SqliteWriteDiffs(database=database, conversation_id=second.summary.id)
+    assert await anyio.to_thread.run_sync(fork.load) == {'w1': ('a.py', '-a', False)}

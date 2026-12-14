@@ -90,7 +90,7 @@ from pydantic_ai_pax.runtime.session import busy_elsewhere
 from pydantic_ai_pax.runtime.session_workspace import workspace_directory
 from pydantic_ai_pax.runtime.task_prompts import is_task_prompt
 from pydantic_ai_pax.runtime.worktrees import new_worktree
-from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, stamped_history
+from pydantic_ai_pax.runtime.write_diffs import stamped_history
 from pydantic_ai_pax.ui.menus.update_menu import VERSION
 
 THEME = 'display.theme'
@@ -776,11 +776,7 @@ class WebService:
         continuable = await self._continuable(saved.summary.workspace)
         busy = continuable and await to_thread.run_sync(busy_elsewhere, saved.summary)
         messages = saved.messages
-        # Display-only rebuild from the side store; fetched history itself stays unstamped.
-        entries = await to_thread.run_sync(
-            lambda: SqliteWriteDiffs(database=self.catalog.store.database, conversation_id=saved.summary.id).load()
-        )
-        if entries:
+        if entries := await self.catalog.write_diffs(saved.summary.id):
             messages = stamped_history(messages, entries)
         return Transcript(
             id=saved.summary.id,

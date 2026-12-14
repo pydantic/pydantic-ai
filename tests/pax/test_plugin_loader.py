@@ -44,6 +44,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginError, PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
+from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 
 RECORDER = """
 from pydantic_ai_pax.commands import Command
@@ -83,6 +84,9 @@ class Catalog(SessionCatalog):
         raise NotImplementedError  # pragma: no cover
 
     async def saved(self, conversation_id: str) -> SavedConversation:
+        raise NotImplementedError  # pragma: no cover
+
+    async def write_diffs(self, conversation_id: str) -> dict[str, WriteDiff]:
         raise NotImplementedError  # pragma: no cover
 
     async def rename(self, conversation_id: str, title: str) -> None:
