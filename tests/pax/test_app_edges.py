@@ -196,7 +196,9 @@ async def test_model_string_and_non_command_plugin(tmp_path: Path, monkeypatch: 
     )
 
 
-@pytest.mark.parametrize('provider', ['openrouter', 'vllm', 'github-copilot'])
+@pytest.mark.parametrize(
+    'provider', ['openrouter', 'openai-compatible', 'anthropic-compatible', 'vllm', 'github-copilot']
+)
 async def test_connected_provider_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
     inputs(monkeypatch, ['hello', '/exit'])
     loop_thread = threading.get_ident()
@@ -206,7 +208,8 @@ async def test_connected_provider_resolution(tmp_path: Path, monkeypatch: pytest
         assert name == f'{provider}:test'
         return TestModel(custom_output_text='Connected response')
 
-    monkeypatch.setattr(f'pydantic_ai_pax.models.{provider.replace("-", "_")}.model', model)
+    module = {'openrouter': 'openrouter', 'github-copilot': 'github_copilot'}.get(provider, 'compatible')
+    monkeypatch.setattr(f'pydantic_ai_pax.models.{module}.model', model)
     output = io.StringIO()
     await chat(
         Agent(TestModel()),
