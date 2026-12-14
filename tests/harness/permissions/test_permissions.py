@@ -3030,24 +3030,24 @@ class TestInheritedBySubAgents:
         permissions = Permissions[None]('full', max_mode=max_mode)
         assert await self._delegate(tmp_path, permissions) == (True, True)
 
-    @pytest.mark.parametrize('held', [False, True], ids=['inherited', 'held'])
-    async def test_a_delegate_bound_to_any_durable_engine_that_delegates_needs_the_layer_itself(
-        self, held: bool
+    @pytest.mark.parametrize('predicate', [False, True], ids=['named', 'predicate'])
+    async def test_a_durable_delegation_carries_the_layer_unless_a_rule_selects_tools_by_predicate(
+        self, predicate: bool
     ) -> None:
-        """Any engine may run its delegations in a durable unit where a layer it only inherited can't be read."""
-        rules = [PermissionRule[object]('deny', command='rm')]
+        """A delegation's durable units take the layer as data, which a `tools` predicate can't be."""
+
+        def shells(ctx: RunContext[object], tool_def: ToolDefinition) -> bool:
+            return tool_def.name == 'run_command'
+
+        rules = [PermissionRule[object]('deny', tools=shells if predicate else ['run_command'])]
         grandchild = Agent[object, str](
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])), deps_type=object
         )
         child = Agent[object, str](
-            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('child done')])),
+            call_then_echo('delegate_task', {'agent_name': 'grandchild', 'task': 'go'}, 'g1', 'child done'),
             name='recording_child',
             deps_type=object,
-            capabilities=[
-                *([Permissions[object](managed_rules=rules)] if held else []),
-                SubAgents[object](agents=[SubAgent(grandchild, name='grandchild')]),
-                RecordingDurability(),
-            ],
+            capabilities=[SubAgents[object](agents=[SubAgent(grandchild, name='grandchild')]), RecordingDurability()],
         )
         parent = Agent[object, str](
             call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
@@ -3057,11 +3057,11 @@ class TestInheritedBySubAgents:
                 SubAgents[object](agents=[SubAgent(child, name='child')]),
             ],
         )
-        if held:
-            assert (await parent.run('go')).output == 'parent done'
-        else:
-            with pytest.raises(UserError, match=r"Sub-agent 'child' is bound to a durable execution engine .*14944"):
+        if predicate:
+            with pytest.raises(UserError, match='whose `tools` is a predicate cannot be carried'):
                 await parent.run('go')
+        else:
+            assert (await parent.run('go')).output == 'parent done'
 
     async def test_every_permissions_managed_layer_reaches_a_delegate(self, tmp_path: Path) -> None:
         """One `Permissions` denies `touch` and another `rm`, so the delegate runs neither."""

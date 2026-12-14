@@ -474,12 +474,11 @@ managed ask holds what `rules` allows. Only a managed allow skips a `'read-only'
 never loosens the person's own `rules` or `mode`. What a managed rule or `max_mode` holds is `person_only`: it runs
 only on an approval recorded as the person's, `approval_metadata('person')`, as `ask_permissions` records; an
 `ApprovalReviewer` records its own as an agent's.
-`SubAgents` adds that managed layer to its delegates' runs, and theirs, without `shared_capabilities`,
-and refuses a delegation it can't carry the layer into: to a remote sub-agent; from a Temporal or DBOS child
-workflow of an agent whose own `Permissions` sets the layer; or to a delegate bound to any durable execution
-engine that has its own `SubAgents` or `SubAgentToolset`, or a `DynamicCapability` or `DynamicToolset` that could
-build one, but no `Permissions` with the same `max_mode` and `managed_rules` (#14944). An `include_self` delegate
-holds the layer itself. The person's `mode` and `rules` reach a delegate only through `shared_capabilities`.
+`SubAgents` adds that managed layer to its delegates' runs, and theirs, without `shared_capabilities`, and
+carries it into durable child workflows, tasks and activities through the delegate tool's arguments. It refuses a
+delegation to a remote sub-agent while the layer applies, and a durable delegation under a rule whose `tools` is a
+predicate, which can't be carried. The person's `mode` and `rules` reach a delegate only through
+`shared_capabilities`.
 
 ```python {test="skip"}
 from pydantic_ai import Agent

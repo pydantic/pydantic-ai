@@ -17,19 +17,16 @@ from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
-    ValidatedToolArgs,
     WrapRunHandler,
     durable_operation,
 )
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
-from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
@@ -37,7 +34,7 @@ from pydantic_ai_harness._warn import (
     warn_argument_renamed,
 )
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
-from pydantic_ai_harness.permissions._capability import managed_layer_not_held_by
+from pydantic_ai_harness.permissions._capability import CarriedLayer
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
     DynamicAgentSpec,
@@ -65,7 +62,6 @@ from pydantic_ai_harness.sub_agents._toolset import (
     SubAgentToolset,
     WorkspaceResolver,
     at_max_depth,
-    runs_child_workflows,
 )
 
 if TYPE_CHECKING:
@@ -623,29 +619,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                     )
                     return
 
-    async def before_tool_execute(
-        self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
-    ) -> ValidatedToolArgs:
-        """Refuse a child-workflow delegation while a managed layer added per run applies, in the parent's workflow.
-
-        The child workflow reads its agent's own capabilities, so it would run without that layer.
-        """
-        agent = ctx.agent
-        if agent is None or not ctx.durability.active or not runs_child_workflows(agent):
-            return args
-        # Owned through the capability registered for it, so a wrapper with its own `id` counts too.
-        owner = ctx.capabilities.get(tool_def.capability_id or '')
-        if (
-            owner is not None
-            and any(isinstance(capability, SubAgents) for capability in wrapper_chain(owner))
-            and managed_layer_not_held_by(ctx, agent)
-        ):
-            raise UserError(
-                'A `SubAgents` delegation running as a child workflow does not support a `Permissions` with '
-                '`max_mode` or `managed_rules` added per run: the delegate would run without them. Put it on the agent.'
-            )
-        return args
-
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         """Run the parent agent, then drop this run's delegation counts so they don't accumulate.
 
@@ -902,11 +875,12 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         spec: DynamicAgentSpec | None,
         level: int,
         managed: bool = False,
+        managed_layer: list[CarriedLayer] | None = None,
     ) -> RecordedDelegation:
         """Run a delegation in a durable unit of its own, so recovery reuses its result."""
         toolset = self._run_toolset if self._per_run else self._toolset
         assert toolset is not None, 'Only a capability with delegates offers the delegate tool.'
-        return await toolset._run_recorded(ctx, agent_name, task, model, spec, level, managed)  # pyright: ignore[reportPrivateUsage]
+        return await toolset._run_recorded(ctx, agent_name, task, model, spec, level, managed, managed_layer or ())  # pyright: ignore[reportPrivateUsage]
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
