@@ -302,6 +302,8 @@ A host (such as a CLI or session runner) can attach `ShellJobWatcher` from `pyda
 `wake()` takes no arguments and is called synchronously (including from inside an ending run), so it must schedule a run for the active conversation rather than starting one inline; `can_wake()` reports whether the host may schedule one now, and the watcher only calls `wake()` when it returns `True` for that conversation. A notice queued while a run is active is delivered into that run; one queued while the host is idle wakes it, and the woken run receives the notice as `'asap'`. The run's `conversation_id` must match what the watcher's `conversation_id` callable returns, or jobs are not watched.
 
 ```python {test="skip - illustrative host loop: this page is not run by tests/test_examples.py, and the scripted model cannot start a background job that finishes"}
+from contextlib import suppress
+
 import anyio
 
 from pydantic_ai import Agent
@@ -310,11 +312,12 @@ from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness.shell import Shell, ShellJobWatcher
 
 conversation_id = 'task-1'
-woken = anyio.Event()
+wake_ups, woken = anyio.create_memory_object_stream[None](1)
 
 
 def wake() -> None:
-    woken.set()
+    with suppress(anyio.WouldBlock):  # one pending wake-up is enough
+        wake_ups.send_nowait(None)
 
 
 watcher = ShellJobWatcher(
@@ -330,9 +333,11 @@ agent = Agent(
 
 async def main() -> None:
     async with watcher.opened():
-        first = await agent.run('Start the tests in the background.', conversation_id=conversation_id)
-        await woken.wait()  # the watcher woke us when the job finished
-        await agent.run('Check on the tests.', conversation_id=conversation_id, message_history=first.all_messages())
+        result = await agent.run('Start the tests in the background.', conversation_id=conversation_id)
+        # A job that finishes during a run is reported in that run; one that finishes while idle wakes us.
+        async for _ in woken:
+            # No new prompt: the job notice queued for the woken run is its input.
+            result = await agent.run(conversation_id=conversation_id, message_history=result.all_messages())
 
 
 anyio.run(main)

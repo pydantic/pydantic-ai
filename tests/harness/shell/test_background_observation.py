@@ -1088,7 +1088,7 @@ class TestShellJobWatcherAndReports:
             assert settle_calls >= 1
             watcher.clear()
 
-    async def test_watcher_polling_and_closed_queue_edges(self) -> None:
+    async def test_watcher_polling_and_closed_queue_edges(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Not a VCR test: pins polling backoff, duplicate starts, closed-queue drain, and `on_job_collected` filtering."""
         wakes = 0
 
@@ -1099,6 +1099,15 @@ class TestShellJobWatcherAndReports:
         async def status_done() -> tuple[bool, int | None]:
             return False, 0  # pragma: no cover
 
+        # The watcher's poll sleep records the delay it asks for and returns at once, so backoff is
+        # asserted on requested delays, never wall time.
+        delays: list[float] = []
+
+        async def no_wait(delay: float) -> None:
+            delays.append(delay)
+            await anyio.lowlevel.checkpoint()
+
+        monkeypatch.setattr('pydantic_ai_harness.shell._watcher.anyio.sleep', no_wait)
         watcher = ShellJobWatcher(
             conversation_id=lambda: 'conv-a',
             can_wake=lambda: True,
@@ -1123,34 +1132,27 @@ class TestShellJobWatcherAndReports:
             watcher.on_job_started(job)
             watcher.on_job_started(job)
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                # real-wait: watcher polls a fake job on real intervals; poll count is the readiness signal
                 while polls < 2:
-                    await anyio.sleep(0.005)
+                    await anyio.lowlevel.checkpoint()
             # Exactly one watch survived the duplicate start: it polled, slept poll_min, and its second
             # poll is parked on the gate (a duplicate watch would have polled in parallel).
             assert polls == 2
 
-            # Backoff doubles per running poll (poll_min, 2×, capped at poll_max): record each poll's time.
+            # Backoff doubles per running poll: poll_min, 2×, then capped at poll_max.
             run_polls = 0
-            run_times: list[float] = []
+            delays.clear()
 
             async def always_running() -> tuple[bool, int | None]:
                 nonlocal run_polls
                 run_polls += 1
-                run_times.append(anyio.current_time())
                 return True, None
 
             watcher.on_job_started(_fake_job(job_id='f' * 32, conversation_id='conv-a', status=always_running))
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                # real-wait: watcher polls a fake job on real intervals; poll count is the readiness signal
-                while run_polls < 4:
-                    await anyio.sleep(0.005)
+                while run_polls < 5:
+                    await anyio.lowlevel.checkpoint()
             watcher.on_job_collected('f' * 32, conversation_id='conv-a')
-
-            assert run_times == sorted(run_times)
-            assert run_times[1] - run_times[0] >= 0.009
-            assert run_times[2] - run_times[1] >= 0.019
-            assert run_times[3] - run_times[2] >= 0.039
+            assert delays[:4] == [0.01, 0.02, 0.04, 0.04]
 
             # A job that finishes during a run whose queue is already closed re-pends and wakes.
             def respond_ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
