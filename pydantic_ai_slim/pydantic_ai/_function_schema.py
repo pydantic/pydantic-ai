@@ -102,7 +102,11 @@ class FunctionSchema:
     secret_moving_kwargs: bool = False
     """Whether the schema of the arguments `**kwargs` takes has a serializer function of its own over a secret."""
     argument_schemas: _ArgumentSchemas | None = None
-    """The parameters' schemas, to find the `val_json_bytes` that applies to a secret's bytes."""
+    """The parameters' schemas, to find the `val_json_bytes` that applies to a secret's bytes.
+
+    Set only where a model, dataclass or `TypedDict` outside the definitions sets `base64` or `hex`: elsewhere every
+    secret's bytes are UTF-8, and nothing is walked.
+    """
     computed_parameter_serializers: dict[str, SchemaSerializer] = field(default_factory=dict[str, SchemaSerializer])
     """A serializer for each parameter whose schema has computed fields, for a `round_trip` `dump_json_parameters`."""
     computed_kwargs_serializer: SchemaSerializer | None = None
@@ -236,10 +240,9 @@ class FunctionSchema:
             # one returns stays masked: the durable unit computes it again.
             kept = serializer.to_python(value, by_alias=by_alias, exclude_computed_fields=True, warnings=False)
             bytes_modes: dict[int, _BytesMode] = {}
-            # A secret serializer is only built from the arguments' schemas.
-            assert schemas is not None and argument_schema is not None
-            # `function_schema` sets no `val_json_bytes`, so the top level is UTF-8.
-            _find_bytes_modes(value, argument_schema, 'utf8', schemas.definitions_by_ref, bytes_modes)
+            if argument_schema is not None:
+                # `function_schema` sets no `val_json_bytes`, so the top level is UTF-8.
+                _find_bytes_modes(value, argument_schema, 'utf8', bytes_modes)
             dumped = _with_revealed_secrets(
                 dumped, kept, name, masked, by_position=not moves_secrets, bytes_modes=bytes_modes
             )
@@ -455,7 +458,7 @@ def function_schema(
         secret_kwargs_serializer=secret_kwargs_serializer,
         secret_moving_parameters=secret_moving_parameters,
         secret_moving_kwargs=secret_moving_kwargs,
-        argument_schemas=arguments,
+        argument_schemas=arguments if arguments.contains_inline(_sets_bytes_mode) else None,
         computed_parameter_serializers=computed_parameter_serializers,
         computed_kwargs_serializer=computed_kwargs_serializer,
     )
@@ -620,7 +623,6 @@ def _find_bytes_modes(
     value: Any,
     schema: core_schema.CoreSchema,
     mode: _BytesMode,
-    definitions: dict[str, core_schema.CoreSchema],
     modes: dict[int, _BytesMode],
 ) -> None:
     """Add to `modes` the `val_json_bytes` in effect for each secret in `value`, keyed by the secret's `id`.
@@ -643,20 +645,18 @@ def _find_bytes_modes(
         mode = schema.get('config', {}).get('val_json_bytes', 'utf8')
     elif schema['type'] == 'typed-dict':
         mode = schema.get('config', {}).get('val_json_bytes', 'utf8')
-    for child, child_schema in _schema_children(value, schema, definitions):
-        _find_bytes_modes(child, child_schema, mode, definitions, modes)
+    for child, child_schema in _schema_children(value, schema):
+        _find_bytes_modes(child, child_schema, mode, modes)
 
 
-def _schema_children(
-    value: Any, schema: core_schema.CoreSchema, definitions: dict[str, core_schema.CoreSchema]
-) -> Iterator[tuple[Any, core_schema.CoreSchema]]:
+def _schema_children(value: Any, schema: core_schema.CoreSchema) -> Iterator[tuple[Any, core_schema.CoreSchema]]:
     """Each part of `value` that a schema under `schema` may describe, with that schema.
 
     Every choice of a union is tried: one that doesn't fit `value` yields nothing, or the walk stops at its class.
+    A reference to a definition is not followed: pydantic-core reads a definition under a config that depends on where
+    it is used, so its secrets are written as UTF-8, as they are without this walk.
     """
     match schema:
-        case {'type': 'definition-ref', 'schema_ref': ref} if ref in definitions:
-            yield value, definitions[ref]
         case {'type': 'model', 'root_model': True, 'schema': inner}:
             yield value.root, inner
         case {'type': 'model-fields' | 'dataclass-args' | 'typed-dict'}:
@@ -772,8 +772,23 @@ class _ArgumentSchemas:
         }
         return cls(parameters, kwargs, definitions, definitions_by_ref)
 
+    def contains_inline(self, matches: Callable[[dict[str, Any]], bool]) -> bool:
+        """Whether a parameter's or `**kwargs`' schema has a node that `matches`, outside the definitions."""
+        schemas = [*self.parameters.values(), self.kwargs]
+        return any(_contains_schema(schema, matches, {}, set()) for schema in schemas)
+
     def contains(self, schema: Any, matches: Callable[[dict[str, Any]], bool]) -> bool:
         return _contains_schema(schema, matches, self.definitions_by_ref, set())
+
+
+def _sets_bytes_mode(node: dict[str, Any]) -> bool:
+    """Whether `node` is a model, dataclass or `TypedDict` schema whose config reads bytes as `base64` or `hex`."""
+    config = node.get('config')
+    return (
+        node.get('type') in ('model', 'dataclass', 'typed-dict')
+        and is_str_dict(config)
+        and config.get('val_json_bytes') in ('base64', 'hex')
+    )
 
 
 def _argument_serializers(

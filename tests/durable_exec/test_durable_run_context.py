@@ -35,9 +35,18 @@ from pydantic import (
     with_config,
 )
 from pydantic_core import to_json, to_jsonable_python
-from typing_extensions import TypedDict
+from typing_extensions import TypeAliasType, TypedDict
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelResponse,
+    RunContext,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    _function_schema,
+)
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._instrumentation import record_denied_tool_call
 from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
@@ -1061,12 +1070,6 @@ class Base64Label(TypedDict):
     label: SecretBytes
 
 
-class Base64Chain(BaseModel):
-    model_config = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64')
-    key: SecretBytes
-    parent: Base64Chain | None = None
-
-
 class Utf8Keys(BaseModel):
     key: SecretBytes
 
@@ -1100,7 +1103,7 @@ class Base64Tree(BaseModel):
     many: tuple[SecretBytes, ...]
     by_name: dict[str, SecretBytes]
     by_number: dict[int, SecretBytes]
-    either: Utf8Keys | HexVault | SecretBytes | None = None
+    either: Utf8Keys | SecretBytes | None = None
     nested: HexRoot
     checked: Annotated[SecretBytes, AfterValidator(lambda v: v)]
     sized: tuple[SecretBytes] | tuple[SecretBytes, SecretBytes]
@@ -1124,12 +1127,10 @@ def store(
     hexed: HexKeys,
     vault: HexVault,
     note: Base64Note,
-    chain: Base64Chain,
     plain: Utf8Keys,
     top: SecretBytes,
     tree: Base64Tree,
     pet: Annotated[Cat | Dog, Field(discriminator='kind')],
-    **extra: HexKeys,
 ) -> str:
     return 'ok'  # pragma: no cover
 
@@ -1151,7 +1152,6 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_do
             'hexed': keys,
             'vault': {'key': b'\xff\x00'},
             'note': {'key': b'\xff\x00'},
-            'chain': {'key': b'\xff\x00', 'parent': {'key': b'\xff\x01'}},
             'plain': {'key': b'text'},
             'top': b'text',
             'tree': {
@@ -1169,7 +1169,6 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_do
                 'extra_key': b'\xff\x09',
             },
             'pet': {'kind': 'cat', 'key': b'\xff\x0a'},
-            'spare': keys,
         }
     )
 
@@ -1185,7 +1184,6 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_do
             'hexed': {'key': 'ff00', 'generic': 'fe01', 'plain': 'fd02'},
             'vault': {'key': 'ff00'},
             'note': {'key': '_wA='},
-            'chain': {'key': '_wA=', 'parent': {'key': '_wE=', 'parent': None}},
             'plain': {'key': b'text'},
             'top': b'text',
             'tree': {
@@ -1203,7 +1201,6 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_do
                 'extra_key': '_wk=',
             },
             'pet': {'kind': 'cat', 'key': 'ff0a'},
-            'spare': {'key': 'ff00', 'generic': 'fe01', 'plain': 'fd02'},
         }
     )
 
@@ -1267,6 +1264,127 @@ async def test_dump_json_function_args_writes_secret_bytes_as_the_worker_reads_t
     dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
 
     assert dumped == {'keys': {'key': sent}}
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Base64Pairs(TypedDict):
+    first: KeyPair
+    second: KeyPair
+
+
+Nested = TypeAliasType('Nested', 'list[Nested | SecretBytes]')
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Base64Nest(TypedDict):
+    nest: Nested
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Base64Mixed(TypedDict):
+    direct: SecretBytes
+    first: KeyPair
+    second: KeyPair
+
+
+def keep_pairs(pairs: Base64Pairs, nest: Base64Nest, mixed: Base64Mixed) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_sends_secret_bytes_in_a_definition_as_they_are():
+    """A secret in a shared or recursive definition is sent as it is, however its container is configured.
+
+    pydantic-core reads a definition that sets no config of its own with the config of whatever it is compiled under, not
+    its position's, so there is no mode to write it with: it is sent as UTF-8, as before secret bytes were encoded. A
+    secret outside a definition, beside one, is still encoded. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([keep_pairs])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['keep_pairs']
+    validated = tool.args_validator.validate_python(
+        {
+            'pairs': {'first': (b'text',), 'second': (b'text',)},
+            'nest': {'nest': [b'text', [b'text']]},
+            'mixed': {'direct': b'\xff\x00', 'first': (b'text',), 'second': (b'text',)},
+        }
+    )
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == snapshot(
+        {
+            'pairs': {'first': [b'text'], 'second': [b'text']},
+            'nest': {'nest': [b'text', [b'text']]},
+            'mixed': {'direct': '_wA=', 'first': [b'text'], 'second': [b'text']},
+        }
+    )
+
+
+class Lit(TypedDict):
+    kind: Literal['lit']
+    value: SecretStr
+
+
+class Call(TypedDict):
+    kind: Literal['call']
+    args: list[Expr]
+
+
+Expr = Annotated[Lit | Call, Field(discriminator='kind')]
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Base64Program(TypedDict):
+    key: SecretBytes
+    body: Expr
+
+
+def run_expr(expr: Expr) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def run_program(program: Base64Program) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'tool_function,walks',
+    [
+        pytest.param(run_expr, False, id='no-base64-or-hex'),
+        pytest.param(run_program, True, id='base64-beside-a-recursive-union'),
+    ],
+)
+async def test_dump_json_function_args_walks_only_where_a_position_sets_base64_or_hex(
+    tool_function: Callable[..., str], walks: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """Arguments are walked for their secret bytes' modes only if a position outside a definition sets base64 or hex.
+
+    Where one does, the walk stops at a definition, so a recursive union costs its schema, not its depth. Counting
+    calls rather than timing them, so the test doesn't depend on the runner. Not a VCR test: no model request is
+    involved.
+    """
+    walked: list[Any] = []
+    find_bytes_modes = _function_schema._find_bytes_modes  # pyright: ignore[reportPrivateUsage]
+
+    def count_walk(*args: Any) -> None:
+        walked.append(args)
+        find_bytes_modes(*args)
+
+    monkeypatch.setattr(_function_schema, '_find_bytes_modes', count_walk)
+    toolset = FunctionToolset[None]([tool_function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[tool_function.__name__]
+    expr: dict[str, Any] = {'kind': 'lit', 'value': 'leaf'}
+    for _ in range(40):
+        expr = {'kind': 'call', 'args': [expr]}
+    arguments = {'expr': expr} if tool_function is run_expr else {'program': {'key': b'\xff\x00', 'body': expr}}
+    validated = tool.args_validator.validate_python(arguments)
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert bool(walked) is walks
+    assert len(walked) <= 8
+    assert 'leaf' in to_json(dumped).decode()
 
 
 @dataclass
