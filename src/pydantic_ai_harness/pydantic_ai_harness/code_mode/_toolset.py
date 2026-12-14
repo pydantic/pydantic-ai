@@ -6,8 +6,8 @@ import inspect
 import keyword
 import re
 import warnings
-from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Coroutine, Mapping, Sequence
-from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -980,7 +980,7 @@ class RunCodeExecution:
         )
 
 
-_RUNNING_CELL: ContextVar[RunCodeExecution | None] = ContextVar('code_mode_running_cell', default=None)
+_RUNNING_CELL: ContextVar[Callable[[], RunningCell] | None] = ContextVar('code_mode_running_cell', default=None)
 
 
 @dataclass(frozen=True)
@@ -1001,11 +1001,25 @@ def running_cell(ctx: RunContext[Any]) -> RunningCell | None:
     """The `run_code` cell the tool call `ctx` is for runs inside, for its hooks such as `before_tool_execute`.
 
     `None` outside a cell: for the `run_code` call itself, and for the calls of another agent run a cell's call
-    started, such as a delegate's.
+    started, such as a delegate's. A call `speculate` launches early sees its cell's code as streamed so far, and
+    only itself among the cell's calls.
     """
-    execution = _RUNNING_CELL.get()
-    if execution is None or ctx.tool_call_id not in execution.nested_calls:
-        return None
+    cell = _RUNNING_CELL.get()
+    running = cell() if cell is not None else None
+    return running if running is not None and ctx.tool_call_id in running.tool_calls else None
+
+
+@contextmanager
+def running_cell_scope(cell: Callable[[], RunningCell]) -> Generator[None]:
+    """Make `cell` the cell that `running_cell` reads for the nested calls started inside this block."""
+    token = _RUNNING_CELL.set(cell)
+    try:
+        yield
+    finally:
+        _RUNNING_CELL.reset(token)
+
+
+def _cell_of(execution: RunCodeExecution) -> RunningCell:
     return RunningCell(
         execution.parent_tool_call_id,
         '\n'.join(execution.feeds),
@@ -2081,12 +2095,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             await speculation.report_miss(ctx, execution, sandbox_name, call_part)
         elif speculation is not None:
             guard = speculation.unsafe_call()
-        token = _RUNNING_CELL.set(execution)
-        try:
-            with guard:
-                return execution.finish(call_part, await run_nested_call(tool_manager, call_part))
-        finally:
-            _RUNNING_CELL.reset(token)
+        with running_cell_scope(lambda: _cell_of(execution)), guard:
+            return execution.finish(call_part, await run_nested_call(tool_manager, call_part))
 
     @staticmethod
     async def _submit_output(ctx: RunContext[AgentDepsT], execution: RunCodeExecution, call_part: ToolCallPart) -> None:

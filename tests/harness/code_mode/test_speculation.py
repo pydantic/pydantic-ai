@@ -22,7 +22,7 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, RunContext, Tool
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ValidatedToolArgs
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
@@ -42,7 +42,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -50,12 +50,14 @@ from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.code_mode import (
     CodeMode,
     CodeModeToolset,
+    RunningCell,
     SpeculativeCallClaimedEvent,
     SpeculativeCallEvictedEvent,
     SpeculativeCallLaunchedEvent,
     SpeculativeCallMissedEvent,
     SpeculativeCallSettledEvent,
     SpeculativeCodeUpdateEvent,
+    running_cell,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -194,6 +196,30 @@ class TestSpeculation:
         assert capability.speculation_stats.launched == 1
         assert capability.speculation_stats.adopted == 1
         assert capability.speculation_stats.evicted == 0
+
+    async def test_a_launched_call_sees_its_cell_as_streamed_so_far(self):
+        seen: list[RunningCell | None] = []
+
+        class RecordCells(AbstractCapability[None]):
+            async def before_tool_execute(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if tool_def.name == 'search':
+                    seen.append(running_cell(ctx))
+                return args
+
+        log = ToolLog()
+        capability = CodeMode[None](speculate=['search'])
+        code = padded('a = await search(query="alpha")\nprint(a)')
+        agent = build_agent(log, code, capability, extra_capabilities=[RecordCells()])
+
+        await agent.run('go')
+
+        assert log.started_during_stream == 1
+        [cell] = seen
+        assert cell is not None
+        assert 'search(query="alpha")' in cell.code
+        assert [part.tool_name for part in cell.tool_calls.values()] == ['search']
 
     async def test_renamed_parameters_launch_under_their_schema_names(self):
         """A speculated call passes a keyword-named parameter to the tool under its schema name."""
