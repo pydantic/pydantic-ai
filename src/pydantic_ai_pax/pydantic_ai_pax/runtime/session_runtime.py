@@ -1781,9 +1781,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # Question focus never outlives the screen it was taken on: a key read later must not answer unseen.
         self.questions.focused = self.questions.routing = False
         if self.editor is not None and editor is None:
-            # Prompts queued for this session stay its own while the terminal shows another.
-            for entry in self.editor.take_queued():
+            # Prompts queued for this session, and its wakeup, stay its own while the terminal shows another.
+            queued, woken = self.editor.hand_off()
+            for entry in queued:
                 self._inbox.put(entry)
+            if woken:
+                self._inbox.wake()
         self.editor = editor
         self.screen.editor = editor.suspended if editor is not None else None
         self.tasks.wake = editor.wake if editor is not None else None

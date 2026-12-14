@@ -70,6 +70,7 @@ _HARNESS_DOCS = (
     'linear',
     'logfire_mcp',
     'macroscope',
+    'memory',
     'modal_sandbox',
     'notion',
     'opensandbox_sandbox',
