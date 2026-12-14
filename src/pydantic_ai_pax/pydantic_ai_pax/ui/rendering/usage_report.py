@@ -1,14 +1,14 @@
-"""Session tokens and cost, derived from the retained messages every time they are asked for.
+"""Session tokens and cost, derived from retained messages plus recorded auxiliary requests.
 
-Nothing is stored separately: `Session.clear()` resets the numbers because it drops the
-messages. Prices come from core, which runs genai-prices on every response it produces and
-stores the result in `ModelResponse.usage.cost` (`None` when the model or provider has no
-price data). Following core's `RunUsage` convention, sums skip unpriced responses and stay
-`None` only when nothing could be priced.
+Prices come from core, which runs genai-prices on every response it produces and stores the result
+in `ModelResponse.usage.cost` (`None` when the model or provider has no price data). Following
+core's `RunUsage` convention, sums skip unpriced responses and stay `None` only when nothing could
+be priced. Auxiliary requests (compaction summaries, background session naming, etc.) are recorded
+per conversation beside the saved history so the history the model sees stays unchanged.
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 from rich.console import Console
@@ -16,18 +16,20 @@ from rich.table import Table
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, RetryFeedbackPart, ToolReturnPart
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsage, response_unpriced
 from pydantic_ai_pax.ui.rendering import theme
 
-_UNKNOWN = 'unknown'
+_UNKNOWN_COST = 'unknown'
 
 
 @dataclass(kw_only=True)
 class SessionUsage:
-    """One `RunUsage` per turn plus the retained-history total; `unpriced` names the models without price data."""
+    """One `RunUsage` per turn, auxiliary usage by source, and their combined total; `unpriced` names unpriced models."""
 
     turns: list[RunUsage]
     total: RunUsage
     unpriced: tuple[str, ...]
+    auxiliary: list[AuxiliaryUsage] = field(default_factory=list[AuxiliaryUsage])
 
 
 def starts_turn(request: ModelRequest) -> bool:
@@ -35,8 +37,12 @@ def starts_turn(request: ModelRequest) -> bool:
     return not any(isinstance(part, (ToolReturnPart, RetryFeedbackPart)) for part in request.parts)
 
 
-def session_usage(messages: Sequence[ModelMessage]) -> SessionUsage:
-    """Group responses into turns, each starting at a request that `starts_turn`.
+def session_usage(
+    messages: Sequence[ModelMessage],
+    *,
+    auxiliary: Sequence[AuxiliaryUsage] = (),
+) -> SessionUsage:
+    """Group responses into turns and combine them with recorded `auxiliary` usage by source.
 
     A prompt cancelled before any response leaves only its request behind; such turns are dropped.
     """
@@ -51,13 +57,16 @@ def session_usage(messages: Sequence[ModelMessage]) -> SessionUsage:
             turns.append(RunUsage())
         turns[-1].incr(message.usage)
         turns[-1].requests += 1
-        if message.usage.cost is None and not message.usage.unmeasured_requests:
-            unpriced.setdefault(message.model_name or _UNKNOWN, None)
+        for model_name in response_unpriced(message):
+            unpriced.setdefault(model_name, None)
     turns = [turn for turn in turns if turn.requests]
+    auxiliary_list = list(auxiliary)
+    for entry in auxiliary_list:
+        unpriced.update(dict.fromkeys(entry.unpriced))
     total = RunUsage()
-    for turn in turns:
-        total.incr(turn)
-    return SessionUsage(turns=turns, total=total, unpriced=tuple(unpriced))
+    for usage in (*turns, *(entry.usage for entry in auxiliary_list)):
+        total.incr(usage)
+    return SessionUsage(turns=turns, total=total, unpriced=tuple(unpriced), auxiliary=auxiliary_list)
 
 
 def format_cost(cost: Decimal) -> str:
@@ -67,17 +76,35 @@ def format_cost(cost: Decimal) -> str:
     return f'${cost:.4f}'
 
 
+def _requests(count: int) -> str:
+    return f'{count:,} request' + ('' if count == 1 else 's')
+
+
+def _cost(cost: Decimal | None) -> str:
+    return _UNKNOWN_COST if cost is None else format_cost(cost)
+
+
 def cost_line(usage: SessionUsage) -> str:
-    """The `/cost` line: retained-history total cost and tokens, with the unpriced models named once."""
-    if not usage.turns:
+    """The `/cost` line: total cost and tokens, auxiliary sources labeled, and unpriced models named once."""
+    if not usage.turns and not usage.auxiliary:
         return 'No usage yet.'
     total = usage.total
-    cost = _UNKNOWN if total.cost is None else format_cost(total.cost)
-    requests = f'{total.requests:,} request' + ('' if total.requests == 1 else 's')
-    line = (
-        f'Retained history cost {cost}: {total.input_tokens + total.output_tokens:,} tokens'
-        f' ({total.input_tokens:,} in, {total.output_tokens:,} out) over {requests}'
+    label = (
+        'Retained history and auxiliary cost'
+        if usage.turns and usage.auxiliary
+        else 'Retained history cost'
+        if usage.turns
+        else 'Auxiliary cost'
     )
+    line = (
+        f'{label} {_cost(total.cost)}: {total.input_tokens + total.output_tokens:,} tokens'
+        f' ({total.input_tokens:,} in, {total.output_tokens:,} out) over {_requests(total.requests)}'
+    )
+    if usage.auxiliary:
+        sources = '; '.join(
+            f'{entry.source} {_requests(entry.usage.requests)}, {_cost(entry.usage.cost)}' for entry in usage.auxiliary
+        )
+        line += f' ({sources})'
     if usage.unpriced:
         line += f'. No price data for {", ".join(usage.unpriced)}; those responses are not counted in costs.'
     if total.unmeasured_requests:
@@ -87,13 +114,18 @@ def cost_line(usage: SessionUsage) -> str:
 
 
 def usage_table(usage: SessionUsage) -> Table:
-    """Per-turn rows and a totals row. Cache columns appear only when a turn used the cache."""
-    cached = any(turn.cache_read_tokens or turn.cache_write_tokens for turn in usage.turns)
+    """Per-turn rows, auxiliary source rows, and a totals row. Cache columns appear only when cache was used."""
+    cached = bool(usage.total.cache_read_tokens or usage.total.cache_write_tokens)
     table = Table(header_style=theme.color(theme.ACCENT), border_style=theme.color(theme.MUTED))
     for name in ('Turn', 'Requests', 'Input', *(('Cache read', 'Cache write') if cached else ()), 'Output', 'Cost'):
         table.add_column(name, justify='right')
     for index, turn in enumerate(usage.turns, start=1):
         table.add_row(str(index), *_cells(turn, cached=cached))
+    if usage.auxiliary:
+        if usage.turns:
+            table.add_section()
+        for entry in usage.auxiliary:
+            table.add_row(entry.source, *_cells(entry.usage, cached=cached))
     table.add_section()
     table.add_row('Total', *_cells(usage.total, cached=cached), style=theme.color(theme.ACCENT))
     return table
@@ -103,13 +135,18 @@ def _cells(usage: RunUsage, *, cached: bool) -> list[str]:
     cells = [f'{usage.requests:,}', f'{usage.input_tokens:,}']
     if cached:
         cells += [f'{usage.cache_read_tokens:,}', f'{usage.cache_write_tokens:,}']
-    cells += [f'{usage.output_tokens:,}', _UNKNOWN if usage.cost is None else format_cost(usage.cost)]
+    cells += [f'{usage.output_tokens:,}', _cost(usage.cost)]
     return cells
 
 
-def usage_command(messages: Sequence[ModelMessage], *, console: Console) -> str:
+def usage_command(
+    messages: Sequence[ModelMessage],
+    *,
+    console: Console,
+    auxiliary: Sequence[AuxiliaryUsage] = (),
+) -> str:
     """`/usage`: print the table, then return the cost line so the shell prints it underneath."""
-    usage = session_usage(messages)
-    if usage.turns:
+    usage = session_usage(messages, auxiliary=auxiliary)
+    if usage.turns or usage.auxiliary:
         console.print(usage_table(usage))
     return cost_line(usage)

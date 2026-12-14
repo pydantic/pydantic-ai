@@ -50,6 +50,10 @@ agent = Agent(model)
 
 Crusoe serves open-weight models from many labs behind one endpoint, and model names carry the lab as a prefix — `zai/GLM-5.2`, `deepseek-ai/DeepSeek-V4-Pro`, `meta-llama/Llama-3.3-70B-Instruct`, `openai/gpt-oss-120b`. That prefix is what selects the [model profile](compatible-apis.md#model-profile), so keep it on the name rather than passing the bare model id.
 
+## System messages
+
+Qwen models on Crusoe accept a system message only at the start of the conversation, so `CrusoeProvider` merges their leading system messages, such as several instructions, into one. See [Models that accept only one leading system message](compatible-apis.md#models-that-accept-only-one-leading-system-message).
+
 ## Structured output
 
 Crusoe serves every model with guided decoding, so [`NativeOutput`][pydantic_ai.output.NativeOutput] works across the catalog — including for model families that don't support native structured output when you reach them through their own provider.
