@@ -1896,7 +1896,7 @@ data: {"type":"text-delta","delta":"llo","id":"UUID"}
 
 data: {"type":"text-end","id":"UUID"}
 
-data: {"type":"message-metadata","messageMetadata":{"pydantic_ai":{"timestamp":"NOW"}}}
+data: {"type":"message-metadata","messageMetadata":{"pydantic_ai":{"timestamp":"NOW","run_usage":{"UUID":{"input_tokens":51,"output_tokens":1,"total_tokens":52,"requests":1}}}}}
 
 data: {"type":"finish-step"}
 
