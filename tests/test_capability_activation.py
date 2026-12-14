@@ -556,6 +556,52 @@ async def test_a_load_whose_tool_listing_fails_after_activation_deactivates_it_b
     )
 
 
+async def test_a_failed_load_does_not_deactivate_a_sibling_load_from_the_same_response() -> None:
+    """A load that fails rolls back only what it activated, not a load of another capability running beside it."""
+    log: list[str] = []
+    audit_activated = anyio.Event()
+
+    @dataclass
+    class _Audit(_Recorder):
+        async def on_activate(self, ctx: RunContext[Any]) -> None:
+            await super().on_activate(ctx)
+            audit_activated.set()
+
+    @dataclass
+    class _Billing(_Recorder):
+        async def on_activate(self, ctx: RunContext[Any]) -> None:
+            # Its listing fails only once the sibling load's activation has landed.
+            await audit_activated.wait()
+            await super().on_activate(ctx)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        log.append('model request')
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('load_capability', {'id': 'billing'}),
+                    ToolCallPart('load_capability', {'id': 'audit'}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            _Billing(log=log, id='billing', description='The billing.', defer_loading=True, fail_relisting=True),
+            _Audit(log=log, id='audit', description='The audit.', defer_loading=True),
+        ],
+    )
+
+    result = await agent.run('hi')
+
+    assert result.output == 'done'
+    # The audit load succeeded, so it stays active until the run ends and is deactivated once, then.
+    assert log.count('audit: activate (active=True)') == 1
+    assert log.count('audit: deactivate') == 1
+    assert log[-2:] == ['audit: deactivate', 'audit: toolset exit']
+
+
 async def test_a_cancelled_activation_of_a_group_deactivates_the_children_it_had_activated() -> None:
     log: list[str] = []
     group = CombinedCapability[Any](

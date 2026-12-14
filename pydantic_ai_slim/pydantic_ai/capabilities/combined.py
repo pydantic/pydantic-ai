@@ -701,6 +701,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         If a child's `on_activate` raises, the children this call activated before it are deactivated again, so
         a failed activation leaves nothing of it behind.
         """
+        await self._activate(ctx)
+
+    async def _activate(self, ctx: RunContext[AgentDepsT]) -> list[AbstractCapability[AgentDepsT]]:
+        """Do what `on_activate` does, returning the children this call activated, in order."""
         activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
         newly_activated: list[AbstractCapability[AgentDepsT]] = []
         try:
@@ -721,6 +725,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     '`on_activate` failed, and so did rolling back what it had activated', [error, *rollback_errors]
                 ) from None
             raise
+        return newly_activated
 
     async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
         """Deactivate every child the run activated, in reverse order of activation, then raise what failed.

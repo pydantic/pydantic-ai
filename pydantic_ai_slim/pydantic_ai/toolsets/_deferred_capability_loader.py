@@ -193,13 +193,13 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         run or fail a diverged replay always propagates, unchanged.
         """
         owned = owned_toolsets(self, capability)
-        activated_before = set(ctx._activated_capabilities)  # pyright: ignore[reportPrivateUsage]
+        activated: list[AbstractCapability[AgentDepsT]] = []
         spec = durable_container_spec(list(ctx.capabilities.values()))
         engine_errors = (*spec.control_flow_error_types, *spec.nondeterminism_error_types) if spec is not None else ()
         try:
             for toolset in owned:
                 await toolset.activate_and_list_tools(ctx)
-            await activate_capabilities(ctx, loading=capability_id)
+            activated = await activate_capabilities(ctx, loading=capability_id)
             loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
             return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
         except BaseException as error:
@@ -207,7 +207,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             # activated either way, and the cleanup is shielded so the cancellation can't skip it.
             rollback_errors: list[Exception] = []
             with anyio.CancelScope(shield=True):
-                rollback_errors = await roll_back_activation(ctx, since=activated_before)
+                rollback_errors = await roll_back_activation(ctx, activated)
                 for toolset in owned:
                     # A failing exit is secondary to the load error, which is chained, and its message can hold
                     # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
