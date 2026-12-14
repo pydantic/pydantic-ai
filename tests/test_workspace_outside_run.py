@@ -1,0 +1,121 @@
+"""Choosing an agent's workspace without a run (`pydantic_ai._workspace_outside_run`)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from pydantic_ai import Agent, RunContext, UserError
+from pydantic_ai._run_context import durable_unit_scope
+from pydantic_ai._workspace_outside_run import select_workspace_outside_run
+from pydantic_ai.agent.wrapper import WrapperAgent
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.workspaces import Workspace, WorkspaceRef
+
+from .harness._recording_durability import RecordingDurability
+from .test_cli import _OpaqueAgent  # pyright: ignore[reportPrivateUsage]
+from .workspace_fakes import FakeWorkspace, WorkspaceCapability
+
+pytestmark = pytest.mark.anyio
+
+_REF = WorkspaceRef(provider='fake', id='fake-capability')
+
+
+def _history(ref: WorkspaceRef | None) -> list[ModelRequest | ModelResponse]:
+    return [ModelRequest(parts=[UserPromptPart('go')]), ModelResponse(parts=[TextPart('done')], workspace_ref=ref)]
+
+
+class _RunHooks(AbstractCapability[Any]):
+    """Records the run lifecycle it sees: a workspace chosen outside a run must see none of it."""
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+
+    async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        self.seen.append('for_run')
+        return self
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        self.seen.append('before_run')
+
+
+class _OutsideAnyWorkflow(RecordingDurability):
+    @property
+    def in_durable_context(self) -> bool:
+        return False
+
+
+async def test_the_history_names_the_workspace_and_nothing_of_a_run_happens() -> None:
+    """The history's latest ref is offered to the capability, as a run offers it, and nothing runs or is created."""
+    capability = WorkspaceCapability(FakeWorkspace('capability', ref=_REF))
+    hooks = _RunHooks()
+    agent = Agent(TestModel(), capabilities=[capability, hooks])
+
+    workspace = await select_workspace_outside_run(agent, message_history=_history(_REF))
+
+    assert workspace is not None
+    assert workspace.backend is capability.backend
+    assert capability.refs == [_REF]
+    assert capability.backend.create_calls == 0
+    assert capability.backend.attach_calls == 0
+    assert hooks.seen == []
+
+
+async def test_a_capability_function_supplies_the_workspace() -> None:
+    """A workspace only a capability function supplies is found, so it isn't mistaken for none."""
+    capability = WorkspaceCapability()
+    calls: list[str] = []
+
+    def supply(ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        calls.append('called')
+        return capability
+
+    agent = Agent(TestModel())
+
+    workspace = await select_workspace_outside_run(agent, capabilities=[supply])
+
+    assert workspace is not None
+    assert workspace.backend is capability.backend
+    assert calls == ['called']
+
+
+async def test_an_agent_without_a_workspace_has_none() -> None:
+    assert await select_workspace_outside_run(Agent(TestModel()), message_history=_history(None)) is None
+
+
+async def test_a_wrapper_agent_is_looked_through_and_other_agents_have_none() -> None:
+    capability = WorkspaceCapability()
+    wrapped = WrapperAgent(Agent(TestModel(), capabilities=[capability]))
+
+    workspace = await select_workspace_outside_run(wrapped)
+
+    assert workspace is not None and workspace.backend is capability.backend
+    assert await select_workspace_outside_run(_OpaqueAgent()) is None
+
+
+async def test_outside_a_durable_workflow_the_workspace_is_not_wrapped_and_works() -> None:
+    """Under a durability capability, but outside its container: a plain workspace whose calls aren't recorded."""
+    durability = _OutsideAnyWorkflow()
+    capability = WorkspaceCapability(FakeWorkspace('durable'))
+    agent = Agent(TestModel(), name='durable', capabilities=[capability, durability])
+
+    workspace = await select_workspace_outside_run(agent)
+
+    assert type(workspace) is Workspace
+    assert (await workspace.run(['true'])).exit_code == 0
+    assert durability.calls == []
+
+
+async def test_inside_a_durable_workflow_it_refuses() -> None:
+    """In a durable container a workspace call would have to be a durable unit, so it can't be chosen there."""
+    agent = Agent(TestModel(), name='durable', capabilities=[WorkspaceCapability(), RecordingDurability()])
+
+    with pytest.raises(UserError, match="can't be chosen outside a run inside a durable workflow"):
+        await select_workspace_outside_run(agent)
+
+    # Inside a durable unit, calls go straight to the workspace, so it can be chosen there.
+    with durable_unit_scope():
+        assert await select_workspace_outside_run(agent) is not None

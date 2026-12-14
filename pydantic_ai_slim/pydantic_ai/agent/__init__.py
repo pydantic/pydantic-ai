@@ -4288,6 +4288,55 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             )
         return selection if _is_model(selection) else models.infer_model(selection)
 
+    async def _select_workspace_outside_run(
+        self,
+        *,
+        deps: AgentDepsT,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+    ) -> Workspace | None:
+        """The workspace a run with these arguments would work in, chosen without a run; `None` when it has none.
+
+        The run's own selection: the history's latest `workspace_ref`, then its capabilities in order, calling its
+        capability functions as a run does before `for_run`. Nothing else of a run happens: no `for_run` and no hooks,
+        and the workspace returned is the one selected, which no durability wraps, so calls on it are never recorded. Inside a durable container, where
+        a workspace call would have to be a durable unit, this raises `UserError`. Choosing creates nothing, but a
+        capability function is the caller's code. The caller owns the result: pass it as `workspace=` to the next
+        run to continue in it.
+        """
+        base_capability, _ = self._base_run_capability()
+        extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(None, capabilities))
+        _, _, root = _compose_run_capabilities([base_capability], extra_capabilities)
+        durability = find_durability(root)
+        if durability is not None and durability.in_durable_context and not durability.in_durable_unit:
+            raise exceptions.UserError(
+                "A workspace can't be chosen outside a run inside a durable workflow: "
+                'its calls would have to be durable steps. Use `ctx.workspace` in the run instead.'
+            )
+        history = list(message_history or ())
+        ctx = RunContext[AgentDepsT](
+            deps=self._get_deps(deps),
+            agent=self,
+            model=self._get_model_outside_run(model),
+            usage=_usage.RunUsage(),
+            messages=history,
+            run_step=0,
+        )
+        workspace, explicit, offered_ref = self._run_workspace_request(None, _history_workspace_ref(history))
+        selected, _ = _select_pre_run_workspace(
+            ctx,
+            workspace=workspace,
+            explicit=explicit,
+            offered_ref=offered_ref,
+            base_capability=base_capability,
+            extra_capabilities=extra_capabilities,
+        )
+        selected, _ = await _select_capability_function_workspace(
+            ctx, base_capability, extra_capabilities, selected=selected, ref=offered_ref
+        )
+        return selected
+
     def _resolve_instrumentation_settings(self) -> InstrumentationSettings | None:
         """Resolve effective `InstrumentationSettings` from `Agent.instrument_all` / `agent.instrument`."""
         instrument = self._instrument if self._instrument is not None else self._instrument_default
