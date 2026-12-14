@@ -394,7 +394,7 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
             label='Instructions',
             initial=current,
             multiline=True,
-            description=_INSTRUCTIONS.description,
+            description=_description('instructions'),
         )
         if text is None or text == current:
             return []
