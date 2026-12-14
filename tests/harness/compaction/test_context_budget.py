@@ -92,6 +92,8 @@ def _ctx(model: Any = None) -> Any:
         usage: RunUsage = dataclasses.field(default_factory=RunUsage)
         emitted: list[Any] = dataclasses.field(default_factory=list[Any])
         enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
+        # Like the real `RunContext`, whose identifier for the run's model `context_for_compaction` replaces.
+        _model_id: str | None = None
 
         async def emit(self, event: Any) -> Any:
             # Like the real `RunContext.emit` with no listeners: the event is recorded and returned unmutated.

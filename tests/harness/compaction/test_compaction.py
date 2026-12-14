@@ -233,6 +233,8 @@ def _make_ctx(
         enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
         # No durable engine: every durable operation runs inline.
         _durable_operations: None = None
+        # Like the real `RunContext`, whose identifier for the run's model `context_for_compaction` replaces.
+        _model_id: str | None = None
 
         def enqueue(self, *content: Any) -> None:
             self.enqueued.extend(content)

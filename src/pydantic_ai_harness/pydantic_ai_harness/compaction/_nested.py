@@ -78,7 +78,7 @@ class StrategyFailure:
     error_types: list[str]
     """The `module:qualname` of the exception's class and its bases, most specific first."""
 
-    attributes: dict[str, Any]
+    attributes: dict[str, int | str | None]
     """The exception's instance attributes, `None` except `_RECORDED_ATTRIBUTES` like `ModelHTTPError.status_code`."""
 
     exceptions: list[StrategyFailure]

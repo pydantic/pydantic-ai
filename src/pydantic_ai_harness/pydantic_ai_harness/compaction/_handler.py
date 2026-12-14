@@ -213,8 +213,6 @@ def context_for_compaction(ctx: RunContext[AgentDepsT], request: CompactionReque
     conversation = request.conversation_request
     if conversation.model is ctx.model and conversation.settings is ctx.model_settings:
         return ctx
-    if not isinstance(ctx, RunContext):
-        return replace(ctx, model=conversation.model, model_settings=conversation.settings)
     if (durable := _durable_model(conversation.model)) is not None:
         model_id = durable.durable_model_id
     elif unwrap_model(conversation.model) is unwrap_model(ctx.model):
