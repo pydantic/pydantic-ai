@@ -461,6 +461,16 @@ class PluginCatalog(Protocol):
         ...
 
 
+def enabled_settings(plugins: PluginCatalog | None, name: str, model: type[ModelT]) -> ModelT | None:
+    """The saved settings of plugin `name` while it is on, as `model`, for another plugin; `None` while it is off."""
+    rows = plugins.listing() if plugins is not None else []
+    row = next((row for row in rows if row.name == name and row.status == 'on'), None)
+    if row is None or row.settings is None:
+        return None
+    # Validated again rather than checked with `isinstance`: `/plugins reload` makes a new settings class.
+    return model.model_validate(row.settings.model_dump())
+
+
 @dataclass(frozen=True, kw_only=True)
 class QueuedInput:
     """One input waiting for a live session's running turn or command to end, as its prompt shows it queued."""
@@ -1039,7 +1049,7 @@ class TurnStart:
 
     text: str
     automated: bool = False
-    """Whether an internal wake-up started this turn (such as a task report) rather than a user prompt."""
+    """Whether no user prompt started this turn: an internal wake-up (such as a task report), or the continuation of a pending approval or question a resumed session left waiting."""
     cancelled: bool = False
     cancel_reason: str | None = None
 

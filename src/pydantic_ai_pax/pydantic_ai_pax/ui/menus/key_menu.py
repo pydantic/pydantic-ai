@@ -19,7 +19,14 @@ from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import credentials_path
 from pydantic_ai_pax.plugins.menus import Action, Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, picked, save_and_close_item
+from pydantic_ai_pax.ui.menus.field_menu import (
+    SAVE_AND_CLOSE_DETAILS,
+    TERMINAL,
+    Runners,
+    is_save_and_close,
+    picked,
+    save_and_close_item,
+)
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import KeyHandler, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
@@ -224,8 +231,7 @@ def build_keys_menu(*, names: list[str], message: str = '') -> Menu:
     if not names:
         items.append(MenuItem('No saved API keys', disabled=True))
     items.append(MenuItem('Add API key...', value=KeyAction(action='add')))
-    if message:
-        items.append(MenuItem(message, disabled=True))
+    items.extend(MenuItem(line, disabled=True) for line in message.splitlines() if line)
     items.append(save_and_close_item())
 
     def action(kind: Literal['rename', 'delete'], item: MenuItem) -> MenuResult | None:
@@ -237,7 +243,9 @@ def build_keys_menu(*, names: list[str], message: str = '') -> Menu:
         MenuBuilder('API keys')
         .style(markdown_style())
         .items(items)
-        .preview(lambda item: f'{item.label}\n\n{_NOTE}\n\n{message}')
+        .preview(
+            lambda item: SAVE_AND_CLOSE_DETAILS if is_save_and_close(item) else f'{item.label}\n\n{_NOTE}\n\n{message}'
+        )
     )
     hotkeys: dict[str, KeyHandler] = {
         'a': lambda menu, item: MenuResult(item=MenuItem('Add', value=KeyAction(action='add'))),
@@ -275,7 +283,7 @@ async def run_keys_flow(*, runners: Runners = TERMINAL) -> None:
     with full_terminal():
         while True:
             names, status = await to_thread.run_sync(_listing, source)
-            menu = build_keys_menu(names=names, message=f'{message}\n{status}')
+            menu = build_keys_menu(names=names, message='\n'.join(filter(None, (message, status))))
             item = picked(await run_worker(lambda: runners.run_list(menu)))
             if item is None:
                 return
