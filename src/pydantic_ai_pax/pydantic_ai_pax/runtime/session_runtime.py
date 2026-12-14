@@ -397,6 +397,7 @@ def create_shell(
     transcript: TranscriptBuffer | None = None,
     headless: bool = False,
     load_plugins: bool = True,
+    kept_plugins: frozenset[str] = frozenset(),
     workspace: Path | None = None,
     process: ClaiProcess[DepsT] | None = None,
     signals: bool = True,
@@ -416,6 +417,7 @@ def create_shell(
     `settings_for` gives the settings Pax starts with beside a project file, which `/project` applies from.
     A `launch_plugins` name that no plugin has, or one only `project` declares, raises `ValueError`, as does
     `launch_plugins` with `load_plugins=False`.
+    `kept_plugins` stay listed with `load_plugins=False` and never come from an unapproved project declaration.
     `trust` is whether you trust the session's directory; by default, what you decided before, else untrusted.
     """
     settings = (
@@ -749,6 +751,7 @@ def create_shell(
         session_id=lambda: shell.session_id,
         status=status,
         enabled=load_plugins,
+        kept=kept_plugins,
         agent_includes=agent_included(agent_capabilities(agent) or ()),
         agent_yields=agent_yielded(agent_capabilities(agent) or ()),
         submit_prompt=lambda text: shell.submit_prompt(text),

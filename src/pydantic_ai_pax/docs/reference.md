@@ -3948,6 +3948,11 @@ erasure. Snapshot retention keeps eight recent checkpoints per run, plus the
 latest settled recovery point when needed. There is no whole-session TTL or media
 garbage collection.
 
+Deleting sessions frees space inside `sessions.db` but does not shrink the file. To return
+it to the disk, close every Pax, then run `sqlite3 sessions.db 'VACUUM'` in the folder
+that holds it. `VACUUM` locks the database until it finishes, minutes for a large file,
+and can need free disk of up to twice the file's size.
+
 ### Forking a conversation: `/fork`
 
 `/fork` with no arguments opens a searchable picker listing each turn in the current

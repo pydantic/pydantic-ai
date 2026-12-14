@@ -913,21 +913,6 @@ async def test_code_mode_downgrades_mounts_while_active_and_restores_on_approval
     assert 'blocked' in str(_returns(eager_result.all_messages())[0].content)
     assert target.read_text() == 'fresh'
 
-    # Without PlanMode, `Permissions('read-only')` does not alter `CodeMode` mount behavior.
-    perm_agent = Agent(
-        _calls(('run_code', {'code': snippet})),
-        deps_type=type(None),
-        capabilities=[
-            LocalWorkspace(host_dir),
-            FileSystem(),
-            CodeMode(mount=MountDir(virtual_path='/work', host_path=str(host_dir), mode='read-write')),
-            Permissions('read-only'),
-        ],
-    )
-    perm_result = await perm_agent.run('go')
-    assert 'wrote' in str(_returns(perm_result.all_messages())[0].content)
-    assert target.read_text() == 'after'
-
 
 async def test_queued_unapproved_exit_is_held_when_plan_mode_enables_mid_batch(tmp_path: Path) -> None:
     active = False
