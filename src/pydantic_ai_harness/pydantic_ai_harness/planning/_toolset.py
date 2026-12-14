@@ -463,10 +463,9 @@ class _RecordedPlanStore(Generic[AgentDepsT]):
 
 def run_durability(ctx: RunContext[AgentDepsT]) -> BaseDurabilityCapability[AgentDepsT] | None:
     """The durability capability of this run's agent, under which its tool calls may run in durable units."""
-    # A durable unit's context may hold no run tree, but its agent is the worker's, built with the same capabilities.
+    # A durable unit's context holds the run tree too: an in-process unit gets a copy of the run's context, and one in
+    # another process gets the worker agent's tree attached when its context is restored.
     root = ctx.root_capability
-    if root is None and ctx.agent is not None:
-        root = ctx.agent.root_capability
     if root is None:
         return None
     found: BaseDurabilityCapability[AgentDepsT] | None = None
