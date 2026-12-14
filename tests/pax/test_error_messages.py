@@ -13,7 +13,6 @@ import httpx
 import httpx2
 import pytest
 from anthropic import RateLimitError
-from botocore.exceptions import HTTPClientError
 from httpx2 import Request, Response
 from openai import APIConnectionError
 from rich.console import Console
@@ -312,7 +311,7 @@ def test_raw_transport_error_redacts_header_value() -> None:
 
 ECHO = "Illegal header value b'Bearer malformedVALUE9f3a2b'"
 REDACTED = "Illegal header value '[redacted]'"
-BEDROCK_ECHO = HTTPClientError(error=ValueError(ECHO.replace('Illegal', 'Invalid')))
+BEDROCK_MESSAGE = f'An HTTP Client raised an unhandled exception: {ECHO.replace("Illegal", "Invalid")}'
 
 
 @pytest.mark.parametrize(
@@ -331,8 +330,8 @@ BEDROCK_ECHO = HTTPClientError(error=ValueError(ECHO.replace('Illegal', 'Invalid
             id='redacted-message-raw-cause',
         ),
         pytest.param(
-            BEDROCK_ECHO,
-            str(BEDROCK_ECHO),
+            ValueError(BEDROCK_MESSAGE),
+            BEDROCK_MESSAGE,
             f'An HTTP Client raised an unhandled exception: {REDACTED.replace("Illegal", "Invalid")} (model gpt-x, connect)',
             id='third-party-raw-message-invalid-wording',
         ),
