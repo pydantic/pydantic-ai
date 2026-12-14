@@ -1441,7 +1441,7 @@ async def test_a_run_has_its_workspace_before_the_first_request() -> None:
         async for _ in agent_run:
             pass
 
-    assert observed == [workspace]
+    assert len(observed) == 1
     assert observed[0] is workspace
     assert agent_run.result is not None
     assert agent_run.result.workspace is workspace

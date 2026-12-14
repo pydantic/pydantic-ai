@@ -399,7 +399,7 @@ A run uses the first of these that applies:
 
 The run chooses its workspace before its first model request. Inside
 [`agent.iter()`][pydantic_ai.agent.Agent.iter], [`agent_run.workspace`][pydantic_ai.agent.AgentRun.workspace]
-is that workspace from the start, the same object tools get as `ctx.workspace`, so you can show it in a UI or
+is that workspace from the start, the one tools use through `ctx.workspace`, so you can show it in a UI or
 work in it while the run goes on. Choosing it creates nothing: the environment is created on its first use.
 
 To move to a new directory or provider without breaking old conversations, list both capabilities. They are

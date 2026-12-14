@@ -363,8 +363,8 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
     def workspace(self) -> Workspace:
         """The [`Workspace`][pydantic_ai.workspaces.Workspace] this run works in, chosen before its first request.
 
-        The same object tools see as `ctx.workspace`, and that [`result`][pydantic_ai.agent.AgentRun.result]
-        carries once the run ends. A run without a workspace has a placeholder.
+        It is the workspace tools use through `ctx.workspace`, and [`result`][pydantic_ai.agent.AgentRun.result]
+        carries the same object once the run ends. A run without a workspace has a placeholder.
         """
         return self._graph_run.deps.workspace
 
