@@ -7,7 +7,7 @@ import io
 import os
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -44,7 +44,7 @@ from pydantic_ai_harness.experimental.acp import (
     default_coding_presenter,
 )
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
-from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
+from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths, with_codex_override
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
@@ -53,14 +53,19 @@ from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.hooks import PROJECT_HOOKS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.accounts import account_settings
-from pydantic_ai_pax.models.chains import chain_name
+from pydantic_ai_pax.models.chains import chain_name, chains, settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
-from pydantic_ai_pax.models.model_settings import family_model_defaults, live_model_overrides
+from pydantic_ai_pax.models.model_settings import family_model_defaults, full_model_settings, live_model_overrides
 from pydantic_ai_pax.models.resolver import CodexProviderHold, ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins, handling
-from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked, without_interactive_handlers
+from pydantic_ai_pax.runtime.permissions import (
+    PROTECTED_COMMANDS,
+    KeepDelegatesChecked,
+    protected_paths,
+    without_interactive_handlers,
+)
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SavedContextWindows,
@@ -104,6 +109,13 @@ _ACP_PERMISSION_RULES: tuple[PermissionRule[None], ...] = (
     ),
 )
 """Extra `Permissions` rules for `pax acp`: hold unsandboxed `IPythonCodeMode` execution for client approval."""
+
+
+def _read_only_permissions(store: SettingsStore, *rules: PermissionRule[None]) -> Permissions[None]:
+    """`Permissions('read-only')` that asks every time before a change to Pax's or Git's settings, as in the shell."""
+    return Permissions[None](
+        'read-only', rules=rules, protected_paths=protected_paths(store), protected_commands=PROTECTED_COMMANDS
+    )
 
 
 class _SessionAgent(WrapperAgent[None, str]):
@@ -397,10 +409,8 @@ async def _open_session_agent(
         codex_providers=codex.providers,
         hold_codex_provider=codex.hold,
     )
+    accounts = partial(account_settings, effective.accounts)
     loader: SessionPlugins[None]
-    model_defaults = ModelDefaults[None](
-        family_model_defaults(store, model_name, account_settings=partial(account_settings, effective.accounts))
-    )
     loader = SessionPlugins[None](
         process=process,
         console=console,
@@ -411,11 +421,16 @@ async def _open_session_agent(
         ],
         workspace=lambda: folder,
         resolve_model=models.resolve,
-        model_settings=model_defaults.defaults,
+        model_settings=lambda name: full_model_settings(
+            store,
+            name,
+            account=accounts(name),
+            settings_as=loader.settings_model(settings_model(chains(store, effective), name)),
+        ),
         settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
     )
     models.plugins = loader.model_providers
-    permissions = Permissions[None]('read-only', rules=_ACP_PERMISSION_RULES)
+    permissions = _read_only_permissions(store, *_ACP_PERMISSION_RULES)
     resources = _SessionResources(loader, AsyncExitStack(), codex)
     try:
         await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
@@ -424,6 +439,12 @@ async def _open_session_agent(
         plugin_capabilities = without_interactive_handlers(loader.run_capabilities())
         expanded = await models.expand(model_name) if model_name is not None else []
         selected_model = expanded[0] if expanded else model_name
+        launched = {model_name, *expanded}
+        model_defaults = ModelDefaults[None](
+            lambda name: family_model_defaults(
+                store, model_name if name in launched else name, account_settings=accounts
+            )(name)
+        )
         bound: list[AgentCapability[None]] = [
             *plugin_capabilities,
             permissions,
@@ -502,7 +523,8 @@ def _saved_global_file_paths(store: SettingsStore) -> tuple[str, ...]:
     for plugin in store.plugins():
         if plugin.id == 'repo_context' and (not plugin.enabled or plugin.settings.get('global_files') is False):
             return ()
-    return tuple(store.load().repo_context_global_file_paths)
+    # With the Codex override beside its global file, as `repo_context` loads them, so the workspace authorizes both.
+    return with_codex_override(store.load().repo_context_global_file_paths)
 
 
 @asynccontextmanager
@@ -521,7 +543,7 @@ async def _open_stock_acp_agent(
     async with open_configured_stock_agent(
         workspace=workspace,
         model=model,
-        capabilities=[Permissions[None]('read-only')],
+        capabilities=[_read_only_permissions(store)],
         plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
         setting=acp_settings.__getitem__,
     ) as agent:
@@ -659,19 +681,18 @@ def _protocol_stdout() -> Generator[TextIO | None]:
         yield None
         return
     sys.stdout.flush()
-    protocol_out = os.fdopen(os.dup(stdout_fd), 'w', encoding='utf-8')
-    restore_fd = os.dup(stdout_fd)
-    saved_stdout = sys.stdout
-    os.dup2(stderr_fd, stdout_fd)
-    sys.stdout = sys.stderr
-    try:
+    with ExitStack() as stack:
+        protocol_fd = os.dup(stdout_fd)
+        stack.callback(os.close, protocol_fd)
+        protocol_out = stack.enter_context(os.fdopen(protocol_fd, 'w', encoding='utf-8', closefd=False))
+        restore_fd = os.dup(stdout_fd)
+        stack.callback(os.close, restore_fd)
+        os.dup2(stderr_fd, stdout_fd)
+        stack.callback(os.dup2, restore_fd, stdout_fd)
+        stack.callback(setattr, sys, 'stdout', sys.stdout)
+        sys.stdout = sys.stderr
+        stack.callback(lambda: sys.stdout.flush())
         yield protocol_out
-    finally:
-        sys.stdout.flush()
-        os.dup2(restore_fd, stdout_fd)
-        os.close(restore_fd)
-        sys.stdout = saved_stdout
-        protocol_out.close()
 
 
 async def serve_acp(
