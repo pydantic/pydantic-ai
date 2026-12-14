@@ -24,9 +24,9 @@ from pydantic_ai.providers.openai_codex import (
 from pydantic_ai_pax.config.credential_store import (
     credentials_path,
     has_credentials,
-    load_codex_credentials,
+    load_credentials,
     replace_credentials,
-    save_codex_credentials,
+    save_credentials,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import LOGIN_ALIASES, SignInCancelled, codex as codex_models, github_copilot, login_names
@@ -240,9 +240,7 @@ class CodexCredentials(OpenAICodexCredentialSource):
 
     async def load(self) -> OpenAICodexCredentials:
         """Load credentials without falling back to another application's tokens."""
-        value = await anyio.to_thread.run_sync(
-            partial(load_codex_credentials, account=self.account), abandon_on_cancel=True
-        )
+        value = await anyio.to_thread.run_sync(partial(load_credentials, account=self.account), abandon_on_cancel=True)
         if value is None:
             if self.account != CODEX:
                 raise UserError(f'Codex is not connected. Run /login {self.account}.')
@@ -270,7 +268,7 @@ class CodexCredentials(OpenAICodexCredentialSource):
         """Save a new sign-in, creating the login."""
         value = _CREDENTIALS.dump_json(credentials).decode()
         await anyio.to_thread.run_sync(
-            partial(save_codex_credentials, value=value, account=self.account), abandon_on_cancel=True
+            partial(save_credentials, value=value, account=self.account), abandon_on_cancel=True
         )
 
 

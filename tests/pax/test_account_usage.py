@@ -16,7 +16,7 @@ from termflow.tui.menu import MenuResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.providers.github_copilot import GitHubCopilotCredentials
 from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexProvider
-from pydantic_ai_pax.config.credential_store import has_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import has_credentials, save_credentials
 from pydantic_ai_pax.models import github_copilot
 from pydantic_ai_pax.models.accounts import Account, accounts, remember
 from pydantic_ai_pax.models.usage import (
@@ -90,7 +90,7 @@ async def test_codex_usage_reads_the_plan_windows_as_the_signed_in_account() -> 
 def save_copilot(account: str = 'github-copilot') -> None:
     credentials = GitHubCopilotCredentials(access_token='gho-token', token_type='bearer', scope='read:user')
     connection = github_copilot.Connection(credentials=credentials, issued_at=time.time())
-    save_codex_credentials(account=account, value=connection.model_dump_json())
+    save_credentials(account=account, value=connection.model_dump_json())
 
 
 async def test_copilot_usage_reports_metered_quotas_until_they_reset() -> None:
@@ -256,7 +256,7 @@ def test_arriving_usage_redraws_the_open_menu_from_its_own_thread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], searching: bool
 ) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
     board = UsageBoard(now=lambda: NOW)
     board._states['openai-codex'] = None  # pyright: ignore[reportPrivateUsage]
     menu = AccountsMenu(store, board)
@@ -293,7 +293,7 @@ def test_arriving_usage_redraws_the_open_menu_from_its_own_thread(
 
 async def test_open_accounts_menu_loads_usage_and_stops_when_it_closes(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
     remember(store, login='claude', profile='work', plugin=plugin_login())
     started: list[str] = []
 
@@ -375,7 +375,7 @@ async def test_a_fetch_stopped_before_it_starts_never_runs() -> None:
 
 async def test_signing_out_stops_that_accounts_fetch_before_deleting_its_login(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
     signed_in_when_stopped: list[bool] = []
 
     async def holds() -> AccountUsage:
@@ -407,7 +407,7 @@ async def test_signing_out_stops_that_accounts_fetch_before_deleting_its_login(t
 
 async def test_signing_in_again_stops_that_accounts_fetch_before_the_login(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
     events: list[str] = []
 
     async def stale() -> AccountUsage:

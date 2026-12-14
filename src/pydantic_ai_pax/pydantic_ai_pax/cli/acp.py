@@ -53,9 +53,9 @@ from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.hooks import PROJECT_HOOKS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.accounts import account_settings
-from pydantic_ai_pax.models.chains import chain_name
+from pydantic_ai_pax.models.chains import chain_name, chains, settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
-from pydantic_ai_pax.models.model_settings import family_model_defaults, live_model_overrides
+from pydantic_ai_pax.models.model_settings import family_model_defaults, full_model_settings, live_model_overrides
 from pydantic_ai_pax.models.resolver import CodexProviderHold, ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
@@ -410,10 +410,8 @@ async def _open_session_agent(
         hold_codex_provider=codex.hold,
         release_codex_provider=codex.release,
     )
+    accounts = partial(account_settings, effective.accounts)
     loader: SessionPlugins[None]
-    model_defaults = ModelDefaults[None](
-        family_model_defaults(store, model_name, account_settings=partial(account_settings, effective.accounts))
-    )
     loader = SessionPlugins[None](
         process=process,
         console=console,
@@ -424,7 +422,12 @@ async def _open_session_agent(
         ],
         workspace=lambda: folder,
         resolve_model=models.resolve,
-        model_settings=model_defaults.defaults,
+        model_settings=lambda name: full_model_settings(
+            store,
+            name,
+            account=accounts(name),
+            settings_as=loader.settings_model(settings_model(chains(store, effective), name)),
+        ),
         settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
     )
     models.plugins = loader.model_providers
@@ -437,6 +440,12 @@ async def _open_session_agent(
         plugin_capabilities = without_interactive_handlers(loader.run_capabilities())
         expanded = await models.expand(model_name) if model_name is not None else []
         selected_model = expanded[0] if expanded else model_name
+        launched = {model_name, *expanded}
+        model_defaults = ModelDefaults[None](
+            lambda name: family_model_defaults(
+                store, model_name if name in launched else name, account_settings=accounts
+            )(name)
+        )
         bound: list[AgentCapability[None]] = [
             *plugin_capabilities,
             permissions,

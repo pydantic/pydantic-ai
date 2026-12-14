@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(kw_only=True)
-class ClaiProcess(Generic[DepsT]):
+class PaxProcess(Generic[DepsT]):
     """The services a Pax process holds once for every session it runs.
 
     Each `SessionRuntime` is built over the process it belongs to and joins its `live` sessions. The
