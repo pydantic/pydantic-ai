@@ -1328,6 +1328,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
           call for a load by the model, and at the next model request for one from code;
         - again when a capability is loaded again after it stopped being active.
 
+        Capabilities that become active at the same point are activated first to last, in the order their other hooks
+        run, so an outer capability is set up before the ones it wraps.
+
         Run it for setup that must also happen for a capability loaded mid-run, which
         [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run] and
         [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] don't cover: they run once, when the run

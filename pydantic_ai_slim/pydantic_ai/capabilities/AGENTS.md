@@ -63,6 +63,8 @@ The public description is [Composition and middleware semantics](../../../docs/c
 | `compact_history`, `resolve_model_id`, `get_workspace` | first to last | the first result wins |
 | `get_model` | first to last | the last one set wins; a default such as `ModelFallback`'s counts only when nothing else is set |
 | `get_model_settings` | first to last | merged, the later value wins |
+| `on_activate` | first to last, among the capabilities that become active at the same point | a raised error deactivates again what that point had activated, then propagates |
+| `on_deactivate` | reverse order of activation | every one runs; their errors are raised once all ran, several as an `ExceptionGroup` |
 
 - Every `wrap_*` of a stage enters before any of its `before_*` and exits after every `after_*`. A wrapper that returns without calling its handler skips the rest of the stage, `before_*` and `after_*` included, so policy that must always run goes in an outer `wrap_*`. (#7053)
 - `process_history` is for lasting history changes. It runs inside the `before_model_request` chain, at its capability's position. (#15036)
@@ -94,6 +96,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 - A copy from `for_agent()` or `for_run()` keeps the authority of the capability it came from. (#11935)
 - A wrapper with no `id` of its own adopts the wrapped capability's `id` and `defer_loading`, and adopts it again after binding and resolving. (#16997)
 - A container is rebuilt with `_rebound()` or `replace_no_init()`, so a subclass's `__init__` and `__post_init__` don't run again. (#6677)
+- `on_activate` and `on_deactivate` come in pairs: a capability is activated once per activation and recorded in `RunContext._activated_capabilities`, and every capability activated and still active gets exactly one `on_deactivate`, shielded from cancellation, also when the run fails. One whose `on_activate` raised is never deactivated, and a failed load deactivates only what it activated. A capability inside a container or wrapper that's already active, such as a per-step `DynamicCapability`'s, is activated when it's loaded too. (#15802)
 
 ### Configuration has to reach what runs
 
@@ -139,6 +142,7 @@ Bugs cluster in these classes. The issues and PRs cited are examples. A PR in th
 
 - Every capability has a case and passes the contracts: `tests/test_capability_cases.py`, `tests/harness/test_capability_contracts.py`. See [Capability Conformance](../../../agent_docs/capability-conformance.md).
 - Hook order: `tests/test_capability_hooks.py::TestCompositionOrder`, `::TestRunHooksRunStream`.
+- Activation pairing: `tests/test_capability_activation.py`, including `::test_capabilities_deactivate_in_reverse_order_of_activation`, `::test_a_failed_load_does_not_deactivate_a_sibling_load_from_the_same_response` and `::test_a_capability_loaded_from_a_per_step_dynamic_capability_activates_at_the_load`.
 - What hooks may change: `tests/test_capability_process_history.py::test_each_capability_processes_history_right_before_its_before_model_request`, `tests/test_model_request_message_persistence.py::test_before_model_request_list_stops_persisting_after_the_before_chain`, `tests/test_model_request_attempts.py::test_history_changes_in_prepare_model_request_persist_across_attempts`, `tests/test_tool_availability.py::test_capability_prepare_tools_governs_a_tool_the_wire_window_admits`.
 - Ordering: the `test_ordering_*` tests and `test_innermost_binds_after_capability_toolsets` in `tests/test_capabilities.py`.
 - Merging and layers: `tests/test_capability_combine.py`, including `::test_a_run_level_capability_replaces_the_agent_level_one_whole`, `::test_two_capabilities_supplied_for_one_run_combine_before_for_run` and `::test_combining_keeps_the_lowest_authority_of_what_it_merged`. `tests/test_capabilities.py::test_override_capabilities_binds_only_the_capabilities_it_adds`.
