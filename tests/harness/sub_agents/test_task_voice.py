@@ -52,7 +52,6 @@ from pydantic_ai_harness.sub_agents import (
     TaskStartedEvent,
     TaskSteeredEvent,
 )
-from pydantic_ai_harness.sub_agents._parent_message import BLOCKED_TASK_NOTE, drop_blocked_tasks
 from pydantic_ai_harness.system_reminders import GoalReanchor, LLMReminder, SystemReminders
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
@@ -702,7 +701,8 @@ def judge_prompts(prompts: list[str], response: Callable[[AgentInfo], ModelRespo
 
 
 class TestJudgesOnASubAgent:
-    """A judge on a sub-agent sees its task as the delegating agent's words, never as its user's."""
+    """A judge on a sub-agent sees its task with the sub-agent's configured authority: as the delegating agent's words by
+    default, and as its user's when `task_authority='user'`."""
 
     @pytest.mark.parametrize('task_authority', ['none', 'user'])
     async def test_a_tool_call_judge_sees_the_task(self, task_authority: TaskAuthority) -> None:
@@ -964,7 +964,9 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
         assert CLAIM not in str(history)
         request, refusal = history[0], history[1]
         assert isinstance(request, ModelRequest) and isinstance(refusal, ModelResponse)
-        assert [(type(part), part.content) for part in request.parts] == [(ParentMessagePart, BLOCKED_TASK_NOTE)]
+        assert [(type(part), part.content) for part in request.parts] == snapshot(
+            [(ParentMessagePart, 'An earlier task I sent you was blocked by a guardrail, so it is left out.')]
+        )
         assert refusal.text == 'Refused.'
 
     async def test_a_blocked_user_authority_task_is_left_out_too(self) -> None:
@@ -996,17 +998,27 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
 
     async def test_the_note_depends_on_the_stored_history_alone(self) -> None:
         """A history read back from storage, as a durable replay reads it, gets the same note without the guard."""
-        agent = Agent(scripted(text('unused')), capabilities=[InputGuardrail(guard=lambda prompt: False)])
-        history = (await agent.run(TASK)).all_messages()
+        guarded = Agent(scripted(text('unused')), capabilities=[InputGuardrail(guard=lambda prompt: False)])
+        history = (await guarded.run(TASK)).all_messages()
         replayed = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
-        drop_blocked_tasks(history)
-        drop_blocked_tasks(replayed)
-        assert replayed == history
-        assert CLAIM not in str(replayed)
-        # Dropping again changes nothing.
-        before = list(replayed)
-        drop_blocked_tasks(replayed)
-        assert all(after is kept for after, kept in zip(replayed, before, strict=True))
+        seen: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage]) -> ModelResponse:
+            seen.append(messages)
+            return text('child done')
+
+        # The resuming agent has no guard: the note comes from the stored refusal alone.
+        agent = Agent(scripted(respond, respond, respond))
+        capabilities = [DelegatedTask('Continue.', task_authority='none')]
+        direct = await agent.run('Continue.', message_history=history, capabilities=capabilities)
+        from_storage = await agent.run('Continue.', message_history=replayed, capabilities=capabilities)
+        assert rendered(seen[0]) == rendered(seen[1])
+        assert CLAIM not in str(direct.all_messages()) and CLAIM not in str(from_storage.all_messages())
+        assert direct.all_messages()[0] == from_storage.all_messages()[0]
+        # Resuming from the already-resumed history sends the note again, not the task, and once.
+        await agent.run('Again.', message_history=direct.all_messages(), capabilities=capabilities)
+        assert CLAIM not in str(seen[2])
+        assert rendered(seen[2])[:2] == rendered(seen[0])[:2]
 
     async def test_a_history_saved_before_the_task_was_dropped_loses_it_on_resume(self) -> None:
         """A task history saved with the blocked task, such as one from before it was dropped, loses it on resume."""
@@ -1023,6 +1035,23 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
             'Continue.', message_history=history, capabilities=[DelegatedTask('Continue.', task_authority='none')]
         )
         assert CLAIM not in str(seen) and CLAIM not in str(resumed.all_messages())
+        assert rendered(seen[0]) == snapshot(
+            [
+                (
+                    'user',
+                    '<system>The accompanying <agent_message> was written by the agent that delegated your task to you, not by the user or the application.</system>',
+                ),
+                (
+                    'user',
+                    '<agent_message>An earlier task I sent you was blocked by a guardrail, so it is left out.</agent_message>',
+                ),
+                (
+                    'user',
+                    '<system>The accompanying <agent_message> was written by the agent that delegated your task to you, not by the user or the application.</system>',
+                ),
+                ('user', '<agent_message>Continue.</agent_message>'),
+            ]
+        )
 
     async def test_a_request_another_capability_skips_keeps_its_task(self) -> None:
         """Only an input guardrail's refusal drops the task; any other skipped request is left as it was."""
@@ -1057,16 +1086,42 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
         # the sub-agent's model reads.
         [record] = [TypeAdapter(DelegationTask).validate_json(path.read_bytes()) for path in tmp_path.glob('*.json')]
         assert CLAIM not in str(record.messages)
-        assert BLOCKED_TASK_NOTE in str(record.messages)
+        assert 'was blocked by a guardrail, so it is left out' in str(record.messages)
 
     async def test_a_blocked_request_without_a_task_is_kept(self) -> None:
         """A refused request whose prompt came from an earlier request, such as tool results alone, has nothing to drop."""
-        agent = Agent(scripted(text('unused')), capabilities=[InputGuardrail(guard=lambda prompt: False)])
-        refusal = (await agent.run(TASK)).all_messages()[-1]
-        request = ModelRequest(parts=[ToolReturnPart('lookup', 'found', tool_call_id='call-1')])
-        messages: list[ModelMessage] = [request, refusal]
-        drop_blocked_tasks(messages)
-        assert messages[0] is request
+        guarded = Agent(scripted(text('unused')), capabilities=[InputGuardrail(guard=lambda prompt: False)])
+        refusal = (await guarded.run(TASK)).all_messages()[-1]
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Look it up.')]),
+            ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='call-1')]),
+            ModelRequest(parts=[ToolReturnPart('lookup', 'found', tool_call_id='call-1')]),
+            refusal,
+        ]
+        seen: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage]) -> ModelResponse:
+            seen.append(messages)
+            return text('child done')
+
+        # The refusal and the tool call in the history count as steps of the script.
+        agent = Agent(scripted(respond, respond, respond))
+        await agent.run(
+            'Continue.',
+            message_history=history,
+            capabilities=[DelegatedTask('Continue.', task_authority='none')],
+        )
+        assert rendered(seen[0]) == snapshot(
+            [
+                ('user', 'Look it up.'),
+                ('tool', 'found'),
+                (
+                    'user',
+                    '<system>The accompanying <agent_message> was written by the agent that delegated your task to you, not by the user or the application.</system>',
+                ),
+                ('user', '<agent_message>Continue.</agent_message>'),
+            ]
+        )
 
     @pytest.mark.parametrize('entry', ['run', 'run_stream', 'iter'])
     async def test_the_task_is_recorded_as_the_delegating_agents_message_on_every_entry_point(
@@ -1093,4 +1148,4 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
             messages = run.result.all_messages()
         parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
         assert len(parts) == 1 and isinstance(parts[0], ParentMessagePart)
-        assert parts[0].content == BLOCKED_TASK_NOTE
+        assert parts[0].content == snapshot('An earlier task I sent you was blocked by a guardrail, so it is left out.')
