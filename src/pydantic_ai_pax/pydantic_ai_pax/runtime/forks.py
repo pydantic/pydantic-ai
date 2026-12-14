@@ -17,9 +17,8 @@ import asyncio
 import copy
 import logging
 import time
-import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
@@ -104,18 +103,11 @@ def _activity_style(activity: str) -> str:
     return theme.sgr(theme.MUTED)
 
 
-def _clear_frames(task: 'asyncio.Task[None]') -> None:
-    """Clear the frames an ended fork's exception keeps, which would hold its session as long as its record."""
-    try:
-        error = task.exception()
-    except asyncio.CancelledError as cancelled:
-        error = cancelled
-    else:
-        if error is not None:
-            logging.getLogger(__name__).error('A fork failed reporting its end', exc_info=error)
-    while error is not None:
-        traceback.clear_frames(error.__traceback__)
-        error = error.__context__
+def _forget_cancellation(task: 'asyncio.Task[None]') -> None:
+    """Let a cancelled fork's task drop the `CancelledError` it keeps, whose traceback holds the fork's session."""
+    if task.cancelled():
+        with suppress(asyncio.CancelledError):
+            task.exception()
 
 
 def failure_line(error: BaseException) -> str:
@@ -281,7 +273,7 @@ class Forks(Generic[DepsT, OutputT]):
             task=asyncio.create_task(self._run(fork_id, session, prompt), name=f'fork-{fork_id}'),
             progress=progress,
         )
-        record.task.add_done_callback(_clear_frames)
+        record.task.add_done_callback(_forget_cancellation)
         self._records[fork_id] = record
         return (
             f'fork #{fork_id} ({record.model}) started in the background. '
@@ -309,6 +301,13 @@ class Forks(Generic[DepsT, OutputT]):
             return []
 
     async def _run(self, fork_id: int, session: Session[DepsT, OutputT], prompt: str) -> None:
+        # Nothing awaits a fork, and its task would keep a failure's traceback, and so its session, alive.
+        try:
+            await self._run_and_report(fork_id, session, prompt)
+        except Exception:
+            logging.getLogger(__name__).exception('fork #%d failed reporting its end', fork_id)
+
+    async def _run_and_report(self, fork_id: int, session: Session[DepsT, OutputT], prompt: str) -> None:
         with session_context(session.summary.id):
             try:
                 try:

@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import io
+import logging
 import signal
 import sqlite3
 import weakref
@@ -34,6 +35,7 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, HostEvent, TurnEnd, TurnStart
+from pydantic_ai_pax.runtime import forks as forks_module
 from pydantic_ai_pax.runtime.forks import USAGE, Forks, parse_fork_args
 from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
@@ -782,9 +784,15 @@ async def test_slash_fork_command_end_to_end_and_without_terminal(
         await shell.close('exit')
 
 
-@pytest.mark.parametrize('ending', ['cancelled', 'hook failed'])
+@pytest.mark.parametrize(
+    ('prompt', 'failing_hook'),
+    [('block', None), ('draft', ForkEnd), ('explode', TurnEnd)],
+    ids=['cancelled', 'fork-end-hook-failed', 'turn-end-hook-failed-after-a-failed-prompt'],
+)
 async def test_an_ended_fork_closes_its_models_and_keeps_no_session_alive(
-    ending: str, monkeypatch: pytest.MonkeyPatch
+    prompt: str,
+    failing_hook: type[HostEvent] | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     model = Model()
     sessions: list[weakref.ref[Session[None, str]]] = []
@@ -796,24 +804,32 @@ async def test_an_ended_fork_closes_its_models_and_keeps_no_session_alive(
         close = session.close_models
 
         async def close_models() -> None:
-            closed.append(ending)
+            closed.append(prompt)
             await close()
 
         monkeypatch.setattr(session, 'close_models', close_models)
         return session
 
     async def fire(event: HostEvent) -> None:
-        if isinstance(event, ForkEnd) and ending == 'hook failed':
+        if failing_hook is not None and isinstance(event, failing_hook):
             raise RuntimeError('hook broke')
 
     forks = Forks(console=Console(file=io.StringIO()), history=lambda: [], spawn=spawn, fire=fire)
-    await forks.fork_command(['block' if ending == 'cancelled' else 'draft'])
+    await forks.fork_command([prompt])
     (record,) = forks.records
-    if ending == 'cancelled':
+    if prompt == 'block':
         await model.started.wait()
         forks.cancel('1')
+    # Recorded without the exception: a captured log record would keep its traceback, and so the session.
+    logged: list[str] = []
+
+    def log(message: str, *args: object) -> None:
+        logged.append(message % args)
+
+    monkeypatch.setattr(logging.getLogger(forks_module.__name__), 'exception', log)
     await asyncio.gather(record.task, return_exceptions=True)
+    assert logged == ([] if failing_hook is None else ['fork #1 failed reporting its end'])
     monkeypatch.undo()
     gc.collect()
     assert sessions[0]() is None
-    assert closed == [ending]
+    assert closed == [prompt]

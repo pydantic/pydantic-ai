@@ -885,6 +885,8 @@ async def test_leaving_ipython_code_mode_shuts_its_kernel_down_by_the_next_turn(
 
         monkeypatch.setattr(kernel, 'close', close)
         shell.context.set_setting(list(setting))
+        assert closed == []
+        assert shell.speculation._ipython_kernel is kernel  # pyright: ignore[reportPrivateUsage]
         await shell.run_turn(TurnStart(text='hello'), headless=True)
         assert closed == [True]
     finally:
