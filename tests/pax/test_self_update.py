@@ -1391,7 +1391,6 @@ def _args(**options: object) -> argparse.Namespace:
         model=None,
         request_limit=None,
         database=None,
-        database_as_typed=None,
         web=False,
         port=None,
         token_file=None,
@@ -1440,12 +1439,12 @@ def test_relaunch_argv(tmp_path: Path) -> None:
         '--resume',
         'abc',
     ]
-    # The database folder as typed, not as resolved, so the restarted Pax still protects the spelling a command names.
+    # `--database` stays the resolved path: the as-typed one travels in the environment and only keeps it protected.
     linked = _args(database=tmp_path / 'real' / 'c.db', database_as_typed=tmp_path / 'link' / 'c.db')
     assert relaunch_argv(linked, executable='/b/pax', session_id=None) == [
         '/b/pax',
         '--database',
-        str(tmp_path / 'link' / 'c.db'),
+        str(tmp_path / 'real' / 'c.db'),
     ]
     # A `--minimal` launch keeps its plugin restriction, in the terminal and with `--web`.
     assert relaunch_argv(_args(minimal=True), executable='/b/pax', session_id='s') == [

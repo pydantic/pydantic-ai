@@ -528,3 +528,34 @@ def test_an_update_restart_keeps_the_launch_folder(
     ending_in(monkeypatch, moved)
     cli.run()
     assert capsys.readouterr().out.endswith(f'Resume this session from {moved} with:\npax --resume abc\n')
+
+
+def test_an_update_restart_keeps_the_database_folder_as_typed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--database` stays the resolved path across `/update`; the as-typed one travels beside it, to stay protected."""
+    (tmp_path / 'real').mkdir()
+    (tmp_path / 'link').symlink_to(tmp_path / 'real', target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', 'link/config.db'])
+    monkeypatch.delenv('PAX_RELAUNCH_DATABASE_AS_TYPED', raising=False)
+    monkeypatch.setenv('PAX_RELAUNCH_DATABASE_AS_TYPED', '')
+    monkeypatch.delenv('PAX_RELAUNCH_DATABASE_AS_TYPED')
+    stores: list[SettingsStore] = []
+    restarts: list[list[str]] = []
+
+    async def restart(*args: object, store: SettingsStore, **kwargs: object) -> None:
+        stores.append(store)
+        if not restarts:
+            raise Relaunch(executable='/b/pax', session_id='abc')
+
+    def execv(path: str, argv: list[str]) -> None:
+        restarts.append(argv)
+
+    monkeypatch.setattr(app, 'chat', restart)
+    monkeypatch.setattr(os, 'execv', execv)
+    cli.run()
+    assert restarts[0][restarts[0].index('--database') + 1] == str(tmp_path / 'real' / 'config.db')
+    monkeypatch.setattr('sys.argv', ['pax', *restarts[0][1:]])
+    cli.run()
+    assert [(store.path, store.typed_path) for store in stores] == [
+        (tmp_path / 'real' / 'config.db', tmp_path / 'link' / 'config.db')
+    ] * 2
