@@ -28,6 +28,8 @@ EditorApp = Application[str | None]
 """The built-in editor: its result is the edited text, or `None` when cancelled."""
 TextAreaRunner = Callable[[EditorApp], str | None]
 BUILT_IN_KEYS = 'Ctrl+S save - Esc cancel'
+TERMINATE_GRACE_SECONDS = 1.0
+"""How long a stopping editor has to exit after it is terminated, before it is killed."""
 
 
 _KEEP = re.compile(r""""(?:[^"\\]|\\.)*"|'[^']*'|\\[ \t\r\n"'\\]|\\(?=.)""", re.S)
@@ -57,7 +59,7 @@ def editor_command(*, default: str = '', windows: bool = os.name == 'nt') -> lis
 def launch_editor(command: Sequence[str]) -> int:
     """Clear the screen and run `command` in the terminal, returning its exit code; `OSError` when it cannot start.
 
-    When the menu worker is stopping, the editor is terminated, then killed if it is still running a second later.
+    When the menu worker is stopping, the editor is terminated, then killed after `TERMINATE_GRACE_SECONDS`.
     """
     print('\x1b[2J\x1b[H', end='', flush=True, file=sys.__stdout__)
     with subprocess.Popen(list(command)) as process:
@@ -66,7 +68,7 @@ def launch_editor(command: Sequence[str]) -> int:
                 return process.wait(timeout=0.05)
         process.terminate()
         try:
-            return process.wait(timeout=1)
+            return process.wait(timeout=TERMINATE_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             process.kill()
             return process.wait()
