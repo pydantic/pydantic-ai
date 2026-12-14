@@ -5,6 +5,7 @@ import textwrap
 import threading
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
+from itertools import pairwise
 
 from anyio import to_thread
 from termflow.ansi import make_link
@@ -220,8 +221,8 @@ def _linked(text: str, *, width: int) -> str:
             if (url := trim_url(match[0])).isprintable() and len(url) <= MAX_LINK
         ]
         if urls:
-            starts = [0, *cell_breaks(line, width)]
-            lines += [_linked_row(line, start, end, urls) for start, end in zip(starts, [*starts[1:], len(line)])]
+            bounds = pairwise([0, *cell_breaks(line, width), len(line)])
+            lines += [_linked_row(line, start, end, urls) for start, end in bounds]
         else:
             lines.append(line)
     return '\n'.join(lines)
