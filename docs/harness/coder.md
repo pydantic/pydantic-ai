@@ -181,7 +181,8 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    bundled one. For a separate ID, pass `skills=False` to avoid overlapping discovery. Each skill's authority comes from
    its `SKILL.md` in the workspace, so a skill below `'operator'` is offered as data through `list_skills` and
    `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it
-   in this one's place, such as to add personal folders, or `skills=False` to leave it out.
+   in this one's place, such as to add personal folders by absolute path (`~` is not expanded; for a local workspace,
+   `str(Path.home() / '.agents/skills')`), or `skills=False` to leave it out.
 6. [`SubAgents`](subagents.md)`(include_self=True)`, so the agent can hand a self-contained
    sub-task to a fresh run of itself (see below). Pass your own `SubAgents` as `sub_agents=` to use it in this
    one's place while keeping `Coder`'s delegation guidance and tool settings, or `sub_agents=False` to leave it out.

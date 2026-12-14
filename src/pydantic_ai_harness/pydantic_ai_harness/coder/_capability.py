@@ -298,7 +298,8 @@ class Coder(CombinedCapability[AgentDepsT]):
             Each skill's authority comes from its `SKILL.md` in the workspace: a skill below `'operator'`
             is offered as data through `list_skills` and `load_skill`, not in the catalog the model reads
             as the operator's instructions. Personal folders such as `~/.agents/skills` are not read; pass
-            a `Skills` naming them to use it in place of the bundled one, or `False` to leave skills out.
+            a `Skills` naming them by absolute path (`~` is not expanded), e.g. `str(Path.home() / '.agents/skills')`
+            for a local workspace, to use it in place of the bundled one, or `False` to leave skills out.
             An explicit `Skills` with the same capability ID, on the agent or the run, takes precedence over
             automatic discovery.
         sub_agents: Add `delegate_task`, which hands a self-contained sub-task to a
