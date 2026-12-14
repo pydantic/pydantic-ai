@@ -68,11 +68,11 @@ target, to load it.
 
 `walk_up` adds the working directory's ancestors:
 
-- `None` (the default) scans only the working directory.
-- `'repo_root'` walks up to the nearest directory, starting at the working directory, that contains one of `root_markers` (`('.git',)` by default), as Codex does. A `.git` file, as in a linked worktree, counts like a `.git` directory. When no such directory exists, only the working directory is scanned.
+- `None` scans only the working directory.
+- `'repo_root'` (the default) walks up to the nearest directory, starting at the working directory, that contains one of `root_markers` (`('.git',)` by default), as Codex does. A `.git` file, as in a linked worktree, counts like a `.git` directory. When no such directory exists, only the working directory is scanned.
 - `'all'` walks every ancestor up to the filesystem root, as Claude Code does.
 
-`home_dir` also walks up, to that workspace directory inclusive, and with `walk_up='all'` it stops the walk there. It cannot be combined with `walk_up='repo_root'`. For a remote sandbox, use its home (for example `home_dir='/home/user'` on E2B), not the agent host's `Path.home()`. If `home_dir`, with its symlinks followed, is not an ancestor of the working directory, only the working directory is scanned.
+`home_dir` also walks up, to that workspace directory inclusive, in place of the stopping point `walk_up` names. For a remote sandbox, use its home (for example `home_dir='/home/user'` on E2B), not the agent host's `Path.home()`. If `home_dir`, with its symlinks followed, is not an ancestor of the working directory, only the working directory is scanned.
 
 Precedence is ancestor-first, workspace-last: broadest context first, most specific last. Files are deduped by content hash, so two ancestors with identical content load once. A file in an ancestor is labeled relative to the working directory, such as `../AGENTS.md`, not by its absolute path.
 
@@ -280,7 +280,7 @@ Injecting file contents into the system prompt costs prompt-cache stability: a c
 
 ```python {test="skip - signature listing with defaults, not a complete call"}
 RepoContext(
-    walk_up=None,                   # None | 'repo_root' | 'all': how far above the working directory to look
+    walk_up='repo_root',            # None | 'repo_root' | 'all': how far above the working directory to look
     root_markers=('.git',),         # what marks the repository root for walk_up='repo_root'
     home_dir=None,                  # str | Path | None: walk up to this workspace dir, inclusive
     filenames=('AGENTS.md', 'CLAUDE.md'),  # one per directory: the first that exists
@@ -306,6 +306,8 @@ RepoContext(
 `RepoContext` loads instruction files and locates assistant assets; it does not parse skill or sub-agent frontmatter or hook bodies, and it does not modify assets. Strategy 1 reads its files once per run, so mid-run edits to those files are not reloaded.
 
 ## Upgrading
+
+`RepoContext()` now also loads instruction files from the working directory up to the repository root, so a working directory below the root picks up its ancestors' `AGENTS.md`/`CLAUDE.md`. Pass `RepoContext(walk_up=None)` to scan only the working directory, as before. A bare `RepoContext()` now also checks each ancestor for the root markers and reads their instruction files, so a durable run started before the upgrade records fewer workspace calls than its replay makes: let such runs finish or version the deployment first.
 
 `RepoContext()` now loads one instruction file per directory, `AGENTS.md` first and `CLAUDE.md` as the fallback, and surfaces nested instruction files by default, inlining up to 32,000 characters of their contents per conversation before surfacing the rest as pointers (`nested_max_chars=None` removes the cap). To get close to the old behavior, pass `RepoContext(filenames=('CLAUDE.md', 'AGENTS.md'), nested_traversal=False)`. It only approximates it: no setting loads both files from one directory any more, so a directory holding both loads only `CLAUDE.md`. Durable runs started before the upgrade record fewer workspace calls than a new run makes, so let them finish or version the deployment first.
 

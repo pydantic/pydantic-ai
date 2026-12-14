@@ -291,7 +291,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         repo_context: Include `RepoContext`. Pass `False` when the agent binds its
             own, so the instruction files are not loaded twice. Pass a
             `RepoContext` to use it in place of the bundled
-            `RepoContext(walk_up='repo_root')`; e.g. `RepoContext()` loads only the working directory's instruction files.
+            `RepoContext(walk_up='repo_root')`; e.g. `RepoContext(walk_up=None)` loads only the working directory's instruction files.
         skills: Include `Skills` over the workspace's project folders, `.agents/skills` then `.claude/skills`
             in its working directory, so the agent offers the Agent Skills the project ships. A missing
             folder is skipped, and when two folders define the same skill name the earlier one wins.

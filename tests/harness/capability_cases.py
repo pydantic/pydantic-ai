@@ -798,7 +798,8 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['BackgroundTools'],
         durable_steps=ECHO_STEPS,
         # The engines whose support table runs `BackgroundTools.runs_in_background` in the foreground (`limited`)
-        # and run the suite. Not read from the tables, as importing one imports its engine's SDK.
+        # and run the suite. Not read from the tables, as importing one imports its engine's SDK;
+        # `test_foreground_under_agrees_with_the_tables` checks it against them.
         foreground_under=('dbos',),
     ),
     'BenchmarkInstructions': CapabilityCase(
@@ -1061,9 +1062,9 @@ CASES: dict[str, CapabilityCase] = {
         # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files.
         durable_steps=DurableSteps(
             streams=True,
-            dbos=_workspace_steps(21),
+            dbos=_workspace_steps(27),
             temporal=(
-                *('capability__workspace__call',) * 10,
+                *('capability__workspace__call',) * 16,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 7,
             ),
@@ -1072,6 +1073,9 @@ CASES: dict[str, CapabilityCase] = {
     'ReportContextUsage': CapabilityCase(Anonymous('a passive observer; several callbacks compose')),
     'ReportRemainingBudget': CapabilityCase(
         Anonymous('only a hook; each reports the run limits and its own `SpendLimits`')
+    ),
+    'RestateChangedInstructions': CapabilityCase(
+        Anonymous('only a request hook; two would each enqueue the same restatement')
     ),
     'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
     'ResetCompaction': CapabilityCase(
