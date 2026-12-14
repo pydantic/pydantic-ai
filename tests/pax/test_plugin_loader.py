@@ -497,6 +497,7 @@ async def test_enable_disable_reload_persist_and_refresh_module(tmp_path: Path) 
 
 
 async def test_session_start_says_why_the_plugin_loaded(tmp_path: Path) -> None:
+    """Not a VCR test: loading plugins and dispatching `SessionStart` make no model request."""
     harness = Harness(tmp_path)
     (harness.store.plugins_dir / 'why.py').write_text(
         'from pydantic_ai_pax.plugins import Plugin, SessionStart\n'
@@ -529,7 +530,10 @@ async def test_session_start_says_why_the_plugin_loaded(tmp_path: Path) -> None:
 async def test_session_start_reason_after_settings_remove_add_and_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`reloaded` only when it was loaded here just before, else `enabled`."""
+    """`reloaded` only when it was loaded here just before, else `enabled`.
+
+    Not a VCR test: loading plugins and dispatching `SessionStart` make no model request.
+    """
     (tmp_path / 'why_plugin.py').write_text(
         'from pydantic import BaseModel\n'
         'from pydantic_ai_pax.plugins import Plugin, SessionStart\n'
