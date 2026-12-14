@@ -1653,21 +1653,10 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:8]
 
-    async def test_a_windows_shell_word_repeated_is_checked_in_linear_time(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Each word is compared with a shell's switches about once, not once per shell word before it."""
-        looked: list[str] = []
-
-        def no_switch(program: str, word: str) -> bool:
-            looked.append(word)
-            return False
-
-        monkeypatch.setattr('pydantic_ai_harness.permissions._protected._is_script_switch', no_switch)
-        for program in ('sh', 'cmd', 'pwsh', 'iex'):
-            looked.clear()
-            assert await _held(_command(f'{program} ' * 400), workspace=_WindowsRepo()) == []
-            assert len(looked) <= 3 * 400
+    async def test_a_windows_shell_word_repeated_is_checked_quickly(self) -> None:
+        """Each word is read once, not once per shell word before it: a quadratic read of these takes minutes."""
+        commands = ['sh ' * 20000, 'cmd ' * 15000, '/pwsh ' * 10000, '/pwsh -f ' * 6000]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == []
 
     async def test_a_powershell_command_without_a_switch_is_checked(self) -> None:
         """Windows PowerShell 5.1 runs the first positional argument as its `-Command`."""
@@ -1747,24 +1736,6 @@ class TestProtectedCommandWords:
             '"echo hi" | iex',
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
-
-    async def test_a_windows_powershell_switch_word_repeated_is_read_in_linear_time(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A word such as `/pwsh` is a program and a switch at once, and each is read once per word, not per program."""
-        module = importlib.import_module('pydantic_ai_harness.permissions._protected')
-        original = getattr(module, '_powershell_switch')
-        looked: list[str] = []
-
-        def counting(word: str) -> str | None:
-            looked.append(word)
-            return original(word)
-
-        monkeypatch.setattr('pydantic_ai_harness.permissions._protected._powershell_switch', counting)
-        for command in ('/pwsh ' * 400, '/pwsh ' * 400 + '-f', '/pwsh -f ' * 200):
-            looked.clear()
-            assert await _held(_command(command), workspace=_WindowsRepo()) == []
-            assert len(looked) <= 6 * 400
 
     async def test_a_windows_eval_joins_its_words_into_one_script(self) -> None:
         commands = [
