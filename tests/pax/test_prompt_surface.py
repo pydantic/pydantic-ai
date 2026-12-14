@@ -1513,11 +1513,21 @@ def _never_rendered(*, source: str, width: int) -> str:
         MarkdownBlock.clear,
     ],
 )
-def test_markdown_changes_hold_the_lock_that_paints_take(change: Callable[[MarkdownBlock], object]) -> None:
-    """Line input and menus paint from a worker thread while a turn changes its parts on the event loop."""
+@pytest.mark.parametrize('reloaded', [False, True])
+def test_markdown_changes_hold_the_lock_that_paints_take(
+    change: Callable[[MarkdownBlock], object], reloaded: bool
+) -> None:
+    """Line input and menus paint from a worker thread while a turn changes its parts on the event loop.
+
+    Not a VCR test: this is an in-process lock invariant, with no provider request to record.
+    """
     surface = PromptSurface(output=io.StringIO(), size=lambda: (80, 24))
     block = surface.markdown(render=_never_rendered, width=80, streaming=True)
     block.write('streamed\n')
+    if reloaded:
+        # A block retained from before the reload has no lock of its own.
+        del block.lock
+        TranscriptBuffer.rebind(surface.transcript)
     lock = surface._lock  # pyright: ignore[reportPrivateUsage]
     free: list[bool] = []
 
