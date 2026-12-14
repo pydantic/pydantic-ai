@@ -530,6 +530,12 @@ def legacy_http_probe(build: Callable[[httpx.AsyncClient], Model]) -> Probe:
     return probe
 
 
+@pytest.fixture(autouse=True)
+def no_bedrock_bearer_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`BedrockProvider` prefers this token to the probe's dummy access keys, so a real one would be signed into the probe."""
+    monkeypatch.delenv('AWS_BEARER_TOKEN_BEDROCK', raising=False)
+
+
 def botocore_probe(build: Callable[[], BedrockConverseModel]) -> Probe:
     """Probe Bedrock through botocore's `before-send` event — there is no httpx client to inject."""
 

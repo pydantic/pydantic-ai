@@ -245,7 +245,7 @@ CACHE_POINT_FILTERED = frozenset(
         'XaiModel',
     }
 )
-"""The classes that filter out a `CachePoint` instead of sending it."""
+"""The cases whose probed model filters out a `CachePoint` instead of sending it."""
 
 DROPPED_BECAUSE: dict[tuple[str, str], str] = {
     **{(case_id, 'cache_point'): CACHE_POINT_HINT for case_id in CACHE_POINT_FILTERED},
