@@ -36,11 +36,14 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, Transcrip
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.terminal_osc import (
+    RESTORE_TITLE,
+    SAVE_TITLE,
     ProgressState,
     osc_notification,
     osc_progress,
     osc_title,
     scan_terminal_controls,
+    tmux_passthrough,
 )
 from tests._regex_steps import GROWTH_LIMIT
 from tests.pax.surface_terminal import SurfaceTerminal
@@ -1581,6 +1584,10 @@ def test_markdown_changes_hold_the_lock_that_paints_take(
     'control',
     [
         osc_title('Auth refactor'),
+        '\x1b]1;icon\x07',
+        '\x1b]2;window\x07',
+        SAVE_TITLE,
+        RESTORE_TITLE,
         osc_progress(ProgressState.INDETERMINATE, env={}),
         osc_progress(ProgressState.INDETERMINATE, env={'TMUX': '1'}),
         osc_notification('Task finished.', env={'TMUX': '1'}),
@@ -1592,4 +1599,11 @@ def test_title_and_progress_controls_do_not_force_a_full_repaint(control: str) -
     screen.write(control)
     assert screen.surface._previous is not None  # pyright: ignore[reportPrivateUsage]
     screen.write('\x1b]11;#000000\x07')
+    assert screen.surface._previous is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_tmux_wrapped_palette_change_forces_a_full_repaint() -> None:
+    screen = Screen()
+    screen.surface.paint(ROWS)
+    screen.write(tmux_passthrough('\x1b]11;#000000\x07'))
     assert screen.surface._previous is None  # pyright: ignore[reportPrivateUsage]
