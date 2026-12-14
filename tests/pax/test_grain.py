@@ -37,7 +37,7 @@ from pydantic_ai_pax.builtin_plugins.grain import (
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore, http_client
@@ -425,7 +425,7 @@ async def test_grain_key_types_a_token_into_keys_and_only_its_name_is_saved(
     assert script.opened == ['choice', 'text'], 'with /keys empty, the token is typed straight away'
     assert callable((await grain(plugin)).auth), 'the running session switches without a reload'
     assert api_keys.load_keys()[KEY_NAME].get_secret_value() == 'typed-secret'
-    saved = load_codex_credentials(account=KEY_ACCOUNT)
+    saved = load_credentials(account=KEY_ACCOUNT)
     assert saved is not None and 'typed-secret' not in saved
     assert api_keys.key_users(name=KEY_NAME, store=store) == ['grain'], 'renaming a key Grain uses is refused'
 
@@ -523,7 +523,7 @@ async def test_the_web_ui_runs_the_token_action_and_the_plugin_loads_again(tmp_p
 
 
 def test_an_invalid_saved_choice_fails_closed() -> None:
-    save_codex_credentials(account=KEY_ACCOUNT, value='not json')
+    save_credentials(account=KEY_ACCOUNT, value='not json')
     with pytest.raises(UserError, match='/grain key'):
         load_grain(host())
 

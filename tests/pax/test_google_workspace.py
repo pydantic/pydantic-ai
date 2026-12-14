@@ -25,7 +25,7 @@ from pydantic_ai_pax.builtin_plugins.google_workspace import GoogleWorkspaceSett
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
@@ -178,7 +178,7 @@ async def test_menu_saves_an_entered_token_under_the_conventional_label(monkeypa
     result = await configure(monkeypatch, plugin, pick('token'), texts=[typed('entered-token')])
     assert result == 'Google Workspace uses the saved key GOOGLE_ACCESS_TOKEN from the next turn.'
     assert api_keys.load_keys()['GOOGLE_ACCESS_TOKEN'].get_secret_value() == 'entered-token'
-    stored = load_codex_credentials(account='google-workspace')
+    stored = load_credentials(account='google-workspace')
     assert stored is not None and 'entered-token' not in stored
     assert plugin.settings(GoogleWorkspaceSettings) == GoogleWorkspaceSettings()
     assert run_token(loaded(plugin)) == 'entered-token'
@@ -214,7 +214,7 @@ async def test_menu_repicks_a_shared_saved_key_and_resets_to_the_label(store: Se
     with pytest.raises(ValueError, match='used by google-workspace'):
         api_keys.rename_key(name='WORK_GOOGLE', new_name='OTHER', store=store)
     assert settings.reset(token_row) == 'Google Workspace uses the saved key GOOGLE_ACCESS_TOKEN again.'
-    assert load_codex_credentials(account='google-workspace') is None
+    assert load_credentials(account='google-workspace') is None
 
 
 async def test_replacing_the_saved_token_asks_first() -> None:
@@ -224,7 +224,7 @@ async def test_replacing_the_saved_token_asks_first() -> None:
     assert [asked.kind for asked in script.asked] == ['choose', 'text', 'confirm']
     assert script.asked[2].title == 'GOOGLE_ACCESS_TOKEN is already in /keys'
     assert api_keys.load_keys()['GOOGLE_ACCESS_TOKEN'].get_secret_value() == 'old-token'
-    assert load_codex_credentials(account='google-workspace') is None
+    assert load_credentials(account='google-workspace') is None
 
 
 @pytest.mark.parametrize('answer', [Back(), Type(text=' ')])
@@ -235,7 +235,7 @@ async def test_key_cancel_and_empty_entry_leave_no_key(answer: Back | Type) -> N
     assert await google_workspace.pick_key(script) == ['Google Workspace key unchanged.']
     assert script.asked == [TOKEN_DIALOG]
     assert api_keys.load_keys() == {}
-    assert load_codex_credentials(account='google-workspace') is None
+    assert load_credentials(account='google-workspace') is None
     with pytest.raises(ValueError, match='Usage'):
         await load_plugin(google_workspace.GoogleWorkspacePlugin, plugin).commands.execute_async(
             '/google_workspace secret'
@@ -258,7 +258,7 @@ async def test_a_key_deleted_while_picking_is_reported() -> None:
     api_keys.save_key(name='WORK_GOOGLE', value='shared-token')
     [message] = await google_workspace.pick_key(DeletingDialogs([Pick(value='WORK_GOOGLE')]))
     assert 'through /google_workspace' in message
-    assert load_codex_credentials(account='google-workspace') is None
+    assert load_credentials(account='google-workspace') is None
 
 
 async def test_menu_edits_options_and_saves_each_one_immediately(
@@ -345,11 +345,11 @@ async def test_the_last_product_cannot_be_removed(monkeypatch: pytest.MonkeyPatc
 def test_a_key_deleted_before_saving_the_choice_points_to_google_workspace() -> None:
     with pytest.raises(UserError, match='through /google_workspace'):
         api_keys.save_key_connection(account='google-workspace', token=KeyReference(name='GONE'), value='{}')
-    assert load_codex_credentials(account='google-workspace') is None
+    assert load_credentials(account='google-workspace') is None
 
 
 async def test_an_invalid_saved_choice_fails_closed(store: SettingsStore) -> None:
-    save_codex_credentials(account='google-workspace', value='{"token": ["inline-secret"]}')
+    save_credentials(account='google-workspace', value='{"token": ["inline-secret"]}')
     plugin = host()
     assert 'Run /google_workspace again' in await activate_quietly(plugin)
     with pytest.raises(UserError) as error:

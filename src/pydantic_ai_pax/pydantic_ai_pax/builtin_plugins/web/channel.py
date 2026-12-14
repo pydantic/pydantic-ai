@@ -47,6 +47,7 @@ from pydantic_ai_pax.commands import expand_bare_command, is_command_input
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as PERMISSIONS, PermissionMode
 from pydantic_ai_pax.plugins import CommandEnd, ForkEnd, LiveSession, TurnOutcome
 from pydantic_ai_pax.runtime.rewind import rewind_points
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 
@@ -121,7 +122,8 @@ class SessionChannel:
 
     def snapshot(self) -> Snapshot:
         conversation = self.session.conversation
-        items = history_entries(conversation.messages, image_ids=self._image_ids)
+        write_diffs = conversation.write_diff_entries() if isinstance(conversation, Session) else None
+        items = history_entries(conversation.messages, image_ids=self._image_ids, write_diffs=write_diffs)
         if self.running:
             items += self._turn.items.values()
         service = self.service
@@ -256,6 +258,7 @@ class SessionChannel:
         self._run_messages = None
         self._prompt_images = []
         self._turn.clear()
+        self._translator.reset()
         self.publish(
             TurnEnded(
                 outcome=outcome,
@@ -276,6 +279,7 @@ class SessionChannel:
         hub.rename(replaced, self.id)
         self.shown = self.id
         self.workers.reset()
+        self._translator.reset()
         self._prompt_images = []
         # To the browsers following it; one that watched the new conversation before gets it from `follow`.
         snapshot = replace(self.snapshot(), replaces=replaced)
