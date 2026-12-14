@@ -333,9 +333,13 @@ async def test_queued_input_that_leaves_the_queue_without_a_turn(
             view.apply(PluginsChanged())
             assert await view.wait(timeout=0) == 'idle'
 
-        view.apply(replace(snapshot, queue=[queued]))
-        view.apply(QueueChanged(queue=[queued, replace(queued, id='other')]))
+        view.apply(replace(snapshot, queue=[]))
+        other = replace(queued, id='other')
+        view.apply(QueueChanged(queue=[other]))
         assert await view.wait(timeout=0) == 'timeout', 'queued by another page'
+        view.apply(QueueChanged(queue=[other, queued]))
+        view.apply(QueueChanged(queue=[queued]))
+        assert await view.wait(timeout=0) == 'timeout', 'still one queued'
         view.apply(QueueChanged(queue=[]))
         assert await view.wait(timeout=0) == 'idle'
 
