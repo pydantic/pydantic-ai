@@ -365,7 +365,8 @@ Parameters: the judge `model` is positional; `question` is required; `tools='all
 standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
 `on_uncertain='block' | 'allow' | 'ask'`; `denial_message`; `timeout=None` (seconds for the whole
 judgement, retries included; a passed timeout follows `on_uncertain`, and a model-settings request
-timeout bounds each request instead); `on_verdict` receives a `ToolCallVerdict`. The verdict type is in `pydantic_ai_harness.tool_call_judge`.
+timeout bounds each request instead); `on_verdict` receives a `ToolCallVerdict`. The verdict type is in
+`pydantic_ai_harness.tool_call_judge`.
 
 Gotchas:
 
