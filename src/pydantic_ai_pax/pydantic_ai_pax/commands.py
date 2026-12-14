@@ -434,16 +434,19 @@ def setting_choices(key: str, *, models: Iterable[str] = ()) -> tuple[str, ...]:
     return get_args(annotation) if get_origin(annotation) is Literal else ()
 
 
-def set_completions(args: list[str], *, models: Iterable[str] = ()) -> Iterable[str]:
+def set_completions(
+    args: list[str], *, plugin_models: Iterable[str] = (), saved_models: Iterable[str] = ()
+) -> Iterable[str]:
     """Complete setting names and values without network calls or credentials.
 
-    `models` are `PREFIX:NAME` models offered beside the built-in ones, such as plugin, saved, and chain models.
+    `plugin_models` are `PREFIX:NAME` models that loaded plugins offer, and `saved_models` the saved and chain ones,
+    completed beside the built-in ones.
     """
     if len(args) <= 1:
         return (*SETTING_FIELDS, 'api_key')
     if len(args) != 2:
         return ()
-    choices = setting_choices(args[0], models=models)
+    choices = setting_choices(args[0], models=(*plugin_models, *saved_models))
     if args[0] != 'model':
         return choices
     providers = sorted({name.partition(':')[0] + ':' for name in choices if ':' in name})

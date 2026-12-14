@@ -83,6 +83,8 @@ def test_every_flag_and_enum_offers_its_choices(tmp_path: Path) -> None:
     assert models[0] == CODEX_MODELS[0]
     assert {*CODEX_MODELS, 'anthropic:saved-model', 'acme:plugin-model', 'chain:fast'} <= set(models)
     assert not any(model.endswith(':') for model in models), 'a bare provider prefix is not a model'
+    completions = tuple(set_completions(['model', ''], saved_models=context.models()))
+    assert {'chain:', 'chain:fast', 'anthropic:saved-model'} <= set(completions)
 
 
 def test_input_rows_show_binding_defaults_and_take_typed_keys(tmp_path: Path) -> None:

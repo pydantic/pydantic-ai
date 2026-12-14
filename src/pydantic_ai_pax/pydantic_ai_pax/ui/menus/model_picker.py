@@ -69,7 +69,7 @@ def model_completions(context: CommandContext, args: list[str]) -> list[str]:
     if len(args) <= 1:
         return [*MODEL_SUBCOMMANDS, *context.models()]
     if len(args) == 2 and args[0] == 'add':
-        return list(set_completions(['model', args[1]], models=context.plugin_models()))
+        return list(set_completions(['model', args[1]], plugin_models=context.plugin_models()))
     if len(args) == 2 and args[0] == 'settings':
         return context.models()
     return []
