@@ -1,4 +1,4 @@
-"""The orchestrator's tools: make a workspace, start a session in it with a prompt, watch it, steer it, and report back.
+"""The orchestrator's tools: make a workspace, start a session in it with a prompt, watch it, follow up, and report back.
 
 They work over the `workspaces` plugin's registry, whose settings are the kinds of workspace the model may
 make. Each workspace's session is a live session of this Pax in its checkout, followed through

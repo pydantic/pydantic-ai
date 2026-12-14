@@ -2267,9 +2267,8 @@ It works over the `workspaces` plugin's registry and kinds, so it needs that plu
 off, the chat says so and **Enable workspaces** turns it on. It works for the whole Pax, not one
 session, so it runs on the model a new session starts with (`host.default_model()`: the saved
 default, which `/set model NAME` changes, else the agent's own). One turn runs at a time, with a small
-dot on the sidebar entry meanwhile, when the chat takes no message; the stop button or Esc stops it,
-keeping what ran so far. **New
-chat** starts over; the workspaces stay.
+dot on the sidebar entry meanwhile. The chat takes no message until it ends; the stop button or Esc
+stops it, keeping what ran so far. **New chat** starts over; the workspaces stay.
 
 Each workspace gets one session, a live session of this Pax started in its checkout, which the
 sidebar lists under its repository with the others; you can open it and type there too. The
@@ -2304,9 +2303,9 @@ session, and archiving removes no folder or worktree; only `workspace_destroy` r
 that of a workspace the orchestrator made. Each change refreshes the sidebar.
 
 **Destroying asks you.** `workspace_destroy` refuses until an `ask_user_question` answer in the
-orchestrator's current turn picked the option `Destroy ID`, without `Keep ID`, for that workspace; the model is told to
-ask that way. Its questions show only in the orchestrator chat and only you answer them there,
-never the terminal, so the model cannot give the answer itself.
+orchestrator's current turn picked the option `Destroy ID`, without `Keep ID`, for that workspace;
+the model is told to ask that way. Its questions show only in the orchestrator chat and only you
+answer them there, never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
 session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
 it and the model asks you to type it yourself. A settings dialog you open in the page never
@@ -2315,8 +2314,9 @@ shows to the orchestrator.
 **Approving is yours.** An approval a workspace's session asks for waits for you in that
 session's page or the terminal: a tool call `/permissions` holds, a `requires_approval=True` tool's
 call, or a plan to leave plan mode with. `session_read` and `session_wait` report it as waiting for
-your approval, not as a question, with the tool, action, and command or plan it would allow; `session_wait` returns for it once, then keeps waiting until you
-have answered and the session moves on. `session_answer` checks whether a request is such an approval
+your approval, not as a question, with the tool, action, and command or plan it would allow;
+`session_wait` returns for it once, then keeps waiting until you have answered and the session
+moves on. `session_answer` checks whether a request is such an approval
 and, when it is, returns a message saying only you can give it. The model is told to pass that on to
 you. It still sends the session prompts and reads its output, which can steer that session's model.
 
