@@ -9,7 +9,7 @@ from typing import Protocol
 
 from anyio import to_thread
 from prompt_toolkit import PromptSession
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, TypeAdapter, ValidationError
 from termflow.tui import MenuBuilder, MenuItem
 from termflow.tui.menu import Menu
 
@@ -24,6 +24,8 @@ from pydantic_ai_pax.config.credential_store import (
     profile_accounts,
     save_codex_credentials,
 )
+from pydantic_ai_pax.config.settings_store import existing_store
+from pydantic_ai_pax.models import hosted
 from pydantic_ai_pax.models.profiles import KEY_NAME
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, require_terminal, run_worker
@@ -255,14 +257,38 @@ def _key_user_entry(*, account: str, is_plugin_slot: bool, name: str) -> _KeyUse
 def _key_users_with_setup(*, name: str) -> list[_KeyUser]:
     """Find saved provider and plugin references without exposing inline credentials, with any stored setup hint."""
     candidates = [
-        *((account, False) for account in (*_KEY_CONSUMERS, *profile_accounts())),
+        *((account, False) for account in (*_KEY_CONSUMERS, *hosted.ENDPOINTS, *profile_accounts())),
         *((account, True) for account in plugin_key_accounts()),
     ]
     users: list[_KeyUser] = []
     for account, is_plugin_slot in candidates:
         if (entry := _key_user_entry(account=account, is_plugin_slot=is_plugin_slot, name=name)) is not None:
             users.append(entry)
-    return users
+    return [*users, *_settings_key_users(name)]
+
+
+def _settings_key_users(name: str) -> list[_KeyUser]:
+    """Models and plugins whose settings in the user's settings database name the key."""
+    if (store := existing_store()) is None:
+        return []
+    models = [
+        _KeyUser(label=f'model {model}', setup='/model settings')
+        for model, settings in store.all_model_settings().items()
+        if settings.get('api_key') == name
+    ]
+    plugins = [
+        _KeyUser(label=f'plugin {plugin.id}', setup=f'/plugins configure {plugin.id}')
+        for plugin in store.plugins()
+        if _names_key(plugin.settings, name)
+    ]
+    return [*models, *plugins]
+
+
+def _names_key(value: JsonValue, name: str) -> bool:
+    """Whether `value` holds a `KeyReference` to `name` at any depth."""
+    if not isinstance(value, dict):
+        return False
+    return value == {'name': name} or any(_names_key(item, name) for item in value.values())
 
 
 def key_users(*, name: str) -> list[str]:

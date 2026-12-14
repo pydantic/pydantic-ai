@@ -1,14 +1,19 @@
 """Drive credential management without a terminal or real secrets."""
 
+from collections.abc import Callable
+
 import keyring
 import pytest
 from keyring.errors import KeyringError, NoKeyringError
+from pydantic import JsonValue
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.config import api_keys
+from pydantic_ai_pax.config import PluginSettings, api_keys
 from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.paths import config_dir
 from pydantic_ai_pax.ui.menus import key_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, is_save_and_close, save_and_close_item
 from pydantic_ai_pax.ui.menus.key_menu import KeyAction, KeysSource, build_keys_menu, keys_command, run_keys_flow
@@ -165,6 +170,33 @@ def test_storage_rename_and_delete() -> None:
         api_keys.key_users(name='KEY')
     api_keys.delete_key(name='MISSING')
     assert set(api_keys.load_keys()) == {'KEY', 'OTHER'}
+
+
+def _hosted_login(store: SettingsStore) -> None:
+    save_codex_credentials(account='deepinfra', value='{"token":{"name":"KEY"}}')
+
+
+def _model_setting(store: SettingsStore) -> None:
+    store.save_model_settings('openai:gpt-6', {'api_key': 'KEY'})
+
+
+def _plugin_setting(store: SettingsStore) -> None:
+    settings: dict[str, JsonValue] = {'service_name': 'pax', 'account': {'token': {'name': 'KEY'}}}
+    store.save_plugin(
+        PluginSettings(id='observability', factory='pydantic_ai_pax.builtin_plugins.logfire', settings=settings)
+    )
+
+
+@pytest.mark.parametrize(
+    ('setup', 'user'),
+    [(_hosted_login, 'deepinfra'), (_model_setting, 'model openai:gpt-6'), (_plugin_setting, 'plugin observability')],
+)
+def test_rename_refuses_other_key_users(setup: Callable[[SettingsStore], None], user: str) -> None:
+    api_keys.save_key(name='KEY', value='secret')
+    setup(SettingsStore(config_dir() / 'config.db'))
+    assert api_keys.key_users(name='KEY') == [user]
+    with pytest.raises(ValueError, match=f'used by {user}'):
+        api_keys.rename_key(name='KEY', new_name='NEW')
 
 
 def test_rename_preserves_other_keys() -> None:
