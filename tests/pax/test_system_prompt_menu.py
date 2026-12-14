@@ -228,7 +228,9 @@ def test_the_full_prompt_keeps_only_the_system_prompts_the_latest_request_receiv
     context, _ = make_context(tmp_path)
     done = ModelResponse(parts=[TextPart('done')])
     history: list[ModelMessage] = [
-        ModelRequest(parts=[SystemPromptPart('Standing.'), UserPromptPart('first'), SystemPromptPart('Earlier.')]),
+        # Opening requests are sent as one, so their leading system prompt parts are one standing prompt.
+        ModelRequest(parts=[SystemPromptPart('Standing.')]),
+        ModelRequest(parts=[SystemPromptPart('Standing too.'), UserPromptPart('first'), SystemPromptPart('Earlier.')]),
         done,
         ModelRequest(parts=[UserPromptPart('second'), SystemPromptPart('Budget 2.', scope='request')]),
         ModelResponse(parts=[CompactionPart(content='Summary.'), TextPart('done')]),
@@ -245,12 +247,12 @@ def test_the_full_prompt_keeps_only_the_system_prompts_the_latest_request_receiv
         ModelRequest(parts=[SystemPromptPart('Unsent.')]),
     ]
     full = SystemPromptSource(context, history=lambda: history).full_prompt
-    assert full() == 'Standing.\n\nKept.\n\nLater.\n\nBudget 1.'
+    assert full() == 'Standing.\n\nStanding too.\n\nKept.\n\nLater.\n\nBudget 1.'
     # An encrypted-only compaction took effect.
-    history[5] = ModelResponse(
+    history[6] = ModelResponse(
         parts=[CompactionPart(encrypted_content='opaque', provider_name='openai'), TextPart('done')]
     )
-    assert full() == 'Standing.\n\nLater.\n\nBudget 1.'
+    assert full() == 'Standing.\n\nStanding too.\n\nLater.\n\nBudget 1.'
 
 
 def test_the_full_prompt_adds_the_instruction_changes_sent_since(tmp_path: Path) -> None:

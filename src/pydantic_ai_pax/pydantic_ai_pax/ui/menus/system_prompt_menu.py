@@ -7,6 +7,7 @@ terminal and the web UI show the same rows, each asking through its own `Dialogs
 """
 
 from collections.abc import Callable, Sequence
+from itertools import takewhile
 
 from anyio import to_thread
 
@@ -68,7 +69,7 @@ def _system_prompts(messages: Sequence[ModelMessage]) -> list[str]:
     The first request's leading parts are the standing prompt, which a compaction keeps; another part counts from
     the latest compaction on, and a `'request'`-scoped one only in its own request.
     """
-    standing = _standing_prompt(next(message for message in messages if isinstance(message, ModelRequest)))
+    standing = _standing_prompt(messages)
     parts = [(part, message) for message in messages for part in message.parts]
     compacted = max((i for i, (part, _) in enumerate(parts) if _compacts(part)), default=-1)
     later = [
@@ -86,9 +87,9 @@ def _compacts(part: object) -> bool:
     return isinstance(part, CompactionPart) and (bool(part.encrypted_content) or part.has_content())
 
 
-def _standing_prompt(request: ModelRequest) -> list[SystemPromptPart]:
-    """The conversation-scoped system prompt parts `request` opens with."""
-    parts = request.parts
+def _standing_prompt(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
+    """The conversation-scoped system prompt parts the history opens with, its opening requests counted as one."""
+    parts = [part for message in takewhile(lambda m: isinstance(m, ModelRequest), messages) for part in message.parts]
     end = next(
         (i for i, part in enumerate(parts) if not isinstance(part, SystemPromptPart) or part.scope == 'request'),
         len(parts),
