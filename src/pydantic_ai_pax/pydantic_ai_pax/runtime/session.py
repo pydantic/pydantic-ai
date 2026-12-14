@@ -1901,10 +1901,11 @@ class Session(Generic[DepsT, OutputT]):
         fork: bool = False,
     ) -> tuple[list[ModelMessage], str, PendingDeferred | None]:
         """Resolve restored messages, notice suffix, and matching pending deferred state for `summary`."""
-        # A restore about to be forked (busy-fork or startup `--fork-session`) drops the pause as
-        # interrupted history, so don't restore it: the notice must carry the interrupted wording,
-        # not a re-ask/denied promise.
-        pending = await self._load_pending_deferred(summary, forking=forking) if forking is None and not fork else None
+        # A restore about to be forked (busy-fork or startup `--fork-session`), or continued in another folder than
+        # the paused model saw, drops the pause as interrupted history: its calls must not run where their paths
+        # and permission rules differ, and the notice carries the interrupted wording.
+        restorable = forking is None and not fork and summary.workspace == self.workspace
+        pending = await self._load_pending_deferred(summary, forking=forking) if restorable else None
         if pending is not None:
             return pending.messages, pending_notice(pending.requests, unattended=unattended), pending
         messages = saved_messages

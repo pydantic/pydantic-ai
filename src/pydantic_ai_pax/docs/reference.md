@@ -3940,8 +3940,9 @@ if it is still locked out.
 An interrupted session is marked `!`. If Pax exited, closed the session, or
 crashed while waiting on a permission approval or `ask_user_question` prompt and every call in the paused
 batch was still pending, resuming it (`/resume`, `--resume`, `--continue`, or
-reopening in the web UI) re-asks the pending call through the session's normal
-approval or question handler; unattended resumes with a new prompt (such as
+reopening in the web UI) in the folder it paused in re-asks the pending call
+through the session's normal approval or question handler; continuing it in
+another folder loads it as an interrupted turn instead. Unattended resumes with a new prompt (such as
 headless `--resume`) fail unanswered calls closed. Interrupting the wait (Esc,
 Ctrl+C) declines it, so it is not re-asked. In a mixed batch where a
 sibling tool already ran, no checkpoint is saved and resume instead loads the

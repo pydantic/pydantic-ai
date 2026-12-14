@@ -300,6 +300,32 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
         assert await store.get(conversation_id) is None
 
 
+async def test_resume_in_another_folder_falls_back_without_reasking(tmp_path: Path) -> None:
+    """A pause continued in another folder (the `/resume` browser's confirm) is interrupted history, never re-asked."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'before', tmp_path / 'after', _removing_agent(ran)
+    )
+    asked: list[PermissionRequest] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        asked.append(held)
+        return PermissionDecision(approved=True)
+
+    resumed, _ = _shell(elsewhere, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(approve),))
+    notice = await resumed.sessions.resume(conversation_id, allow_other_workspace=True)
+    assert 'Interrupted session' in notice and 'No tools were replayed.' in notice
+    assert resumed.session.pending_deferred is None
+    resumed.send_input('/exit')
+    assert await resumed.run() == 'exit'
+    await resumed.close('exit')
+    assert asked == [] and ran == []
+
+
 async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path: Path) -> None:
     """Mixed batch: no checkpoint is saved, so resume loads the interrupted turn without re-executing the sibling."""
     workspace = tmp_path / 'work'
