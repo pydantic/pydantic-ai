@@ -1408,3 +1408,22 @@ async def test_sessions_fork_copies_the_write_diffs_it_keeps(tmp_path: Path) -> 
         sessions.close()
     copied = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=copy.id)
     assert await anyio.to_thread.run_sync(copied.load) == {'w1': ('a.py', '-a', False)}
+
+
+async def test_committing_a_shorter_history_drops_its_write_diffs_from_the_store(tmp_path: Path) -> None:
+    """`commit_messages`, as compaction persists through it, keeps the diffs whose call survives and drops the rest.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
+    write = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
+    summary = ModelRequest(parts=[UserPromptPart('summary')])
+    session = saved_session(tmp_path)
+    await session.commit_messages([write])
+    session.track_write_diffs({'w1': ('a.py', '-a', False)})
+    rows = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=session.summary.id)
+    await session.commit_messages([summary, write])
+    assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
+    assert await anyio.to_thread.run_sync(rows.load) == {'w1': ('a.py', '-a', False)}
+    await session.commit_messages([summary])
+    assert session.write_diff_entries() == {}
+    assert await anyio.to_thread.run_sync(rows.load) == {}
