@@ -274,7 +274,7 @@ agent = Agent(
     capabilities=[
         PromptInjectionDefender(
             block_high_risk=True,
-            tool_filter=['read_email', 'fetch_page'],
+            tools=['read_email', 'fetch_page'],
             on_detection=log_detection,
         )
     ],
@@ -283,7 +283,7 @@ agent = Agent(
 
 Parameters: `defense` (positional; a configured `stackone_defender.PromptDefense`), then keyword-only
 `block_high_risk=None` (library default: report only), `semantic_detection=False` (needs the `-ml`
-extra; catches text under unrecognised fields), `tool_filter='all'` (names, `'all'`, or a
+extra; catches text under unrecognised fields), `tools='all'` (names, `'all'`, or a
 `ToolSelector`), `on_detection` (sync/async; raising fails the run), `blocked_message` (supports
 `{tool_name}` and `{risk_level}` only), `id` (none by default; required on durable agents).
 
@@ -362,8 +362,10 @@ agent = Agent(
 
 Parameters: the judge `model` is positional; `question` is required; `tools='all'` accepts the
 standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
-`on_uncertain='block' | 'allow' | 'ask'`; `denial_message`; `on_verdict` receives a
-`ToolCallVerdict`. The verdict type is in `pydantic_ai_harness.tool_call_judge`.
+`on_uncertain='block' | 'allow' | 'ask'`; `denial_message`; `timeout=None` (seconds for the whole
+judgement, retries included; a passed timeout follows `on_uncertain`, and a model-settings request
+timeout bounds each request instead); `on_verdict` receives a `ToolCallVerdict`. The verdict type is in
+`pydantic_ai_harness.tool_call_judge`.
 
 Gotchas:
 
@@ -409,8 +411,10 @@ agent = Agent(
 ```
 
 Parameters: the reviewer `model` is positional; `question` is required; `tools='all'` accepts the
-standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`; `on_review`
-receives an `ApprovalReview`. The review type is in `pydantic_ai_harness.approval_reviewer`.
+standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
+`timeout=None` (seconds for the whole review, retries included; a passed timeout leaves the call for the
+person, and a model-settings request timeout bounds each request instead); `on_review` receives an
+`ApprovalReview`. The review type is in `pydantic_ai_harness.approval_reviewer`.
 
 Gotchas:
 
@@ -566,7 +570,7 @@ with no ceiling is a counter only. `scope` returns a partition key string (tenan
 `tokens` also take a callable of the run context, so each partition gets its own ceiling
 (`usd=lambda ctx: ctx.deps.allowance_usd`; `None` means no ceiling); `status()` without `ctx` omits such a
 budget, and a spec cannot express one. `SpendLimits(budgets=(),
-store=InMemorySpendStore(), price=None, on_unpriced='zero', expose_tools=False, ...)`.
+store=InMemorySpendStore(), price=None, on_unpriced='zero', tools=(), ...)`.
 
 - Readings: `await limits.status(ctx_or_none, scope='acme')` returns `BudgetStatus` list (`spent`,
   `usd_limit`/`token_limit` holding the resolved ceilings, `remaining_usd`, `warning`, `exhausted`;
@@ -575,7 +579,7 @@ store=InMemorySpendStore(), price=None, on_unpriced='zero', expose_tools=False, 
   scoped, run-windowed, or callable-ceiling budget cannot be resolved; `status` leaves them out of
   its list).
 - Per-response events: subscribe to `SpendRecordedEvent` with `@agent.on_event(...)` (`on_spend` is deprecated).
-- `expose_tools=True` adds a `get_spend` tool for the model.
+- `tools=['get_spend']` adds a `get_spend` tool for the model.
 - `price=lambda response: Decimal(...) | None` prices models genai-prices does not know.
 
 Gotchas:
@@ -795,9 +799,10 @@ agent = Agent(
 ## RestateChangedInstructions
 
 `RestateChangedInstructions(names=None)` (a separate opt-in capability, from `pydantic_ai_harness.system_reminders`)
-repeats the current text of changed `on_change='append'` agent/run instructions at the tail of each request, as
-one request-scoped part, for smaller models that keep following an instruction's first value; frontier models
-don't need it, and it can't override static instructions that contradict the change.
+repeats the current text of changed `on_change='append'` agent/run instructions (or a note that a withdrawn one no
+longer applies) at the tail of each request, as one request-scoped part, for smaller models that keep following an
+instruction's first value; frontier models don't need it, and it can't override static instructions that contradict
+the change.
 
 ## TrajectoryJudge
 

@@ -227,6 +227,7 @@ async def chat(
     ):
         await _decide_trust(shell, console=console)
     fresh = False
+    before: frozenset[str] | None = None
     warming: warm_imports.Warming | None = None
     served: WebHandoff | None = None
     with (
@@ -281,6 +282,7 @@ async def chat(
                                         session_id=session_id,
                                         fork=fork_session,
                                         fresh=fresh,
+                                        before=before,
                                         web=web,
                                         console=console,
                                     )
@@ -298,6 +300,7 @@ async def chat(
                         raise
                     finally:
                         served = terminal.served
+                        before = _loaded_names(shell, terminal)
                         last = await _close_home_shell(
                             shell,
                             terminal,
@@ -453,6 +456,12 @@ async def _decide_trust(
         console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
 
 
+def _loaded_names(shell: SessionRuntime[DepsT, OutputT], terminal: Terminal[DepsT, OutputT]) -> frozenset[str]:
+    """The plugins loaded in the session `/reload` rebuilds, the one the terminal ended in, to tell a load again."""
+    last = terminal.ended_in or shell
+    return frozenset(entry.name for entry in last.loader.entries() if entry.loaded is not None)
+
+
 async def _start_session(
     shell: SessionRuntime[DepsT, OutputT],
     *,
@@ -461,10 +470,14 @@ async def _start_session(
     session_id: str | None,
     fork: bool,
     fresh: bool,
+    before: Collection[str] | None,
     web: WebHandoff | None,
     console: Console,
 ) -> None:
-    """Apply the launch options to `shell`, then load its plugins and serve `web` again."""
+    """Apply the launch options to `shell`, then load its plugins and serve `web` again.
+
+    `before` names the plugins the previous shell had loaded, after `/reload`; `None` at launch.
+    """
     # Apply launch options first, so plugins start with the conversation they name. The browser waits for
     # plugins, whose models may name its sessions, and until it picks one, telemetry has no session to assign.
     browse = resume == ''
@@ -475,7 +488,7 @@ async def _start_session(
             resume=resume, resume_from=resume_from, session_id=session_id, fork=fork, defer_notify=True
         )
     with shell.defer_identity() if browse else nullcontext():
-        await shell.loader.load_all(fresh=fresh)
+        await shell.loader.load_all(fresh=fresh, before=before)
         _report_project_plugins(shell.loader, console)
         _report_own_plugins(shell.loader, console)
         await _serve_again(shell.loader, web, console=console)
