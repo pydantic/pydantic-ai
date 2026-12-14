@@ -733,6 +733,25 @@ class TestStreaming:
         [update] = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
         assert update.used == 120
 
+    async def test_usage_update_reads_the_context_size_not_a_summed_usage(self) -> None:
+        # A response whose usage sums several requests (a long decode, a server-side tool loop)
+        # carries the input tokens that measure its context; `used` is those plus its output.
+        model = _CompletedFunctionModel(
+            lambda _messages, _info: ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=RequestUsage(input_tokens=300, output_tokens=20),
+                metadata={'__pydantic_ai__': {'context_input_tokens': 100}},
+            )
+        )
+        client = FakeClient()
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(model))
+        session_id = await _start(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+
+        [update] = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
+        assert update.used == 120
+
     @pytest.mark.parametrize('output_tokens_limit', [None, 15], ids=['completed', 'interrupted'])
     async def test_usage_update_after_approval_uses_last_request_not_turn_total(
         self, output_tokens_limit: int | None

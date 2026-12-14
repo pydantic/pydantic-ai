@@ -52,8 +52,8 @@ from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, FunctionToolset
-from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness.compaction import DEFAULT_CONTEXT_WINDOW, resolve_context_window
+from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness.compaction import DEFAULT_CONTEXT_WINDOW, estimate_context_tokens, resolve_context_window
 from pydantic_ai_harness.experimental.acp._content import PromptContentBlock, prompt_blocks_to_user_content
 from pydantic_ai_harness.experimental.acp._permission import (
     PermissionPolicy,
@@ -248,18 +248,13 @@ def _committable_history(messages: list[ModelMessage], ran_calls: set[str]) -> l
 
 
 def _add_interrupted_pass_usage(
-    usage: RunUsage,
-    captured: Sequence[ModelMessage],
-    history: Sequence[ModelMessage],
-    current_usage: RequestUsage | None,
-) -> RequestUsage | None:
-    """Add an interrupted pass's new responses to `usage` and return the latest usage seen."""
+    usage: RunUsage, captured: Sequence[ModelMessage], history: Sequence[ModelMessage]
+) -> None:
+    """Add to `usage` the responses an interrupted pass received: those of a run `history` does not yet hold."""
     earlier_runs = {message.run_id for message in history}
     for message in captured:
         if isinstance(message, ModelResponse) and message.run_id not in earlier_runs:
             usage.incr(message.usage)
-            current_usage = message.usage
-    return current_usage
 
 
 def _to_acp_usage(usage: RunUsage) -> schema.Usage:
@@ -813,7 +808,6 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         stop_reason: schema.StopReason = 'end_turn'
         deferred_results: DeferredToolResults | None = None
         run_input: list[UserContent] | None = user_content
-        final_usage: RequestUsage | None = None
         model_tracker = _RequestModelTracker[AgentDepsT]()
         model_hooks = Hooks[AgentDepsT](prepare_model_request=model_tracker.prepare_model_request)
         approval_names, known_non_approval_names = self._scan_approval_names(config)
@@ -837,7 +831,6 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 result = await self._run_model_pass(
                     state, turn, model_hooks, run_input, history, deferred_results, captured
                 )
-                final_usage = result.response.usage
                 history = result.all_messages()
                 usage += result.usage
                 output = result.output
@@ -865,7 +858,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             # the responses it got before the limit: those of a run the history does not yet hold.
             await self._fail_outstanding_tool_calls(turn, record=True)
             if captured:
-                final_usage = _add_interrupted_pass_usage(usage, captured, history, final_usage)
+                _add_interrupted_pass_usage(usage, captured, history)
                 history = _committable_history(captured, turn.started)
             stop_reason = _usage_limit_stop_reason(exc)
         except Exception:
@@ -891,23 +884,20 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 )
                 stop_reason = 'cancelled'
 
-        await self._send_usage_update(turn, final_usage, model_tracker.model)
+        await self._send_usage_update(turn, history, model_tracker.model)
 
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
 
-    async def _send_usage_update(
-        self, turn: _TurnState, request_usage: RequestUsage | None, run_model: Model | None
-    ) -> None:
-        """Send the final request's token usage with the serving model's context window."""
-        if request_usage is None:
+    async def _send_usage_update(self, turn: _TurnState, history: list[ModelMessage], run_model: Model | None) -> None:
+        """Send the committed history's context size with the serving model's context window."""
+        if run_model is None:
             return
-        assert run_model is not None
         window = resolve_context_window(run_model)
         await turn.conn.session_update(
             session_id=turn.session_id,
             update=schema.UsageUpdate(
                 session_update='usage_update',
-                used=request_usage.total_tokens,
+                used=estimate_context_tokens(history),
                 size=window if window is not None else DEFAULT_CONTEXT_WINDOW,
             ),
         )
