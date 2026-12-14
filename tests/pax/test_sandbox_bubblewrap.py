@@ -535,6 +535,25 @@ async def test_an_agent_that_chooses_its_workspace_in_its_own_runs_refuses_shell
     assert not (folder / 'ran').exists()
 
 
+async def test_a_run_level_group_that_supplies_the_workspace_refuses_shell_lines(folder: Path, tmp_path: Path) -> None:
+    """A group subclass passed to the run that supplies its own workspace refuses `!` lines, naming it: Pax's runs
+    don't take their workspace from it, so the agent offers none, even for an environment that exists."""
+    group = RemoteGroup([])
+    group.backend = FakeWorkspace('remote', ref=WorkspaceRef(provider='remote', id='box'))
+    shell, output = bang_shell(load(folder), folder, tmp_path, extra=[group])
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert (
+        "This conversation's commands run in RemoteGroup, which `!` lines cannot reach. Nothing ran."
+        in output.getvalue()
+    )
+    assert group.backend.commands == []
+    assert saved_prompts(shell) == []
+    assert not (folder / 'ran').exists()
+
+
 async def test_a_conversation_workspace_that_supplies_none_runs_shell_lines_here(folder: Path, tmp_path: Path) -> None:
     """A `ConversationWorkspace` decides where its lines run; one that names no place keeps them on this machine."""
 

@@ -4299,11 +4299,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """The workspace a run with these arguments would work in, chosen without a run; `None` when it has none.
 
         The run's own selection: the history's latest `workspace_ref`, then its capabilities in order, calling its
-        capability functions as a run does before `for_run`. Nothing else of a run happens: no `for_run` and no hooks,
-        and the workspace returned is the one selected, which no durability wraps, so calls on it are never recorded. Inside a durable container, where
-        a workspace call would have to be a durable unit, this raises `UserError`. Choosing creates nothing, but a
-        capability function is the caller's code. The caller owns the result: pass it as `workspace=` to the next
-        run to continue in it.
+        capability functions as a run does before `for_run`. Nothing else of a run happens: no `for_run` and no
+        hooks, and the workspace returned is the one selected, which no durability wraps, so calls on it are never
+        recorded. Inside a durable container, where a workspace call would have to be a durable unit, this raises
+        `UserError`. Choosing creates nothing, but a capability function is the caller's code. The model has to
+        resolve outside a run, as `model` or the agent's own, since capabilities see it on `ctx.model`. The caller
+        owns the result: pass it as `workspace=` to the next run to continue in it.
         """
         base_capability, _ = self._base_run_capability()
         extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(None, capabilities))
