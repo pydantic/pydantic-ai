@@ -253,7 +253,7 @@ class SettingsStore:
         Choices for checkouts that no longer exist are forgotten.
         """
         with self._connect() as connection:
-            gone = [row for row in connection.execute('SELECT path FROM kept_worktrees') if not Path(row[0]).exists()]
+            gone = [row for row in connection.execute('SELECT path FROM kept_worktrees') if not os.path.exists(row[0])]
             connection.executemany('DELETE FROM kept_worktrees WHERE path = ?', gone)
             connection.execute(
                 'INSERT INTO kept_worktrees VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET checkout = excluded.checkout',
