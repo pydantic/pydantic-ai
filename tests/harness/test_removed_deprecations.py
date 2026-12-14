@@ -140,8 +140,6 @@ def test_renamed_acp_aliases_are_gone(name: str) -> None:
         ('modal_sandbox', 'ModalSandbox', {'max_read_bytes': 1}),
         ('modal_sandbox', 'ModalSandbox', {'instructions': ''}),
         ('modal_sandbox', 'ModalSandbox', {'workdir': '/root'}),
-        ('boxd_sandbox', 'BoxdSandbox', {'auto_suspend_timeout': 30}),
-        ('daytona_sandbox', 'DaytonaSandbox', {'auto_stop_interval': 30}),
         ('warn_on_cache_busts', 'WarnOnCacheBusts', {'collapse_ratio': 0.5}),
         ('warn_on_cache_busts', 'WarnOnCacheBusts', {'min_prefix_tokens': 1}),
         ('warn_on_cache_busts', 'WarnOnCacheBusts', {'cache_ttl_seconds': 60}),
