@@ -7,6 +7,7 @@ import time
 from asyncio import Future
 from collections.abc import Callable
 from functools import partial
+from itertools import chain, repeat
 from pathlib import Path
 
 import anyio
@@ -66,7 +67,7 @@ def test_an_editor_that_ignores_terminate_is_killed(tmp_path: Path, monkeypatch:
 
 
 async def test_a_stopping_worker_closes_the_built_in_editor(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(text_editor, 'worker_stopping', lambda: True)
+    monkeypatch.setattr(text_editor, 'worker_stopping', chain([False], repeat(True)).__next__)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         app = build_text_area(title='Edit', text='text')
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
