@@ -41,7 +41,7 @@ from pydantic_ai_harness.ask_user import (
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.cli.headless import run_headless
-from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config import PermissionMode, PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, PluginHost, TurnStart, load_plugin
@@ -78,6 +78,7 @@ def _shell(
     db_dir: Path,
     agent: Agent[None, str],
     plugins: Sequence[AgentCapability[None]] = (),
+    permissions: PermissionMode = 'auto',
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     output = io.StringIO()
     process = ClaiProcess.open(SettingsStore(db_dir / 'config.db'))
@@ -88,7 +89,7 @@ def _shell(
         plugins=plugins,
         usage_limits=None,
         console=console,
-        settings=Settings(model=None, code_mode=False, session_namer=False),
+        settings=Settings(model=None, code_mode=False, session_namer=False, permissions=permissions),
         store=None,
         builtin_plugins=(),
         project=ProjectSettings(),
@@ -281,7 +282,10 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
     assert [part.tool_call_id for part in paused_response.parts if isinstance(part, ToolCallPart)] == [
         part.tool_call_id for part in checkpoint_response.parts if isinstance(part, ToolCallPart)
     ]
-    assert 'Pending approval will be re-asked.' in output.getvalue()
+    assert (
+        'Pending approval will be checked again under the current permissions; a new prompt sent first denies it.'
+        in output.getvalue()
+    )
     if approved:
         assert ran == [COMMAND]
         assert f'Tool said: ran {COMMAND}' in output.getvalue()
@@ -300,6 +304,29 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
         assert await store.get(conversation_id) is None
 
 
+async def test_resume_under_wider_permissions_runs_without_asking(tmp_path: Path) -> None:
+    """A pause saved in an asking mode is checked again under the resumed session's mode, which may just allow it."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'before', tmp_path / 'after', _removing_agent(ran)
+    )
+
+    async def ask(held: PermissionRequest) -> PermissionDecision:
+        raise AssertionError('full mode must not ask')  # pragma: no cover
+
+    resumed, output = _shell(
+        workspace, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(ask),), permissions='full'
+    )
+    resumed.send_input(f'/resume {conversation_id}')
+    resumed.send_input('/exit')
+    assert await resumed.run() == 'exit'
+    await resumed.close('exit')
+    assert ran == [COMMAND]
+    assert 'will be checked again under the current permissions' in output.getvalue()
+
+
 async def test_resume_in_another_folder_falls_back_without_reasking(tmp_path: Path) -> None:
     """A pause continued in another folder (the `/resume` browser's confirm) is interrupted history, never re-asked."""
     workspace = tmp_path / 'work'
@@ -310,11 +337,9 @@ async def test_resume_in_another_folder_falls_back_without_reasking(tmp_path: Pa
     conversation_id = await _crash_while_waiting_approval(
         workspace, tmp_path / 'before', tmp_path / 'after', _removing_agent(ran)
     )
-    asked: list[PermissionRequest] = []
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
-        asked.append(held)
-        return PermissionDecision(approved=True)
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        raise AssertionError('not expected')  # pragma: no cover
 
     resumed, _ = _shell(elsewhere, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(approve),))
     notice = await resumed.sessions.resume(conversation_id, allow_other_workspace=True)
@@ -323,7 +348,7 @@ async def test_resume_in_another_folder_falls_back_without_reasking(tmp_path: Pa
     resumed.send_input('/exit')
     assert await resumed.run() == 'exit'
     await resumed.close('exit')
-    assert asked == [] and ran == []
+    assert ran == []
 
 
 async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path: Path) -> None:
@@ -340,11 +365,8 @@ async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path:
     assert reads == ['notes.txt']
     assert ran == []
 
-    asked_after: list[PermissionRequest] = []
-
     async def approve(held: PermissionRequest) -> PermissionDecision:
-        asked_after.append(held)  # pragma: no cover
-        return PermissionDecision(approved=True)  # pragma: no cover
+        raise AssertionError('not expected')  # pragma: no cover
 
     resumed, _output = _shell(
         workspace,
@@ -361,7 +383,6 @@ async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path:
     assert resumed.session.messages[-1].state == 'interrupted'
     assert reads == ['notes.txt']
     assert ran == []
-    assert asked_after == []
 
 
 async def test_startup_resume_reasks_pending_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -396,7 +417,7 @@ async def test_startup_resume_reasks_pending_approval(tmp_path: Path, monkeypatc
     assert [req.subject for req in asked_after] == [COMMAND]
     assert ran == [COMMAND]
     # The welcome banner wraps the notice at console width, so match its tail rather than the full sentence.
-    assert 'be re-asked.' in output.getvalue()
+    assert 'Pending approval will be checked again' in ' '.join(output.getvalue().split())
     assert f'Tool said: ran {COMMAND}' in output.getvalue()
 
 
@@ -665,17 +686,13 @@ async def test_stale_run_pending_row_is_not_restored_or_previewed_as_pending(
         )
         conn.commit()
 
-    asked: list[PermissionRequest] = []
-
-    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
-        asked.append(held)  # pragma: no cover
-        return PermissionDecision(approved=True)  # pragma: no cover
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        raise AssertionError('not expected')  # pragma: no cover
 
     resumed, _ = _shell(workspace, tmp_path / 'stale_after', _removing_agent(ran), plugins=(approval_handler(approve),))
     await resumed.sessions.resume(conversation_id)
     assert resumed.session.pending_deferred is None
     assert resumed.session.messages[-1].state == 'interrupted'
-    assert asked == []
     assert ran == []
     previews: list[str] = []
 
@@ -715,11 +732,8 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
             entered_before_run.set()
             await anyio.sleep_forever()
 
-    asked: list[PermissionRequest] = []
-
-    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
-        asked.append(held)  # pragma: no cover
-        return PermissionDecision(approved=True)  # pragma: no cover
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        raise AssertionError('not expected')  # pragma: no cover
 
     resumed, _ = _shell(
         workspace,
@@ -742,7 +756,6 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
     await resumed.close('exit')
     assert await store.get(conversation_id) is None
     # The cancelled call was never re-asked or run: the queued prompt only reports the interruption.
-    assert asked == []
     assert ran == []
 
     # A late delete that loses to the lock only logs and keeps the flag; the next clear retries it.
@@ -774,7 +787,7 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
         await real_delete(target)
 
     monkeypatch.setattr(deleter_store, 'delete', locked_delete)
-    with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.session'):
+    with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.pending_deferred'):
         await deleter.session.prompt('continue')
     assert 'Could not delete the answered pending pause yet' in caplog.text
     assert await deleter_store.get(settled_row_id) is not None
@@ -876,7 +889,7 @@ async def test_fork_delete_clear_commit_and_headless_handle_pending_safely(
     assert f'Tool said: {UNANSWERED}' in captured.out
     # Headless cannot re-ask: the resume warning on stderr must say the pending approval was denied.
     assert 'Pending approval will be denied.' in captured.err
-    assert 'will be re-asked' not in captured.err
+    assert 'checked again' not in captured.err
 
     # Deleting a saved session removes its pending_deferred row too.
     conversation_id_2 = await _crash_while_waiting_approval(
@@ -924,23 +937,19 @@ async def test_start_fork_restores_pending_as_interrupted_with_matching_notice(t
     conversation_id = await _crash_while_waiting_approval(
         workspace, tmp_path / 'before', tmp_path / 'after', _removing_agent(ran)
     )
-    asked: list[PermissionRequest] = []
 
     async def approve(held: PermissionRequest) -> PermissionDecision:
-        asked.append(held)  # pragma: no cover
-        return PermissionDecision(approved=True)  # pragma: no cover
+        raise AssertionError('not expected')  # pragma: no cover
 
     shell, _ = _shell(workspace, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(approve),))
     notice = await shell.sessions.start(resume=conversation_id, fork=True)
-    assert 'will be re-asked' not in notice
+    assert 'checked again' not in notice and 'asked again' not in notice
     assert 'will be denied' not in notice
     assert 'Interrupted session: inspect external effects before continuing. No tools were replayed.' in notice
     assert shell.session.pending_deferred is None
     assert shell.session.messages[-1].state == 'interrupted'
-    assert asked == []
     assert ran == []
     await shell.close('exit')
-    assert asked == []
     assert ran == []
 
 
@@ -1007,13 +1016,25 @@ async def test_pending_deferred_store_and_notice_edges(
         tool_call_id='q1',
     )
     call_q2 = ToolCallPart('ask_user_question', {'questions': []}, tool_call_id='q2')
-    assert pending_notice(DeferredToolRequests(approvals=[call_a])) == ' Pending approval will be re-asked.'
-    assert pending_notice(DeferredToolRequests(approvals=[call_a, call_a2])) == ' Pending approvals will be re-asked.'
-    assert pending_notice(DeferredToolRequests(calls=[call_q])) == ' Pending question will be re-asked.'
-    assert pending_notice(DeferredToolRequests(calls=[call_q, call_q2])) == ' Pending questions will be re-asked.'
+    assert (
+        pending_notice(DeferredToolRequests(approvals=[call_a]))
+        == ' Pending approval will be checked again under the current permissions; a new prompt sent first denies it.'
+    )
+    assert (
+        pending_notice(DeferredToolRequests(approvals=[call_a, call_a2]))
+        == ' Pending approvals will be checked again under the current permissions; a new prompt sent first denies them.'
+    )
+    assert (
+        pending_notice(DeferredToolRequests(calls=[call_q]))
+        == ' Pending question will be asked again; a new prompt sent first denies it.'
+    )
+    assert (
+        pending_notice(DeferredToolRequests(calls=[call_q, call_q2]))
+        == ' Pending questions will be asked again; a new prompt sent first denies them.'
+    )
     assert (
         pending_notice(DeferredToolRequests(approvals=[call_a], calls=[call_q]))
-        == ' Pending approvals and questions will be re-asked.'
+        == ' Pending approvals and questions will be checked again under the current permissions; a new prompt sent first denies them.'
     )
     assert (
         pending_notice(DeferredToolRequests(approvals=[call_a]), unattended=True) == ' Pending approval will be denied.'
@@ -1102,18 +1123,8 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
     """A completed rich-return sibling in the paused batch: resume falls back interrupted, nothing re-runs or delivers."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
-    content_seen: list[object] = []
 
     def respond_with_content(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        returns = {p.tool_name: p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)}
-        if 'run_command' in returns:
-            content_seen.extend(  # pragma: no cover
-                p.content  # pragma: no cover
-                for m in messages  # pragma: no cover
-                for p in m.parts  # pragma: no cover
-                if isinstance(p, UserPromptPart) and p.content != 'clean up'  # pragma: no cover
-            )  # pragma: no cover
-            return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
         return ModelResponse(
             parts=[
                 ToolCallPart('rich_read', {}, tool_call_id='rich-1'),
@@ -1124,11 +1135,8 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
     def rich_read() -> ToolReturn[str]:
         return ToolReturn(return_value='ok', content='extra attachment note')
 
-    ran_rich: list[str] = []
-
     def run_cmd(command: str) -> str:
-        ran_rich.append(command)  # pragma: no cover
-        return 'ran'  # pragma: no cover
+        raise AssertionError('not expected')  # pragma: no cover
 
     rich_agent = Agent(
         streamed(respond_with_content),
@@ -1150,8 +1158,6 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
     assert await store.get(rich_cid) is None
     assert probe.session.messages[-1].state == 'interrupted'
     await probe.close('exit')
-    assert ran_rich == []
-    assert content_seen == []
 
 
 async def test_resumed_question_runs_native_token_answerer_inside_real_run(tmp_path: Path) -> None:
@@ -1325,11 +1331,8 @@ async def test_cancelled_resume_before_deferred_event_removes_pending_checkpoint
     assert early_store is not None
     assert await early_store.get(conversation_id) is None
 
-    asked: list[PermissionRequest] = []
-
     async def approve(held: PermissionRequest) -> PermissionDecision:
-        asked.append(held)  # pragma: no cover
-        return PermissionDecision(approved=True)  # pragma: no cover
+        raise AssertionError('not expected')  # pragma: no cover
 
     restarted, output = _shell(
         workspace, tmp_path / 'early_after', _removing_agent(ran), plugins=(approval_handler(approve),)
@@ -1339,7 +1342,6 @@ async def test_cancelled_resume_before_deferred_event_removes_pending_checkpoint
     assert await restarted.run() == 'exit'
     await restarted.close('exit')
 
-    assert asked == []
     assert ran == []
     assert f'Tool said: ran {COMMAND}' not in output.getvalue()
 
@@ -1555,18 +1557,14 @@ async def test_cancel_after_tool_executes_keeps_checkpoint_gone(tmp_path: Path) 
     # turn was cancelled after execution the checkpoint is already gone.
     assert await store.get(conversation_id) is None
 
-    asked_again: list[PermissionRequest] = []
-
     async def approve_again(held: PermissionRequest) -> PermissionDecision:
-        asked_again.append(held)  # pragma: no cover
-        return PermissionDecision(approved=True)  # pragma: no cover
+        raise AssertionError('not expected')  # pragma: no cover
 
     restarted, _ = _shell(
         workspace, tmp_path / 'cancel_after', blocking_agent, plugins=(approval_handler(approve_again),)
     )
     await restarted.sessions.resume(conversation_id)
     assert restarted.session.pending_deferred is None
-    assert asked_again == []
     assert ran == [COMMAND]
 
 
@@ -1636,7 +1634,7 @@ async def test_resumed_answer_crash_snapshot_has_no_row(tmp_path: Path, approved
     assert await crashed.run() == 'exit'
     await crashed.close('exit')
     assert ran == ran_at_crash
-    assert 'Pending approval will be re-asked.' not in crash_output.getvalue()
+    assert 'checked again' not in crash_output.getvalue()
 
 
 @pytest.mark.parametrize('approved', [True, False], ids=['approved', 'denied'])
@@ -1696,7 +1694,7 @@ async def test_first_run_settled_call_checkpoint_gone_before_crash(tmp_path: Pat
     await resumed.close('exit')
 
     assert ran == []
-    assert 'Pending approval will be re-asked.' not in output.getvalue()
+    assert 'checked again' not in output.getvalue()
     assert f'Tool said: ran {COMMAND}' not in output.getvalue()
 
 
@@ -1735,7 +1733,7 @@ async def test_cancelled_row_is_not_restored_but_flags_checkpoint_for_clear(
         raise err
 
     monkeypatch.setattr(store, 'delete', locked_delete)
-    with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.session'):
+    with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.pending_deferred'):
         await probe.session.commit_messages([ModelRequest(parts=[UserPromptPart('continued')])])
     assert 'Could not delete the answered pending pause yet' in caplog.text
     assert await store.get(conversation_id) is not None
@@ -1792,11 +1790,8 @@ async def test_resume_without_any_model_does_not_reask_pending(tmp_path: Path) -
         workspace, tmp_path / 'nomodel_before', tmp_path / 'nomodel_after', _removing_agent(ran)
     )
 
-    asked_after: list[PermissionRequest] = []
-
-    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
-        asked_after.append(held)  # pragma: no cover
-        return PermissionDecision(approved=True)  # pragma: no cover
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        raise AssertionError('not expected')  # pragma: no cover
 
     def run_command(command: str) -> str:  # pragma: no cover
         return f'ran {command}'  # pragma: no cover
@@ -1814,7 +1809,6 @@ async def test_resume_without_any_model_does_not_reask_pending(tmp_path: Path) -
     assert await resumed.run() == 'exit'
     await resumed.close('exit')
 
-    assert asked_after == []
     assert resumed.session.pending_deferred is not None
     assert 'Choose a model first' not in output.getvalue()
 
@@ -1822,7 +1816,7 @@ async def test_resume_without_any_model_does_not_reask_pending(tmp_path: Path) -
 async def test_pending_row_on_non_running_summary_is_not_restored_but_flags_clear(tmp_path: Path) -> None:
     """A live pending row whose summary already settled to a non-`running` outcome is not restored.
 
-    The outcome guard in `_load_pending_deferred` falls back to interrupted history (never re-asks)
+    The outcome guard in `PendingCheckpoint.restore` falls back to interrupted history (never re-asks)
     while still flagging the checkpoint, so the next turn-path clear deletes the row instead of
     leaving it forever.
     """
@@ -2003,7 +1997,7 @@ async def test_inline_settle_skips_flagged_row_it_did_not_save(
     resumed.send_input(f'/resume {conversation_id}')
     resumed.send_input('go')
     resumed.send_input('/exit')
-    with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.session'):
+    with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.pending_deferred'):
         assert await resumed.run() == 'exit'
     await resumed.close('exit')
     assert ran == [COMMAND] and len(seen) == 1

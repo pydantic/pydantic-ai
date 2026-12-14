@@ -48,13 +48,10 @@ from pydantic_ai.messages import (
     Authority,
     BinaryContent,
     CompactionReason,
-    DeferredToolRequestsEvent,
-    DeferredToolResultsEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     TextPart,
-    ToolCallPart,
     UserContent,
     UserPromptPart,
 )
@@ -99,7 +96,7 @@ from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
 from pydantic_ai_pax.runtime.pending_deferred import (
-    PAUSED_OUTCOMES,
+    PendingCheckpoint,
     PendingDeferred,
     PendingDeferredStore,
     pending_notice,
@@ -1299,15 +1296,10 @@ class Session(Generic[DepsT, OutputT]):
         self.auxiliary_store: AuxiliaryUsageStore | None = (
             AuxiliaryUsageStore(database=conversations.database) if conversations else None
         )
-        self.pending_deferred_store: PendingDeferredStore | None = (
-            PendingDeferredStore(database=conversations.database) if conversations else None
+        self._checkpoint = PendingCheckpoint(
+            PendingDeferredStore(database=conversations.database) if conversations else None,
+            lambda: self.summary.id,
         )
-        self._pending_deferred: DeferredToolRequests | None = None
-        self._pending_checkpoint = False
-        """Whether a `pending_deferred` row may exist for the current conversation, so clears can skip the table."""
-        self._checkpoint_ids: frozenset[str] = frozenset()
-        """Call IDs of the checkpoint this run saved; settled at `DeferredToolResultsEvent` (reset per turn)."""
-        self._tracking_deferred = False
         self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
         self._auxiliary_lock = Lock()
         self.repl_states: ReplStates | None = (
@@ -1409,9 +1401,14 @@ class Session(Generic[DepsT, OutputT]):
         return self._running
 
     @property
+    def pending_deferred_store(self) -> PendingDeferredStore | None:
+        """Where pauses left waiting on an approval or question are saved; `None` without saved conversations."""
+        return self._checkpoint.store
+
+    @property
     def pending_deferred(self) -> DeferredToolRequests | None:
         """Deferred approvals or questions left pending when the resumed session stopped; `None` when none."""
-        return self._pending_deferred
+        return self._checkpoint.requests
 
     async def dismiss_pending_deferred(self) -> None:
         """Drop pending deferred requests after a cancelled re-ask and settle the saved pause.
@@ -1419,9 +1416,13 @@ class Session(Generic[DepsT, OutputT]):
         Settling records that the user declined the re-ask, so a later restart falls back to interrupted
         history instead of asking again.
         """
-        self._pending_deferred = None
+        self._checkpoint.requests = None
         self._mark_interrupted()
-        await self.settle_pending_checkpoint()
+        await self._checkpoint.settle()
+
+    async def settle_pending_checkpoint(self) -> None:
+        """Settle the saved pause after the user interrupted it, so restart never re-asks it."""
+        await self._checkpoint.settle()
 
     @property
     def messages(self) -> list[ModelMessage]:
@@ -1559,13 +1560,11 @@ class Session(Generic[DepsT, OutputT]):
                     await to_thread.run_sync(self.repl_states.delete, conversation_id)
                 if self.auxiliary_store is not None:
                     await self.auxiliary_store.delete(conversation_id)
-                if self.pending_deferred_store is not None:
-                    await self.pending_deferred_store.delete(conversation_id)
+                if self._checkpoint.store is not None:
+                    await self._checkpoint.store.delete(conversation_id)
             cleared = len(self._messages)
             self._messages = []
-            self._pending_deferred = None
-            self._pending_checkpoint = False
-            self._checkpoint_ids = frozenset()
+            self._checkpoint.reset()
             self._auxiliary_usage.clear()
             self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
@@ -1608,7 +1607,7 @@ class Session(Generic[DepsT, OutputT]):
             await self._flush_unsaved_turn()
             source = self.summary
             copied = list(self._messages[:count])
-            if self._pending_deferred is not None:
+            if self._checkpoint.requests is not None:
                 copied = interrupted_history(copied)
             truncated = count < len(self._messages)
             title = (
@@ -1628,9 +1627,7 @@ class Session(Generic[DepsT, OutputT]):
             saved = await self.conversations.save(summary=await self._with_checkout(copy), messages=copied)
             self.summary = saved
             self._messages = copied
-            self._pending_deferred = None
-            self._pending_checkpoint = False
-            self._checkpoint_ids = frozenset()
+            self._checkpoint.reset()
             self._auxiliary_usage.clear()
             self.unread_steering = []
             if not truncated:
@@ -1688,9 +1685,7 @@ class Session(Generic[DepsT, OutputT]):
         self._running = True
         try:
             await self._persist_messages(messages)
-            if self._pending_checkpoint and self.pending_deferred_store is not None:
-                await self._delete_pending_checkpoint()
-            self._pending_deferred = None
+            await self._checkpoint.drop()
         finally:
             self._running = False
         if self.on_usage_changed is not None:
@@ -1840,11 +1835,6 @@ class Session(Generic[DepsT, OutputT]):
                 self.check_workspace(saved.summary.workspace)
             # Forking a fork again for a stale mark would pile up copies.
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
-            # The flag is per-conversation: drop the switched-away conversation's flag so a stale
-            # `True` cannot make this conversation retry (or delete) the wrong conversation's row.
-            # `_load_pending_deferred` (via `_restore_messages`) then sets it from this row alone.
-            self._pending_checkpoint = False
-            self._checkpoint_ids = frozenset()
             messages, warning, pending = await self._restore_messages(
                 saved.summary, saved.messages, forking=forking, unattended=unattended, fork=fork
             )
@@ -1872,7 +1862,7 @@ class Session(Generic[DepsT, OutputT]):
             assert self.auxiliary_store is not None
             loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
-            self._pending_deferred = None if pending is None else pending.requests
+            self._checkpoint.requests = None if pending is None else pending.requests
             self.summary = summary
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self.unread_steering = []
@@ -1905,7 +1895,7 @@ class Session(Generic[DepsT, OutputT]):
         # the paused model saw, drops the pause as interrupted history: its calls must not run where their paths
         # and permission rules differ, and the notice carries the interrupted wording.
         restorable = forking is None and not fork and summary.workspace == self.workspace
-        pending = await self._load_pending_deferred(summary, forking=forking) if restorable else None
+        pending = await self._checkpoint.restore(summary, restorable=restorable)
         if pending is not None:
             return pending.messages, pending_notice(pending.requests, unattended=unattended), pending
         messages = saved_messages
@@ -1920,21 +1910,6 @@ class Session(Generic[DepsT, OutputT]):
                 None,
             )
         return messages, '', None
-
-    async def _load_pending_deferred(
-        self, summary: ConversationSummary, *, forking: SessionConflict | None
-    ) -> PendingDeferred | None:
-        """Return matching pending deferred state for an inactive interrupted run; `None` otherwise."""
-        if forking is not None or not summary.run_id or self.pending_deferred_store is None:
-            return None
-        pending = await self.pending_deferred_store.get(summary.id)
-        if pending is None or pending.run_id != summary.run_id:
-            return None
-        self._pending_checkpoint = True
-        if pending.cancelled or summary.outcome not in PAUSED_OUTCOMES:
-            # A settled row, or a live one on a finished turn, is never re-asked: the flag has the next clear delete it.
-            return None
-        return pending
 
     def check_workspace(self, workspace: str) -> None:
         """Refuse a conversation from another directory unless the `/resume` browser confirmed it."""
@@ -2514,7 +2489,7 @@ class Session(Generic[DepsT, OutputT]):
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
             content = self._prompt_content(text, images)
             submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
-            pending, self._pending_deferred = self._pending_deferred, None
+            pending = self._checkpoint.take()
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
             )
@@ -2536,8 +2511,7 @@ class Session(Generic[DepsT, OutputT]):
             # second prompt cannot enter its models while this turn's stack is still closing. Held
             # steering was already named for close in `_execute_prompt_turn`'s finally.
             self._accepting_steering = False
-            self._tracking_deferred = False
-            self._checkpoint_ids = frozenset()
+            self._checkpoint.end_turn()
             self._run_context = self._last_context = None
             self._pending_steering.clear()
             self._running = False
@@ -2575,7 +2549,7 @@ class Session(Generic[DepsT, OutputT]):
                 # Ownership stays with the caller until `_begin_turn` succeeds: a strict-delete lock
                 # error (or a locked running-turn save) must keep the pause in memory, so a follow-up
                 # prompt still fails it closed instead of running on top of unprocessed tool calls.
-                self._pending_deferred = pending
+                self._checkpoint.requests = pending
                 raise
             with (
                 capture_run_messages() as messages,
@@ -2588,7 +2562,7 @@ class Session(Generic[DepsT, OutputT]):
                     run_model, active_models, capabilities, workspace = await self._bind_prompt(
                         text, previous, model=model, override_active=override_active
                     )
-                    self._tracking_deferred = True
+                    self._checkpoint.tracking = True
                     result = await self._run_prompt_turn(
                         content,
                         previous=previous,
@@ -2605,7 +2579,7 @@ class Session(Generic[DepsT, OutputT]):
                     self._accepting_steering = False
                     self._messages = result.all_messages()
                     await self._save_completed_turn()
-                    await self._clear_pending_deferred()
+                    await self._checkpoint.clear()
                     return result
                 except get_cancelled_exc_class() as cancelled:
                     self._accepting_steering = False
@@ -2623,7 +2597,7 @@ class Session(Generic[DepsT, OutputT]):
                 except Exception as exc:
                     self._accepting_steering = False
                     self._report_setup_errors(exc)
-                    await self._clear_pending_deferred()
+                    await self._checkpoint.clear()
                     if self.conversations is not None:
                         self._messages = messages or self._messages
                         self._mark_interrupted()
@@ -2699,7 +2673,7 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         """Persist the running turn head, strictly deleting any restored checkpoint before the run."""
         if pending is None or content is not None:
-            await self._clear_pending_deferred()
+            await self._checkpoint.clear()
         # A prompt submitted over a restored pause is kept in the running head: if run setup fails before
         # core incorporates it, the failure handler still has it (and a crash keeps it) instead of dropping it.
         await self._save_running_turn(run_id=run_id, text=text, previous=previous, submitted=submitted)
@@ -2709,58 +2683,8 @@ class Session(Generic[DepsT, OutputT]):
         # pause is gone, so restart still falls back interrupted and never re-asks it.
         # `_restore_messages` flags cancelled rows for cleanup without restoring them, so only a
         # live restored pause (`pending is not None`) reaches this delete.
-        if pending is not None and content is None and self.pending_deferred_store is not None:
-            await self._delete_checkpoint_row()
-
-    async def _clear_pending_deferred(self) -> None:
-        """Drop the checkpoint after a turn settles, without failing the turn on a locked database.
-
-        Turns that never paused skip the table entirely (`_pending_checkpoint`); a lock here only defers
-        the cleanup to the next turn, mirroring `_save_completed_turn`.
-        """
-        if self.pending_deferred_store is not None and self._pending_checkpoint:
-            # A settle that lost to a lock left the row pending (flag held); retry it now that the turn
-            # is over, so a cancelled pause is never re-asked on the next restart. Only a row still in
-            # `pending` state needs settling: an already-`cancelled` row is deleted, not just re-settled.
-            # `get`/`settle` degrade on lock (return `None`/`False`), so a locked store simply defers
-            # to the next turn's clear, mirroring `_save_completed_turn`.
-            pending = await self.pending_deferred_store.get(self.summary.id)
-            if pending is None or pending.cancelled:
-                await self._delete_pending_checkpoint()
-            elif await self.pending_deferred_store.settle(self.summary.id):
-                # Settled after a lock lost the first attempt; delete the now-cancelled row.
-                await self._delete_pending_checkpoint()
-
-    async def settle_pending_checkpoint(self) -> None:
-        """Settle the saved pause after the user interrupted it, so restart never re-asks it; a no-op without one.
-
-        Not for a session closing mid-wait (exit, EOF, the web UI closing it): that pause stays re-askable.
-        Settle only (row survives as `cancelled`): restarting then flags it for deletion on the next
-        turn-path clear instead of restoring it. Deleting here would erase that settle.
-        """
-        if self._pending_checkpoint and self.pending_deferred_store is not None:
-            if await self.pending_deferred_store.settle(self.summary.id):
-                self._pending_checkpoint = False
-
-    async def _delete_checkpoint_row(self) -> None:
-        """Strictly delete the checkpoint row; lock errors propagate so no approved call executes."""
-        store = self.pending_deferred_store
-        assert store is not None
-        await store.delete(self.summary.id)
-        self._pending_checkpoint = False
-
-    async def _delete_pending_checkpoint(self) -> None:
-        """Delete the checkpoint row, logging and retrying later when the database is locked by another Pax."""
-        store = self.pending_deferred_store
-        assert store is not None
-        try:
-            await store.delete(self.summary.id)
-        except sqlite3.OperationalError as exc:
-            if not is_lock_error(exc):
-                raise
-            logging.getLogger(__name__).info('Could not delete the answered pending pause yet; will retry: %s', exc)
-        else:
-            self._pending_checkpoint = False
+        if pending is not None and content is None:
+            await self._checkpoint.delete_strict()
 
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
@@ -2822,8 +2746,7 @@ class Session(Generic[DepsT, OutputT]):
                 reported = self._report_usage(self.on_usage, ctx.messages, reported)
             if self.on_context_usage is not None:
                 _report_context_usage(ctx.messages, self.on_context_usage)
-            if self._tracking_deferred and self.pending_deferred_store is not None:
-                await self._record_deferred(ctx, event)
+            await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event
@@ -2842,41 +2765,3 @@ class Session(Generic[DepsT, OutputT]):
             on_usage(messages)
             return latest
         return reported
-
-    async def _record_deferred(self, ctx: RunContext[DepsT], event: AgentStreamEvent) -> None:
-        """Checkpoint pending deferred requests, and drop them once the inline answer settles them."""
-        assert self.pending_deferred_store is not None
-        if isinstance(event, DeferredToolResultsEvent):
-            await self._settle_saved_checkpoint(event)
-        elif isinstance(event, DeferredToolRequestsEvent) and ctx.run_id is not None:
-            # Checkpoint only when every call in the paused response is itself pending: a sibling that
-            # already ran has no saved return yet, so resuming would silently re-execute it. Mixed
-            # batches keep the interrupted-history fallback (no automatic tool replay).
-            pending_ids = {c.tool_call_id for c in (*event.requests.approvals, *event.requests.calls)}
-            paused = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
-            if paused is None or not all(
-                part.tool_call_id in pending_ids for part in paused.parts if isinstance(part, ToolCallPart)
-            ):
-                return
-            await self.pending_deferred_store.save(
-                self.summary.id, run_id=ctx.run_id, requests=event.requests, messages=ctx.messages
-            )
-            self._pending_checkpoint = True
-            self._checkpoint_ids = frozenset(pending_ids)
-
-    async def _settle_saved_checkpoint(self, event: DeferredToolResultsEvent) -> None:
-        """Delete the saved checkpoint once its inline answer settles any saved call.
-
-        Core yields the `DeferredToolResultsEvent` (and this observer awaits the delete) before
-        running the settled calls, so a strict delete here is the pre-execution barrier for
-        approved calls and removes the row for denied ones that would never reach the handler.
-        A partial settle deletes too: the row still lists a call that is about to execute, and a
-        crash after it runs must not re-ask (and possibly re-run) it. The still-pending calls fall
-        back to interrupted history, as mixed batches already do.
-        """
-        if not self._pending_checkpoint:
-            return
-        settled = {*event.results.approvals, *event.results.calls}
-        if self._checkpoint_ids & settled:
-            await self._delete_checkpoint_row()
-            self._checkpoint_ids = frozenset()
