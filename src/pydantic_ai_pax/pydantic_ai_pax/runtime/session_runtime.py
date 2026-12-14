@@ -1204,6 +1204,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     def join(self) -> None:
         """Count this session among the process's live sessions, as again after a failed `/reload`; `close` leaves them."""
+        self._closing = False
         self.sessions.join()
         self.tasks.join()
         self.process.live.add(self)
