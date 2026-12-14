@@ -134,6 +134,9 @@ def create_api_app(
             wire as 6, since v7's data-stream protocol equals v6's).
         include_usage: Whether each reply's message metadata reports its token usage, as
             [`VercelAIAdapter.include_usage`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage] does.
+            On by default, for the chat UI to show. The counts include the instructions and tool definitions
+            the agent is given, so pass `False` when the people who can reach the API shouldn't learn how large
+            those are.
 
     Returns:
         A Starlette application with the API endpoints.
