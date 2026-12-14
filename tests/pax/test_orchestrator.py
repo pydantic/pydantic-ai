@@ -332,7 +332,8 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
             f'Workspace {workspace} asks:\nQuestion request {request}:\n  - Colour: Which colour? Options (any of): Red, Blue (As the sky)\n'
             'Answer with `session_answer`.'
         )
-        assert f'Question request {request}' in await tools.session_read(workspace)
+        question = f'Question request {request}:\n  - Colour: Which colour? Options (any of): Red, Blue (As the sky)'
+        assert question in await tools.session_read(workspace)
         assert await tools.session_answer(workspace, 'nope') == f"Workspace {workspace} has no open question 'nope'."
         answered = await tools.session_answer(workspace, request, [SessionAnswer(header='Colour', selected=['Blue'])])
         assert answered == 'Answered. Wait with `session_wait`.'
@@ -646,7 +647,10 @@ async def test_the_user_alone_answers_a_workspace_sessions_approvals(
         still = still_waiting(workspace)
         assert await tools.session_wait(made.ctx, workspace, timeout=0) == still
         read = await tools.session_read(workspace)
-        assert 'A tool call or a plan waits for the user to approve it.' in read and 'Question request' not in read
+        assert (
+            f'A tool call or a plan waits for the user to approve it.\n  - {curl}' in read
+            and 'Question request' not in read
+        )
 
         # A delegated task can ask meanwhile: its question is listed for `session_answer`, the card is not.
         colour = QuestionInfo(header='Colour', question='Which colour?', options=[Option(label='Red')])
@@ -721,7 +725,10 @@ async def test_the_user_alone_answers_a_held_call(tmp_path: Path, repository: Pa
             answered = await tools.session_answer(workspace, 'held', approve)
             held = waiting_for_approval(workspace, 'Run held({})?')
             assert (waited, answered, decided) == (held, refused_approval('held'), [])
-            assert 'A tool call or a plan waits for the user to approve it.' in read and 'Question request' not in read
+            assert (
+                'A tool call or a plan waits for the user to approve it.\n  - Run held({})?' in read
+                and 'Question request' not in read
+            )
             # No turn runs, as when a delegated task asks after its parent's turn: still not reported as idle.
             assert await tools.session_wait(made.ctx, workspace, timeout=0) == (
                 f'Workspace {workspace} is idle and waits for the user to approve a tool call or a plan in its session.'
@@ -755,6 +762,8 @@ async def test_the_user_alone_answers_a_plan(tmp_path: Path, repository: Path, m
         answered = await tools.session_answer(workspace, request, approve)
         plan = 'Approve this plan to leave plan mode and begin implementing it.\n\nRewrite everything.'
         assert (waited, answered) == (waiting_for_approval(workspace, plan), refused_approval(request))
+        read = await tools.session_read(workspace)
+        assert f'A tool call or a plan waits for the user to approve it.\n  - {plan}' in read
         assert request in view.questions, 'still waiting for the user'
         # The marker and the request's ID survive the trip to the page.
         event = QuestionAsked(questions=view.questions[request])

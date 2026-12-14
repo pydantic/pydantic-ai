@@ -301,7 +301,8 @@ async def test_queued_input_that_leaves_the_queue_without_a_turn(
 ) -> None:
     """A prompt removed from the queue, steered into the running turn, or dropped by a switch no longer counts.
 
-    Input another page queued counts as the server lists it.
+    Input another page queued counts as the server lists it. The server's messages are applied by hand, as no
+    model request or recording can make it drop queued input at a chosen moment.
     """
     async with serving(Agent(TestModel()), tmp_path) as served:
         view = served.view
