@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from .capabilities.abstract import AbstractCapability
     from .tools import RunContext
 
-__all__ = ('CapabilityState', 'CapabilityStateDurability', 'CapabilityStateScope', 'CapabilityStateStore')
+__all__ = ('CapabilityState', 'CapabilityStateDurability', 'CapabilityStateScope', 'CapabilityStateValues')
 
 StateT = TypeVar('StateT')
 
@@ -30,6 +30,9 @@ CapabilityStateScope: TypeAlias = Literal['run', 'activation']
 - `'activation'`: until the capability is deactivated, after its
   [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] returns. Activating it again starts
   from a fresh value.
+
+A `'conversation'` scope, carried through message history so the value lasts the whole conversation, is planned as an
+addition to this type: see https://github.com/pydantic/pydantic-ai/issues/17858.
 """
 
 CapabilityStateDurability: TypeAlias = Literal['refuse', 'snapshot']
@@ -330,14 +333,14 @@ durable execution drops its changes on one too.
 
 @dataclass
 class _ToolCallScope:
-    store: CapabilityStateStore
+    store: CapabilityStateValues
     copies: StateCopies
 
 
 _TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
 
 
-class CapabilityStateStore:
+class CapabilityStateValues:
     """One run's [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] values, by capability.
 
     Shared by reference with every `RunContext` of the run. A capability's `for_run` copy and the instance it was made

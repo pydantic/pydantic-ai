@@ -70,7 +70,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai._capability_state import CapabilityStateStore
+from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai._instrumentation import include_content_ctx
 from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -4055,8 +4055,8 @@ class _Notes(AbstractCapability[Any]):
     lines: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], durable='snapshot')
 
 
-def _run_state_with_notes(lines: list[str]) -> CapabilityStateStore:
-    run_state = CapabilityStateStore()
+def _run_state_with_notes(lines: list[str]) -> CapabilityStateValues:
+    run_state = CapabilityStateValues()
     run_state.set(_Notes(), _Notes.lines, lines)
     return run_state
 

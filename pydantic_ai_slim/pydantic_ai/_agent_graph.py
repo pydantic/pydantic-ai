@@ -128,7 +128,7 @@ from ._capability_loads import (
     latest_compaction_index,
 )
 from ._capability_parts import has_capability_parts
-from ._capability_state import CapabilityStateStore
+from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
 from ._context_size import (
@@ -1747,7 +1747,7 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     See `RunContext._activated_capabilities`.
     """
 
-    run_state: CapabilityStateStore = dataclasses.field(default_factory=CapabilityStateStore, repr=False)
+    run_state: CapabilityStateValues = dataclasses.field(default_factory=CapabilityStateValues, repr=False)
     """The run's `CapabilityState` values, shared by reference with every `RunContext`.
 
     See `RunContext._run_state`.

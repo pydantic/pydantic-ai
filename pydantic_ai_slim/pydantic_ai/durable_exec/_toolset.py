@@ -30,7 +30,7 @@ from pydantic_core import PydanticCustomError, PydanticSerializationError, to_js
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
-from pydantic_ai._capability_state import CapabilityState, CapabilityStateStore, StateCopies, StateT
+from pydantic_ai._capability_state import CapabilityState, CapabilityStateValues, StateCopies, StateT
 from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
 from pydantic_ai._enqueue import (
     EnqueueGuard,
@@ -915,7 +915,7 @@ def cancel_not_supported_message(unit_noun: str, container_noun: str) -> str:
     )
 
 
-class UnitCapabilityState(CapabilityStateStore):
+class UnitCapabilityState(CapabilityStateValues):
     """The run's `CapabilityState` as code inside a durable unit sees it.
 
     The run's values live in the durable container's memory: an out-of-process unit (a Temporal activity) can't reach
@@ -964,7 +964,7 @@ class UnitCapabilityState(CapabilityStateStore):
 
 
 def unit_capability_state(
-    store: CapabilityStateStore | None, *, unit_noun: str, container_noun: str
+    store: CapabilityStateValues | None, *, unit_noun: str, container_noun: str
 ) -> UnitCapabilityState:
     """The capability state for code in a durable unit dispatched with `store`, the state of the run or of an outer unit."""
     if isinstance(store, UnitCapabilityState):

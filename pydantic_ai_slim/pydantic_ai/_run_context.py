@@ -53,7 +53,7 @@ _DurableOperationDispatch = Callable[
 
 if TYPE_CHECKING:
     from ._cancel import RunCancellation
-    from ._capability_state import CapabilityStateStore
+    from ._capability_state import CapabilityStateValues
     from .agent import Agent
     from .capabilities.abstract import AbstractCapability
     from .durable_exec._base import BaseDurabilityCapability
@@ -590,7 +590,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
     `loaded_capability_ids`.
     """
 
-    _run_state: CapabilityStateStore | None = field(default=None, repr=False)
+    _run_state: CapabilityStateValues | None = field(default=None, repr=False)
     """The run's [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] values, for internal use only.
 
     Shared by reference by every copy of the run's context, like `_activated_capabilities`. `None` outside a run, and a

@@ -149,7 +149,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::UnitCapabilityState._copies"
       ]
     },
-    "CapabilityStateStore": {
+    "CapabilityStateValues": {
       "engines": [
         "durable_exec"
       ],
@@ -160,7 +160,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
       ]
     },
-    "CapabilityStateStore.__init__": {
+    "CapabilityStateValues.__init__": {
       "engines": [
         "durable_exec"
       ],
@@ -172,7 +172,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::UnitCapabilityState.__init__"
       ]
     },
-    "CapabilityStateStore._get": {
+    "CapabilityStateValues._get": {
       "engines": [
         "durable_exec"
       ],
@@ -183,7 +183,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::UnitCapabilityState._get"
       ]
     },
-    "CapabilityStateStore._set": {
+    "CapabilityStateValues._set": {
       "engines": [
         "durable_exec"
       ],
@@ -194,7 +194,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::UnitCapabilityState._set"
       ]
     },
-    "CapabilityStateStore._snapshot": {
+    "CapabilityStateValues._snapshot": {
       "engines": [
         "durable_exec"
       ],
@@ -205,7 +205,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::UnitCapabilityState._snapshot"
       ]
     },
-    "CapabilityStateStore.apply_writes": {
+    "CapabilityStateValues.apply_writes": {
       "engines": [
         "durable_exec"
       ],
@@ -216,7 +216,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects"
       ]
     },
-    "CapabilityStateStore.snapshot": {
+    "CapabilityStateValues.snapshot": {
       "engines": [
         "durable_exec",
         "prefect"
