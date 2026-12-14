@@ -51,6 +51,10 @@ GUARDED_HTTP_CLIENTS = frozenset(
 
 REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     'pydantic_ai/_http.py': '`create_async_httpx2_client` is the factory every reviewed client is built with.',
+    'pydantic_ai/_egress.py': (
+        '`safe_download` under `Egress` builds its client here, on a transport that only the configured proxy '
+        'reaches; it validates every hop like the direct client does.'
+    ),
     'pydantic_ai/_ssrf.py': '`safe_download` builds its client with `create_async_httpx2_client` and validates every hop.',
     'pydantic_ai/_version_check.py': 'The update check fetches a fixed endpoint, not a model or client URL.',
     'pydantic_ai/providers/openai_codex.py': 'Model provider client; the caller supplies `http_client=`.',

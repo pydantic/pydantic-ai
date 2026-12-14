@@ -9,12 +9,14 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
+from pydantic_ai._egress import egress_fingerprint
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._mcp_apps import app_resource_uri
 from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ToolKindLike
+from pydantic_ai.network import Network
 from pydantic_ai.tools import RunContext, SpanReference, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
@@ -378,6 +380,10 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # `__init__` supplies the inert default when no reference was serialized.
         if (workspace_ref := ctx.workspace.ref) is not None:
             serialized['workspace_ref'] = workspace_ref
+        # An identifier only, never the proxy: its credentials stay out of the payload, and the unit rebuilds the
+        # proxy from the agent's capabilities and checks that it is this one.
+        if ctx.network.proxy is not None:
+            serialized['_egress_fingerprint'] = egress_fingerprint(ctx.network.proxy)
         # Only when set, so a payload for a run without a `user_id` is unchanged.
         if ctx.user_id is not None:
             serialized['user_id'] = ctx.user_id
@@ -433,6 +439,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
             ctx.__dict__['agent'] = agent
             ctx.__dict__['root_capability'] = agent.root_capability
             _restore_workspace(ctx, agent, engine_spec)
+        _restore_network(ctx, agent, engine_spec)
         # `pending_messages` isn't serialized across the boundary, and any code running inside a unit
         # (a tool, a `process_tool_call` hook, an `event_stream_handler`) has its result replayed
         # without re-running it, so an enqueue would be dropped.
@@ -444,6 +451,27 @@ class DurableRunContext(RunContext[AgentDepsT]):
             compaction_request_not_supported_message(engine_spec.durable_unit_noun, engine_spec.durable_container_noun)
         )
         return ctx
+
+
+def _restore_network(
+    ctx: DurableRunContext[Any], agent: AbstractAgent[Any, Any] | None, engine_spec: DurabilityEngineSpec
+) -> None:
+    """Rebuild `ctx.network` through the worker's capabilities, and refuse a run whose proxy they don't reproduce.
+
+    The proxy itself never crosses the boundary, since it carries credentials. A run under an `Egress` that the
+    worker's agent doesn't have, or has with another proxy, would otherwise download directly or through a
+    different proxy.
+    """
+    carried = ctx.__dict__.pop('_egress_fingerprint', None)
+    network = Network() if agent is None else agent.root_capability._configure_network(ctx, Network())  # pyright: ignore[reportPrivateUsage]
+    if (egress_fingerprint(network.proxy) if network.proxy is not None else None) != carried:
+        raise UserError(
+            f'Under {engine_spec.engine_name}, `Egress` comes from the capabilities the agent is built with, because '
+            f'each durable {engine_spec.durable_unit_noun} rebuilds it from them. This run used a different egress '
+            'proxy: configure `Egress` on the agent instead of passing it to the run.'
+        )
+    ctx.__dict__['network'] = network
+    ctx._expose_field('network')  # pyright: ignore[reportPrivateUsage]
 
 
 def _restore_workspace(ctx: RunContext[Any], agent: AbstractAgent[Any, Any], engine_spec: DurabilityEngineSpec) -> None:

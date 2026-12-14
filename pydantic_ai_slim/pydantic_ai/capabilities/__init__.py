@@ -47,7 +47,7 @@ from .compaction_threshold import CompactionThreshold
 from .content_filter import RaiseContentFilterError
 from .deferred_tool_handler import HandleDeferredToolCalls
 from .durable_operation import durable_operation
-from .egress import Egress, EgressProxy, EgressProxyParam
+from .egress import Egress, EgressProxy
 from .file_understanding import FileUnderstanding
 from .hooks import Hooks, HookTimeoutError
 from .image_generation import ImageGeneration
@@ -204,10 +204,9 @@ __all__ = [
     'CompactionThreshold',
     'NativeCompaction',
     'DynamicCapability',
+    'durable_operation',
     'Egress',
     'EgressProxy',
-    'EgressProxyParam',
-    'durable_operation',
     'RequestInput',
     'HandleDeferredToolCalls',
     'HistoryProcessor',

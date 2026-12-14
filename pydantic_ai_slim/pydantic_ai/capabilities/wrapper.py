@@ -18,6 +18,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.network import Network
 from pydantic_ai.tools import (
     AgentDepsT,
     AgentNativeTool,
@@ -404,6 +405,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def _prepare_workspace(self, ctx: RunContext[AgentDepsT], workspace: Workspace, *, explicit: bool) -> Workspace:
         return self.wrapped._prepare_workspace(ctx, workspace, explicit=explicit)
+
+    def _configure_network(self, ctx: RunContext[AgentDepsT], network: Network) -> Network:
+        return self.wrapped._configure_network(ctx, network)
 
     def get_default_run_id(self) -> str | None:
         return self.wrapped.get_default_run_id()

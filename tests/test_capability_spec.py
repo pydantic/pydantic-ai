@@ -46,7 +46,6 @@ from pydantic_ai.capabilities import (
     Citations,
     CompactionThreshold,
     Egress,
-    EgressProxy,
     FileUnderstanding,
     ImageGeneration,
     IncludeToolReturnSchemas,
@@ -1460,13 +1459,10 @@ def _open_nested_dataclass_defs(schema: dict[str, Any]) -> dict[str, Any]:
     """Drop the `additionalProperties: false` that Pydantic 2.14 adds to nested stdlib-dataclass definitions.
 
     From 2.14, the schema model's `extra='forbid'` also reaches the stdlib dataclasses it nests (the native
-    tool configs, `ToolOrOutput` and `EgressProxy`), where earlier versions left their definitions open. Dropping it from those
+    tool configs and `ToolOrOutput`), where earlier versions left their definitions open. Dropping it from those
     definitions keeps the snapshot stable across the supported pydantic range; every other definition keeps it.
     """
-    dataclass_names = {cls.__name__ for cls in _subclasses(AbstractNativeTool)} | {
-        ToolOrOutput.__name__,
-        EgressProxy.__name__,
-    }
+    dataclass_names = {cls.__name__ for cls in _subclasses(AbstractNativeTool)} | {ToolOrOutput.__name__}
     defs = {
         name: {k: v for k, v in definition.items() if not (name in dataclass_names and k == 'additionalProperties')}
         for name, definition in schema['$defs'].items()
@@ -1632,24 +1628,6 @@ def test_model_json_schema_with_capabilities():
                     },
                     'required': ['display_size'],
                     'title': 'ComputerTool',
-                    'type': 'object',
-                },
-                'EgressProxy': {
-                    'properties': {
-                        'url': {'title': 'Url', 'type': 'string'},
-                        'headers': {
-                            'anyOf': [{'additionalProperties': {'type': 'string'}, 'type': 'object'}, {'type': 'null'}],
-                            'default': None,
-                            'title': 'Headers',
-                        },
-                        'verify': {
-                            'anyOf': [{'type': 'string'}, {'type': 'boolean'}],
-                            'default': True,
-                            'title': 'Verify',
-                        },
-                    },
-                    'required': ['url'],
-                    'title': 'EgressProxy',
                     'type': 'object',
                 },
                 'FileSearchProviderSettings': {
@@ -3600,15 +3578,6 @@ def test_model_json_schema_with_capabilities():
                         'max_content_tokens': {
                             'anyOf': [{'type': 'integer'}, {'type': 'null'}],
                             'title': 'Max Content Tokens',
-                        },
-                        'proxy': {
-                            'anyOf': [
-                                {'$ref': '#/$defs/EgressProxy'},
-                                {'type': 'string'},
-                                {'const': False, 'type': 'boolean'},
-                                {'type': 'null'},
-                            ],
-                            'title': 'Proxy',
                         },
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},

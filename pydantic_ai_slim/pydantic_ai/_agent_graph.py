@@ -224,6 +224,7 @@ if TYPE_CHECKING:
     from .agent import Agent
     from .in_flight import InFlightRegistry
     from .models.instrumented import InstrumentationSettings
+    from .network import Network
     from .workspaces import Workspace, WorkspaceRef
 
 __all__ = (
@@ -1660,6 +1661,7 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
 
     # Resolved once before the graph starts; never changes during the run.
     workspace: Workspace
+    network: Network
     carried_workspace_ref: WorkspaceRef | None = None
     """The ref from history this run's responses record when it has no attached workspace; `None` after `'new'`."""
     adopted_response: _messages.ModelResponse | None = None
@@ -6819,6 +6821,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         _appended_messages=ctx.state.appended_messages,
         _output_submitter=_GraphOutputSubmitter(weakref.ref(ctx.state), weakref.ref(ctx.deps)),
         workspace=ctx.deps.workspace,
+        network=ctx.deps.network,
     )
     validation_context = build_validation_context(ctx.deps.validation_context, run_context)
     # Only `validation_context` may be passed to `replace`: it shallow-copies, preserving the shared

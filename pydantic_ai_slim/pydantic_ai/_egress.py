@@ -1,4 +1,4 @@
-"""Internal run-scoped egress state, proxy validation, HTTPX2 conversion, and capability-tree helpers."""
+"""Internal proxy validation and the HTTP client a proxied download uses."""
 
 from __future__ import annotations
 
@@ -6,34 +6,21 @@ import hashlib
 import importlib.util
 import re
 import ssl
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
+import sys
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Literal, overload
 from urllib.parse import urlsplit
 
 import httpx2
 
-from ._utils import is_str_dict, run_in_executor
-from .capabilities.abstract import AbstractCapability
-from .capabilities.combined import CombinedCapability, dispatch_capabilities
-from .capabilities.egress import Egress, EgressProxy, EgressProxyParam
-from .capabilities.wrapper import WrapperCapability
+from ._http import create_async_httpx2_client
+from ._utils import run_in_executor
 from .exceptions import UserError
-
-if TYPE_CHECKING:
-    from .tools import RunContext
+from .network import EgressProxy
 
 _PROXY_SCHEMES = ('http', 'https', 'socks5', 'socks5h')
 _SOCKS_SCHEMES = ('socks5', 'socks5h')
 _HTTP_HEADER_NAME_RE = re.compile(r"^[-!#$%&'*+.^_`|~0-9a-zA-Z]+$")
 _HTTP_HEADER_VALUE_RE = re.compile(r'^(?:[\x21-\x7e\x80-\xff]+(?:[ \t]+[\x21-\x7e\x80-\xff]+)*)?$')
-EGRESS_PROXY_PAYLOAD_KEY = 'egress_proxy_key'
-
-_CURRENT_EGRESS_PROXY: ContextVar[EgressProxy | None] = ContextVar(
-    'pydantic_ai._egress._CURRENT_EGRESS_PROXY', default=None
-)
 
 
 def _parse_proxy_url(url: str) -> httpx2.URL:
@@ -63,53 +50,9 @@ def validate_egress_proxy(proxy: EgressProxy) -> None:
             raise UserError(f'`EgressProxy.headers` entry {name!r} is not a valid HTTP header value.')
 
 
-def _coerce_mapping_proxy(data: Mapping[str, Any]) -> EgressProxy:
-    url = data.get('url')
-    raw_headers = data.get('headers')
-    verify = data.get('verify', True)
-    typed_headers: dict[str, str] | None = None
-    headers_ok = raw_headers is None
-    if is_str_dict(raw_headers) and all(isinstance(v, str) for v in raw_headers.values()):
-        typed_headers = {k: str(v) for k, v in raw_headers.items()}
-        headers_ok = True
-    if (
-        set(data) - {'url', 'headers', 'verify'}
-        or not isinstance(url, str)
-        or not headers_ok
-        or not isinstance(verify, bool | str | ssl.SSLContext)
-    ):
-        raise UserError(
-            'Invalid `EgressProxy` configuration: expected `url`, optional `headers`, and optional `verify`.'
-        )
-    return EgressProxy(url, headers=typed_headers, verify=verify)
-
-
-@overload
-def coerce_egress_proxy(proxy: EgressProxy | str | Mapping[str, Any]) -> EgressProxy: ...
-
-
-@overload
-def coerce_egress_proxy(proxy: Literal[False]) -> Literal[False]: ...
-
-
-@overload
-def coerce_egress_proxy(proxy: None) -> None: ...
-
-
-@overload
-def coerce_egress_proxy(proxy: EgressProxyParam | Mapping[str, Any]) -> EgressProxy | Literal[False] | None: ...
-
-
-def coerce_egress_proxy(proxy: EgressProxyParam | Mapping[str, Any]) -> EgressProxy | Literal[False] | None:
-    """Convert a string or spec mapping `proxy` to `EgressProxy` and validate any resulting `EgressProxy`."""
-    if proxy is None or proxy is False:
-        return proxy
-    if isinstance(proxy, str):
-        resolved = EgressProxy(proxy)
-    elif isinstance(proxy, Mapping):
-        resolved = _coerce_mapping_proxy(proxy)
-    else:
-        resolved = proxy
+def coerce_egress_proxy(proxy: EgressProxy | str) -> EgressProxy:
+    """Convert a proxy URL to an `EgressProxy` and validate the result."""
+    resolved = EgressProxy(proxy) if isinstance(proxy, str) else proxy
     validate_egress_proxy(resolved)
     return resolved
 
@@ -154,118 +97,66 @@ def to_httpx2_proxy(proxy: EgressProxy) -> httpx2.Proxy:
     )
 
 
-def current_egress_proxy() -> EgressProxy | None:
-    """Return the proxy in effect for the running agent run, or `None` when none is."""
-    return _CURRENT_EGRESS_PROXY.get()
+async def create_proxied_client(timeout: httpx2.Timeout, proxy: EgressProxy) -> httpx2.AsyncClient:
+    """Build the client a proxied download uses: every request goes through `proxy`, and nothing else is consulted.
+
+    Proxy mode fails closed: the environment's proxy variables, `NO_PROXY` and `.netrc` are not consulted, and a
+    proxy that refuses or cannot be reached is an error rather than a direct connection.
+    """
+    if sys.platform == 'emscripten':
+        raise UserError('Explicit egress proxies are not supported on Emscripten.')
+    httpx_proxy = to_httpx2_proxy(await prepare_egress_proxy_for_async(proxy))
+    # An explicit transport already ignores the proxy variables; its `trust_env` stays on for the destination's
+    # own TLS settings, such as `SSL_CERT_FILE`.
+    transport: httpx2.AsyncBaseTransport = httpx2.AsyncHTTPTransport(proxy=httpx_proxy)
+    if httpx_proxy.url.scheme in ('http', 'https') and any(
+        name.lower() != b'proxy-authorization' for name, _ in httpx_proxy.headers.raw
+    ):
+        transport = _CustomHeaderHTTPProxyTransport(transport)
+    client = create_async_httpx2_client(timeout=timeout, transport=transport)
+    # An explicit `auth` keeps HTTPX from applying `.netrc` credentials to the destination by itself.
+    client.auth = httpx2.Auth()
+    return client
 
 
-@contextmanager
-def set_current_egress_proxy(proxy: EgressProxy | None) -> Generator[None]:
-    """Make `proxy` the one in effect for the duration of the block, in this context and those it starts."""
-    token = _CURRENT_EGRESS_PROXY.set(proxy)
-    try:
-        yield
-    finally:
-        _CURRENT_EGRESS_PROXY.reset(token)
+class _CustomHeaderHTTPProxyTransport(httpx2.AsyncBaseTransport):
+    """Reject plain `http://` requests when `EgressProxy.headers` carries non-`Proxy-Authorization` headers.
+
+    `httpcore2`'s forward-HTTP proxy connection merges `proxy_headers` into the forwarded `GET http://...`
+    request, which HTTP proxies forward to the `http://` origin. Failing closed on plain `http://` keeps custom
+    proxy headers strictly on `https://` `CONNECT` handshakes.
+    """
+
+    def __init__(self, wrapped: httpx2.AsyncBaseTransport) -> None:
+        self._wrapped = wrapped
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url.scheme == 'http':
+            raise httpx2.ProxyError(
+                'Plain `http://` destinations cannot be requested when `EgressProxy.headers` sets custom headers '
+                '(other than `Proxy-Authorization`); use `https://` destinations or `Proxy-Authorization`.'
+            )
+        return await self._wrapped.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._wrapped.aclose()
 
 
-def resolve_egress_proxy(proxy: EgressProxyParam) -> EgressProxy | None:
-    """Return the validated proxy a call with `proxy` uses, or `None` when it should connect directly."""
-    coerced = coerce_egress_proxy(proxy)
-    if coerced is False:
-        return None
-    if coerced is None:
-        return current_egress_proxy()
-    return coerced
+def egress_fingerprint(proxy: EgressProxy) -> str:
+    """A non-secret, cross-process deterministic identifier for `proxy`, to check that a worker rebuilt the same one.
 
-
-def root_egress_node(root: AbstractCapability[Any] | None) -> Egress[Any] | None:
-    """Return the active `Egress` capability configured in `root`, unwrapping wrappers and combined groupings."""
-    if root is None or root.defer_loading is True:
-        return None
-    if isinstance(root, Egress):
-        return root
-    if isinstance(root, WrapperCapability):
-        return root_egress_node(root.wrapped)
-    if isinstance(root, CombinedCapability):
-        for child in reversed(dispatch_capabilities(root)):
-            if (child_node := root_egress_node(child)) is not None:
-                return child_node
-    return None
-
-
-def root_egress_proxy(root: AbstractCapability[Any] | None) -> EgressProxy | None:
-    """Return the active `EgressProxy` configured in `root`, unwrapping wrappers and combined groupings."""
-    node = root_egress_node(root)
-    return node.proxy if node is not None else None
-
-
-def root_egress_endpoint_id(root: AbstractCapability[Any] | None) -> str | None:
-    """Return the non-secret, deterministic endpoint & scope ID for `root`'s active `Egress`, or `None`."""
-    node = root_egress_node(root)
-    return egress_proxy_endpoint_id(node.proxy, capability_id=node.id) if node is not None else None
-
-
-def _reject_unserializable_durable_verify(proxy: EgressProxy) -> None:
-    if isinstance(proxy.verify, ssl.SSLContext):
-        raise UserError(
-            '`EgressProxy.verify` cannot be an `ssl.SSLContext` under durable execution because a live SSL context '
-            'cannot be verified or fingerprinted across runs; pass a CA bundle path or boolean `verify` instead.'
-        )
-
-
-def check_construction_egress(
-    run_root: AbstractCapability[Any] | None,
-    construction_root: AbstractCapability[Any] | None,
-    *,
-    engine_name: str,
-    durable_unit_noun: str,
-) -> None:
-    """Reject a run-level, inherited, or `SSLContext`-backed `Egress` proxy durable units cannot safely reconstruct."""
-    run_node = root_egress_node(run_root)
-    construction_node = root_egress_node(construction_root)
-    effective_proxy = run_node.proxy if run_node is not None else current_egress_proxy()
-    if effective_proxy is not None:
-        _reject_unserializable_durable_verify(effective_proxy)
-    run_identity = (run_node.id, run_node.proxy) if run_node is not None else (None, effective_proxy)
-    construction_identity = (
-        (construction_node.id, construction_node.proxy) if construction_node is not None else (None, None)
-    )
-    if run_identity != construction_identity:
-        raise UserError(
-            f'Under {engine_name}, `Egress` comes from the capabilities the agent is built with, '
-            f'because each durable {durable_unit_noun} restores or keys it from them. '
-            'This run selected or inherited a different egress proxy; configure `Egress` directly on the agent '
-            'instead of passing, inheriting, or resolving it per run.'
-        )
-
-
-@contextmanager
-def restore_run_egress_proxy(ctx: RunContext[Any] | None) -> Generator[None]:
-    """Restore the run's active `Egress` proxy inside an out-of-context durable unit (e.g. a Temporal activity)."""
-    proxy = None if ctx is None or current_egress_proxy() is not None else root_egress_proxy(ctx.root_capability)
-    if proxy is None:
-        yield
-        return
-    with set_current_egress_proxy(proxy):
-        yield
-
-
-def egress_proxy_endpoint_id(proxy: EgressProxy, *, capability_id: str | None = 'egress') -> str:
-    """Return a non-secret, cross-process deterministic SHA-256 identifier for `proxy` and its authorization scope `id`."""
-    _reject_unserializable_durable_verify(proxy)
+    It holds no credential: the password and header values are left out, and only whether a password is set is kept.
+    """
     parsed = urlsplit(proxy.url)
-    header_names = sorted({k.lower() for k in (proxy.headers or ())})
     material = repr(
         (
-            capability_id,
             parsed.scheme.lower(),
             parsed.hostname,
             parsed.port,
             parsed.username,
             parsed.password is not None,
-            header_names,
-            proxy.verify,
+            sorted({name.lower() for name in proxy.headers or ()}),
+            type(proxy.verify).__name__ if isinstance(proxy.verify, ssl.SSLContext) else proxy.verify,
         )
     )
     return hashlib.sha256(material.encode()).hexdigest()

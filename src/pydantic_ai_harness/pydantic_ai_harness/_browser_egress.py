@@ -14,13 +14,29 @@ import ipaddress
 import socket
 from dataclasses import dataclass, replace
 from time import monotonic
-from typing import Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
 from urllib.parse import urlparse
 
 import idna
 
 from pydantic_ai._ssrf import is_cloud_metadata_ip, is_private_ip
 from pydantic_ai.exceptions import UserError
+
+if TYPE_CHECKING:
+    from pydantic_ai.tools import RunContext
+
+
+def refuse_under_egress(ctx: RunContext[Any], capability: str) -> None:
+    """Raise `UserError` when the run is under `Egress`, which no browser capability routes through yet.
+
+    A browser that connected anyway would be a direct path around the proxy, so it is refused before it launches.
+    """
+    if ctx.network.proxy is not None:
+        raise UserError(
+            f'`{capability}` cannot run under `Egress`: its browser does not go through the egress proxy, so it '
+            'would connect directly. Remove `Egress` from this run to use the browser.'
+        )
+
 
 PRIVATE_ADDRESS_REASON = 'blocked private or link-local address'
 UNRESOLVED_REASON = 'host that did not resolve, so the private-address block could not clear it'

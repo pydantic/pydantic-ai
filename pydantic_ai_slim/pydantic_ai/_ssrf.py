@@ -18,7 +18,9 @@ from urllib.parse import unquote, urljoin, urlparse, urlunparse
 import httpx2
 import idna
 
+from ._egress import create_proxied_client
 from ._http import create_async_httpx2_client, legacy_httpx as _legacy_httpx
+from ._run_context import get_current_run_context
 from ._utils import run_in_executor
 
 __all__ = ['safe_download']
@@ -768,6 +770,12 @@ async def safe_download(
     8. Keeps server-set cookies isolated by original hostname rather than the
        resolved-IP URL used for the network request
 
+    Inside an agent run under [`Egress`][pydantic_ai.capabilities.Egress], steps 3, 4 and 6 become the proxy's:
+    the request goes to the proxy with the hostname the URL names, so nothing is resolved here and a name that only
+    resolves on the proxy's network still works. The protocol, domain-list, literal cloud-metadata address,
+    redirect and `max_bytes` checks are unchanged, and `allow_local` no longer applies, since other addresses and
+    DNS resolution are the proxy's to judge.
+
     Args:
         url: The URL to download from.
         allow_local: If True, allows requests to private/internal IP addresses.
@@ -820,27 +828,22 @@ async def safe_download(
     effective_headers: dict[str, str] = dict(headers) if headers else {}
     cookie_jars: dict[str, httpx2.Cookies] = {}
 
-    async with create_async_httpx2_client(timeout=httpx2.Timeout(timeout, connect=5)) as client:
+    client_timeout = httpx2.Timeout(timeout, connect=5)
+    run_context = get_current_run_context()
+    proxy = run_context.network.proxy if run_context is not None else None
+    if proxy is None:
+        # The direct path calls the factory exactly as it always has.
+        client = create_async_httpx2_client(timeout=client_timeout)
+    else:
+        client = await create_proxied_client(client_timeout, proxy)
+    async with client:
         while True:
             # Check domain restrictions on every hop, before resolving, so a rejected host
             # is rejected for that reason wherever it points
             hostname, *_ = extract_host_and_port(current_url)
             _check_domain(hostname, allowed_domains=allowed_domains, blocked_domains=blocked_domains)
 
-            # Validate and resolve the current URL
-            resolved = await validate_and_resolve_url(current_url, allow_local)
-
-            # Build URL with resolved IP
-            request_url = build_url_with_ip(resolved)
-
-            # For HTTPS, set sni_hostname so TLS uses the original hostname for SNI
-            # and certificate validation, even though we're connecting to the resolved IP.
-            # RFC 6066 section 3 restricts TLS SNI `HostName` to DNS names, and `ssl` sends none for an IP address.
-            # A zone-scoped literal such as `fe80::1%eth0` is not one to `ssl`, so it names the address without its zone.
-            extensions: dict[str, str] = {}
-            if resolved.is_https:
-                literal = _parse_ip(_decode_zone_id(resolved.hostname))
-                extensions['sni_hostname'] = resolved.hostname if literal is None else str(literal)
+            resolved, request_url, extensions = await _hop_target(current_url, allow_local, proxy is not None)
 
             request_headers = _hop_request_headers(effective_headers, resolved, max_bytes)
 
@@ -879,6 +882,56 @@ async def safe_download(
                 return await _read_final_response(response, max_bytes)
             finally:
                 await response.aclose()
+
+
+async def _hop_target(current_url: str, allow_local: bool, proxied: bool) -> tuple[ResolvedUrl, str, dict[str, str]]:
+    """Work out where one hop of a download goes: the validated URL, the URL to request, and its request extensions.
+
+    Without a proxy the request goes to the address the hostname resolved to. With one, the proxy gets the hostname as
+    written: a locally resolved address would both miss a name only the proxy resolves and bypass its access list.
+    """
+    if proxied:
+        resolved = _unresolved_url(current_url)
+        return resolved, _build_url(resolved, resolved.hostname), {}
+    resolved = await validate_and_resolve_url(current_url, allow_local)
+    extensions: dict[str, str] = {}
+    # For HTTPS, set sni_hostname so TLS uses the original hostname for SNI
+    # and certificate validation, even though we're connecting to the resolved IP.
+    # RFC 6066 section 3 restricts TLS SNI `HostName` to DNS names, and `ssl` sends none for an IP address.
+    # A zone-scoped literal such as `fe80::1%eth0` is not one to `ssl`, so it names the address without its zone.
+    if resolved.is_https:
+        literal = _parse_ip(_decode_zone_id(resolved.hostname))
+        extensions['sni_hostname'] = resolved.hostname if literal is None else str(literal)
+    return resolved, build_url_with_ip(resolved), extensions
+
+
+_NUMERIC_HOST = re.compile(r'(?:\d+|0[xX][0-9a-fA-F]*)(?:\.(?:\d+|0[xX][0-9a-fA-F]*))*')
+"""Hosts made only of decimal or hex numbers, the shapes `inet_aton` reads as an IPv4 address."""
+
+
+def _unresolved_url(url: str) -> ResolvedUrl:
+    """Validate `url` without resolving its hostname, for a download whose proxy resolves it.
+
+    The proxy reads the host as written, so a spelling this module would not recognize as an address or a listed
+    name but a proxy might (a percent-encoded name, `2852039166` or `0xa9fea9fe` for an IPv4 address) is refused
+    rather than passed on: the domain lists and the metadata check would not have seen what the proxy resolves.
+
+    Raises:
+        ValueError: If the URL is malformed, its host is spelled in a form that is not a plain name or a canonical IP
+            literal, or the host is a cloud metadata address, which is refused whatever the proxy would allow.
+    """
+    hostname, path, port, is_https = extract_host_and_port(url)
+    address = _decode_zone_id(hostname)
+    try:
+        ipaddress.ip_address(address)
+        is_ip_literal = True
+    except ValueError:
+        is_ip_literal = False
+    if not is_ip_literal and ('%' in hostname or _NUMERIC_HOST.fullmatch(hostname)):
+        raise ValueError(f'Invalid URL: the host "{hostname}" is not a plain name or a canonical IP literal.')
+    if is_cloud_metadata_ip(address):
+        raise ValueError(f'Access to cloud metadata service ({hostname}) is blocked for security reasons.')
+    return ResolvedUrl(resolved_ip=hostname, hostname=hostname, port=port, is_https=is_https, path=path)
 
 
 def _cookie_scope_request(resolved: ResolvedUrl) -> httpx2.Request:

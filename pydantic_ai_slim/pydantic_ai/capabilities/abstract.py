@@ -37,6 +37,7 @@ from pydantic_ai.messages import (
     UserContent,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.network import Network
 from pydantic_ai.tools import (
     AgentDepsT,
     AgentNativeTool,
@@ -334,13 +335,6 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     Internal, in-tree only. The durability capabilities set it, since an agent runs under one durable
     engine. The agent checks it before binding anything, so a configuration it refuses has not yet
     registered durable operations.
-    """
-
-    _undeferrable_reason: ClassVar[str | None] = None
-    """Why this capability applies to the whole run and cannot be placed under `defer_loading=True`.
-
-    Internal, in-tree only. Run-scoped capabilities such as [`Egress`][pydantic_ai.capabilities.Egress] set it so
-    `Agent` rejects `defer_loading=True` on them or on a wrapper or group containing them.
     """
 
     _durable_operations_need_id: ClassVar[bool] = True
@@ -1083,6 +1077,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Private: durability capabilities use it to route workspace calls through durable units.
         """
         return workspace
+
+    def _configure_network(self, ctx: RunContext[AgentDepsT], network: Network) -> Network:
+        """Derive the run's [`Network`][pydantic_ai.network.Network] from `network`; called once per run.
+
+        Private for now: [`Egress`][pydantic_ai.capabilities.Egress] uses it to route the run's fetches through a proxy.
+        """
+        return network
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """Wrap the agent's assembled toolset, or return None to leave it unchanged.

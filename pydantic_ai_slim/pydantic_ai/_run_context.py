@@ -44,6 +44,7 @@ from ._run_durability import RunDurability
 from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
+from .network import Network
 
 _DurableOperationDispatch = Callable[
     ['RunContext[Any]', tuple[Any, ...], dict[str, Any]],
@@ -372,6 +373,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
     [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeModelSettings] the session was opened
     with, for the whole session (realtime settings are fixed at connect time).
     """
+    network: Network = field(default_factory=Network)
+    """The run's [`Network`][pydantic_ai.network.Network]: where its requests go, as configured by its capabilities."""
     workspace: Workspace = field(default_factory=no_workspace)
     """The run's [`Workspace`](../workspace.md): the one passed as `workspace=`, else the first a capability supplies.
 

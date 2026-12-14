@@ -1598,6 +1598,11 @@ navigation:
             slug: "api/pydantic-ai/run"
             aliases:
               - "api/run"
+          - page: "network"
+            path: "api/network.md"
+            slug: "api/pydantic-ai/network"
+            aliases:
+              - "api/network"
           - page: "workspaces"
             path: "api/workspaces.md"
             slug: "api/pydantic-ai/workspaces"

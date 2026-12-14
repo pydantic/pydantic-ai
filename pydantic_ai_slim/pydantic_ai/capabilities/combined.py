@@ -20,6 +20,7 @@ from pydantic_ai._instructions import (
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.network import Network
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -604,6 +605,11 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in reversed(self._dispatch):
             workspace = capability._prepare_workspace(ctx, workspace, explicit=explicit)
         return workspace
+
+    def _configure_network(self, ctx: RunContext[AgentDepsT], network: Network) -> Network:
+        for capability in self._dispatch:
+            network = capability._configure_network(ctx, network)
+        return network
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         wrapped = toolset
@@ -1541,8 +1547,3 @@ def _capability_active(capability: AbstractCapability[AgentDepsT], ctx: RunConte
     # `_build_run_capabilities`), which is also the key they're registered under, so we read
     # it directly rather than resolving the instance back to its run-local registry id.
     return capability.id is not None and ctx._is_deferred_capability_dispatch_active(capability.id)  # pyright: ignore[reportPrivateUsage]
-
-
-def dispatch_capabilities(combined: CombinedCapability[AgentDepsT]) -> Sequence[AbstractCapability[AgentDepsT]]:
-    """Return `combined`'s ordered hook dispatch sequence."""
-    return combined._dispatch  # pyright: ignore[reportPrivateUsage]
