@@ -533,7 +533,7 @@ def _resolve_paths(args: argparse.Namespace) -> None:
     """Resolve `--database`, `--token-file`, and a spec-file `--agent` against the launch directory."""
     if args.database is not None:
         # Before `--worktree` changes directory, so a restart after `/update` reopens the same database.
-        args.database = args.database.resolve()
+        args.database = args.database.absolute()
     if args.token_file is not None:
         args.token_file = args.token_file.resolve()  # Also before `--worktree` changes directory.
     if args.agent is not None:

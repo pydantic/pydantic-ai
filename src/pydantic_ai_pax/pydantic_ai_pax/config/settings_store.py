@@ -144,6 +144,8 @@ class SettingsStore:
     def __init__(self, path: Path | None = None) -> None:
         """Open or initialize a settings database at an explicit or user path."""
         self.path: Path = path or config_dir() / 'config.db'
+        self.typed_path: Path = self.path
+        """`path` as given, kept when `path` is later resolved: a command can name either spelling."""
         if os.name == 'nt':
             self.path.parent.mkdir(parents=True, exist_ok=True)
         else:

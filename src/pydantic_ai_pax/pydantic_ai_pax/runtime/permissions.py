@@ -142,8 +142,8 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
-    name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
-    project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's `.git/hooks/` and
+    name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, as typed and
+    resolved, every project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's `.git/hooks/` and
     Git config files, including a submodule's, the files Pax keeps beside the `store`'s settings database (its
     saved conversations, plans, code mode's state, work logs, prompt history, and logs), and the folders
     `pax sessions` finds live processes through, each as written and resolved.
@@ -152,27 +152,14 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     folder = config_dir()
     directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
     if store is not None:
-        directories.append(store.plugins_dir)
+        directories += [store.plugins_dir, store.typed_path.parent / 'plugins']
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
     directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
     directories += discovery_directories() or ()
     patterns = [form for directory in directories for form in _spellings(directory)]
     if store is not None:
-        # The database's `-wal`, `-shm`, and `-journal` files too.
-        patterns += [f'{form}*' for form in _spellings(store.path)]
-        # What Pax keeps by name beside the database: named one by one, since the folder `--database` names can be the
-        # project's own.
-        siblings = (
-            'sessions.db*',
-            'plan.db*',
-            'sessions.repl',
-            'work-logs',
-            'input-history',
-            'telemetry.log*',
-            'asyncio.log*',
-        )
-        patterns += [f'{directory}/{name}' for directory in _spellings(store.path.parent) for name in siblings]
+        patterns += _store_patterns(store)
     patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
     # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
@@ -185,6 +172,26 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
         for leaf in ('config', 'config.worktree', 'hooks')
     ]
     return tuple(dict.fromkeys(patterns))
+
+
+def _store_patterns(store: SettingsStore) -> list[str]:
+    """The `store`'s settings database and the files Pax keeps beside it, as typed and as resolved."""
+    databases = dict.fromkeys((store.path, store.typed_path))
+    # The database's `-wal`, `-shm`, and `-journal` files too.
+    patterns = [f'{form}*' for database in databases for form in _spellings(database)]
+    # Named one by one, since the folder `--database` names can be the project's own.
+    siblings = (
+        'sessions.db*',
+        'plan.db*',
+        'sessions.repl',
+        'work-logs',
+        'input-history',
+        'telemetry.log*',
+        'asyncio.log*',
+    )
+    for database in databases:
+        patterns += [f'{directory}/{name}' for directory in _spellings(database.parent) for name in siblings]
+    return patterns
 
 
 def _spellings(path: Path) -> list[str]:

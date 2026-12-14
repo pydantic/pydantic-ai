@@ -704,10 +704,27 @@ async def test_auto_asks_before_hiding_a_live_session(tmp_path: Path, config_hom
     assert RAN == []
 
 
+@pytest.mark.parametrize('name', ['config.db', 'sessions.db'])
+async def test_auto_asks_before_a_write_through_a_symlinked_database_folder(
+    tmp_path: Path, config_home: Path, name: str
+) -> None:
+    """The folder `--database` named is spelled as typed and resolved, as `cli` resolves the store's path."""
+    config_home.mkdir(parents=True)
+    (tmp_path / 'real').mkdir()
+    (tmp_path / 'link').symlink_to(tmp_path / 'real', target_is_directory=True)
+    store = SettingsStore(tmp_path / 'link' / 'config.db')
+    store.path = store.path.resolve()
+    command = f'echo x > {tmp_path}/link/{name}'
+    person = await run(tmp_path, ('run_command', {'command': command}), store=store)
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == command
+
+
 async def test_auto_runs_a_write_to_other_files_beside_a_database_elsewhere(tmp_path: Path, config_home: Path) -> None:
     (tmp_path / 'db').mkdir()
     person = await run(tmp_path, write('db/notes.txt'), store=SettingsStore(tmp_path / 'db' / 'config.db'))
     assert person.asked == []
+    assert (tmp_path / 'db' / 'notes.txt').read_text() == '{}'
 
 
 async def test_auto_asks_before_a_write_to_the_default_folder(tmp_path: Path, config_home: Path) -> None:
