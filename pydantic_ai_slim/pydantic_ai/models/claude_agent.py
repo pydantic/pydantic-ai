@@ -160,15 +160,14 @@ class ClaudeAgentModel(AnthropicModel):
         self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
     ) -> tuple[ModelSettings | None, ModelRequestParameters]:
         model_settings, model_request_parameters = super().prepare_request(model_settings, model_request_parameters)
-        if (
-            model_request_parameters.native_tools
-            and resolve_tool_choice(model_settings, model_request_parameters) == 'none'
-        ):
-            # With no function tools, the request carries no `tool_choice` to say so, and Claude Code would search.
-            model_request_parameters = replace(model_request_parameters, native_tools=[])
         # Ignored, with a warning or silently, so they're left out of the request rather than refused by the check in
         # `_messages_create_params`.
         ignored = self.unsupported_settings | _WARNED_ANTHROPIC_SETTINGS | _IGNORED_ANTHROPIC_SETTINGS
+        if resolve_tool_choice(model_settings, model_request_parameters) == 'none':
+            # With no function tools, the request carries no `tool_choice` to say so, and Claude Code would search,
+            # or offer the user's own MCP servers.
+            model_request_parameters = replace(model_request_parameters, native_tools=[])
+            ignored |= {'claude_agent_inherit_mcp_servers'}
         settings = {name: value for name, value in (model_settings or {}).items() if name not in ignored}
         return cast(ModelSettings, settings), model_request_parameters
 

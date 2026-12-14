@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
@@ -52,9 +51,11 @@ def no_status_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_claude_agent_sessions, '_MCP_STATUS_POLL', 0)
 
 
-def claude_agent(*responses: FakeResponse, **script: Any) -> tuple[ClaudeAgentModel, FakeClaudeCode]:
-    script.setdefault('mcp_servers', SERVERS)
-    fake = FakeClaudeCode(list(responses), **script)
+def claude_agent(
+    *responses: FakeResponse, mcp_servers: list[str] | None = None, pending_polls: int = 0
+) -> tuple[ClaudeAgentModel, FakeClaudeCode]:
+    servers = SERVERS if mcp_servers is None else mcp_servers
+    fake = FakeClaudeCode(list(responses), mcp_servers=servers, pending_polls=pending_polls)
     provider = ClaudeAgentProvider()
     provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
     return ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0}), fake
@@ -329,6 +330,17 @@ async def test_a_result_claude_code_reports_while_the_next_call_is_streaming():
     )
     calls = [part for part in response.parts if isinstance(part, NativeToolCallPart)]
     assert [call.args_as_dict()['tool_args'] for call in calls] == snapshot([{'thread': 'one'}, {'thread': 'two'}])
+
+
+async def test_tool_choice_none_brings_no_servers_to_an_agent_without_tools():
+    """With no tools to send, the request carries no `tool_choice` to say none: the servers stay off all the same."""
+    model, fake = claude_agent(FakeResponse([text('One.')]))
+
+    await Agent(model).run('Hi', model_settings={**ALL, 'tool_choice': 'none'})
+
+    assert fake.discoveries == []
+    [session] = fake.sessions
+    assert (session.options.strict_mcp_config, session.options.disallowed_tools) == (True, [])
 
 
 async def test_tool_choice_none_brings_no_servers():
