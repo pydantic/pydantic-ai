@@ -3778,6 +3778,43 @@ async def test_dump_load_roundtrip_openai_chat_extra_content(allow_model_request
 
 
 @requires_ag_ui('0.1.11')
+def test_dump_load_merged_text_keeps_the_provider_fields_it_can() -> None:
+    """A text whose parts carry no kept `provider_details` key still keeps its `provider_name` and `canonical_system`.
+
+    Parts that agree on their fields keep them when they merge. A lone part whose `provider_details` the carrier
+    filters out entirely, such as grounding data, reloads with the provider that issued it and no details.
+
+    It is a unit test on hand-built responses: it pins the persisted format and the merge rule, which no recorded request shows.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Look it up')]),
+        ModelResponse(
+            parts=[TextPart('Grounded.', provider_name='google', provider_details={'grounding': 'chunk'})],
+            provider_name='google',
+            canonical_system='google-cloud',
+        ),
+        ModelRequest(parts=[UserPromptPart(content='Again')]),
+        ModelResponse(
+            parts=[
+                TextPart('Found it. ', provider_name='openai', provider_details={'phase': 'final_answer'}),
+                TextPart('Paris.', provider_name='openai', provider_details={'phase': 'final_answer'}),
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+
+    grounded, agreed = reloaded[1], reloaded[3]
+    assert isinstance(grounded, ModelResponse) and isinstance(agreed, ModelResponse)
+    assert grounded.parts == [TextPart('Grounded.', provider_name='google')]
+    assert (grounded.provider_name, grounded.canonical_system) == ('google', 'google-cloud')
+    assert agreed.parts == [
+        TextPart('Found it. Paris.', provider_name='openai', provider_details={'phase': 'final_answer'})
+    ]
+
+
+@requires_ag_ui('0.1.11')
 def test_a_thinking_parts_empty_provider_details_survive_the_round_trip() -> None:
     """A thinking part's empty `provider_details` reload as `{}`, as they do on `main`: only text and tool-call parts are filtered.
 
@@ -3879,7 +3916,8 @@ def test_dump_load_part_provider_fields() -> None:
 @pytest.mark.parametrize(
     'claim',
     [
-        pytest.param('{"thought_signature": "c2ln"}', id='not-json-claim'),
+        pytest.param('{', id='not-json-claim'),
+        pytest.param('{"thought_signature": "c2ln"}', id='json-without-namespace'),
         pytest.param({'provider_details': {'thought_signature': 'c2ln'}}, id='not-namespaced'),
         pytest.param({'pydantic_ai': {'text': 'c2ln'}}, id='text-not-an-object'),
         pytest.param({'pydantic_ai': {'text': {'0': 'c2ln'}}}, id='text-entry-not-an-object'),
@@ -3935,6 +3973,8 @@ async def test_dump_gemini_thought_signatures_below_0_1_11(allow_model_requests:
     """Before 0.1.11 there's no `encrypted_value` to carry the signatures in, so they're lost.
 
     The dump doesn't warn: the loss predates the carrier, so warning would change what a dump for an old client does.
+
+    It is a unit test on a mocked Google client: the claim is about what the adapter carries across a round trip, which no recorded exchange with the provider shows.
     """
     history = await _gemini_history(mocker)
     with warnings.catch_warnings():
@@ -3957,6 +3997,8 @@ async def test_dump_load_confirmed_computer_call_goes_back_as_a_plain_call(
     Gemini's reply to its own flagged call says whether a person confirmed it, which the result's `metadata` holds and
     AG-UI doesn't carry. Replayed as Gemini's call, the approved call that ran would go back as unconfirmed; without its
     provider fields it goes back as a plain `computer` call with its result.
+
+    It is a unit test on a mocked Google client and a screen double: the confirmation flow and the screen can't be recorded as one provider request.
     """
     flagged = {'decision': 'require_confirmation', 'explanation': 'It sends a message.'}
     model, generate = _gemini_model(
@@ -4219,6 +4261,8 @@ async def test_reload_sends_native_parts_to_the_other_google_transport_as_the_se
     A response that holds native code execution parts beside a signed text or function call goes to a model on the
     other transport as it does without a round trip, and as it does without the carrier: the same request, so the
     restored `canonical_system` decides nothing the original history didn't.
+
+    It is a unit test on mocked Google clients: the claim is that two renderings are equal, which a recording of one exchange can't show.
     """
 
     def google_model(kind: str) -> GoogleModel:
@@ -4340,6 +4384,8 @@ async def test_dump_sends_the_client_only_the_provider_details_replay_needs(
     A private tool's call and return are left out of what the client is sent. The answer's `provider_details` also
     holds the grounding chunk text the tool retrieved, which no model replays, so it stays off the wire, while the
     thought signature still comes back and is sent again.
+
+    It is a unit test on a hand-built history and a mocked Google client: the claim is about what `dump_messages` leaves off the carrier before any request is made, which a recording wouldn't show.
     """
     chunk = 'PRIVATE-CHUNK-TEXT'
     history: list[ModelMessage] = [
@@ -4385,6 +4431,8 @@ async def test_reload_keeps_the_signature_of_a_text_beside_a_part_with_no_replay
 
     Gemini can put its grounding citations on one text part and the thought signature on the next. They reload as one
     text, which keeps the signature rather than dropping it because the two parts differ in their other fields.
+
+    It is a unit test on hand-built parts and a mocked Google client: it pins the adapter's merge rule, not a provider exchange.
     """
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='Look it up')]),
@@ -4423,7 +4471,10 @@ async def test_reload_keeps_the_signature_of_a_text_beside_a_part_with_no_replay
 async def test_a_tool_calls_provider_details_beyond_the_kept_set_stay_off_the_client(
     details: dict[str, object], allow_model_requests: None
 ) -> None:
-    """The dump carries only what `sanitize_messages` keeps for a client-held history, so nothing else reaches the client or the model."""
+    """The dump carries only what `sanitize_messages` keeps for a client-held history, so nothing else reaches the client or the model.
+
+    It is a unit test on hand-built provider details and a mocked OpenAI client: it inspects the request the client's history builds, with values no real provider issued.
+    """
     history = _openai_history(
         TextPart(content='Checking.'),
         ToolCallPart(
