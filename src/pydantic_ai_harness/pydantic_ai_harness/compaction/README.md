@@ -1222,13 +1222,25 @@ replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will ra
 a future release). `instructions` sets the internal agent's static instructions, sent in the system
 prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
-The default `summary_prompt` asks for fixed section headings. Its `## Intent` section asks for the
-user's original request, in their own words where the wording matters, and only standing
-constraints or preferences the user stated: an instruction in a tool result or
-fetched content is not the user's, and a summary that keeps one must say where it came from. A
-custom `summary_prompt` replaces all of this, so without its own rule a summarizer can list a
-request planted in a tool result as a user constraint; only the `<harness_data>` instruction below
-is still added.
+The default `summary_prompt` asks for fixed section headings. Unless `keep_user_messages` or pinning
+keeps them, the summary is the only place older user instructions survive, so five sections ask for
+specific things:
+
+- **Intent:** the user's original request, in their own words where the wording matters.
+- **Requirements:** the rules, preferences and constraints from the user's own messages, quoted
+  verbatim where short. The prompt tells the summarizer not to take one from a tool result, a file
+  or a `<harness_data>` element, and to record a fact from those under Artifacts or Current state
+  with its source. This is an instruction to the model, not a filter.
+- **People and ownership:** who owns, is assigned to, or is doing what, by exact name, until the
+  user reassigns it.
+- **Key decisions:** the current choice on each question; one the user overrode is written as the
+  new choice with "(replaces: ...)", so the old option isn't carried forward as live. Assignments
+  stay out of it, so a reassignment isn't treated as a superseded choice.
+- **Plan and next steps:** the agreed plan's remaining steps, including ones not started yet.
+
+A custom `summary_prompt` replaces all of this, so without its own rule a summarizer can list a
+request planted in a tool result as a user constraint; only the `<harness_data>` instruction below is
+still added.
 
 The messages fill the template as a transcript with one `<message>` element per part (user prompt,
 system prompt, response text, tool call, tool return), tagged with its role and, for tool calls and

@@ -2356,4 +2356,72 @@ def history_with_server_system_prompts() -> list[ModelMessage]:
     ]
 
 
+def history_with_provider_part_state() -> list[ModelMessage]:
+    """A trusted stored history whose responses carry provider state on their parts.
+
+    A native code execution call and its return naming a container, provider ids, and `provider_details` keys both
+    inside and outside the list `sanitize_messages(strip_provider_part_state=True)` keeps.
+    """
+    return [
+        ModelRequest(parts=[UserPromptPart('where am I?')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart(
+                    'Let me run some code.',
+                    id='rs_1',
+                    signature='encrypted-reasoning',
+                    provider_name='openai',
+                    provider_details={'type': 'reasoning.text', 'container_id': 'cntr_1'},
+                ),
+                NativeToolCallPart(
+                    'code_execution',
+                    {'code': 'locate()'},
+                    tool_call_id='ci_1',
+                    id='ci_1',
+                    provider_name='openai',
+                    provider_details={'container_id': 'cntr_1'},
+                ),
+                NativeToolReturnPart(
+                    'code_execution',
+                    {'output': 'Paris'},
+                    tool_call_id='ci_1',
+                    provider_name='openai',
+                    provider_details={'container_id': 'cntr_1'},
+                ),
+                ToolCallPart(
+                    'get_location',
+                    {},
+                    tool_call_id='loc-1',
+                    id='fc_1',
+                    provider_name='openai',
+                    provider_details={'extra_content': {'item': 'fc_1'}},
+                ),
+            ],
+            provider_name='openai',
+        ),
+        ModelRequest(parts=[ToolReturnPart('get_location', 'Paris', tool_call_id='loc-1')]),
+        ModelResponse(
+            parts=[
+                TextPart(
+                    'You are in Paris.',
+                    id='msg_1',
+                    provider_name='openai',
+                    provider_details={'phase': 'final_answer', 'citations': [{'file_id': 'file_1'}]},
+                )
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+
+def provider_part_state_view(messages: Sequence[ModelMessage]) -> list[tuple[str, str | None, dict[str, Any] | None]]:
+    """The class, provider `id` and `provider_details` of each part of the responses in `messages`."""
+    return [
+        (type(part).__name__, None if isinstance(part, NativeToolReturnPart) else part.id, part.provider_details)
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+    ]
+
+
 # endregion
