@@ -74,7 +74,7 @@ _ON_OPENAI_SCHEMA = ModelProfile(json_schema_transformer=OpenAIJsonSchemaTransfo
 
 
 def _vercel_profile(model_name: str) -> ModelProfile:
-    """Vercel's profile for the name, with the fields it sets on top of the OpenAI transformer baseline."""
+    """Vercel's resolved profile for the name, asserting there is one."""
     profile = VercelProvider.model_profile(model_name)
     assert profile is not None
     return profile
