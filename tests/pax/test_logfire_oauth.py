@@ -21,7 +21,7 @@ from pydantic import JsonValue
 
 import pydantic_ai_pax.mcp.client as mcp_client
 from pydantic_ai_pax import logfire_oauth
-from pydantic_ai_pax.config.credential_store import save_credentials
+from pydantic_ai_pax.config.credential_store import credential_lock, save_credentials
 from pydantic_ai_pax.logfire_oauth import (
     DeviceAuth,
     LogfireSignIn,
@@ -646,6 +646,13 @@ def test_an_unreadable_sign_in_does_not_discard_the_others() -> None:
     assert logfire_oauth._save_sign_in(other, stored(), logfire_oauth._logouts) is None  # pyright: ignore[reportPrivateUsage]
     assert load(RESOURCE) is not None
     assert load(other) is not None
+
+
+def test_status_reads_while_another_process_updates() -> None:
+    """A run start or the settings menu reads the sign-in without waiting on another process's refresh."""
+    remember(stored())
+    with credential_lock(account=logfire_oauth.ACCOUNT, busy='busy'):
+        assert status(resource=RESOURCE, read_only=True) == 'signed in'
 
 
 def test_status_forget_and_unreadable_storage(monkeypatch: pytest.MonkeyPatch) -> None:

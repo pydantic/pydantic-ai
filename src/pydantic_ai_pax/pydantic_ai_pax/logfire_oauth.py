@@ -95,14 +95,14 @@ class Tokens(BaseModel):
 _STORE: TypeAdapter[dict[str, Tokens]] = TypeAdapter(dict[str, Tokens])
 _ENTRIES: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _UNSAVED: dict[str, Tokens] = {}
-"""Sign-ins the keyring or file refused, kept in memory so they last this session; guarded by `_lock()`."""
+"""Sign-ins the keyring or file refused, kept in memory so they last this session; written under `_lock()`."""
 _logouts: int = 0
 """Bumped by `forget()`, so a sign-in that started earlier knows not to save."""
 _MIN_INTERVAL = 1.0
 
 
 def _lock() -> AbstractContextManager[None]:
-    """Serialize reads and writes of the sign-ins across Pax processes, so a rotated refresh token is never lost."""
+    """Serialize updates to the sign-ins across Pax processes, so a rotated refresh token is never lost."""
     return credential_lock(account=ACCOUNT, busy='Another Pax process is updating the Logfire sign-in. Try again.')
 
 
@@ -121,14 +121,9 @@ def _load_all() -> dict[str, Tokens]:
     return store
 
 
-def _load(resource: str) -> Tokens | None:
-    return _UNSAVED.get(resource) or _load_all().get(resource)
-
-
 def load(resource: str) -> Tokens | None:
-    """The sign-in for one MCP URL, if any, even when it has expired."""
-    with _lock():
-        return _load(resource)
+    """The sign-in for one MCP URL, if any, even when it has expired; no lock, as saves replace the file whole."""
+    return _UNSAVED.get(resource) or _load_all().get(resource)
 
 
 def _save(resource: str, tokens: Tokens) -> str | None:
@@ -468,7 +463,7 @@ class DeviceAuth(httpx.Auth, httpx2.Auth):  # pyright: ignore[reportIncompatible
     def _tokens_locked(self, rejected: Tokens | None) -> Tokens:
         # The refresh runs on the event loop while this thread holds the lock: refresh tokens rotate.
         with _lock():
-            tokens = _load(self._resource)
+            tokens = load(self._resource)
             if tokens is None or not tokens.serves(read_only=self._read_only):
                 raise SignInRequiredError(NOT_SIGNED_IN)
             if tokens != rejected and tokens.fresh():
