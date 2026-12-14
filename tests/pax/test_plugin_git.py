@@ -258,6 +258,10 @@ async def test_add_git_plugin_lifecycle(tmp_path: Path, repository: Path, entryp
 async def test_add_git_plugin_clones_without_holding_up_other_changes(
     tmp_path: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The clone runs without the change lock; saving and loading take it.
+
+    Not a VCR test: loading plugins makes no model request.
+    """
     harness = Harness(tmp_path)
     cloning, release = anyio.Event(), anyio.Event()
 
@@ -266,13 +270,21 @@ async def test_add_git_plugin_clones_without_holding_up_other_changes(
         await release.wait()
         return await clone_repository(url, destination)
 
+    saved_locked: list[bool] = []
+    save_plugin = harness.store.save_plugin
+
+    def save(declaration: PluginSettings, *, requires: Requirements | None = None, overwrite: bool = True) -> None:
+        saved_locked.append(harness.loader.process.changing.locked())
+        save_plugin(declaration, requires=requires, overwrite=overwrite)
+
     monkeypatch.setattr(plugin_git, 'clone_repository', clone)
+    monkeypatch.setattr(harness.store, 'save_plugin', save)
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(harness.loader.command, ['add', repository.as_uri()])
         await cloning.wait()
         assert not harness.loader.process.changing.locked()
         release.set()
-    assert 'git_hello' in harness.commands
+    assert 'git_hello' in harness.commands and saved_locked == [True]
     await harness.loader.close('exit')
 
 
