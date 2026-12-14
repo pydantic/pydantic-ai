@@ -23,6 +23,7 @@ KEY_ALIASES: dict[str, str] = {
     'option-enter': 'alt-enter',
     'cmd-enter': 'super-enter',
 }
+# LivePrompt.effective_key reserves alt-m for Steer, even after remapping.
 BINDABLE_KEYS: tuple[str, ...] = (
     'enter',
     'alt-enter',
