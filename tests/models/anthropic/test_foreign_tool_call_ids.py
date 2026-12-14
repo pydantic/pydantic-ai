@@ -190,6 +190,9 @@ _GATEWAY_BASE_URL = 'https://gateway.example.com/proxy'
 def test_restricts_tool_call_id_characters_by_client(build: Callable[[], AnthropicModel], restricts: bool) -> None:
     """`restricts_tool_call_id_characters` is on only for the clients where such an ID fails the request.
 
+    A unit test, not a VCR one: it only checks the resolved profile, and most of these clients' endpoints can't be
+    recorded here.
+
     The Claude API's own client, which also serves the Pydantic AI Gateway, rejected the history of
     https://github.com/pydantic/pydantic-ai/issues/14062. Every other client, subclasses included, is unverified and
     keeps the IDs as stored unless the user's `profile=` opts in. Checked on the resolved profile:
@@ -300,7 +303,9 @@ async def test_foreign_tool_call_id_is_hashed(allow_model_requests: None, stream
     # The same history maps to the same request.
     assert await _sent_tool_ids(history, stream) == [tool_use_id, tool_use_id]
     # The history itself keeps the original ID.
-    assert history[1].parts[0].tool_call_id == GEMINI_TOOL_CALL_ID  # type: ignore[union-attr]
+    part = history[1].parts[0]
+    assert isinstance(part, ToolCallPart)
+    assert part.tool_call_id == GEMINI_TOOL_CALL_ID
 
 
 @pytest.mark.parametrize('stream', [False, True])
