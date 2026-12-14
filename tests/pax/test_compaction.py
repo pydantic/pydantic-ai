@@ -491,8 +491,11 @@ async def test_a_conversation_change_without_saved_sessions_keeps_no_log() -> No
     """Without saved sessions the work log lives in memory, so there is no log file to read again."""
     loaded = make_plugin(Transcript(messages=[]), strategy='reset')
     assert isinstance(loaded.plugin, CompactionPlugin)
+    store = loaded.plugin.work_log.store
+    assert isinstance(store, SessionWorkLogStore) and isinstance(store.files, InMemoryWorkLogStore)
+    await store.files.append('c', work_log_record('1'))
     await loaded.dispatch(ConversationChanged(conversation_id='c', title=None))
-    assert isinstance(loaded.plugin.work_log.store, SessionWorkLogStore)
+    assert await store.files.append('c', work_log_record('2')) == 2, 'the log in memory is kept, not read again'
 
 
 async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
