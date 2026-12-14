@@ -1321,6 +1321,33 @@ class T(TypedDict):
         )
     )
 
+    # The same holds when the unfinished type is named inside a list or a union.
+    named = {'type': 'object', 'title': 'ToolXitem', 'properties': {'k': integer}}
+    nested = {
+        'type': 'object',
+        'title': 'T2',
+        'properties': {'a': {'type': 'array', 'items': named}, 'b': {'anyOf': [named, {'type': 'null'}]}},
+    }
+    assert _over_budget_signature(
+        {'x': _ref('L'), 'y': nested},
+        {'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'t': nested, 'z': _ref('Big')}}}},
+        ['x'],
+    ) == snapshot(
+        (
+            """\
+def tool(*, x: Any, y: T2 | None = None) -> Any:
+    ...\
+""",
+            [
+                """\
+class T2(TypedDict):
+    a: NotRequired[list[Any]]
+    b: NotRequired[Any | None]\
+"""
+            ],
+        )
+    )
+
     # A titled type built inside the abandoned `$ref`, which nothing refers to, is not rendered.
     orphan = {'type': 'object', 'title': 'Orphan', 'properties': {'n': integer}}
     assert _over_budget_signature(
