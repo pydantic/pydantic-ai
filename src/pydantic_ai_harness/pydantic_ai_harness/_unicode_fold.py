@@ -30,9 +30,9 @@ def fold(text: str) -> str:
 def fold_spans(text: str) -> tuple[str, Sequence[int], Sequence[int]]:
     """`text` folded, with the start and end in `text` of each folded character.
 
-    ASCII is its own fold, so only non-ASCII runs, each with the base character its marks attach to, fold
-    per base character and its combining marks. A removed character joins the span of the one before it,
-    so replacing a match also removes the hidden characters inside it.
+    ASCII and already-folded runs are their own fold, so only the other non-ASCII runs, each with the base
+    character its marks attach to, fold per base character and its combining marks. A removed character
+    joins the span of the one before it, so replacing a match also removes the hidden characters inside it.
     """
     if text.isascii():
         return text, range(len(text)), range(1, len(text) + 1)
@@ -44,22 +44,29 @@ def fold_spans(text: str) -> tuple[str, Sequence[int], Sequence[int]]:
         i, stop = run.span()
         if i > done and unicodedata.combining(text[i]):
             i -= 1
+        if unicodedata.is_normalized('NFKC', text[i:stop]) and not HIDDEN.search(text, i, stop):
+            continue
         pieces.append(text[done:i])
         starts += range(done, i)
         ends += range(done + 1, i + 1)
-        while i < stop:
-            j = i + 1
-            while j < stop and unicodedata.combining(text[j]):
-                j += 1
-            if piece := fold(text[i:j]):
-                pieces.append(piece)
-                starts += [i] * len(piece)
-                ends += [j] * len(piece)
-            elif ends:
-                ends[-1] = j
-            i = j
+        _fold_run(text, i, stop, pieces, starts, ends)
         done = stop
     pieces.append(text[done:])
     starts += range(done, len(text))
     ends += range(done + 1, len(text) + 1)
     return ''.join(pieces), starts, ends
+
+
+def _fold_run(text: str, i: int, stop: int, pieces: list[str], starts: list[int], ends: list[int]) -> None:
+    """Fold `text[i:stop]` per base character and its combining marks, appending to the outputs."""
+    while i < stop:
+        j = i + 1
+        while j < stop and unicodedata.combining(text[j]):
+            j += 1
+        if piece := fold(text[i:j]):
+            pieces.append(piece)
+            starts += [i] * len(piece)
+            ends += [j] * len(piece)
+        elif ends:
+            ends[-1] = j
+        i = j

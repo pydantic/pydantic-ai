@@ -558,7 +558,10 @@ _ANTHROPIC_KEY = 'sk-ant-api03-' + 'A' * 40
 
 
 class TestUnicodeEvasion:
-    """Detectors match text as a reader sees it, and a redaction takes the original span (#17742)."""
+    """Detectors match text as a reader sees it, and a redaction takes the original span (#17742).
+
+    Unit tests, not VCR: the detectors are local text functions with no provider request to record.
+    """
 
     @pytest.mark.parametrize(
         'text',
@@ -593,8 +596,8 @@ class TestUnicodeEvasion:
         assert secret_data()(f'key {key} end').replacement == 'key [redacted:anthropic_key] end'
 
     def test_folded_text_around_a_match_is_kept_as_written(self):
-        text = f'\ufb01le \u00bd cafe\u0301 {_ANTHROPIC_KEY}\u200b.'
-        assert secret_data()(text).replacement == '\ufb01le \u00bd cafe\u0301 [redacted:anthropic_key].'
+        text = f'na\u00efve \ufb01le \u00bd cafe\u0301 {_ANTHROPIC_KEY}\u200b.'
+        assert secret_data()(text).replacement == 'na\u00efve \ufb01le \u00bd cafe\u0301 [redacted:anthropic_key].'
 
     def test_a_leading_hidden_character_is_kept(self):
         assert secret_data()(f'\u200b{_ANTHROPIC_KEY}').replacement == '\u200b[redacted:anthropic_key]'
@@ -607,6 +610,10 @@ class TestUnicodeEvasion:
         text = f'x\u200b{_ANTHROPIC_KEY}'
         assert secret_data(only=['anthropic_key'])(text).replacement == 'x\u200b[redacted:anthropic_key]'
         assert blocked_keywords(['Atlas'], whole_words=True)('x\u200bAtlas').action == 'block'
+
+    def test_a_match_overlapping_an_earlier_one_is_redacted_to_its_end(self):
+        """U+2100 folds to `a/c`, so the second address starts inside the first redaction."""
+        assert redact_personal_data('a@b.co\u2100alice@example.com').replacement == '[redacted:email]'
 
     def test_an_empty_match_is_not_redacted(self):
         assert secret_data(only=[], extra={'empty': 'q*'})('abc').action == 'allow'
