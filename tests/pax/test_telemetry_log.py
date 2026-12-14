@@ -277,3 +277,5 @@ def test_a_dotted_logger_name_writes_to_a_new_directory(tmp_path: Path) -> None:
         'WARNING pax_test.dotted: own',
         'WARNING pax_test.dotted.child: child',
     ]
+    if os.name != 'nt':  # pragma: no branch
+        assert log.parent.stat().st_mode & 0o777 == 0o700

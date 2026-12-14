@@ -33,7 +33,7 @@ class _LogFile(RotatingFileHandler):
         self.wrote = self.wrote or not self._failed
 
     def _open(self) -> TextIOWrapper:
-        Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.baseFilename).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Exporter errors can quote endpoint details, so the file (and each rotation's new one) is owner-only.
         os.close(os.open(self.baseFilename, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600))
         os.chmod(self.baseFilename, 0o600)
