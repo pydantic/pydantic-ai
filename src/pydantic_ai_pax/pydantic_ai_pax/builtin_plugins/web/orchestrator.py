@@ -28,7 +28,7 @@ from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, repair_
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
-from pydantic_ai_pax.builtin_plugins.compaction import CompactionSettings, build_threshold
+from pydantic_ai_pax.builtin_plugins.compaction import build_threshold, configured_settings
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     EventTranslator,
@@ -46,8 +46,11 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 )
 from pydantic_ai_pax.builtin_plugins.workspaces import configured
 from pydantic_ai_pax.config.private_files import file_lock
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import TurnOutcome
+from pydantic_ai_pax.runtime.session import SavedContextWindows
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 
 if TYPE_CHECKING:
@@ -207,7 +210,8 @@ class Orchestrator:
     def agent(self) -> Agent[None, str]:
         """The orchestrator's agent, made on first use: the workspace and session tools and `ask_user_question`.
 
-        It drops its oldest messages past the threshold a session compacts at, so its file and context stay bounded.
+        It drops its oldest messages past the threshold the saved `compaction` settings set, or their defaults while
+        that plugin is off, over the windows `/model settings` saved, so its file and context stay bounded.
         """
         if self._agent is None:
             from pydantic_ai_pax.builtin_plugins.web import session_tools
@@ -215,7 +219,13 @@ class Orchestrator:
 
             self._tools = WorkspaceTools(self.service)
             sessions = session_tools.SessionTools(self.host, publish=self._publish)
-            compaction = CompactionSettings()
+            compaction = configured_settings(self.host.plugins)
+            database = self.host.settings_database
+            windows = (
+                []
+                if database is None
+                else [SavedContextWindows[None](functools.partial(saved_context_window, SettingsStore(database)))]
+            )
             self._agent = Agent(
                 name='orchestrator',
                 deps_type=type(None),
@@ -226,6 +236,7 @@ class Orchestrator:
                     NON_STRICT_SCHEMAS,
                     build_threshold(compaction),
                     SlidingWindowCompaction[None](keep_tokens=compaction.protected_tokens),
+                    *windows,
                 ],
             )
         return self._agent

@@ -78,6 +78,7 @@ from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
     Plugin,
+    PluginCatalog,
     PluginHost,
     SessionEnd,
     SessionStart,
@@ -488,6 +489,16 @@ def build_threshold(config: CompactionSettings) -> CompactionThreshold | Fallbac
     if config.context_window is not None:
         return CompactionThreshold(fraction=config.threshold, context_window=config.context_window)
     return FallbackWindowThreshold(fraction=config.threshold)
+
+
+def configured_settings(plugins: PluginCatalog | None) -> CompactionSettings:
+    """The `compaction` plugin's saved settings while it is on, for another plugin's agent; the defaults otherwise."""
+    rows = plugins.listing() if plugins is not None else []
+    row = next((row for row in rows if row.name == 'compaction' and row.status == 'on'), None)
+    if row is None or row.settings is None:
+        return CompactionSettings()
+    # Validated again rather than checked with `isinstance`: `/plugins reload` makes a new settings class.
+    return CompactionSettings.model_validate(row.settings.model_dump())
 
 
 @dataclass

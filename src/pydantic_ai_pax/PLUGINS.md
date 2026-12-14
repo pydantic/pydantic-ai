@@ -2330,8 +2330,9 @@ starts from the file as it is then, which an open page catches up to, and saves 
 unless another Pax changed the file meanwhile: that turn then fails and is not kept, rather than
 writing over the other Pax's, and the page shows the other Pax's chat. Saves take a lock beside the file,
 so two Pax processes never both save over the same chat.
-Past the threshold a session compacts at, the orchestrator drops its oldest messages, leaving a note
-in their place, so the file and its context stay bounded.
+Past the threshold the `compaction` plugin's saved settings set (its defaults while it is off), against
+the context window `/model settings` saved for the model, the orchestrator drops its oldest messages,
+leaving a note in their place, so the file and its context stay bounded.
 A turn the file cannot take fails with the reason; until a save works, this Pax's chat goes on from
 it rather than from the file. That save replaces the file unless another Pax changed it meanwhile,
 in which case the turns not saved are dropped in favour of the file.

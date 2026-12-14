@@ -437,3 +437,54 @@ def test_a_long_chat_is_compacted_before_it_is_saved(make_web: MakeWeb) -> None:
         web_.post('/api/orchestrator/input', {'text': 'Say hello'})
         assert orchestrator_until(socket, TurnEnded)[1].outcome == 'completed'
     assert len(read_saved(path).messages) < len(long)
+
+
+def short_chat() -> list[ModelMessage]:
+    """About 10k tokens: under the default threshold, over a saved one."""
+    chat: list[ModelMessage] = []
+    for turn in range(10):
+        chat += [
+            ModelRequest(parts=[UserPromptPart(content=f'hello {turn} ' + 'x' * 2_000)]),
+            ModelResponse(parts=[TextPart(content='y' * 2_000)]),
+        ]
+    return chat
+
+
+def saved_after_a_turn(web_: Web, chat: list[ModelMessage]) -> list[ModelMessage]:
+    path = web_.plugin.service.orchestrator.path
+    write_saved(path, chat, revision=read_saved(path).revision)
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        web_.post('/api/orchestrator/input', {'text': 'Say hello'})
+        assert orchestrator_until(socket, TurnEnded)[1].outcome == 'completed'
+    return read_saved(path).messages
+
+
+def test_the_orchestrator_compacts_at_the_saved_compaction_settings(make_web: MakeWeb) -> None:
+    """The `compaction` plugin's saved threshold bounds the orchestrator too, not only a session.
+
+    Not a VCR test: `FunctionModel` drives the turn, and sliding-window compaction makes no model request.
+    """
+    compaction = PluginSettings(
+        id='compaction',
+        factory='pydantic_ai_pax.builtin_plugins.compaction',
+        settings={'strategy': 'truncation', 'threshold_tokens': 2_000, 'protected_tokens': 500},
+    )
+    web_ = make_web(
+        Agent(FunctionModel(stream_function=orchestrating), deps_type=type(None)), extra=[WORKSPACES, compaction]
+    )
+    chat = short_chat()
+    assert len(saved_after_a_turn(web_, chat)) < len(chat)
+
+
+def test_the_orchestrator_compacts_at_the_window_saved_for_its_model(make_web: MakeWeb) -> None:
+    """A context window `/model settings` saved for the model bounds the orchestrator as it does a session.
+
+    Not a VCR test: `FunctionModel` drives the turn, and sliding-window compaction makes no model request.
+    """
+    web_ = orchestrated(make_web)
+    chat = short_chat()
+    web_.shell.process.store.save_model_settings('function::orchestrating', {'context_window': 8_000})
+    assert len(saved_after_a_turn(web_, chat)) < len(chat)
