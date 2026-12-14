@@ -7411,3 +7411,4 @@ async def test_a_reloaded_history_is_estimated_as_what_it_sends(tool_call: bool,
         assert conversation is not None
         estimate = estimate_context_tokens(conversation.messages)
         assert abs(estimate - estimate_token_count(conversation.messages)) <= 3, (estimate, request_sizes)
+    assert max(request_sizes) <= 1500, request_sizes
