@@ -845,3 +845,28 @@ async def test_only_a_session_the_terminal_shows_reports(recorded: RecordingClie
     await loaded.dispatch(TurnEnd(text='hello', outcome='completed'))
     assert len(recorded.reports) == 1
     await loaded.dispatch(SessionEnd(reason='exit'))
+
+
+async def test_a_session_shown_again_reports_everything_again(recorded: RecordingClient, tmp_path: Path) -> None:
+    """Another session may have reported over the pane while this one was hidden."""
+    screen = Screen()
+    screen.shown = True
+    session = Session(
+        Agent(TestModel()), deps=None, conversations=SqliteSessionStore(database=tmp_path / 'sessions.db')
+    )
+    loaded = load_plugin(
+        herdr.HerdrPlugin, PluginHost(name='herdr', console=Console(file=screen), settings={}, conversation=session)
+    )
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
+    first = [method for method, _ in recorded.reports]
+    assert first == ['pane.report_agent', 'pane.report_agent_session', 'pane.report_metadata']
+    screen.shown = False
+    await loaded.dispatch(TurnStart(text='hello'))
+    screen.shown = True
+    recorded.reports.clear()
+    await loaded.dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert [method for method, _ in recorded.reports] == first
+    await loaded.dispatch(SessionEnd(reason='exit'))
+    count = len(recorded.reports)
+    await loaded.dispatch(ConversationChanged(conversation_id='other', title=None))
+    assert len(recorded.reports) == count, 'nothing reports once the session ended'

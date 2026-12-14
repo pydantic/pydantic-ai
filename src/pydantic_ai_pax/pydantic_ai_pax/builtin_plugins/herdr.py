@@ -70,17 +70,25 @@ class _Reporter:
         self.last_title: str | None = None
         self.context: str | None = None
 
-    def submit(self, lane: Lane, method: str, params: dict[str, JsonValue]) -> bool:
-        """Send to herdr only while the terminal shows this session, starting the client the first time it does."""
+    def shown(self) -> bool:
+        """Whether this session may report: the terminal shows it. Hidden, it forgets what it reported, to send all again."""
         # The pane shows one session; another in this process, such as one the browser opened, would report over it.
-        if self.closed or not self.host.console.is_terminal:
+        if self.closed:
             return False
+        if self.host.console.is_terminal:
+            return True
+        self.last_state = self.last_session = self.last_metadata = self.last_title = None
+        return False
+
+    def submit(self, lane: Lane, method: str, params: dict[str, JsonValue]) -> None:
+        """Send to herdr, starting the client the first time."""
         if self.client is None:
             self.client = self.connect()
         self.client.submit(lane, method, params)
-        return True
 
     def report(self, message: str = 'thinking') -> None:
+        if not self.shown():
+            return
         if self.waits.has_approvals:
             current = ('blocked', 'awaiting approval')
         elif self.waits.has_questions:
@@ -93,8 +101,8 @@ class _Reporter:
             return
         state, text = current
         lane = 'state' if self.last_state is None or state != self.last_state[0] else 'activity'
-        if self.submit(lane, 'pane.report_agent', {'state': state, 'message': text}):
-            self.last_state = current
+        self.submit(lane, 'pane.report_agent', {'state': state, 'message': text})
+        self.last_state = current
 
     def title(self) -> str | None:
         conversation = self.host.conversation
@@ -116,11 +124,13 @@ class _Reporter:
                 resume_argv = _resume_argv(conversation_id, self.host.settings_database, saved=saved)
                 if resume_argv is not None:
                     params['resume_argv'] = resume_argv
-                if self.submit('session', 'pane.report_agent_session', params):
-                    self.last_session = reference
+                self.submit('session', 'pane.report_agent_session', params)
+                self.last_session = reference
         return conversation.title
 
     def refresh(self) -> None:
+        if not self.shown():
+            return
         title = self.title()
         total = session_usage(self.host.conversation.messages, auxiliary=self.host.conversation.auxiliary_usage).total
         tokens: dict[str, JsonValue] = {
@@ -137,9 +147,11 @@ class _Reporter:
             metadata['title'] = title
         else:
             metadata['clear_title'] = True
-        if metadata != self.last_metadata and self.submit('metadata', 'pane.report_metadata', metadata):
+        if metadata != self.last_metadata:
+            self.submit('metadata', 'pane.report_metadata', metadata)
             self.last_metadata = metadata
-        if title != self.last_title and self.submit('title', 'tab.rename', {'label': title}):
+        if title != self.last_title:
+            self.submit('title', 'tab.rename', {'label': title})
             self.last_title = title
 
     async def stop(self, event: SessionEnd) -> None:
