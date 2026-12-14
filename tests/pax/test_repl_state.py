@@ -455,6 +455,19 @@ async def test_a_users_cell_runs_its_commands_in_auto_unreviewed(workspace: Path
     assert shell.session.typed_prompt is None, 'only a running prompt has one'
 
 
+async def test_a_cell_declines_steering_so_it_waits_for_the_next_turn(workspace: Path) -> None:
+    shell = monty_shell(workspace, Asker('pass'))
+    steered: list[bool] = []
+
+    async def steer(_: object) -> None:
+        steered.append(shell.session.steer('later'))
+
+    shell.session.on_stream_event = steer
+    await shell.session.run_in_monty('x = 1')
+    assert steered and not any(steered)
+    assert shell.session.unread_steering == []
+
+
 async def test_a_failing_cell_is_reported_not_retried(workspace: Path) -> None:
     shell = monty_shell(workspace, Asker('pass'))
     with pytest.raises(ValueError, match='The cell failed') as failed:

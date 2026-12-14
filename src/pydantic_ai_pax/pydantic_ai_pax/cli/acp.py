@@ -60,7 +60,12 @@ from pydantic_ai_pax.models.resolver import CodexProviderHold, ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins, handling
-from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked, without_interactive_handlers
+from pydantic_ai_pax.runtime.permissions import (
+    PROTECTED_COMMANDS,
+    KeepDelegatesChecked,
+    protected_paths,
+    without_interactive_handlers,
+)
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SavedContextWindows,
@@ -104,6 +109,13 @@ _ACP_PERMISSION_RULES: tuple[PermissionRule[None], ...] = (
     ),
 )
 """Extra `Permissions` rules for `pax acp`: hold unsandboxed `IPythonCodeMode` execution for client approval."""
+
+
+def _read_only_permissions(store: SettingsStore, *rules: PermissionRule[None]) -> Permissions[None]:
+    """`Permissions('read-only')` that asks every time before a change to Pax's or Git's settings, as in the shell."""
+    return Permissions[None](
+        'read-only', rules=rules, protected_paths=protected_paths(store), protected_commands=PROTECTED_COMMANDS
+    )
 
 
 class _SessionAgent(WrapperAgent[None, str]):
@@ -415,7 +427,7 @@ async def _open_session_agent(
         settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
     )
     models.plugins = loader.model_providers
-    permissions = Permissions[None]('read-only', rules=_ACP_PERMISSION_RULES)
+    permissions = _read_only_permissions(store, *_ACP_PERMISSION_RULES)
     resources = _SessionResources(loader, AsyncExitStack(), codex)
     try:
         await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
@@ -521,7 +533,7 @@ async def _open_stock_acp_agent(
     async with open_configured_stock_agent(
         workspace=workspace,
         model=model,
-        capabilities=[Permissions[None]('read-only')],
+        capabilities=[_read_only_permissions(store)],
         plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
         setting=acp_settings.__getitem__,
     ) as agent:
