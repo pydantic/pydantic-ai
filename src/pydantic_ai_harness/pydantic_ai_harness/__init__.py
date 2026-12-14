@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 
 if TYPE_CHECKING:
+    from ._code_tools import FOLD_INTO_CODE_MODE, NATIVE_IN_CODE_MODE
     from .absurd import AbsurdDurability
     from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
@@ -211,6 +212,8 @@ __all__ = [
     'DEFAULT_CONTEXT_WINDOW',
     'DEFAULT_EDIT_COMMANDS',
     'DEFAULT_VERIFICATION_COMMANDS',
+    'FOLD_INTO_CODE_MODE',
+    'NATIVE_IN_CODE_MODE',
     'RIPGREP_TOOL_NAMES',
     'RUN_SCOPED_TOOL_NAMES',
     'CDP_BROWSER_DEFAULT_ALLOWED_METHODS',
@@ -401,6 +404,8 @@ _LAZY_EXPORTS = {
     'DEFAULT_CONTEXT_WINDOW': 'compaction',
     'DEFAULT_EDIT_COMMANDS': 'require_verification',
     'DEFAULT_VERIFICATION_COMMANDS': 'require_verification',
+    'FOLD_INTO_CODE_MODE': '_code_tools',
+    'NATIVE_IN_CODE_MODE': '_code_tools',
     'RIPGREP_TOOL_NAMES': 'file_system',
     'DEFAULT_ALLOWLIST_REACH': 'cdp_browser',
     'DEFAULT_RESOLVED_KINDS': 'cdp_browser',
