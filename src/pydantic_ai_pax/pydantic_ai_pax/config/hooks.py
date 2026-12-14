@@ -33,7 +33,8 @@ def command_files(command: str | Sequence[str], root: Path, cwd: Path) -> list[P
 
     An argv's program counts when `project_program` takes it from `root` or it is an absolute path inside it.
     Any other word counts when it names a file inside `root` from `cwd`, such as the script an interpreter
-    runs. A shell string is split as `cmd.exe` would on Windows, where a backslash separates folders.
+    runs. A shell string is split as `cmd.exe` would on Windows, where a backslash separates folders, and a file
+    it writes output to, as in `> hook.log`, is not one it runs.
     """
     inside = os.path.normpath(root)
     if isinstance(command, str):
@@ -57,8 +58,9 @@ def _words(command: str) -> list[str]:
     try:
         words = list(lexer)
     except ValueError:  # An unclosed quote.
-        return command.split()
-    return words if posix else [word.strip('"') for word in words]
+        words = command.split()
+    kept = [word for before, word in zip(['', *words], words) if not ('>' in before and set(before) <= set('>&|'))]
+    return kept if posix else [word.strip('"') for word in kept]
 
 
 class HookCommand(BaseModel):

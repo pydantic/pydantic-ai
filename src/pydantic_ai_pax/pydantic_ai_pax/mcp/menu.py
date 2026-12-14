@@ -222,7 +222,7 @@ class ServersSource:
         if await to_thread.run_sync(read) != reviewed:
             # Trust covers the bytes the user just read, which must still be the ones on disk to load.
             return ['A project MCP file changed while you reviewed it; review it again.']
-        return [self._command.accept(reviewed)]
+        return [await to_thread.run_sync(self._command.accept, reviewed)]
 
     async def add(self, dialogs: Dialogs) -> list[str]:
         """The `/mcp install` form."""

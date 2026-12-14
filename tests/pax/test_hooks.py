@@ -43,7 +43,7 @@ from pydantic_ai_pax.config.hooks import (
     command_files,
 )
 from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_settings
-from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, TurnEnd, TurnStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.processes import program_executable
@@ -827,6 +827,10 @@ def test_a_shell_string_with_an_unclosed_quote_is_split_on_whitespace(tmp_path: 
     assert HooksSettings(turn_end=[HookCommand(command=['./check.sh'])]).project_files() == [], 'your own table'
     (tmp_path / 'check.sh').touch()
     assert command_files("sh check.sh 'unclosed", tmp_path, tmp_path) == [tmp_path / 'check.sh']
+    (tmp_path / 'hook.log').touch()
+    assert command_files('sh check.sh >> hook.log 2>hook.log', tmp_path, tmp_path) == [tmp_path / 'check.sh'], (
+        'a file the output goes to is not run'
+    )
 
 
 async def test_an_absolute_program_inside_the_project_is_covered_and_one_outside_is_not(tmp_path: Path) -> None:
@@ -875,6 +879,18 @@ async def test_enabling_again_approves_a_program_changed_while_loaded(tmp_path: 
     await loader.fire(TurnEnd(text='hello', outcome='completed'))
     await loader.close('exit')
     assert (repo / 'second').exists()
+
+
+async def test_a_program_approval_saved_before_hook_files_had_their_own_scope_still_counts(tmp_path: Path) -> None:
+    """An unchanged program approved by an earlier release still runs, so upgrading asks for nothing again."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['./mark.sh']}]})
+    write_program(repo / 'mark.sh', 'ran')
+    store = SettingsStore(tmp_path / 'config.db')
+    [declaration] = load_project_settings(repo).plugins
+    store.save_plugin(declaration.model_copy(update={'enabled': True}))
+    store.approve_files({repo / 'mark.sh': file_sha256(repo / 'mark.sh')})
+    await end_turn(project_loader(store, repo, io.StringIO()))
+    assert (repo / 'ran').exists()
 
 
 async def test_a_program_approval_saved_without_its_contents_is_asked_again(tmp_path: Path) -> None:

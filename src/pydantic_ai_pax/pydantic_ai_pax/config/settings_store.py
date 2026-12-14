@@ -545,12 +545,14 @@ class SettingsStore:
             connection.execute('DELETE FROM plugin_requirements WHERE id IN (?, ?)', (current_id, stored_id))
 
     def approved_sha256(self, path: Path, scope: str | None = None) -> str | None:
-        """The SHA-256 of the file at `path` as `/plugins enable` last approved it for `scope`, or `None` if it never did."""
+        """The SHA-256 of the file at `path` as `/plugins enable` last approved it for `scope`, or `None` if it never did.
+
+        A `scope` falls back to the file's unscoped approval, which hook files had before they got their own scope.
+        """
+        keys = (_approved_key(path, scope), str(path))
         with self._connect() as connection:
-            row = connection.execute(
-                'SELECT sha256 FROM approved_files WHERE path = ?', (_approved_key(path, scope),)
-            ).fetchone()
-        return row[0] if row else None
+            rows = dict(connection.execute('SELECT path, sha256 FROM approved_files WHERE path IN (?, ?)', keys))
+        return next((rows[key] for key in keys if key in rows), None)
 
     def approve_files(self, digests: Mapping[Path, str], scope: str | None = None) -> None:
         """Remember each file's SHA-256 as approved now, by its absolute path and `scope`.
