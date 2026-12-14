@@ -18,7 +18,8 @@ from pydantic import BaseModel, JsonValue, ValidationError
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
+from pydantic_ai_harness._browser_egress import refuse_under_egress
 from pydantic_ai_harness.browser_use._model import RunChatModel, host_budget, host_budget_exhausted, resolve_chat_model
 from pydantic_ai_harness.browser_use._settings import BrowserAgentSettings
 
@@ -583,6 +584,15 @@ def _disable_browser_use_telemetry(agent: BrowserAgent) -> None:
 
 class BrowserUseToolset(FunctionToolset[AgentDepsT]):
     """Provides the `browse_web` tool: run an autonomous browser-use agent per task."""
+
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        """List the tools, refusing a run under `Egress`, which this browser does not go through.
+
+        The capability refuses in `before_run`, which neither a deferred capability nor a toolset handed to the agent
+        directly reaches, so the toolset refuses as well.
+        """
+        refuse_under_egress(ctx, 'BrowserUse')
+        return await super().get_tools(ctx)
 
     def __init__(
         self,

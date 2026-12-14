@@ -905,6 +905,9 @@ async def _hop_target(current_url: str, allow_local: bool, proxied: bool) -> tup
     return resolved, build_url_with_ip(resolved), extensions
 
 
+_PLAIN_NAME = re.compile(r'[A-Za-z0-9_.-]+')
+"""The characters a host that is not an IP literal may hold when a proxy resolves it, whatever its length."""
+
 _NUMERIC_HOST = re.compile(r'(?:\d+|0[xX][0-9a-fA-F]*)(?:\.(?:\d+|0[xX][0-9a-fA-F]*))*')
 """Hosts made only of decimal or hex numbers, the shapes `inet_aton` reads as an IPv4 address."""
 
@@ -913,8 +916,9 @@ def _unresolved_url(url: str) -> ResolvedUrl:
     """Validate `url` without resolving its hostname, for a download whose proxy resolves it.
 
     The proxy reads the host as written, so a spelling this module would not recognize as an address or a listed
-    name but a proxy might (a percent-encoded name, `2852039166` or `0xa9fea9fe` for an IPv4 address) is refused
-    rather than passed on: the domain lists and the metadata check would not have seen what the proxy resolves.
+    name but a proxy might (a percent-encoded name, a space, a backslash, `2852039166` or `0xa9fea9fe` for an IPv4
+    address) is refused rather than passed on: the domain lists and the metadata check would not have seen what the
+    proxy resolves. Outside an IP literal, a host may hold only letters, digits, `-`, `.` and `_`.
 
     Raises:
         ValueError: If the URL is malformed, its host is spelled in a form that is not a plain name or a canonical IP
@@ -927,7 +931,7 @@ def _unresolved_url(url: str) -> ResolvedUrl:
         is_ip_literal = True
     except ValueError:
         is_ip_literal = False
-    if not is_ip_literal and ('%' in hostname or _NUMERIC_HOST.fullmatch(hostname)):
+    if not is_ip_literal and (not _PLAIN_NAME.fullmatch(hostname) or _NUMERIC_HOST.fullmatch(hostname)):
         raise ValueError(f'Invalid URL: the host "{hostname}" is not a plain name or a canonical IP literal.')
     if is_cloud_metadata_ip(address):
         raise ValueError(f'Access to cloud metadata service ({hostname}) is blocked for security reasons.')

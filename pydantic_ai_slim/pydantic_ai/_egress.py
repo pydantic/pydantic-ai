@@ -8,6 +8,7 @@ import re
 import ssl
 import sys
 from dataclasses import replace
+from functools import lru_cache
 from urllib.parse import urlsplit
 
 import httpx2
@@ -143,20 +144,44 @@ class _CustomHeaderHTTPProxyTransport(httpx2.AsyncBaseTransport):
 
 
 def egress_fingerprint(proxy: EgressProxy) -> str:
-    """A non-secret, cross-process deterministic identifier for `proxy`, to check that a worker rebuilt the same one.
+    """An identifier a durable unit compares to check that its worker rebuilt the same proxy, credentials included.
 
-    It holds no credential: the password and header values are left out, and only whether a password is set is kept.
+    It covers the URL (path and query too), the password, every header name and value, and the TLS verification:
+    a bool, a CA bundle path (not its contents) or an `ssl.SSLContext`'s verify mode, hostname check, minimum
+    version and trust store size. What a worker's trust store holds beyond that count cannot be compared.
+
+    The identifier carries no secret as such: the password and header values go through a slow, salted hash, so
+    a strong secret cannot be recovered from it, though a guessable one could be tried offline.
     """
     parsed = urlsplit(proxy.url)
-    material = repr(
+    headers = sorted((name.lower(), value) for name, value in (proxy.headers or {}).items())
+    verify: object
+    if isinstance(proxy.verify, ssl.SSLContext):
+        verify = (
+            proxy.verify.verify_mode.name,
+            proxy.verify.check_hostname,
+            proxy.verify.minimum_version.name,
+            sorted(proxy.verify.cert_store_stats().items()),
+        )
+    else:
+        verify = proxy.verify
+    public = repr(
         (
             parsed.scheme.lower(),
             parsed.hostname,
             parsed.port,
+            parsed.path,
+            parsed.query,
             parsed.username,
             parsed.password is not None,
-            sorted({name.lower() for name in proxy.headers or ()}),
-            type(proxy.verify).__name__ if isinstance(proxy.verify, ssl.SSLContext) else proxy.verify,
+            [name for name, _ in headers],
+            verify,
         )
     )
-    return hashlib.sha256(material.encode()).hexdigest()
+    return _slow_digest(public, repr((parsed.password, headers)))
+
+
+@lru_cache(maxsize=64)
+def _slow_digest(public: str, secret: str) -> str:
+    """Hash `secret`, salted with `public`; cached because the fingerprint is computed for every durable unit."""
+    return hashlib.scrypt(secret.encode(), salt=public.encode(), n=2**14, r=8, p=1, dklen=32).hex()

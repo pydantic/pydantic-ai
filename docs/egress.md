@@ -56,9 +56,14 @@ the only place one applies. Passing either elsewhere raises
 
 ## What is covered
 
-Egress covers the traffic the model initiates, or the user does through a URL the run is given, such as an image URL
-on a message. A request your application's own code makes does not go through it: a tool that calls an API with its
-own HTTP client, or a model provider's SDK client.
+`Egress` covers the downloads and local `WebFetch` fetches of the run it is attached to. A run started from inside it
+(a sub-agent, an [`Advisor`][pydantic_ai_harness.advisor.Advisor] consult, an agent called from a tool) has its own
+`Network` and connects directly unless that agent also has `Egress`.
+
+It covers the traffic the model initiates, or the user does through a URL the run is given, such as an image URL on a
+message. A request your application's own code makes does not go through it, such as a tool that calls an API with its
+own HTTP client or a model provider's SDK client, except a call to [`safe_download`][pydantic_ai.models.safe_download]
+made inside the run, which is covered like the downloads above.
 
 Every run has a [`RunContext.network`][pydantic_ai.tools.RunContext.network], a [`Network`][pydantic_ai.network.Network]
 that says where its requests go. `Egress` sets the proxy on it, and the paths below read it.
@@ -69,7 +74,7 @@ that says where its requests go. `Egress` sets the proxy on it, and the paths be
 | [`WebFetch`][pydantic_ai.capabilities.WebFetch] with `native=False, local=True`, and [`web_fetch_tool()`][pydantic_ai.common_tools.web_fetch.web_fetch_tool] | Yes | Within a run under `Egress`. |
 | Provider-native [`WebFetch`][pydantic_ai.capabilities.WebFetch], [`WebSearch`][pydantic_ai.capabilities.WebSearch] and [`ImageGeneration`][pydantic_ai.capabilities.ImageGeneration] | No | The provider fetches on its own servers, outside your network entirely. |
 | Local search tools (`WebSearch(local=...)`, `duckduckgo_search_tool`, `tavily_search_tool`, `exa_search_tool`) and Harness HTTP API integrations (`ExaSearch`, `YouSearch`, `KeenableSearch`, `FirecrawlSearch`, `PydanticAIDocs`, `S3MediaStore`) | No | Built on third-party search SDKs or dedicated API clients; pass an `http_client` where the integration accepts one, or enforce proxy routing at the container or network boundary. |
-| [`PlaywrightBrowser`][pydantic_ai_harness.playwright.PlaywrightBrowser], [`CDPBrowser`][pydantic_ai_harness.cdp_browser.CDPBrowser] and [`BrowserUse`][pydantic_ai_harness.browser_use.BrowserUse] | No | Raise [`UserError`][pydantic_ai.exceptions.UserError] at the start of a run under `Egress`, so no browser connects directly by accident. |
+| [`PlaywrightBrowser`][pydantic_ai_harness.playwright.PlaywrightBrowser], [`CDPBrowser`][pydantic_ai_harness.cdp_browser.CDPBrowser] and [`BrowserUse`][pydantic_ai_harness.browser_use.BrowserUse] | No | Raise [`UserError`][pydantic_ai.exceptions.UserError] under `Egress`: at the start of the run, and again when their tools are listed, so a deferred browser or a toolset passed to the agent directly is refused too. |
 | Model providers and HTTP [`MCPToolset`][pydantic_ai.mcp.MCPToolset] servers | No | They are built before a run starts and carry prompts and credentials rather than untrusted URLs. |
 | Pydantic AI's [version check](network-requests.md#the-version-check), and [Pax](harness/pax.md)'s update lookups to PyPI and GitHub | No | |
 | [Realtime](realtime/overview.md) WebSockets, local [`Shell`](harness/shell.md), stdio MCP servers, [`IPythonCodeMode`](harness/ipython-code-mode.md), and remote or VM sandboxes | No | They make their own connections; use OS, container or sandbox network policy. |
@@ -89,7 +94,7 @@ With a proxy, the destination is its call. Pydantic AI still applies what it kno
   browsers encode it: `example.com` does not cover `www.example.com`.
 - Literal cloud-metadata IP addresses (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`, and IPv6 transition forms)
   remain blocked here.
-- A host spelled as anything but a plain name or a canonical IP literal, such as a percent-encoded name or `2852039166` for an IPv4 address, is refused: the proxy would read it as written, which the checks above cannot follow.
+- A host that is not a canonical IP literal may hold only letters, digits, `-`, `.` and `_`, and may not be all numbers: a percent-encoded name, a space, a backslash, or `2852039166` for an IPv4 address is refused. The proxy would read the host as written, which the checks above cannot follow.
 - Credentials are still stripped from a redirect that crosses origins.
 - The size limit from `max_bytes` still applies.
 
@@ -104,9 +109,12 @@ lets an agent behind it reach an internal dashboard while the same rule set refu
 
 `Egress` applies to the whole run, so it cannot use `defer_loading=True`. A durable execution unit that runs outside the
 run, such as a Temporal activity, rebuilds the run's `Network` from the capabilities the agent was built with. Attach
-`Egress` to the `Agent` at construction time rather than passing it to a run: a unit whose agent has no `Egress`, or
-another proxy, raises [`UserError`][pydantic_ai.exceptions.UserError] rather than fetching directly or through a
-different proxy.
+`Egress` to the `Agent` at construction time rather than passing it to a run. The unit compares a digest of the proxy it
+rebuilt with the run's: the URL (path included), the password, every header name and value, and the TLS verification.
+A unit whose agent has no `Egress`, or a different proxy, raises [`UserError`][pydantic_ai.exceptions.UserError] rather
+than fetching directly, through another proxy, or with the worker's credentials. The digest is a slow, salted hash, so
+it does not reveal a strong secret, but a guessable one could be tried offline. A CA bundle is compared by path, not by
+contents, and an `ssl.SSLContext` by its verify mode, hostname check, minimum version and trust store size.
 
 ## Agent specs
 

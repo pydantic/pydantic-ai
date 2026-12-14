@@ -446,6 +446,53 @@ class TestEgressRouting:
 
         assert private.status_code == 200
 
+    @pytest.mark.parametrize(
+        'host_url',
+        [
+            'http://169.254.169.254 x/',
+            'http://evil.example\\x/',
+            'http://a<b/',
+            'http://a>b/',
+            'http://a|b/',
+            'http://a"b/',
+            "http://a'b/",
+            'http://a;b/',
+            'http://a`b/',
+        ],
+    )
+    async def test_a_host_with_characters_a_name_cannot_hold_never_reaches_the_proxy(self, host_url: str) -> None:
+        """The proxy reads the host as written, so what this side did not recognize as a name is refused."""
+        async with proxied_origin() as (proxy, _):
+            with pytest.raises(ValueError):
+                await download_under_egress(host_url, proxy.url, blocked_domains=['evil.example'])
+
+        assert proxy.requests == []
+
+    async def test_a_child_run_has_its_own_network_and_connects_directly(self) -> None:
+        """Egress covers the run it is attached to: a run started from inside it has its own `Network`."""
+        networks: list[Network] = []
+        child = Agent(TestModel(), deps_type=type(None))
+
+        @child.tool
+        async def inner(ctx: RunContext[None]) -> str:
+            networks.append(ctx.network)
+            return 'inner'
+
+        async def outer(ctx: RunContext[None]) -> str:
+            networks.append(ctx.network)
+            await child.run('go')
+            return 'outer'
+
+        parent = Agent(
+            calls_then_replies('outer', {}),
+            deps_type=type(None),
+            capabilities=[Egress('http://127.0.0.1:4750')],
+            tools=[outer],
+        )
+        await parent.run('go')
+
+        assert networks == [Network(proxy=EgressProxy('http://127.0.0.1:4750')), Network()]
+
     async def test_a_proxy_failure_does_not_name_the_proxy_to_the_model(self) -> None:
         """The error a model reads says the proxy request failed, and leaves out the proxy's address and headers."""
         agent = Agent(
@@ -601,19 +648,35 @@ class TestEgressProxy:
         assert proxy.auth is None
         assert proxy.headers['proxy-authorization'] == 'Bearer tok'
 
-    def test_the_fingerprint_is_deterministic_and_leaves_out_credentials(self) -> None:
-        base = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Token': 'alpha'})
-        same = EgressProxy('HTTP://user:other-pass@proxy.internal:3128', headers={'x-token': 'beta'})
-        no_pass = EgressProxy('http://user@proxy.internal:3128', headers={'X-Token': 'alpha'})
-        other_header = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Other': 'alpha'})
-        tls_context = EgressProxy('https://proxy.internal:8443', verify=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
-        tls_default = EgressProxy('https://proxy.internal:8443')
+    def test_the_fingerprint_covers_every_part_of_the_proxy_and_hides_the_credentials(self) -> None:
+        base = EgressProxy('http://user:secret-pass@proxy.internal:3128/gateway', headers={'X-Role': 'reader'})
 
-        assert egress_fingerprint(base) == egress_fingerprint(same)
+        def differs(other: EgressProxy) -> bool:
+            return egress_fingerprint(base) != egress_fingerprint(other)
+
+        assert egress_fingerprint(base) == egress_fingerprint(
+            EgressProxy('HTTP://user:secret-pass@proxy.internal:3128/gateway', headers={'x-role': 'reader'})
+        )
+        assert differs(EgressProxy('http://user:other-pass@proxy.internal:3128/gateway', headers={'X-Role': 'reader'}))
+        assert differs(EgressProxy('http://user:secret-pass@proxy.internal:3128/gateway', headers={'X-Role': 'admin'}))
+        assert differs(EgressProxy('http://user:secret-pass@proxy.internal:3128/other', headers={'X-Role': 'reader'}))
+        assert differs(
+            EgressProxy('http://user:secret-pass@proxy.internal:3128/gateway', headers={'X-Other': 'reader'})
+        )
+        assert differs(EgressProxy('http://user@proxy.internal:3128/gateway', headers={'X-Role': 'reader'}))
         assert 'secret-pass' not in egress_fingerprint(base)
-        assert egress_fingerprint(base) != egress_fingerprint(no_pass)
-        assert egress_fingerprint(base) != egress_fingerprint(other_header)
-        assert egress_fingerprint(tls_context) != egress_fingerprint(tls_default)
+        assert 'reader' not in egress_fingerprint(base)
+
+        verifying = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        lax = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        lax.check_hostname = False
+        lax.verify_mode = ssl.CERT_NONE
+        tls = EgressProxy('https://proxy.internal:8443', verify=verifying)
+        assert egress_fingerprint(tls) != egress_fingerprint(EgressProxy('https://proxy.internal:8443', verify=lax))
+        assert egress_fingerprint(tls) != egress_fingerprint(EgressProxy('https://proxy.internal:8443'))
+        assert egress_fingerprint(EgressProxy('https://proxy.internal:8443', verify='a.pem')) != egress_fingerprint(
+            EgressProxy('https://proxy.internal:8443', verify='b.pem')
+        )
 
     def test_only_the_egress_types_are_exported(self) -> None:
         assert egress_module.__all__ == ('Egress', 'EgressProxy')
@@ -698,6 +761,25 @@ class TestDurableEgress:
         ):
             with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
                 DurableRunContext.restore(dict(serialized), deps=None, agent=worker, engine_spec=self.spec)
+
+    def test_a_worker_holding_other_credentials_refuses_the_unit(self) -> None:
+        run = Agent(
+            TestModel(),
+            capabilities=[Egress(EgressProxy('http://u:run-pass@proxy.internal:3128', headers={'X-Role': 'reader'}))],
+        )
+        serialized = self.serialized(run)
+        for worker_proxy in (
+            EgressProxy('http://u:worker-pass@proxy.internal:3128', headers={'X-Role': 'reader'}),
+            EgressProxy('http://u:run-pass@proxy.internal:3128', headers={'X-Role': 'admin'}),
+            EgressProxy('http://u:run-pass@proxy.internal:3128/other', headers={'X-Role': 'reader'}),
+        ):
+            with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
+                DurableRunContext.restore(
+                    dict(serialized),
+                    deps=None,
+                    agent=Agent(TestModel(), capabilities=[Egress(worker_proxy)]),
+                    engine_spec=self.spec,
+                )
 
     def test_a_worker_with_egress_refuses_a_run_that_had_none(self) -> None:
         serialized = self.serialized(Agent(TestModel()))
