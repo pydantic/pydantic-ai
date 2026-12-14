@@ -367,8 +367,10 @@ mode](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#parallel-tool-
   tool calls, which nested calls don't emit.
 - `'sequential'` runs them one at a time, in the order the code started them.
 
-A `sequential=True` tool renders as a plain `def` and runs alone in every mode, after the calls
-started before it finish.
+A `sequential=True` tool renders as `async def` and is awaited like every other tool. It runs alone in
+every mode: when the code calls it, after the calls started before it finish and before any later
+call starts. Its result and any error arrive at the `await`, which is a second pause for the host, so
+each sequential call uses two entries from `max_suspensions`.
 
 Durable engines that record nested calls as steps number them as they start, so if a tool or a hook
 such as `before_tool_execute` awaits before its step starts, concurrent calls can start steps in a
@@ -881,7 +883,8 @@ Three things to know about what Azure keeps and allows here:
   deduplicate retries.
 - **Turn count.** Each pause for the host, such as a tool call or a `time.sleep(0)`, ends a turn, so
   a snippet that loops on one schedules a `monty_turn` activity per iteration, and each adds to the
-  orchestration's history and replay work. `max_suspensions` caps that per REPL session, but
+  orchestration's history and replay work. A `sequential=True` tool takes two turns per call: it settles
+  at its call and again at the `await` that receives its result. `max_suspensions` caps that per REPL session, but
   `run_code(restart=True)` starts a new session with a fresh budget, and nothing caps turns across a
   whole agent run. A run's turns are at most its `run_code` calls times `max_suspensions`, so keep
   `max_suspensions` low enough for your history size and bound the `run_code` calls with

@@ -25,6 +25,7 @@ from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace, workspace_directory
 from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
+from pydantic_ai_pax.ui.rendering.rendering import linkify_text
 
 WEB = 'web'
 LAUNCHER_HOST = '127.0.0.1'
@@ -198,7 +199,7 @@ async def _serve_web(
     """Run `shell`, the session Pax started with, serving the web UI until it ends; other live sessions end first."""
     reason: SessionEndReason = 'error'
     served: WebHandoff | None = None
-    async with shell.agent, create_task_group() as workers:
+    async with shell.process, shell.agent, create_task_group() as workers:
         workers.start_soon(shell.process.namer.run)
         try:
             notice = ''
@@ -230,11 +231,14 @@ async def _serve_web(
                     # A launcher talks to it on this machine alone, whatever address the saved settings name.
                     web.token, web.listen = token, LAUNCHER_HOST
                 if token is None and restart is None:
-                    console.print(await shell.commands.execute_async(f'/{WEB}'), markup=False)
+                    console.print(linkify_text(await shell.commands.execute_async(f'/{WEB}')), highlight=False)
                 else:
                     url = await web.start()
                     # A launcher keeps its token, so the address it reads leaves the token out.
-                    console.print(f'Web UI running at {url if token is None else url.partition("?")[0]}', markup=False)
+                    console.print(
+                        linkify_text(f'Web UI running at {url if token is None else url.partition("?")[0]}'),
+                        highlight=False,
+                    )
                 console.print('Prompts entered in the browser run here. Press Ctrl+C to quit.', markup=False)
                 reason = await shell.run()
         except get_cancelled_exc_class():
