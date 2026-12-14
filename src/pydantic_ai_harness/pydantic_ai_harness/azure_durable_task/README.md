@@ -373,14 +373,14 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability, resolve_external_event
 
 
-async def ask_reviewer(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+async def ask_reviewer(ctx: RunContext, requests: DeferredToolRequests, token: str) -> None:
     ...  # Send `token` to the reviewer, for example in a message. Return `None` to wait for it.
 
 
 agent = Agent(
     'openai:gpt-6.1-sol',
     name='review',
-    capabilities=[AzureDurableTaskDurability[None](), HandleDeferredToolCalls[None](ask_reviewer, id='review')],
+    capabilities=[AzureDurableTaskDurability(), HandleDeferredToolCalls(ask_reviewer, id='review')],
 )
 
 
