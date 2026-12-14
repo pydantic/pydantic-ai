@@ -504,8 +504,8 @@ def hold_environment(prefix: Path = Path(sys.prefix)) -> IO[bytes] | None:
     """Mark this process as running from the `uv tool` environment at `prefix` while the returned file stays open.
 
     `None` outside a `uv tool` environment, on Windows (whose install waits for Pax to exit), or where the lock
-    cannot be taken. A clean exit removes the file; after a crash the kernel releases the lock and `running_elsewhere`
-    removes it.
+    cannot be taken. A normal interpreter exit removes the file; after a crash or the `/update` restart's `execv`, the
+    kernel releases the lock and `running_elsewhere` removes it.
     """
     if sys.platform == 'win32' or not (prefix / RECEIPT).is_file():
         return None
