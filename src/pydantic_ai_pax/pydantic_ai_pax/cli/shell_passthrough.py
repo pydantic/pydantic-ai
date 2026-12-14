@@ -20,7 +20,13 @@ from rich.text import Text
 
 from pydantic_ai.messages import ModelRequestPart, ToolResultSource
 from pydantic_ai.workspaces import CommandResult, Workspace
-from pydantic_ai_pax.cli.shell_terminal import COMMAND_ENVIRONMENT, PtyRun, attached_terminal, ctrl_c_as_key
+from pydantic_ai_pax.cli.shell_terminal import (
+    COMMAND_ENVIRONMENT,
+    PtyRun,
+    TerminalText,
+    attached_terminal,
+    ctrl_c_as_key,
+)
 from pydantic_ai_pax.errors import error_message
 from pydantic_ai_pax.runtime.processes import kill_process_tree, signal_process_group
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
@@ -83,9 +89,10 @@ class _ShellOutput(asyncio.SubprocessProtocol):
         self.needs_newline = False
         self.exit_code: int | None = None
         self._decoders = {fd: codecs.getincrementaldecoder('utf-8')(errors='replace') for fd in (1, 2)}
+        self._texts = {fd: TerminalText() for fd in (1, 2)}
 
     def _write(self, fd: int, data: bytes, *, final: bool = False) -> None:
-        text = self._decoders[fd].decode(data, final=final)
+        text = self._decoders[fd].decode(self._texts[fd].feed(data, final=final), final=final)
         captured = self.stdout if fd == 1 else self.stderr
         remaining = _MAX_OUTPUT_CHARS - captured.tell()
         if remaining >= 0:
@@ -93,7 +100,10 @@ class _ShellOutput(asyncio.SubprocessProtocol):
             if len(text) > remaining:
                 captured.write(_truncated())
         if text:
-            self.console.print(text, end='', markup=False, highlight=False, soft_wrap=True)
+            # A printed file may hold terminal controls; none reach the terminal live.
+            self.console.print(
+                terminal_text(text, keep='\n\t\r'), end='', markup=False, highlight=False, soft_wrap=True
+            )
             self.needs_newline = not text.endswith('\n')
 
     def pipe_data_received(self, fd: int, data: bytes) -> None:
