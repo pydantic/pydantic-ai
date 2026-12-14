@@ -65,6 +65,7 @@ from .abstract import (
     _process_history_held,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
+    leaf_capabilities,
 )
 from .wrapper import WrapperCapability
 
@@ -387,7 +388,20 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return self._rebound(new_caps)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        return await self._resolve_children(ctx)
+
+    async def _resolve_children(
+        self, ctx: RunContext[AgentDepsT], retained: set[int] | None = None
+    ) -> AbstractCapability[AgentDepsT]:
         new_caps = await gather(*(c._for_run_keeping_authority(ctx) for c in self.capabilities))
+        # Track retained override children before rebinding flattens and sorts their replacements.
+        if retained is not None:
+            retained.update(
+                id(leaf)
+                for old, new in zip(self.capabilities, new_caps)
+                if id(old) in retained
+                for leaf in leaf_capabilities(new)
+            )
         if all(new is old for new, old in zip(new_caps, self.capabilities)):
             return self
         return self._rebound(new_caps)
