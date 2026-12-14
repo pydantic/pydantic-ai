@@ -554,8 +554,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         # none, such as `pax acp`, would never delete a log's file.
         self._work_logs_folder = None if database is None or host.sessions is None else database.with_name(WORK_LOGS)
         self._work_logs = None if self._work_logs_folder is None else FileWorkLogStore(self._work_logs_folder)
+        self._memory_logs = InMemoryWorkLogStore()
+        """Conversations' logs where `_work_logs` is `None`."""
         self._logs = SessionWorkLogStore(
-            self._work_logs or InMemoryWorkLogStore(),
+            self._work_logs or self._memory_logs,
             task_files=lambda conversation_id: (
                 InMemoryWorkLogStore()
                 if (folder := self._tasks_folder(conversation_id)) is None
@@ -727,6 +729,8 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         self._logs.discard(event.conversation_id, deleted=event.reason == 'deleted')
         if self._work_logs is not None:
             self._work_logs.forget(event.conversation_id)
+        else:
+            self._memory_logs.discard(event.conversation_id)
 
     async def on_task_progress(self, event: TaskProgress) -> None:
         """Keep a task's work log with the conversation that started it, decided as the task starts."""
