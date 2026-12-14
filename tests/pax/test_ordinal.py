@@ -49,7 +49,7 @@ from pydantic_ai_pax.builtin_plugins.ordinal import (
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.api_keys import delete_key, load_keys, rename_key, save_key
-from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import delete_credentials, load_credentials, save_credentials
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore
@@ -173,7 +173,7 @@ async def act(menu: SettingsMenu, row: str, answers: list[Answer]) -> tuple[list
 
 
 def choose_saved_key(name: str) -> None:
-    save_codex_credentials(account=KEY_ACCOUNT, value=f'{{"token": {{"name": "{name}"}}}}')
+    save_credentials(account=KEY_ACCOUNT, value=f'{{"token": {{"name": "{name}"}}}}')
 
 
 class Shell:
@@ -275,7 +275,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     assert load_keys()[KEY_NAME].get_secret_value() == 'ord_new'
     assert shell.saved() == {'sign_in': 'key', 'include_instructions': False}
     assert b'ord_new' not in shell.path.read_bytes()
-    assert 'ord_new' not in (load_codex_credentials(account=KEY_ACCOUNT) or '')
+    assert 'ord_new' not in (load_credentials(account=KEY_ACCOUNT) or '')
     ordinal = await shell.next_run()
     assert ordinal.auth == 'ord_new' and not ordinal.include_instructions
 
@@ -338,7 +338,7 @@ async def test_menu_marks_a_missing_or_invalid_key_and_r_resets(
     assert shell.saved() == {'sign_in': 'browser', 'include_instructions': True}
     assert source.current(KEY) == KEY.default
 
-    save_codex_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
+    save_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
     assert source.current(KEY) == INVALID
     assert [row.note for row in source.rows()] == ['', '', '']
 
@@ -421,7 +421,7 @@ async def test_the_key_action_saves_a_typed_token_and_switches_to_the_key_once(v
     assert (choosing.kind, choosing.title) == ('choose', LABEL)
     assert [option.label for option in choosing.options] == [KEY_NAME, 'TEAM_ORDINAL', 'Enter a different API key']
     assert menu.source.current(KEY) == 'TEAM_ORDINAL'
-    assert 'ord_team' not in (load_codex_credentials(account=KEY_ACCOUNT) or '')
+    assert 'ord_team' not in (load_credentials(account=KEY_ACCOUNT) or '')
 
 
 async def test_the_key_action_asks_before_replacing_and_backing_out_changes_nothing(vault: Vault) -> None:
@@ -555,7 +555,7 @@ async def test_unreadable_keyring_is_reported(vault: Vault, monkeypatch: pytest.
 
 
 async def test_invalid_saved_choice_fails_closed(vault: Vault) -> None:
-    save_codex_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
+    save_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
     plugin = load_ordinal(plugin_host({'sign_in': 'key'}))
     [auth] = plugin.capabilities
     assert isinstance(auth, OrdinalAuth)
@@ -643,7 +643,7 @@ async def test_key_and_environment_print_no_sign_in_notice(
 async def test_an_invalid_key_choice_is_reported_at_session_start(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    save_codex_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
+    save_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
     shell = Shell(tmp_path, {'sign_in': 'key'})
     await shell.loader.enable('ordinal')
     assert 'The saved Ordinal key choice is invalid. Run /plugins configure ordinal' in shell.output.getvalue()

@@ -32,7 +32,7 @@ from pydantic_ai_pax.builtin_plugins import linear
 from pydantic_ai_pax.builtin_plugins.linear import ACCOUNT, KEY_NAME, TOKEN_ACCOUNT, reference
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config.api_keys import delete_key, key_users, load_keys, rename_key, save_key
-from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, TokenStore, http_client
 from pydantic_ai_pax.plugins import SessionStart
@@ -262,7 +262,7 @@ async def test_rows_follow_the_sign_in(tmp_path: Path, vault: Vault) -> None:
         ('Access', 'true', ''),
         ('Server instructions', 'true', ''),
     ]
-    save_codex_credentials(account=ACCOUNT, value='{"token": "inline-secret"}')
+    save_credentials(account=ACCOUNT, value='{"token": "inline-secret"}')
     key_row = source.rows()[1]
     assert source.current(key_row) == '(invalid choice)'
     assert key_row.note == 'The saved Linear key choice is invalid. Choose again with /plugins configure linear.'
@@ -348,7 +348,7 @@ async def test_key_row_picks_a_saved_key_and_resets(tmp_path: Path, vault: Vault
     assert choose.title == 'Linear API key'
     assert [option.label for option in choose.options] == ['GITHUB_TOKEN', 'SHARED_LINEAR', 'Enter a different API key']
     assert token(loader) == 'lin_shared'
-    raw = load_codex_credentials(account=ACCOUNT)
+    raw = load_credentials(account=ACCOUNT)
     assert raw is not None and json.loads(raw) == {'token': {'name': 'SHARED_LINEAR'}}
     assert 'lin_' not in json.dumps(saved(tmp_path)) and saved(tmp_path) == {}
     assert key_users(name='SHARED_LINEAR') == ['linear']
@@ -376,7 +376,7 @@ async def test_missing_key_is_reported_at_load_and_typed_in_the_menu(tmp_path: P
     [text] = scripted.asked
     assert (text.kind, text.title, text.secret) == ('text', 'Linear API key', True)
     assert token(loader) == 'lin_typed'
-    assert 'lin_' not in (load_codex_credentials(account=ACCOUNT) or ''), 'the entry holds a name, never the key'
+    assert 'lin_' not in (load_credentials(account=ACCOUNT) or ''), 'the entry holds a name, never the key'
     await loader.close('exit')
 
 
@@ -411,7 +411,7 @@ async def test_key_deleted_while_choosing(tmp_path: Path, vault: Vault) -> None:
     assert await linear.pick_key(Deleting([Pick(value='GONE')])) == [
         'The selected API key no longer exists. Select a saved key again through /plugins configure linear.'
     ]
-    assert load_codex_credentials(account=ACCOUNT) is None
+    assert load_credentials(account=ACCOUNT) is None
 
 
 @pytest.mark.parametrize('settings', [{'api_key': 'lin_secret'}, {'oauth': True}, {'auth': 'token'}])
