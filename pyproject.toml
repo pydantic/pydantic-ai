@@ -320,7 +320,7 @@ lint = [
     "pyright>=1.1.414",
     "ruff>=0.14.14",
 ]
-clai2-browser = [
+pax-browser = [
     "playwright>=1.45",
 ]
 # The real span exporter behind the gh-aw engine's `PAI_OTEL_EXPORT_PATH`, which

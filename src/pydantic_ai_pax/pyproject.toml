@@ -87,7 +87,7 @@ dependencies = [
 # A model provider's SDK, for each provider extra of `pydantic-ai-slim`, so `pydantic-ai-pax[groq]` installs Groq's.
 # The OpenAI, Anthropic, and Google SDKs come with Pax, and their extras exist so every provider has one.
 # `/model` names the extra when a provider's SDK is missing.
-# BEGIN provider extras: one per `pydantic-ai-slim` extra, less the ones `tests/pax/test_provider_extras.py` excludes.
+# One per `pydantic-ai-slim` extra, less the ones `tests/pax/test_provider_extras.py` excludes.
 openai = ["pydantic-ai-slim[openai]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 cohere = ["pydantic-ai-slim[cohere]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 google = ["pydantic-ai-slim[google]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
@@ -105,7 +105,6 @@ cerebras = ["pydantic-ai-slim[cerebras]=={{ major }}.{{ minor }}.{{ patch }}{% i
 claude-agent = ["pydantic-ai-slim[claude-agent]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 typesafe = ["pydantic-ai-slim[typesafe]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 huggingface = ["pydantic-ai-slim[huggingface]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
-# END provider extras
 # `/workspace PROVIDER`: each installs the harness backend for that provider.
 boxd = ["pydantic-ai-harness[boxd]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 daytona = ["pydantic-ai-harness[daytona]==0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
