@@ -573,9 +573,25 @@ async def test_a_conversation_workspace_that_supplies_none_runs_shell_lines_here
     assert (folder / 'ran').exists()
 
 
-def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:  # pragma: no cover
+def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:
     """A capability function, whose workspace is known only once a run starts."""
     return None
+
+
+async def test_a_capability_function_that_supplies_none_leaves_the_line_to_the_workspace_after_it(
+    folder: Path, tmp_path: Path
+) -> None:
+    """A capability function that supplies nothing doesn't stop the choice: the remote workspace after it runs the line."""
+    remote = Remote()
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[later, remote])
+    shell, _ = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert remote.backend.commands == ['touch ran']
+    assert not (folder / 'ran').exists()
 
 
 @pytest.mark.parametrize(
