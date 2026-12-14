@@ -17,7 +17,8 @@ from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import Authority, ModelRequest, ToolReturnPart
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.messages import Authority, InstructionDeltaPart, ModelRequest, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
@@ -2043,6 +2044,47 @@ async def test_repo_context_uses_live_user_settings_on_the_next_run(
         assert ('Live parent sentinel.' in text) is expected
 
 
+async def test_trusting_the_folder_mid_conversation_appends_the_instruction_file_sentences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/trust yes` after the first turn appends what `RepoContext` loads rather than rewriting the instructions."""
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('Trusted policy sentinel.')
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.chdir(workspace)
+    host = PluginHost[None](name='repo_context', console=Console(file=io.StringIO()), settings={})
+    capabilities = load_plugin(RepoContextPlugin, host).capabilities
+    model = TestModel(call_tools=[])
+
+    def run_at(authority: Authority) -> Agent[None, str]:
+        return Agent(
+            model,
+            deps_type=type(None),
+            capabilities=[*capabilities, LocalWorkspace[None](workspace, authority=authority)],
+        )
+
+    first = await run_at('user').run('untrusted')
+    second = await run_at('operator').run('trusted', message_history=first.all_messages())
+    third = await run_at('user').run('untrusted again', message_history=second.all_messages())
+
+    requests = [
+        m for m in (*first.new_messages(), *second.new_messages(), *third.new_messages()) if isinstance(m, ModelRequest)
+    ]
+    assert requests[0].instructions == requests[1].instructions == requests[2].instructions
+    sentences = [
+        [
+            part.content
+            for part in request.parts
+            if isinstance(part, InstructionDeltaPart)
+            and str(part.id) == 'capability:instruction_file_sentences:sentences'
+        ]
+        for request in requests[1:]
+    ]
+    assert len(sentences[0]) == 1 and sentences[0][0]
+    assert sentences[1] == [None]
+
+
 @pytest.mark.parametrize('walk_up', [False, True])
 async def test_repo_context_without_clai_settings_keeps_home_defaults(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, walk_up: bool
@@ -2374,3 +2416,40 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
     assert text_default.count('Global claude rule.') == 1
     assert text_default.index('Global claude rule.') < text_default.index('Global agents rule.')
     assert text_default.index('Global agents rule.') < text_default.index('Repo rule.')
+
+
+async def test_load_locks_are_dropped_once_free(tmp_path: Path) -> None:
+    """Load locks of unknown and finished loads are dropped; local plugin state with no provider request, so not a VCR test."""
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    harness = Harness(tmp_path, process=process)
+    harness.write('kept')
+    await harness.loader.load('kept', reason='enabled')
+    with pytest.raises(ValueError, match='Unknown plugin: ghost'):
+        await harness.loader.load('ghost', reason='enabled')
+    waited: list[str] = []
+
+    async def wait_for_kept() -> None:
+        async with process.loading('kept'):
+            waited.append('kept')
+
+    async with anyio.create_task_group() as tg, process.loading('kept'):
+        tg.start_soon(wait_for_kept)
+        await anyio.wait_all_tasks_blocked()
+    assert waited == ['kept']
+    assert process._loading == {}  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_cancelled_load_wait_leaves_no_lock(tmp_path: Path) -> None:
+    """Cancelling a session waiting to load a plugin; local plugin state with no provider request, so not a VCR test."""
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+
+    async def wait_for_kept() -> None:
+        async with process.loading('kept'):
+            pass  # pragma: no cover
+
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tg, process.loading('kept'):
+            tg.start_soon(wait_for_kept)
+            await anyio.wait_all_tasks_blocked()
+            scope.cancel()
+    assert process._loading == {}  # pyright: ignore[reportPrivateUsage]

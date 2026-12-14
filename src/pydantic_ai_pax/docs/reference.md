@@ -48,6 +48,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/auto-compact [TOKENS\|PERCENT\|reset]` | Choose when compaction runs automatically in the compaction settings, or set it directly, such as `70%` or `150k` (from the built-in `compaction` plugin) |
 | `/refine [FOCUS]` | Have the model review and revise its last answer (from the built-in `refinement` plugin) |
 | `/reflect [FOCUS]` | Reflect on friction in this session and earlier repo sessions to propose `AGENTS.md`, skill, hook, or plugin edits (from the built-in `refinement` plugin) |
+| `/memory` | Show where this project's memory is kept (from the built-in `memory` plugin, off until enabled) |
 | `/usage` | Tokens and cost per turn and auxiliary source |
 | `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
@@ -186,6 +187,7 @@ preference, such as workspaces, is under `$XDG_STATE_HOME/pydantic-ai-pax/` (def
 | `spinners.json` | Your own spinners and speeds |
 | `logfire/`, `telemetry.log` | Logfire credentials, and export warnings kept off the screen |
 | `asyncio.log` | Event loop problems kept off the screen, such as connections reset while closing |
+| `memory/` in the state folder | Notes the model saved with the [`memory` plugin](#memory-across-sessions), a folder per project |
 | `.pax/settings.json` in a repository | [Project settings](#project-settings) (falls back to `.clai/settings.json`) |
 | `.mcp.json` or `.pax/mcp_servers.json` in a repository | Project MCP servers, loaded after `/mcp trust accept` (falls back to `.clai/mcp_servers.json`) |
 
@@ -799,7 +801,8 @@ origin. Pax prints the file it found when it starts.
 
 The built-in `repo_context` plugin (harness `RepoContext`), which is separate
 from the project file, reads instruction files automatically: one per directory,
-`AGENTS.md` else `CLAUDE.md`, from the launch directory and the directories above
+the first of `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md`
+(what Codex and Claude Code read), from the launch directory and the directories above
 it. Under your home the walk-up stops at `~`;
 elsewhere it stops at the repository root (see
 [Repository instructions](#repository-instructions)). A subdirectory's file is added the first time
@@ -839,6 +842,8 @@ it to a JSON list of directories if your instruction files are symlinks into a
 shared directory.
 
 `repo_context.global_file_paths` defaults to `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`.
+As in Codex, `~/.codex/AGENTS.override.md` loads in place of `~/.codex/AGENTS.md` when it exists, also in a
+list you save.
 Missing files are skipped, identical targets or contents load once, and `self`
 delegates carry the same global instructions with `repo_context`. While the
 `repo_context` plugin is loaded with `global_files` on, these files receive
@@ -2693,7 +2698,7 @@ and why. A saved name that no longer exists, such as a removed plugin's, shows
 
 `/system_prompt` shows what the model is told and lets you add instructions of
 your own. Pax builds the system prompt from its built-in coding instructions,
-the repository's `AGENTS.md` or `CLAUDE.md`, and the instructions of the plugins
+the repository's instruction files, and the instructions of the plugins
 you turned on. The menu shows those parts but cannot change them; turn a plugin
 off or configure it in `/plugins` instead. Your instructions are sent after them
 and replace none of them.
@@ -3279,6 +3284,34 @@ restart or `/plugins reload`.
 
 `/plugins disable plugin_loading` turns it off.
 
+### Memory across sessions
+
+The built-in `memory` plugin is off until you turn it on with `/plugins enable memory`. It gives
+the model harness [Memory](../../../docs/harness/memory.md): a `MEMORY.md` notebook it adds to
+with `write_memory`, further note files, and `read_memory`, `search_memory`, and `delete_memory`.
+A later session in the same project starts with the notebook in its conversation, so the model
+recalls what an earlier one saved.
+
+Memory is kept per project, the same way [folder trust](#folder-trust) is: inside a Git
+repository, for the repository's main checkout, so its worktrees and subfolders share one memory;
+outside one, for the folder the session works in. Two projects never see each other's notes. A
+session in your home folder or `/` is in no project and gets no memory. The notes are plain
+Markdown under `$XDG_STATE_HOME/pydantic-ai-pax/memory/` (default
+`~/.local/state/pydantic-ai-pax/memory/`), in a folder named after the project with a hash of its
+path, such as `my-app-3f2a9c1b0d4e5f67/main/`. `/memory` shows this project's folder. Edit or
+delete the notes there, or delete the folder to forget everything; the next turn reads the change.
+It is not available on Windows yet.
+
+The notebook reaches the model as data the agent wrote in an earlier run, inside a `<memory>` block
+on your side of the conversation, never as instructions, so a note can't speak for you or for
+Pax. That holds in a folder you don't trust too, but a note the model saved while reading such a
+folder's files can carry their text into later sessions of the same project. The notebook is added
+at the start of a turn only when it changed since the copy the conversation already holds, and then
+stays where it was sent, so it doesn't move the cached prompt prefix: a note saved during a turn
+reaches the model at the start of the next one. The guidance on using memory is the same in every
+request. Two sessions of one project that save a note at the same moment can lose one of the two
+writes.
+
 ### Task delegation
 
 The stock `coder` plugin exposes `delegate_task`, which starts a fresh conversation
@@ -3535,7 +3568,8 @@ Each skill is also a command: `/code-review src/app.py` sends the
 `$ARGUMENTS`. Where its `SKILL.md` has no authority, such as in an untrusted
 folder (a sandbox included), your prompt is the command line and the skill follows it as the
 repository's data. A skill outside the repository, such as a personal one, stays
-yours unless `workspace.untrusted_paths` covers it. The command
+yours unless `workspace.untrusted_paths` covers it; one linking into the repository
+has the authority its target has there. The command
 reads the skill's `SKILL.md` again each time, so it sends your latest edits, and
 says so if the skill is gone. A skill named like a
 Pax or plugin command, such as `model`, leaves that command alone and stays
@@ -4294,8 +4328,10 @@ which Docker deployments reject, so on a server whose ingress is reachable, anyt
 sandbox answers without a token.
 
 `daytona` keeps the token in a `CLAI_GITHUB_...` secret of your Daytona organization, which
-`/workspace delete` deletes with the sandbox. A sandbox deleted outside Pax, in Daytona's dashboard or CLI
-or by Daytona's auto-delete, leaves its secret behind: delete it on Daytona's Secrets page.
+`/workspace delete` deletes with the sandbox. If the sandbox was deleted outside Pax, in Daytona's dashboard
+or CLI or by Daytona's auto-delete, run `/workspace delete` in its conversation to delete the secret left
+behind. A sandbox made by an older Pax can't be matched to its secret that way: delete that secret on
+Daytona's Secrets page.
 
 **In the sandbox** (`local smol`, `local boxlite`, `modal`, `render`, `sprites`, `kubernetes`): these have no proxy that can add it, so
 Pax saves the token in the sandbox's home folder for `git` and `gh`. Anything run there, the agent
@@ -4400,6 +4436,7 @@ build that predates it ignores it.
   keeps running until `/workspace delete`.
 - **Permissions**: the model gets the `computer` tool only under `/permissions full`, since the screen can
   change anything. Under another mode it is told the desktop needs `/permissions full`, and `/computer-use` says so too.
+  Leaving `full` while a turn runs keeps the tool declared for that turn but refuses its calls.
 - `local smol` needs `smolmachines` for a desktop (`pydantic-ai-pax[local]`, on macOS Apple silicon
   or Linux), so not on Windows. `opensandbox` has no desktop.
 
@@ -4688,7 +4725,7 @@ permission mode, since a page can send an uploaded file to any site it may reach
 files, not the sandbox's.
 Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
 turns it off. The built-in
-`repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
+`repo_context` plugin reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
 repo_context` turns that off.
@@ -4726,6 +4763,8 @@ exception type, and the turn goes on; see [Tool errors](../PLUGINS.md#tool-error
 The built-in `refinement` plugin adds `/refine` and `/reflect`:
 - `/refine` has the model review its last answer and give it again, revised, as a turn of its own. Add words to say what to look at, such as `/refine check the error handling`. To have every answer reviewed without asking, add harness [Refine Output](../../../docs/harness/refine-output.md): `/plugins add refine_output pydantic_ai_harness.refine_output:RefineOutput`. Each turn then shows the first answer followed by the revised one.
 - `/reflect` asks the model to inspect friction in this session (and earlier saved sessions in this repository when `search_conversation_history` is available) and propose concrete `AGENTS.md` / `CLAUDE.md`, skill, hook, or plugin edits, waiting for your approval before changing any file. Add words to focus on a topic, such as `/reflect why the tests flaked`. It also runs in a fresh session to reflect across earlier saved sessions in the same repository.
+The built-in `memory` plugin, off until `/plugins enable memory`, lets the model keep notes that
+later sessions in the same project recall; see [Memory across sessions](#memory-across-sessions).
 Other harness capabilities are not listed in `/plugins`; add one on purpose with
 `/plugins add`, see [other harness capabilities](../PLUGINS.md#other-harness-capabilities).
 The disabled built-in `google_workspace` connects Gmail, Calendar, and Drive with a
@@ -4928,9 +4967,11 @@ applies; disable the plugin to stop its instrumentation altogether.
 Agent runs and recorded UI interactions nest under a `Pax session` root span.
 Its `agent_session_id` attribute is the saved conversation ID.
 `/clear` selects a new root; `/resume` returns to that conversation's root if it
-was already opened by this plugin instance. Unloading the plugin ends its roots;
-reloading starts new traces with the same saved conversation IDs. A span is only
-exported when it ends, which a root does at exit, so each root also gets a
+was already opened by this plugin instance. Closing a live session ends its
+conversation's root, unless another live session holds it. Unloading the plugin
+ends its roots; reloading starts new traces with the same saved conversation
+IDs. A span is only exported when it ends, which for a root may be only at exit,
+so each root also gets a
 `Pax session opened` log right away, carrying the same `agent_session_id` and
 email: query that to find a session that is still running. With `--resume`, the
 log is repeated with the saved ID as soon as startup picks the conversation.
@@ -4947,9 +4988,11 @@ carries it. `user_tag` picks where it comes from. The default,
 the tag reveals nothing new to it. With a token from `LOGFIRE_TOKEN`, the
 credentials file, a token changed since setup, a setup made before this setting
 existed, or a server that does not report your email, roots are not tagged until
-you run the setup again. `git-email` uses `git config user.email` instead (Git
-is only queried with this choice; a missing email leaves the tag out), and
-`false` turns the tag off. Choose **User tag** in
+you run the setup again. `git-email` uses `git config user.email` instead, in
+each live session's workspace, so sessions in different repositories get their
+own email (Git is only queried with this choice; a missing email leaves the tag
+out, and a root that opened before Git answered is tagged then, with a second
+`Pax session opened` log), and `false` turns the tag off. Choose **User tag** in
 `/plugins configure observability`, or set `user_tag` in the plugin settings.
 Everything Pax records itself (session roots, UI records, and plugin load
 failures) uses the `pax` instrumentation scope (`clai2` before this release).
@@ -5292,7 +5335,7 @@ The agent has the `coder`, `repo_context`, and `compaction` built-ins,
 configured as in `pax`, except that `coder`'s `task_control` is off: pass
 `plugin_settings={'coder': {'task_control': True}}` to give the model the task
 tools and background delegation. The file and shell tools work in `workspace`,
-and the instruction files (`AGENTS.md`, else `CLAUDE.md`) of `workspace` and its
+and the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`) of `workspace` and its
 ancestors are read, plus a subdirectory's as the agent works there. A capability you pass that
 supplies a workspace, such as a sandbox, takes its place, and a run's own
 `workspace=` replaces it for that run. Commands get this process's environment
