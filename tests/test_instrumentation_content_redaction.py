@@ -2374,3 +2374,59 @@ def test_the_attachment_id_mask_stops_at_a_cycle_without_keeping_the_unmasked_va
 
     assert masked.attachments[0].capability_id == '[REDACTED]'
     assert masked.metadata == {'self': CIRCULAR_REFERENCE_PLACEHOLDER}
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+async def test_url_derived_mcp_id_in_an_attachments_note_is_masked_in_message_text() -> None:
+    """The note the model reads names the capability that contributed an attachment; the traced messages
+    (`gen_ai.input.messages` and `pydantic_ai.all_messages`) mask a URL-derived id there and keep an explicit one."""
+    server = FastMCP('test')
+
+    @server.tool
+    def ping() -> str:
+        return 'pong'
+
+    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=False, local=Client(server))
+    assert capability.id == 'mcp.example.test'
+
+    def relay() -> ToolReturn:
+        return ToolReturn(
+            return_value='ok',
+            attachments=[
+                ToolResultAttachment(
+                    content='pong', tool_call_id='c1__1', tool_name='ping', capability_id=capability.id
+                ),
+                ToolResultAttachment(content='page', tool_call_id='c1__2', tool_name='fetch', capability_id='docs'),
+            ],
+        )
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('relay', {}, tool_call_id='c1')])
+        seen.append(str(messages))
+        return ModelResponse(parts=[TextPart('done')])
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    settings = InstrumentationSettings(include_content=True, tracer_provider=provider)
+    agent = Agent(FunctionModel(respond), tools=[relay], capabilities=[capability, Instrumentation(settings=settings)])
+    result = await agent.run('go')
+    # The model is still told which capability wrote the content.
+    assert 'mcp.example.test' in seen[0]
+
+    spans = exporter.get_finished_spans()
+    chat = [span for span in spans if span.name.startswith('chat')][-1]
+    run = next(span for span in spans if span.name.startswith('invoke_agent'))
+    assert chat.attributes is not None and run.attributes is not None
+    for recorded in (chat.attributes['gen_ai.input.messages'], run.attributes['pydantic_ai.all_messages']):
+        assert isinstance(recorded, str)
+        assert 'mcp.example.test' not in recorded
+    # An explicit id still shows in the note the model's request carries.
+    assert isinstance(chat.attributes['gen_ai.input.messages'], str)
+    assert 'the `docs` capability' in chat.attributes['gen_ai.input.messages']
+    assert 'a capability, not by the user' in chat.attributes['gen_ai.input.messages']
+    # The history itself keeps the id.
+    assert 'mcp.example.test' in str(result.all_messages())

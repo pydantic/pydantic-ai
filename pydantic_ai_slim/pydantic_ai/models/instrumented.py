@@ -32,7 +32,11 @@ from pydantic_ai._instrumentation import (
 )
 
 from .. import _otel_messages
-from .._capability_parts import effective_authority, request_with_attachment_parts
+from .._capability_parts import (
+    _author_phrase,  # pyright: ignore[reportPrivateUsage]
+    effective_authority,
+    request_with_attachment_parts,
+)
 from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
 from ..messages import (
@@ -40,6 +44,7 @@ from ..messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CapabilitySource,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionPart,
@@ -55,7 +60,9 @@ from ..messages import (
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SystemPromptPart,
     ToolAvailabilityDeltaPart,
+    ToolReturnPart,
     ToolsetInstructionSource,
+    UserPromptPart,
     _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
 )
@@ -291,7 +298,7 @@ class InstrumentationSettings:
         for message in messages:
             match message:
                 case ModelRequest():
-                    result.extend(self._request_otel_messages(message))
+                    result.extend(self._request_otel_messages(_mask_attachment_ids(message, mcp_url_ids)))
                 case ModelResponse():
                     result.append(self._response_otel_message(message, sensitive_names))
                 case _:
@@ -391,6 +398,7 @@ class InstrumentationSettings:
         self,
         input_messages: list[ModelMessage],
         message_json_cache: MessageJsonCache | None,
+        mcp_url_ids: frozenset[str] = frozenset(),
     ) -> bytes:
         """Serialize the input message history to a JSON array.
 
@@ -408,7 +416,7 @@ class InstrumentationSettings:
             input_messages = input_messages[current_request_start:]
             current_request_start = 0
         if message_json_cache is None:
-            history_ids = mcp_telemetry_history_ids(input_messages, frozenset())
+            history_ids = mcp_telemetry_history_ids(input_messages, mcp_url_ids)
             return safe_to_json(
                 self._span_input_messages(
                     input_messages, mcp_url_ids=history_ids, current_request_start=current_request_start
@@ -427,7 +435,7 @@ class InstrumentationSettings:
                 or entry.parts is not message.parts
                 or (entry.request_scoped and entry.answered != answered)
             ):
-                history_ids = mcp_telemetry_history_ids([message], frozenset())
+                history_ids = mcp_telemetry_history_ids([message], mcp_url_ids)
                 request_scoped = _holds_request_scoped_prompt(message)
                 answered = answered and request_scoped
                 entry = CachedMessageJson(
@@ -470,7 +478,9 @@ class InstrumentationSettings:
         system_instructions_attributes = self.system_instructions_attributes(instruction_parts)
 
         attributes: dict[str, AttributeValue] = {
-            'gen_ai.input.messages': self._input_messages_json(input_messages, message_json_cache).decode(),
+            'gen_ai.input.messages': self._input_messages_json(
+                input_messages, message_json_cache, mcp_url_ids
+            ).decode(),
             'gen_ai.output.messages': safe_to_json([output_message]).decode(),
             **system_instructions_attributes,
             'logfire.json_schema': to_json(
@@ -644,6 +654,46 @@ def _shape_differs(expected: list[list[bool] | None], otel_messages: list[_otel_
 def _holds_request_scoped_prompt(message: ModelMessage) -> bool:
     """Whether `message` is a request holding a [request-scoped][pydantic_ai.messages.SystemPromptPart.scope] system prompt."""
     return isinstance(message, ModelRequest) and any(_is_request_scoped(part) for part in message.parts)
+
+
+def _mask_attachment_ids(message: ModelRequest, mcp_url_ids: frozenset[str]) -> ModelRequest:
+    """`message` with a URL-derived MCP id masked wherever the note for an attachment names its capability, or `message` itself.
+
+    A tool result's attachment is stored with its capability's id, and the note that goes with it ("written by the
+    `<id>` capability") names that id in the text of the prepared request. Only the traced copy is masked: the
+    history and what the model reads keep the id.
+    """
+    if not mcp_url_ids:
+        return message
+    notes = {
+        phrase: _MASKED_CAPABILITY
+        for identity in mcp_url_ids
+        if (phrase := _author_phrase(CapabilitySource(identity, authority='none'))) != _MASKED_CAPABILITY
+    }
+    parts: list[ModelRequestPart] = []
+    for part in message.parts:
+        if isinstance(part, ToolReturnPart) and any(a.capability_id in mcp_url_ids for a in part.attachments):
+            part = replace(
+                part,
+                attachments=tuple(
+                    replace(a, capability_id='[REDACTED]') if a.capability_id in mcp_url_ids else a
+                    for a in part.attachments
+                ),
+            )
+        elif (
+            isinstance(part, SystemPromptPart | UserPromptPart)
+            and isinstance(part.content, str)
+            and any(phrase in part.content for phrase in notes)
+        ):
+            content = part.content
+            for phrase in notes:
+                content = content.replace(phrase, _MASKED_CAPABILITY)
+            part = replace(part, content=content)
+        parts.append(part)
+    return replace(message, parts=parts)
+
+
+_MASKED_CAPABILITY = 'a capability'
 
 
 def _otel_message_role(part: ModelRequestPart, version: int) -> _otel_messages.Role:
