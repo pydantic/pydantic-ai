@@ -304,7 +304,10 @@ def test_a_turn_another_clai_overtook_is_not_kept(make_web: MakeWeb) -> None:
 
 
 def test_a_turn_another_process_overtook_shows_that_chat(make_web: MakeWeb) -> None:
-    """The page gets the other Pax's chat in place of the dropped turn, though no message of that Pax reached it."""
+    """The page gets the other Pax's chat in place of the dropped turn, though no message of that Pax reached it.
+
+    Not a VCR test: `FunctionModel` drives the turn, and what it pins is the file race, not a provider's response.
+    """
     web_ = orchestrated(make_web)
     path = web_.plugin.service.orchestrator.path
     other: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='From the other Pax')])]
@@ -323,7 +326,10 @@ def test_a_turn_another_process_overtook_shows_that_chat(make_web: MakeWeb) -> N
 
 
 def test_concurrent_saves_are_serialized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A save checks and replaces the file under a cross-process lock, so of two from one revision only one lands."""
+    """A save checks and replaces the file under a cross-process lock, so of two from one revision only one lands.
+
+    Not a VCR test: it pins local file locking and replacing, with no model request to record.
+    """
     path = tmp_path / HISTORY
     replacing, release = threading.Event(), threading.Event()
     replace = os.replace
@@ -357,7 +363,10 @@ def test_concurrent_saves_are_serialized(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 def test_a_save_retries_a_file_another_process_holds_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Windows refuses to replace a file another process is reading; the save tries again rather than failing."""
+    """Windows refuses to replace a file another process is reading; the save tries again rather than failing.
+
+    Not a VCR test: it pins local file locking and replacing, with no model request to record.
+    """
     path = tmp_path / HISTORY
     replace = os.replace
     refusals = iter([PermissionError('in use')])
@@ -381,14 +390,21 @@ def test_a_save_retries_a_file_another_process_holds_open(tmp_path: Path, monkey
 
 
 def test_a_save_it_cannot_lock(tmp_path: Path) -> None:
-    """A lock that can't be taken fails the save as an `OSError`, which the turn reports and keeps the chat for."""
+    """A lock that can't be taken fails the save as an `OSError`, which the turn reports and keeps the chat for.
+
+    Not a VCR test: it pins local file locking and replacing, with no model request to record.
+    """
     (tmp_path / f'.{HISTORY}.lock').mkdir()
     with pytest.raises(OSError, match=r'^could not lock it: '):
         write_saved(tmp_path / HISTORY, [], revision=None)
 
 
 def test_a_long_chat_is_compacted_before_it_is_saved(make_web: MakeWeb) -> None:
-    """The orchestrator compacts its history as a session does, so its file and context stay bounded."""
+    """The orchestrator compacts its history as a session does, so its file and context stay bounded.
+
+    Not a VCR test: a recorded chat over the compaction threshold would be a cassette of hundreds of thousands of
+    tokens, and sliding-window compaction makes no model request of its own.
+    """
     web_ = orchestrated(make_web)
     path = web_.plugin.service.orchestrator.path
     long: list[ModelMessage] = []
