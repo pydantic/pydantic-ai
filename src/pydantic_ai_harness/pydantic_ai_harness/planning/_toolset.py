@@ -532,17 +532,18 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
         register('get_available_tasks', self.get_available_tasks, GET_AVAILABLE_TASKS_DESCRIPTION)
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        """Run each plan tool call alone when a durable run keeps the plan, or the engine runs function tools in workflow code.
+        """Run each plan tool call alone under durable execution, unless a store keeps the plan and tools run in units.
 
-        Without a configured store, a durable agent's run keeps the plan in capability state, which is copied into each
-        tool call when it starts and written back when it ends. Two plan tool calls running at once would each start
-        from the plan before the other's change, and the second to finish would raise rather than lose it, so they run
-        one at a time, each starting from the plan the last one left.
+        Without a configured store, a durable agent's run keeps the plan in capability state, which is copied into
+        each tool call when it starts and written back when it ends. Two plan tool calls running at once would each
+        start from the plan before the other's change, and the second to finish would raise rather than lose it, so
+        they run one at a time, each starting from the plan the last one left.
 
-        Under an engine that runs function tools in workflow code, as DBOS does, a plan tool's store calls are recorded steps in the workflow, and a plan tool makes several
-        with awaits between them, so one running alongside other tool calls would interleave its steps by
-        timing, and a replay could find them in a different order. Engines that run each tool in its own
-        unit, like Temporal and Prefect, record no such steps, so tools keep running alongside each other.
+        With a configured store, the same applies under an engine that runs function tools in workflow code, as DBOS
+        does: there a plan tool's store calls are recorded steps in the workflow, and a plan tool makes several with
+        awaits between them, so one running alongside other tool calls would interleave its steps by timing, and a
+        replay could find them in a different order. Engines that run each tool in its own unit, like Temporal and
+        Prefect, record no such steps, so tools on a configured store keep running alongside each other.
         """
         tools = await super().get_tools(ctx)
         keeps_run_plan = self._capability.store is None and self._capability.store_resolver is None
