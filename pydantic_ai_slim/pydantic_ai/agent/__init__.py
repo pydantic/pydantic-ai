@@ -5734,10 +5734,10 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                     raise asyncio.CancelledError('pydantic-ai: re-asserting a requested run cancellation')
                 agent_run._result_override = result  # pyright: ignore[reportPrivateUsage]
 
+            deactivation_errors: list[Exception] = []
+
             def _extract_error(error: BaseException) -> BaseException:
-                # Use the original node error if available, since context manager __aexit__ chains
-                # (GraphRun → anyio TaskGroup) may transform it into CancelledError or ExceptionGroup.
-                return agent_run._node_error or error  # pyright: ignore[reportPrivateUsage]
+                return _run_error(error, agent_run, deactivation_errors)
 
             def _build_result() -> AgentRunResult[Any]:
                 result = agent_run.result
@@ -5773,7 +5773,31 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                                 self.resolve_metadata(agent_run.ctx)
                     finally:
                         # Whether the run ended, failed or was cancelled, and before `after_run` and the toolset's exit.
-                        await deactivate_capabilities(_agent_graph.build_run_context(agent_run.ctx))
+                        await _deactivate_recording_failure(
+                            _agent_graph.build_run_context(agent_run.ctx), deactivation_errors
+                        )
+
+
+async def _deactivate_recording_failure(run_context: RunContext[Any], failures: list[Exception]) -> None:
+    """Deactivate the run's capabilities, adding what `on_deactivate` raised to `failures` before raising it."""
+    try:
+        await deactivate_capabilities(run_context)
+    except Exception as error:
+        failures.append(error)
+        raise
+
+
+def _run_error(
+    error: BaseException, agent_run: AgentRun[Any, Any], deactivation_errors: list[Exception]
+) -> BaseException:
+    """The error the run lifecycle hooks are handed for the run's `error`."""
+    # A failing `on_deactivate` replaces the node error it ran after, and is handed on as it is: recovering the node
+    # error mustn't hide it.
+    if any(error is failure for failure in deactivation_errors):
+        return error
+    # Use the original node error if available, since context manager __aexit__ chains
+    # (GraphRun → anyio TaskGroup) may transform it into CancelledError or ExceptionGroup.
+    return agent_run._node_error or error  # pyright: ignore[reportPrivateUsage]
 
 
 @asynccontextmanager

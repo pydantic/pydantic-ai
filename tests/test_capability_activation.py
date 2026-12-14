@@ -334,6 +334,37 @@ async def test_a_run_that_fails_still_deactivates() -> None:
     assert log[-2:] == ['audit: deactivate', 'audit: toolset exit']
 
 
+async def test_recovering_a_failed_run_does_not_hide_a_failing_on_deactivate() -> None:
+    """`on_run_error` is handed the `on_deactivate` failure, not the node error it ran after, which it could recover."""
+    log: list[str] = []
+    seen: list[BaseException] = []
+
+    def fails(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise RuntimeError('model down')
+
+    @dataclass
+    class _RecoversModelDown(AbstractCapability[Any]):
+        async def on_run_error(self, ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+            seen.append(error)
+            if str(error) == 'model down':  # pragma: no cover
+                # Reached only if it were handed the node error, which this test pins it isn't.
+                return AgentRunResult(output='recovered')
+            raise error
+
+    agent = Agent(
+        FunctionModel(fails),
+        capabilities=[_RecoversModelDown(), _recorder('audit', log, fail_deactivate=True)],
+    )
+
+    with pytest.raises(RuntimeError, match='audit cannot deactivate') as exc_info:
+        async with agent.iter('hi') as agent_run:
+            async for _ in agent_run:
+                pass
+
+    assert [str(error) for error in seen] == ['audit cannot deactivate']
+    assert str(exc_info.value.__context__) == 'model down'
+
+
 async def test_a_run_whose_metadata_fails_to_resolve_still_deactivates() -> None:
     log: list[str] = []
 
