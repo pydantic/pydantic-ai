@@ -367,9 +367,10 @@ correct answers, including for text lists. See Cloudflare's
 is invalid, all fields receive safe IDs to avoid collisions. Original field names and descriptions
 remain in each field's instructions.
 
-Source offsets index `state_text`. The adapter requests that text by default and preserves the exact
-submitted string as `request_state`; if Cloudflare omits `state_text`, submitted text is used. For one
-user text, `request_state` is the original text. Multipart conversation history is serialized as a JSON
+Source offsets index `state_text`. The adapter requests that text by default; if Cloudflare omits it, the
+submitted string is used. `request_state` holds the submitted string only when it differs from `state_text`,
+so a response stores the state once: a multi-turn state is the whole serialized history. For one user text,
+the submitted string is the original text. Multipart conversation history is serialized as a JSON
 array of role/content entries, including system prompts, assistant text and validation retries. Inspect
 `state_text` before applying offsets to documents. `provider_details['truncated']` is `True` when Cloudflare reports a generated answer or list as invalid or incomplete; the finish reason stays `stop`, since `truncated` reports invalid or incomplete output, not an output-token limit.
 
@@ -388,7 +389,8 @@ state; mixed text and history include numbered `<image N>` and `<document N>` ma
 [`CloudflareClairicModelSettings`][pydantic_ai.models.cloudflare_clairic.CloudflareClairicModelSettings]
 exposes `cloudflare_clairic_reference_date` (Python date or ISO string),
 `cloudflare_clairic_include_quantiles` (default false) and `cloudflare_clairic_return_state_text`
-(default true). Disabling returned text retains `request_state` as the span-reference fallback.
+(default true). Returned text echoes the submitted state in the response, so a long multi-turn history makes
+each response larger; disable it when you do not read spans, and `state_text` then holds the submitted state.
 
 Clairic forwards standard `timeout`, `extra_headers` and `extra_body`; generic tuning settings are ignored.
 To preserve output validation and span correspondence, `extra_body` cannot replace `model`, `state`,

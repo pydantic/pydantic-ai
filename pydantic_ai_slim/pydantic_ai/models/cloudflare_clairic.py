@@ -15,7 +15,7 @@ from pydantic_core import core_schema
 from .._http import to_httpx2_timeout
 from .._json_schema import InlineDefsJsonSchemaTransformer
 from .._ssrf import DownloadTooLargeError
-from ..exceptions import UnexpectedModelBehavior, UserError
+from ..exceptions import ModelRequestRejectedError, UnexpectedModelBehavior, UserError
 from ..messages import (
     BinaryContent,
     DocumentUrl,
@@ -198,8 +198,8 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
     Native nulls remain null. Tools, free-text generation and streaming are unsupported.
 
     `provider_details` retains all native answers and uncertainty, `field_names` maps
-    wire IDs to output aliases, and `request_state` is the exact text sent. Spans index
-    `state_text`, falling back to `request_state` when the provider omits it.
+    wire IDs to output aliases. Spans index `state_text`, which is the exact text sent when the
+    provider omits it; `request_state` holds the text sent only when `state_text` differs from it.
     A single user text is sent verbatim; multipart history uses role/content JSON.
 
     `timeout`, `extra_headers` and `extra_body` are forwarded. Request structure cannot
@@ -303,7 +303,7 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
         if params.output_mode != 'native' or params.output_object is None:
             raise UserError('Cloudflare Clairic requires one native structured output.')
         fields, field_names = _clairic_fields(params.output_object, self._get_instruction_parts(messages, params) or [])
-        state, images, documents = await _clairic_state(self.prepare_messages(messages, params))
+        state, images, documents = await _clairic_state(self.model_name, self.prepare_messages(messages, params))
         body = _request_body(self._model_name, settings, state=state, fields=fields, images=images, documents=documents)
         http_request = self._build_request(body, settings)
         response = await send_request(self.client, http_request, model_name=self._model_name)
@@ -325,7 +325,10 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
         except (TypeError, ValueError) as e:
             raise UserError(f'Could not send this request to Cloudflare Workers AI: {e}') from e
         if len(http_request.content) > _MAX_REQUEST_BODY_BYTES:
-            raise UserError(f'Cloudflare Clairic request body must not exceed {_MAX_REQUEST_BODY_BYTES} bytes.')
+            # An endpoint limit, not a mistake in the caller's code, so a `FallbackModel` can hand the request on.
+            raise ModelRequestRejectedError(
+                self.model_name, f'Cloudflare Clairic request body must not exceed {_MAX_REQUEST_BODY_BYTES} bytes.'
+            )
         return http_request
 
     def _model_response(
@@ -354,8 +357,11 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
             values[field_names[wire_name]] = _answer_value(answer)
         details = result.model_dump(mode='json', exclude_unset=True)
         details['field_names'] = field_names
-        details['request_state'] = state
+        # Offsets index `state_text`; keep the submitted state only when Cloudflare returned different text, since a
+        # multi-turn state is the whole serialized history and each stored response would repeat it.
         details.setdefault('state_text', state)
+        if details['state_text'] != state:
+            details['request_state'] = state
         return ModelResponse(
             parts=[TextPart(json.dumps(values, ensure_ascii=False))],
             model_name=self._model_name,
@@ -486,7 +492,9 @@ def _media_limit_message(*, per_body: bool) -> str:
     return f'Cloudflare Clairic images and PDFs must not exceed {_MAX_MEDIA_BYTES} bytes each.'
 
 
-async def _clairic_media(item: BinaryContent | ImageUrl | DocumentUrl, *, used_bytes: int) -> BinaryContent:
+async def _clairic_media(
+    model_name: str, item: BinaryContent | ImageUrl | DocumentUrl, *, used_bytes: int
+) -> BinaryContent:
     """The image or PDF to send, downloaded within the per-file limit and what the request body has left.
 
     `used_bytes` is the encoded size of the files so far. The body limit bounds the files together, so a request over
@@ -501,14 +509,16 @@ async def _clairic_media(item: BinaryContent | ImageUrl | DocumentUrl, *, used_b
         try:
             downloaded = await _download_item(item, data_format='bytes', max_bytes=min(_MAX_MEDIA_BYTES, body_cap))
         except DownloadTooLargeError as e:
-            raise UserError(_media_limit_message(per_body=body_cap < _MAX_MEDIA_BYTES)) from e
+            raise ModelRequestRejectedError(
+                model_name, _media_limit_message(per_body=body_cap < _MAX_MEDIA_BYTES)
+            ) from e
         media = BinaryContent(data=downloaded['data'], media_type=downloaded['data_type'])
     if media.media_type not in (*_IMAGE_MEDIA_TYPES, _PDF_MEDIA_TYPE):
         raise UserError('Cloudflare Clairic supports only PNG, JPEG, and WebP images and PDF documents.')
     if len(media.data) > _MAX_MEDIA_BYTES:
-        raise UserError(_media_limit_message(per_body=False))
+        raise ModelRequestRejectedError(model_name, _media_limit_message(per_body=False))
     if _base64_size(len(media.data)) > remaining:
-        raise UserError(_media_limit_message(per_body=True))
+        raise ModelRequestRejectedError(model_name, _media_limit_message(per_body=True))
     return media
 
 
@@ -516,6 +526,7 @@ async def _clairic_media(item: BinaryContent | ImageUrl | DocumentUrl, *, used_b
 class _ClairicState:
     """What `_clairic_state` has collected from the history so far."""
 
+    model_name: str
     history: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
     text_present: bool = False
     images: list[str] = field(default_factory=list[str])
@@ -547,7 +558,7 @@ async def _add_user_content(state: _ClairicState, item: UserContent) -> None:
     if isinstance(item, str):
         _add_text(state, 'user', item)
     elif isinstance(item, (BinaryContent, ImageUrl, DocumentUrl)):
-        media = await _clairic_media(item, used_bytes=state.media_bytes)
+        media = await _clairic_media(state.model_name, item, used_bytes=state.media_bytes)
         state.media_bytes += _base64_size(len(media.data))
         if media.media_type == _PDF_MEDIA_TYPE:
             state.documents.append(media.data_uri)
@@ -572,13 +583,15 @@ async def _add_part(state: _ClairicState, part: ModelRequestPart | ModelResponse
             raise UserError(f'Cloudflare Clairic does not support history part {type(part).__name__!r}.')
 
 
-async def _clairic_state(messages: list[ModelMessage]) -> tuple[str, list[str], list[str]]:
+async def _clairic_state(model_name: str, messages: list[ModelMessage]) -> tuple[str, list[str], list[str]]:
     """The request `state`, and the data URIs of its `images` and PDF `documents`."""
     # Cloudflare counts each rendered PDF page toward the limit too, so this is a lower bound: it rejects the
     # requests that are over before any download.
     if _media_count(messages) > _MAX_MEDIA_COUNT:
-        raise UserError(f'Cloudflare Clairic accepts at most {_MAX_MEDIA_COUNT} images and PDF pages combined.')
-    state = _ClairicState()
+        raise ModelRequestRejectedError(
+            model_name, f'Cloudflare Clairic accepts at most {_MAX_MEDIA_COUNT} images and PDF pages combined.'
+        )
+    state = _ClairicState(model_name)
     for message in messages:
         for part in message.parts:
             await _add_part(state, part)

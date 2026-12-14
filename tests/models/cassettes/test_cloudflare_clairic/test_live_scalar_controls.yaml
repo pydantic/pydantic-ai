@@ -1,0 +1,205 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://api.cloudflare.com/client/v4/accounts/ACCOUNT/ai/run/@cf/cloudflare/clairic
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "905"
+      content-type:
+      - application/json
+      host:
+      - api.cloudflare.com
+    body:
+      type: json
+      content:
+        model: clairic
+        state: "Lab record for Northwind Labs. Invoice total USD 120.50. Sample received on 2026-10-14. Reviewed at 09:15. Signed off on 2026-10-20 at 14:30. Reviewers: Mara S, Ada Fox. Line items: 10.25 and 20.5. Follow-ups on 2026-11-02 and 2026-11-09."
+        fields:
+          customer:
+            type: text
+            instructions: "Field: customer"
+          amount:
+            type: number
+            decimals: 2
+            unit: USD
+            instructions: "Field: amount"
+          day:
+            type: date
+            null_threshold: 0.5
+            instructions: "Field: day"
+          clock:
+            type: time
+            instructions: "Field: clock"
+          instant:
+            type: datetime
+            instructions: "Field: instant"
+          reviewers:
+            type: list
+            items: text
+            instructions: "Field: reviewers"
+          amounts:
+            type: list
+            items: number
+            decimals: 2
+            instructions: "Field: amounts"
+          days:
+            type: list
+            items: date
+            instructions: "Field: days"
+        options:
+          return_state_text: true
+          include_quantiles: false
+  response:
+    status: 200
+    headers:
+      api-version:
+      - 2026-10-01.epoch
+      cache-control:
+      - no-store
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        result:
+          model: clairic-27b
+          answers:
+            customer:
+              type: text
+              value: Northwind Labs
+              valid: true
+              complete: true
+              decoder: parallel-ar-json-scalar-v1
+              tokens: 6
+              raw: "\"Northwind Labs\""
+              span:
+              - 15
+              - 29
+              grounding_method: literal_source
+              span_method: unique_literal_match
+              p_null: 0.01590621932792759
+              p_null_method: ar_first_token_null_probability
+              confidence: 0.9830415699677832
+              log_probability: -0.01710387085039855
+              confidence_method: ar_sequence_probability
+            amount:
+              type: number
+              value: 120.5
+              valid: true
+              complete: true
+              decoder: parallel-ar-json-scalar-v1
+              tokens: 6
+              raw: "120.5"
+              span:
+              - 49
+              - 55
+              p_null: 0.0005875991720125059
+              p_null_method: ar_first_token_null_probability
+              confidence: 0.9934720748025018
+              log_probability: -0.00654932528414065
+              confidence_method: ar_sequence_probability
+              span_method: unique_literal_match
+            day:
+              type: date
+              p_null: 0.0034373244270682335
+              guess: 2026-10-14
+              confidence: 0.4625042771034971
+              value: 2026-10-14
+            clock:
+              type: time
+              p_null: 0.0028464223723858595
+              guess: 09:15:00
+              confidence: 0.8697104283175059
+              value: 09:15:00
+            instant:
+              type: datetime
+              p_null: 0.00267853494733572
+              guess: 2026-10-20T14:30:00
+              confidence: 0.6204452240527568
+              value: 2026-10-20T14:30:00
+            reviewers:
+              type: list
+              value:
+              - Mara S
+              - Ada Fox
+              confidences:
+              - 0.9992822278655332
+              - 0.9998442109927832
+              confidence: 0.9991163077402346
+              valid: true
+              complete: true
+              p_null: 0.00001669748040804616
+              p_null_method: first_item_null_probability
+              p_nulls:
+              - 0.00001669748040804616
+              - 0.000021444160784834455
+              log_probability: -0.0008840829459515476
+              confidence_method: ar_sequence_probability
+              spans:
+              - - 153
+                - 159
+              - - 161
+                - 168
+            amounts:
+              type: list
+              value:
+              - 120.5
+              confidences:
+              - 0.7364876602364188
+              confidence: 0.529443532083719
+              valid: true
+              complete: true
+              p_null: 0.012358111489133263
+              p_null_method: first_item_null_probability
+              p_nulls:
+              - 0.012358111489133263
+              log_probability: -0.6359287634732027
+              confidence_method: ar_sequence_probability
+              spans:
+              - - 49
+                - 55
+            days:
+              type: list
+              value:
+              - 2026-11-02
+              - 2026-11-09
+              - 2026-11-10
+              - 2026-11-09
+              confidences:
+              - 0.5589196626349449
+              - 0.288729877391013
+              - 0.20662488561254877
+              - 0.5533535459962547
+              confidence: 0.012610520406675896
+              valid: true
+              complete: true
+              p_null: 0.005631549283862114
+              p_null_method: first_item_null_probability
+              p_nulls:
+              - 0.005631549283862114
+              - 0.006439374294131994
+              - 0.10796094685792924
+              - 0.19652430713176727
+          truncated: false
+          usage:
+            state_tokens: 116
+            image_tokens: 0
+            schema_tokens: 7016
+            input_tokens: 9220
+            output_tokens: 54
+            passes: 6
+          state_text: "Lab record for Northwind Labs. Invoice total USD 120.50. Sample received on 2026-10-14. Reviewed at 09:15. Signed off on 2026-10-20 at 14:30. Reviewers: Mara S, Ada Fox. Line items: 10.25 and 20.5. Follow-ups on 2026-11-02 and 2026-11-09."
+        success: true
+        errors: []
+        messages: []
+  recorded_at: 2026-12-14T13:56:41.710458+00:00

@@ -5,7 +5,6 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from pathlib import Path
 from typing import Annotated
 from unittest.mock import AsyncMock, PropertyMock, patch
 
@@ -14,7 +13,13 @@ import pytest
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, BinaryContent, ImageUrl, NativeOutput, PromptedOutput, ToolOutput
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelHTTPError,
+    ModelRequestRejectedError,
+    UnexpectedModelBehavior,
+    UserError,
+)
 from pydantic_ai.messages import (
     AudioUrl,
     DocumentUrl,
@@ -40,24 +45,32 @@ from pydantic_ai.models.cloudflare_clairic import (
     CloudflareClairicModelSettings,
 )
 from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.tools import ToolDefinition
 
+from ..conftest import RequestCapture
 from .conftest import mock_downloads
 
-# MockTransport fixtures verify the wire contract; these are not HTTP recordings.
+# The `test_live_*` tests record the public `Agent.run` path against Cloudflare. The `MockTransport` tests that remain
+# cover what a recording cannot: guards that fail before any HTTP request, error mapping for statuses and bodies the
+# live API does not return on demand, and responses built to hit one branch of the parser.
 pytestmark = pytest.mark.usefixtures('allow_model_requests')
 ACCOUNT_URL = 'https://api.cloudflare.com/client/v4/accounts/test-account'
 DOWNLOAD = 'pydantic_ai.models.cloudflare_clairic._download_item'
 
 
-def live_model(model_name: str = '@cf/cloudflare/clairic') -> CloudflareClairicModel:
+def live_model(
+    model_name: str = '@cf/cloudflare/clairic', *, http_client: httpx2.AsyncClient | None = None
+) -> CloudflareClairicModel:
     provider = CloudflareProvider(
         api_key=os.getenv('CLOUDFLARE_API_TOKEN', 'mock-token'),
         account_id=os.getenv('CLOUDFLARE_ACCOUNT_ID', 'test-account'),
+        http_client=http_client,
     )
     return CloudflareClairicModel(model_name, provider=provider)
 
@@ -143,7 +156,8 @@ async def test_agent_native_output_with_textless_profile():
     details = result.response.provider_details
     assert details is not None
     assert details['answers'] == answers
-    assert details['state_text'] == details['request_state'] == 'Amend article 7 effective 2027-03-01.'
+    assert details['state_text'] == 'Amend article 7 effective 2027-03-01.'
+    assert 'request_state' not in details
     assert details['usage'] == {'input_tokens': 321, 'output_tokens': 0, 'state_tokens': 20, 'passes': 2}
     assert details['truncated'] is False
     sent = captured.requests[0]
@@ -297,6 +311,20 @@ async def test_nullable_field_keeps_outer_and_branch_descriptions():
     assert 'Outer text' in fields['both']['instructions'] and 'Branch text' in fields['both']['instructions']
 
 
+async def test_fallback_model_takes_over_when_media_is_over_an_endpoint_limit():
+    """The media limits describe the endpoint, so a `FallbackModel` hands the request to the next model."""
+    captured = mock_model({})
+    other = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('{"x": "other"}')]))
+    media = [BinaryContent(data=b'1234', media_type='image/png')] * 33
+    response = await FallbackModel(captured.model, other).request(
+        [ModelRequest(parts=[UserPromptPart(['read', *media])])],
+        None,
+        params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+    )
+    assert response.parts == [TextPart('{"x": "other"}')]
+    assert captured.requests == []
+
+
 async def test_url_media_total_is_bounded_by_the_encoded_request_body(monkeypatch: pytest.MonkeyPatch):
     """The body carries files base64-encoded: the download cap leaves room for the encoded size, through the real download."""
     monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
@@ -311,7 +339,7 @@ async def test_url_media_total_is_bounded_by_the_encoded_request_body(monkeypatc
     captured = mock_model({})
     urls = [ImageUrl(f'https://93.184.215.14/{name}.png') for name in 'abc']
     # The first file encodes to 8 of the 10 bytes, which leaves no whole raw byte for the second; the third is never fetched.
-    with pytest.raises(UserError, match='together must not exceed 10 bytes'):
+    with pytest.raises(ModelRequestRejectedError, match='together must not exceed 10 bytes'):
         await captured.model.request(
             [ModelRequest(parts=[UserPromptPart(urls)])],
             None,
@@ -328,7 +356,7 @@ async def test_url_media_over_the_per_file_limit_is_a_user_error(monkeypatch: py
         lambda request: httpx2.Response(200, content=b'12345', headers={'content-type': 'image/png'}, request=request),
     )
     captured = mock_model({})
-    with pytest.raises(UserError, match='must not exceed 4 bytes each'):
+    with pytest.raises(ModelRequestRejectedError, match='must not exceed 4 bytes each'):
         await captured.model.request(
             [ModelRequest(parts=[UserPromptPart([ImageUrl('https://93.184.215.14/large.png')])])],
             None,
@@ -343,7 +371,7 @@ async def test_encoded_media_total_over_the_request_body_is_rejected(monkeypatch
     monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_REQUEST_BODY_BYTES', 13)
     captured = mock_model({})
     media = [BinaryContent(data=b'1234', media_type='image/png')] * 2
-    with pytest.raises(UserError, match='together must not exceed 13 bytes'):
+    with pytest.raises(ModelRequestRejectedError, match='together must not exceed 13 bytes'):
         await captured.model.request(
             [ModelRequest(parts=[UserPromptPart(media)])],
             None,
@@ -414,7 +442,8 @@ async def test_history_and_source_spans():
     assert entries[-1] == {'role': 'user', 'content': 'second café'}
     assert any('Try again' in entry['content'] for entry in entries[3:-1])
     assert response.provider_details is not None
-    assert response.provider_details['request_state'] == response.provider_details['state_text'] == sent_state
+    assert response.provider_details['state_text'] == sent_state
+    assert 'request_state' not in response.provider_details
     assert response.provider_details['answers'] == {'target': answer}
     assert sent_state[start : start + 4] == 'café'
 
@@ -475,7 +504,6 @@ async def test_images_inline_and_url_download():
         ' \t\n',
         ['', '   '],
         [BinaryContent(data=b'image', media_type='image/gif')],
-        [BinaryContent(data=b'image', media_type='image/png')] * 33,
     ],
 )
 async def test_invalid_input(prompt: str | list[str | BinaryContent]):
@@ -560,7 +588,7 @@ async def test_media_limit_rejected_before_download(history: list[ModelMessage])
         new_callable=AsyncMock,
         return_value={'data': b'image', 'data_type': 'image/png'},
     ) as download:
-        with pytest.raises(UserError, match='at most 32 images and PDF pages combined'):
+        with pytest.raises(ModelRequestRejectedError, match='at most 32 images and PDF pages combined'):
             await captured.model.request(
                 history,
                 None,
@@ -592,7 +620,7 @@ async def test_oversized_binary_media_fails_before_encoding(media_type: str, mon
     monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
     captured = mock_model({})
     with patch('pydantic_ai.messages.BinaryContent.data_uri', new_callable=PropertyMock) as data_uri:
-        with pytest.raises(UserError, match='must not exceed 4 bytes each'):
+        with pytest.raises(ModelRequestRejectedError, match='must not exceed 4 bytes each'):
             await captured.model.request(
                 [ModelRequest(parts=[UserPromptPart([BinaryContent(data=b'12345', media_type=media_type)])])],
                 None,
@@ -614,7 +642,7 @@ async def test_downloaded_media_limit_checked_before_encoding(monkeypatch: pytes
             return_value={'data': b'12345', 'data_type': 'image/png'},
         ) as download,
     ):
-        with pytest.raises(UserError, match='must not exceed 4 bytes each'):
+        with pytest.raises(ModelRequestRejectedError, match='must not exceed 4 bytes each'):
             await captured.model.request(
                 [ModelRequest(parts=[UserPromptPart([image_url])])],
                 None,
@@ -668,7 +696,7 @@ async def test_pdf_url_is_downloaded_and_sent_as_a_document():
 async def test_request_body_limit_rejects_before_http(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_REQUEST_BODY_BYTES', 128)
     captured = mock_model({})
-    with pytest.raises(UserError, match='request body must not exceed 128 bytes'):
+    with pytest.raises(ModelRequestRejectedError, match='request body must not exceed 128 bytes'):
         await captured.model.request(
             [ModelRequest.user_text_prompt('state ' * 100)],
             None,
@@ -867,121 +895,6 @@ async def test_returned_state_is_preserved_independently_of_request():
     assert details['additional_metadata'] == {'retained': True}
     assert details['state_text'][7:11] == 'café'
     assert response.usage.details == {'image_tokens': 10, 'schema_tokens': 5, 'passes': 1}
-
-
-@pytest.fixture
-def clairic_evidence() -> dict[str, dict[str, JsonValue]]:
-    """Executed MCP results, explicitly labelled fixtures in assets/clairic/README.md."""
-    adapter = TypeAdapter(dict[str, JsonValue])
-    directory = Path(__file__).parents[1] / 'assets' / 'clairic'
-    return {
-        name: adapter.validate_json((directory / f'{name}.json').read_bytes())
-        for name in ('scalar', 'prediction', 'image')
-    }
-
-
-async def test_complete_native_prediction_output(clairic_evidence: dict[str, dict[str, JsonValue]]):
-    class Predictions(BaseModel):
-        payment_days: Annotated[ClairicNumberEstimate, ClairicField(min=0, max=120, step=1)]
-        payment_date: Annotated[
-            ClairicDateEstimate,
-            ClairicField(min=date(2026, 10, 1), max=date(2027, 1, 31), step=1),
-        ]
-        collections: Annotated[
-            ClairicForecast,
-            ClairicField(min=0, max=1000, step=10, horizon=3, interval='week'),
-        ]
-        service_duration: timedelta
-
-    native = clairic_evidence['prediction']
-    captured = mock_model({}, raw={'result': native})
-    settings = CloudflareClairicModelSettings(
-        cloudflare_clairic_reference_date=date(2026, 10, 19),
-        cloudflare_clairic_include_quantiles=True,
-    )
-    result = await Agent(captured.model, output_type=Predictions, model_settings=settings).run('Invoice history')
-    output = result.output
-    assert output.payment_days.value == 32
-    assert output.payment_days.mean == 31.581952982005706
-    assert output.payment_days.p_below == 0.000004675732270698063
-    assert output.payment_days.p_above == 0.0000049770628720580135
-    assert output.payment_days.quantiles is not None and len(output.payment_days.quantiles) == 99
-    assert output.payment_date.value == output.payment_date.mean == date(2026, 11, 4)
-    assert output.payment_date.median == date(2026, 11, 1)
-    assert output.payment_date.p_below is None and output.payment_date.p_above is None
-    assert output.payment_date.quantiles is not None and len(output.payment_date.quantiles) == 99
-    assert output.collections.value == [170, 190, 220]
-    assert output.collections.median == [170, 190, 210]
-    assert output.collections.p10 == [130, 130, 140]
-    assert output.collections.p90 == [230, 260, 300]
-    assert output.collections.steps[2].value == 220
-    assert output.collections.steps[2].median == 210
-    for step in output.collections.steps:
-        assert 'type' not in step.model_dump(exclude_unset=True)
-        assert step.quantiles is not None and len(step.quantiles) == 99
-        assert step.p_below is not None and step.p_above is not None
-    assert output.service_duration == timedelta(minutes=90)
-    assert result.response.provider_details is not None
-    assert result.response.provider_details['answers'] == native['answers']
-    body = json.loads(captured.requests[0].content)
-    assert body['options'] == {'include_quantiles': True, 'return_state_text': True}
-    assert body['reference_date'] == '2026-10-19'
-    assert body['fields']['payment_date']['min'] == '2026-10-01'
-    assert body['fields']['collections']['horizon'] == 3
-    assert body['fields']['collections']['interval'] == 'week'
-    assert body['fields']['service_duration']['unit'] == 'seconds'
-    # Each distribution retains every returned field, including unknown native fields.
-    answers = native['answers']
-    assert isinstance(answers, dict)
-    assert output.payment_days.model_dump(mode='json', exclude_unset=True) == answers['payment_days']
-    assert output.payment_date.model_dump(mode='json', exclude_unset=True) == answers['payment_date']
-    assert output.collections.model_dump(mode='json', exclude_unset=True) == answers['collections']
-
-
-async def test_executed_scalar_uncertainty_is_preserved(clairic_evidence: dict[str, dict[str, JsonValue]]):
-    class Scalars(BaseModel):
-        customer: str
-        amount: Annotated[float, ClairicField(unit='USD', decimals=2)]
-        day: Annotated[date, ClairicField(null_threshold=0.5)]
-        clock: time
-        instant: datetime
-        reviewers: list[str]
-        amounts: Annotated[list[float], ClairicField(decimals=2)]
-        days: list[date]
-
-    native = clairic_evidence['scalar']
-    captured = mock_model({}, raw={'result': native})
-    result = await Agent(captured.model, output_type=Scalars).run('Lab record')
-    assert result.output.instant == datetime(2026, 10, 20, 14, 30)
-    assert result.output.instant.tzinfo is None
-    # Well-typed model answers can be wrong: do not silently repair or drop them.
-    assert result.output.reviewers == ['Mara S', 'Ada Fox', 'Ravi Shah']
-    assert result.response.provider_details is not None
-    assert result.response.provider_details['answers'] == native['answers']
-    answers = native['answers']
-    assert isinstance(answers, dict) and isinstance(answers['reviewers'], dict)
-    assert answers['reviewers']['confidence'] == 0.5534043557186195
-    assert result.output.amounts == [10.25, 20.5]
-    body = json.loads(captured.requests[0].content)
-    assert body['fields']['amount']['decimals'] == body['fields']['amounts']['decimals'] == 2
-    assert body['fields']['day']['null_threshold'] == 0.5
-    assert 'null_threshold' not in body['fields']['amount']
-
-
-async def test_image_only_native_output(clairic_evidence: dict[str, dict[str, JsonValue]]):
-    class Count(BaseModel):
-        fruit_count: int
-
-    captured = mock_model({}, raw={'result': clairic_evidence['image']})
-    image = (Path(__file__).parents[1] / 'assets' / 'kiwi.jpg').read_bytes()
-    result = await Agent(captured.model, output_type=Count).run([BinaryContent(data=image, media_type='image/jpeg')])
-    assert result.output.fruit_count == 1
-    assert result.response.usage.details['image_tokens'] == 342
-    body = json.loads(captured.requests[0].content)
-    assert body['state'] == ''
-    assert body['images'][0].startswith('data:image/jpeg;base64,')
-    assert result.response.provider_details is not None
-    assert result.response.provider_details['state_text'] == ''
 
 
 async def test_metadata_survives_nullable_aliases_and_reused_refs():
@@ -1287,13 +1200,120 @@ async def test_live_native_distribution_output():
 
 
 @pytest.mark.vcr()
-async def test_live_pdf_document_input(document_content: BinaryContent):
+async def test_live_pdf_document_input(document_content: BinaryContent, request_capture: RequestCapture):
     """Clairic Flash reads a PDF sent inline as a `documents` entry."""
 
     class Document(BaseModel):
         text: str | None
 
-    result = await Agent(live_model('@cf/cloudflare/clairic-flash'), output_type=Document).run(
-        ['Extract the document text.', document_content]
+    model = live_model('@cf/cloudflare/clairic-flash', http_client=request_capture.client)
+    result = await Agent(model, output_type=Document).run(['Extract the document text.', document_content])
+    body = request_capture.body('/ai/run/@cf/cloudflare/clairic-flash')
+    assert body['documents'] == [document_content.data_uri]
+    assert 'images' not in body
+    assert result.output.text == 'Dummy PDF file'
+
+
+def _sent_fields(body: dict[str, JsonValue]) -> dict[str, dict[str, JsonValue]]:
+    """The `fields` an outbound request body carried."""
+    return TypeAdapter(dict[str, dict[str, JsonValue]]).validate_python(body['fields'])
+
+
+@pytest.mark.vcr()
+async def test_live_estimates_and_forecast(request_capture: RequestCapture):
+    class Predictions(BaseModel):
+        payment_days: Annotated[ClairicNumberEstimate, ClairicField(min=0, max=120, step=1)]
+        payment_date: Annotated[ClairicDateEstimate, ClairicField(min=date(2026, 10, 1), max=date(2027, 1, 31), step=1)]
+        collections: Annotated[ClairicForecast, ClairicField(min=0, max=1000, step=10, horizon=3, interval='week')]
+        service_duration: timedelta
+
+    settings = CloudflareClairicModelSettings(
+        cloudflare_clairic_reference_date=date(2026, 10, 19),
+        cloudflare_clairic_include_quantiles=True,
     )
-    assert result.output.text
+    model = live_model(http_client=request_capture.client)
+    result = await Agent(model, output_type=Predictions, model_settings=settings).run(
+        'Invoice history: paid after 28, 30, 31, 33 and 35 days. Weekly collections so far: 150, 170, 190. '
+        'The service visit takes about an hour and a half.'
+    )
+    body = request_capture.body('/ai/run/@cf/cloudflare/clairic')
+    assert body['options'] == {'include_quantiles': True, 'return_state_text': True}
+    assert body['reference_date'] == '2026-10-19'
+    fields = _sent_fields(body)
+    assert fields['payment_date']['min'] == '2026-10-01'
+    assert fields['collections']['horizon'] == 3
+    assert fields['collections']['interval'] == 'week'
+    assert fields['service_duration']['unit'] == 'seconds'
+    output = result.output
+    assert (output.payment_days.value, output.payment_days.median) == (34, 34)
+    assert (output.payment_days.p10, output.payment_days.p90) == (24, 42)
+    assert (output.payment_date.value, output.payment_date.median) == (date(2026, 12, 16), date(2026, 12, 20))
+    assert output.collections.value == [210, 220, 230]
+    assert output.collections.median == [200, 220, 230]
+    assert output.payment_days.quantiles is not None and len(output.payment_days.quantiles) == 99
+    assert output.payment_date.quantiles is not None and len(output.payment_date.quantiles) == 99
+    assert len(output.collections.steps) == 3
+    assert all(step.quantiles is not None and len(step.quantiles) == 99 for step in output.collections.steps)
+    assert output.service_duration == timedelta(minutes=90)
+
+
+@pytest.mark.vcr()
+async def test_live_scalar_controls(request_capture: RequestCapture):
+    class Scalars(BaseModel):
+        customer: str
+        amount: Annotated[float, ClairicField(unit='USD', decimals=2)]
+        day: Annotated[date, ClairicField(null_threshold=0.5)]
+        clock: time
+        instant: datetime
+        reviewers: list[str]
+        amounts: Annotated[list[float], ClairicField(decimals=2)]
+        days: list[date]
+
+    model = live_model(http_client=request_capture.client)
+    result = await Agent(model, output_type=Scalars).run(
+        'Lab record for Northwind Labs. Invoice total USD 120.50. Sample received on 2026-10-14. '
+        'Reviewed at 09:15. Signed off on 2026-10-20 at 14:30. Reviewers: Mara S, Ada Fox. '
+        'Line items: 10.25 and 20.5. Follow-ups on 2026-11-02 and 2026-11-09.'
+    )
+    fields = _sent_fields(request_capture.body('/ai/run/@cf/cloudflare/clairic'))
+    assert fields['amount']['decimals'] == fields['amounts']['decimals'] == 2
+    assert fields['day']['null_threshold'] == 0.5
+    assert 'null_threshold' not in fields['amount']
+    output = result.output
+    assert (output.customer, output.amount, output.day) == ('Northwind Labs', 120.5, date(2026, 10, 14))
+    assert (output.clock, output.instant) == (time(9, 15), datetime(2026, 10, 20, 14, 30))
+    assert output.reviewers == ['Mara S', 'Ada Fox']
+    # The model's list answers are returned as they are: it missed the second amount and repeated a date.
+    assert output.amounts == [120.5]
+    assert output.days == [date(2026, 11, 2), date(2026, 11, 9), date(2026, 11, 10), date(2026, 11, 9)]
+
+
+@pytest.mark.vcr()
+async def test_live_image_input_binary_content(request_capture: RequestCapture, image_content: BinaryContent):
+    class Count(BaseModel):
+        fruit_count: int
+
+    model = live_model(http_client=request_capture.http_client(timeout=120))
+    result = await Agent(model, output_type=Count).run([image_content])
+    body = request_capture.body('/ai/run/@cf/cloudflare/clairic')
+    assert body['state'] == ''
+    assert body['images'] == [image_content.data_uri]
+    assert 'documents' not in body
+    assert result.output.fruit_count == 1
+    assert result.response.usage.details['image_tokens'] == 342
+
+
+@pytest.mark.vcr()
+async def test_live_image_input_url(request_capture: RequestCapture):
+    class Count(BaseModel):
+        fruit_count: int
+
+    url = 'https://t3.ftcdn.net/jpg/00/85/79/92/360_F_85799278_0BBGV9OAdQDTLnKwAPBCcg1J7QtiieJY.jpg'
+    model = live_model(http_client=request_capture.http_client(timeout=120))
+    result = await Agent(model, output_type=Count).run(['Count the fruit in this image.', ImageUrl(url)])
+    body = request_capture.body('/ai/run/@cf/cloudflare/clairic')
+    images = body['images']
+    assert isinstance(images, list) and len(images) == 1
+    assert isinstance(images[0], str) and images[0].startswith('data:image/jpeg;base64,')
+    assert result.output.fruit_count == 1
+    assert result.response.usage.details['image_tokens'] == 187
