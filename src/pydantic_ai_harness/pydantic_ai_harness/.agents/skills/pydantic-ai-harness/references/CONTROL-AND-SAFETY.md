@@ -213,6 +213,8 @@ where a redactor would redact: `guard=lambda text: redact_secrets(text).action !
 - `redact_secrets` = `secret_data()`: vendor API keys (Anthropic, OpenAI, AWS access key id,
   GitHub, Slack, Stripe, Google), JWTs, private-key blocks. Placeholder `[redacted:{name}]`.
 - `redact_personal_data` = `personal_data()`: `email`, `credit_card` (Luhn), `iban` (mod-97), `us_ssn`.
+- Matching covers the text as written and its NFKC fold with default-ignorable characters removed;
+  overlapping redactions merge into one placeholder named for the earliest match.
 - Factories: `secret_data(only=[...], extra={'name': regex}, placeholder=...)`, same for
   `personal_data`; `blocked_keywords(keywords, case_sensitive=False, whole_words=False, message=None)`.
 - Adapters: `for_text(detector, on_other='raise')` for outputs that may not be `str`;

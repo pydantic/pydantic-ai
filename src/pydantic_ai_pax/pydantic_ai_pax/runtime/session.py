@@ -77,7 +77,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     SqliteSessionStore,
     ensure_inactive,
 )
-from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTask, DelegationTasks
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
 from pydantic_ai_pax.models.agent_settings import settings_beneath
@@ -93,7 +93,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
-from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
+from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
 from pydantic_ai_pax.runtime.pending_deferred import (
     PendingCheckpoint,
     PendingDeferred,
@@ -328,7 +328,7 @@ def supplies_workspace(
     include_dynamic: bool = True,
     messages: Sequence[ModelMessage] = (),
 ) -> bool:
-    """Whether a plugin, such as a sandbox, supplies the workspace of a run over `messages`, so clai adds no `LocalWorkspace`.
+    """Whether a plugin, such as a sandbox, supplies the workspace of a run over `messages`, so Pax adds no `LocalWorkspace`.
 
     A plugin counts when it has a leaf, loaded up front, that overrides `get_workspace`. With
     `include_dynamic`, a capability function counts too, as its capability is known only once the run starts.
@@ -866,9 +866,9 @@ def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapabi
 
 
 def command_env() -> dict[str, str]:
-    """The environment clai's commands get: this process's, minus LLM API keys.
+    """The environment Pax's commands get: this process's, minus LLM API keys.
 
-    clai is a local coding CLI, so the model's commands see the user's shell environment the way
+    Pax is a local coding CLI, so the model's commands see the user's shell environment the way
     the user's own commands would; only provider credentials are held back.
     """
     return without_api_keys(os.environ)
@@ -1272,6 +1272,8 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.runs_task: Callable[[DelegationTask], bool] = lambda record: record.status == 'running'
+        """Whether a task of `delegations` runs for this session, so may run on its models; by default, any running one."""
         self.agent_folder: Path | None = None
         """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
 
@@ -1386,7 +1388,7 @@ class Session(Generic[DepsT, OutputT]):
         self._pending_steering: list[ModelRequest] = []
         self.unread_steering: list[str] = []
         """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
-        self._monty_notes: list[tuple[str, str]] = []
+        self._monty_notes: list[tuple[str, MontyCellPart]] = []
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
         self.on_context_usage: Callable[[int], None] | None = None
         self.on_usage: Callable[[Sequence[ModelMessage]], None] | None = None
@@ -1560,6 +1562,7 @@ class Session(Generic[DepsT, OutputT]):
         *,
         reason: ConversationDeletedReason = 'deleted',
         workspace: str | Path | None = None,
+        repository: str | Path | None = None,
     ) -> None:
         """Tell `on_delete` that `conversation_id` was deleted or claimed fresh, so plugins can drop its state."""
         if self.on_delete is not None:
@@ -1569,6 +1572,7 @@ class Session(Generic[DepsT, OutputT]):
                     conversation_id=conversation_id,
                     reason=reason,
                     workspace=Path(target) if target else None,
+                    repository=Path(repository) if repository else None,
                 )
             )
 
@@ -2228,10 +2232,8 @@ class Session(Generic[DepsT, OutputT]):
             return model
 
     def _task_ids(self, *, running: bool) -> frozenset[str]:
-        # `delegations` is the process-wide owner: a task started before a `/new` or `/resume` belongs to
-        # another conversation yet may run on this session's models.
         records = self.delegations.records.values() if self.delegations is not None else ()
-        return frozenset(r.id for r in records if not running or r.status == 'running')
+        return frozenset(r.id for r in records if not running or self.runs_task(r))
 
     async def _end_turn_models(self) -> None:
         self._in_turn = False
@@ -2270,10 +2272,11 @@ class Session(Generic[DepsT, OutputT]):
                     logging.getLogger(__name__).warning('Could not close a retired model', exc_info=True)
 
     async def close_models(self) -> None:
-        """Close the models this session resolved, as when it ends."""
+        """Close the models this session resolved, as when it ends, though its caller is cancelled."""
         self._retired_models.append((self._models_stack, frozenset()))
         self._models_stack, self._resolved = AsyncExitStack(), {}
-        await self._close_retired_models(all_of_them=True)
+        with move_on_after(5, shield=True):
+            await self._close_retired_models(all_of_them=True)
 
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
         """Deliver input to the active run, or decline when no run is accepting input."""
@@ -2311,13 +2314,12 @@ class Session(Generic[DepsT, OutputT]):
                     conversation_id=self.summary.id,
                     capabilities=capabilities,
                     metadata={MONTY_CELL: True},
-                    event_stream_handler=self._stream,
+                    event_stream_handler=self._stream_events,
                 )
         finally:
-            self._run_context = self._last_context = None
             self._running = False
             await self._end_turn_models()
-        self._monty_notes.append((self.summary.id, cell.note()))
+        self._monty_notes.append((self.summary.id, cell.part()))
         return cell
 
     async def prompt_task(self, *, agent_name: str, task_id: str, text: str) -> None:
@@ -2371,7 +2373,7 @@ class Session(Generic[DepsT, OutputT]):
 
     @contextmanager
     def shell_line_scope(self) -> Generator[None]:
-        """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
+        """Give a `!` line's or a command's workspace, such as the sandbox's, the folder's trust, as a run's gets it."""
         with self._folder_authority():
             set_folder_authority(self.workspace, self._authority(), None)
             yield
@@ -2438,19 +2440,11 @@ class Session(Generic[DepsT, OutputT]):
         """The root of the agent's own workspace the last run set up for `folder`, which the footer can't resolve."""
         return self._set_up_root[1] if self._set_up_root and self._set_up_root[0] == folder else None
 
-    def _take_monty_notes(self) -> list[str]:
-        """The notes for cells run in this conversation since the last prompt; others are dropped."""
+    def _take_monty_notes(self) -> list[MontyCellPart]:
+        """The cells run in this conversation since the last prompt; others are dropped."""
         notes = [note for conversation_id, note in self._monty_notes if conversation_id == self.summary.id]
         self._monty_notes.clear()
         return notes
-
-    def _prompt_content(self, text: str | None, images: Sequence[BinaryContent]) -> str | Sequence[UserContent] | None:
-        """What a prompt sends: `text` and `images`, after the notes on the cells run since the last prompt."""
-        content: str | Sequence[UserContent] | None = [*([text] if text else []), *images] if images else text
-        if content is not None and (notes := self._take_monty_notes()):
-            # Monty holds what the user's cells did; tell the model before this prompt.
-            content = [*notes, *([content] if isinstance(content, str) else content)]
-        return content
 
     async def _bind_prompt(
         self,
@@ -2536,7 +2530,7 @@ class Session(Generic[DepsT, OutputT]):
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
-            content = self._prompt_content(text, images)
+            content: str | Sequence[UserContent] | None = [*([text] if text else []), *images] if images else text
             submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
             pending = self._checkpoint.take()
             deferred_results = (
@@ -2611,6 +2605,9 @@ class Session(Generic[DepsT, OutputT]):
                     run_model, active_models, capabilities, workspace = await self._bind_prompt(
                         text, previous, model=model, override_active=override_active
                     )
+                    if content is not None and self._monty_notes:
+                        # Monty holds what the user's cells did; tell the model before this prompt.
+                        capabilities.append(MontyCellNotes(self._take_monty_notes))
                     self._checkpoint.tracking = True
                     result = await self._run_prompt_turn(
                         content,
@@ -2768,19 +2765,23 @@ class Session(Generic[DepsT, OutputT]):
         for request in self._pending_steering:
             ctx.enqueue(request, priority='asap')
         self._pending_steering.clear()
+        try:
+            await self._stream_events(ctx, events)
+        finally:
+            self._accepting_steering = False
+            self._run_context = None
+
+    async def _stream_events(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
+        """Stream `events` to the observers without taking steering, as for a Monty cell."""
         if self.on_context_window is not None and (window := await self._context_window(ctx)):
             self.on_context_window(window)
         # Preserve a supplied agent's handler instead of replacing its observers.
         handler = self.agent.event_stream_handler
-        try:
-            if handler is not None:
-                await handler(ctx, self._observed(ctx, events))
-            else:
-                async for _ in self._observed(ctx, events):
-                    pass
-        finally:
-            self._accepting_steering = False
-            self._run_context = None
+        if handler is not None:
+            await handler(ctx, self._observed(ctx, events))
+        else:
+            async for _ in self._observed(ctx, events):
+                pass
 
     def _record_write_diff(self, event: AgentStreamEvent) -> None:
         if self.write_diffs is not None:
