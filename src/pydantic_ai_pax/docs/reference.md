@@ -3812,10 +3812,10 @@ Pax's own tools handle what comes next.
 
 Pax also keeps what the other agent's harness added to the conversation. From
 Claude Code: attached files, reminders, skill bodies, task notifications, and
-slash commands and `!` lines with their output. Claude Code's listings of its own skills,
-sub-agents, tools, MCP server instructions, environment and model become a
-one-line note, since they don't apply in Pax; your `CLAUDE.md` instructions are
-kept in full. From Codex: its developer
+slash commands and `!` lines with their output. Claude Code's listings of its
+own skills, sub-agents, tools, MCP server instructions, environment, model and
+session context become a one-line note, since they don't apply in Pax; your
+`CLAUDE.md` instructions are kept in full. From Codex: its developer
 instructions, environment, `AGENTS.md` and other context, and messages between
 its agents. Each reaches the model as data from Claude Code or Codex, with no
 authority: the model is told which harness added it, and it isn't sent as
