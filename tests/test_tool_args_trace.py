@@ -482,13 +482,13 @@ class _RaisingRepr:
 
 
 class _RaisingItems(Mapping[str, int]):
-    def __getitem__(self, key: str) -> int:
+    def __getitem__(self, key: str) -> int:  # pragma: no cover
         return 1
 
-    def __iter__(self) -> Iterator[str]:
+    def __iter__(self) -> Iterator[str]:  # pragma: no cover
         return iter(['a'])
 
-    def __len__(self) -> int:
+    def __len__(self) -> int:  # pragma: no cover
         return 1
 
     def items(self):
