@@ -4741,6 +4741,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         user_id = _run_user.resolve_user_id(user_id)
         max_tool_retries = self._resolve_tool_retries()
         cancellation = RunCancellation() if run_lifecycle else None
+        run_state = CapabilityStateValues()
         run_context = RunContext[AgentDepsT](
             deps=deps,
             agent=self,
@@ -4762,7 +4763,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             max_retries=max_tool_retries,
             # Only a session is a run that `emit` can deliver into; signaling just resolves configuration.
             _event_stream_buffer=RealtimeEventBuffer() if run_lifecycle else None,
-            _run_state=CapabilityStateValues(),
+            _run_state=run_state,
         )
         # Both need the context that only exists once it's built, so they're assigned rather than passed —
         # the graph does the same via `replace`. Without them a tool validated in a session sees a
@@ -4872,6 +4873,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         yielded = False
         async with AsyncExitStack() as session_stack:
+            # Registered first, so it runs last, as for a classic run: `after_run` and the end of `wrap_run` still
+            # read the session's state, and a context a hook kept can't read it once the session has ended.
+            session_stack.callback(run_state.close)
             # Runs a setup or lifecycle hook starts without a `user_id` of its own inherit the session's, until
             # the session is handed to its caller: bound across the yield, interleaved sessions would leak it to
             # each other. Afterwards the session binds it around each event it handles instead.

@@ -16,7 +16,7 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
 import anyio
 import anyio.lowlevel
@@ -29,6 +29,7 @@ from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import (
     BatchModelRequests,
     Capability,
+    CapabilityState,
     CombinedCapability,
     CompactionRequest,
     CompactionResult,
@@ -206,6 +207,32 @@ async def test_capability_instructions_reach_session() -> None:
     assert model.instructions is not None
     assert 'Be helpful.' in model.instructions
     assert 'Speak like a pirate.' in model.instructions
+
+
+async def test_capability_state_ends_with_the_session() -> None:
+    """A session's capability state lasts until its run lifecycle ends, as a run's does, and is dropped then."""
+
+    @dataclass
+    class Counter(AbstractCapability[None]):
+        contexts: list[RunContext[None]] = field(default_factory=list[RunContext[None]])
+        seen_after_run: list[int] = field(default_factory=list[int])
+
+        calls: ClassVar[CapabilityState[list[int]]] = CapabilityState(list[int])
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            self.contexts.append(ctx)
+            self.calls(ctx).append(1)
+
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            self.seen_after_run.extend(self.calls(ctx))
+            return result
+
+    counter = Counter()
+    await _drain(Agent(), _RecordingModel(), capabilities=[counter])
+
+    assert counter.seen_after_run == [1]
+    with pytest.raises(UserError, match='only available during an agent run, and this run has ended'):
+        counter.calls(counter.contexts[0])
 
 
 async def test_per_call_capabilities_are_bound_via_for_agent() -> None:
