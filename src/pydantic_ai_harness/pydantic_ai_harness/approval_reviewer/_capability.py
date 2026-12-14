@@ -101,7 +101,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
     Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable
     operation, addressed by the capability's `id`, so a reviewer on a durable-capable agent needs
-    an explicit one: `ApprovalReviewer(..., id='shell-reviewer')`.
+    an explicit one, and an explicit `model`: `ApprovalReviewer(model, ..., id='shell-reviewer')`.
 
     ```python
     from pydantic_ai import Agent, DeferredToolRequests
@@ -125,6 +125,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
     `None` uses a small model of the run's provider, picked by `cheap_model`
     when each review runs; the run's own model when its provider has no small model in that table.
+    Under durable execution the run's model doesn't reach the review, so a model is required there.
     """
 
     _: KW_ONLY
@@ -254,6 +255,8 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         review, and the call goes to the person. Everything that reads run state a durable worker
         does not receive happens here, in orchestration context. Only the prompt crosses into `_ask`.
         """
+        if self.model is None and ctx.durability.active:
+            raise UserError('Under durable execution, `ApprovalReviewer` needs an explicit `model`.')
         args = call.args_as_dict()
         prompt = tool_call_prompt(
             ctx.messages,

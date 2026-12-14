@@ -393,7 +393,7 @@ failure, or a budget that cannot fit the review leaves the call for the person.
 
 Without a `model`, the reviewer runs on a small model of the run's provider (Anthropic Haiku, OpenAI
 `gpt-6-luna`, Google `gemini-3.1-flash-lite`), on the same provider instance, gateway route and settings;
-other providers and servers, a `FallbackModel` and wrappers other than `InstrumentedModel` review on the run's own model. The table is `pydantic_ai_harness.cheap_model.CHEAP_MODELS`
+other providers and servers, a `FallbackModel` and wrappers other than `InstrumentedModel` review on the run's own model. A durable run needs an explicit `model`. The table is `pydantic_ai_harness.cheap_model.CHEAP_MODELS`
 and `cheap_model(ctx)` builds the sibling for any capability.
 
 ```python {test="skip"}

@@ -66,8 +66,12 @@ def cheap_model(ctx: RunContext[Any]) -> Model[Any]:
         return run_model
     if model.model_name == cheap_name:
         return run_model
-    model_cls: Callable[..., Model[Any]] = type(model)
-    return model_cls(cheap_name, provider=provider, settings=model.settings)
+    return _sibling(type(model), cheap_name, provider, model)
+
+
+def _sibling(model_cls: Callable[..., Model[Any]], name: str, provider: Provider[Any], model: Model[Any]) -> Model[Any]:
+    """A `model_cls` named `name` on `provider`, with `model`'s settings."""
+    return model_cls(name, provider=provider, settings=model.settings)
 
 
 def _on_provider_api(provider: Provider[Any]) -> bool:

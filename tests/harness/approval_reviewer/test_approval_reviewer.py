@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import is_dataclass
 from datetime import timedelta
 from typing import Any, Literal
 
+import httpx2
 import pytest
+from openai import AsyncOpenAI
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -26,6 +29,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.decision import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -38,7 +42,9 @@ from pydantic_ai.models.decision import (
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
@@ -827,3 +833,125 @@ class TestObservability:
         spans = exporter.get_finished_spans()
         assert 'invoke_agent approval_reviewer' not in {span.name for span in spans}
         assert not [span.name for span in spans if '987654321' in str(span.attributes)]
+
+
+class TestCheapModelDefault:
+    async def test_no_model_reviews_on_the_small_sibling_of_the_run_model(self) -> None:
+        seen: list[str] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            body = json.loads(request.content)
+            seen.append(body['model'])
+            if body['model'] == 'gpt-6-luna':
+                return _response(body['model'], _call('final_result', {'response': 'no'}))
+            if any(item.get('type') == 'function_call_output' for item in body['input']):
+                return _response(
+                    body['model'],
+                    {
+                        'type': 'message',
+                        'id': 'msg_1',
+                        'role': 'assistant',
+                        'status': 'completed',
+                        'content': [{'type': 'output_text', 'text': 'done', 'annotations': []}],
+                    },
+                )
+            return _response(body['model'], _call('danger', {'x': 1}))
+
+        client = AsyncOpenAI(api_key='key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+        outer = OpenAIResponsesModel('gpt-6.2-sol', provider=OpenAIProvider(openai_client=client))
+        agent = Agent(
+            outer,
+            capabilities=[ApprovalReviewer(question='Could this cause harm?')],
+            output_type=[str, DeferredToolRequests],
+        )
+        ran: list[int] = []
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            ran.append(x)
+            return 'ran'
+
+        with override_allow_model_requests(True):
+            result = await agent.run('go')
+        assert result.output == 'done'
+        assert ran == [1]
+        assert seen == ['gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.2-sol']
+
+    async def test_no_model_reviews_on_the_run_model_without_a_small_sibling(self) -> None:
+        reviews: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.output_tools:
+                reviews.append('reviewed')
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+            if any(isinstance(m, ModelRequest) and isinstance(m.parts[0], ToolReturnPart) for m in messages):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('danger', {'x': 1})])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[ApprovalReviewer(question='Could this cause harm?')],
+            output_type=[str, DeferredToolRequests],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            return 'ran'
+
+        result = await agent.run('go')
+        assert result.output == 'done'
+        assert reviews == ['reviewed']
+
+    async def test_no_model_under_durable_execution_asks_for_an_explicit_model(self) -> None:
+        agent: Agent[None, str] = Agent(
+            _outer_model(_danger()),
+            name='cheap_durable',
+            deps_type=type(None),
+            capabilities=[ApprovalReviewer[None](question='Could this cause harm?', id='r'), RecordingDurability()],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            raise NotImplementedError
+
+        with pytest.raises(UserError, match='explicit `model`'):
+            await agent.run('go')
+
+    def test_from_spec_model_is_optional(self) -> None:
+        reviewer = ApprovalReviewer[None].from_spec(question='Could this cause harm?')
+        assert reviewer.model is None
+
+
+def _call(name: str, args: dict[str, object]) -> dict[str, object]:
+    return {
+        'type': 'function_call',
+        'id': 'fc_1',
+        'call_id': 'call-1',
+        'name': name,
+        'arguments': json.dumps(args),
+        'status': 'completed',
+    }
+
+
+def _response(model: str, item: dict[str, object]) -> httpx2.Response:
+    return httpx2.Response(
+        200,
+        json={
+            'id': 'resp_1',
+            'object': 'response',
+            'created_at': 0,
+            'model': model,
+            'status': 'completed',
+            'output': [item],
+            'parallel_tool_calls': True,
+            'tool_choice': 'auto',
+            'tools': [],
+            'usage': {
+                'input_tokens': 1,
+                'output_tokens': 1,
+                'total_tokens': 2,
+                'input_tokens_details': {'cached_tokens': 0},
+                'output_tokens_details': {'reasoning_tokens': 0},
+            },
+        },
+    )
