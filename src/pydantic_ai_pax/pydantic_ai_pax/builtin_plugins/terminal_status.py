@@ -14,10 +14,10 @@ from pydantic_ai_harness.planning import (
     PlanCreatedEvent,
     PlanDeletedEvent,
     PlanItem,
-    Planning,
     PlanUpdatedEvent,
     TaskStatus,
 )
+from pydantic_ai_pax.builtin_plugins.planning import run_planning
 from pydantic_ai_pax.builtin_plugins.run_waits import RunWaits, RunWaitsCapability
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
@@ -264,7 +264,7 @@ class _PlanProgress(AbstractCapability[None]):
     async def before_run(self, ctx: RunContext[None]) -> None:
         if ctx.conversation_id is not None and ctx.conversation_id != self.status.conversation_id:
             return
-        owner = next((cap for cap in ctx.capabilities.values() if isinstance(cap, Planning)), None)
+        owner = run_planning(ctx)
         if owner is not None and (items := tuple(await owner.resolve_store(ctx).get_items())):
             self.status.plan_items = items
             self.status.report(include_status=False)
@@ -275,7 +275,7 @@ class _PlanProgress(AbstractCapability[None]):
     ) -> None:
         if ctx.conversation_id is not None and ctx.conversation_id != self.status.conversation_id:
             return
-        if isinstance(owner := ctx.capabilities.get(event.capability_id or ''), Planning):
+        if (owner := run_planning(ctx)) is not None:
             self.status.plan_items = tuple(await owner.resolve_store(ctx).get_items())
             self.status.report(include_status=False)
 

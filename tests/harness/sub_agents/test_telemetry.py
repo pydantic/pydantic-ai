@@ -88,7 +88,7 @@ class TestSubAgentsTelemetry:
         [
             # A plain `ok` is covered by the first delegation in the `max_calls` test.
             (
-                SubAgent(Agent(FunctionModel(slow), name='worker'), timeout_seconds=0.01),
+                SubAgent(Agent(FunctionModel(slow), name='worker'), timeout=0.01),
                 'timeout',
                 'function:function:slow:',
             ),

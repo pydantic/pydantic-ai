@@ -91,12 +91,11 @@ capabilities, `GuardrailResult`, the guard aliases, the types they take, and the
 A guard is a sync or async callable taking the value, optionally preceded by `RunContext` (taken
 when a second positional parameter is required, for `*args` with another parameter, or when the
 second has a default and the first is annotated `RunContext`; a first parameter with no annotation,
-`Any`, `object`, or an unresolvable type not naming `RunContext` still gets it, with a
-`HarnessDeprecationWarning`). It
+`Any`, `object`, or an unresolvable type not naming `RunContext` raises `UserError`). It
 returns `bool` (`True` = allow) or a `GuardrailResult`: `allow()`, `block(message=None)`,
 `replace(value)`, `retry(message)`, `approve()`. Any other return value (a `'safe'` label, `None`, a
-`numpy.bool_`) is read for truthiness with a `HarnessDeprecationWarning` (a truthy label allows the
-value); return `bool(...)` instead.
+`numpy.bool_`) raises `UserError`, since a truthy label read for truthiness would allow the value;
+return an explicit check such as `label == 'safe'`, and `bool(...)` only for boolean scalars.
 
 | Verdict | `InputGuardrail` | `OutputGuardrail` | `StreamGuardrail` | `ToolGuardrail.guard` (args) | `ToolGuardrail.result_guard` |
 |---|---|---|---|---|---|
@@ -275,7 +274,7 @@ agent = Agent(
     capabilities=[
         PromptInjectionDefender(
             block_high_risk=True,
-            tool_filter=['read_email', 'fetch_page'],
+            tools=['read_email', 'fetch_page'],
             on_detection=log_detection,
         )
     ],
@@ -284,7 +283,7 @@ agent = Agent(
 
 Parameters: `defense` (positional; a configured `stackone_defender.PromptDefense`), then keyword-only
 `block_high_risk=None` (library default: report only), `semantic_detection=False` (needs the `-ml`
-extra; catches text under unrecognised fields), `tool_filter='all'` (names, `'all'`, or a
+extra; catches text under unrecognised fields), `tools='all'` (names, `'all'`, or a
 `ToolSelector`), `on_detection` (sync/async; raising fails the run), `blocked_message` (supports
 `{tool_name}` and `{risk_level}` only), `id` (none by default; required on durable agents).
 
@@ -431,12 +430,15 @@ Gotchas:
 
 ## Permissions
 
-Holds the `FileSystem` writes, the ACP editor's `write_file` and `Shell` commands a permission mode asks about
-by raising `ApprovalRequired`: `'full'` (default) asks about nothing, `'auto'` asks about commands matching
-`ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `sudo`, network clients, installs), and
-`'read-only'` asks about every write and command. `'auto'` lets the ACP editor's `write_file` run, since the ACP client,
-not a file-system root, decides where it can write: gate it with `'read-only'` or `protected_paths`. Other tools are
-not checked unless a rule matches them.
+Holds the `FileSystem` writes, the ACP editor's `write_file`, `Shell` commands and `IPythonCodeMode` cells a permission
+mode asks about by raising `ApprovalRequired`: `'full'` (default) asks about nothing, `'auto'` asks about commands and
+cells matching `ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `sudo`, network clients, installs), and
+`'read-only'` asks about every write, command and cell, and downgrades `CodeMode` `'read-write'` mounts to `'read-only'`
+(`'overlay'` mounts stay writable), as `PlanMode` does. A cell asks as a command does, since it can write files and run
+`!` shell lines, but a rule's `command`, `protected_paths`, and `protected_commands` don't look inside it.
+`ask_commands` searches the cell's whole code, Python included, so a name such as `dd` can make `'auto'` ask. `'auto'`
+lets the ACP editor's `write_file` run, since the ACP client, not a file-system root, decides where it can write: gate
+it with `'read-only'` or `protected_paths`. Other tools are not checked unless a rule matches them.
 
 `rules=[PermissionRule(...)]` decide before the mode: each rule is `'allow'`, `'ask'`, or `'deny'` for calls
 matching its `tools` selector, `args` globs, and shell `command` words. `'deny'` beats `'ask'` beats `'allow'`,
@@ -454,7 +456,7 @@ and the request is `person_only`: `ApprovalReviewer` never reviews it and `remem
 `PermissionRequest.protected_matches` names each glob matched and where, as `ProtectedMatch(glob, location)`;
 for a command, the location may be the folder holding a protected path or where a copied file would land.
 A deny rule still refuses it. It is checked best effort, by the command's
-text.
+text. Writes through a `CodeMode` mount aren't checked against `protected_paths` in `'full'` or `'auto'`.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -559,7 +561,7 @@ with no ceiling is a counter only. `scope` returns a partition key string (tenan
 `tokens` also take a callable of the run context, so each partition gets its own ceiling
 (`usd=lambda ctx: ctx.deps.allowance_usd`; `None` means no ceiling); `status()` without `ctx` omits such a
 budget, and a spec cannot express one. `SpendLimits(budgets=(),
-store=InMemorySpendStore(), price=None, on_unpriced='zero', expose_tools=False, ...)`.
+store=InMemorySpendStore(), price=None, on_unpriced='zero', tools=(), ...)`.
 
 - Readings: `await limits.status(ctx_or_none, scope='acme')` returns `BudgetStatus` list (`spent`,
   `usd_limit`/`token_limit` holding the resolved ceilings, `remaining_usd`, `warning`, `exhausted`;
@@ -568,7 +570,7 @@ store=InMemorySpendStore(), price=None, on_unpriced='zero', expose_tools=False, 
   scoped, run-windowed, or callable-ceiling budget cannot be resolved; `status` leaves them out of
   its list).
 - Per-response events: subscribe to `SpendRecordedEvent` with `@agent.on_event(...)` (`on_spend` is deprecated).
-- `expose_tools=True` adds a `get_spend` tool for the model.
+- `tools=['get_spend']` adds a `get_spend` tool for the model.
 - `price=lambda response: Decimal(...) | None` prices models genai-prices does not know.
 
 Gotchas:
@@ -784,6 +786,14 @@ agent = Agent(
 - Neither `SystemReminders` nor `Planning` adds a cache breakpoint; the model's caching settings
   place them.
 - Not spec-serializable.
+
+## RestateChangedInstructions
+
+`RestateChangedInstructions(names=None)` (a separate opt-in capability, from `pydantic_ai_harness.system_reminders`)
+repeats the current text of changed `on_change='append'` agent/run instructions (or a note that a withdrawn one no
+longer applies) at the tail of each request, as one request-scoped part, for smaller models that keep following an
+instruction's first value; frontier models don't need it, and it can't override static instructions that contradict
+the change.
 
 ## TrajectoryJudge
 
