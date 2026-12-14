@@ -1,6 +1,7 @@
 """`!command` on Pax's terminal runs on a pseudo-terminal and hands the terminal to full-screen programs."""
 
 import asyncio
+import errno
 import io
 import os
 import signal
@@ -338,28 +339,32 @@ def _pty_run(terminal: Terminal, interrupt: Callable[[], object]) -> Generator[N
 
 
 @pytest.mark.parametrize('relay', [ctrl_c_as_key, _pty_run])
-@pytest.mark.parametrize('hangup', [False, True])
-async def test_closed_input_is_read_once(
+@pytest.mark.parametrize('end', [b'', OSError(errno.EIO, 'hung up')], ids=['eof', 'hangup'])
+async def test_input_stops_being_read_once_it_ends(
     monkeypatch: pytest.MonkeyPatch,
     relay: Callable[[Terminal, Callable[[], object]], AbstractContextManager[None]],
-    hangup: bool,
+    end: bytes | OSError,
 ) -> None:
     """Input at its end, or hung up, stops being read rather than waking the event loop on every turn."""
-    write, fd = os.openpty() if hangup else os.pipe()[::-1]
-    os.close(write)
-    reads = 0
+    fd, write = os.pipe()
+    os.write(write, b'x')
+    ended = anyio.Event()
     read = os.read
 
     def reading(source: int, size: int) -> bytes:
-        nonlocal reads
-        reads += source == fd
-        return read(source, size)
+        if source != fd:
+            return read(source, size)
+        ended.set()
+        if isinstance(end, OSError):
+            raise end
+        return end
 
     monkeypatch.setattr(os, 'read', reading)
     try:
-        with relay(Terminal(input=fd, output=fd), lambda: None):
-            for _ in range(10):  # real-wait: loop turns, on each of which a reader left on the input runs
-                await asyncio.sleep(0)
+        with relay(Terminal(input=fd, output=write), lambda: None):
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await ended.wait()
+            assert not asyncio.get_running_loop().remove_reader(fd)
     finally:
         os.close(fd)
-    assert reads == 1
+        os.close(write)
