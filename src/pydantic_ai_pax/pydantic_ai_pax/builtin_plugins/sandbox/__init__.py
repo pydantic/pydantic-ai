@@ -212,11 +212,14 @@ class _Sandbox:
         return self.backend
 
     async def close(self) -> None:
-        """Close what the provider opened for the workspace; the next `open` reopens it."""
+        """Close what the provider opened for the workspace; the next `open` reopens it. A failed close is logged."""
         backends = [*self._detached, *([self.backend] if self.backend is not None else [])]
         self.backend, self._detached = None, []
         for backend in backends:
-            await self.provider.close(backend)
+            try:
+                await self.provider.close(backend)
+            except Exception:
+                logger.warning('Could not close %s sandbox %s', self.provider.title, self.ref.id, exc_info=True)
 
 
 @dataclass
@@ -576,9 +579,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         Only trust a run, a `!` command or history had is saved. If `sessions.db` fails, the sandbox's runs get `'none'` until it
         answers, the sandbox stays held to `levels` for the next save, and `UserError` is raised.
         """
-        if self._trust_store is None:
+        if self._trust_store is None or (sandbox := self.sandbox(ref)).deleted:
             return
-        sandbox = self.sandbox(ref)
         level = sandbox.hold(*levels)
         try:
             saved = await self._trust_store.lower(ref, level)
@@ -816,8 +818,18 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         if sandbox is None:
             return 'This conversation has no sandbox.'
         await sandbox.provider.delete(sandbox.ref)
-        await sandbox.close()
+        if (minting := self._minting.pop(sandbox.ref, None)) is not None:
+            minting.cancel()
+            await asyncio.wait([minting])
+        # Marked first, so nothing reopens it while it closes.
         sandbox.deleted = True
+        sandbox.env.clear()
+        await sandbox.close()
+        if self._trust_store is not None:
+            try:
+                await self._trust_store.forget(sandbox.ref)
+            except UserError:
+                logger.warning("Could not delete the deleted sandbox's saved trust", exc_info=True)
         return f'Deleted {sandbox.provider.title} sandbox {sandbox.ref.id}. Run /new to start another conversation.'
 
     async def on_session_end(self, event: SessionEnd) -> None:
