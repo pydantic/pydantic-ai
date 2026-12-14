@@ -443,8 +443,8 @@ class RemoteGroup(CombinedCapability[None]):
         super().__init__(capabilities, defer_loading=defer_loading)
         self.backend = FakeWorkspace('remote')
 
-    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
-        return self.backend
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:  # pragma: no cover
+        raise AssertionError("Pax's runs never take their workspace from a run-level group")
 
 
 class Remote(AbstractCapability[None]):
@@ -573,18 +573,24 @@ async def test_a_conversation_workspace_that_supplies_none_runs_shell_lines_here
     assert (folder / 'ran').exists()
 
 
+def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:  # pragma: no cover
+    """A capability function, whose workspace is known only once a run starts."""
+    return None
+
+
 @pytest.mark.parametrize(
     ('extra', 'where'),
     [
         pytest.param([RemoteGroup(defer_loading=True)], 'nowhere', id='deferred-group'),
+        pytest.param([later, RemoteGroup()], 'nowhere', id='capability-function-then-group'),
         pytest.param([LocalWorkspace(Path.cwd()), RemoteGroup()], 'here', id='local-workspace-then-group'),
     ],
 )
 async def test_the_first_workspace_supplier_decides_where_a_shell_line_runs(
     folder: Path, tmp_path: Path, extra: list[AgentCapability[None]], where: str
 ) -> None:
-    """A local workspace first keeps the line here, and a group loaded only on request supplies no run's workspace,
-    so its line is refused."""
+    """A capability function is passed over and a group counts loaded or not, so their lines are refused; a local
+    workspace first keeps the line here."""
     shell, output = bang_shell(load(folder), folder, tmp_path, extra=extra)
     for line in ('!touch ran', '/exit'):
         shell.send_input(line)

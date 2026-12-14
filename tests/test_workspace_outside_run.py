@@ -62,6 +62,9 @@ async def test_the_history_names_the_workspace_and_nothing_of_a_run_happens() ->
     assert capability.backend.attach_calls == 0
     assert hooks.seen == []
 
+    await agent.run('go', message_history=_history(_REF))
+    assert hooks.seen == ['for_run', 'before_run']  # A run calls them, so their absence above means something.
+
 
 async def test_a_capability_function_supplies_the_workspace() -> None:
     """A workspace only a capability function supplies is found, so it isn't mistaken for none."""
