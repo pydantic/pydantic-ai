@@ -285,8 +285,10 @@ navigation:
             path: "harness/daytona-sandbox.md"
             slug: "harness/daytona-sandbox"
           - page: "Render Sandboxes"
-            path: "harness/render-sandbox.md"
-            slug: "harness/render-sandbox"
+            path: "harness/render-sandboxes.md"
+            slug: "harness/render-sandboxes"
+            aliases:
+              - "harness/render-sandbox"
           - page: "Sprites Sandbox"
             path: "harness/sprites-sandbox.md"
             slug: "harness/sprites-sandbox"
