@@ -17,6 +17,7 @@ from pydantic_ai._http import (
 )
 from pydantic_ai._utils import secret_value
 from pydantic_ai.models import get_user_agent
+from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.google import google_model_profile, google_realtime_model_profile
 from pydantic_ai.providers import Provider, missing_api_key_error
 
@@ -79,7 +80,18 @@ class BaseGoogleProvider(Provider[Client], ABC):
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
-        return google_model_profile(model_name)
+        profile = google_model_profile(model_name)
+        if (
+            profile is None
+            or not model_name.startswith('gemini-3')
+            or (images := profile.get('supported_image_media_types')) is None
+        ):
+            return profile
+        # Gemini 3 reads TIFF on the Gemini API and on Vertex AI (`tests/models/test_file_format_support.py`), where Gemini
+        # 2.5 rejected it on the Gemini API and older models weren't probed. On this base class so `GoogleCloudProvider`
+        # gets it too: `GoogleInteractionsModel` doesn't apply `GoogleModel`'s Vertex AI media types. Not in
+        # `google_model_profile`, which gateways reuse without that recording.
+        return merge_profile(profile, ModelProfile(supported_image_media_types=images | {'image/tiff'}))
 
     @staticmethod
     def realtime_model_profile(model_name: str) -> RealtimeModelProfile:

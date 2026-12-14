@@ -353,6 +353,10 @@ Evaluating each agent on its own misses failures that only appear end to end, su
 
 Cases that a person corrected, rejected or dismissed are the best labeled data: they are real inputs where the agent was wrong, and the correction is the expected output. Capture them from production as they happen (store the input, the agent's output and the correction), and add them with `dataset.add_case(name=..., inputs=..., expected_output=...)` or by writing `Case`s, then save with `dataset.to_file(...)`. Production inputs often contain personal or confidential data: redact or anonymise them before saving, and only commit the file to version control once it's scrubbed (otherwise keep it in access-controlled storage). A dismissal with no correction can still be a case: set the expectation in a case-specific evaluator. Re-run the dataset on every change so a fixed mistake stays fixed.
 
+### Run a dataset in pytest
+
+To run a dataset in CI, evaluate it in an ordinary pytest test, with its fixtures and parametrization, and call `report.assert_passed()` on the result; it raises an `AssertionError` when an assertion fails or a case errors. This needs no plugin. To also see reports in pytest's terminal summary, mark a test with `pytest.mark.eval(dataset)` instead: the test function is the task, called with each case's inputs, and the test fails when an assertion fails or a case errors. Pass `task_factory=True` when the test needs fixtures and returns the task instead. Enable the plugin with `pytest_plugins = ['pydantic_evals.pytest']` in `conftest.py` or `-p pydantic_evals.pytest`; it doesn't configure Logfire, so configure it in `conftest.py` to send the runs there. See [Pytest integration](https://pydantic.dev/docs/ai/evals/how-to/pytest/).
+
 ## Build Custom Toolsets, Models, or Agents
 
 Extensibility entry points:

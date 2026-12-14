@@ -796,8 +796,8 @@ class ProcessPlugins(Generic[DepsT]):
         holders = [session for session in self._sessions if session.holds(name, loaded)]
         for session in holders:
             session.detach(name, loaded)
-        # Only a turn that bound it may still use it.
-        waiting = [session for session in holders if session.in_turn]
+        # Only a turn that bound it, or a selection handler of it, may still use it.
+        waiting = [session for session in holders if session.held]
         if not waiting:
             await origin.end(name, loaded, reason=reason)
             return

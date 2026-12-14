@@ -1,6 +1,6 @@
 ---
 title: Pydantic AI Harness
-description: "Pydantic AI Harness is the official capability SDK and harness for Pydantic AI: a coding agent, file and shell tools, memory, subagents, and context management."
+description: "Pydantic AI Harness is the official capability SDK and harness for Pydantic AI: a coding agent, file and shell tools, memory, sub-agents, and context management."
 ---
 
 # Pydantic AI Harness
@@ -302,7 +302,7 @@ How the agent thinks and divides the work.
 | [Adaptive Reasoning](adaptive-reasoning.md) | Harness | Raise or lower thinking effort per model request, from what the request answers |
 | [Planning](planning.md) | Harness | Model-owned task plans with a cache-safe live reminder |
 | [Plan Mode](plan-mode.md) | Harness | Read-only planning mode with bundled `Planning` and in-run plan approval |
-| [Subagents](subagents.md) | Harness | Delegate self-contained tasks to named child agents, in this process or [another](subagents.md#remote-sub-agents), optionally as [tasks the model steers and cancels](subagents.md#task-control) |
+| [Sub-agents](subagents.md) | Harness | Delegate self-contained tasks to named child agents, in this process or [another](subagents.md#remote-sub-agents), optionally as [tasks the model steers and cancels](subagents.md#task-control) |
 | [Peers](peers.md) | Harness | Discover and message other agent sessions without controlling their runs |
 | [Dynamic Workflow](dynamic-workflow.md) | Harness | The model orchestrates sub-agents from one Python script: fan-out, chain, vote in a single tool call, with hard `max_agent_calls` budgets |
 | [Advisor](advisor.md) | Harness | Let an executor consult a stronger model mid-run |

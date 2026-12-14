@@ -374,6 +374,9 @@ Gotchas:
   judge blocks. Do not select tools whose arguments the provider must not receive.
 - `on_uncertain='ask'` needs `DeferredToolRequests` in the outer agent's output type. A tool with
   `requires_approval=True` reaches the judge only after a person approves it; both gates must allow.
+  An escalation records the judge's `answer`, `confidence` and `question` under
+  `requests.metadata[tool_call_id]['tool_call_judge']`, the same shape a blocked call writes to
+  `ToolReturn.metadata`; `answer` is `None` when the judge failed.
 - Judge usage counts against the outer run's `usage` and `usage_limits`. Each selected call adds a
   model request, so scope `tools` to calls where the verdict can change what happens.
 - Provider-native tools execute remotely and do not pass through this hook. This is a model-based
@@ -428,10 +431,12 @@ Gotchas:
 
 ## Permissions
 
-Holds the `FileSystem` writes and `Shell` commands a permission mode asks about by raising
-`ApprovalRequired`: `'full'` (default) asks about nothing, `'auto'` asks about commands matching
+Holds the `FileSystem` writes, the ACP editor's `write_file` and `Shell` commands a permission mode asks about
+by raising `ApprovalRequired`: `'full'` (default) asks about nothing, `'auto'` asks about commands matching
 `ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `sudo`, network clients, installs), and
-`'read-only'` asks about every write and command. Other tools are not checked unless a rule matches them.
+`'read-only'` asks about every write and command. `'auto'` lets the ACP editor's `write_file` run, since the ACP client,
+not a file-system root, decides where it can write: gate it with `'read-only'` or `protected_paths`. Other tools are
+not checked unless a rule matches them.
 
 `rules=[PermissionRule(...)]` decide before the mode: each rule is `'allow'`, `'ask'`, or `'deny'` for calls
 matching its `tools` selector, `args` globs, and shell `command` words. `'deny'` beats `'ask'` beats `'allow'`,
@@ -446,6 +451,8 @@ argument. `Bash(cmd)` without `:*` raises in `'allow'`, and Claude Code tool nam
 such as the agent's own settings: outside `'full'`, a file write to a matching path, a command naming one in a word
 (unless it only runs reading programs such as `cat`), or a matching command always asks, whatever the rules allow,
 and the request is `person_only`: `ApprovalReviewer` never reviews it and `remember=True` doesn't cover later calls.
+`PermissionRequest.protected_matches` names each glob matched and where, as `ProtectedMatch(glob, location)`;
+for a command, the location may be the folder holding a protected path or where a copied file would land.
 A deny rule still refuses it. It is checked best effort, by the command's
 text.
 
@@ -1103,7 +1110,7 @@ agent = Agent('test', retries={'output': 3}, capabilities=[Goal(goal='Migrate th
 
 ## RequireVerification
 
-When a run would end after an edit (a `FileSystem` `write_file`/`edit_file` call, matched by tool kind, or a
+When a run would end after an edit (a `FileSystem` `write_file`/`edit_file` call or an ACP editor `write_file` call, matched by tool kind, or a
 shell command matching `edit_commands`) and the latest run of every check since then (a shell command
 matching `verification_commands`) did not pass, adds an instruction telling the model to run its checks or
 explain the blocker. Up to `max_attempts=2` times per run; after that the run ends and emits a
@@ -1125,10 +1132,10 @@ agent = Agent('test', capabilities=[FileSystem(), Shell(), RequireVerification()
   `verification_commands` match (`cd pkg; pytest` counts, `pytest; echo done` does not). `|`, `||`,
   background `&`, command substitution, and `exit`/`exec`/`return` disqualify it; `2>&1` and quoted
   text are ignored. Pass/fail is read from `Shell`'s `[exit code: N]`/timeout/file-limit trailer, the `shell`
-  tool's `exit_code`, or ACP's `[exited with code N]`/`[terminated by signal S]` (other formats pass); a background or still-running command never counts and clears that
+  tool's `exit_code`, or ACP's `[exited with code N]`/`[terminated by signal S]` (other formats pass, unless `max_output_chars` cut the start of the text and kept under 200 characters, or a cap too small for the marker left a bare tail: that is no evidence); a background or still-running command never counts and clears that
   command's earlier result. A check that an edit in a parallel call of the same response overtook
-  records nothing. Results are keyed by command text, not working directory; probes (`--version`, `--help`,
-  `--collect-only`) are not checks; results are read inside `ToolOutputLimits`. `edit_commands` match outside quotes (defaults include formatters, `--fix`, `sed -i`,
+  records nothing. Results are keyed by command text, not working directory; probes (`--version`, a lone `-V`, `--help`,
+  `--collect-only`) and `--exit-zero` are not checks; results are read inside `ToolOutputLimits`. `edit_commands` match outside quotes (defaults include formatters, `--fix`, `sed -i`,
   `git checkout`/`stash`/..., `mv`/`cp`/`rm`, `sh -c`/`python -c`/`node -e`, and `>` except `->`, `>&`, `/dev/null`).
 - The redirect is a `VerificationRequiredPart` (an `InstructionCapabilityPart` from
   `pydantic_ai_harness.require_verification`, with `attempt`); find it by `isinstance`, never by text.
