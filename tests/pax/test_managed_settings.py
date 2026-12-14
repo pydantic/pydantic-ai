@@ -1,4 +1,8 @@
-"""The managed settings file: its format, the one settings merge, what it refuses, and how it reaches `Permissions`."""
+"""The managed settings file: its format, the one settings merge, what it refuses, and how it reaches `Permissions`.
+
+Not VCR tests: reading the file, merging settings and deciding calls are local, and the agent runs use
+`FunctionModel` or `TestModel`, so there is no provider request to record.
+"""
 
 import json
 import os
