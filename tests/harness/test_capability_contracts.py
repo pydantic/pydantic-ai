@@ -65,6 +65,7 @@ from ..capability_cases import (
     CapabilityCase,
     Collides,
     Combines,
+    Conjoins,
     Contract,
     Narrows,
     Policy,
@@ -621,7 +622,7 @@ async def test_follow_ups_counts_the_requests_past_the_calls(
 def _declares_default_id_under(policy: Policy) -> bool:
     """Whether a capability under `policy` declares a default `id`; a new policy fails here until it is classified."""
     match policy:
-        case Combines() | Narrows():
+        case Combines() | Conjoins() | Narrows():
             return True
         case Anonymous() | Collides() | Rejected():
             return False

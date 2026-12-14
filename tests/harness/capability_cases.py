@@ -10,22 +10,28 @@ taken once, here, as the case's `combine`. The answers, and what picks between t
   a `ToolOutputLimits` compose instead of colliding.
 - `Narrows` -- a default `id` and a `combine` method that narrows rather than unions, so two that
   disagree raise: the configuration is an access boundary.
+- `Conjoins` -- a default `id` and a `combine` method under which every instance's restrictions apply:
+  allowlists intersect, denylists add up, limits take the smaller value, so adding one only narrows.
+  `FileSystem` and `Shell`, including the instances inside `Coder`.
 - `Anonymous` -- no default `id`, and two really do coexist.
 - `Collides` -- no default `id`, and two never coexist anyway, because the toolset registers fixed
-  tool names. A fact rather than a preference, and pinned by
-  `test_two_of_a_colliding_capability_still_raise` so it cannot drift back into an `Anonymous`
-  reason describing a configuration ("one per rooted directory") that is unreachable.
+  tool names. A fact rather than a preference, recorded so it cannot drift back into an `Anonymous`
+  reason describing a configuration ("one per rooted directory") that is unreachable;
+  the `default_id_matches_combine` contract (`test_capability_contracts.py`) checks the class still declares
+  no default `id`.
 - `Rejected` -- no default `id`, and something else rejects a second one, as a durable engine does.
 
-Declaring a default `id` is the whole policy: there is no `combine` method to override unless the
-merge needs something the field-by-field default cannot express, such as a budget that should take the
-*smaller* value.
+Declaring a default `id` is the whole policy for `Combines`: there is no `combine` method to override unless
+the merge needs something the field-by-field default cannot express, such as a budget that should take the
+*smaller* value, or an access boundary, as for `Narrows` and `Conjoins`.
 """
 
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib.util
+import re
 import tempfile
 import warnings
 from collections.abc import Callable
@@ -37,9 +43,11 @@ import pydantic_ai_harness
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs
 from pydantic_ai.capabilities.conformance import Calls, CapabilityBuilder
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import (
     AdaptiveReasoning,
     Advisor,
@@ -125,6 +133,7 @@ from ..capability_cases import (
     CapabilityCase,
     Collides,
     Combines,
+    Conjoins,
     Contract,
     DurableSteps,
     Narrows,
@@ -143,6 +152,7 @@ from ._counting_clients import (
     judge_relevant,
 )
 from ._mcp_server import MCPServer
+from ._tool_calls import call_tool
 from .computer_use.display_fakes import ScreenProvider
 
 if TYPE_CHECKING:
@@ -223,6 +233,100 @@ def _skills(tmp_path: Path) -> list[AbstractCapability[None]]:
 def _repo_context(tmp_path: Path) -> list[AbstractCapability[None]]:
     (tmp_path / 'AGENTS.md').write_text('Keep answers short.\n')
     return [RepoContext(), FileSystem(), LocalWorkspace(tmp_path)]
+
+
+_PATHS = (
+    'src/app.py',
+    'src/generated/models.py',
+    'docs/guide.md',
+    'secrets/key.txt',
+    'build/out.bin',
+    'notes.txt',
+    '.env',
+)
+_COMMANDS = (
+    'git status',
+    'ls',
+    'cat notes.txt',
+    'echo hi | wc',
+    'echo hi > out.txt',
+    'rm -rf build',
+)
+"""Commands the `Shell` probes run, each quick and non-interactive, since an allowed one really runs."""
+_REFUSED_COMMAND = re.compile(
+    r'Interactive commands are not allowed|Shell operator .* is not allowed|Command .* is (denied|not in the allowed list)'
+)
+"""What a command tool answers for a command its policy refuses, as against one it was allowed to run."""
+
+
+def _offered_tools(capability: AbstractCapability[None]) -> list[str]:
+    """The tools an agent with `capability` offers the model, read from the model request; none of them runs."""
+    offered: list[str] = []
+
+    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.extend(tool.name for tool in info.function_tools)
+        return ModelResponse(parts=[TextPart('done')])
+
+    with tempfile.TemporaryDirectory() as directory:
+        Agent(
+            FunctionModel(respond), deps_type=type(None), capabilities=[LocalWorkspace(directory), capability]
+        ).run_sync('List your tools.')
+    return offered
+
+
+_REFUSED_PATH = re.compile(r"^Path '.*' (is protected|is denied by pattern|does not match any allowed pattern)")
+"""What a file tool answers for a path its patterns refuse, as against one it was allowed to try."""
+
+
+def _file_system_allows(file_system: FileSystem[None]) -> frozenset[object]:
+    """The tools, path accesses, and limits `file_system` allows, out of fixed probes.
+
+    Path accesses are probed by calling the tools an agent with it offers, on a workspace in a temporary directory
+    that holds every probed path, so an allowed write lands there.
+    """
+    tools = _offered_tools(file_system)
+    allowed: set[object] = {('tool', name) for name in tools}
+    # An unoffered tool's answer isn't a refusal, so it would read as allowed: the case's instances all offer both.
+    assert {'read_file', 'write_file'} <= set(tools)
+    probes: list[tuple[tuple[str, str], tuple[str, dict[str, object]]]] = []
+    for path in _PATHS:
+        read: dict[str, object] = {'path': path}
+        write: dict[str, object] = {'path': path, 'content': 'probe\n'}
+        probes += [(('read', path), ('read_file', read)), (('write', path), ('write_file', write))]
+    with tempfile.TemporaryDirectory() as directory:
+        for path in _PATHS:
+            (Path(directory) / path).parent.mkdir(parents=True, exist_ok=True)
+            (Path(directory) / path).write_text('probe\n')
+        workspace = LocalWorkspaceBackend(Path(directory))
+        # One run per call: refused calls count as retries, and enough in one run would end it.
+        outputs = [asyncio.run(call_tool([file_system], *call, workspace=workspace)) for _, call in probes]
+    allowed |= {access for (access, _), output in zip(probes, outputs, strict=True) if not _REFUSED_PATH.match(output)}
+    allowed |= {('read_lines', n) for n in (100, 500, 2000) if n <= file_system.max_read_lines}
+    allowed |= {('list_results', n) for n in (10, 100, 1000) if n <= file_system.max_list_results}
+    return frozenset(allowed)
+
+
+def _shell_allows(shell: Shell[None]) -> frozenset[object]:
+    """The tools, commands, and limits `shell` allows, out of fixed probes.
+
+    Commands are probed by running each through `run_command` on a workspace in a temporary directory, so an allowed
+    one runs there.
+    """
+    tools = _offered_tools(shell)
+    allowed: set[object] = {('tool', name) for name in tools}
+    # Any command tool runs the same check; an unoffered tool's answer isn't a refusal, so it would read as allowed.
+    tool = 'shell' if 'shell' in tools else 'run_command'
+    assert tool in tools
+    with tempfile.TemporaryDirectory() as directory:
+        (Path(directory) / 'notes.txt').write_text('probe\n')
+        workspace = LocalWorkspaceBackend(Path(directory))
+        for command in _COMMANDS:
+            output = asyncio.run(call_tool([shell], tool, {'command': command}, workspace=workspace))
+            if not _REFUSED_COMMAND.search(output):
+                allowed.add(('command', command))
+    allowed |= {('timeout', t) for t in (10.0, 30.0, 120.0, 270.0) if t <= shell.default_timeout}
+    allowed |= {('output_chars', n) for n in (1_000, 10_000, 50_000) if n <= shell.max_output_chars}
+    return frozenset(allowed)
 
 
 def _ipython_code_mode() -> AbstractCapability[None]:
@@ -1167,9 +1271,26 @@ CASES: dict[str, CapabilityCase] = {
     ),
     # -- No default `id`, but two never coexist anyway: their tool names collide. --
     'FileSystem': CapabilityCase(
-        Collides(
-            'its toolset registers `read_file` and friends under fixed names',
-            lambda cls: (cls(str(COMBINE_ROOT_A)), cls(str(COMBINE_ROOT_A.parent))),
+        Conjoins(
+            'one `read_file` and friends per id, and its patterns and root are an access boundary, so every '
+            "instance's restrictions apply and adding one only narrows",
+            lambda cls: (
+                cls(
+                    allowed_patterns=['src/**', 'docs/**', '.env'],
+                    denied_patterns=['secrets/**'],
+                    read_only_patterns=['docs/**'],
+                    tools=['read_file', 'write_file', 'edit_file', 'list_directory'],
+                    max_read_lines=500,
+                ),
+                # Leaves `read_only_patterns` at its default, which still protects `.env`.
+                cls(
+                    denied_patterns=['build/**'],
+                    tools=['read_file', 'write_file', 'list_directory', 'find_files'],
+                    max_list_results=100,
+                    content_hashes=False,
+                ),
+            ),
+            _file_system_allows,
         ),
         build=_workspace(FileSystem),
         calls=CALLS['FileSystem'],
@@ -1219,9 +1340,24 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Timers'],
     ),
     'Shell': CapabilityCase(
-        Collides(
-            'its toolset registers `run_command` and friends under fixed names',
-            lambda cls: (cls(default_timeout=10.0), cls(default_timeout=20.0)),
+        Conjoins(
+            'one `run_command` and friends per id, and its command lists are a guardrail, so every '
+            "instance's restrictions apply and adding one only narrows",
+            lambda cls: (
+                cls(
+                    allowed_commands=['pytest', 'git', 'ls', 'echo', 'vim', 'rm'],
+                    default_timeout=270.0,
+                    tools=['run_command', 'shell'],
+                ),
+                # Leaves `denied_commands` at its default, which still denies `rm`.
+                cls(
+                    denied_operators=['|'],
+                    default_timeout=120.0,
+                    allow_interactive=True,
+                    tools=['run_command', 'start_command'],
+                ),
+            ),
+            _shell_allows,
         ),
         build=_workspace(Shell),
         calls=CALLS['Shell'],

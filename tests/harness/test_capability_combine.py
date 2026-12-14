@@ -16,23 +16,25 @@ same pull request, so a rename fails this file alongside the change that made it
 
 from __future__ import annotations
 
+import copy
 import importlib
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import replace
 from importlib.util import find_spec
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import CombinedCapability, Thinking
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Thinking
 from pydantic_ai.capabilities.abstract import (
     _combine_duplicate_capabilities as combine_duplicate_capabilities,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import (
     CodeMode,
     Coder,
@@ -42,11 +44,14 @@ from pydantic_ai_harness import (
     SummarizingCompaction,
     SystemReminders,
 )
+from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
+from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import AgentOverride
 from pydantic_ai_harness.system_reminders import LLMReminder
 
-from ..capability_cases import Anonymous, Collides, Narrows, Rejected, shipped_capability_types
-from .capability_cases import CASES, COMBINE_ROOT_A, HARNESS_CAPABILITY_PACKAGES
+from ..capability_cases import Anonymous, Collides, Conjoins, Narrows, Rejected, shipped_capability_types
+from ._tool_calls import combined_leaves
+from .capability_cases import CASES, HARNESS_CAPABILITY_PACKAGES
 
 
 def test_the_capability_walk_hides_a_missing_extra_and_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -115,6 +120,15 @@ def test_capability_combine_policy_holds(name: str) -> None:
         # Two never meet, as the `default_id_matches_combine` contract checks: there is nothing to combine.
         return
 
+    if isinstance(policy, Conjoins):
+        first, second = policy.make(capability_type)
+        assert first.id is not None and first.id == second.id
+        assert policy.allows(capability_type.combine([first, first])) == policy.allows(first)
+        both = policy.allows(first) & policy.allows(second)
+        assert both < policy.allows(first) and both < policy.allows(second), 'the pair must restrict differently'
+        for pair in ([first, second], [second, first]):
+            assert policy.allows(capability_type.combine(pair)) == both
+        return
     if isinstance(policy, Narrows):
         first, second = policy.make(capability_type)
         assert first.id is not None and first.id == second.id
@@ -129,28 +143,40 @@ def test_capability_combine_policy_holds(name: str) -> None:
     policy.check(type(first).combine([first, second]))
 
 
-# Asyncio only: `Agent.run` reaches `asyncio.create_task` for its lifecycle hooks.
-@pytest.mark.parametrize('anyio_backend', ['asyncio'])
-@pytest.mark.parametrize(
-    'name', sorted(n for n, c in CASES.items() if isinstance(c.combine, Collides) and c.combine.make is not None)
+def _conjoins(capability_type: type[AbstractCapability[None]]) -> Conjoins | None:
+    """The `Conjoins` policy `CASES` declares for `capability_type`, if any."""
+    case = CASES.get(capability_type.__name__)
+    return case.combine if case is not None and isinstance(case.combine, Conjoins) else None
+
+
+_CODER_CONJOINING_LEAF_TYPES = sorted(
+    {type(leaf) for leaf in leaf_capabilities(Coder()) if _conjoins(type(leaf)) is not None},
+    key=lambda capability_type: capability_type.__name__,
 )
-async def test_two_of_a_colliding_capability_still_raise(name: str, anyio_backend: str) -> None:
-    """A `Collides` entry states a fact about the capability, so the fact is checked.
+"""The classes of `Coder`'s own leaves that `CASES` declares `Conjoins`."""
 
-    Each pair here is built with *different* configuration -- two roots, two timeouts --
-    because that is exactly the shape the reasons in this table used to claim was supported. It is
-    not: the toolset's tool names are fixed, so the second registration conflicts with the first.
+
+@pytest.mark.parametrize(
+    'capability_type', _CODER_CONJOINING_LEAF_TYPES, ids=lambda capability_type: capability_type.__name__
+)
+def test_a_conjoining_capability_beside_coder_narrows_coders_own(
+    capability_type: type[AbstractCapability[None]],
+) -> None:
+    """One added beside `Coder` combines with `Coder`'s own, which then allows only what both allow.
+
+    `Coder` states all of its own configuration, defaults included, so a field the added one leaves unset keeps
+    `Coder`'s value rather than falling back to the class default. Until #14515, a `Shell` beside `Coder` instead
+    added the `run_command` tools next to `Coder`'s unrestricted `shell`.
     """
-    shipped, _ = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
-    if name not in shipped:  # pragma: no cover
-        pytest.skip(f'{name} needs an optional dependency group that is not installed')
-    policy = CASES[name].combine
-    assert isinstance(policy, Collides) and policy.make is not None
+    policy = _conjoins(capability_type)
+    assert policy is not None
+    added, _ = policy.make(capability_type)
+    coder = Coder()
+    [own] = [leaf for leaf in leaf_capabilities(coder) if isinstance(leaf, capability_type)]
 
-    first, second = policy.make(shipped[name])
-    agent = Agent(TestModel(), deps_type=type(None), capabilities=[first, second])
-    with pytest.raises(UserError, match='conflicts with existing tool'):
-        await agent.run('hello', workspace=LocalWorkspaceBackend(COMBINE_ROOT_A))
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[coder, added])
+    [merged] = [leaf for leaf in leaf_capabilities(agent.root_capability) if isinstance(leaf, capability_type)]
+    assert policy.allows(merged) == policy.allows(own) & policy.allows(added)
 
 
 @pytest.mark.parametrize(
@@ -268,3 +294,116 @@ async def test_coder_and_researcher_compose() -> None:
     sub_agents = next(leaf for leaf in leaves if isinstance(leaf, SubAgents))
     assert [entry.agent.name for entry in sub_agents.agents] == ['researcher']
     assert sub_agents.include_self
+
+
+# Two of it sharing an id combine when the `Agent` is built: every restriction either states applies.
+
+
+def _combined_shell(*capabilities: AbstractCapability[None]) -> Shell[None]:
+    [merged] = [leaf for leaf in combined_leaves(*capabilities) if isinstance(leaf, Shell)]
+    return merged
+
+
+def _coders_leaf(
+    capability_type: type[Shell[None]] | type[FileSystem[None]], coder: Coder[None]
+) -> AbstractCapability[None]:
+    """`Coder`'s own leaf of `capability_type`, every field of which counts as stated."""
+    [leaf] = [leaf for leaf in leaf_capabilities(coder) if isinstance(leaf, capability_type)]
+    return leaf
+
+
+def test_both_declare_a_default_id() -> None:
+    assert (Shell().id, FileSystem().id) == ('shell', 'file_system')
+
+
+def test_defaults_keep_their_plain_types() -> None:
+    shell, file_system = Shell(), FileSystem()
+    assert (shell.denied_commands, shell.tools, file_system.tools) == (
+        ['rm', 'rmdir', 'mkfs', 'dd', 'format', 'shutdown', 'reboot', 'halt', 'poweroff', 'init'],
+        ('run_command', 'start_command', 'check_command', 'stop_command'),
+        DEFAULT_TOOL_NAMES,
+    )
+
+
+def test_a_field_is_stated_when_the_constructor_is_passed_it_even_at_its_default() -> None:
+    """`Shell(default_timeout=30.0)` is the class default, and still narrows `Coder`'s 270 seconds."""
+    assert _combined_shell(_coders_leaf(Shell, Coder()), Shell(default_timeout=30.0)).default_timeout == 30.0
+    assert _combined_shell(_coders_leaf(Shell, Coder()), Shell()).default_timeout == 270.0
+    # A restriction passed by keyword counts as stated too.
+    assert _combined_shell(_coders_leaf(Shell, Coder()), Shell(allowed_commands=['pytest'])).allowed_commands == [
+        'pytest'
+    ]
+
+
+def test_every_construction_path_keeps_what_was_stated() -> None:
+    """`copy` and `deepcopy` keep the record; `from_spec` records the spec's arguments; `replace()` states all."""
+    assert _combined_shell(_coders_leaf(Shell, Coder()), copy.copy(Shell())).default_timeout == 270.0
+    assert _combined_shell(_coders_leaf(Shell, Coder()), copy.copy(Shell(default_timeout=10.0))).default_timeout == 10.0
+    assert (
+        _combined_shell(_coders_leaf(Shell, Coder()), copy.deepcopy(Shell(default_timeout=10.0))).default_timeout
+        == 10.0
+    )
+    from_spec = Shell.from_spec(allowed_commands=['pytest'])
+    assert isinstance(from_spec, Shell)
+    merged = _combined_shell(_coders_leaf(Shell, Coder()), from_spec)
+    assert (merged.allowed_commands, merged.default_timeout) == (['pytest'], 270.0)
+    assert _combined_shell(_coders_leaf(Shell, Coder()), replace(Shell(tools=['shell']))).default_timeout == 30.0
+
+
+def test_a_field_assigned_after_construction_is_stated() -> None:
+    """An assigned limit narrows `Coder`'s, which only a field recorded as stated does."""
+    shell = Shell()
+    shell.default_timeout = 10.0
+    assert _combined_shell(_coders_leaf(Shell, Coder()), shell).default_timeout == 10.0
+
+
+@pytest.mark.parametrize('capability_type', [FileSystem, Shell], ids=lambda capability_type: capability_type.__name__)
+@pytest.mark.parametrize('stated_first', [True, False], ids=['stated-first', 'stated-last'])
+def test_a_stated_working_dir_is_kept_whichever_instance_states_it(
+    capability_type: type[FileSystem[None] | Shell[None]], stated_first: bool, tmp_path: Path
+) -> None:
+    """`working_dir` says where the workspace is, so the one an instance states survives the combine."""
+    stated, unstated = capability_type(working_dir=tmp_path), capability_type()
+    merged = capability_type.combine([stated, unstated] if stated_first else [unstated, stated])
+    assert isinstance(merged, capability_type)
+    assert merged.working_dir == stated.working_dir
+
+
+@pytest.mark.parametrize('capability_type', [FileSystem, Shell], ids=lambda capability_type: capability_type.__name__)
+def test_the_same_working_dir_written_two_ways_is_kept(
+    capability_type: type[FileSystem[None] | Shell[None]], tmp_path: Path
+) -> None:
+    merged = capability_type.combine(
+        [capability_type(working_dir=tmp_path), capability_type(working_dir=str(tmp_path))]
+    )
+    assert isinstance(merged, capability_type)
+    assert merged.working_dir == capability_type(working_dir=tmp_path).working_dir
+
+
+@pytest.mark.parametrize('capability_type', [FileSystem, Shell], ids=lambda capability_type: capability_type.__name__)
+def test_two_different_working_dirs_raise(
+    capability_type: type[FileSystem[None] | Shell[None]], tmp_path: Path
+) -> None:
+    """One instance holds one workspace, so two directories can't both apply."""
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'b').mkdir()
+    with pytest.raises(UserError, match='disagree on `working_dir`'):
+        capability_type.combine(
+            [capability_type(working_dir=tmp_path / 'a'), capability_type(working_dir=tmp_path / 'b')]
+        )
+
+
+@pytest.mark.parametrize('capability_type', [FileSystem, Shell], ids=lambda capability_type: capability_type.__name__)
+def test_a_working_dir_beside_coders_own_other_one_fails_the_run(
+    capability_type: type[FileSystem[None] | Shell[None]], tmp_path: Path
+) -> None:
+    """`Coder(working_dir=...)` brings its own workspace, so another directory beside it is refused, not dropped."""
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'b').mkdir()
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[Coder(working_dir=tmp_path / 'a'), capability_type(working_dir=tmp_path / 'b')],
+    )
+    with pytest.raises(UserError, match='brings its own workspace'):
+        agent.run_sync('go')
