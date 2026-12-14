@@ -20,7 +20,7 @@ from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, T
 from tests.conftest import try_import
 from tests.harness._deferred_tools import QUESTION, call_then_echo
 from tests.harness.sub_agents._background import EventKinds, background_parent
-from tests.harness.sub_agents._delegation import delegate_each, worker
+from tests.harness.sub_agents._delegation import budgeted_children, delegate_each, delegate_in_parallel, worker
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
 
 with try_import() as imports_successful:
@@ -194,6 +194,33 @@ async def test_background_task_runs_in_the_foreground_and_survives_recovery(dbos
         [recovered] = await handle.get_result(polling_interval_sec=0.01)
     assert recovered.endswith('(ok):\nfrom the worker')
     assert calls == ['worker'], 'recovery ran the task again'
+
+
+async def test_parallel_children_each_keep_their_own_tool_call_budget(dbos: DBOS) -> None:
+    """Each managed child runs its one call and stops on its own `tool_calls_limit`, also on recovery."""
+    works: list[str] = []
+    agent = Agent(
+        delegate_in_parallel('worker', 2),
+        name='subagents_budgeted_children',
+        deps_type=type(None),
+        capabilities=[budgeted_children(works), DBOSDurability[None]()],
+    )
+
+    @DBOS.workflow(name='subagents_budgeted_children')
+    async def workflow() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        output = await workflow()
+    assert output.count('reached its usage budget') == 2
+    assert works == ['work', 'work']
+
+    # Re-execute the workflow function from its last step, the way recovery does.
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+    recovered = await handle.get_result(polling_interval_sec=0.01)
+    assert recovered.count('reached its usage budget') == 2
 
 
 async def test_parent_deny_unanswered_reaches_a_durable_child_in_the_workflow(dbos: DBOS) -> None:

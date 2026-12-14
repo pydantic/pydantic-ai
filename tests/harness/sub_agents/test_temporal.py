@@ -38,7 +38,7 @@ from tests.harness.sub_agents._background import (
     background_worker,
     reset_worker,
 )
-from tests.harness.sub_agents._delegation import delegate_each
+from tests.harness.sub_agents._delegation import budgeted_children, delegate_each, delegate_in_parallel
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -381,6 +381,53 @@ async def test_delegation_to_self_alongside_other_agents_survives_replay(client:
         debug_mode=True,
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+BUDGETED_WORKS: list[str] = []
+budgeted_children_agent = Agent(
+    delegate_in_parallel('worker', 2),
+    name='budgeted_children_agent',
+    deps_type=type(None),
+    capabilities=[budgeted_children(BUDGETED_WORKS), TemporalDurability[None](activity_config=ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class BudgetedChildrenWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await budgeted_children_agent.run(prompt)).output
+
+
+async def test_parallel_children_each_keep_their_own_tool_call_budget(client: Client) -> None:
+    """Each managed child runs its one call and stops on its own `tool_calls_limit`, and the run replays."""
+    BUDGETED_WORKS.clear()
+    workflow_id = 'test_subagents_temporal_budgeted_children'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[BudgetedChildrenWorkflow],
+        plugins=[AgentPlugin(budgeted_children_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            BudgetedChildrenWorkflow.run,
+            'go',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output.count('reached its usage budget') == 2
+    assert BUDGETED_WORKS == ['work', 'work']
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[BudgetedChildrenWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert BUDGETED_WORKS == ['work', 'work']
 
 
 dynamic_agent = Agent(

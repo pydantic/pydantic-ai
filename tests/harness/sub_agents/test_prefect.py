@@ -12,7 +12,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from tests.conftest import try_import
 
-from ._delegation import delegating_each
+from ._delegation import budgeted_children, delegate_in_parallel, delegating_each
 
 with try_import() as imports_successful:
     from prefect import flow
@@ -119,3 +119,25 @@ async def test_delegation_to_self_alongside_other_agents(prefect_test_server: No
     assert calls == ['lead', 'lead', 'child', 'lead']
     assert nested == [False, False, False, False]
     assert worker_tasks == ['Capability: sub_agents.delegate']
+
+
+async def test_parallel_children_each_keep_their_own_tool_call_budget(prefect_test_server: None) -> None:
+    """Each child runs its one call and stops on its own `tool_calls_limit`.
+
+    Unmanaged: Prefect refuses `task_control`, as it doesn't run tools in workflow code.
+    """
+    works: list[str] = []
+    agent = Agent(
+        delegate_in_parallel('worker', 2),
+        name='subagents_prefect_budgeted_children',
+        deps_type=type(None),
+        capabilities=[budgeted_children(works, managed=False), PrefectDurability[None]()],
+    )
+
+    @flow
+    async def run() -> str:
+        return (await agent.run('go')).output
+
+    output = await run()
+    assert output.count('reached its usage budget') == 2
+    assert works == ['work', 'work']

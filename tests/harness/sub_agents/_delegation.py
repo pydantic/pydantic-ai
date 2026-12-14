@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.sub_agents import SubAgent, SubAgents, TaskControl
 
 TASK = 'Work on it'
 """The task the model delegates, which tells a nested run of the same agent apart from the delegating one."""
@@ -56,3 +58,51 @@ def worker(calls: list[str]) -> Agent[None, str]:
         return ModelResponse(parts=[TextPart('from the worker')])
 
     return Agent(FunctionModel(respond), name='worker')
+
+
+def delegate_in_parallel(agent_name: str, count: int) -> FunctionModel:
+    """A model that delegates `TASK` to `agent_name` `count` times in one response, then answers with the results."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if returns:
+            return ModelResponse(parts=[TextPart('\n'.join(part.model_response_str() for part in returns))])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('delegate_task', {'agent_name': agent_name, 'task': TASK}, tool_call_id=f'delegate_{i}')
+                for i in range(count)
+            ]
+        )
+
+    return FunctionModel(respond)
+
+
+def budgeted_children(works: list[str], *, managed: bool = True) -> SubAgents[None]:
+    """`SubAgents` whose `worker` may make one tool call but tries two, appending `'work'` to `works` per call.
+
+    `managed` gives it a `TaskControl`, so each child shares the parent's usage instead of counting its own.
+
+    Each delegation should run exactly one call and end with the `budget` outcome, however many run at once.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls_made = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        return ModelResponse(parts=[ToolCallPart('work', tool_call_id=f'work_{calls_made}')])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        calls_made = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{calls_made}')}
+
+    # Task runs stream their requests; a delegation that isn't a task makes them plainly.
+    child = Agent(FunctionModel(respond, stream_function=stream), name='worker')
+
+    @child.tool_plain
+    def work() -> str:
+        works.append('work')
+        return 'done'
+
+    return SubAgents[None](
+        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=1))],
+        task_control=TaskControl() if managed else None,
+        agent_folders=None,
+    )
