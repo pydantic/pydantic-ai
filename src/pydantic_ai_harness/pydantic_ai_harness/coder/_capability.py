@@ -423,6 +423,7 @@ class Coder(CombinedCapability[AgentDepsT]):
     def from_spec(
         cls,
         *args: Any,
+        working_dir: str | None = None,
         instructions: str | None = None,
         autonomy: Autonomy = 'high',
         unrestricted_filesystem: bool = False,
@@ -448,6 +449,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         )
         return cls(
             *args,
+            working_dir=working_dir,
             instructions=instructions,
             autonomy=autonomy,
             unrestricted_filesystem=unrestricted_filesystem,

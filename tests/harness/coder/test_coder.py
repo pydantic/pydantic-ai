@@ -480,6 +480,7 @@ def test_a_coder_subclass_loads_from_a_spec_with_its_own_defaults() -> None:
 def test_coder_publishes_its_spec_schema() -> None:
     schema = AgentSpec.model_json_schema_with_capabilities([Coder])
     assert set(schema['$defs']['spec_params_Coder']['properties']) == {
+        'working_dir',
         'instructions',
         'autonomy',
         'unrestricted_filesystem',
