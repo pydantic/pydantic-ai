@@ -155,19 +155,21 @@ class FunctionSchema:
     def dump_json_parameters(
         self, args_dict: dict[str, Any], *, by_alias: bool | None, round_trip: bool
     ) -> dict[str, Any]:
-        """Dump each validated argument whose parameter takes a `Json` value or a secret, so `revalidate` reads it back.
+        """Dump each argument whose parameter takes a `Json` value, a secret or computed fields, for `revalidate`.
 
-        Arguments that cross a boundary as JSON go through this first.
+        Arguments that cross a boundary as JSON go through this first. `round_trip` is the caller's choice of whether
+        computed fields are left out, not a copy of how the boundary dumps the arguments afterwards.
 
         A validated `Json` value is the parsed value, which `validator` rejects, as it reads a JSON string. Only
         `round_trip=True` dumps a `Json` value as a JSON string again, but it also leaves computed fields out, which
-        carry fields like `ImageUrl.media_type`. So unless `round_trip` is set, as the boundary's own dump does, the
-        computed fields are added back from the plain dump.
+        carry fields like `ImageUrl.media_type`. So unless `round_trip` is set, the computed fields are added back from
+        the plain dump.
 
         With `round_trip`, each argument whose parameter has computed fields is dumped too, so they're left out, as
         `validator` may reject them, like a model with `extra='forbid'` does. A `FileUrl`, `BinaryContent` or
         `UploadedFile` keeps the `media_type` and `identifier` its caller set, which `round_trip` would leave out with
-        its computed fields.
+        its computed fields. Without `round_trip`, an argument whose parameter only has computed fields is returned as
+        it is.
 
         A `SecretStr`, `SecretBytes` or `Secret[T]` dumps as `'**********'` in JSON mode, which `validator` would take
         as the secret. So the argument is also dumped in Python mode, which keeps the secrets, and each one is

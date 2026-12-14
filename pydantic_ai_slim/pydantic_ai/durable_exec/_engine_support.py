@@ -29,8 +29,9 @@ def dump_function_call_args(
 
     An engine that overrides `ParameterTransports.prepare_function_call` revalidates the arguments
     worker-side after they crossed the boundary as JSON, so they're dumped with `dump_json_function_args`
-    first, with the `by_alias` and `round_trip` the engine's transport dumps them with. Every other
-    engine gets them as they are.
+    first, with the `by_alias` the engine's transport dumps them with, and the `round_trip` the engine
+    chose: whether computed fields are left out, which needn't match how its transport dumps them.
+    Every other engine gets them as they are.
     """
     if type(transports).prepare_function_call is ParameterTransports.prepare_function_call:
         return tool_args

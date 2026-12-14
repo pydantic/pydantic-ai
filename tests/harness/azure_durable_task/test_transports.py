@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolKind,
+    UploadedFile,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -276,9 +277,10 @@ def test_computed_field_tool_arguments_cross_the_activity_input(durable_worker: 
     """Arguments with computed fields run in the activity with the values the orchestrator validated.
 
     The computed field of a model with `extra='forbid'` is left out, which the activity's validation would reject
-    with `extra_forbidden`. The `ImageUrl` media type and `BinaryContent` identifier the model set are kept, which
-    `round_trip=True` leaves out with the computed fields, so the URL with no extension has a media type and the
-    identifier isn't derived from the data instead.
+    with `extra_forbidden`, and computed again there. The `ImageUrl` media type, `BinaryContent` identifier and
+    `UploadedFile` media type and identifier the model set are kept, which `round_trip=True` leaves out with the
+    computed fields, so the URL with no extension has a media type and the identifiers aren't derived from the data
+    or file ID instead.
 
     Not a VCR test: the claim is about the arguments crossing into the activity input, and no provider request is
     involved.
@@ -308,6 +310,12 @@ def test_computed_field_tool_arguments_cross_the_activity_input(durable_worker: 
                         'image': {'url': 'https://example.com/a', 'media_type': 'image/png'},
                         'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
                         'derived': {'data': 'aGk=', 'media_type': 'text/plain'},
+                        'upload': {
+                            'file_id': 'file-abc',
+                            'provider_name': 'openai',
+                            'media_type': 'image/png',
+                            'identifier': 'upload-1',
+                        },
                     },
                     tool_call_id='show',
                 ),
@@ -318,17 +326,20 @@ def test_computed_field_tool_arguments_cross_the_activity_input(durable_worker: 
 
     @agent.tool_plain
     def place(order: Order) -> str:
-        seen['place'] = order
+        seen['place'] = order, order.doubled
         return 'placed'
 
     @agent.tool_plain
-    def show(image: ImageUrl, note: BinaryContent, derived: BinaryContent) -> str:
-        seen['show'] = (image.media_type, note.identifier, derived.identifier)
+    def show(image: ImageUrl, note: BinaryContent, derived: BinaryContent, upload: UploadedFile) -> str:
+        seen['show'] = (image.media_type, note.identifier, derived.identifier, upload.media_type, upload.identifier)
         return 'shown'
 
     with registered_agent(durable_worker, agent):
         assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
-    assert seen == {'place': Order(qty=2), 'show': ('image/png', 'note-1', 'c22b5f')}
+    assert seen == {
+        'place': (Order(qty=2), 4),
+        'show': ('image/png', 'note-1', 'c22b5f', 'image/png', 'upload-1'),
+    }
 
 
 def test_choice_action_output_and_partial_output(durable_worker: 'InMemoryWorker') -> None:

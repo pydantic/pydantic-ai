@@ -683,8 +683,8 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     the mask as the secret. So each argument whose parameter takes a secret is dumped with each secret replaced by its
     value: at the top level, nested in a model with an aliased field, in a list, in dicts with string and integer
     keys, in a dataclass and a `TypedDict`, next to a `Json` field and a computed field, and taken by `**kwargs`.
-    Engines dump with `by_alias=True`, and Azure Durable Task with `round_trip=True`, which leaves the computed field
-    out. Not a VCR test: no model request is involved.
+    Engines dump with `by_alias=True`, and Temporal, Render and Azure Durable Task with `round_trip=True`, which leaves
+    the computed field out. Not a VCR test: no model request is involved.
     """
     toolset = FunctionToolset[None]([login])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
@@ -1051,15 +1051,17 @@ async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_
 
 
 async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_file_fields():
-    """With `round_trip`, an argument whose parameter has computed fields is dumped without them.
+    """With `round_trip`, an argument whose parameter has computed fields is dumped without them, `**kwargs` too.
 
     A `FileUrl`, `BinaryContent` or `UploadedFile` keeps the `media_type` and `identifier` its caller set, and only
-    those: one left unset is inferred again after the boundary, as it was before it. Without `round_trip`, as on Hatchet, the
-    arguments are returned as they are, and a `round_trip` dump outside `dump_json_function_args`, like one of a
-    message history, still leaves the file fields out. Not a VCR test: no model request is involved.
+    those: one left unset is inferred again after the boundary, as it was before it. Without `round_trip`, as on
+    Hatchet, the arguments are returned as they are, and a `round_trip` dump outside `dump_json_function_args`, like
+    one of a message history, still leaves the file fields out. Not a VCR test: no model request is involved.
     """
 
-    def show(image: ImageUrl, inferred: ImageUrl, note: BinaryContent, upload: UploadedFile, label: str) -> str:
+    def show(
+        image: ImageUrl, inferred: ImageUrl, note: BinaryContent, upload: UploadedFile, label: str, **extra: ImageUrl
+    ) -> str:
         return 'ok'  # pragma: no cover
 
     toolset = FunctionToolset[None]([show])
@@ -1077,6 +1079,7 @@ async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_f
                 'identifier': 'upload-1',
             },
             'label': 'files',
+            'logo': {'url': 'https://example.com/logo', 'media_type': 'image/png'},
         }
     )
 
@@ -1113,6 +1116,13 @@ async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_f
                 'identifier': 'upload-1',
             },
             'label': 'files',
+            'logo': {
+                'url': 'https://example.com/logo',
+                'force_download': False,
+                'vendor_metadata': None,
+                'kind': 'image-url',
+                'media_type': 'image/png',
+            },
         }
     )
     assert TypeAdapter(ImageUrl).dump_python(validated['image'], mode='json', round_trip=True) == snapshot(
@@ -1258,6 +1268,56 @@ async def test_json_arguments_reach_a_third_party_transport_as_json_strings() ->
     assert result.output == 'success: 3'
     assert seen == [[1, 2]]
     assert _wires(durability) == [{'nums': '[1,2]'}]
+
+
+class Line(BaseModel):
+    image: ImageUrl
+    nums: Json[list[int]]
+
+
+async def test_json_arguments_in_a_list_keep_their_computed_fields_for_a_third_party_transport() -> None:
+    """Without `round_trip`, the computed fields of each item in a list with a `Json` value are added back.
+
+    So the `ImageUrl` media type the model set reaches the engine's transport and the tool, next to the JSON string.
+    """
+    durability = ThirdPartyJsonDurability()
+    agent = Agent(
+        _call_once(
+            'tally', {'lines': [{'image': {'url': 'https://example.com/a', 'media_type': 'image/png'}, 'nums': '[7]'}]}
+        ),
+        name='third-party-json-list',
+        capabilities=[durability],
+    )
+    seen: list[tuple[str, list[int]]] = []
+
+    @agent.tool_plain
+    def tally(lines: list[Line]) -> int:
+        seen.extend((line.image.media_type, line.nums) for line in lines)
+        return len(lines)
+
+    result = await agent.run('tally')
+
+    assert result.output == 'success: 1'
+    assert seen == [('image/png', [7])]
+    assert _wires(durability) == snapshot(
+        [
+            {
+                'lines': [
+                    {
+                        'image': {
+                            'url': 'https://example.com/a',
+                            'force_download': False,
+                            'vendor_metadata': None,
+                            'kind': 'image-url',
+                            'media_type': 'image/png',
+                            'identifier': 'c4ed1c',
+                        },
+                        'nums': '[7]',
+                    }
+                ]
+            }
+        ]
+    )
 
 
 @dataclass

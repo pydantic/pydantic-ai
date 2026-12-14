@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolKind,
     ToolReturnPart,
+    UploadedFile,
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -336,7 +337,7 @@ async def test_json_function_arguments_cross_the_json_boundary_as_json_strings()
 
     @agent.tool_plain
     async def tally(lines: list[Line], label: str) -> int:
-        seen['tally'] = [(line.image.media_type, line.nums) for line in lines], label
+        seen['tally'] = [(line.image.media_type, line.nums, line.count) for line in lines], label
         return len(lines)
 
     async def run_agent_impl(ctx: TaskContext) -> str:
@@ -352,7 +353,7 @@ async def test_json_function_arguments_cross_the_json_boundary_as_json_strings()
         'sum_nums': [1, 2],
         'sum_batch': [3, 4],
         'sum_named': {'a': [5], 'b': [6]},
-        'tally': ([('image/png', [7]), ('image/gif', None)], 'images'),
+        'tally': ([('image/png', [7], 1), ('image/gif', None, 0)], 'images'),
     }
 
 
@@ -380,6 +381,12 @@ def computed_argument_model(messages: list[ModelMessage], info: AgentInfo) -> Mo
                     'image': {'url': 'https://example.com/a', 'media_type': 'image/png'},
                     'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
                     'derived': {'data': 'aGk=', 'media_type': 'text/plain'},
+                    'upload': {
+                        'file_id': 'file-abc',
+                        'provider_name': 'openai',
+                        'media_type': 'image/png',
+                        'identifier': 'upload-1',
+                    },
                 },
                 tool_call_id='show',
             ),
@@ -391,8 +398,9 @@ async def test_computed_field_function_arguments_cross_the_json_boundary() -> No
     """Arguments with computed fields run in the chained task run with the values the agent validated.
 
     The computed field of a model with `extra='forbid'` is left out, which validation after the boundary would
-    reject with `extra_forbidden`. The `ImageUrl` media type and `BinaryContent` identifier the model set are kept,
-    so the URL with no extension has a media type and the identifier isn't derived from the data instead.
+    reject with `extra_forbidden`, and computed again there. The `ImageUrl` media type, `BinaryContent` identifier and
+    `UploadedFile` media type and identifier the model set are kept, so the URL with no extension has a media type and
+    the identifiers aren't derived from the data or file ID instead.
 
     Not a VCR test: the claim is about the arguments crossing into the chained task run, and no provider request
     is involved.
@@ -408,12 +416,12 @@ async def test_computed_field_function_arguments_cross_the_json_boundary() -> No
 
     @agent.tool_plain
     async def place(order: StrictOrder) -> str:
-        seen['place'] = order
+        seen['place'] = order, order.doubled
         return 'placed'
 
     @agent.tool_plain
-    async def show(image: ImageUrl, note: BinaryContent, derived: BinaryContent) -> str:
-        seen['show'] = (image.media_type, note.identifier, derived.identifier)
+    async def show(image: ImageUrl, note: BinaryContent, derived: BinaryContent, upload: UploadedFile) -> str:
+        seen['show'] = (image.media_type, note.identifier, derived.identifier, upload.media_type, upload.identifier)
         return 'shown'
 
     async def run_agent_impl(ctx: TaskContext) -> str:
@@ -425,7 +433,10 @@ async def test_computed_field_function_arguments_cross_the_json_boundary() -> No
     assert inspect.isawaitable(pending)
 
     assert await pending == 'done'
-    assert seen == {'place': StrictOrder(qty=2), 'show': ('image/png', 'note-1', 'c22b5f')}
+    assert seen == {
+        'place': (StrictOrder(qty=2), 4),
+        'show': ('image/png', 'note-1', 'c22b5f', 'image/png', 'upload-1'),
+    }
 
 
 class Creds(BaseModel):

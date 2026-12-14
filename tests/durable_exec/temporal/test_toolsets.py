@@ -45,6 +45,7 @@ from pydantic_ai import (
     ToolReturn,
     ToolReturnPart,
     ToolsetTool,
+    UploadedFile,
     UserPromptPart,
 )
 from pydantic_ai._run_context import get_current_run_context
@@ -1690,7 +1691,7 @@ def sum_batch(batch: Batch) -> int:
 
 def tally(lines: list[Line], label: str) -> int:
     """Tally lines."""
-    _received_json_args.append(('tally', ([(line.image.media_type, line.nums) for line in lines], label)))
+    _received_json_args.append(('tally', ([(line.image.media_type, line.nums, line.count) for line in lines], label)))
     return len(lines)
 
 
@@ -1764,7 +1765,7 @@ async def test_json_args_reach_the_activity(client: Client, path: str):
     assert sorted(_received_json_args, key=lambda call: call[0]) == [
         ('sum_batch', [3, 4]),
         ('sum_nums', [1, 2]),
-        ('tally', ([('image/png', [7]), ('image/gif', None)], 'images')),
+        ('tally', ([('image/png', [7], 1), ('image/gif', None, 0)], 'images')),
     ]
 
 
@@ -1785,13 +1786,15 @@ _received_computed_args: list[tuple[str, object]] = []
 
 def place_order(order: StrictOrder) -> str:
     """Place an order."""
-    _received_computed_args.append(('place_order', order))
+    _received_computed_args.append(('place_order', (order, order.doubled)))
     return 'Placed.'
 
 
-def show_file(image: ImageUrl, note: BinaryContent, derived: BinaryContent) -> str:
+def show_file(image: ImageUrl, note: BinaryContent, derived: BinaryContent, upload: UploadedFile) -> str:
     """Show a file."""
-    _received_computed_args.append(('show_file', (image.media_type, note.identifier, derived.identifier)))
+    _received_computed_args.append(
+        ('show_file', (image.media_type, note.identifier, derived.identifier, upload.media_type, upload.identifier))
+    )
     return 'Shown.'
 
 
@@ -1806,6 +1809,12 @@ def _computed_args_model(messages: list[ModelMessage], info: AgentInfo) -> Model
                         'image': {'url': 'https://example.com/a', 'media_type': 'image/png'},
                         'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
                         'derived': {'data': 'aGk=', 'media_type': 'text/plain'},
+                        'upload': {
+                            'file_id': 'file-abc',
+                            'provider_name': 'openai',
+                            'media_type': 'image/png',
+                            'identifier': 'upload-1',
+                        },
                     },
                     tool_call_id='c2',
                 ),
@@ -1840,8 +1849,9 @@ async def test_computed_field_args_reach_the_activity(client: Client, path: str)
     """Arguments with computed fields run in the activity with the values the workflow validated.
 
     The computed field of a model with `extra='forbid'` is left out, which the activity's validation would reject
-    with `extra_forbidden`. The `ImageUrl` media type and `BinaryContent` identifier the model set are kept, so the
-    URL with no extension has a media type and the identifier isn't derived from the data instead.
+    with `extra_forbidden`, and computed again there. The `ImageUrl` media type, `BinaryContent` identifier and
+    `UploadedFile` media type and identifier the model set are kept, so the URL with no extension has a media type
+    and the identifiers aren't derived from the data or file ID instead.
     """
     _received_computed_args.clear()
     async with Worker(
@@ -1859,8 +1869,8 @@ async def test_computed_field_args_reach_the_activity(client: Client, path: str)
 
     assert output == 'Done.'
     assert sorted(_received_computed_args, key=lambda call: call[0]) == [
-        ('place_order', StrictOrder(qty=2)),
-        ('show_file', ('image/png', 'note-1', 'c22b5f')),
+        ('place_order', (StrictOrder(qty=2), 4)),
+        ('show_file', ('image/png', 'note-1', 'c22b5f', 'image/png', 'upload-1')),
     ]
 
 
