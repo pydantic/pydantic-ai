@@ -111,7 +111,7 @@ def test_declared_env_vars_are_the_providers(provider: str):
 
     try:
         provider_class = infer_provider_class(provider)
-    except ImportError:  # pragma: no cover
+    except ImportError:  # pragma: lax no cover
         pytest.skip(f'the `{provider}` provider needs an optional dependency')
     assert provider_class.credential_env_vars == _DECLARED_ENV_VARS[provider]
 
@@ -215,7 +215,7 @@ async def test_real_providers_decide(monkeypatch: pytest.MonkeyPatch):
 
     try:
         infer_provider_class('anthropic')
-    except ImportError:  # pragma: no cover
+    except ImportError:  # pragma: lax no cover
         pytest.skip('the `anthropic` provider needs an optional dependency')
     monkeypatch.setattr('pydantic_ai.capabilities.model_from_credentials.infer_provider_class', infer_provider_class)
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret')
