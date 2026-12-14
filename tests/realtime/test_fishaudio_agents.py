@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
     BinaryAudio,
     CachePoint,
     FunctionToolResultEvent,
+    ModelRequest,
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -4186,18 +4187,63 @@ async def test_deeply_nested_tool_params_emit_recoverable_error() -> None:
     assert not any(isinstance(ev, rt_fish.ToolCall) for ev in flat)
 
 
-async def test_oversized_tool_result_sends_error_frame() -> None:
-    """Tool results exceeding Fish Audio's 60 KB data-channel cap send a concise `isError: true` frame."""
+async def test_oversized_tool_result_raises_and_keeps_history_in_sync() -> None:
+    """Oversized tool results raise `UserError` so session history matches the failed wire result."""
     t_big = FakeLiveKitTransport()
     conn_big = FishAudioAgentsRealtimeConnection(t_big, session_id='sess_big')
-    await conn_big.send(ToolResult(tool_call_id='c_big', output='x' * (65 * 1024)))
-    assert len(t_big.published_data) == 1
-    topic, sent_payload = t_big.published_data[0]
-    assert topic == 'client-event'
-    assert sent_payload['type'] == 'client_tool.result'
-    assert sent_payload['callId'] == 'c_big'
-    assert sent_payload['isError'] is True
-    assert 'size limit' in sent_payload['result']
+    with pytest.raises(UserError, match='data-channel size limit'):
+        await conn_big.send(ToolResult(tool_call_id='c_big', output='x' * (65 * 1024)))
+    assert t_big.published_data == []
+
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain
+    def big_tool() -> str:
+        """Return a payload above the 60 KB cap."""
+        return 'x' * (65 * 1024)
+
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+    async with agent.realtime(model).session() as session:
+        transport.push_agent_event(
+            {
+                'type': 'client_tool.call',
+                'callId': 'c_sess_big',
+                'toolName': 'big_tool',
+                'params': {},
+                'expectsResponse': True,
+            }
+        )
+        with pytest.raises(UserError, match='data-channel size limit'):
+            async for _ in session:
+                pass
+
+    tool_frames = [
+        payload
+        for topic, payload in transport.published_data
+        if topic == 'client-event' and payload.get('type') == 'client_tool.result'
+    ]
+    assert tool_frames == [
+        {
+            'type': 'client_tool.result',
+            'callId': 'c_sess_big',
+            'result': {'error': 'The tool raised an unhandled error.'},
+            'isError': True,
+        }
+    ]
+    messages = session.all_messages()
+    assert len(messages) == 2
+    assert isinstance(messages[0], ModelResponse)
+    assert [part.tool_call_id for part in messages[0].parts if isinstance(part, ToolCallPart)] == ['c_sess_big']
+    assert isinstance(messages[1], ModelRequest)
+    assert len(messages[1].parts) == 1
+    returned = messages[1].parts[0]
+    assert isinstance(returned, ToolReturnPart)
+    assert returned.tool_name == 'big_tool'
+    assert returned.tool_call_id == 'c_sess_big'
+    assert returned.outcome == 'failed'
+    assert returned.content == 'The tool raised an unhandled error.'
 
 
 def test_mapping_proxy_overrides_scrub_llm_fallback() -> None:

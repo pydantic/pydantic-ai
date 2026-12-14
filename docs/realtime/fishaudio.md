@@ -293,6 +293,10 @@ Look up the session's transcript, duration, and tool-call record afterwards via
   sends fail explicitly rather than silently disappearing, and a transport-level reconnect emits
   [`RealtimeSessionReconnectEvent(state_restored=False)`][pydantic_ai.realtime.RealtimeSessionReconnectEvent]
   because Fish Audio does not replay missed `agent-event` or `client-event` frames.
+- **Tool result size limit**: Fish Audio's LiveKit data channel caps outbound `client_tool.result` frames
+  at ~60 KB. Returning a larger tool result raises [`UserError`][pydantic_ai.exceptions.UserError], delivers
+  the standard failed tool return to the model so it is not left waiting for a result, and records that
+  same failed [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] in `session.all_messages()`.
 - **Synthesized turn boundaries**: Fish Audio has no explicit end-of-response frame; Pydantic AI
   synthesizes turn completion from `lk.agent.state` transitions (`speaking` → `listening`/`idle`/
   `thinking`) coordinated with closing `lk.transcription` streams (`synthesizes_turn_boundary=True`).

@@ -1914,18 +1914,12 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             payload['isError'] = True
         encoded = to_json(payload)
         if len(encoded) > _MAX_TOOL_RESULT_PAYLOAD_BYTES:
-            # Fish Audio's LiveKit data channel rejects packets over ~60 KB; report a short
-            # `isError: true` message instead so the agent does not wait out its tool timeout.
-            encoded = to_json(
-                {
-                    'type': 'client_tool.result',
-                    'callId': content.tool_call_id,
-                    'result': (
-                        f'Tool result exceeded {_PROVIDER_LABEL} data-channel size limit '
-                        f'({len(encoded)} bytes > {_MAX_TOOL_RESULT_PAYLOAD_BYTES} bytes).'
-                    ),
-                    'isError': True,
-                }
+            # Fish Audio's LiveKit data channel rejects packets over ~60 KB. Raising `UserError` lets
+            # `RealtimeSession` send the fixed generic error result and record that same failure in
+            # history, matching the media-rejection precedent in `_render_tool_output`.
+            raise UserError(
+                f'Tool result exceeded {_PROVIDER_LABEL} data-channel size limit '
+                f'({len(encoded)} bytes > {_MAX_TOOL_RESULT_PAYLOAD_BYTES} bytes).'
             )
         await self._transport.publish_data(encoded, topic=_CLIENT_EVENT_TOPIC)
         return True
