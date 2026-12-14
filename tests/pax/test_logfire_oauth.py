@@ -529,7 +529,8 @@ class TestDeviceAuth:
 
         async def refresh_once_both_ask(request: httpx.Request) -> httpx.Response:
             if b'grant_type=refresh_token' in request.content:
-                if refreshing.is_set():  # pragma: no cover - a second refresh, the race this test catches
+                # A second refresh: the race this test catches.
+                if refreshing.is_set():  # pragma: no cover
                     both_locking.set()
                 refreshing.set()
                 assert await to_thread.run_sync(both_locking.wait, READINESS_WAIT_TIMEOUT)
