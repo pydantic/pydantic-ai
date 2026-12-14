@@ -240,20 +240,27 @@ async def test_a_killed_full_screen_program_does_not_leave_the_terminal_on_its_s
     assert screen.partition(b'FULL')[2] == (MODES_OFF + LEAVE).encode()
 
 
-async def test_a_screen_switch_split_across_reads_is_seen(user: int) -> None:
+async def test_a_screen_switch_split_across_reads_is_seen(terminal: tuple[int, int]) -> None:
     """A program that left the alternate screen in two writes gets no reset of its own."""
-    await run_shell_command(
-        "printf '\\033[?1049h\\033[?10'; sleep 0.1; printf '49lDONE'; kill -9 $$",
-        console=Console(file=io.StringIO()),
-        interrupts=Interrupts(),
-        cwd=Path.cwd(),
-    )
+    user, clai = terminal
+    run = PtyRun(terminal=Terminal(input=clai, output=clai), capture=lambda _: None, interrupt=lambda: None)
+    command = os.open(os.ttyname(run.follower), os.O_RDWR | os.O_NOCTTY)
+    run.start()
     screen = bytearray()
-    await _screen_shows(user, b'DONE', screen)
-    with suppress(BlockingIOError):
-        while data := os.read(user, 65536):
-            screen.extend(data)  # pragma: lax no cover
-    assert screen.endswith(b'\x1b[?1049lDONE')
+    try:
+        # Each write is relayed before the next, so each arrives as a read of its own.
+        written = b''
+        for write in (b'\x1b[?1049h', b'\x1b[?10', b'49lDONE'):
+            os.write(command, write)
+            written += write
+            await _screen_shows(user, written, screen)
+        run.close()
+    finally:
+        os.close(command)
+    # Whatever `close` wrote reaches the screen before this.
+    os.write(clai, b'END')
+    await _screen_shows(user, b'END', screen)
+    assert screen.endswith(b'\x1b[?1049lDONEEND')
 
 
 async def test_resizing_reaches_the_command(user: int, tmp_path: Path) -> None:
@@ -352,6 +359,8 @@ def test_terminal_text_holds_a_string_split_inside_its_terminator() -> None:
     assert text.feed(b'a\x1b]0;my title\x1b') == b'a'
     assert text.feed(b'\\b\x1bPdata\x1b') == b'b'
     assert text.feed(b'\\c') == b'c'
+    # Only a string's introducer holds back what follows it.
+    assert TerminalText().feed(b'a\x1b[3\x1b') == b'a[3'
 
 
 @pytest.mark.parametrize(

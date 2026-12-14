@@ -232,10 +232,18 @@ async def test_a_nested_run_leaves_the_outer_one_cancellable() -> None:
 
 async def test_a_wakeup_reader_that_cannot_be_added_restores_the_wakeup_fd(monkeypatch: pytest.MonkeyPatch) -> None:
     original = wakeup_fd()
+    made: list[socket.socket] = []
+    pair = socket.socketpair
+
+    def recording() -> tuple[socket.socket, socket.socket]:
+        sockets = pair()
+        made.extend(sockets)
+        return sockets
 
     def refuse(*args: object) -> None:
         raise RuntimeError('no reader')
 
+    monkeypatch.setattr(socket, 'socketpair', recording)
     monkeypatch.setattr(asyncio.get_running_loop(), 'add_reader', refuse)
 
     async def operation() -> None:
@@ -244,6 +252,7 @@ async def test_a_wakeup_reader_that_cannot_be_added_restores_the_wakeup_fd(monke
     with pytest.raises(RuntimeError, match='no reader'):
         await Interrupts().run(operation())
     assert wakeup_fd() == original
+    assert [sock.fileno() for sock in made] == [-1, -1]
 
 
 def test_a_spurious_wakeup_finds_the_wakeup_socket_empty() -> None:
