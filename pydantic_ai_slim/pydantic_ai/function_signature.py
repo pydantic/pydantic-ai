@@ -427,25 +427,21 @@ class FunctionSignature:
         types (e.g. both define a `User` `$def` with different structures) are handled
         by `get_conflicting_type_names` at a later stage.
         """
-        token = _inline_sizes.set({})
-        try:
-            # Process parameter schema with its own $defs
-            param_defs = parameters_schema.get('$defs', {})
-            param_referenced: dict[str, TypeSignature] = {}
-            _process_schema_defs(param_defs, param_referenced, name)
-            params = _build_params_from_schema(parameters_schema, param_defs, param_referenced, name)
+        # Process parameter schema with its own $defs
+        param_defs = parameters_schema.get('$defs', {})
+        param_referenced: dict[str, TypeSignature] = {}
+        _process_schema_defs(param_defs, param_referenced, name)
+        params = _build_params_from_schema(parameters_schema, param_defs, param_referenced, name)
 
-            # Process return schema independently (its own $defs)
-            resolved_return_type: TypeExpr = _ANY
-            return_referenced: dict[str, TypeSignature] = {}
-            if return_schema is not None:
-                return_defs = return_schema.get('$defs', {})
-                _process_schema_defs(return_defs, return_referenced, name)
-                resolved_return_type = _schema_to_type_expr(
-                    return_schema, return_defs, return_referenced, name, path='Return'
-                )
-        finally:
-            _inline_sizes.reset(token)
+        # Process return schema independently (its own $defs)
+        resolved_return_type: TypeExpr = _ANY
+        return_referenced: dict[str, TypeSignature] = {}
+        if return_schema is not None:
+            return_defs = return_schema.get('$defs', {})
+            _process_schema_defs(return_defs, return_referenced, name)
+            resolved_return_type = _schema_to_type_expr(
+                return_schema, return_defs, return_referenced, name, path='Return'
+            )
 
         # Merge referenced types, deduplicating structurally identical types within this signature.
         # Cross-signature collisions are handled later by get_conflicting_type_names.
@@ -621,109 +617,11 @@ _JSON_TYPE_TO_PYTHON: dict[str, str] = {
 # registering a placeholder before it walks the fields.
 _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', default=frozenset())
 
-# The size of each non-object def that inlining expands, by the schema document's `$defs` and the def's name: the
-# JSON values it expands to, or `None` past `MAX_INLINED_SCHEMA_VALUES`. Set per `from_schema` call.
-_inline_sizes: ContextVar[dict[tuple[int, str], int | None]] = ContextVar('_inline_sizes')
-
-# Keywords whose values are data, not schemas, so a `$ref` inside them is not a reference.
-_DATA_KEYWORDS = frozenset({'enum', 'const', 'default', 'examples'})
-
-
-@dataclass
-class _SizeFrame:
-    """A non-object def whose expansion `_inline_size` is adding up."""
-
-    name: str
-    values: InlinedValues
-    refs: Iterator[str]
-    """The `$ref`s in the def that are still to add."""
-    cuts: set[str] = field(default_factory=set[str])
-    """The defs on the path that a `$ref` in the def points back at."""
-
-
-def _is_inline_def(name: str, defs: dict[str, dict[str, Any]]) -> bool:
-    """Whether a `$ref` to the def resolves to its expansion, as `_ref_to_expr` does, and not to a named type."""
-    if name not in defs:
-        return False
-    schema = _normalize_schema_node(defs[name])
-    return '$ref' not in schema and not (schema.get('type') == 'object' and 'properties' in schema)
-
-
-def _inline_refs(name: str, defs: dict[str, dict[str, Any]]) -> Iterator[str]:
-    """The non-object defs that the def `name` refers to, once per `$ref`."""
-    stack: list[Any] = [defs[name]]
-    while stack:
-        value = stack.pop()
-        if isinstance(value, dict):
-            node = cast(dict[str, Any], value)
-            ref = node.get('$ref')
-            if isinstance(ref, str) and _is_inline_def(ref.split('/')[-1], defs):
-                yield ref.split('/')[-1]
-            stack.extend(v for k, v in node.items() if k not in _DATA_KEYWORDS)
-        elif isinstance(value, list):
-            stack.extend(cast(list[Any], value))
-
-
-def _open_size_frame(
-    name: str, defs: dict[str, dict[str, Any]], tool_name: str, stack: list[_SizeFrame], path: set[str]
-) -> None:
-    """Start adding up the def `name`, counting the JSON values in it."""
-    frame = _SizeFrame(name, InlinedValues(subject=tool_name), _inline_refs(name, defs))
-    stack.append(frame)
-    path.add(name)
-    frame.values.add_copy(defs[name])
-
-
-def _next_unsized_ref(
-    frame: _SizeFrame, path: set[str], sizes: dict[tuple[int, str], int | None], document: int, tool_name: str
-) -> str | None:
-    """Add the known sizes of the `$ref`s in the def of `frame`, and return the first `$ref` that has none yet."""
-    for ref in frame.refs:
-        if ref in path:
-            frame.cuts.add(ref)
-        elif (document, ref) not in sizes:
-            return ref
-        elif (size := sizes[document, ref]) is None:
-            raise InlinedSchemaTooLargeError(tool_name)
-        else:
-            frame.values.add(size)
-    return None
-
-
-def _inline_size(root: str, defs: dict[str, dict[str, Any]], tool_name: str) -> int | None:
-    """The JSON values that a `$ref` to the non-object def `root` expands to, or `None` past the limit.
-
-    Each def is added up once per `from_schema` call, so defs that each refer to the next one twice cost one pass each,
-    and a def is not resolved before its size is known. A `$ref` back to a def still being added up counts nothing, as
-    `_ref_to_expr` resolves it to `Any`. This is a loop, not a recursion, so it nests no deeper than `_ref_to_expr`.
-    """
-    sizes = _inline_sizes.get()
-    document = id(defs)
-    if (document, root) in sizes:
-        return sizes[document, root]
-    stack: list[_SizeFrame] = []
-    path: set[str] = set()
-    try:
-        _open_size_frame(root, defs, tool_name, stack, path)
-        while stack:
-            frame = stack[-1]
-            child = _next_unsized_ref(frame, path, sizes, document, tool_name)
-            if child is not None:
-                _open_size_frame(child, defs, tool_name, stack, path)
-                continue
-            stack.pop()
-            path.discard(frame.name)
-            size = frame.values.count
-            if not stack or frame.cuts <= {frame.name}:
-                sizes[document, frame.name] = size
-            if stack:
-                stack[-1].values.add(size)
-                stack[-1].cuts |= frame.cuts - {frame.name}
-        return sizes[document, root]
-    except InlinedSchemaTooLargeError:
-        # Each def still being added up contains the one that went over.
-        sizes.update({(document, frame.name): None for frame in stack})
-        return None
+# The JSON values that resolving one `$ref` to a non-object def has copied so far, counting the defs that def refers
+# to. `None` outside such a resolution. `_ref_to_expr` sets it for the outermost `$ref`, and resolves that one to
+# `Any` once the count passes `MAX_INLINED_SCHEMA_VALUES`: the count follows the resolution itself, so a `$ref` the
+# resolution skips or cuts short counts nothing.
+_inlined_values: ContextVar[InlinedValues | None] = ContextVar('_inlined_values', default=None)
 
 
 def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
@@ -904,6 +802,21 @@ def _schema_to_type_expr(
     return _type_to_expr(schema_type, schema, defs, referenced_types, tool_name, path)
 
 
+def _over_budget_ref_to_expr(
+    outer: InlinedValues | None, referenced_types: dict[str, TypeSignature], registered: int
+) -> TypeExpr:
+    """Resolve a `$ref` whose resolution passed `MAX_INLINED_SCHEMA_VALUES`, while handling that error.
+
+    A `$ref` inside another one's resolution re-raises, so the outermost one resolves to `Any`: that keeps one
+    oversized tool from failing the listing of every tool. The types the abandoned resolution registered go with it.
+    """
+    if outer is not None:
+        raise
+    for name in list(referenced_types)[registered:]:
+        del referenced_types[name]
+    return _ANY
+
+
 def _ref_to_expr(
     ref: str,
     defs: dict[str, dict[str, Any]],
@@ -928,14 +841,18 @@ def _ref_to_expr(
                 # A self-referential non-object def has no finite inline expression and no
                 # TypedDict to name, so `Any` keeps the rendered signature self-contained.
                 return _ANY
-            if _inline_size(ref_name, defs, tool_name) is None:
-                # A def that expands past the limit has no expression worth the work of building it, so `Any`
-                # keeps one oversized tool from failing the listing of every tool.
-                return _ANY
+            outer = _inlined_values.get()
+            registered = len(referenced_types)
             token = _resolving_refs.set(resolving | {ref_name})
+            values = outer or InlinedValues(subject=tool_name)
+            values_token = _inlined_values.set(values)
             try:
+                values.add_copy(ref_schema)
                 return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
+            except InlinedSchemaTooLargeError:
+                return _over_budget_ref_to_expr(outer, referenced_types, registered)
             finally:
+                _inlined_values.reset(values_token)
                 _resolving_refs.reset(token)
     # Return the TypeSignature object if available, otherwise the name
     if ref_name in referenced_types:
@@ -1008,7 +925,9 @@ def _object_to_expr(
         title = schema.get('title')
         td_name = title if title and title.isidentifier() else _path_to_typename(tool_name, path)
         if td_name not in referenced_types:
-            _build_and_register_type(td_name, schema, defs, referenced_types, tool_name, path)
+            # An object named after its path is another type at each path, so it counts toward the `$ref` it is in.
+            counted = td_name != title
+            _build_and_register_type(td_name, schema, defs, referenced_types, tool_name, path, counted=counted)
         return referenced_types[td_name]
     if 'additionalProperties' in schema:
         additional = schema['additionalProperties']
@@ -1089,6 +1008,7 @@ def _build_and_register_type(
     referenced_types: dict[str, TypeSignature],
     tool_name: str,
     path: str,
+    counted: bool = False,
 ) -> TypeSignature:
     """Build a TypeSignature, registering a placeholder first to prevent infinite recursion.
 
@@ -1099,7 +1019,12 @@ def _build_and_register_type(
     """
     placeholder = TypeSignature(name=name)
     referenced_types[name] = placeholder
-    built = _build_type_signature(name, schema, defs, referenced_types, tool_name, path)
+    # A type built once under its own name adds nothing to the `$ref` it is first reached from, unless `counted`.
+    token = _inlined_values.set(_inlined_values.get() if counted else None)
+    try:
+        built = _build_type_signature(name, schema, defs, referenced_types, tool_name, path)
+    finally:
+        _inlined_values.reset(token)
     placeholder.fields = built.fields
     placeholder.description = built.description
     return placeholder

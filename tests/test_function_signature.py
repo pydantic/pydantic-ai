@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import typing
+from collections.abc import Callable
 from copy import deepcopy
 from enum import Enum
 from typing import Any, Optional, Union
@@ -1151,6 +1152,90 @@ class Obj(TypedDict):
             ],
         )
     )
+
+
+def _doubling_defs(prefix: str, depth: int, wrap: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+    """Defs that each refer to the next twice, once through `wrap`, ending in a string."""
+    defs: dict[str, Any] = {
+        f'{prefix}{i}': {
+            'anyOf': [
+                wrap({'$ref': f'#/$defs/{prefix}{i + 1}'}),
+                {'type': 'array', 'items': {'$ref': f'#/$defs/{prefix}{i + 1}'}},
+            ]
+        }
+        for i in range(depth)
+    }
+    defs[f'{prefix}{depth}'] = {'type': 'string'}
+    return defs
+
+
+@pytest.mark.parametrize(
+    ('keyword_schema', 'expected'),
+    [
+        ({'type': 'string', 'not': {'$ref': '#/$defs/B0'}}, 'str'),
+        ({'type': 'integer', 'if': {'$ref': '#/$defs/B0'}}, 'int'),
+        ({'type': 'string', 'properties': {'a': {'$ref': '#/$defs/B0'}}}, 'str'),
+        ({'anyOf': [{'type': 'string'}, {'allOf': [{'$ref': '#/$defs/B0'}, {'type': 'string'}]}]}, 'str | Any'),
+    ],
+)
+def test_refs_the_resolver_does_not_enter_add_nothing_to_a_def(
+    monkeypatch: pytest.MonkeyPatch, keyword_schema: dict[str, Any], expected: str
+):
+    """A `$ref` under a keyword that is not resolved is not expanded, so it does not count toward the limit."""
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 1_000)
+    sig = FunctionSignature.from_schema(
+        name='keyword',
+        parameters_schema={
+            'type': 'object',
+            'properties': {'x': {'$ref': '#/$defs/D'}},
+            'required': ['x'],
+            '$defs': {'D': keyword_schema, **_doubling_defs('B', 10, lambda ref: ref)},
+        },
+    )
+    assert str(sig.params['x'].type) == expected
+
+
+@pytest.mark.parametrize('field', ['default', 'enum', 'const', 'examples', 'x'])
+def test_doubling_chain_through_object_fields_stops_at_the_limit(monkeypatch: pytest.MonkeyPatch, field: str):
+    """A field named like a keyword is still a field, so the objects it sits in count toward the limit."""
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 1_000)
+    sig = FunctionSignature.from_schema(
+        name='fields',
+        parameters_schema={
+            'type': 'object',
+            'properties': {'x': {'$ref': '#/$defs/B0'}},
+            '$defs': _doubling_defs('B', 10, lambda ref: {'type': 'object', 'properties': {field: ref}}),
+        },
+    )
+    assert str(sig.params['x'].type) == 'Any | None'
+
+
+@pytest.mark.parametrize('order', [['x', 'y'], ['y', 'x'], ['x'], ['y']])
+def test_mutually_recursive_defs_near_the_limit_render_as_without_one(
+    monkeypatch: pytest.MonkeyPatch, order: list[str]
+):
+    """A def is resolved where it is referred to, with the defs being resolved cut, so no property order changes it."""
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 120)
+    literal = ', '.join(repr(f'v{i}') for i in range(40))
+    defs = {
+        'C': {'anyOf': [{'$ref': '#/$defs/D'}, {'type': 'array', 'items': {'$ref': '#/$defs/D'}}]},
+        'D': {'anyOf': [{'$ref': '#/$defs/C'}, {'$ref': '#/$defs/B'}]},
+        'B': {'enum': [f'v{i}' for i in range(40)]},
+    }
+    sig = FunctionSignature.from_schema(
+        name='cut',
+        parameters_schema={
+            'type': 'object',
+            'properties': {name: {'$ref': f'#/$defs/{"C" if name == "x" else "D"}'} for name in order},
+            'required': order,
+            '$defs': defs,
+        },
+    )
+    types = {name: str(param.type).replace(literal, '<40>') for name, param in sig.params.items()}
+    assert types == {
+        name: {'x': 'Any | Literal[<40>] | list[Any | Literal[<40>]]', 'y': 'Any | list[Any] | Literal[<40>]'}[name]
+        for name in order
+    }
 
 
 def test_recursive_non_object_type_ref_renders_any():
