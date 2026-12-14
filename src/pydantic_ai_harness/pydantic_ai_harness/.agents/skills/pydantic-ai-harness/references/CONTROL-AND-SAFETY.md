@@ -289,7 +289,10 @@ extra; catches text under unrecognised fields), `tools='all'` (names, `'all'`, o
 `ToolSelector`), `on_detection` (sync/async; raising fails the run), `blocked_message` (supports
 `{tool_name}` and `{risk_level}` only), `id` (none by default; required on durable agents).
 
-Gotchas: `defense` plus `block_high_risk` or `semantic_detection` raises `UserError`; so does
+Gotchas: `tools=[...]` names must match the names the agent exposes, including any toolset or MCP
+prefix; a run that never had a listed name ends with a `UserWarning` naming it, and every run with a
+`prompt_injection coverage` span carrying `pydantic_ai.prompt_injection.matched_calls`.
+`defense` plus `block_high_risk` or `semantic_detection` raises `UserError`; so does
 `semantic_detection=True` without ONNX Runtime. Importing the module without the extra raises
 `ImportError`. Not scanned: provider-native tools, externally supplied deferred results,
 `ModelRetry` messages, `ToolReturn.metadata`, mapping keys, media. A withheld result carries
@@ -371,6 +374,11 @@ timeout bounds each request instead); `on_verdict` receives a `ToolCallVerdict`.
 
 Gotchas:
 
+- `tools=[...]` names must match the names the agent exposes, including any toolset or MCP prefix
+  (`Shell`'s are `run_command`, `start_command` and the rest of `SHELL_TOOL_NAMES`, not `run_shell`).
+  A run that never had a listed name ends with a
+  `UserWarning` naming it, and every run with a `tool_call_judge coverage` span carrying
+  `pydantic_ai.tool_call_judge.matched_calls`.
 - The default sends only the tool name and validated arguments. `include_conversation=True` adds a
   recent transcript but widens the judge's prompt-injection surface.
 - Selected calls and their arguments leave the process for the judge provider, including calls the
