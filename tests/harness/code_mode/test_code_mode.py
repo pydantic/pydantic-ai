@@ -1158,6 +1158,7 @@ class TestCodeMode:
             ),
             'max_memory': ({'max_memory': 8 * 1024 * 1024}, 'x = [0] * 50_000_000\nlen(x)'),
             'max_suspensions': ({'max_suspensions': 2}, 'await add(a=3, b=4)'),
+            'max_recursion_depth': ({'max_recursion_depth': 10}, 'def f(n):\n    return f(n + 1)\nf(0)'),
         }
         assert set(exhaust_by_limit) == set(CodeModeResourceLimits.__annotations__) - {'max_duration_secs'}, (
             'a new resource limit needs a case here, so that exhausting it is shown to still '
@@ -1566,6 +1567,35 @@ class TestCodeMode:
             result = await wrapper.call_tool('run_code', {'code': 'await add(a=2, b=3)'}, ctx, tools['run_code'])
             assert result.return_value == 5
 
+    async def test_max_recursion_depth_caps_sandbox_call_depth(self) -> None:
+        wrapper = CodeMode[object](resource_limits={'max_recursion_depth': 10}).get_wrapper_toolset(
+            _build_function_toolset(add)
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+        recurse = 'def depth(n):\n    return 0 if n == 0 else 1 + depth(n - 1)\n'
+        result = await wrapper.call_tool('run_code', {'code': f'{recurse}depth(5)'}, ctx, tools['run_code'])
+        assert result.return_value == 5
+        with pytest.raises(ModelRetry, match='maximum recursion depth exceeded'):
+            await wrapper.call_tool('run_code', {'code': 'depth(20)'}, ctx, tools['run_code'])
+
+    async def test_max_recursion_depth_truncates_deeply_nested_tool_arguments(self) -> None:
+        received: list[object] = []
+
+        def save(items: list[object]) -> None:
+            """Record `items`."""
+            received.append(items)
+
+        wrapper = CodeMode[object](resource_limits={'max_recursion_depth': 3}).get_wrapper_toolset(
+            _build_function_toolset(save)
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+        await wrapper.call_tool('run_code', {'code': 'await save(items=[[[[1]]]])'}, ctx, tools['run_code'])
+        assert received == [[[['<deeply nested>']]]]
+
     def test_max_duration_secs_is_a_deprecated_alias(self) -> None:
         renamed = r"resource_limits=\{'max_duration_secs': \.\.\.\}\)` has been renamed"
         with pytest.warns(HarnessDeprecationWarning, match=rf'`CodeMode\({renamed}'):
@@ -1591,7 +1621,7 @@ class TestCodeMode:
         stale.resource_limits = {'max_duration_secs': 5}
         with pytest.raises(
             UserError,
-            match=r"key\(s\): \['max_duration_secs'\]\. Valid keys are \['max_duration_seconds', 'max_memory', 'max_suspensions'\]",
+            match=r"key\(s\): \['max_duration_secs'\]\. Valid keys are \['max_duration_seconds', 'max_memory', 'max_recursion_depth', 'max_suspensions'\]",
         ):
             await stale.__aenter__()
 
@@ -1618,6 +1648,9 @@ class TestCodeMode:
             ({'max_suspensions': 10.0}, '`max_suspensions` must be an integer of at least 1 and below'),
             ({'max_suspensions': True}, '`max_suspensions` must be an integer of at least 1 and below'),
             ({'max_suspensions': None}, '`max_suspensions` must be an integer of at least 1 and below'),
+            ({'max_recursion_depth': 0}, '`max_recursion_depth` must be an integer of at least 1 and below'),
+            ({'max_recursion_depth': None}, '`max_recursion_depth` must be an integer of at least 1 and below'),
+            ({'max_recursion_depth': True}, '`max_recursion_depth` must be an integer of at least 1 and below'),
             ({'max_memory': 256.0}, '`max_memory` must be a positive integer number of bytes below'),
             ({'max_memory': True}, '`max_memory` must be a positive integer number of bytes below'),
             ({'max_duration_seconds': True}, '`max_duration_seconds` must be a positive number of seconds below'),

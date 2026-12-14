@@ -169,7 +169,8 @@ def test_login_choices_group_and_describe_providers(monkeypatch: pytest.MonkeyPa
         ('plugin', 'claude', 'claude-code'),
         ('plugin', 'solo', 'solo'),
         ('connection', 'openrouter', 'openrouter'),
-        ('connection', 'vllm', 'vllm'),
+        ('connection', 'openai-compatible', 'openai-compatible'),
+        ('connection', 'anthropic-compatible', 'anthropic-compatible'),
         ('api key', 'anthropic', 'anthropic'),
         ('api key', 'openai', 'openai'),
     ]

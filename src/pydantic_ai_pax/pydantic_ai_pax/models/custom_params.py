@@ -46,7 +46,7 @@ BODY_PATHS: dict[str, tuple[str, ...]] = {
 Every unified setting sent in the body, and the provider-specific ones Pax users save or set most.
 """
 
-_CHAT_EFFORT_PROVIDERS = ('openai-chat', 'openrouter', 'vllm', 'azure')
+_CHAT_EFFORT_PROVIDERS = ('openai-chat', 'openrouter', 'openai-compatible', 'vllm', 'azure')
 """Providers whose GPT routes take Chat Completions' flat `reasoning_effort`, not Responses' `reasoning.effort`."""
 
 

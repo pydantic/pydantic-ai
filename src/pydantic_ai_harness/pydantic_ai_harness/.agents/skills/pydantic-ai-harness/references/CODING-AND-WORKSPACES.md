@@ -333,7 +333,7 @@ Shell(
 Shell(tools=['shell'], default_timeout=270)  # persistent commands
 ```
 
-Tool arguments: `run_command(command, timeout_seconds=None)`, `start_command(command)`,
+Tool arguments: `run_command(command, timeout=None)`, `start_command(command)`,
 `check_command(command_id)`, `stop_command(command_id)`; `shell(command, mode='foreground', timeout=None)`.
 
 Parameters: `denied_commands` (default `rm`, `rmdir`, `mkfs`, `dd`, `format`, `shutdown`, `reboot`,
