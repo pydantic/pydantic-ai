@@ -1283,7 +1283,7 @@ async def _mark_compacted_size(
     from .durable_exec._base import COMPACTED_SIZE_PATCH
 
     if not await replay_patched(run_context, COMPACTED_SIZE_PATCH):
-        return  # pragma: no cover
+        return
     kept = {id(message) for message in committed}
     prefix = next((i for i, message in enumerate(history) if id(message) not in kept), len(history))
     mark_compacted_size(last, prefix, sum(isinstance(message, _messages.ModelResponse) for message in committed))

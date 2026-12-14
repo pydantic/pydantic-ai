@@ -7407,5 +7407,6 @@ async def test_a_reloaded_history_is_estimated_as_what_it_sends(tool_call: bool,
         result = await agent.run(prompt, conversation=conversation)
         await store.save(result)
         conversation = await store.load(result.conversation_id)
+        assert conversation is not None
         estimate = estimate_context_tokens(conversation.messages)
         assert abs(estimate - estimate_token_count(conversation.messages)) <= 3, (estimate, request_sizes)
