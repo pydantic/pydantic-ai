@@ -1426,6 +1426,19 @@ class TestStepPersistenceCapability:
 
         assert Own.from_spec().agent_name == 'own'
 
+    def test_a_subclass_from_spec_passes_its_own_fields_to_super(self) -> None:
+        @dataclass
+        class Mine(StepPersistence[None]):
+            extra: int = 0
+
+            @classmethod
+            def from_spec(cls, *args: object, **kwargs: object) -> StepPersistence[None]:
+                kwargs.setdefault('backend', 'memory')
+                return super().from_spec(**kwargs)  # pyright: ignore[reportArgumentType]
+
+        loaded = Mine.from_spec(extra=3)
+        assert isinstance(loaded, Mine) and loaded.extra == 3
+
     async def test_from_spec_file_backend_default_directory(self) -> None:
         cap = StepPersistence.from_spec(backend='file')
         assert isinstance(cap.store, FileStepStore)

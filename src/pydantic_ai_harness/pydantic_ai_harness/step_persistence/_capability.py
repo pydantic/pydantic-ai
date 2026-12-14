@@ -233,6 +233,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         id: str | None = 'step_persistence',
         description: str | None = None,
         defer_loading: bool = False,
+        **kwargs: Any,
     ) -> StepPersistence[Any]:
         """Construct from a serialised spec.
 
@@ -259,6 +260,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             id=id,
             description=description,
             defer_loading=defer_loading,
+            **kwargs,
         )
 
     @classmethod
