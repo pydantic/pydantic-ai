@@ -3130,7 +3130,7 @@ Each conversation has its own log, a file in `work-logs/` beside `sessions.db` n
 conversation's ID, so `/resume` finds it again. A fork's log starts with what the conversation it was forked from
 logged up to the fork. A delegated task's log is a file in a folder beside the log of the conversation that started
 it, so a task resumed after Pax restarts finds it too. Deleting a conversation deletes its log and its tasks' logs
-while `compaction` is on, whatever its strategy; a task this session is still running logs in memory from then on.
+whether or not `compaction` is on; a task this session is still running logs in memory from then on.
 Logs hold full tool results, so the folder is owner-only. `pax acp` saves no conversations, so it keeps their logs
 in memory.
 `/compact` resets too, whatever the threshold; words after it are ignored, since there is no summary to focus.

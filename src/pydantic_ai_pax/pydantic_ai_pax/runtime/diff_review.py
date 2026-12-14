@@ -948,16 +948,22 @@ def _may_have_checkpoint_ref(workspace: Path, ref_name: str) -> bool:
     """Fast filesystem pre-check so deleting conversations without `/diffs` checkpoints spawns no Git process."""
     if not workspace.is_dir():
         return False
+    if (workspace / 'HEAD').is_file() and (workspace / 'refs').is_dir():
+        return _has_ref(workspace, ref_name)
     for folder in (workspace, *workspace.parents):
         dot_git = folder / '.git'
         if dot_git.is_dir():
-            if (dot_git / ref_name).exists() or (dot_git / 'reftable').is_dir():
-                return True
-            packed = dot_git / 'packed-refs'
-            return packed.is_file() and ref_name.encode('utf-8') in packed.read_bytes()
+            return _has_ref(dot_git, ref_name)
         if dot_git.is_file():
             return True
     return False
+
+
+def _has_ref(git_dir: Path, ref_name: str) -> bool:
+    if (git_dir / ref_name).exists() or (git_dir / 'reftable').is_dir():
+        return True
+    packed = git_dir / 'packed-refs'
+    return packed.is_file() and ref_name.encode('utf-8') in packed.read_bytes()
 
 
 async def _try_repo_root(workspace: Path) -> Path | None:

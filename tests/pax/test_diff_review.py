@@ -25,6 +25,7 @@ from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import HostEvent
 from pydantic_ai_pax.runtime import diff_review as module, git_diff
 from pydantic_ai_pax.runtime.diff_review import (
     DiffEntry,
@@ -639,6 +640,13 @@ async def test_delete_checkpoint_skips_git_when_absent_and_handles_packed_reftab
     monkeypatch.setattr(git_diff, 'run_process', fail_if_called)
     await delete_checkpoint(repo, 'never-reviewed')
     monkeypatch.undo()
+
+    # A bare repository's own folder, as a removed worktree's saved `repository` can be.
+    bare = tmp_path / 'bare.git'
+    git(repo, 'clone', '-q', '--bare', str(repo), str(bare))
+    git(bare, 'update-ref', checkpoint_ref('bare-conv'), git(bare, 'rev-parse', 'HEAD^{tree}').strip())
+    await delete_checkpoint(bare, 'bare-conv')
+    assert git(bare, 'for-each-ref', checkpoint_ref('bare-conv')) == ''
 
     # Reftable repos (`.git/reftable`) fall through cleanly.
     (repo / '.git' / 'reftable').mkdir()
@@ -1597,7 +1605,7 @@ async def test_oversized_replacement_is_not_read(repo: Path, monkeypatch: pytest
 
 
 async def test_deleting_a_conversation_drops_its_ref_and_work_logs_without_diffs_or_compaction(
-    repo: Path, tmp_path: Path
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Core deletion drops the review ref and work logs, even in a removed worktree with those plugins unloaded."""
     worktree = tmp_path / 'wt'
@@ -1629,9 +1637,18 @@ async def test_deleting_a_conversation_drops_its_ref_and_work_logs_without_diffs
         headless=True,
     )
     await shell.loader.load_all()
+    fire = shell.loader.fire
+    heard: list[bool] = []
+
+    async def record(event: HostEvent) -> None:
+        heard.append(await to_thread.run_sync(lambda: log.exists() and tasks.exists()))
+        await fire(event)
+
+    monkeypatch.setattr(shell.loader, 'fire', record)
     try:
         await shell.sessions.delete('gone')
     finally:
         await shell.close('exit')
     assert git(repo, 'for-each-ref', checkpoint_ref('gone')) == ''
+    assert heard == [True]
     assert not log.exists() and not tasks.exists()
