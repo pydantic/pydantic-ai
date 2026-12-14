@@ -62,6 +62,7 @@ from pydantic_ai.durable_exec._utils import (
     resolved_output_mode,
     streamed_before_failing,
 )
+from pydantic_ai.durable_exec.conformance import Support
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelHTTPError,
@@ -89,6 +90,13 @@ from pydantic_ai.workspaces import (
 
 from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
+from ..capability_cases import (
+    FILE_SHAPED_DATA_KEPT,
+    engine_table,
+    file_shaped_data_model,
+    file_shaped_data_tool,
+    refusing_file_downloads,
+)
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
 from ..hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
@@ -1083,6 +1091,19 @@ def _build_json_argument(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability, calls)
 
 
+def _build_file_shaped_data(hatchet: Hatchet) -> Scenario:
+    """A tool returning plain data shaped like serialized file parts, which its task must hand back as data."""
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        file_shaped_data_model(),
+        name='file_shaped_data',
+        deps_type=type(None),
+        toolsets=[file_shaped_data_tool()],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability)
+
+
 def _build_unencodable_model_error(hatchet: Hatchet) -> Scenario:
     """A model error whose response body isn't UTF-8, so the model request task can't encode it."""
 
@@ -1148,6 +1169,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'durable_sleep': _build_durable_sleep(hatchet),
         'anonymous_capability': _build_anonymous_capability(hatchet),
         'json_argument': _build_json_argument(hatchet),
+        'file_shaped_data': _build_file_shaped_data(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
         'strict_deps': _build_strict_deps(hatchet, 'strict_deps', deps_type_on_capability=False),
         'deps_type': _build_strict_deps(hatchet, 'deps_type', deps_type_on_capability=True),
@@ -1685,6 +1707,15 @@ async def test_json_tool_argument_crosses_into_its_task(app: App):
     """A `Json` argument crosses as JSON text again, so the tool's task validates it back to the parsed value."""
     assert await _run(app, 'json_argument') == {'output': 'total=3'}
     assert app.scenarios['json_argument'].calls == ['dict']
+
+
+async def test_file_shaped_tool_data_comes_back_as_data(app: App):
+    """`FunctionToolset.returns_file_shaped_data`: the tool's task hands its plain data back unchanged, with no file
+    part in the request after it and no file downloaded, as in process. Hatchet's support table lists the cell."""
+    with refusing_file_downloads() as attempted:
+        assert await _run(app, 'file_shaped_data') == {'output': FILE_SHAPED_DATA_KEPT}
+    assert attempted == []
+    assert engine_table('hatchet').support.get('FunctionToolset.returns_file_shaped_data') == Support('supported')
 
 
 async def test_lost_trigger_reply_starts_one_run(app: App, monkeypatch: pytest.MonkeyPatch):

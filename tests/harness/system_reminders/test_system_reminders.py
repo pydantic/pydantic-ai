@@ -1727,7 +1727,9 @@ class TestEndToEnd:
         def step() -> str:
             return 'ok'
 
-        result = await agent.run('go')
+        # The reminder's own model requests count toward the run's, so with `interval=1` the run nears the
+        # default request limit; passing limits explicitly opts out of the `RequestLimitApproachingWarning`.
+        result = await agent.run('go', usage_limits=UsageLimits())
 
         assert requests == 21
         assert generated_on == firings

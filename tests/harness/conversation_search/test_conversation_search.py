@@ -22,6 +22,7 @@ from pydantic_core import ErrorDetails
 
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.capabilities import AgentCapability, Capability, CompactionThreshold
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BinaryContent,
@@ -52,6 +53,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
@@ -64,6 +66,7 @@ from pydantic_ai_harness.conversation_search import (
     HistorySource,
     SearchableHistorySource,
     SearchScope,
+    SearchWhen,
     SnapshotHistorySource,
     SnapshotStore,
     SqliteIndexedHistorySource,
@@ -864,10 +867,90 @@ class TestConversationSearch:
         source = SnapshotHistorySource(InMemoryStepStore())
         scoped = ConversationSearch(source, scope='conversation').get_instructions()
         store_wide = ConversationSearch(source, scope='all').get_instructions()
-        assert isinstance(scoped, str) and isinstance(store_wide, str)
-        assert 'same conversation' in scoped
-        assert 'same store' in store_wide
-        assert 'same conversation' not in store_wide
+        assert (scoped, store_wide) == snapshot(
+            (
+                "The `search_conversation_history` tool searches earlier turns and past runs of this conversation, including what compaction dropped from your context. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with.",
+                "The `search_conversation_history` tool searches earlier turns, past runs and saved conversations in the same store, including what compaction dropped from your context. Search them when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with.",
+            )
+        )
+
+    @pytest.mark.parametrize('search_when', ['when_needed', 'always'])
+    async def test_a_compacted_run_is_told_the_search_reaches_dropped_turns(self, search_when: SearchWhen) -> None:
+        seen: list[tuple[int, str | None]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append((len(messages), info.instructions))
+            return ModelResponse(parts=[TextPart('done')])
+
+        store = InMemoryStepStore()
+        agent = Agent(
+            FunctionModel(model_fn),
+            capabilities=[
+                StepPersistence(store=store),
+                ConversationSearch(SnapshotHistorySource(store), scope='conversation', search_when=search_when),
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=2),
+            ],
+        )
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            history = (await agent.run(f'question {turn}', message_history=history)).all_messages()
+
+        sent, instructions = seen[-1]
+        assert sent < len(history) - 1
+        assert instructions is not None and 'including what compaction dropped from your context' in instructions
+
+    def test_instructions_to_always_search(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        generic = ConversationSearch(source, scope='conversation', search_when='always').get_instructions()
+        named = ConversationSearch(
+            source, scope='all', search_when='always', domain='customer support'
+        ).get_instructions()
+        assert (generic, named) == snapshot(
+            (
+                'Before acting, use `search_conversation_history` to search earlier turns and past runs of this conversation, including what compaction dropped from your context, for what earlier work taught you.',
+                'Before acting, use `search_conversation_history` to search earlier turns, past customer support runs and saved conversations in the same store, including what compaction dropped from your context, for what earlier work taught you.',
+            )
+        )
+
+    def test_domain_needs_always(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        with pytest.raises(UserError, match="`domain` is only used with `search_when='always'`"):
+            ConversationSearch(source, scope='conversation', domain='customer support')
+
+    @pytest.mark.parametrize('domain', ['', '  '])
+    def test_blank_domain(self, domain: str) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        with pytest.raises(UserError, match='`domain` must name what the past runs are about'):
+            ConversationSearch(source, scope='conversation', search_when='always', domain=domain)
+
+    @pytest.mark.parametrize('search_when', ['when_needed', 'always'])
+    def test_tool_description_follows_search_when(self, search_when: SearchWhen) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        toolset = ConversationSearch(source, scope='conversation', search_when=search_when).get_toolset()
+        assert isinstance(toolset, FunctionToolset)
+        description = toolset.tools['search_conversation_history'].description or ''
+        assert ('The information is still in the current conversation context' in description) == (
+            search_when == 'when_needed'
+        )
+        assert 'The conversation summary or a compaction receipt lacks a detail you need' in description
+
+    def test_toolset_rejects_unknown_search_when(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        with pytest.raises(ValueError, match='`search_when` must be'):
+            ConversationSearchToolset(
+                source,
+                tool_id='x',
+                max_matches=1,
+                context_lines=0,
+                scope='conversation',
+                search_when='never',  # pyright: ignore[reportArgumentType]
+            )
+
+    def test_unknown_search_when(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        with pytest.raises(ValueError, match='`search_when` must be'):
+            ConversationSearch(source, scope='conversation', search_when='never')  # pyright: ignore[reportArgumentType]
 
 
 class TestSearchTool:
