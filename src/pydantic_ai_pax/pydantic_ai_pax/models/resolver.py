@@ -67,9 +67,10 @@ class CodexProviderHold:
         self._lock = Lock()
 
     async def hold(self, provider: 'OpenAICodexProvider') -> 'OpenAICodexProvider':
-        """Enter `provider` once, leaving it open until `release` or `aclose`."""
+        """Enter `provider` once while it is cached, leaving it open until `release` or `aclose`."""
         async with self._lock:
-            await self._enter(provider)
+            if provider in self.providers.values():
+                await self._enter(provider)
         return provider
 
     async def release(self, provider: 'OpenAICodexProvider') -> None:

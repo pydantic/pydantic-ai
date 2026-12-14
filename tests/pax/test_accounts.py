@@ -656,6 +656,10 @@ async def test_signing_out_closes_the_dropped_codex_providers(monkeypatch: pytes
             assert not held.is_closed()
             assert unheld.is_closed()
         assert held.is_closed()
+        # Signed out between being cached and being held, so there is nothing left to hold it for.
+        late = auth.account_provider('openai-codex@work')
+        await auth.forget('openai-codex@work')
+        assert (await auth.hold_provider(late)).client.is_closed()
         assert not kept.is_closed()
     assert kept.is_closed()
 
