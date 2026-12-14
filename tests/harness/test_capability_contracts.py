@@ -60,10 +60,10 @@ from pydantic_ai.messages import (
     ToolsetInstructionSource,
     UserPromptPart,
 )
-from pydantic_ai.models import (  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.models import (
     ModelRequestContext,
     ModelRequestParameters,
-    _SystemVoiceLeak,
+    _SystemVoiceLeak,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
