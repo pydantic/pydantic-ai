@@ -121,6 +121,8 @@ from pydantic_ai_pax.ui.rendering import theme as terminal_theme
 from tests.pax.test_session_browser import git, repository
 from tests.pax.test_tasks import task
 
+pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
+
 TOKEN = 'secret-token'
 HOSTS = frozenset({'testserver'})
 

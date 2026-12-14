@@ -2083,7 +2083,7 @@ status, origin, and description, and a switch that turns it on or off as `/plugi
 - Any other plugin with settings shows a form built from its settings model's JSON Schema: a
   switch for each boolean, a list for each choice, fields for text and numbers, one line per item
   for a list of strings, and JSON for anything else. Each change is validated by the model and
-  saved at once, then the plugin is loaded again with it. A menu of its own (`configure`) opens
+  saved at once, then the plugin is loaded again with it. A deprecated `configure()` override opens
   in the terminal from the panel's **Open its menu**; `pax --web` has no terminal to open it in.
 
 Plugins' [side panels](docs/writing-plugins.md#show-a-page-beside-the-conversation-get_side_panels) each get a button
@@ -3138,7 +3138,7 @@ available only inside a Pax session, since the agent can run `pax` from its shel
 | `/plugins add GIT_URL` | clone a trusted repository and load its plugin (in a Pax session only); see [where plugins live](#where-plugins-live) |
 | `/plugins remove NAME` | forget an installed declaration, keeping any Git checkout on disk; persistently disable a drop-in (delete its file yourself to remove it); reset a built-in or project-declared plugin to its declaration |
 | `/plugins enable NAME` / `disable NAME` | load or unload, remembered across restarts; enabling (like `add`) opens the plugin's settings menu if it has one |
-| `/plugins configure NAME` | open a loaded plugin's settings menu, if it overrides `configure` (in a Pax session only); `enable` and `add` open it too |
+| `/plugins configure NAME` | open a loaded plugin's settings menu, if it has one (in a Pax session only); `enable` and `add` open it too |
 | `/plugins reload NAME` | re-import the file and load it again (in a Pax session only; does not fetch Git updates) |
 | `/reload` | reload Pax's own Python modules for development and rebuild the shell without restarting the process |
 
@@ -3187,7 +3187,7 @@ What "load" and "unload" mean for your plugin:
   declared. A reload mid-turn can therefore start the new instance before the
   old one ends, which is one more reason to keep state on the instance.
 - A plugin's code that `/plugins` runs mid-turn (`on_session_start`,
-  `configure`) can use `host.full_screen()`; the command already owns the
+  a deprecated `configure()` override) can use `host.full_screen()`; the command already owns the
   screen, so the block does not wait for it.
 - Drop-in entry modules load from current source. Installed entry modules use
   `importlib.reload`, which retains globals absent from the new source. Keep
