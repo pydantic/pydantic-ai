@@ -846,7 +846,11 @@ async def resolve_model_name(resolve: ModelNameResolver, model_id: str) -> Model
 
 @dataclass
 class EnteredModels:
-    """A `SessionModels` resolver: what `resolve_model_name` makes of each name, built once and entered on `stack`."""
+    """A `SessionModels` resolver: what `resolve_model_name` makes of each name, built once and entered on `stack`.
+
+    Unlike `Session`'s per-turn models, each is kept until `stack` closes, so one client serves every turn; a
+    credential changed meanwhile applies from the next session.
+    """
 
     resolve: ModelNameResolver
     stack: AsyncExitStack

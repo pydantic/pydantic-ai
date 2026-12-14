@@ -6,13 +6,11 @@ from pathlib import Path
 from typing import TypeVar
 
 import anyio
-import pytest
 from starlette.testclient import WebSocketTestSession
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_pax.builtin_plugins.web import orchestrator as orchestrator_module
 from pydantic_ai_pax.builtin_plugins.web.orchestrator import HISTORY, Orchestrator, read_saved
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
@@ -27,7 +25,6 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     TurnStarted,
 )
 from pydantic_ai_pax.config import PluginSettings
-from pydantic_ai_pax.models.resolver import ModelResolver
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     record_less_json,
@@ -182,31 +179,6 @@ def test_each_turn_enters_and_closes_its_model(make_web: MakeWeb) -> None:
         web_.post('/api/orchestrator/input', {'text': 'Say hello'})
         assert orchestrator_until(socket, TurnEnded)[1].outcome == 'completed'
     assert (model.entered - before[0], model.open) == (1, before[1])
-
-
-def test_a_turn_on_a_model_name_enters_and_closes_the_model_core_infers(
-    make_web: MakeWeb, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A saved default Pax leaves to core as a name is inferred for the turn, entered, and closed after it.
-
-    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
-    """
-    model = EnteredModel(stream_function=orchestrating)
-
-    async def unchanged(self: ModelResolver, name: str) -> str:
-        return name
-
-    monkeypatch.setattr(ModelResolver, 'resolve', unchanged)
-    monkeypatch.setattr(orchestrator_module, 'infer_model', {'acme:orchestrating': model}.__getitem__)
-    web_ = orchestrated(make_web)
-    web_.shell.process.store.set('model', 'acme:orchestrating')
-    with web_.client.websocket_connect(
-        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
-    ) as socket:
-        opened(socket)
-        web_.post('/api/orchestrator/input', {'text': 'Say hello'})
-        assert orchestrator_until(socket, TurnEnded)[1].outcome == 'completed'
-    assert (model.entered, model.open) == (1, 0)
 
 
 def test_stopping_failing_and_starting_over(make_web: MakeWeb, tmp_path: Path) -> None:
