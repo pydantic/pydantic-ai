@@ -80,7 +80,9 @@ class TrustPrompt:
         surface = PromptSurface(output=output, size=lambda: console.size)
         try:
             with raw_mode():
-                for key in answer_keys(surface, console, lambda: self.frame(width=console.width), key_source):
+                for key in answer_keys(
+                    surface, console, lambda: self.frame(width=console.width), key_source
+                ):  # pragma: no branch
                     if key in ('escape', 'ctrl-c'):
                         return None
                     if (result := self.choose(key)) is not None:

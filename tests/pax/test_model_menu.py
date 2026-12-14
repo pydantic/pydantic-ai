@@ -841,14 +841,9 @@ def test_settings_picker_without_models_previews_no_model(
     context, _ = make_context(tmp_path)
     for name in context.store.models():
         context.store.remove_model(name=name)
-    previewed: list[str] = []
-
-    def summary(*, store: SettingsStore, model: str, settings_as: str | None = None) -> str:
-        previewed.append(model)
-        return model
-
+    summary = Mock(return_value='')
     monkeypatch.setattr(model_menu, 'model_settings_summary', summary)
     monkeypatch.setattr(model_menu, 'menu_key', lambda: Key.ESCAPE)
     assert build_model_settings_picker(context=context, current=None).run().cancelled
     assert 'No models added.' in capsys.readouterr().out
-    assert previewed == []
+    summary.assert_not_called()

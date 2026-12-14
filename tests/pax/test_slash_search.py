@@ -16,7 +16,7 @@ def _ignore(menu: Menu, item: MenuItem) -> None:
 
 @pytest.mark.parametrize('hotkeys', [{}, {'x': _ignore}])
 def test_clearing_a_search_skips_a_disabled_first_row(hotkeys: dict[str, KeyHandler]) -> None:
-    keys = iter(['/', 'b', Key.ESCAPE, Key.ENTER])
+    keys = iter(['/', 'b', Key.ESCAPE, 'x', Key.ENTER])
     builder = MenuBuilder('Pick').items([MenuItem('Heading', disabled=True), MenuItem('a'), MenuItem('b')])
     menu = slash_search(
         builder.output(StringIO()).size(lambda: (80, 24)),
