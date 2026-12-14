@@ -36,7 +36,7 @@ _LOGFIRE_SERVICE_NAME = 'logfire-service-name'
 """The `applied_migrations` row recording that a saved Logfire `service_name` left the old default."""
 _EXTENDED_BINDINGS_KEY = 'input.bindings.v2'
 """Companion settings row for binding actions and keys added after v2.78/v2.79, which older builds ignore."""
-_MODEL_PREFERENCES = ('model', 'sessions.naming_model', 'run.decision_model')
+MODEL_PREFERENCES = ('model', 'sessions.naming_model', 'run.decision_model')
 """Preferences naming a saved model or chain, which removing or renaming it would leave dangling."""
 _LEGACY_BINDING_ACTIONS: tuple[Literal['send', 'steer', 'newline'], ...] = ('send', 'steer', 'newline')
 _LEGACY_BINDING_DEFAULTS: dict[str, str] = {'send': 'enter', 'steer': 'alt-enter', 'newline': 'shift-enter'}
@@ -633,7 +633,7 @@ def _declared_plugin_id(connection: sqlite3.Connection, plugin_id: str) -> str:
 
 def _model_in_use(connection: sqlite3.Connection, name: str) -> bool:
     """Whether a saved model preference names `name`."""
-    rows = connection.execute('SELECT value_json FROM settings WHERE key IN (?, ?, ?)', _MODEL_PREFERENCES)
+    rows = connection.execute('SELECT value_json FROM settings WHERE key IN (?, ?, ?)', MODEL_PREFERENCES)
     return any(_JSON.validate_json(row[0]) == name for row in rows)
 
 

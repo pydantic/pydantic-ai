@@ -12,6 +12,7 @@ from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import set_completions
+from pydantic_ai_pax.config.settings_store import MODEL_PREFERENCES
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
@@ -86,12 +87,12 @@ def _protected_models(context: CommandContext) -> dict[str, str]:
     """Explain why the current model, saved model preferences, and chains the settings set cannot be deleted."""
     protected = {f'chain:{name}': _configured(name) for name in context.settings.chains}
     overrides = context.store.overrides()
-    for key in ('sessions.naming_model', 'run.decision_model'):
+    # The saved default comes last, so its reason wins.
+    for key in reversed(MODEL_PREFERENCES):
         if isinstance(model := overrides.get(key), str):
-            protected[model] = f'{key} uses this model. Change it with /set {key} first.'
-    saved_default = overrides.get('model')
-    if isinstance(saved_default, str):
-        protected[saved_default] = _SAVED_DEFAULT
+            protected[model] = (
+                _SAVED_DEFAULT if key == 'model' else f'{key} uses this model. Change it with /set {key} first.'
+            )
     if context.settings.model is not None:
         protected[context.settings.model] = 'Select another model before deleting the current model.'
     return protected

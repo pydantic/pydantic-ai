@@ -1443,8 +1443,9 @@ and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
 wins. Unloading the plugin removes the prefix; a saved model under it stays in
 `/model`, and runs with it fail as an unknown provider until the plugin is enabled
 again. Users can remove an unused model and its saved settings with **Ctrl+D** or **Delete** in
-`/model`, after confirmation. The current model and saved default are protected;
-select another model or change the default with `/set model NAME` first. Deleting
+`/model`, after confirmation. The current model, the saved default, and models
+`sessions.naming_model` or `run.decision_model` names are protected; select another
+model or change the setting with `/set KEY VALUE` first. Deleting
 a model does not unload its plugin or delete provider credentials.
 
 `/model settings` offers generic controls (max tokens, temperature, custom
