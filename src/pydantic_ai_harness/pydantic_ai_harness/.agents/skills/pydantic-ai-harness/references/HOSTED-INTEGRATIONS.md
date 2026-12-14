@@ -16,7 +16,7 @@ listed here, use core `MCP` (see the end of this page).
 | `Notion` | `pydantic_ai_harness.notion` | `notion` | `NOTION_ACCESS_TOKEN` (OAuth token only), `'oauth'` | `read_only` |
 | `Slack` | `pydantic_ai_harness.slack` | `slack` | `SLACK_USER_TOKEN` (`xoxp-` user token, not `xoxb-`) | `read_only` |
 | `GoogleWorkspace` | `pydantic_ai_harness.google_workspace` | `google-workspace` | `GOOGLE_ACCESS_TOKEN` (OAuth access token) | `services` (required), `read_only`, no `client` |
-| `LogfireMCP` | `pydantic_ai_harness.logfire_mcp` | `logfire-mcp` | `LOGFIRE_API_KEY`, `'oauth'` | `url` (US default, EU, self-hosted), `read_only` |
+| `LogfireMCP` | `pydantic_ai_harness.logfire_mcp` | `logfire-mcp` | `LOGFIRE_API_KEY`, `'oauth'` | `url` (US default, EU, self-hosted, `https://`; `http://` is deprecated), `read_only` |
 | `Ordinal` | `pydantic_ai_harness.ordinal` | `ordinal` | `ORDINAL_ACCESS_TOKEN`, `'oauth'` | no `read_only` |
 | `Grain` | `pydantic_ai_harness.grain` | `grain` | `GRAIN_ACCESS_TOKEN`, `'oauth'` | `read_only` |
 | `DayAI` | `pydantic_ai_harness.day_ai` | `day-ai` | `DAY_AI_ACCESS_TOKEN`, `'oauth'` | no `read_only` (server has no annotations) |
