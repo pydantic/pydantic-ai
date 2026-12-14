@@ -24,7 +24,7 @@ from pydantic_ai_pax.commands import plugins_command
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.plugin_requirements import Requirements
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import git as plugin_git
+from pydantic_ai_pax.plugins import SessionStartReason, git as plugin_git
 from pydantic_ai_pax.plugins.git import clone_repository, parse_repository
 from pydantic_ai_pax.plugins.loader import PluginError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -270,21 +270,26 @@ async def test_add_git_plugin_clones_without_holding_up_other_changes(
         await release.wait()
         return await clone_repository(url, destination)
 
-    saved_locked: list[bool] = []
-    save_plugin = harness.store.save_plugin
+    locked: list[bool] = []
+    save_plugin, load = harness.store.save_plugin, harness.loader.load
 
     def save(declaration: PluginSettings, *, requires: Requirements | None = None, overwrite: bool = True) -> None:
-        saved_locked.append(harness.loader.process.changing.locked())
+        locked.append(harness.loader.process.changing.locked())
         save_plugin(declaration, requires=requires, overwrite=overwrite)
+
+    async def locked_load(name: str, *, reason: SessionStartReason, fresh: bool = False) -> None:
+        locked.append(harness.loader.process.changing.locked())
+        await load(name, reason=reason, fresh=fresh)
 
     monkeypatch.setattr(plugin_git, 'clone_repository', clone)
     monkeypatch.setattr(harness.store, 'save_plugin', save)
+    monkeypatch.setattr(harness.loader, 'load', locked_load)
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(harness.loader.command, ['add', repository.as_uri()])
         await cloning.wait()
         assert not harness.loader.process.changing.locked()
         release.set()
-    assert 'git_hello' in harness.commands and saved_locked == [True]
+    assert 'git_hello' in harness.commands and locked == [True, True]
     await harness.loader.close('exit')
 
 
