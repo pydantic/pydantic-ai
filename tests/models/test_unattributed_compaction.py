@@ -631,7 +631,8 @@ async def test_a_summary_next_to_a_tool_call_keeps_the_call_answered(allow_model
 async def test_a_single_leading_system_backend_gets_one_system_message(allow_model_requests: None):
     """A chat template that takes one system message only at the start gets no mid-conversation one after compaction.
 
-    See https://github.com/pydantic/pydantic-ai/issues/9246.
+    See https://github.com/pydantic/pydantic-ai/issues/9246. Not VCR: the strictness lives in a self-hosted chat
+    template, so the test pins the request shape the template accepts rather than a recorded server.
     """
     bodies: list[Any] = []
     client = httpx2.AsyncClient(transport=_capturing_transport(httpx2, bodies))
