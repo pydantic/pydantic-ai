@@ -130,11 +130,14 @@ def _error_model() -> FunctionModel:
 
 
 def _hanging_model() -> FunctionModel:
-    """A reviewer whose request never answers, so only a deadline ends it."""
+    """A reviewer whose request never answers, so only a deadline ends it.
 
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    A `timeout=0` deadline ends the review before the model runs, so the body is never reached.
+    """
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
         await anyio.sleep_forever()
-        raise AssertionError('unreachable')  # pragma: no cover
+        raise AssertionError('unreachable')
 
     return FunctionModel(respond)
 
@@ -704,7 +707,7 @@ class TestTimeout:
             )
 
             @agent.tool_plain(requires_approval=True)
-            def danger(x: int) -> str:
+            def danger(x: int) -> str:  # pragma: no cover
                 ran.append(f'danger:{x!r}')
                 return 'danger ran'
 

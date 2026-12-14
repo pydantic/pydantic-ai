@@ -136,8 +136,11 @@ _hung_verdicts: list[ToolCallVerdict] = []
 _hung_replaying = False
 
 
-async def _hung_judge_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Hangs until `_hung_replaying`, when it would answer `no`, which lets the call run."""
+async def _hung_judge_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+    """Hangs until `_hung_replaying`, when it would answer `no`, which lets the call run.
+
+    A `timeout=0` deadline ends the judgement before the model runs, and a replay does not ask, so it is never reached.
+    """
     if not _hung_replaying:
         await anyio.sleep_forever()
     return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
@@ -161,7 +164,7 @@ _hung_refunds: list[int] = []
 
 
 @_hung_agent.tool_plain(name='issue_refund')
-def _hung_issue_refund(amount: int) -> str:
+def _hung_issue_refund(amount: int) -> str:  # pragma: no cover
     _hung_refunds.append(amount)
     return f'refunded {amount}'
 
@@ -171,7 +174,6 @@ async def _hung_workflow() -> str:
     return (await _hung_agent.run('refund the customer')).output
 
 
-@pytest.mark.anyio
 async def test_dbos_replays_the_recorded_timeout(dbos: DBOS) -> None:
     """A timed-out judgement is recorded as the step's result: a replay neither retries it nor asks again.
 
