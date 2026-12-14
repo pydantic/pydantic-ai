@@ -163,6 +163,8 @@ def _save_keys(*, keys: dict[str, SecretStr]) -> None:
 
 
 _KEY_CONSUMERS = {
+    'openai-compatible': '/model add',
+    'anthropic-compatible': '/model add',
     'vllm': '/model add',
     'openrouter': '/model add',
     'google-workspace': '/google_workspace',

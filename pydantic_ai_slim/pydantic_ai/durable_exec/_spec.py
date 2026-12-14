@@ -163,6 +163,16 @@ class DurabilityEngineSpec:
     suspend a run by ending it, which would stop such work too (#14493).
     """
 
+    _suspends_by_ending_run: bool = False
+    """Private: whether the engine parks a run, for a durable sleep or a wait for an external event, by ending it.
+
+    The run is then started again once the wait is over and replays its recorded units up to the wait, so a task it
+    still had running, such as [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] work, is cancelled rather
+    than kept running across the wait, which
+    [`RunDurability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits] reports.
+    Set on AWS Lambda, Absurd and pgtask.
+    """
+
     def __post_init__(self) -> None:
         errors: list[str] = []
         if not self.durable_unit_noun:
