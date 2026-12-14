@@ -1,4 +1,7 @@
-"""The live `/tasks` view: the sidebar, the selected task's transcript, and steering it."""
+"""The live `/tasks` view: the sidebar, the selected task's transcript, and steering it.
+
+Not VCR tests: they drive the local terminal UI with injected callbacks and make no provider request.
+"""
 
 import asyncio
 import io
