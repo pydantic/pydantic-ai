@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
-from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass, replace
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import anyio
 from anyio import CancelScope, create_task_group
@@ -42,6 +43,9 @@ from pydantic_ai_harness.shell._events import (
 from pydantic_ai_harness.shell._jobs import POLL_MIN
 from pydantic_ai_harness.shell._toolset import NO_JOB_NOTIFICATION_HINT
 from pydantic_graph import End
+
+if TYPE_CHECKING:
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -135,6 +139,22 @@ def _launch_tool_kinds(ctx: RunContext[object]) -> tuple[bool, bool]:
     return has_shell, has_start
 
 
+@dataclass(frozen=True, kw_only=True)
+class _WatcherLink:
+    """The private seam a `ShellJobWatcher` hands its `ShellJobReports`; links compare by `watcher`."""
+
+    watcher: ShellJobWatcher
+    matches_run: Callable[[RunContext[object]], bool] = field(compare=False)
+    conversation_id: Callable[[], str] = field(compare=False)
+    receiving: Callable[..., AbstractContextManager[None]] = field(compare=False)
+    drain_when_idle: Callable[[str | None], None] = field(compare=False)
+    acknowledge: Callable[[str], None] = field(compare=False)
+
+    def notifies(self, ctx: RunContext[object]) -> bool:
+        """Whether the watcher is active and run `ctx` is for its conversation."""
+        return self.watcher.active and self.matches_run(ctx)
+
+
 class ShellJobWatcher:
     """Host-owned watcher over background shell jobs launched by a session's conversations.
 
@@ -169,6 +189,14 @@ class ShellJobWatcher:
         self._pending: dict[str, list[_CompletedJob]] = {}
         self._receivers: dict[str, list[_RunReceiver]] = {}
         self._in_flight: dict[str, tuple[str, _CompletedJob, _RunReceiver]] = {}
+        self._link = _WatcherLink(
+            watcher=self,
+            matches_run=self._matches_run,
+            conversation_id=conversation_id,
+            receiving=self._receiving,
+            drain_when_idle=self._drain_when_idle,
+            acknowledge=self._acknowledge,
+        )
 
     @property
     def active(self) -> bool:
@@ -227,7 +255,7 @@ class ShellJobWatcher:
 
     def reports(self) -> ShellJobReports:
         """The run capability that delivers this watcher's completion notices into a run."""
-        return ShellJobReports(watcher=self)
+        return ShellJobReports(link=self._link)
 
     def wake_if_waiting(self) -> None:
         """Wake the active conversation when it already has pending completion notices (e.g. after resume)."""
@@ -434,8 +462,8 @@ class ShellJobWatcher:
 class ShellJobReports(AbstractCapability[object]):
     """Deliver finished background shell job notices into a run via core's queued-message seam."""
 
-    watcher: ShellJobWatcher
-    """The watcher whose completion notices this capability delivers."""
+    link: _WatcherLink
+    """The watcher's private seam; built only by `ShellJobWatcher.reports()`."""
 
     id: str | None = 'shell_job_reports'
     """Stable capability id: two reports for one conversation are one delivery surface stated twice."""
@@ -444,6 +472,15 @@ class ShellJobReports(AbstractCapability[object]):
     def combine(cls, capabilities: Sequence[AbstractCapability[object]]) -> AbstractCapability[object]:
         """Two reports under one `id` are one delivery surface stated twice; two watchers disagree."""
         return one_per_id(capabilities, remedy='Give each its own `id`; a conversation has one watcher')
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        """Not spec-serializable: it delivers for a live in-process watcher."""
+        return None
+
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Refuse every durable engine: launches run in a unit whose events never reach the watcher."""
+        return f'shell job notices cannot reach an in-process watcher from a {spec.durable_unit_noun}'
 
     async def after_node_run(
         self,
@@ -454,30 +491,29 @@ class ShellJobReports(AbstractCapability[object]):
     ) -> NodeResult[object]:
         """Enqueue uncollected mid-turn completion notices as `'when_idle'` right before the run ends."""
         if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
-            self.watcher._drain_when_idle(ctx.conversation_id)  # pyright: ignore[reportPrivateUsage]
+            self.link.drain_when_idle(ctx.conversation_id)
         return result
 
     @on_event(EnqueuedMessagesEvent)
     async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
-        self.watcher._acknowledge(event.enqueue_id)  # pyright: ignore[reportPrivateUsage]
+        self.link.acknowledge(event.enqueue_id)
 
     @on_event(CommandCollectedEvent)
     async def job_collected(self, ctx: RunContext[object], event: CommandCollectedEvent) -> None:
-        self.watcher.on_job_collected(event.job_id, conversation_id=ctx.conversation_id)
+        self.link.watcher.on_job_collected(event.job_id, conversation_id=ctx.conversation_id)
 
     @on_event(CommandBackgroundedEvent)
     async def job_backgrounded(self, ctx: RunContext[object], event: CommandBackgroundedEvent) -> None:
         """Watch a job once its launch emitted `CommandBackgroundedEvent`."""
         job = event.job
         if job is not None:
-            self.watcher.on_job_started(job)
+            self.link.watcher.on_job_started(job)
 
     def get_instructions(self) -> Callable[[RunContext[object]], InstructionPart]:
         """Tell the model about automatic background-job notifications when active, cache-safely."""
 
         def _instructions(ctx: RunContext[object]) -> InstructionPart:
-            active = self.watcher.active and self.watcher._matches_run(ctx)  # pyright: ignore[reportPrivateUsage]
-            has_shell, has_start = _launch_tool_kinds(ctx) if active else (False, False)
+            has_shell, has_start = _launch_tool_kinds(ctx) if self.link.notifies(ctx) else (False, False)
             text = _JOB_NOTIFICATION_HINT if (has_shell or has_start) else ''
             return InstructionPart(text, dynamic=True, name='notifications', on_change='append')
 
@@ -485,7 +521,7 @@ class ShellJobReports(AbstractCapability[object]):
 
     async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """Replace the `shell` description's no-notification sentence while this watcher notifies."""
-        if not self.watcher.active or not self.watcher._matches_run(ctx):  # pyright: ignore[reportPrivateUsage]
+        if not self.link.notifies(ctx):
             return tool_defs
         has_shell, _has_start = _launch_tool_kinds(ctx)
         if not has_shell:
@@ -502,8 +538,8 @@ class ShellJobReports(AbstractCapability[object]):
         def deliver(completion: _CompletedJob, priority: PendingMessagePriority) -> str | None:
             return enqueue_while_open(ctx, _completion_part(completion), priority=priority)
 
-        with self.watcher._receiving(  # pyright: ignore[reportPrivateUsage]
-            conversation_id=ctx.conversation_id or self.watcher._conversation_id(),  # pyright: ignore[reportPrivateUsage]
+        with self.link.receiving(
+            conversation_id=ctx.conversation_id or self.link.conversation_id(),
             deliver=deliver,
             dequeue=ctx.dequeue,
         ):

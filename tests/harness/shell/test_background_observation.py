@@ -40,11 +40,13 @@ from pydantic_ai_harness.shell import (
     CommandBackgroundedEvent,
     CommandCollectedEvent,
     Shell,
+    ShellJobReports,
     ShellJobWatcher,
     ShellToolset,
 )
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
+from .._recording_durability import RecordingDurability
 from ._context import (
     fake_job as _fake_job,
     job_notices as _job_notices,
@@ -1282,6 +1284,13 @@ class TestShellJobWatcherAndReports:
         await agent.run('start and stop', conversation_id='conv-durable')
         assert len(outputs) == 2 and 'stopped' in outputs[1].lower()
         assert recorder.backgrounded == [] and recorder.collected == []
+
+    def test_reports_refuse_specs_and_durable_engines(self) -> None:
+        """Not a VCR test: the reports deliver for a live watcher, so specs cannot build them and durable runs refuse."""
+        watcher = ShellJobWatcher(conversation_id=lambda: 'conv-a', can_wake=lambda: True, wake=lambda: None)
+        assert ShellJobReports.get_serialization_name() is None
+        with pytest.raises(UserError, match='`ShellJobReports` does not support durable execution'):
+            Agent('test', capabilities=[Shell(tools=['shell']), watcher.reports(), RecordingDurability()])
 
     async def test_collecting_one_in_flight_notice_keeps_the_other(self) -> None:
         """Not a VCR test: of two notices queued on a run, collecting one job drops only its notice."""
