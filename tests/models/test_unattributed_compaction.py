@@ -628,21 +628,38 @@ async def test_a_summary_next_to_a_tool_call_keeps_the_call_answered(allow_model
 
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
-async def test_a_single_leading_system_backend_gets_one_system_message(allow_model_requests: None):
+@pytest.mark.parametrize(
+    'inline_system, roles',
+    [
+        pytest.param(None, ['system', 'user', 'user'], id='default'),
+        pytest.param(True, ['system', 'user', 'user', 'system'], id='explicit-inline'),
+    ],
+)
+async def test_a_single_leading_system_backend_gets_one_system_message(
+    allow_model_requests: None, inline_system: bool | None, roles: list[str]
+):
     """A chat template that takes one system message only at the start gets no mid-conversation one after compaction.
 
     See https://github.com/pydantic/pydantic-ai/issues/9246. Not VCR: the strictness lives in a self-hosted chat
-    template, so the test pins the request shape the template accepts rather than a recorded server.
+    template, so the test pins the request shape the template accepts rather than a recorded server. A profile that
+    sets `supports_inline_system_prompts` itself keeps it.
     """
     bodies: list[Any] = []
     client = httpx2.AsyncClient(transport=_capturing_transport(httpx2, bodies))
     provider = OpenAIProvider(api_key='x', base_url='http://localhost:30000/v1', http_client=client)
     profile = OpenAIModelProfile(openai_chat_supports_multiple_system_messages=False)
+    if inline_system is not None:
+        profile['supports_inline_system_prompts'] = inline_system
     model = OpenAIChatModel('qwen3.6-27b', provider=provider, profile=profile)
     with pytest.raises(ModelHTTPError):
         await Agent(model, instructions='Be brief.').run(QUESTION, message_history=_compacted_history())
 
-    assert [message['role'] for message in bodies[0]['messages']] == ['system', 'user', 'user']
+    messages = bodies[0]['messages']
+    assert [message['role'] for message in messages] == roles
+    if inline_system is None:
+        assert messages[0]['content'] == (
+            f'{lookalike_note_announcement(system_role=False)}\n\nYou are a concise assistant.\n\nBe brief.'
+        )
 
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
