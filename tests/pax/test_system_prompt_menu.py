@@ -227,7 +227,10 @@ def test_the_full_prompt_keeps_only_the_system_prompts_the_latest_request_receiv
         done,
         ModelRequest(parts=[UserPromptPart('second'), SystemPromptPart('Budget 2.', scope='request')]),
         ModelResponse(parts=[CompactionPart(content='Summary.'), TextPart('done')]),
-        ModelRequest(parts=[UserPromptPart('kept'), SystemPromptPart('Kept.')]),
+        # A request-scoped part of an earlier request is no longer shown.
+        ModelRequest(
+            parts=[UserPromptPart('kept'), SystemPromptPart('Kept.'), SystemPromptPart('Budget 3.', scope='request')]
+        ),
         # A compaction without a summary is a no-op.
         ModelResponse(parts=[CompactionPart(content=''), TextPart('done')]),
         ModelRequest(
@@ -236,10 +239,13 @@ def test_the_full_prompt_keeps_only_the_system_prompts_the_latest_request_receiv
         done,
         ModelRequest(parts=[SystemPromptPart('Unsent.')]),
     ]
-    assert (
-        SystemPromptSource(context, history=lambda: history).full_prompt()
-        == 'Standing.\n\nKept.\n\nLater.\n\nBudget 1.'
+    full = SystemPromptSource(context, history=lambda: history).full_prompt
+    assert full() == 'Standing.\n\nKept.\n\nLater.\n\nBudget 1.'
+    # An encrypted-only compaction took effect.
+    history[5] = ModelResponse(
+        parts=[CompactionPart(encrypted_content='opaque', provider_name='openai'), TextPart('done')]
     )
+    assert full() == 'Standing.\n\nLater.\n\nBudget 1.'
 
 
 def test_the_full_prompt_adds_the_instruction_changes_sent_since(tmp_path: Path) -> None:
