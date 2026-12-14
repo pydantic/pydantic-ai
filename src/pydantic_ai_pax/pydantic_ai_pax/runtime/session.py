@@ -1382,6 +1382,8 @@ class Session(Generic[DepsT, OutputT]):
         """Told the context window of each streamed request's model, when its profile knows one."""
         self.on_setup_error: Callable[[CapabilitySetupError], None] | None = None
         """Told when a guarded plugin capability rejected its configuration, before the failed turn's error propagates."""
+        self.on_unread_steering: Callable[[Sequence[str]], None] | None = None
+        """Told the steering a turn's model never read when the turn ends with any left."""
 
     @property
     def running(self) -> bool:
@@ -2411,7 +2413,7 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             # The teardown owner: `_running` clears only here, together with the models settle, so a
             # second prompt cannot enter its models while this turn's stack is still closing. Held
-            # steering was already named for close in `_execute_prompt_turn`'s finally.
+            # steering was already reported in `_execute_prompt_turn`'s finally.
             self._accepting_steering = False
             self._run_context = self._last_context = None
             self._pending_steering.clear()
@@ -2494,9 +2496,9 @@ class Session(Generic[DepsT, OutputT]):
                         await self._save_turn(outcome='failed')
                     raise
         finally:
-            # Name held steering for close while pending and the last run context are still
+            # Report unread steering while pending messages and the last run context are still
             # readable; `prompt`'s teardown clears them after this.
-            self.unread_steering = self._unread_steering()
+            self._report_unread_steering()
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
         """The bound fallback's reselect token when an override run names part of its selection.
@@ -2547,6 +2549,11 @@ class Session(Generic[DepsT, OutputT]):
                 usage_limits=self.usage_limits,
                 event_stream_handler=self._stream,
             )
+
+    def _report_unread_steering(self) -> None:
+        self.unread_steering = unread = self._unread_steering()
+        if unread and self.on_unread_steering is not None:
+            self.on_unread_steering(unread)
 
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None

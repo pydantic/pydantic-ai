@@ -40,6 +40,7 @@ from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.menus.update_menu import VERSION
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.prompt_queue import QueuedPrompt
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import NOWHERE, Terminal
 from tests.pax.dialog_script import ScriptedDialogs
@@ -372,7 +373,7 @@ async def test_a_console_that_cannot_print_the_dropped_input_still_closes_the_se
     desk = Desk(tmp_path)
     async with desk.live.serving():
         b = desk.runtimes[(await desk.live.new(workspace=desk.folder('b'))).id]
-        b.session.unread_steering = ['caf\u00e9']
+        b._inbox._entries.append(QueuedPrompt('caf\u00e9'))  # pyright: ignore[reportPrivateUsage]
         shown = desk.live.shown_console = Console(file=io.StringIO())
 
         def unencodable(*args: object, **kwargs: object) -> None:
