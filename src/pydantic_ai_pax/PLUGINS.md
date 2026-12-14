@@ -1488,8 +1488,8 @@ coder` to keep a plain `delegate_task`. `open_stock_agent` turns it off; pass
 tagged `coder-task-control`, so a Pax build without it ignores a saved value
 instead of failing to load `coder`.
 
-`sub_agent_models` (saved as `delegate_models` before #16764, which still loads, as `session_recall` does for
-`conversation_search`) is an optional mapping from tool-facing keys to objects with `model`, optional
+`sub_agent_models` (saved as `delegate_models`, as `conversation_search` is as `session_recall`, so older builds
+sharing the settings database still read them) is an optional mapping from tool-facing keys to objects with `model`, optional
 `description`, and optional `settings` (the fields of `ModelSettingsForm`, except `base_url` and `api_key`, which are
 set in `/model settings`). For example,
 `{"custom": {"model": "chain:my-chain"}}` offers a user-defined `custom` menu option.

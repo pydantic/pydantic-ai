@@ -93,9 +93,6 @@ TASK_CONTROL_FEATURE = 'coder-task-control'
 DELEGATE_MODELS_FEATURE = 'coder-delegate-models'
 """Builds without the delegate model menu ignore its saved configuration."""
 
-SUB_AGENT_MODELS_FEATURE = 'coder-sub-agent-models'
-"""Builds that only know `delegate_models` ignore a saved `sub_agent_models`."""
-
 REVIEW_AGENT_FEATURE = 'coder-review-agent'
 """Builds without the Review specialist ignore its saved opt-in."""
 
@@ -105,8 +102,8 @@ REQUIRE_VERIFICATION_FEATURE = 'coder-require-verification'
 SESSION_RECALL_FEATURE = 'coder-session-recall'
 """Builds without session recall ignore its saved opt-out."""
 
-CONVERSATION_SEARCH_FEATURE = 'coder-conversation-search'
-"""Builds that only know `session_recall` ignore a saved `conversation_search`."""
+_SAVED_KEYS = {'conversation_search': 'session_recall', 'sub_agent_models': 'delegate_models'}
+"""Settings renamed for #16764, by the key they are saved under, which older builds read."""
 
 CACHE_NOTICES_FEATURE = 'coder-cache-notices'
 """Builds without prompt-cache notices ignore its saved preference."""
@@ -265,9 +262,12 @@ class CoderSettings(BaseModel):
 
     @model_serializer(mode='wrap')
     def _only_chosen(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
-        """Save only the settings someone chose, so menu edits never pin the other defaults."""
+        """Save only the settings someone chose, so menu edits never pin the other defaults.
+
+        Renamed settings keep their saved key, so every build sharing the database still reads them.
+        """
         dumped: dict[str, JsonValue] = handler(self)
-        return {key: value for key, value in dumped.items() if key in self.model_fields_set}
+        return {_SAVED_KEYS.get(key, key): value for key, value in dumped.items() if key in self.model_fields_set}
 
     def folders(self, *, home: Path) -> list[str]:
         """Explicit selections and project names precede automatic personal counterparts."""
@@ -488,10 +488,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         'task_control': [TASK_CONTROL_FEATURE],
         'skill_folders': [SKILL_FOLDERS_FEATURE],
         'disabled_skills': [DISABLED_SKILLS_FEATURE],
-        'sub_agent_models': [DELEGATE_MODELS_FEATURE, SUB_AGENT_MODELS_FEATURE],
+        'delegate_models': [DELEGATE_MODELS_FEATURE],
         'review_agent': [REVIEW_AGENT_FEATURE],
         'require_verification': [REQUIRE_VERIFICATION_FEATURE],
-        'conversation_search': [SESSION_RECALL_FEATURE, CONVERSATION_SEARCH_FEATURE],
+        'session_recall': [SESSION_RECALL_FEATURE],
         'cache_notices': [CACHE_NOTICES_FEATURE],
         'report_stale_files': [REPORT_STALE_FILES_FEATURE],
     }

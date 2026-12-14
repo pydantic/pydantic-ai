@@ -310,14 +310,15 @@ def test_delegate_menu_settings_validate_save_and_reset() -> None:
 
 
 def test_settings_saved_under_the_old_names_still_load() -> None:
-    """`delegate_models` and `session_recall`, saved before #16764, load as `sub_agent_models` and `conversation_search`."""
+    """`delegate_models` and `session_recall` load as `sub_agent_models` and `conversation_search`, and save back under
+    the old keys, which older builds read. Local settings validation: no model request, so no VCR."""
     settings = CoderSettings.model_validate(
         {'delegate_models': {'light': {'model': 'fixture:light'}}, 'session_recall': False}
     )
     assert settings.sub_agent_models['light'].model == 'fixture:light'
     assert settings.conversation_search is False
     assert {'sub_agent_models', 'conversation_search'} <= settings.model_fields_set
-    assert set(settings.model_dump()) >= {'sub_agent_models', 'conversation_search'}
+    assert settings.model_dump() == {'delegate_models': {'light': {'model': 'fixture:light'}}, 'session_recall': False}
 
 
 async def test_plugin_host_model_defaults_without_session() -> None:

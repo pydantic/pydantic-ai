@@ -2025,10 +2025,9 @@ async def test_saved_session_recall_loads_in_builds_with_and_without_the_feature
     source.apply(next(row for row in source.rows() if row.key == 'conversation_search'), 'false')
     await first.close('exit')
     requirements = store.plugin_requirements('coder')
-    assert isinstance(requirements, dict) and requirements['conversation_search'] == [
-        'coder-conversation-search',
-        'coder-session-recall',
-    ]
+    assert isinstance(requirements, dict) and requirements['session_recall'] == ['coder-session-recall']
+    assert store.plugins()[0].settings['session_recall'] is False, 'saved under the key older builds read'
+    assert 'conversation_search' not in store.plugins()[0].settings
 
     if not supported:
         monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'coder-session-recall'})
@@ -2039,7 +2038,7 @@ async def test_saved_session_recall_loads_in_builds_with_and_without_the_feature
     assert entry.loaded is not None
     assert entry.loaded.plugin.host.settings(CoderSettings).conversation_search is (not supported)
     assert entry.ignored == (
-        None if supported else 'coder: ignored saved conversation_search (needs coder-session-recall); using defaults.'
+        None if supported else 'coder: ignored saved session_recall (needs coder-session-recall); using defaults.'
     )
     assert store.plugins() == saved
     await second.close('exit')
@@ -2095,11 +2094,6 @@ async def test_saved_cache_notices_loads_in_builds_with_and_without_the_feature(
     )
     assert store.plugins() == saved
     await second.close('exit')
-
-
-def sub_agent_models(settings: dict[str, JsonValue]) -> JsonValue:
-    """`coder`'s saved sub-agent models, under the old `delegate_models` key until a build that knows both saves them."""
-    return settings.get('sub_agent_models', settings.get('delegate_models'))
 
 
 @pytest.mark.parametrize('supported', [True, False], ids=['this-build', 'older-build'])
@@ -2159,7 +2153,7 @@ async def test_delegate_models_survive_feature_downgrade_and_unrelated_edits(
     unrelated = next(row for row in source.rows() if row.key == 'unrestricted_filesystem')
     source.apply(unrelated, 'true')
     source.reset(unrelated)
-    assert sub_agent_models(store.plugins()[0].settings) == original
+    assert store.plugins()[0].settings['delegate_models'] == original
     assert store.plugins()[0].settings['review_agent'] is True
     if supported:
         row = next(row for row in source.rows() if row.key == 'sub_agent_models')
@@ -2175,7 +2169,7 @@ async def test_delegate_models_survive_feature_downgrade_and_unrelated_edits(
         assert store.plugins() == saved
     await loader.close('exit')
     reopened = SettingsStore(store.path)
-    assert sub_agent_models(reopened.plugins()[0].settings) == original
+    assert reopened.plugins()[0].settings['delegate_models'] == original
     assert reopened.plugins()[0].settings['review_agent'] is True
 
 

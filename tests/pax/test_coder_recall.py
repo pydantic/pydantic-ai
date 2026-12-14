@@ -1030,8 +1030,8 @@ async def test_real_sessions_catalog_searches_without_triggering_namer_backfill(
         sessions.close()
 
 
-async def test_session_recall_setting_disables_tool_when_false(tmp_path: Path) -> None:
-    """`CoderSettings.session_recall` defaults to `True`; setting it to `False` omits `search_conversation_history`."""
+async def test_conversation_search_setting_disables_tool_when_false(tmp_path: Path) -> None:
+    """`CoderSettings.conversation_search` defaults to `True`; saving `session_recall: false` omits `search_conversation_history`."""
     assert CoderSettings().conversation_search is True
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
