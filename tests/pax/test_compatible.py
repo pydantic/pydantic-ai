@@ -319,7 +319,7 @@ async def test_saved_vllm_connection_keeps_working_and_migrates(
     legacy = compatible.model('vllm:my/model')
     assert isinstance(legacy, OpenAIChatModel)
     assert (legacy.system, legacy.base_url, legacy.client.api_key) == (
-        'openai-compatible',
+        'vllm',
         'http://lab:8000/v1/',
         'lab-secret',
     )

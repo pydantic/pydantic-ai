@@ -140,6 +140,8 @@ async def discover(
     """Each served model's name and context length; query only the requested endpoint, never across redirects."""
     token = await to_thread.run_sync(partial(resolve_key, token=connection.token), abandon_on_cancel=True)
     if provider == ANTHROPIC:
+        # Anthropic's List Models API (https://docs.anthropic.com/en/api/models-list) requires `anthropic-version`
+        # and returns 20 models unless asked for up to 1000; later pages (`has_more`) are not fetched.
         headers = {'anthropic-version': '2023-06-01', **({'x-api-key': token} if token else {})}
         params = {'limit': 1000}
     else:
@@ -194,8 +196,9 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
         # The Anthropic SDK adds `/v1` itself; the key placeholder keeps `ANTHROPIC_API_KEY` from being sent.
         root = (base_url or api_url(connection.url)).rstrip('/').removesuffix('/v1')
         return AnthropicModel(ref.name, provider=AnthropicProvider(base_url=root, api_key=key))
+    # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back.
     openai = RetryingProvider(
-        OPENAI, base_url=base_url or api_url(connection.url), api_key=key, profile=VLLMProvider.model_profile
+        ref.provider, base_url=base_url or api_url(connection.url), api_key=key, profile=VLLMProvider.model_profile
     )
     return OpenAIChatModel(ref.name, provider=openai)
 
