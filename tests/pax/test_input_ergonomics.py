@@ -515,6 +515,7 @@ async def test_remembered_follow_up_queues_the_draft_without_routing() -> None:
 
 async def test_batch_requires_explicit_next_question_intent_and_paste_never_selects() -> None:
     async with editor() as (live, _, _):
+        live.questions.preference = lambda: 'answer'
         responses: list[AskUserResponse] = []
 
         async def ask() -> None:
