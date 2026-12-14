@@ -978,8 +978,8 @@ def test_mutually_recursive_non_object_defs_render_in_any_order():
     )
 
 
-def test_a_long_chain_of_non_object_defs_resolves_without_extra_stack_frames_per_level():
-    """Resolving a def adds no stack frames per level, so a chain of a few hundred defs still renders."""
+def test_a_long_chain_of_non_object_defs_resolves_within_the_recursion_limit():
+    """A chain of 250 non-object defs, each one `allOf` member of the one before, renders within the recursion limit."""
     depth = 250
     defs: dict[str, Any] = {f'D{i}': {'allOf': [{'$ref': f'#/$defs/D{i + 1}'}]} for i in range(depth)}
     defs[f'D{depth}'] = {'type': 'string'}
@@ -1086,7 +1086,7 @@ def test_doubling_chain_through_object_fields_stops_at_the_limit(monkeypatch: py
     assert 'Any' in str(sig.params['x'].type)
 
 
-def _ref(name: str) -> dict[str, Any]:
+def _ref(name: str) -> dict[str, str]:
     return {'$ref': f'#/$defs/{name}'}
 
 
@@ -1095,7 +1095,9 @@ def test_values_the_resolver_does_not_read_do_not_count_toward_the_limit(monkeyp
     """The limit counts inline resolutions, so a def with a large payload under an unread keyword still renders."""
     # A count of the values in a def would pass the limit with this payload.
     monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
-    payload: Any = {'Z': {'enum': list(range(300))}} if keyword == '$defs' else list(range(300))
+    payload: list[int] | dict[str, dict[str, list[int]]] = (
+        {'Z': {'enum': list(range(300))}} if keyword == '$defs' else list(range(300))
+    )
     sig = FunctionSignature.from_schema(
         name='payload',
         parameters_schema={
