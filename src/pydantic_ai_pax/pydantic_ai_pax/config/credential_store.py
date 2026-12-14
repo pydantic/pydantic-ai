@@ -10,7 +10,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Generator
-from contextlib import closing, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from functools import cache
 from pathlib import Path
 
@@ -19,7 +19,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from keyring.errors import InitError, KeyringError, KeyringLocked, NoKeyringError, PasswordDeleteError, PasswordSetError
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.config.private_files import write_private as _write_private
+from pydantic_ai_pax.config.private_files import file_lock, write_private as _write_private
 from pydantic_ai_pax.paths import config_dir
 
 _SERVICE = 'pydantic-ai-pax'
@@ -185,11 +185,8 @@ def credential_lock(*, account: str, busy: str) -> Generator[None]:
 
     `busy` is the error shown when the lock cannot be taken, so it can name what to close.
     """
-    path = credentials_path(account=account).with_suffix('.lock')
-    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with closing(sqlite3.connect(path, timeout=20)) as connection, connection:
-            connection.execute('BEGIN IMMEDIATE')
+        with file_lock(credentials_path(account=account).with_suffix('.lock')):
             yield
     except sqlite3.Error:
         raise UserError(busy) from None

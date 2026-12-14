@@ -1,17 +1,26 @@
 """The web UI's orchestrator chat over HTTP and the WebSocket: its own agent, conversation, questions, and file."""
 
 import json
+import os
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TypeVar
 
 import anyio
+import pytest
 from starlette.testclient import WebSocketTestSession
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_pax.builtin_plugins.web.orchestrator import HISTORY, Orchestrator, read_saved
+from pydantic_ai_pax.builtin_plugins.web.orchestrator import (
+    HISTORY,
+    ChatChanged,
+    Orchestrator,
+    read_saved,
+    write_saved,
+)
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
     ItemAdded,
@@ -25,6 +34,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     TurnStarted,
 )
 from pydantic_ai_pax.config import PluginSettings
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     record_less_json,
@@ -154,7 +164,7 @@ def test_a_conversation_it_cannot_save(make_web: MakeWeb) -> None:
         ended = orchestrator_until(socket, TurnEnded)[1]
         assert ended.outcome == 'failed' and ended.error is not None
         assert ended.error.startswith('The orchestrator chat could not be saved: ')
-        assert list(path.parent.iterdir()) == [path]
+        assert sorted(path.parent.iterdir()) == [path.with_name(f'.{HISTORY}.lock'), path]
         kept = web_.get('/api/orchestrator/state').json()['items']
         assert [item['kind'] for item in kept] == ['user', 'assistant']
         path.rmdir()
@@ -291,3 +301,107 @@ def test_a_turn_another_clai_overtook_is_not_kept(make_web: MakeWeb) -> None:
         error='Another Pax process changed the orchestrator chat during this turn, so it was not kept.',
     )
     assert web_.get('/api/orchestrator/state').json()['items'] == [], "the other Pax's new chat stands"
+
+
+def test_a_turn_another_process_overtook_shows_that_chat(make_web: MakeWeb) -> None:
+    """The page gets the other Pax's chat in place of the dropped turn, though no message of that Pax reached it."""
+    web_ = orchestrated(make_web)
+    path = web_.plugin.service.orchestrator.path
+    other: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='From the other Pax')])]
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        web_.post('/api/orchestrator/input', {'text': 'Work until I stop you'})
+        orchestrator_until(socket, ItemAdded)
+        write_saved(path, other, revision=read_saved(path).revision)
+        web_.post('/api/orchestrator/interrupt')
+        seen, ended = orchestrator_until(socket, TurnEnded)
+    assert ended.outcome == 'failed'
+    *_, fresh = [event for event in seen if isinstance(event, OrchestratorState)]
+    assert [item.text for item in fresh.items] == ['From the other Pax']
+
+
+def test_concurrent_saves_are_serialized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A save checks and replaces the file under a cross-process lock, so of two from one revision only one lands."""
+    path = tmp_path / HISTORY
+    replacing, release = threading.Event(), threading.Event()
+    replace = os.replace
+
+    def slow_replace(source: str, target: Path) -> None:
+        replacing.set()
+        release.wait(timeout=READINESS_WAIT_TIMEOUT)
+        replace(source, target)
+
+    monkeypatch.setattr(os, 'replace', slow_replace)
+    outcomes: dict[str, str] = {}
+
+    def save(text: str) -> None:
+        try:
+            write_saved(path, [ModelRequest(parts=[UserPromptPart(content=text)])], revision=None)
+            outcomes[text] = 'saved'
+        except ChatChanged:
+            outcomes[text] = 'changed'
+
+    first = threading.Thread(target=save, args=('first',))
+    first.start()
+    assert replacing.wait(timeout=READINESS_WAIT_TIMEOUT)
+    second = threading.Thread(target=save, args=('second',))
+    second.start()
+    second.join(timeout=0.5)  # real-wait: without the lock, the second save lands in this time
+    release.set()
+    first.join()
+    second.join()
+    assert outcomes == {'first': 'saved', 'second': 'changed'}
+    assert prompt_of(read_saved(path).messages) == 'first'
+
+
+def test_a_save_retries_a_file_another_process_holds_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows refuses to replace a file another process is reading; the save tries again rather than failing."""
+    path = tmp_path / HISTORY
+    replace = os.replace
+    refusals = iter([PermissionError('in use')])
+
+    def sharing_violation(source: str, target: Path) -> None:
+        if (refusal := next(refusals, None)) is not None:
+            raise refusal
+        replace(source, target)
+
+    monkeypatch.setattr(os, 'replace', sharing_violation)
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.orchestrator.REPLACE_RETRIES', (0,))
+    write_saved(path, [ModelRequest(parts=[UserPromptPart(content='kept')])], revision=None)
+    saved = read_saved(path)
+    assert prompt_of(saved.messages) == 'kept'
+    # One that stays open fails the save, leaving the file as it was and no staging file.
+    refusals = iter([PermissionError('in use')] * 2)
+    with pytest.raises(PermissionError):
+        write_saved(path, [], revision=saved.revision)
+    assert read_saved(path) == saved
+    assert sorted(file.name for file in tmp_path.iterdir()) == [f'.{HISTORY}.lock', HISTORY]
+
+
+def test_a_save_it_cannot_lock(tmp_path: Path) -> None:
+    """A lock that can't be taken fails the save as an `OSError`, which the turn reports and keeps the chat for."""
+    (tmp_path / f'.{HISTORY}.lock').mkdir()
+    with pytest.raises(OSError, match=r'^could not lock it: '):
+        write_saved(tmp_path / HISTORY, [], revision=None)
+
+
+def test_a_long_chat_is_compacted_before_it_is_saved(make_web: MakeWeb) -> None:
+    """The orchestrator compacts its history as a session does, so its file and context stay bounded."""
+    web_ = orchestrated(make_web)
+    path = web_.plugin.service.orchestrator.path
+    long: list[ModelMessage] = []
+    for turn in range(40):
+        long += [
+            ModelRequest(parts=[UserPromptPart(content=f'hello {turn} ' + 'x' * 20_000)]),
+            ModelResponse(parts=[TextPart(content='y' * 20_000)]),
+        ]
+    write_saved(path, long, revision=None)
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        web_.post('/api/orchestrator/input', {'text': 'Say hello'})
+        assert orchestrator_until(socket, TurnEnded)[1].outcome == 'completed'
+    assert len(read_saved(path).messages) < len(long)

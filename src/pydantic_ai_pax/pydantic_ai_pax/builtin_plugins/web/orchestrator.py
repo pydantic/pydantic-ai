@@ -11,6 +11,7 @@ import asyncio
 import functools
 import hashlib
 import os
+import sqlite3
 import tempfile
 import time
 from collections.abc import Callable, Sequence
@@ -26,6 +27,8 @@ from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, repair_messages
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer
+from pydantic_ai_harness.compaction import SlidingWindowCompaction
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionSettings, build_threshold
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     EventTranslator,
@@ -42,6 +45,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     usage_info,
 )
 from pydantic_ai_pax.builtin_plugins.workspaces import configured
+from pydantic_ai_pax.config.private_files import file_lock
 from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import TurnOutcome
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
@@ -52,6 +56,9 @@ if TYPE_CHECKING:
 
 HISTORY = 'orchestrator.json'
 """The conversation's file in Pax's state directory."""
+
+REPLACE_RETRIES = (0.05, 0.1, 0.2, 0.4)
+"""Seconds to wait before each new try at replacing the file another process holds open."""
 
 INSTRUCTIONS = """\
 You are Pax's orchestrator. You manage workspaces: checkouts of a repository on their own branch, each \
@@ -99,20 +106,36 @@ def read_saved(path: Path) -> Saved:
 
 
 def write_saved(path: Path, messages: list[ModelMessage], *, revision: str | None) -> Saved:
-    """Replace `path` with `messages` through a new file only you can read; `ChatChanged` if it is not at `revision`."""
-    if _revision(path)[1] != revision:
-        raise ChatChanged
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Replace `path` with `messages` through a new file only you can read; `ChatChanged` if it is not at `revision`.
+
+    Checked and replaced under a lock every Pax takes to save it, so two saves from one revision can't both land.
+    """
     data = ModelMessagesTypeAdapter.dump_json(messages)
+    try:
+        with file_lock(path.with_name(f'.{HISTORY}.lock')):
+            if _revision(path)[1] != revision:
+                raise ChatChanged
+            _replace(path, data)
+    except sqlite3.Error as exc:
+        raise OSError(f'could not lock it: {exc}') from None
+    return Saved(messages=messages, revision=hashlib.sha256(data).hexdigest())
+
+
+def _replace(path: Path, data: bytes) -> None:
     descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f'.{HISTORY}.', suffix='.tmp')
     try:
         with os.fdopen(descriptor, 'wb') as file:
             file.write(data)
+        for delay in REPLACE_RETRIES:
+            try:
+                os.replace(name, path)
+                return
+            except PermissionError:  # Windows refuses while another process has `path` open.
+                time.sleep(delay)
         os.replace(name, path)
     except BaseException:
         os.unlink(name)
         raise
-    return Saved(messages=messages, revision=hashlib.sha256(data).hexdigest())
 
 
 class Orchestrator:
@@ -182,13 +205,17 @@ class Orchestrator:
             self._send(message)
 
     def agent(self) -> Agent[None, str]:
-        """The orchestrator's agent, made on first use: the workspace and session tools and `ask_user_question`."""
+        """The orchestrator's agent, made on first use: the workspace and session tools and `ask_user_question`.
+
+        It drops its oldest messages past the threshold a session compacts at, so its file and context stay bounded.
+        """
         if self._agent is None:
             from pydantic_ai_pax.builtin_plugins.web import session_tools
             from pydantic_ai_pax.builtin_plugins.web.workspace_tools import WorkspaceTools
 
             self._tools = WorkspaceTools(self.service)
             sessions = session_tools.SessionTools(self.host, publish=self._publish)
+            compaction = CompactionSettings()
             self._agent = Agent(
                 name='orchestrator',
                 deps_type=type(None),
@@ -197,6 +224,8 @@ class Orchestrator:
                     Capability[None](tools=[*self._tools.tools(), *sessions.tools()]),
                     AskUser[None](answerer=self.answerer),
                     NON_STRICT_SCHEMAS,
+                    build_threshold(compaction),
+                    SlidingWindowCompaction[None](keep_tokens=compaction.protected_tokens),
                 ],
             )
         return self._agent
@@ -259,8 +288,10 @@ class Orchestrator:
                     )
                     self._unsaved = None
             except ChatChanged:
-                # Not written over: what the other Pax saved is the chat now.
+                # Not written over: what the other Pax saved is the chat now, and the page shows it.
                 self._unsaved = None
+                self._saved = await to_thread.run_sync(read_saved, self.path)
+                self._send(self._state(self._saved.messages, await self.host.default_model_name()))
                 outcome, error = (
                     'failed',
                     'Another Pax process changed the orchestrator chat during this turn, so it was not kept.',
