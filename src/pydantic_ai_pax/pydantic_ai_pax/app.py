@@ -546,7 +546,7 @@ def _reload_shell(
 ) -> SessionRuntime[DepsT, OutputT]:
     """Reload Pax's modules and rebuild the session Pax started with from `last`, the session shown last.
 
-    A setting saved since `last` applied it, such as with `/config set`, takes the value `settings_for` starts
+    A setting saved since `last` applied it, such as with `pax config set`, takes the value `settings_for` starts
     Pax with, where launch flags and the project file still win; without `settings_for`, `last` keeps its own.
     """
     settings, usage_limits, project = last.context.settings, last.session.usage_limits, last.context.project

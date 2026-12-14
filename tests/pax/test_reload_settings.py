@@ -49,7 +49,7 @@ class Case:
     expected: object
     flag: str | None = None
     """The `--model` flag Pax was launched with."""
-    saved: dict[str, str | bool] = field(default_factory=dict[str, str | bool])
+    saved: dict[str, str | bool | int] = field(default_factory=dict[str, str | bool | int])
     """Settings saved outside the session, as `pax config set` from a shell saves them."""
     project: dict[str, bool] = field(default_factory=dict[str, bool])
     """What the project file sets, all of it safe display keys, which apply without approval."""
@@ -73,15 +73,17 @@ CASES = [
         expected=('openai-codex:gpt-6-astra', False),
     ),
     Case(
-        id='config-set-request-limit-applies',
-        commands=['/config set run.request_limit 7'],
+        id='saved-request-limit-applies',
+        saved={'run.request_limit': 7},
+        commands=[],
         read=_request_limit,
         expected=7,
     ),
     Case(
-        id='config-set-request-limit-applies-without-usage-limits',
+        id='saved-request-limit-applies-without-usage-limits',
         usage_limits=False,
-        commands=['/config set run.request_limit 7'],
+        saved={'run.request_limit': 7},
+        commands=[],
         read=_request_limit,
         expected=7,
     ),
