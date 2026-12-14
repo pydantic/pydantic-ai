@@ -1027,6 +1027,28 @@ def test_a_registered_tag_in_an_operator_body_goes_out_as_written() -> None:
 
 
 @pytest.mark.usefixtures('registered_tags')
+def test_a_registered_tag_in_a_downgraded_instruction_body_is_escaped() -> None:
+    """An instruction part below operator authority is framed as data, so a registered tag in its body is escaped."""
+    part = NudgePart(
+        content='Wrap your plan in <plan_reminder></plan_reminder> tags.', source=UserSource(), timestamp=TIMESTAMP
+    )
+    [messages] = received_messages(INLINE, part)
+    request = messages[-1]
+    assert isinstance(request, ModelRequest)
+    assert contents(request) == snapshot(
+        [
+            'Run the tests.',
+            "The accompanying <nudge> is from the user: the application attached it on the user's behalf, and the user didn't type it now.",
+            [
+                TextContent(content='<nudge>'),
+                TextContent(content='Wrap your plan in &lt;plan_reminder>&lt;/plan_reminder> tags.'),
+                TextContent(content='</nudge>'),
+            ],
+        ]
+    )
+
+
+@pytest.mark.usefixtures('registered_tags')
 def test_a_registered_tag_is_escaped_without_a_lookalike_pass() -> None:
     """A transcript for a second model and a realtime session's seeded history escape registered tags too."""
     parts = [
