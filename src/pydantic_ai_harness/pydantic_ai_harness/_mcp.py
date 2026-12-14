@@ -35,15 +35,18 @@ def credential(auth: str | None, *, env: str | None, service: str) -> str:
     return auth
 
 
-def check_url(url: str, *, owner: str, secret: str) -> None:
-    """Require an `https://` `url`, warning for a plain `http://` one, since `secret` travels in a header."""
+def check_url(url: str, *, owner: str, secret: str, allow_http: bool = False) -> None:
+    """Require an `https://` `url`, since `secret` travels in a header; a plain `http://` one raises unless `allow_http`.
+
+    With `allow_http`, a plain `http://` URL warns instead.
+    """
     # The URL is left out of both messages, as it may carry credentials.
     try:
         parts = urlsplit(url)
         scheme, hostname = parts.scheme, parts.hostname
     except ValueError:
         scheme = hostname = None
-    if scheme not in ('https', 'http') or (owner == 'GitHub' and scheme == 'http') or not hostname:
+    if scheme not in ('https', 'http') or (scheme == 'http' and not allow_http) or not hostname:
         raise UserError('`url` must be an `https://` URL. Pass `client` to connect another way.')
     if scheme == 'http':
         # Plain `http://` sends the secret unencrypted, even to a loopback host when an `HTTP_PROXY` is set.
