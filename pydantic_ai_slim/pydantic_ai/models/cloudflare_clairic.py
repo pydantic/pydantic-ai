@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from math import isfinite
-from typing import Literal, TypeGuard
+from typing import Any, Literal, TypeGuard
 
 import httpx2
 from pydantic import BaseModel, ConfigDict, GetJsonSchemaHandler, JsonValue, TypeAdapter, ValidationError
@@ -14,6 +16,7 @@ from pydantic_core import core_schema
 
 from .._http import to_httpx2_timeout
 from .._json_schema import InlineDefsJsonSchemaTransformer
+from .._run_context import RunContext
 from .._ssrf import DownloadTooLargeError
 from ..exceptions import ModelRequestRejectedError, UnexpectedModelBehavior, UserError
 from ..messages import (
@@ -41,7 +44,14 @@ from ..providers._cloudflare_http import send_request
 from ..providers.cloudflare import CloudflareProvider
 from ..settings import ModelSettings
 from ..usage import RequestUsage
-from . import Model, ModelRequestParameters, _download_item, check_allow_model_requests  # pyright: ignore[reportPrivateUsage]
+from . import (
+    CompletedStreamedResponse,
+    Model,
+    ModelRequestParameters,
+    StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
+    check_allow_model_requests,
+)
 
 __all__ = (
     'CloudflareClairicModel',
@@ -197,11 +207,10 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
     Use one structured output object. Python scalar and list types infer native field
     types; `ClairicField` adds native controls, and `ClairicNumberEstimate`,
     `ClairicDateEstimate` and `ClairicForecast` expose complete distributions in output.
-    Native nulls remain null. Tools, free-text generation and streaming are unsupported.
+    Native nulls remain null. Tools and free-text generation are unsupported. A streamed run yields the whole answer as one event.
 
     `provider_details` retains all native answers and uncertainty, `field_names` maps
-    wire IDs to output aliases. Spans index `state_text`, which is the exact text sent when the
-    provider omits it; `request_state` holds the text sent only when `state_text` differs from it.
+    wire IDs to output aliases. Spans index `state_text`, which is stored only when Cloudflare returns it.
     A single user text is sent verbatim; multipart history uses role/content JSON.
 
     `timeout`, `extra_headers` and `extra_body` are forwarded. Request structure cannot
@@ -322,7 +331,19 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
         body = _request_body(self._model_name, settings, state=state, fields=fields, images=images, documents=documents)
         http_request = self._build_request(body, settings)
         response = await send_request(self.client, http_request, model_name=self._model_name)
-        return self._model_response(response, fields=fields, field_names=field_names, state=state)
+        return self._model_response(response, fields=fields, field_names=field_names)
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        # The answers arrive in one piece, so the whole answer is the one event; a streamed run keeps working.
+        response = await self.request(messages, model_settings, model_request_parameters)
+        yield CompletedStreamedResponse(response, model_request_parameters=model_request_parameters, replay_events=True)
 
     def _build_request(self, body: dict[str, object], settings: CloudflareClairicModelSettings) -> httpx2.Request:
         timeout = settings.get('timeout')
@@ -352,7 +373,6 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
         *,
         fields: dict[str, dict[str, JsonValue]],
         field_names: dict[str, str],
-        state: str,
     ) -> ModelResponse:
         try:
             parsed = _clairic_response_adapter.validate_json(response.content)
@@ -372,11 +392,6 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
             values[field_names[wire_name]] = _answer_value(answer)
         details = result.model_dump(mode='json', exclude_unset=True)
         details['field_names'] = field_names
-        # Offsets index `state_text`; keep the submitted state only when Cloudflare returned different text, since a
-        # multi-turn state is the whole serialized history and each stored response would repeat it.
-        details.setdefault('state_text', state)
-        if details['state_text'] != state:
-            details['request_state'] = state
         return ModelResponse(
             parts=[TextPart(json.dumps(values, ensure_ascii=False))],
             model_name=self._model_name,
@@ -402,6 +417,8 @@ def _request_body(
     documents: list[str],
 ) -> dict[str, object]:
     body: dict[str, object] = {
+        # `model` is required by the input schema (https://developers.cloudflare.com/workers-ai/models/clairic/schema-input.json),
+        # which names the selector `clairic`; `clairic-flash` is not in its pattern but was accepted live on 2026-12-14.
         'model': model_name.rsplit('/', 1)[-1],
         'state': state,
         'fields': fields,

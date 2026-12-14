@@ -749,7 +749,7 @@ async def test_request_body_limit_rejects_before_http(monkeypatch: pytest.Monkey
     assert captured.requests == []
 
 
-async def test_settings_and_state_text_fallback():
+async def test_settings_and_absent_state_text():
     raw: dict[str, object] = {
         'result': {
             'model': 'clairic',
@@ -776,7 +776,9 @@ async def test_settings_and_state_text_fallback():
     assert body['reference_date'] == '2026-10-19'
     assert 'temperature' not in body
     assert response.finish_reason == 'stop'
-    assert response.provider_details is not None and response.provider_details['state_text'] == 'state'
+    # The submitted state is never copied into a response that Cloudflare returned no `state_text` for.
+    assert response.provider_details is not None and 'state_text' not in response.provider_details
+    assert 'request_state' not in response.provider_details
     assert response.provider_details['truncated'] is True
 
 
@@ -880,9 +882,6 @@ async def test_inference_selects_clairic_by_prefix(model_name: str, monkeypatch:
             f'cloudflare-clairic:{model_name}',
             provider_factory=lambda _: SystemOneProvider(base_url='https://example.com'),
         )
-    with pytest.raises(NotImplementedError, match='Streamed requests not supported'):
-        async with model.request_stream([], None, ModelRequestParameters()):
-            pass
 
 
 @pytest.mark.parametrize(
@@ -927,6 +926,36 @@ async def test_invalid_extra_body(extra_body: object):
     assert captured.requests == []
 
 
+async def test_streamed_run_yields_the_whole_answer_as_one_event():
+    raw: dict[str, object] = {
+        'result': {
+            'model': 'clairic',
+            'answers': {'x': {'type': 'text', 'value': 'café'}},
+            'truncated': False,
+            'usage': {'input_tokens': 2, 'output_tokens': 0},
+        },
+    }
+    captured = mock_model({}, raw=raw)
+
+    class Out(BaseModel):
+        x: str
+
+    async with captured.model.request_stream(
+        [ModelRequest.user_text_prompt('café')],
+        None,
+        params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+    ) as stream:
+        events = [event async for event in stream]
+        response = stream.get()
+    assert len(captured.requests) == 1
+    names = [type(event).__name__ for event in events]
+    assert names[0] == 'PartStartEvent'
+    assert names[-1] == 'PartEndEvent'
+    assert response.parts == [TextPart(content='{"x": "café"}')]
+    async with Agent(captured.model, output_type=Out).run_stream('café') as streamed:
+        assert await streamed.get_output() == Out(x='café')
+
+
 async def test_returned_state_is_preserved_independently_of_request():
     raw: dict[str, object] = {
         'result': {
@@ -947,7 +976,7 @@ async def test_returned_state_is_preserved_independently_of_request():
     details = response.provider_details
     assert details is not None
     assert details['state_text'] == 'Prefix café'
-    assert details['request_state'] == 'café'
+    assert 'request_state' not in details
     assert details['additional_metadata'] == {'retained': True}
     assert details['state_text'][7:11] == 'café'
     assert response.usage.details == {'image_tokens': 10, 'schema_tokens': 5, 'passes': 1}
