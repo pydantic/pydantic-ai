@@ -4,7 +4,7 @@ import dataclasses
 import inspect
 from dataclasses import dataclass
 from datetime import date
-from typing import Annotated, Any, cast
+from typing import Annotated, cast
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, Json, SecretStr, computed_field, with_config
@@ -889,19 +889,20 @@ async def test_only_capability_operation_payloads_after_processed_history_carry_
     from pydantic_ai.capabilities import durable_operation
     from pydantic_ai.durable_exec import CapabilityOperationParams
 
-    class BeforeModelRequest(AbstractCapability[Any]):
+    class BeforeModelRequest(AbstractCapability[None]):
         id = 'before'
 
         @durable_operation('before_model_request')
         async def before_model_request(  # pragma: no cover - only its declaration is used
-            self, ctx: RunContext[Any], request_context: ModelRequestContext
+            self, ctx: RunContext[None], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             return request_context
 
     agent = Agent(
         TestModel(),
         name='history-processed-transport',
-        capabilities=[BeforeModelRequest(), RenderWorkflows(Workflows())],
+        deps_type=type(None),
+        capabilities=[BeforeModelRequest(), RenderWorkflows[None](Workflows())],
     )
     runtime = RenderWorkflows.from_agent(agent)
     assert runtime is not None
@@ -910,12 +911,12 @@ async def test_only_capability_operation_payloads_after_processed_history_carry_
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
 
     unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
-    unset_context = cast(dict[str, Any], unset['run_context'])
+    unset_context = cast(dict[str, object], unset['run_context'])
     assert '_history_processed' not in unset_context
     assert not transport.load(unset, runtime=None).history_processed
 
     processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
-    processed_context = cast(dict[str, Any], processed['run_context'])
+    processed_context = cast(dict[str, object], processed['run_context'])
     assert processed_context['_history_processed'] is True
     assert {k: v for k, v in processed_context.items() if k != '_history_processed'} == unset_context
     assert transport.load(processed, runtime=None).history_processed
