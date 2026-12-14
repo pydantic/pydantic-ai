@@ -747,3 +747,17 @@ def test_an_unbound_key_keeps_the_projects_pane() -> None:
     widget.mode = 'projects'
     assert widget.handle_key('x') is None
     assert widget.mode == 'projects'
+
+
+@pytest.mark.parametrize('height', [3, 4])
+def test_short_frames_keep_the_footer(height: int) -> None:
+    widget, _ = browser()
+    assert widget.frame(width=200, height=height)[-1] == widget.footer()
+
+
+def test_tags_survive_a_long_subtitle_beside_the_location() -> None:
+    widget, _ = browser()
+    widget.entries[0] = replace(widget.entries[0], subtitle='race ' * 40)
+    widget.mode = 'sessions'
+    widget.query = 'Fix'
+    assert any('#tests' in line for line in widget.frame(width=80, height=12))

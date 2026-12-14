@@ -1493,3 +1493,13 @@ def test_releasing_the_inline_panel_mid_turn_moves_it_to_full_screen() -> None:
 
 def test_an_empty_transcript_view_has_one_unjoined_row_boundary() -> None:
     assert TranscriptView(TranscriptBuffer()).joins() == (False,)
+
+
+@pytest.mark.parametrize('control', ['\x1b]0;Auth refactor\x07', '\x1b]9;4;3\x07'])
+def test_title_and_progress_controls_do_not_force_a_full_repaint(control: str) -> None:
+    screen = Screen()
+    screen.surface.paint(ROWS)
+    screen.write(control)
+    assert screen.surface._previous is not None  # pyright: ignore[reportPrivateUsage]
+    screen.write('\x1b]11;#000000\x07')
+    assert screen.surface._previous is None  # pyright: ignore[reportPrivateUsage]

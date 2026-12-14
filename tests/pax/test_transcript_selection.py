@@ -90,6 +90,7 @@ class Selections(Plugin):
         ('\\[x](y) z', 'y z', '', 'y) z'),
         ('[[ab]( cd]( ef', 'ab cd ef', '', 'ab]( cd]( ef'),
         ('See [the docs][1] first', 'the docs first', '', 'the docs][1] first'),
+        ('[a [b][c]](https://example.com) example', 'a b example', '', 'a [b][c]](https://example.com) example'),
         ('See [docs](first) first now', 'first now', 'See docs ', 'first now'),
         ('a [b](c) d [e](f) b', 'b', 'a b d e ', 'b'),
         ('a [b](c d', 'c', '', 'c'),

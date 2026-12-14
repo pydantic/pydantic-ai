@@ -16,6 +16,7 @@ from prompt_toolkit.keys import Keys
 from pydantic import ValidationError
 from rich.console import RenderableType
 from rich.text import Text
+from termflow.ansi.utils import visible_length
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
@@ -39,6 +40,8 @@ from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
+from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
+from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
@@ -420,7 +423,7 @@ async def test_a_focused_question_names_the_composer_keys_once() -> None:
             assert 'F2 composer - Ctrl+J newline - Ctrl+C decline' in frame
             live.feed('3')  # Other: the menu's own footer now names Ctrl+C.
             frame = Text.from_ansi('\n'.join(live.frame())).plain
-            assert 'Enter submits - Esc back - Ctrl+C decline' in frame
+            assert 'Enter submit - Esc back - Ctrl+C decline' in frame
             assert frame.count('Ctrl+C decline') == 1
             live.feed('ctrl-c')
         assert responses[0].cancelled
@@ -1752,3 +1755,31 @@ async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_pa
             assert 'Unsupported terminal key report' not in '\n'.join(live.frame())
             live.feed('escape')
         assert not live.interrupts.active and live.notice == ''
+
+
+def test_focused_question_footer_fits_a_long_send_label() -> None:
+    questions = PromptQuestions(paint=lambda: None, preference=lambda: 'ask', remember=lambda _: None, show=print)
+    questions.menu = QuestionMenu(question=question_request().questions[0], position=1, total=1)
+    questions.focused = True
+    rows = questions.rows(width=50, height=20, send_label='Super+Shift+Enter')
+    assert all(visible_length(row) <= 50 for row in rows)
+
+
+def test_key_test_frame_survives_a_zero_width_terminal() -> None:
+    assert KeyTest().frame(width=0, height=5)
+
+
+async def test_steering_from_the_queue_panel_follows_the_response() -> None:
+    async with editor() as (live, _, _):
+        live.steer = steered = Steered()
+        live.submit('steer me')
+        for index in range(60):
+            live.output.write(f'line {index}\n')
+        live.paint()
+        live.feed('pageup')
+        assert live.output.view.anchor is not None
+        live.feed('f4')
+        await anyio.lowlevel.checkpoint()
+        live.feed('s')
+        assert steered == ['steer me'] and live.queued_prompts() == []
+        assert live.output.view.anchor is None

@@ -36,7 +36,7 @@ from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan, source_span
 from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
+from pydantic_ai_pax.ui.terminal_osc import recolours, scan_terminal_controls
 
 ENTER = '\x1b[?1049h\x1b[?25l\x1b[?7l'
 """Alternate screen, hidden cursor, and no autowrap, which `render_diff` assumes."""
@@ -180,6 +180,7 @@ class PromptSurface(io.StringIO):
 
         A write of controls alone repaints on the next frame instead of now: a palette change
         arrives as several writes, and a frame painted between them would split the sequence.
+        A title or progress update repaints nothing.
         """
         with self._lock:
             controls, content, self._held = scan_terminal_controls(self._held + text)
@@ -189,13 +190,15 @@ class PromptSurface(io.StringIO):
                 self.output.write(control)
             if controls:
                 self.output.flush()
+            recoloured = any(map(recolours, controls))
+            if recoloured:
                 # Every cell's colours changed, so the next frame repaints them all.
                 self._previous = None
             if content:
                 self.transcript.write(content)
                 self._partial = not content.endswith('\n')
                 self.changed()
-            elif controls:
+            elif recoloured:
                 self._dirty = True
         return len(text)
 

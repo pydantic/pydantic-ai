@@ -959,3 +959,11 @@ def test_rebind_restores_row_cache_budget_enforcement() -> None:
     for index in range(3):
         rebind_buf.rows(index, width=40)
     assert _cached_rows(rebind_buf) <= rebind_buf.max_lines
+
+
+def test_recolor_translates_the_base_style() -> None:
+    text = Text('muted', style=Style(color=TOKYO_MUTED, bold=True))
+    with theme.use(lambda: 'default', background='#000000'):
+        style = recolor(text, source='tokyo_night', target='default').style
+    assert isinstance(style, Style) and style.bold and style.color is not None
+    assert style.color.name == theme.GREY.lower()

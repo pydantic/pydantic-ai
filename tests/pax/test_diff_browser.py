@@ -21,6 +21,7 @@ from termflow.ansi.utils import visible_length
 from termflow.diff import DiffLine
 from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.keys import Key
+from termflow.tui.layout import truncate
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, WorkspaceRef
@@ -1703,3 +1704,8 @@ def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -
     browser.launch_editor(action)
     assert ran == []
     assert "hx would read the ':' in a:1.py as a line number." == browser.notice
+
+
+def test_a_four_row_frame_keeps_the_footer(tmp_path: Path) -> None:
+    browser, _ = make_browser(tmp_path)
+    assert browser.frame(width=80, height=4)[-1] == truncate(browser.footer(width=79), 79)
