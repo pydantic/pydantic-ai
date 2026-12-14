@@ -313,8 +313,11 @@ async def test_resume_under_wider_permissions_runs_without_asking(tmp_path: Path
         workspace, tmp_path / 'before', tmp_path / 'after', _removing_agent(ran)
     )
 
-    async def ask(held: PermissionRequest) -> PermissionDecision:
-        raise AssertionError('full mode must not ask')  # pragma: no cover
+    unexpected: list[object] = []
+
+    async def ask(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        unexpected.append(held)
+        return PermissionDecision(approved=False)
 
     resumed, output = _shell(
         workspace, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(ask),), permissions='full'
@@ -325,6 +328,7 @@ async def test_resume_under_wider_permissions_runs_without_asking(tmp_path: Path
     await resumed.close('exit')
     assert ran == [COMMAND]
     assert 'will be checked again under the current permissions' in output.getvalue()
+    assert unexpected == []
 
 
 async def test_resume_in_another_folder_falls_back_without_reasking(tmp_path: Path) -> None:
@@ -338,8 +342,11 @@ async def test_resume_in_another_folder_falls_back_without_reasking(tmp_path: Pa
         workspace, tmp_path / 'before', tmp_path / 'after', _removing_agent(ran)
     )
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        raise AssertionError('not expected')  # pragma: no cover
+    unexpected: list[object] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        unexpected.append(held)
+        return PermissionDecision(approved=False)
 
     resumed, _ = _shell(elsewhere, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(approve),))
     notice = await resumed.sessions.resume(conversation_id, allow_other_workspace=True)
@@ -349,6 +356,7 @@ async def test_resume_in_another_folder_falls_back_without_reasking(tmp_path: Pa
     assert await resumed.run() == 'exit'
     await resumed.close('exit')
     assert ran == []
+    assert unexpected == []
 
 
 async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path: Path) -> None:
@@ -365,8 +373,11 @@ async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path:
     assert reads == ['notes.txt']
     assert ran == []
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        raise AssertionError('not expected')  # pragma: no cover
+    unexpected: list[object] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        unexpected.append(held)
+        return PermissionDecision(approved=False)
 
     resumed, _output = _shell(
         workspace,
@@ -383,6 +394,7 @@ async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path:
     assert resumed.session.messages[-1].state == 'interrupted'
     assert reads == ['notes.txt']
     assert ran == []
+    assert unexpected == []
 
 
 async def test_startup_resume_reasks_pending_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -696,8 +708,11 @@ async def test_stale_run_pending_row_is_not_restored_or_previewed_as_pending(
         )
         conn.commit()
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        raise AssertionError('not expected')  # pragma: no cover
+    unexpected: list[object] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        unexpected.append(held)
+        return PermissionDecision(approved=False)
 
     resumed, _ = _shell(workspace, tmp_path / 'stale_after', _removing_agent(ran), plugins=(approval_handler(approve),))
     await resumed.sessions.resume(conversation_id)
@@ -716,6 +731,7 @@ async def test_stale_run_pending_row_is_not_restored_or_previewed_as_pending(
     assert 'Pending approvals:' not in previews[0]
     assert 'Unknown effects:' in previews[0]
     await resumed.close('exit')
+    assert unexpected == []
 
 
 async def test_late_clear_retries_delete_and_settle_under_lock(
@@ -742,8 +758,11 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
             entered_before_run.set()
             await anyio.sleep_forever()
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        raise AssertionError('not expected')  # pragma: no cover
+    unexpected: list[object] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        unexpected.append(held)
+        return PermissionDecision(approved=False)
 
     resumed, _ = _shell(
         workspace,
@@ -806,6 +825,7 @@ async def test_late_clear_retries_delete_and_settle_under_lock(
     await deleter.close('exit')
     assert delete_attempts
     assert await deleter_store.get(settled_row_id) is None
+    assert unexpected == []
 
 
 async def test_busy_resume_fork_does_not_restore_pending(tmp_path: Path) -> None:
@@ -948,8 +968,11 @@ async def test_start_fork_restores_pending_as_interrupted_with_matching_notice(t
         workspace, tmp_path / 'before', tmp_path / 'after', _removing_agent(ran)
     )
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        raise AssertionError('not expected')  # pragma: no cover
+    unexpected: list[object] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        unexpected.append(held)
+        return PermissionDecision(approved=False)
 
     shell, _ = _shell(workspace, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(approve),))
     notice = await shell.sessions.start(resume=conversation_id, fork=True)
@@ -961,6 +984,7 @@ async def test_start_fork_restores_pending_as_interrupted_with_matching_notice(t
     assert ran == []
     await shell.close('exit')
     assert ran == []
+    assert unexpected == []
 
 
 class _CancelTurnPlugin(Plugin):
@@ -1153,8 +1177,11 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
         reads.append('rich-1')
         return ToolReturn(return_value='ok', content='extra attachment note')
 
-    def run_cmd(command: str) -> str:
-        raise AssertionError('not expected')  # pragma: no cover
+    unexpected: list[object] = []
+
+    def run_cmd(command: str) -> str:  # pragma: no cover
+        unexpected.append(command)
+        return 'ran'
 
     rich_agent = Agent(
         streamed(respond_with_content),
@@ -1179,6 +1206,7 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
     await probe.close('exit')
     assert reads == ['rich-1']
     assert 'extra attachment note' not in str(probe.session.messages)
+    assert unexpected == []
 
 
 async def test_resumed_question_runs_native_token_answerer_inside_real_run(tmp_path: Path) -> None:
@@ -1352,8 +1380,11 @@ async def test_cancelled_resume_before_deferred_event_removes_pending_checkpoint
     assert early_store is not None
     assert await early_store.get(conversation_id) is None
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        raise AssertionError('not expected')  # pragma: no cover
+    unexpected: list[object] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        unexpected.append(held)
+        return PermissionDecision(approved=False)
 
     restarted, output = _shell(
         workspace, tmp_path / 'early_after', _removing_agent(ran), plugins=(approval_handler(approve),)
@@ -1365,17 +1396,16 @@ async def test_cancelled_resume_before_deferred_event_removes_pending_checkpoint
 
     assert ran == []
     assert f'Tool said: ran {COMMAND}' not in output.getvalue()
+    assert unexpected == []
 
 
 async def test_partial_settle_deletes_checkpoint_before_approved_call_runs(tmp_path: Path) -> None:
     """A handler settling only one of two held calls still deletes the row before it executes.
 
-    A custom `HandleDeferredToolCalls` that answers one of two held approvals leaves the other
-    for the run's `DeferredToolRequests` output (reachable when `approval_handler` is supplied:
-    `unattended_only` drops `DenyUnansweredInSession`). Core yields the results event before
-    running the approved call and the observer awaits the delete, so the row is already gone
-    while that call executes; a crash then cannot re-ask (and possibly re-run) a call that ran.
-    The unanswered second call is left pending instead of executing blind.
+    A custom `HandleDeferredToolCalls` answers one of two held approvals; the other then reaches
+    `approval_handler`, which denies it. Core yields the results event before running the approved
+    call and the observer awaits the delete, so the row is already gone while that call executes;
+    a crash then cannot re-ask (and possibly re-run) a call that ran.
     """
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -1578,8 +1608,11 @@ async def test_cancel_after_tool_executes_keeps_checkpoint_gone(tmp_path: Path) 
     # turn was cancelled after execution the checkpoint is already gone.
     assert await store.get(conversation_id) is None
 
-    async def approve_again(held: PermissionRequest) -> PermissionDecision:
-        raise AssertionError('not expected')  # pragma: no cover
+    unexpected: list[object] = []
+
+    async def approve_again(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        unexpected.append(held)
+        return PermissionDecision(approved=False)
 
     restarted, _ = _shell(
         workspace, tmp_path / 'cancel_after', blocking_agent, plugins=(approval_handler(approve_again),)
@@ -1587,6 +1620,7 @@ async def test_cancel_after_tool_executes_keeps_checkpoint_gone(tmp_path: Path) 
     await restarted.sessions.resume(conversation_id)
     assert restarted.session.pending_deferred is None
     assert ran == [COMMAND]
+    assert unexpected == []
 
 
 @pytest.mark.parametrize('approved', [True, False], ids=['approved', 'denied'])
@@ -1811,8 +1845,11 @@ async def test_resume_without_any_model_does_not_reask_pending(tmp_path: Path) -
         workspace, tmp_path / 'nomodel_before', tmp_path / 'nomodel_after', _removing_agent(ran)
     )
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        raise AssertionError('not expected')  # pragma: no cover
+    unexpected: list[object] = []
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
+        unexpected.append(held)
+        return PermissionDecision(approved=False)
 
     def run_command(command: str) -> str:  # pragma: no cover
         return f'ran {command}'  # pragma: no cover
@@ -1832,14 +1869,15 @@ async def test_resume_without_any_model_does_not_reask_pending(tmp_path: Path) -
 
     assert resumed.session.pending_deferred is not None
     assert 'Choose a model first' not in output.getvalue()
+    assert unexpected == []
 
 
 async def test_pending_row_on_non_running_summary_is_not_restored_but_flags_clear(tmp_path: Path) -> None:
-    """A live pending row whose summary already settled to a non-`running` outcome is not restored.
+    """A live pending row whose summary already finished (`completed`) is not restored.
 
-    The outcome guard in `PendingCheckpoint.restore` falls back to interrupted history (never re-asks)
-    while still flagging the checkpoint, so the next turn-path clear deletes the row instead of
-    leaving it forever.
+    The outcome guard in `PendingCheckpoint.restore` leaves the normal saved-history restore in place (the
+    history is kept as saved, and nothing is re-asked) while still flagging the checkpoint, so the next
+    turn-path clear deletes the row instead of leaving it forever.
     """
     workspace = tmp_path / 'work'
     workspace.mkdir()
