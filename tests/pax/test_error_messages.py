@@ -322,7 +322,7 @@ BEDROCK_ECHO = HTTPClientError(error=ValueError(ECHO.replace('Illegal', 'Invalid
             httpx2.LocalProtocolError(ECHO),
             str(httpx2.LocalProtocolError(ECHO)),
             f'{REDACTED} (model gpt-x, connect)',
-            id='raw-message-and-cause',
+            id='third-party-raw-message-and-cause',
         ),
         pytest.param(
             httpx.LocalProtocolError(ECHO),
@@ -334,7 +334,7 @@ BEDROCK_ECHO = HTTPClientError(error=ValueError(ECHO.replace('Illegal', 'Invalid
             BEDROCK_ECHO,
             str(BEDROCK_ECHO),
             f'An HTTP Client raised an unhandled exception: {REDACTED.replace("Illegal", "Invalid")} (model gpt-x, connect)',
-            id='bedrock-invalid-wording',
+            id='third-party-raw-message-invalid-wording',
         ),
     ],
 )
