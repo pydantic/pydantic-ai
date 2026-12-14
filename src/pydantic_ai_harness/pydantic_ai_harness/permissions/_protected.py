@@ -811,9 +811,16 @@ def _windows_scripts(words: list[str], raw: list[str]) -> list[str]:
 
 
 def _after_script_switch(program: str, words: list[str], raw: list[str], start: int) -> list[str] | None:
-    """The words after the first script switch following index `start`, for the shell `program`; `None` if none."""
+    """The scripts after the first script switch following index `start`, for the shell `program`; `None` if none.
+
+    A PowerShell's words that are no switch count too, as Windows PowerShell runs a positional word before the switch
+    as part of its command.
+    """
     flag = next((j for j in range(start + 1, len(words)) if _is_script_switch(program, words[j])), None)
-    return None if flag is None else list(dict.fromkeys(map(_script_text, raw[flag + 1 :])))
+    if flag is None:
+        return None
+    positional = _positional_scripts(words, raw, start) if program in _POWERSHELLS else []
+    return list(dict.fromkeys([*positional, *map(_script_text, raw[flag + 1 :])]))
 
 
 def _positional_scripts(words: list[str], raw: list[str], start: int) -> list[str]:
