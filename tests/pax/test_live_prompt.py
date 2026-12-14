@@ -1207,8 +1207,10 @@ async def test_a_mouse_drag_copies_the_transcript_without_touching_the_draft() -
         assert live.notice == '', 'the next key clears the notice'
 
 
-@pytest.mark.parametrize('key', ['alt-enter', 'ctrl-enter'])
-async def test_steering_returns_the_transcript_to_the_newest_output(key: str) -> None:
+@pytest.mark.parametrize(
+    ('key', 'windows'), [('alt-enter', False), ('ctrl-enter', True), ('alt-m', False), ('alt-m', True)]
+)
+async def test_steering_returns_the_transcript_to_the_newest_output(key: str, windows: bool) -> None:
     steered: list[str] = []
 
     def steer(text: str) -> bool:
@@ -1217,7 +1219,7 @@ async def test_steering_returns_the_transcript_to_the_newest_output(key: str) ->
 
     async with editor() as (live, _, _):
         live.steer = steer
-        live.ctrl_enter_steers = True
+        live.ctrl_enter_steers = windows
         for index in range(60):
             live.output.write(f'line {index}\n')
         live.paint()
