@@ -910,20 +910,23 @@ class TestCheapModelDefault:
         assert result.output == 'done'
         assert reviews == ['reviewed']
 
-    async def test_no_model_under_durable_execution_asks_for_an_explicit_model(self) -> None:
+    async def test_no_model_under_durable_execution_asks_for_an_explicit_model_before_any_request(self) -> None:
+        requests: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append('request')
+            return ModelResponse(parts=[TextPart('done')])
+
         agent: Agent[None, str] = Agent(
-            _outer_model(_danger()),
+            FunctionModel(respond),
             name='cheap_durable',
             deps_type=type(None),
             capabilities=[ApprovalReviewer[None](question='Could this cause harm?', id='r'), RecordingDurability()],
         )
 
-        @agent.tool_plain(requires_approval=True)
-        def danger(x: int) -> str:
-            raise NotImplementedError
-
         with pytest.raises(UserError, match='explicit `model`'):
             await agent.run('go')
+        assert requests == []
 
     def test_from_spec_model_is_optional(self) -> None:
         reviewer = ApprovalReviewer[None].from_spec(question='Could this cause harm?')

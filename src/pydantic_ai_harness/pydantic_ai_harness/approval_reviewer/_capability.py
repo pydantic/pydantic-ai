@@ -249,6 +249,11 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         tool_def = ctx.tool_manager.get_tool_def(call.tool_name) if ctx.tool_manager is not None else None
         return tool_def is not None and await matches_tool_selector(self.tools, ctx, tool_def)
 
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Reject a model-less reviewer inside a durable workflow or flow, before any budget is spent."""
+        if self.model is None and ctx.durability.active:
+            raise UserError('Under durable execution, `ApprovalReviewer` needs an explicit `model`.')
+
     async def _review_call(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ApprovalReview:
         """Ask the reviewer one typed question and map its answer to a decision.
 
@@ -257,8 +262,6 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         review, and the call goes to the person. Everything that reads run state a durable worker
         does not receive happens here, in orchestration context. Only the prompt crosses into `_ask`.
         """
-        if self.model is None and ctx.durability.active:
-            raise UserError('Under durable execution, `ApprovalReviewer` needs an explicit `model`.')
         args = call.args_as_dict()
         prompt = tool_call_prompt(
             ctx.messages,
