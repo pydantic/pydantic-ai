@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, get_args
+from typing import get_args
 
 import anyio
 import pytest
@@ -24,6 +24,7 @@ from pydantic_ai.capabilities import (
     DynamicCapability,
     HandleDeferredToolCalls,
     LocalWorkspace,
+    ValidatedToolArgs,
 )
 from pydantic_ai.exceptions import CallDeferred, SkipToolExecution
 from pydantic_ai.messages import (
@@ -780,8 +781,8 @@ class _Started(AbstractCapability[object]):
     started: anyio.Event
 
     async def before_tool_execute(
-        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> dict[str, Any]:
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
         if call.tool_name == 'shell':
             self.started.set()
         return args
