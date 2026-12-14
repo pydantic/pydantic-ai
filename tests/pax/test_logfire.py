@@ -196,15 +196,19 @@ async def test_a_managed_file_tags_every_run_span(
     managed = await anyio.to_thread.run_sync(load_managed_settings)
     assert managed is not None
     plugin = load_logfire(make_host())
+    agent = Agent(TestModel(), deps_type=type(None))
     try:
-        await Agent(TestModel(), deps_type=type(None)).run('go', capabilities=plugin.capabilities)
+        await plugin.dispatch(SessionStart(agent=agent))
+        await agent.run('go', capabilities=plugin.capabilities)
     finally:
         await close(plugin)
         managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
     expected = managed.span_attributes()
     assert {'pax.managed.source', 'pax.managed.fingerprint', 'pax.managed.version'} <= expected.keys()
-    spans = [span for span in recorder.spans() if operation(span) in {'invoke_agent', 'chat'}]
-    assert {operation(span) for span in spans} == {'invoke_agent', 'chat'}
+    spans = [
+        span for span in recorder.spans() if operation(span) in {'invoke_agent', 'chat'} or span.name == 'Pax session'
+    ]
+    assert {operation(span) or span.name for span in spans} == {'invoke_agent', 'chat', 'Pax session'}
     for span in spans:
         assert dict(span.attributes or {}).items() >= expected.items(), span.name
 

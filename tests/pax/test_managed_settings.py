@@ -462,6 +462,15 @@ def test_pax_config_refuses_a_locked_key_and_a_wider_mode(tmp_path: Path, store:
     assert config_command(store, ['set', 'run.tool_retries', '2'], managed=managed).startswith('Saved')
 
 
+def test_pax_config_reads_the_managed_file(run_cli: CliRunner, point_at: PointAt) -> None:
+    path = point_at({'requirements': {'locked': ['run.request_limit']}, 'defaults': {'run.request_limit': 9}})
+    for args in (['set', 'run.request_limit', '5'], ['reset', 'run.request_limit']):
+        refused = run_cli('config', *args)
+        assert refused.returncode != 0 and 'Locked by your organization' in refused.stderr
+    shown = run_cli('config', 'show')
+    assert shown.returncode == 0 and shown.stdout.startswith(f'Managed by your organization ({path})')
+
+
 def test_config_show_lists_managed_keys_first_and_warns_when_not_locked_down(
     tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -821,11 +830,18 @@ async def test_every_span_of_a_run_carries_the_managed_attributes(tmp_path: Path
         await agent.run('go')
     finally:
         instance.shutdown(timeout_millis=3000)
-    spans = [span for span in exporter.exported_spans if span.name in {'invoke_agent agent', 'running tool'}]
-    assert spans
-    for span in exporter.exported_spans:
-        if span.name == 'chat test' or span.name.startswith(('invoke_agent', 'running tool')):
-            assert dict(span.attributes or {}).items() >= attributes.items(), span.name
+    spans = [
+        span
+        for span in exporter.exported_spans
+        if (span.attributes or {}).get('gen_ai.operation.name') in {'invoke_agent', 'chat', 'execute_tool'}
+    ]
+    assert {str((span.attributes or {}).get('gen_ai.operation.name')) for span in spans} == {
+        'invoke_agent',
+        'chat',
+        'execute_tool',
+    }
+    for span in spans:
+        assert dict(span.attributes or {}).items() >= attributes.items(), span.name
 
 
 def test_the_attributes_name_the_file_the_fingerprint_and_whether_it_is_locked_down(tmp_path: Path) -> None:
