@@ -4904,7 +4904,8 @@ applies; disable the plugin to stop its instrumentation altogether.
 Agent runs and recorded UI interactions nest under a `Pax session` root span.
 Its `agent_session_id` attribute is the saved conversation ID.
 `/clear` selects a new root; `/resume` returns to that conversation's root if it
-was already opened by this plugin instance. Unloading the plugin ends its roots;
+was already opened by this plugin instance. Closing a live session ends its
+conversation's root, unless another live session holds it. Unloading the plugin ends its roots;
 reloading starts new traces with the same saved conversation IDs. A span is only
 exported when it ends, which a root does at exit, so each root also gets a
 `Pax session opened` log right away, carrying the same `agent_session_id` and
@@ -4923,9 +4924,11 @@ carries it. `user_tag` picks where it comes from. The default,
 the tag reveals nothing new to it. With a token from `LOGFIRE_TOKEN`, the
 credentials file, a token changed since setup, a setup made before this setting
 existed, or a server that does not report your email, roots are not tagged until
-you run the setup again. `git-email` uses `git config user.email` instead (Git
-is only queried with this choice; a missing email leaves the tag out), and
-`false` turns the tag off. Choose **User tag** in
+you run the setup again. `git-email` uses `git config user.email` instead, in
+each live session's workspace, so sessions in different repositories get their
+own email (Git is only queried with this choice; a missing email leaves the tag
+out, and a root that opened before Git answered is tagged then, with a second
+`Pax session opened` log), and `false` turns the tag off. Choose **User tag** in
 `/plugins configure observability`, or set `user_tag` in the plugin settings.
 Everything Pax records itself (session roots, UI records, and plugin load
 failures) uses the `pax` instrumentation scope (`clai2` before this release).

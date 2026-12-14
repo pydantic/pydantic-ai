@@ -151,7 +151,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         super().__init__(host, settings)
         self._unsubscribe: list[Callable[[], None]] = []
         self._emails: dict[Path, str | None] = {}
-        """Each live session workspace's user email, `None` until known: a Git email can differ per repository."""
+        """With `git-email`, each live session workspace's email, `None` until Git answers: repositories can differ."""
         self._identifying: set[Future[None]] = set()
         self._httpx_instrumentors: list[HTTPXClientInstrumentor | HTTPX2ClientInstrumentor] = []
         token, send_to_logfire = _destination(settings, host)
@@ -207,7 +207,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         self._session_tracing = SessionTracing(
             instance=self.instance,
             session_id=lambda: self.host.session_id,
-            email=lambda: self._emails.get(self.host.workspace),
+            email=self._email,
         )
         # UI records and plugin errors are Pax's own, so they share the session root's scope.
         self._pax = logfire.Logfire(config=self.instance.config, otel_scope=telemetry.SCOPE)
@@ -249,7 +249,8 @@ class LogfirePlugin(Plugin[LogfireSettings]):
 
     # The UI lifecycle goes only to this plugin's own instance: every enabled copy of the plugin hears these events.
     async def on_session_start(self, event: SessionStart) -> None:
-        await self._identify(self.host.workspace)
+        if self.settings.user_tag == 'git-email':
+            await self._identify(self.host.workspace)
         self._session_tracing.start()
         agent_instrumentation.claim(self.instrumentation.settings)
         if self.settings.httpx:
@@ -310,20 +311,31 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             if self.settings.ui_events:
                 self._pax.log('info', 'turn {outcome}', attributes={'outcome': event.outcome})
 
+    def _email(self) -> str | None:
+        """The email `user_tag` names for the current session: its workspace's Git email only with `git-email`."""
+        if self.settings.user_tag == 'git-email':
+            return self._emails.get(self.host.workspace)
+        account = self.settings.account
+        if self.settings.user_tag == 'logfire-account' and account is not None and account.token == self.settings.token:
+            return account.email
+        return None
+
     async def _identify(self, workspace: Path) -> None:
-        email = await _user_email(self.settings, workspace=workspace)
+        email = await git_email(cwd=workspace)
         self._emails[workspace] = email
         if email and self.host.live is not None:
             live = [session for session in self.host.live.listing() if session.workspace == workspace]
             self._session_tracing.identify(_held(live), email)
 
     def _live_changed(self, sessions: LiveSessions, loop: asyncio.AbstractEventLoop) -> None:
-        """End the roots of sessions that closed, and look up the email of each new workspace."""
+        """End the roots of sessions that closed, and with `git-email` look up each new workspace's email."""
         live = sessions.listing()
         # The last session left: `on_session_end` ends its root with the reason.
         if not live:
             return
         self._session_tracing.switch(_held(live))
+        if self.settings.user_tag != 'git-email':
+            return
         for workspace in {session.workspace for session in live} - self._emails.keys():
             self._emails[workspace] = None
             identifying = asyncio.run_coroutine_threadsafe(self._identify(workspace), loop)
@@ -363,16 +375,6 @@ class LogfirePlugin(Plugin[LogfireSettings]):
 def _held(live: Sequence[LiveSession]) -> set[str]:
     """The conversations `live` sessions hold."""
     return {session.session_id for session in live if session.session_id is not None}
-
-
-async def _user_email(settings: LogfireSettings, *, workspace: Path) -> str | None:
-    """The email `user_tag` names; Git is queried in `workspace` only when chosen."""
-    if settings.user_tag == 'git-email':
-        return await git_email(cwd=workspace)
-    account = settings.account
-    if settings.user_tag == 'logfire-account' and account is not None and account.token == settings.token:
-        return account.email
-    return None
 
 
 NOT_SENDING = (
