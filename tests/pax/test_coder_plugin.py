@@ -599,3 +599,21 @@ async def test_instructions_are_edited_over_several_lines() -> None:
     assert await edit(ScriptedDialogs([Back()])) == []
     assert await edit(ScriptedDialogs([Type(text='')])) == ['Reset Instructions.']
     assert host.settings(CoderSettings).instructions is None
+
+
+async def test_another_factory_under_the_coder_id_gets_no_built_in_defaults(tmp_path: Path) -> None:
+    (shipped,) = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(PluginSettings(id='coder', factory='pydantic_ai_pax.builtin_plugins.repo_context'))
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(shipped,),
+    )
+    await loader.load_all()
+    (entry,) = loader.entries()
+    assert entry.loaded is not None and entry.declaration.factory != shipped.factory
+    assert entry.loaded.host.default_settings == {}
+    await loader.unload('coder')
