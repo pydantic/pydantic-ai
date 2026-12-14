@@ -829,7 +829,7 @@ def _over_budget_ref_to_expr(
 
     A `$ref` inside another one's resolution re-raises, so the outermost one resolves to `Any`: that keeps one
     oversized tool from failing the listing of every tool. The types the abandoned resolution registered stay, so a
-    later reference reuses them as it would on `main`, and `from_schema` drops the ones nothing refers to.
+    later reference reuses them instead of building them again, and `from_schema` drops the ones nothing refers to.
     """
     if outer is not None:
         raise
@@ -853,8 +853,8 @@ def _without_types(expr: TypeExpr, types: set[int]) -> TypeExpr:
 def _drop_unreferenced_abandoned_types(referenced_types: dict[str, TypeSignature], roots: list[TypeExpr]) -> None:
     """Drop the types that `$ref`s past the limit registered and that the signature does not render.
 
-    A type is rendered when a root, or a type that no such `$ref` registered, reaches it. Every other type is
-    registered as on `main`, so none of them is dropped. A rendered type that names a type the `$ref`s left
+    A type is rendered when a root, or a type that no such `$ref` registered, reaches it. Every type registered
+    outside such a `$ref` is kept. A rendered type that names a type the `$ref`s left
     unfinished names `Any` instead, since that one is not rendered.
     """
     abandoned = _abandoned_types.get()

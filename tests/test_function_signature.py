@@ -1000,8 +1000,8 @@ def test_mutually_recursive_non_object_defs_render_in_any_order():
     )
 
 
-def test_a_long_chain_of_non_object_defs_resolves_as_deep_as_it_did_before_the_budget():
-    """Resolving a def adds no stack frames per level, so the deepest chain that renders is the one that rendered before."""
+def test_a_long_chain_of_non_object_defs_resolves_without_extra_stack_frames_per_level():
+    """Resolving a def adds no stack frames per level, so a chain of a few hundred defs still renders."""
     depth = 250
     defs: dict[str, Any] = {f'D{i}': {'allOf': [{'$ref': f'#/$defs/D{i + 1}'}]} for i in range(depth)}
     defs[f'D{depth}'] = {'type': 'string'}
@@ -1215,7 +1215,7 @@ def test_doubling_chain_through_object_fields_stops_at_the_limit(monkeypatch: py
 
 
 @pytest.mark.parametrize('order', [['x', 'y'], ['y', 'x'], ['x'], ['y']])
-def test_mutually_recursive_defs_near_the_limit_render_as_without_one(
+def test_mutually_recursive_defs_near_the_limit_render_the_same_in_every_property_order(
     monkeypatch: pytest.MonkeyPatch, order: list[str]
 ):
     """A def is resolved where it is referred to, with the defs being resolved cut, so no property order changes it."""
