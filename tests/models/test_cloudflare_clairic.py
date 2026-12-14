@@ -702,8 +702,9 @@ async def test_settings_and_state_text_fallback():
     body = json.loads(sent.content)
     assert body['reference_date'] == '2026-10-19'
     assert 'temperature' not in body
-    assert response.finish_reason == 'length'
+    assert response.finish_reason == 'stop'
     assert response.provider_details is not None and response.provider_details['state_text'] == 'state'
+    assert response.provider_details['truncated'] is True
 
 
 @pytest.mark.parametrize('key', ['model', 'state', 'fields', 'images', 'options'])

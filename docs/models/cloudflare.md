@@ -371,7 +371,7 @@ Source offsets index `state_text`. The adapter requests that text by default and
 submitted string as `request_state`; if Cloudflare omits `state_text`, submitted text is used. For one
 user text, `request_state` is the original text. Multipart conversation history is serialized as a JSON
 array of role/content entries, including system prompts, assistant text and validation retries. Inspect
-`state_text` before applying offsets to documents. Truncation sets the response finish reason to `length`.
+`state_text` before applying offsets to documents. `provider_details['truncated']` is `True` when Cloudflare reports a generated answer or list as invalid or incomplete; the finish reason stays `stop`, since Clairic has no output-token limit.
 
 ### Images, PDFs and request settings
 

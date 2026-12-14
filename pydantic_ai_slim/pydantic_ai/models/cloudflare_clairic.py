@@ -364,7 +364,10 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
             provider_response_id=response.headers.get('cf-ai-req-id'),
             provider_details=details,
             usage=_request_usage(result.usage),
-            finish_reason='length' if result.truncated else 'stop',
+            # `truncated` means a generated answer or list is invalid or incomplete, and the input is never truncated
+            # (https://developers.cloudflare.com/workers-ai/models/clairic/schema-output.json). That is not the
+            # output-token limit `'length'` means, so the flag stays in `provider_details`.
+            finish_reason='stop',
         )
 
 
