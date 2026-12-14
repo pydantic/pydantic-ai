@@ -148,22 +148,22 @@ keyword arguments; for a Plugin, it is validated against its settings model:
 The coding tools are the built-in plugin coder, listed as
 pydantic_ai_pax.builtin_plugins.coder (built-in): CoderPlugin, harness Coder
 plus Agent Skills, /skill-name commands, session recall, delegate models,
-Review, and cache notices. Edit it with /plugins configure coder. Never
-replace it with a bare pydantic_ai_harness.coder:Coder, which drops these, or
-add a second Coder. /plugins add coder replaces all its settings, so keep
+Review, and cache notices. Edit it with /plugins configure coder. Never replace
+it with a bare pydantic_ai_harness.coder:Coder, which drops these, or add a
+second Coder. /plugins add coder replaces all its settings, so keep
 "repo_context": false there; the repo_context built-in already reads AGENTS.md
 or CLAUDE.md from the launch directory, and Coder's bundled RepoContext would
-load it again. Pax enables task delegation in the stock Coder plugin. When the active plugin
-capabilities change, Pax rebuilds its stock agent before the next prompt with
-those capabilities bound to it. A delegated task gets a fresh conversation with
-the same plugin tools, instructions, and guardrails. Supplied agents are unchanged
-and still receive plugins per run; self-delegation on them requires capabilities
-bound at agent construction. Old pydantic_ai_harness.coder:Coder declarations
-that omit "sub_agents" keep delegation off; /plugins configure coder turns it
-on. To run without coding tools,
-/plugins disable coder; to stop reading the instruction file,
-/plugins disable repo_context. /plugins remove coder resets the
-built-in to its defaults rather than removing it. A repository's
+load it again. Pax enables task delegation in the stock Coder plugin. When the
+active plugin capabilities change, Pax rebuilds its stock agent before the next
+prompt with those capabilities bound to it. A delegated task gets a fresh
+conversation with the same plugin tools, instructions, and guardrails. Supplied
+agents are unchanged and still receive plugins per run; self-delegation on them
+requires capabilities bound at agent construction. Old
+pydantic_ai_harness.coder:Coder declarations that omit "sub_agents" keep
+delegation off; /plugins configure coder turns it on. To run without coding
+tools, /plugins disable coder; to stop reading the instruction file,
+/plugins disable repo_context. /plugins remove coder resets the built-in to its
+defaults rather than removing it. A repository's
 .pax/settings.json (or .clai/) declares plugins; they show as (project), rank
 above built-ins, and stay off until /plugins enable NAME. Its "hooks" table
 (commands run before and after tool calls and as a turn starts and ends) is the
