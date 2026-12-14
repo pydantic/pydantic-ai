@@ -213,8 +213,9 @@ def _unwrap_single_parameter(masked: JsonValue, baseline: _Comparable, diff: _Di
     """A tool with a single model parameter receives the model's arguments under its name: look inside it."""
     if isinstance(baseline, dict) and isinstance(masked, dict) and len(baseline) == 1:
         [(key, value)] = baseline.items()
-        if isinstance(value, dict) and key not in masked:
-            return value, diff.get(key) if isinstance(diff, dict) else diff
+        fields = value.fields if isinstance(value, _Struct) else value
+        if isinstance(fields, dict) and key not in masked:
+            return fields, diff.get(key) if isinstance(diff, dict) else diff
     return baseline, diff
 
 

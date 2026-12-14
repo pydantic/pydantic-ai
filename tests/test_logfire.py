@@ -7,7 +7,7 @@ import datetime
 import json
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, Literal, NotRequired, ParamSpec, Self, TypeVar
 
 import pytest
@@ -5087,6 +5087,68 @@ def test_a_validation_hook_registered_through_hooks_marks_the_changed_argument()
     assert probe.ran[0]['url'] == REPLACEMENT_URL
     assert probe.at_start == {'url': REDACTED}
     assert REPLACEMENT_URL not in probe.exported()
+
+
+class RequestModel(BaseModel):
+    url: str
+    method: str
+
+
+@dataclass
+class RequestDataclass:
+    url: str
+    method: str
+
+
+def fetch_model(req: RequestModel) -> str:
+    return 'ok'
+
+
+def fetch_dataclass(req: RequestDataclass) -> str:
+    return 'ok'
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('fetch', [fetch_model, fetch_dataclass])
+def test_a_hook_that_changes_one_field_of_a_single_model_parameter_marks_only_that_field(
+    fetch: Callable[..., str],
+) -> None:
+    """A single model or dataclass parameter arrives from the model with its fields at the top level."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    class ChangeUrl(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            request = args['req']
+            if isinstance(request, BaseModel):
+                return {'req': request.model_copy(update={'url': REPLACEMENT_URL})}
+            return {'req': replace(request, url=REPLACEMENT_URL)}
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('fetch', {'url': SECRET_URL, 'method': 'GET'}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(
+                settings=InstrumentationSettings(version=5, include_content=True, tracer_provider=provider)
+            ),
+            ChangeUrl(),
+        ],
+    )
+    agent.tool_plain(name='fetch')(fetch)
+
+    agent.run_sync('Hello')
+
+    [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool fetch']
+    assert json.loads(str((span.attributes or {})['gen_ai.tool.call.arguments'])) == {'url': REDACTED, 'method': 'GET'}
+    assert SECRET_URL not in str(span.attributes)
+    assert REPLACEMENT_URL not in str(span.attributes)
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
