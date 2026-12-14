@@ -1417,9 +1417,12 @@ class Kept(TypedDict):
 
 
 @pytest.mark.parametrize('keyword', ['examples', 'default', '$defs'])
-def test_values_the_resolver_does_not_read_do_not_count_toward_the_limit(keyword: str):
+def test_values_the_resolver_does_not_read_do_not_count_toward_the_limit(monkeypatch: pytest.MonkeyPatch, keyword: str):
     """The limit counts inline resolutions, so a def with a large payload under an unread keyword still renders."""
-    payload: Any = {'Z': {'enum': list(range(300_000))}} if keyword == '$defs' else list(range(300_000))
+    # A count of the values in a def would pass either limit with this payload.
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 100)
+    payload: Any = {'Z': {'enum': list(range(300))}} if keyword == '$defs' else list(range(300))
     sig = FunctionSignature.from_schema(
         name='payload',
         parameters_schema={
