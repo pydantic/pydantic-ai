@@ -1728,8 +1728,8 @@ holds a `ResetNoticePart`, since an earlier reset's notice still names its tools
 whose run the fork kept, copied when the session shows the fork (`on_session_start`, `on_conversation_changed`), or
 at its first run in a `before_run` hook for a fork that runs unshown. The source is read from the conversation ID
 the fork's copied messages carry, since no plugin moment reports a fork. `on_conversation_deleted` deletes a
-conversation's log whatever the strategy. A saved `reset` is tagged `compaction-reset` (only that value, so a
-build without it keeps a saved `truncation`). With `summarization` and `native` on (the default, tagged
+conversation's log whatever the strategy. A saved `reset` is tagged `compaction-reset`, and a saved `sliding_window` (formerly
+`truncation`, still accepted) `compaction-sliding-window`, so a build without either summarises instead. With `summarization` and `native` on (the default, tagged
 `compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
 prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,

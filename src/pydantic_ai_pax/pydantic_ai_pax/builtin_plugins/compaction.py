@@ -32,6 +32,7 @@ from pydantic import (
     Field,
     JsonValue,
     SerializerFunctionWrapHandler,
+    field_validator,
     model_serializer,
 )
 
@@ -98,12 +99,20 @@ class CompactionSettings(BaseModel):
     """What `/plugins add compaction pydantic_ai_pax.builtin_plugins.compaction '{...}'` may override."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    strategy: Literal['summarization', 'truncation', 'reset'] = Field(
+    strategy: Literal['summarization', 'sliding_window', 'reset'] = Field(
         default='summarization',
-        description='`summarization` summarises older messages and falls back to truncation; `truncation` only drops '
+        description='`summarization` summarises older messages and falls back to a sliding window; `sliding_window` '
+        '(formerly `truncation`, still accepted) only drops '
         'them; `reset` clears the conversation without a model call and points the model at a work log of its '
         'earlier tool calls.',
     )
+
+    @field_validator('strategy', mode='before')
+    @classmethod
+    def renamed_strategy(cls, value: object) -> object:
+        """Read `truncation`, the name before #16764, as `sliding_window`."""
+        return 'sliding_window' if value == 'truncation' else value
+
     threshold: float = Field(
         default=0.85,
         gt=0,
@@ -182,6 +191,9 @@ NATIVE_COMPACTION_FEATURE = 'compaction-native'
 RESET_STRATEGY_FEATURE = 'compaction-reset'
 """Builds without it would reject a saved `strategy` of `reset`, so they drop it and summarize."""
 
+SLIDING_WINDOW_STRATEGY_FEATURE = 'compaction-sliding-window'
+"""Builds that only know `truncation` would reject a saved `strategy` of `sliding_window`, so they drop it and summarize."""
+
 WORK_LOGS = 'work-logs'
 """The `reset` strategy's work logs' folder, beside the settings database and `sessions.db`: one file per conversation."""
 
@@ -192,10 +204,13 @@ def _was_reset(messages: Sequence[ModelMessage]) -> bool:
 
 
 def requirements(settings: CompactionSettings) -> Mapping[str, Sequence[str]]:
-    """`CompactionPlugin.requires`, with `strategy` tagged only while it is `reset`, so builds without it keep the others."""
-    if settings.strategy != 'reset':
+    """`CompactionPlugin.requires`, with `strategy` tagged while it is `reset` or `sliding_window`, which older builds lack."""
+    feature = {'reset': RESET_STRATEGY_FEATURE, 'sliding_window': SLIDING_WINDOW_STRATEGY_FEATURE}.get(
+        settings.strategy
+    )
+    if feature is None:
         return CompactionPlugin.requires
-    return {**CompactionPlugin.requires, 'strategy': [RESET_STRATEGY_FEATURE]}
+    return {**CompactionPlugin.requires, 'strategy': [feature]}
 
 
 class CompactionSource(ModelFieldSource[CompactionSettings]):
@@ -226,7 +241,7 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
         recall_note = f'Currently inactive while {owner} provides conversation search.' if owner is not None else ''
         return (
             self._compact_at(),
-            row('strategy', 'Strategy', ('summarization', 'truncation', 'reset')),
+            row('strategy', 'Strategy', ('summarization', 'sliding_window', 'reset')),
             row('protected_tokens', 'Protected tokens'),
             row('context_window', 'Context window'),
             row('summarization_model', 'Summarization model'),

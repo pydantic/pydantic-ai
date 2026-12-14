@@ -2957,7 +2957,7 @@ class TestLocalCli:
 class TestCompaction:
     """Compacting a sandboxed conversation must not move it back to this machine."""
 
-    @pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+    @pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
     @pytest.mark.parametrize('trailing', ['! command', 'cancelled turn', 'none'])
     async def test_compact_keeps_the_sandbox(
         self, checkout: Path, provider: FakeProvider, strategy: str, trailing: str
