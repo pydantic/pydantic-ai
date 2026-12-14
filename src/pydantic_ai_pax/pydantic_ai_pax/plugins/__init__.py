@@ -244,7 +244,7 @@ class Conversation(Protocol):
         ...
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
-        """Swap the retained history, as `/compact` does after summarising it."""
+        """Swap the retained history in memory; `commit_messages` also persists and publishes it."""
         ...
 
     async def resolved_model(self) -> Model | str | None:

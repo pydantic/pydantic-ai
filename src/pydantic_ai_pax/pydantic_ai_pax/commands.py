@@ -290,14 +290,16 @@ class Commands(Completer):
 
     def runs_ahead(self, text: str) -> bool:
         """Whether `text` names an available `ahead` command, which queues before prompts."""
-        command = self.get(text.split(maxsplit=1)[0][1:]) if is_command_input(text) else None
+        command = self._named(text)
         return command is not None and command.ahead
 
     def runs_live(self, text: str) -> bool:
         """Whether `text` names an available command that keeps the editor live while it runs."""
-        parts = text.removeprefix('/').split(maxsplit=1)
-        command = self._commands.get(parts[0]) if parts else None
-        return command is not None and command.live and command.available()
+        command = self._named(text)
+        return command is not None and command.live
+
+    def _named(self, text: str) -> Command | None:
+        return self.get(text.split(maxsplit=1)[0][1:]) if is_command_input(text) else None
 
     async def execute_async(self, text: str) -> str:
         """Await asynchronous plugin commands without blocking the event loop.
@@ -463,8 +465,8 @@ def config_completions(args: list[str]) -> Iterable[str]:
 
 
 PLUGINS_USAGE = (
-    'Usage: plugins list|add ID MODULE[:ATTR] [JSON]|enable ID|disable ID|remove ID'
-    '\nGit repositories can be installed only inside a Pax session: /plugins add GIT_URL'
+    'Usage: /plugins [list|add GIT_URL|add ID MODULE[:ATTR] [JSON]|enable ID|disable ID|remove ID|reload ID'
+    '|configure ID]'
 )
 _SHELL_PLUGINS_USAGE = (
     'Usage: plugins list\nAdd, enable, disable, or remove plugins with /plugins inside a Pax session.'

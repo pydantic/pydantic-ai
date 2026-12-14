@@ -499,3 +499,16 @@ def test_credentials_in_an_address_are_rejected_without_echoing_them() -> None:
     with pytest.raises(ValueError, match='Leave credentials out of the address') as error:
         parse_destination('https://mike:hunter2@logfire.example.com')
     assert 'hunter2' not in str(error.value)
+
+
+async def test_the_write_token_path_escapes_project_names() -> None:
+    paths: list[bytes] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.raw_path)
+        return httpx.Response(200, json={'token': 'pylf'})
+
+    project = logfire_setup.Project(organization_name='a b', project_name='x/y?z')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
+        assert await logfire_setup._write_token(http, 'https://logfire.example', 'user', project) == 'pylf'  # pyright: ignore[reportPrivateUsage]
+    assert paths == [b'/v1/organizations/a%20b/projects/x%2Fy%3Fz/write-tokens/']

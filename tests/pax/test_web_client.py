@@ -21,6 +21,9 @@ from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     ApprovalInfo,
+    Dialog,
+    DialogOpened,
+    DialogShown,
     Item,
     MenuEdited,
     Option,
@@ -292,6 +295,14 @@ async def test_a_command_that_starts_ahead_of_an_earlier_prompt(monkeypatch: pyt
     view.apply(TurnStarted(item=None))
     view.apply(TurnEnded(outcome='completed'))
     assert await view.wait(timeout=0) == 'idle'
+
+
+def test_a_wait_dialog_shows_its_latest_text() -> None:
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+    view.apply(DialogOpened(dialog=Dialog(id='d', kind='wait', title='Sign in')))
+    view.apply(DialogShown(id='d', text='Code: 1234'))
+    view.apply(DialogShown(id='gone', text='ignored'))
+    assert view.dialogs == {'d': Dialog(id='d', kind='wait', title='Sign in', shown='Code: 1234')}
 
 
 async def test_messages_without_a_snapshot_or_a_prompt() -> None:

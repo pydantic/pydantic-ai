@@ -207,7 +207,7 @@ export const api = {
     call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/settings`, { changes, reset }),
   pluginMenu: (name: string) => call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/menu`),
   task: (id: string) => call<TaskTranscript>('GET', `/api/tasks/${id}`),
-  taskAction: (id: string, action: 'stop' | 'background') => call<void>('POST', `/api/tasks/${id}/${action}`),
+  taskAction: (id: string, action: 'stop' | 'background' | 'resume') => call<void>('POST', `/api/tasks/${id}/${action}`),
   steer: (id: string, text: string) => call<{ steered: boolean }>('POST', `/api/tasks/${id}/steer`, { text }),
   /** Run a finished task again with `text` as your message, on its own; it answers once the task runs. */
   promptTask: (id: string, text: string) => call<void>('POST', `/api/tasks/${id}/prompt`, { text }),
@@ -306,16 +306,15 @@ export function connect(
   const retry = async () => {
     if (++failures >= 3) {
       const check = await fetch('/api/state', { headers: { 'x-clai-token': token } }).catch(() => null)
+      if (stopped) return
       if (check?.status === 403) {
         onState('expired')
         return
       }
     }
-    if (!stopped) {
-      timer = window.setTimeout(open, delay)
-      // At most 2 seconds apart, so a page waiting on `/update`'s restart is back soon after Pax is.
-      delay = Math.min(delay * 2, 2000)
-    }
+    timer = window.setTimeout(open, delay)
+    // At most 2 seconds apart, so a page waiting on `/update`'s restart is back soon after Pax is.
+    delay = Math.min(delay * 2, 2000)
   }
   const opened = () => {
     delay = 500

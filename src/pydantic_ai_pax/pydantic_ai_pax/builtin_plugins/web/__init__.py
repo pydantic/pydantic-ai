@@ -153,7 +153,9 @@ class WebPlugin(Plugin[WebSettings]):
             # A `$BROWSER` command with `%s` runs in the foreground until the browser quits.
             await to_thread.run_sync(open_browser, page.as_uri(), abandon_on_cancel=True)
         return f'Web UI {"running" if started else "already running"} at {url}' + (
-            '' if self.settings.host in LOOPBACK else '\nOther machines can reach it: keep the link private.'
+            ''
+            if (self.listen or self.settings.host) in LOOPBACK
+            else '\nOther machines can reach it: keep the link private.'
         )
 
     async def _stop_command(self) -> str:
