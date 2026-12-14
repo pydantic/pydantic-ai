@@ -279,11 +279,12 @@ async def test_gateway_model_ids_use_the_gateway_credentials(monkeypatch: pytest
 async def test_first_set_variable_decides(monkeypatch: pytest.MonkeyPatch):
     # The Gateway provider uses `PYDANTIC_AI_GATEWAY_API_KEY` whenever it's set, even when empty, and only then
     # falls back to `PAIG_API_KEY`, so an empty primary variable makes its candidates unusable.
+    gateway = FunctionModel(_answer, model_name='gateway')
     anthropic = FunctionModel(_answer, model_name='anthropic')
     agent = Agent(
         capabilities=[
             ModelFromCredentials('gateway/anthropic:claude-sonnet-5-5', 'anthropic:claude-sonnet-5-5'),
-            ResolveModelId(lambda ctx, model_id: anthropic),
+            ResolveModelId(lambda ctx, model_id: gateway if model_id.startswith('gateway/') else anthropic),
         ]
     )
     monkeypatch.setenv('PYDANTIC_AI_GATEWAY_API_KEY', '')
@@ -327,8 +328,16 @@ async def test_uninstalled_provider_is_unusable(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr('pydantic_ai.capabilities.model_from_credentials.infer_provider_class', not_installed)
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret')
-    with pytest.raises(UserError, match=r"`anthropic:claude-sonnet-5-5` \(its provider's package isn't installed\)"):
-        await Agent(capabilities=[ModelFromCredentials('anthropic:claude-sonnet-5-5')]).run('x')
+    monkeypatch.setenv('PAIG_API_KEY', 'secret')
+    with pytest.raises(UserError) as exc_info:
+        await Agent(
+            capabilities=[ModelFromCredentials('gateway/anthropic:claude-sonnet-5-5', 'anthropic:claude-sonnet-5-5')]
+        ).run('x')
+    assert str(exc_info.value) == snapshot(
+        "No model has credentials available: checked `gateway/anthropic:claude-sonnet-5-5` (its provider's package "
+        "isn't installed), `anthropic:claude-sonnet-5-5` (its provider's package isn't installed). Set one of these "
+        'environment variables, or give the agent a model.'
+    )
 
 
 def test_credentials_cannot_name_a_declaring_provider():

@@ -37,14 +37,16 @@ def _credential_key(provider: str) -> str:
 
 def _provider_credentials(provider: str) -> tuple[tuple[str, ...] | None, Callable[[], object]]:
     """The variables a provider reads its key from and its reader; `None` variables if its package isn't installed."""
-    if provider.startswith('gateway/'):
-        return gateway.API_KEY_ENV_VARS, gateway.api_key_from_env
     try:
         provider_class = infer_provider_class(provider)
     except ValueError:
-        return (), _unusable
+        provider_class = None
     except ImportError:
         return None, _unusable
+    if provider.startswith('gateway/'):
+        return gateway.API_KEY_ENV_VARS, gateway.api_key_from_env
+    if provider_class is None:
+        return (), _unusable
     return provider_class.credential_env_vars, provider_class.credential_from_env
 
 
