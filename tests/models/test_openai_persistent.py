@@ -1,7 +1,8 @@
 """Persistent reasoning on OpenAI Responses: `openai_reasoning_deadline`, the hosted clock and timing item replay.
 
-Not VCR tests: openai-python parses these beta timing items as messages, so the wire shapes are pinned with mocked
-responses built from the items in OpenAI's guide, https://developers.openai.com/api/docs/guides/persistent-reasoning.
+`test_persistent_reasoning_recorded` records GPT-6.3 Astra. The others are mocked, as openai-python parses these beta
+timing items as messages: they pin the item shapes from https://developers.openai.com/api/docs/guides/persistent-reasoning
+and the paths a recording can't reach, such as expiry, background retrieval and the refused settings.
 """
 
 from __future__ import annotations as _annotations
@@ -11,6 +12,7 @@ from typing import Any, cast
 import pytest
 
 from pydantic_ai import (
+    Agent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -23,7 +25,7 @@ from pydantic_ai import (
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models._continuation import merge_responses
 
-from ..conftest import try_import
+from ..conftest import RequestCapture, try_import
 from .mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message, response_stream
 
 with try_import() as imports_successful:
@@ -186,3 +188,37 @@ async def test_persistent_reasoning_rejects(
     with pytest.raises(UserError, match=match):
         await _model(client).request([START], DEADLINE | extra, ModelRequestParameters())
     assert get_mock_responses_kwargs(client) == []
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('stream', [False, True])
+async def test_persistent_reasoning_recorded(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture, stream: bool
+):
+    """GPT-6.3 Astra sends timing items in a persistent turn, and takes them back on a stateless continuation."""
+    model = OpenAIResponsesModel(
+        'gpt-6.3-astra', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    )
+    agent = Agent(model, model_settings=DEADLINE | {'openai_store': False})
+    prompt = 'Check the clock, then reply with only the current UTC hour as two digits.'
+    if stream:
+        async with agent.run_stream(prompt) as streamed:
+            await streamed.get_output()
+        history = streamed.all_messages()
+    else:
+        history = (await agent.run(prompt)).all_messages()
+
+    response = history[-1]
+    assert isinstance(response, ModelResponse)
+    timing_types = [
+        (part.provider_details or {})['timing_item']['type']
+        for part in response.parts
+        if 'timing_item' in (part.provider_details or {})
+    ]
+    assert 'clock_call' in timing_types
+
+    await agent.run('Reply with only the word OK.', message_history=history)
+    first, *_, last = cast(list[dict[str, Any]], request_capture.bodies('/v1/responses'))
+    assert first['reasoning']['experimental'] == {'persistent': {'deadline': '24h'}}
+    assert {'type': 'clock'} in first['tools']
+    assert [item['type'] for item in last['input'] if item.get('type') in {t['type'] for t in TIMING}] == timing_types
