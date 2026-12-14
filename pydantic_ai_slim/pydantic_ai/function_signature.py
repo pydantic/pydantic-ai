@@ -632,15 +632,20 @@ class _InlineResolutionsExceeded(Exception):
     """Resolving a `$ref` took more than `_MAX_INLINE_RESOLUTIONS` inline resolutions."""
 
 
+_InlineRef: TypeAlias = tuple[int, str, frozenset[str]]
+"""A `$ref` to a non-object def, by the `referenced_types` it is in, the def and the defs being resolved."""
+
+
 @dataclass
 class _InlineResolutions:
     """The inline `$ref` resolutions taken so far by resolving one `$ref` to a non-object def."""
 
     count: int = 0
 
-    def add(self) -> None:
+    def add(self, ref: _InlineRef) -> None:
+        """Count the resolution of `ref`, which takes too many when it did as the outermost one before."""
         self.count += 1
-        if self.count > _MAX_INLINE_RESOLUTIONS:
+        if self.count > _MAX_INLINE_RESOLUTIONS or ref in _abandoned_types.get().aborted:
             raise _InlineResolutionsExceeded
 
 
@@ -655,6 +660,8 @@ _inlined_values: ContextVar[_InlineResolutions | None] = ContextVar('_inlined_va
 class _AbandonedTypes:
     """The types that `$ref`s which passed the limit registered or left unfinished, in one `from_schema` call."""
 
+    aborted: set[_InlineRef] = field(default_factory=set[_InlineRef])
+    """The `$ref`s that took too many resolutions as the outermost one."""
     registered: dict[int, set[str]] = field(default_factory=dict[int, set[str]])
     """The types registered meanwhile, by the `referenced_types` they are in."""
     unfinished: list[TypeSignature] = field(default_factory=list[TypeSignature])
@@ -843,7 +850,7 @@ def _schema_to_type_expr(
 
 
 def _over_budget_ref_to_expr(
-    outer: _InlineResolutions | None, referenced_types: dict[str, TypeSignature], registered: int
+    outer: _InlineResolutions | None, referenced_types: dict[str, TypeSignature], registered: int, ref: _InlineRef
 ) -> TypeExpr:
     """Resolve a `$ref` whose resolution took more than `_MAX_INLINE_RESOLUTIONS`, while handling that error.
 
@@ -853,9 +860,9 @@ def _over_budget_ref_to_expr(
     """
     if outer is not None:
         raise
-    _abandoned_types.get().registered.setdefault(id(referenced_types), set()).update(
-        list(referenced_types)[registered:]
-    )
+    abandoned = _abandoned_types.get()
+    abandoned.aborted.add(ref)
+    abandoned.registered.setdefault(id(referenced_types), set()).update(list(referenced_types)[registered:])
     return _ANY
 
 
@@ -922,11 +929,12 @@ def _ref_to_expr(
             token = _resolving_refs.set(resolving | {ref_name})
             resolutions = outer or _InlineResolutions()
             values_token = _inlined_values.set(resolutions)
+            inline_ref = (id(referenced_types), ref_name, resolving)
             try:
-                resolutions.add()
+                resolutions.add(inline_ref)
                 return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
             except _InlineResolutionsExceeded:
-                return _over_budget_ref_to_expr(outer, referenced_types, registered)
+                return _over_budget_ref_to_expr(outer, referenced_types, registered, inline_ref)
             finally:
                 _inlined_values.reset(values_token)
                 _resolving_refs.reset(token)

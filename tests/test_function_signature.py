@@ -1441,6 +1441,32 @@ def test_the_limit_counts_each_inline_resolution_of_a_def(monkeypatch: pytest.Mo
     assert ('Any' not in rendered) if expected == 'not Any' else (rendered == expected)
 
 
+def test_references_to_a_def_that_took_too_many_resolutions_do_not_resolve_it_again(monkeypatch: pytest.MonkeyPatch):
+    """A `$ref` that took too many resolutions as the outermost one is not resolved again where it recurs."""
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
+    resolutions: list[object] = []
+    add = function_signature._InlineResolutions.add  # pyright: ignore[reportPrivateUsage]
+
+    def counting_add(self: Any, ref: Any) -> None:
+        resolutions.append(ref)
+        add(self, ref)
+
+    monkeypatch.setattr('pydantic_ai.function_signature._InlineResolutions.add', counting_add)
+    references = 10
+    sig = FunctionSignature.from_schema(
+        name='aborts',
+        parameters_schema={
+            'type': 'object',
+            'properties': {f'p{i}': _ref('B0') for i in range(references)},
+            'required': [f'p{i}' for i in range(references)],
+            '$defs': _doubling_defs('B', 10, lambda ref: ref),
+        },
+    )
+    assert {str(param.type) for param in sig.params.values()} == {'Any'}
+    # The first reference takes 101 resolutions to pass the limit, and each other one stops at its first.
+    assert len(resolutions) == 101 + (references - 1)
+
+
 def test_recursive_non_object_type_ref_renders_any():
     """A self-referential non-object def has no TypedDict to name, so the cycle renders as `Any`."""
     sig = FunctionSignature.from_schema(
