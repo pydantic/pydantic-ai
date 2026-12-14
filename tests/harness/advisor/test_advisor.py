@@ -23,7 +23,9 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.exceptions import (
     ApprovalRequired,
+    CallDeferred,
     ModelAPIError,
+    ModelRetry,
     SkipToolExecution,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
@@ -592,6 +594,99 @@ class TestAdvisor:
 
         assert isinstance(result.output, DeferredToolRequests)
         assert [call.tool_call_id for call in result.output.approvals] == ['held']
+        assert consultations == 1
+
+    async def test_a_call_another_capability_retries_does_not_consume_max_uses(self) -> None:
+        """`Advisor` counts in its own `before_tool_execute`, so a retry from a capability ordered before it is free."""
+
+        @dataclass
+        class RetryFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'retried':
+                    raise ModelRetry('say it differently')
+                return args
+
+        async def one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, sequential=True) for tool_def in tool_defs]
+
+        consultations = 0
+        executor_calls = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal consultations
+            consultations += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal executor_calls
+            executor_calls += 1
+            if executor_calls == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='retried'),
+                        ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(
+            FunctionModel(executor),
+            capabilities=[RetryFirst(), Advisor(advisor, max_uses=1), PrepareTools(one_at_a_time)],
+        )
+
+        result = await agent.run('Ask twice.')
+
+        returns = [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert consultations == 1
+        assert returns == ['say it differently', 'advice']
+
+    async def test_a_call_another_capability_defers_does_not_consume_max_uses(self) -> None:
+        @dataclass
+        class DeferFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'deferred':
+                    raise CallDeferred()
+                return args
+
+        async def one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, sequential=True) for tool_def in tool_defs]
+
+        consultations = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal consultations
+            consultations += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='deferred'),
+                    ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                ]
+            )
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(
+            FunctionModel(executor),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[Advisor(advisor, max_uses=1), DeferFirst(), PrepareTools(one_at_a_time)],
+        )
+
+        result = await agent.run('Ask twice.')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.calls] == ['deferred']
         assert consultations == 1
 
     async def test_max_uses_resets_for_each_executor_request(self) -> None:
