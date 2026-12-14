@@ -3533,8 +3533,6 @@ def test_model_json_schema_with_capabilities():
                         'prefix': {'title': 'Prefix', 'type': 'string'},
                         'capability': {
                             'anyOf': [
-                                {'const': 'ModelFromCredentials', 'type': 'string'},
-                                {'$ref': '#/$defs/spec_ModelFromCredentials'},
                                 {'const': 'NativeTool', 'type': 'string'},
                                 {'$ref': '#/$defs/short_spec_NativeTool'},
                                 {'const': 'BatchModelRequests', 'type': 'string'},
@@ -3561,6 +3559,8 @@ def test_model_json_schema_with_capabilities():
                                 {'$ref': '#/$defs/spec_MCP'},
                                 {'$ref': '#/$defs/short_spec_ModelFallback'},
                                 {'$ref': '#/$defs/spec_ModelFallback'},
+                                {'const': 'ModelFromCredentials', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_ModelFromCredentials'},
                                 {'$ref': '#/$defs/short_spec_ModelInstructions'},
                                 {'$ref': '#/$defs/spec_ModelInstructions'},
                                 {'const': 'NativeCompaction', 'type': 'string'},
@@ -3826,8 +3826,6 @@ def test_model_json_schema_with_capabilities():
                     'default': [],
                     'items': {
                         'anyOf': [
-                            {'const': 'ModelFromCredentials', 'type': 'string'},
-                            {'$ref': '#/$defs/spec_ModelFromCredentials'},
                             {'const': 'NativeTool', 'type': 'string'},
                             {'$ref': '#/$defs/short_spec_NativeTool'},
                             {'const': 'BatchModelRequests', 'type': 'string'},
@@ -3854,6 +3852,8 @@ def test_model_json_schema_with_capabilities():
                             {'$ref': '#/$defs/spec_MCP'},
                             {'$ref': '#/$defs/short_spec_ModelFallback'},
                             {'$ref': '#/$defs/spec_ModelFallback'},
+                            {'const': 'ModelFromCredentials', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_ModelFromCredentials'},
                             {'$ref': '#/$defs/short_spec_ModelInstructions'},
                             {'$ref': '#/$defs/spec_ModelInstructions'},
                             {'const': 'NativeCompaction', 'type': 'string'},

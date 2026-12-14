@@ -90,7 +90,6 @@ Functions are wrapped in a [`DynamicCapability`][pydantic_ai.capabilities.Dynami
 CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
     name: cls
     for cls in (
-        ModelFromCredentials,
         NativeTool,
         BatchModelRequests,
         Caching,
@@ -104,6 +103,7 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         LocalWorkspace,
         MCP,
         ModelFallback,
+        ModelFromCredentials,
         ModelInstructions,
         NativeCompaction,
         PrefixTools,
@@ -133,7 +133,6 @@ __all__ = [
     'AgentInstructions',
     'AgentModel',
     'AgentNode',
-    'ModelFromCredentials',
     'CapabilityDescription',
     'CapabilityFunc',
     'CapabilityOrdering',
@@ -179,6 +178,7 @@ __all__ = [
     'ResolveModelId',
     'RetryOnModelErrors',
     'ModelFallback',
+    'ModelFromCredentials',
     'ModelInstructions',
     'ModelInstructionsFunc',
     'SelectModel',
