@@ -207,9 +207,21 @@ def test_a_file_without_a_version_records_none(tmp_path: Path) -> None:
 def test_the_file_is_locked_down_unless_a_user_can_write_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, euid: int, writable: bool
 ) -> None:
-    monkeypatch.setattr(os, 'geteuid', lambda: euid)
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    monkeypatch.setattr(os, 'geteuid', lambda: euid, raising=False)
     monkeypatch.setattr(os, 'access', answers(writable))
     assert loaded(tmp_path, {}).locked_down is (euid == 0 or not writable)
+
+
+def test_windows_does_not_claim_whether_the_file_is_locked_down(
+    tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`os.access` ignores ACLs on Windows and calls every folder writable, so Pax neither warns nor records it."""
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    managed = loaded(tmp_path, {})
+    assert managed.locked_down is None
+    assert 'pax.managed.locked_ok' not in managed.span_attributes()
+    assert 'not locked down' not in config_command(store, ['show'], managed=managed)
 
 
 @pytest.mark.parametrize(
@@ -449,6 +461,8 @@ def test_permissions_wider_than_the_ceiling_are_refused(tmp_path: Path, store: S
     shown = context(store, managed)
     with pytest.raises(ValueError, match=rf'{LOCKED_BY.rstrip(".")}.*auto or stricter'):
         permissions_command(shown, ['full'])
+    with pytest.raises(ValueError, match='Input should be'):
+        shown.set_setting(['run.permissions', '"full"'])
     assert 'Auto' in permissions_command(shown, ['auto'])
     assert 'Read only' in permissions_command(shown, ['read-only'])
     assert not store.overrides().get('run.permissions') == 'full'
@@ -474,7 +488,9 @@ def test_a_stored_mode_wider_than_the_ceiling_applies_clamped(tmp_path: Path, st
 def test_plugins_read_the_clamped_mode(tmp_path: Path, store: SettingsStore) -> None:
     """A plugin gating on `run.permissions`, such as the desktop's `computer` tool, sees the mode runs follow."""
     managed = loaded(tmp_path, {'requirements': {'max_permission_mode': 'read-only'}})
-    assert context(store, managed, permissions='full').setting('run.permissions') == 'read-only'
+    clamped = context(store, managed, permissions='full')
+    assert clamped.setting('run.permissions') == 'read-only'
+    assert clamped.set_setting(['run.permissions']) == 'read-only'
     assert context(store, None, permissions='full').setting('run.permissions') == 'full'
 
 

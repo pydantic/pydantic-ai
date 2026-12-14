@@ -398,7 +398,9 @@ def config_command(store: SettingsStore, args: list[str], *, managed: LoadedMana
         if managed is None:
             return shown
         notes = (
-            [] if managed.locked_down else [f'{managed.path} can be changed by this user, so it is not locked down.']
+            []
+            if managed.locked_down is not False
+            else [f'{managed.path} can be changed by this user, so it is not locked down.']
         )
         return '\n'.join([*managed.listing(), *notes, '', shown])
     refuse_locked(managed, args)

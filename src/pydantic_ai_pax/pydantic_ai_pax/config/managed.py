@@ -112,8 +112,11 @@ class LoadedManaged:
     settings: ManagedSettings
     fingerprint: str
     """`sha256:` and the hex digest of the file's bytes."""
-    locked_down: bool
-    """False when the current user, who is not root, can write the file or its folder: it applies, but anyone can change it."""
+    locked_down: bool | None
+    """False when the current user, who is not root, can write the file or its folder: it applies, but anyone can change it.
+
+    `None` on Windows, where `os.access` ignores ACLs, so it can't tell.
+    """
     managed_rules: list['PermissionRule[Any]'] = field(default_factory=list['PermissionRule[Any]'])
     """`requirements.permission_rules`, compiled."""
     defaults: dict[str, JsonValue] = field(default_factory=dict[str, JsonValue])
@@ -154,11 +157,9 @@ class LoadedManaged:
 
     def span_attributes(self) -> dict[str, str]:
         """What every span of a run records, so an admin can see the file applied on this machine."""
-        attributes = {
-            'pax.managed.source': f'file:{self.path}',
-            'pax.managed.fingerprint': self.fingerprint,
-            'pax.managed.locked_ok': str(self.locked_down).lower(),
-        }
+        attributes = {'pax.managed.source': f'file:{self.path}', 'pax.managed.fingerprint': self.fingerprint}
+        if self.locked_down is not None:
+            attributes['pax.managed.locked_ok'] = str(self.locked_down).lower()
         if self.settings.version is not None:
             attributes['pax.managed.version'] = self.settings.version
         return attributes
@@ -183,11 +184,13 @@ def _json(value: JsonValue) -> str:
     return setting_json(value)
 
 
-def _writable_by_user(path: Path) -> bool:
-    """Whether this user, unless root, can change `path` or the folder that holds it."""
-    if sys.platform != 'win32' and os.geteuid() == 0:
-        return False
-    return os.access(path, os.W_OK) or os.access(path.parent, os.W_OK)
+def _locked_down(path: Path) -> bool | None:
+    """Whether only root can change `path` and its folder; `None` on Windows, where `os.access` ignores ACLs."""
+    if sys.platform == 'win32':
+        return None
+    if os.geteuid() == 0:
+        return True
+    return not (os.access(path, os.W_OK) or os.access(path.parent, os.W_OK))
 
 
 def load_managed_settings(path: Path | None = None) -> LoadedManaged | None:
@@ -228,7 +231,7 @@ def _read(path: Path) -> LoadedManaged | None:
         path=path,
         settings=settings,
         fingerprint=f'sha256:{hashlib.sha256(raw).hexdigest()}',
-        locked_down=not _writable_by_user(path),
+        locked_down=_locked_down(path),
         managed_rules=_compile_rules(settings.requirements.permission_rules, path=path),
         defaults=defaults,
     )

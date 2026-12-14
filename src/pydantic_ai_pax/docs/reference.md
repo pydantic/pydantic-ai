@@ -3013,7 +3013,7 @@ the key and is dropped; the rest apply. The file is also protected like Pax's ow
 it or a command naming it asks.
 
 When the file applies, every span of a run carries `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
-(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down), and `pax.managed.version` when set.
+(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down; left out on Windows, where Pax can't read the folder's ACL), and `pax.managed.version` when set.
 
 ### A decision model
 

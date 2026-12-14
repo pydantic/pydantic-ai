@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, TypedDict, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
@@ -51,6 +51,7 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionMode,
     PermissionRequest,
+    PermissionRule,
     Permissions,
     approval_metadata,
     ask_permissions,
@@ -197,7 +198,14 @@ def _spellings(path: Path) -> list[str]:
     return list(dict.fromkeys(glob.escape(str(form)) for form in (path.absolute(), path.resolve())))
 
 
-def managed_layer(managed: LoadedManaged | None) -> dict[str, Any]:
+class ManagedLayer(TypedDict, total=False):
+    """The `Permissions` keyword arguments the managed settings file sets."""
+
+    max_mode: PermissionMode
+    managed_rules: Sequence[PermissionRule[Any]]
+
+
+def managed_layer(managed: LoadedManaged | None) -> ManagedLayer:
     """The `max_mode` and `managed_rules` of a `Permissions` under the managed settings file, if any."""
     if managed is None:
         return {}

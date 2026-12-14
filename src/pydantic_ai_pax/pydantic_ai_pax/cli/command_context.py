@@ -190,7 +190,11 @@ class CommandContext:
     def set_setting(self, args: list[str]) -> str:
         """Validate, persist, and apply a preference to the current conversation."""
         if len(args) == 1 and args[0] in SETTING_FIELDS:
-            return str(self.settings.model_dump()[SETTING_FIELDS[args[0]]])
+            return str(
+                self.setting(args[0])
+                if args[0] == PERMISSIONS_SETTING
+                else self.settings.model_dump()[SETTING_FIELDS[args[0]]]
+            )
         if len(args) != 2 or args[0] not in SETTING_FIELDS:
             raise ValueError('Usage: /set SETTING VALUE. Press Tab for suggestions.')
         key, raw = args
