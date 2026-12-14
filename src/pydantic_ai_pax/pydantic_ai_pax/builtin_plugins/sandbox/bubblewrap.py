@@ -75,7 +75,7 @@ def _refuse_unsupported() -> None:
 
 def wrap_in_bubblewrap(local: AbstractCapability[None]) -> AbstractCapability[None]:
     """Wrap the capability supplying Pax's folder, as `ConversationWorkspace.local_wrapper` does."""
-    return PaxBubblewrap(local, network=NETWORK)
+    return PaxBubblewrap(local, allow_internet_access=NETWORK)
 
 
 def bubblewrapped(local: WorkspaceBackend) -> BubblewrapWorkspace:

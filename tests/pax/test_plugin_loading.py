@@ -24,9 +24,12 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, HandleDeferredToolCalls, on_event
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import (
+    InstructionPart,
     ModelMessage,
     ModelRequest,
+    ModelResponse,
     PartStartEvent,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -41,12 +44,13 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax import Session
+from pydantic_ai_pax.builtin_plugins.plugin_loading import PluginLoadingPlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PermissionMode, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import LoadedPlugin, SessionStart
+from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
 from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
@@ -847,6 +851,22 @@ async def test_a_served_toolset_is_prepared_once_however_the_others_change() -> 
     assert events == snapshot(['run a', 'run b', 'run c', 'exit a', 'exit c', 'exit b'])
 
 
+async def test_a_served_toolset_stamps_no_toolset_id_on_its_tools() -> None:
+    """`_Served.id` is `None`, so core stamps no id-derived `toolset_id` when it merges the served tools."""
+
+    # Only the definition is inspected; the tool is never called.
+    def greet() -> str:
+        return 'hi'  # pragma: no cover
+
+    served = _Served[None](lambda: [])
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    await served.enter(FunctionToolset([greet]), ctx)
+    tools = await served.get_tools(ctx)
+    assert [tool.tool_def.toolset_id for tool in tools.values()] == [None]
+    assert served.label == '_Served'
+    await served.__aexit__(None, None, None)
+
+
 @pytest.mark.moves_cache_prefix(reason='a plugin whose tools failed to start mid-run binds them from the next prompt')
 async def test_a_toolset_that_fails_to_start_is_reported_to_the_model(tmp_path: Path) -> None:
     source = GREETER.replace(
@@ -1248,3 +1268,45 @@ async def test_the_builtin_loads_in_a_session_and_headless_denies_it_outside_ful
     else:
         assert returns(script.requests[2]) == [TOOL_UNANSWERED]
         assert all('greet' not in tools for tools in script.tools)
+
+
+def test_loading_plugins_offers_nothing_outside_a_session() -> None:
+    host = PluginHost[None](name='plugin_loading', console=Console(file=io.StringIO()), settings={})
+    assert load_plugin(PluginLoadingPlugin, host).capabilities == ()
+
+
+async def test_appended_instructions_mark_parts_and_functions_to_append() -> None:
+    def later(ctx: RunContext[None]) -> str:
+        return 'later'
+
+    sent: list[InstructionPart] = []
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.extend(info.model_request_parameters.instruction_parts or ())
+        return ModelResponse(parts=[TextPart('done')])
+
+    wrapped = Capability[None](instructions=[InstructionPart('part'), later])
+    agent = Agent(
+        FunctionModel(reply), deps_type=type(None), capabilities=[AppendedInstructions(wrapped, key='plugin:x')]
+    )
+    await agent.run('hi')
+    assert [(part.content.splitlines()[1], part.dynamic, part.on_change) for part in sent] == [
+        ('part', True, 'append'),
+        ('later', True, 'append'),
+    ]
+
+
+def test_a_capability_function_is_not_plain() -> None:
+    def per_run(ctx: RunContext[None]) -> None:
+        raise NotImplementedError
+
+    assert not is_plain(per_run)
+
+
+def test_forgetting_a_failed_start_keeps_the_plugin_another_load_shared(tmp_path: Path) -> None:
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    host = PluginHost[None](name='plugin_loading', console=Console(file=io.StringIO()), settings={})
+    shared, failed = load_plugin(PluginLoadingPlugin, host), load_plugin(PluginLoadingPlugin, host)
+    process.register_shared('shared', loaded=shared)
+    process.forget_shared('shared', loaded=failed)
+    assert process.shared_plugins() == [('shared', shared)]

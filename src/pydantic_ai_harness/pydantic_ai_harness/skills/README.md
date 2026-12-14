@@ -82,6 +82,8 @@ agent = Agent(
 )
 ```
 
+[Why the workspace is a separate capability](https://pydantic.dev/docs/ai/core-concepts/workspace/#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
+
 `Skills` does not search `.agents`, `.claude`, or your home directory
 automatically. Pass each library you want it to load; to layer several the way
 coding agents do, see [Layer project and personal skills](#layer-project-and-personal-skills).
@@ -546,6 +548,12 @@ whether a missing library, a duplicate skill name, or an unknown `include` or
 `exclude` name fails the run at its start.
 
 Two `Skills` on one agent combine into one catalog.
+
+## Telemetry
+
+`Skills` emits no spans of its own, apart from the scan decision below. It reads skill libraries through the run's workspace at the start of a run, and the model's `load_capability` and file reads are ordinary tool calls in core's tool spans.
+
+With an `ArtifactScanner`, each flagged skill adds a zero-duration `artifact_scan flagged` span with `artifact_scan.artifact='skill'` and an action of `skipped` or `withheld` (see [Artifact Scanning](https://pydantic.dev/docs/ai/harness/artifact-scanning/)); the matched text is recorded only when instrumentation includes content. A skill that is skipped or flagged is also reported once at the start of the run as a `UserWarning`.
 
 ## Further reading
 
