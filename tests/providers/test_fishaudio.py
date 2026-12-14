@@ -1,3 +1,5 @@
+"""Unit tests for `FishAudioProvider` construction and HTTP client lifecycle (no HTTP requests are made, so no VCR cassettes are used)."""
+
 from __future__ import annotations as _annotations
 
 import httpx2

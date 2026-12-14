@@ -4033,6 +4033,26 @@ async def test_livekit_transport_close_drains_on_native_cancel(monkeypatch: pyte
     with pytest.raises(ValueError, match='unexpected teardown failure'):
         await t_outer_err.close()
 
+    # External cancellation of `_close_task` itself skips `.exception()` and leaves `close()` settled.
+    disconnect_started = anyio.Event()
+
+    class _BlockingDisconnectRoom(_FakeRoom):
+        async def disconnect(self) -> None:
+            disconnect_started.set()
+            await anyio.Event().wait()
+
+    _patch_livekit_sdk(monkeypatch, _BlockingDisconnectRoom())
+    t_cancelled_close = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    await t_cancelled_close.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+    close_waiter = asyncio.create_task(t_cancelled_close.close())
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await disconnect_started.wait()
+    assert t_cancelled_close._close_task is not None  # pyright: ignore[reportPrivateUsage]
+    t_cancelled_close._close_task.cancel()  # pyright: ignore[reportPrivateUsage]
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await close_waiter
+    assert t_cancelled_close._close_task.cancelled()  # pyright: ignore[reportPrivateUsage]
+
 
 async def test_fixed_opener_stays_single_response() -> None:
     """A fixed opener closing `lk.transcription` during `'listening'` stays one response with audio."""
