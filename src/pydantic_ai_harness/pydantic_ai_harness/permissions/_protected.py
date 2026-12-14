@@ -806,21 +806,21 @@ def _windows_scripts(words: list[str], raw: list[str]) -> list[str]:
     one has it either.
     """
     unswitched: set[str] = set()
+    positional: list[str] = []
     scanned = 0
     for i, word in enumerate(words):
         program = _program(word)
         if (evaluated := _evaluated_scripts(program, raw, i)) is not None:
-            return evaluated
+            return [*positional, *evaluated]
         if program not in _WINDOWS_SHELLS:
             continue
         if program not in unswitched and (scripts := _after_script_switch(program, words, raw, i)) is not None:
-            return scripts
+            return [*positional, *scripts]
         unswitched.add(program)
         if program in _POWERSHELLS and i >= scanned:
-            positional, scanned = _positional_scripts(words, raw, i)
-            if positional:
-                return positional
-    return []
+            found, scanned = _positional_scripts(words, raw, i)
+            positional += found
+    return positional
 
 
 def _evaluated_scripts(program: str, raw: list[str], index: int) -> list[str] | None:

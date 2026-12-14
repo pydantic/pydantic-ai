@@ -1691,10 +1691,12 @@ class TestProtectedCommandWords:
             'powershell -NoProfile "Set-Content .pax\\settings.json x"',
             'pwsh.exe -NoLogo -ExecutionPolicy Bypass "Set-Content .pax\\settings.json x"',
             'powershell "Set-Content .pax\\settings.json x" -Command "echo hi"',
+            'powershell x -File a.ps1 ; powershell "Set-Content .pax\\settings.json x"',
+            'powershell x -File a.ps1 ; cmd /k "echo x > .pax\\settings.json"',
             'powershell -File build.ps1 "Set-Content .pax\\settings.json x"',
             'powershell "echo hi"',
         ]
-        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:4]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:6]
 
     async def test_a_powershell_command_switch_in_any_spelling_is_checked(self) -> None:
         commands = [
