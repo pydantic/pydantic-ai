@@ -6,11 +6,14 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from pydantic_ai import exceptions
+from pydantic_ai._agent_graph import _agent_graph_sleep  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._fallback import (
+    TRANSIENT_MODEL_ERRORS,
     FallbackChain,
     FallbackOn,
     FallbackPredicates,
     SpecModelError,
+    jittered_backoff,
     spec_exception_types,
     spec_list,
 )
@@ -19,6 +22,8 @@ from pydantic_ai._utils import replace_no_init
 from pydantic_ai.exceptions import (
     ContentFilterError,
     ModelAPIError,
+    ModelEmptyResponseError,
+    ModelHTTPError,
     OutputTokenLimitExceeded,
     RetryModelRequest,
     UnsupportedSettingWarning,
@@ -47,6 +52,14 @@ _SpecFallbackError = Literal[SpecModelError, 'UnsupportedSettingWarning']
 _SPEC_FALLBACK_ERRORS: dict[
     str, type[ModelAPIError | ContentFilterError | OutputTokenLimitExceeded | UnsupportedSettingWarning]
 ] = {name: getattr(exceptions, name) for name in get_args(_SpecFallbackError)}
+
+
+def _is_transient(error: BaseException) -> bool:
+    """Whether `error` is one that waiting may fix, as `RetryOnModelErrors` treats it by default."""
+    return isinstance(error, TRANSIENT_MODEL_ERRORS) and not (
+        # The provider said retrying won't help, as `RetryOnModelErrors` heeds too.
+        isinstance(error, ModelHTTPError) and error.provider_retry_hint is False
+    )
 
 
 @dataclass(init=False)
@@ -87,6 +100,16 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
     steps and later runs continuing its message history, so the provider's prompt cache keeps
     being hit and the failing model isn't asked first every step.
 
+    With `passes` above 1, a request every model failed goes through the whole chain again, from its first model,
+    after a backoff, so a brief outage of every candidate at once doesn't fail the run:
+
+    ```python
+    from pydantic_ai import Agent
+    from pydantic_ai.capabilities import ModelFallback
+
+    agent = Agent('openai:gpt-6.1-sol', capabilities=[ModelFallback('anthropic:claude-fable-5-1', passes=3)])
+    ```
+
     Prefer this over [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] inside an agent.
     `FallbackModel` remains the way to get the same behavior from a bare
     [`Model`][pydantic_ai.models.Model], outside an agent run.
@@ -97,6 +120,15 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
 
     sticky: bool
     """Whether a conversation stays on the model that last answered it after falling back."""
+
+    passes: int
+    """How many times a request goes through the whole chain before the agent gives up, the first time included."""
+
+    initial_delay: float
+    """Seconds to wait before the second pass through the chain; doubled for each pass after it."""
+
+    max_delay: float
+    """The longest wait before a pass through the chain, in seconds. A model whose `retry_after` is longer isn't waited for."""
 
     _predicates: FallbackPredicates = field(repr=False)
     _supplies_model: bool = field(repr=False)
@@ -115,12 +147,28 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
     _pin_checked: bool = field(repr=False)
     _moved: bool = field(repr=False)
     """Whether the next attempt is at a candidate this capability moved the request to."""
+    _pass: int = field(repr=False)
+    """Which pass through the chain the current attempt is in, counting from 1."""
+    _pass_chain: list[Model | KnownModelName | str] = field(repr=False)
+    """The chain as the first pass started it, which every later pass starts over from."""
+    _pass_errors: int = field(repr=False)
+    """How many of the chain's errors earlier passes raised, so the current pass's are the ones after them."""
+    _pass_wait: float | None = field(repr=False)
+    """The wait before the pass about to start, made when its first attempt is prepared."""
 
     def __init__(
         self,
         *models: Model | KnownModelName | str,
-        fallback_on: FallbackOn = (ModelAPIError, ContentFilterError, OutputTokenLimitExceeded),
+        fallback_on: FallbackOn = (
+            ModelAPIError,
+            ModelEmptyResponseError,
+            ContentFilterError,
+            OutputTokenLimitExceeded,
+        ),
         sticky: bool = False,
+        passes: int = 1,
+        initial_delay: float = 1.0,
+        max_delay: float = 30.0,
     ):
         """Initialize the fallback capability.
 
@@ -128,13 +176,18 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
             models: The models to attempt after the one selected for the request step. When the
                 agent has no model of its own, the first of these is used for the first attempt.
             fallback_on: Conditions that trigger fallback to the next model. Defaults to
-                `(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded)`: any API error, any refusal, meaning a
-                response with `finish_reason='content_filter'`, with or without partial text, and any response the
-                output token limit cut off, meaning one with `finish_reason='length'`.
+                `(ModelAPIError, ModelEmptyResponseError, ContentFilterError, OutputTokenLimitExceeded)`: any API
+                error, any empty response the provider ended with an error, meaning one with `finish_reason='error'`
+                and no text or tool call, any refusal, meaning a response with `finish_reason='content_filter'`, with
+                or without partial text, and any response the output token limit cut off, meaning one with
+                `finish_reason='length'`.
                 [`ContentFilterError`][pydantic_ai.exceptions.ContentFilterError] and
                 [`OutputTokenLimitExceeded`][pydantic_ai.exceptions.OutputTokenLimitExceeded] are only raised after a
-                response is accepted, so in `fallback_on` they stand for that response. Leave
-                `ContentFilterError` out to accept refusals instead: an empty one ends the run with
+                response is accepted, so in `fallback_on` they stand for that response, and
+                [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] also stands for an empty
+                `finish_reason='error'` response, which the agent would otherwise send the retry prompt, or, when the
+                output type allows `None`, accept as `None`. Leave `ContentFilterError` out to accept refusals
+                instead: an empty one ends the run with
                 `ContentFilterError`, and one with text is the output. Leave `OutputTokenLimitExceeded` out to accept
                 cut-off responses, as when `max_tokens` is a deliberate cap: cut-off text is then the output. Naming
                 [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] moves on from a model
@@ -154,7 +207,8 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
                 already reached the consumer by the time it could be judged, so it's accepted as
                 is, with a `UserWarning`. A stream that fails to open, or whose provider reports
                 an error before its first event, still falls back. A streamed refusal or cut-off response is
-                accepted too, without a warning: a stream's finish reason is only known once it was streamed.
+                accepted too, as is an empty `finish_reason='error'` one, without a warning: a stream's finish
+                reason is only known once it was streamed.
             sticky: Whether a conversation that fell back keeps using the candidate that answered,
                 instead of starting each request step from the model selected for it. The agent records
                 the model that answered as the response's `model_id`, and the attempts that failed before
@@ -164,16 +218,46 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
                 `run(model=...)` or `override(model=...)`, or selected by another capability, such as
                 `SelectModel`, is still attempted first. If the sticky candidate fails, the chain moves on
                 to the models after it, then the step's own model and the models before it.
+            passes: How many times a request goes through the whole chain, the first time included. When every model
+                in the chain failed, and at least one with an error waiting may fix, one in
+                [`TRANSIENT_MODEL_ERRORS`][pydantic_ai.capabilities.TRANSIENT_MODEL_ERRORS], the next pass starts
+                over from the model the first pass started with, after a wait, and tries every model again. A pass
+                that failed only on other errors, like an authentication error or a refusal, would fail the same way
+                again, so it isn't followed by another. The default `1` gives up after one pass. Once the last pass
+                fails, the agent raises what a single pass would, such as a
+                [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup], holding the errors of
+                every pass and listing all their attempts. The agent attempts a request at most 100 times across all
+                its models and passes, after which it raises a `UserError` rather than the last error.
+            initial_delay: Seconds to wait before the second pass. The wait doubles for each pass after it, up to
+                `max_delay`, and a random part of up to half of it is taken off, as
+                [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] does between attempts. When a model
+                in the pass that failed asked to wait longer in its error's
+                [`retry_after`][pydantic_ai.exceptions.ModelAPIError.retry_after], the shortest such wait is used
+                instead, so the model that recovers first is tried again as soon as it can. When a model in that pass
+                failed without a `retry_after`, the backoff alone is waited, as it may have recovered by then. A
+                `retry_after` above `max_delay` is left out, as that model can't recover in time, and no pass is started
+                when every model that may recover asked for more than `max_delay`, or when the wait would end after the
+                run's [deadline][pydantic_ai.tools.RunContext.deadline]. The wait goes through the agent's sleep, which
+                a durable execution engine replaces with a durable timer.
+            max_delay: The longest wait before a pass, in seconds. As for `RetryOnModelErrors`, a model whose
+                `retry_after` is longer isn't waited for.
         """
         super().__init__()
         if not models:
             raise UserError('`ModelFallback` requires at least one model to fall back to.')
+        if passes < 1:
+            raise UserError(f'`ModelFallback` `passes` must be at least 1, got {passes!r}.')
+        if initial_delay < 0 or max_delay < 0:
+            raise UserError('`ModelFallback` `initial_delay` and `max_delay` must not be negative.')
         self.models = list(models)
         self.sticky = sticky
+        self.passes = passes
+        self.initial_delay = initial_delay
+        self.max_delay = max_delay
         self._predicates = FallbackPredicates.parse(
             fallback_on,
             owner='ModelFallback',
-            default='(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded)',
+            default='(ModelAPIError, ModelEmptyResponseError, ContentFilterError, OutputTokenLimitExceeded)',
             judges_settings=True,
         )
         self._supplies_model = False
@@ -185,6 +269,10 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         self._chain = self._new_chain()
         self._pin_checked = False
         self._moved = False
+        self._pass = 1
+        self._pass_chain = []
+        self._pass_errors = 0
+        self._pass_wait = None
 
     def get_ordering(self) -> CapabilityOrdering:
         # Innermost so a rejected attempt is judged before any other capability's
@@ -237,6 +325,10 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
             _chain=self._new_chain(),
             _pin_checked=False,
             _moved=False,
+            _pass=1,
+            _pass_chain=[],
+            _pass_errors=0,
+            _pass_wait=None,
         )
 
     async def prepare_model_request(
@@ -260,6 +352,21 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
             self._chain = self._new_chain()
             self._pin_checked = False
             self._moved = False
+            self._pass = 1
+            self._pass_chain = []
+            self._pass_errors = 0
+            self._pass_wait = None
+        # Read by a `RetryOnModelErrors`' `prepare_model_request`, which runs after this one, so the first attempt of a
+        # new pass gets a fresh budget even at the model the last pass ended on.
+        request_context._new_fallback_pass = self._pass_wait is not None  # pyright: ignore[reportPrivateUsage]
+        if self._pass_wait is not None:
+            # Waited here rather than in the hook that started the pass, so the agent has already recorded the last
+            # attempt of the pass before as ending when its model failed. The next attempt is timed from after this
+            # hook, and a `RetryOnModelErrors`' `request_timeout` from its own `prepare_model_request`, which runs
+            # after this one. Through the agent graph's sleep, which a durable execution engine replaces with its own
+            # durable timer.
+            delay, self._pass_wait = self._pass_wait, None
+            await _agent_graph_sleep(delay)
         if not self._pin_checked:
             self._pin_checked = True
             if (pinned := self._pinned_candidate(request_context)) is not None:
@@ -272,7 +379,11 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         if moved and self._already_attempted(request_context.model):
             # A candidate given as a string, which the agent resolved only now, turned out to be a model already
             # attempted this step, like the step's own model under an alias.
-            raise self._advance()
+            raise self._advance(ctx)
+        if not self._pass_chain:
+            # Where a later pass starts over: this first attempt's model, by the ID it was selected by if it has one,
+            # so the agent resolves it the same way again, then the candidates the first pass would move on to.
+            self._pass_chain = [request_context.model_id or request_context.model, *self._remaining]
         self._attempted_models.append(request_context.model)
         if request_context.model_id is not None:
             self._attempted_ids.add(request_context.model_id)
@@ -290,7 +401,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
             raise error
         if not await self._chain.falls_back(error):
             raise error
-        raise self._advance()
+        raise self._advance(ctx)
 
     async def after_model_request(
         self,
@@ -310,7 +421,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         # The core records a rejected response's tokens and cost before the next attempt, so a
         # rejected generation is still paid for in `RunUsage` even though it never enters history,
         # and records the attempt on the response that answers, as `FallbackModel` does.
-        raise self._advance()
+        raise self._advance(ctx)
 
     def _new_chain(self) -> FallbackChain:
         return FallbackChain(self._predicates, owner='ModelFallback')
@@ -355,16 +466,62 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
             return _is_or_wraps(request_context.model, default)
         return default is not None and request_context.model_id == default
 
-    def _advance(self) -> RetryModelRequest:
-        """Return the exception that moves to the next untried candidate, or the aggregated failure."""
+    def _advance(self, ctx: RunContext[AgentDepsT]) -> RetryModelRequest:
+        """Return the exception that moves to the next untried candidate, or the next pass, or the aggregated failure."""
         while self._remaining:
             candidate = self._remaining.pop(0)
             if not self._already_attempted(candidate):
                 self._moved = True
                 return RetryModelRequest(candidate)
+        if self._pass < self.passes and self._waiting_may_help() and (delay := self._pass_delay(ctx)) is not None:
+            # Waited before the pass's first attempt (see `prepare_model_request`), once the agent recorded this one.
+            self._pass_wait = delay
+            self._pass += 1
+            self._pass_errors = len(self._chain.exceptions)
+            first, *self._remaining = self._pass_chain
+            self._attempted_models = []
+            self._attempted_ids = set()
+            self._moved = True
+            return RetryModelRequest(first)
         # The attempts are the agent's to list, as it made them: it records each failed one, and
         # lists them on this group once it ends the request.
         self._chain.exhausted()
+
+    def _waiting_may_help(self) -> bool:
+        """Whether a model in the pass that failed raised an error that waiting may fix, so another pass may succeed.
+
+        A pass that failed only on errors like an authentication error, a refusal or a rejected response would fail
+        the same way again.
+        """
+        return any(_is_transient(error) for error in self._chain.exceptions[self._pass_errors :])
+
+    def _pass_delay(self, ctx: RunContext[AgentDepsT]) -> float | None:
+        """How long to wait before the next pass, or `None` if no model can recover in time.
+
+        A `retry_after` above `max_delay` is left out, as `RetryOnModelErrors` doesn't retry such an error either: that
+        model can't recover in time, but another one in the pass may. The pass waits for the shortest of the rest, so
+        the model that recovers first is tried again as soon as it can, and for no less than the backoff. A transient
+        error without a `retry_after` may have recovered by the end of the backoff, so then the backoff alone is waited.
+        When every transient error asked for more than `max_delay`, or the run would time out first, there is no next
+        pass.
+        """
+        retry_afters: list[float | None] = [
+            error.retry_after if isinstance(error, ModelAPIError) else None
+            for error in self._chain.exceptions[self._pass_errors :]
+            if _is_transient(error)
+        ]
+        in_time = [retry_after for retry_after in retry_afters if retry_after is None or retry_after <= self.max_delay]
+        if not in_time:
+            return None
+        delay = jittered_backoff(
+            ctx, self._pass, initial_delay=self.initial_delay, max_delay=self.max_delay, key=f'pass:{self._pass}'
+        )
+        given = [retry_after for retry_after in in_time if retry_after is not None]
+        if given and len(given) == len(in_time):
+            delay = max(delay, min(given))
+        if (remaining := ctx.remaining_time()) is not None and delay >= remaining:
+            return None
+        return delay
 
     def _already_attempted(self, candidate: Model | KnownModelName | str) -> bool:
         if isinstance(candidate, Model):
@@ -379,10 +536,14 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         *,
         fallback_on: _SpecFallbackError | Sequence[_SpecFallbackError] = (
             'ModelAPIError',
+            'ModelEmptyResponseError',
             'ContentFilterError',
             'OutputTokenLimitExceeded',
         ),
         sticky: bool = False,
+        passes: int = 1,
+        initial_delay: float = 1.0,
+        max_delay: float = 30.0,
     ) -> ModelFallback[Any]:
         """Build from an agent spec, which names the models and the exceptions to fall back on.
 
@@ -402,6 +563,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
                   models: [anthropic:claude-opus-5-5]
                   fallback_on: [ModelRateLimitError, ModelUnavailableError]
                   sticky: true
+                  passes: 3
         """
         # Spec arguments reach here unvalidated: the annotations above are what the published spec schema
         # advertises, not something that rejects other values on the way in.
@@ -413,7 +575,14 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         error_types = spec_exception_types(
             fallback_on, _SPEC_FALLBACK_ERRORS, owner='ModelFallback', param='fallback_on'
         )
-        return cls(*model_names, fallback_on=error_types, sticky=sticky)
+        return cls(
+            *model_names,
+            fallback_on=error_types,
+            sticky=sticky,
+            passes=passes,
+            initial_delay=initial_delay,
+            max_delay=max_delay,
+        )
 
 
 @dataclass(init=False)

@@ -1,4 +1,5 @@
 import importlib
+import re
 from typing import NoReturn
 
 import pytest
@@ -15,6 +16,7 @@ from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import WebFetchTool, WebSearchTool
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher, researcher_agent
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
@@ -100,23 +102,57 @@ def test_researcher_members_are_transparent() -> None:
     assert any(isinstance(capability, ToolOutputLimits) for capability in delegate_capabilities)
 
 
-def test_researcher_threads_instructions() -> None:
+def test_researcher_appends_instructions_to_the_defaults() -> None:
     researcher = Researcher(instructions='Custom instructions')
 
     capability = next(capability for capability in researcher.capabilities if isinstance(capability, Capability))
-    assert capability.get_instructions() == ['Custom instructions']
+    assert capability.get_instructions() == [DEFAULT_RESEARCHER_INSTRUCTIONS, 'Custom instructions']
 
 
-def test_researcher_none_disables_instructions() -> None:
-    researcher = Researcher(instructions=None)
+def test_researcher_instructions_with_the_defaults_prefix_warns_and_drops_it() -> None:
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=re.escape(
+            '`Researcher` now always includes `DEFAULT_RESEARCHER_INSTRUCTIONS`: pass only your extra text as '
+            '`instructions`. Stripping the defaults from the start of `instructions` will stop in a future release.'
+        ),
+    ):
+        researcher = Researcher(instructions=DEFAULT_RESEARCHER_INSTRUCTIONS + 'Answer in French.\n')
 
-    assert not any(isinstance(capability, Capability) for capability in researcher.capabilities)
+    capability = next(capability for capability in researcher.capabilities if isinstance(capability, Capability))
+    assert capability.get_instructions() == [DEFAULT_RESEARCHER_INSTRUCTIONS, 'Answer in French.\n']
 
 
-def test_researcher_empty_subagents_disables_delegation() -> None:
-    researcher = Researcher(subagents=[])
+def test_researcher_instructions_none_warns_that_the_defaults_stay() -> None:
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=re.escape(
+            '`Researcher(instructions=None)` no longer drops `DEFAULT_RESEARCHER_INSTRUCTIONS`: the defaults are now '
+            'always included. To run without them, compose the capabilities yourself, as in the blown-out equivalent '
+            'in the `Researcher` docs.'
+        ),
+    ):
+        researcher = Researcher(instructions=None)
+
+    capability = next(capability for capability in researcher.capabilities if isinstance(capability, Capability))
+    assert capability.get_instructions() == [DEFAULT_RESEARCHER_INSTRUCTIONS]
+
+
+def test_researcher_empty_sub_agents_disables_delegation() -> None:
+    researcher = Researcher(sub_agents=[])
 
     assert not any(isinstance(capability, SubAgents) for capability in researcher.capabilities)
+
+
+def test_researcher_subagents_is_a_deprecated_alias() -> None:
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=r'`Researcher\(subagents=\.\.\.\)` has been renamed to `Researcher\(sub_agents=\.\.\.\)`',
+    ):
+        researcher = Researcher(subagents=[])
+    assert not any(isinstance(capability, SubAgents) for capability in researcher.capabilities)
+    with pytest.raises(TypeError, match='Pass `sub_agents` only'):
+        Researcher(subagents=[], sub_agents=[])
 
 
 def test_researcher_for_agent_preserves_subclass() -> None:

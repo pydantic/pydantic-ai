@@ -5,9 +5,11 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 from anyio.from_thread import BlockingPortal
 
@@ -17,6 +19,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_pax import gh_cli
 from pydantic_ai_pax.commands import Command, Commands
+from pydantic_ai_pax.gh_cli import gh_command
 from pydantic_ai_pax.runtime import git_actions
 from pydantic_ai_pax.runtime.git_actions import (
     ChangedFile,
@@ -482,6 +485,21 @@ async def test_open_a_pull_request(repo: Path, gh_state: Path) -> None:
         await open_pull_request(repo, title='Again', body='')
 
 
+async def test_gh_is_found_off_the_event_loop(repo: Path, gh_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding `gh.exe` on Windows reads each `PATH` directory, so `/pr` does it in a thread, as BlockBuster checks."""
+    tools = repo.parent / 'tools'
+    tools.mkdir()
+    (tools / 'gh.exe').symlink_to(repo.parent / 'gh')
+    monkeypatch.setenv('PATH', os.pathsep.join((str(tools), os.environ['PATH'])))
+    monkeypatch.setattr(gh_cli, 'gh_command', partial(gh_command, windows=True))
+    git(repo, 'checkout', '-b', 'feature')
+    (repo / 'notes.txt').write_text('feature\n')
+    await commit(repo, message='Feature')
+
+    assert await open_pull_request(repo, title='Add a feature', body='') == PR_URL
+    assert calls(gh_state)[-1] == 'pr create --head=feature --title=Add a feature --body-file=-'
+
+
 @pytest.mark.skipif(sys.platform == 'darwin', reason='macOS file systems refuse names that are not UTF-8')
 async def test_a_file_name_that_is_not_utf8_is_shown_and_committed(repo: Path) -> None:
     raw = os.fsdecode(b'latin\xe9.txt')
@@ -522,11 +540,79 @@ async def test_a_branch_tracking_another_one_is_pushed_under_its_own_name(repo: 
     assert git(repo, 'ls-remote', str(repo.parent / 'remote.git'), 'refs/heads/feature').strip()
 
 
-async def test_run_failures(tmp_path: Path) -> None:
+async def test_run_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(GitError, match=r'sleep 5 did not finish within 0.01 seconds'):
         await git_actions._run(tmp_path, 'sleep', '5', timeout=0.01)  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(GitError, match='no-such-command-here is not installed'):
         await git_actions._run(tmp_path, 'no-such-command-here', 'x')  # pyright: ignore[reportPrivateUsage]
+
+    async def fail_timeout(*args: object, **kwargs: object) -> object:
+        raise TimeoutError
+
+    monkeypatch.setattr(anyio, 'run_process', fail_timeout)
+    with pytest.raises(GitError, match=r'^git rev-parse did not finish within 60 seconds\.$'):
+        await git_status(tmp_path)
+
+
+async def test_git_status_and_drafts_ignore_config_helpers(repo: Path, tmp_path: Path) -> None:
+    """Automatic status and draft reads ignore `core.fsmonitor`, `diff.*.textconv`, and `log.showSignature`."""
+    marker = tmp_path / 'helper-ran.log'
+    probe = tmp_path / 'probe.sh'
+    probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n')
+    probe.chmod(0o755)
+
+    git(repo, 'checkout', '-q', '-b', 'feature')
+    (repo / '.gitattributes').write_text('*.txt diff=evil\n')
+    (repo / 'notes.txt').write_text('edited\n')
+    git(repo, 'add', '.gitattributes', 'notes.txt')
+    git(repo, 'commit', '-q', '-m', 'Change notes')
+    raw = git(repo, 'cat-file', 'commit', 'HEAD')
+    header, _, body = raw.partition('\n\n')
+    signed = f'{header}\ngpgsig -----BEGIN PGP SIGNATURE-----\n fake\n -----END PGP SIGNATURE-----\n\n{body}'
+    oid = subprocess.run(
+        ['git', '-C', str(repo), 'hash-object', '-t', 'commit', '-w', '--stdin'],
+        input=signed,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    git(repo, 'update-ref', 'HEAD', oid)
+    (repo / 'notes.txt').write_text('edited again\n')
+
+    git(repo, 'config', 'core.fsmonitor', str(probe))
+    git(repo, 'config', 'diff.evil.textconv', str(probe))
+    git(repo, 'config', 'log.showSignature', 'true')
+    git(repo, 'config', 'gpg.program', str(probe))
+
+    assert await git_status(repo) is not None
+    assert not marker.exists(), f'git_status ran a config helper: {marker.read_text()}'
+
+    drafter = Drafter()
+
+    async def model() -> FunctionModel:
+        return drafter.model
+
+    await draft_commit_message(repo, model=model)
+    assert not marker.exists(), f'draft_commit_message ran a config helper: {marker.read_text()}'
+
+    await draft_pull_request(repo, model=model)
+    assert not marker.exists(), f'draft_pull_request ran a config helper: {marker.read_text()}'
+
+
+async def test_commit_and_push_keep_user_hooks(repo: Path, tmp_path: Path) -> None:
+    """User-initiated `commit` staging and `push` still run repository hooks."""
+    git(repo, 'checkout', '-q', '-b', 'feature')
+    marker = tmp_path / 'hooks.log'
+    for name in ('post-index-change', 'pre-push'):
+        hook = repo / '.git' / 'hooks' / name
+        hook.write_text(f'#!/bin/sh\necho "{name}" >> "{marker}"\nexit 0\n')
+        hook.chmod(0o755)
+    (repo / 'notes.txt').write_text('two\n')
+    await commit(repo, message='Update notes')
+    assert 'post-index-change' in marker.read_text().splitlines()
+
+    await push(repo)
+    assert 'pre-push' in marker.read_text().splitlines()
 
 
 class Drafter:

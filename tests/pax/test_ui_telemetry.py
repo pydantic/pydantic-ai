@@ -168,7 +168,7 @@ async def test_a_command_its_menu_and_the_fields_it_changes_nest(exporter: InMem
     assert color.parent == note.parent == opened.context
     assert opened.parent == command.context
     assert all(
-        span.instrumentation_scope and span.instrumentation_scope.name == 'clai2'
+        span.instrumentation_scope and span.instrumentation_scope.name == 'pax'
         for span in exporter.get_finished_spans()
     )
     assert all('logfire.tags' not in attributes(span) for span in exporter.get_finished_spans())
@@ -300,10 +300,12 @@ async def test_unexpected_command_errors_are_recorded_under_the_command(content_
     def main_channel() -> UpdateChannel:
         return 'main'
 
+    current = Installed(version='1.0.0', tool=True)
     updates = Updates(
         channel=main_channel,
-        current=Installed(version='1.0.0', tool=True),
+        current=current,
         fetch=partial(latest, transport=httpx.MockTransport(rate_limited)),
+        on_disk=lambda: current,
     )
 
     def sign_in(args: list[str]) -> str:

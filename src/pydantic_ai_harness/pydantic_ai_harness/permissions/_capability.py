@@ -11,7 +11,7 @@ from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturn, ToolReturnPart
@@ -27,10 +27,17 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 from pydantic_ai_harness._capabilities import wrapper_chain
-from pydantic_ai_harness._durable import in_durable_context
+from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
-from pydantic_ai_harness.file_system._tool_kinds import CREATE_DIRECTORY_KIND, EDIT_FILE_KIND, WRITE_FILE_KIND
-from pydantic_ai_harness.permissions._protected import command_locations, matches_any, write_locations
+from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
+from pydantic_ai_harness.permissions._protected import (
+    ProtectedMatch,
+    command_locations,
+    names_variable,
+    protected_matches,
+    working_dir,
+    write_locations,
+)
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
     PermissionRule,
@@ -44,16 +51,17 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 """How much the agent may do without asking.
 
 - `'full'`: every call runs without asking.
-- `'auto'`: file writes and commands run, except commands matching `Permissions.ask_commands` and changes to
-  `Permissions.protected_paths`.
-- `'read-only'`: every file write and every command asks first.
+- `'auto'`: file writes, commands, and IPython cells run, except commands and cells matching
+  `Permissions.ask_commands` and changes to `Permissions.protected_paths`.
+- `'read-only'`: every file write, command, and IPython cell asks first, and `CodeMode`'s `'read-write'` mounts
+  are read-only.
 """
 
 _STRICTNESS: dict[PermissionMode, int] = {'full': 0, 'auto': 1, 'read-only': 2}
 
 
 PermissionAction = Literal['command', 'write']
-"""What a call that asks would do: run a shell command, or write a file."""
+"""What a call that asks would do: run a shell command or an IPython cell, or write a file."""
 
 _WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write'}
 
@@ -70,8 +78,6 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
 
-_WRITE_KINDS = frozenset({WRITE_FILE_KIND.id, EDIT_FILE_KIND.id, CREATE_DIRECTORY_KIND.id})
-
 _PROTECTED_REASONS: dict[PermissionAction, str] = {
     'command': 'This command may change a protected path, so only a person can approve it.',
     'write': 'This file write changes a protected path, so only a person can approve it.',
@@ -83,6 +89,7 @@ class _Asked(BaseModel):
     subject: str
     reason: str
     person_only: bool = False
+    protected_matches: tuple[ProtectedMatch, ...] = ()
 
 
 class _PersonOnly(BaseModel):
@@ -116,24 +123,19 @@ class _AskedMetadata(BaseModel):
     permissions: _Asked
 
 
-class _Answered(BaseModel):
-    remember: bool
+ApprovedBy = Literal['person', 'agent']
+"""Who gave an approval: a person, or an agent, such as an `ApprovalReviewer`'s model or code answering on its own."""
 
 
-class _AnsweredMetadata(BaseModel):
-    """What `ask_permissions` attaches to an approved call, read back by `Permissions`."""
-
-    permissions: _Answered
-
-
-class _Reviewed(BaseModel):
-    approved: bool
+class _Approval(BaseModel):
+    approved_by: ApprovedBy
+    remember: bool = False
 
 
-class _ReviewedMetadata(BaseModel):
-    """What an `ApprovalReviewer` attaches to a call it approved, so `Permissions` can tell it from a person's approval."""
+class _ApprovalMetadata(BaseModel):
+    """What an approval records in its call's metadata, read back by `Permissions` and `approved_by`."""
 
-    approval_reviewer: _Reviewed
+    approval: _Approval
 
 
 class _Remembered(BaseModel):
@@ -148,7 +150,7 @@ class _RememberedMetadata(BaseModel):
 
 
 class RememberedApproval(NamedTuple):
-    """A call approved with `remember=True`: the same tool on the same subject runs without asking in its conversation."""
+    """A call approved with `remember=True`: the same tool on the same subject runs unasked in its conversation."""
 
     conversation_id: str | None
     """The conversation the approval holds for."""
@@ -180,6 +182,13 @@ class PermissionRequest:
     """Only a person may approve this call: an `ApprovalReviewer` skips it and no session approval covers it.
 
     `Permissions` sets it for a call that changes one of its `protected_paths` or runs one of its `protected_commands`.
+    """
+
+    protected_matches: tuple[ProtectedMatch, ...] = ()
+    """The `protected_paths` this call matched, each with the location it matched, in the order found.
+
+    Empty for a call held for another reason, for one of `protected_commands`, for a command whose paths can't be
+    checked, which counts as protected, or for one naming an environment variable, which may hold a secret.
     """
 
 
@@ -215,18 +224,21 @@ class Permissions(AbstractCapability[AgentDepsT]):
     holds it, and `'deny'` refuses it with a `ToolReturnPart` whose `outcome` is `'denied'`, even when it was
     approved. Calls no rule matches follow the mode.
 
-    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`,
-    recognized by their tool kind whatever they are named, and commands, the tools whose metadata declares
-    `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do. Sub-agents'
-    runs this capability does not reach are not checked by `mode` and `rules`: pass it in
-    `SubAgents(shared_capabilities=[...])`. Its `max_mode` and `managed_rules` reach every `SubAgents` delegate
-    that runs in this process on their own, and a remote delegate is refused while they apply.
+    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory` and the ACP
+    editor's `write_file`, recognized by their tool kind whatever they are named, and commands, the tools whose metadata
+    declares `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do, and
+    `IPythonCodeMode`'s `run_code` cells, recognized by their tool kind. In `'read-only'`, `CodeMode`'s `'read-write'`
+    mounts are read-only, as `PlanMode` makes them, since their writes can't be asked about. Sub-agents' runs this
+    capability does not reach are not checked by `mode` and `rules`: pass it in `SubAgents(shared_capabilities=[...])`.
+    Its `max_mode` and `managed_rules` reach every `SubAgents` delegate that runs in this process on their own, and a
+    remote delegate is refused while they apply.
 
     `mode` can be a function of the run context. It is read on every call, so a mode changed during a run
     applies from the run's next call.
 
     Outside `'full'`, a call that changes one of `protected_paths`, or runs one of `protected_commands`, always
-    asks, whatever the rules allow, and an `ApprovalReviewer` leaves it to the person.
+    asks, whatever the rules allow, and an `ApprovalReviewer` leaves it to the person. Writes through a `CodeMode`
+    mount and the code of an IPython cell aren't checked against them.
 
     `max_mode` and `managed_rules` are limits set by whoever configures the agent for the people who run it,
     such as an organization's managed settings: `mode` and `rules`, which the person running it may choose,
@@ -263,7 +275,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     """
 
     ask_commands: Sequence[str] = DEFAULT_ASK_COMMANDS
-    """Regular expressions for the commands `'auto'` asks about, searched for anywhere in the command."""
+    """Regular expressions for the commands and IPython cells `'auto'` asks about, searched for anywhere in the command
+    or in the cell's whole code, Python included, so a name such as `dd` matches too."""
 
     protected_paths: Sequence[str] = ()
     """Globs for paths only a person may approve a change to, such as the agent's own settings.
@@ -277,9 +290,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     everything in it, as in `.gitignore`. Case is ignored. Commands are checked best effort, by their words,
     split as the shell would: a path a command builds at run time, such as with `cd` first, is not seen.
 
-    A command that can't be checked asks: one over 64 KiB, one nesting `-c` or `eval` scripts more than three deep,
-    or one with a word holding more than 16 short options or 64 wildcards, or whose braces expand to more than 64
-    words.
+    A command that can't be checked asks, such as one over 64 KiB; the Protected paths section of the permissions
+    docs lists every case. Writes through a `CodeMode` mount and the code of an IPython cell aren't checked.
     """
 
     protected_commands: Sequence[str] = ()
@@ -351,6 +363,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """`mode` and `max_mode` as they stand now, each function read once."""
         return _read(self.mode, ctx), _read(self.max_mode, ctx)
 
+    def requires_read_only_mounts(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Downgrade `CodeMode`'s `'read-write'` mounts in `'read-only'` mode, as their writes can't be asked about."""
+        return self.mode_for(ctx) == 'read-only'
+
     async def after_tool_validate(
         self,
         ctx: RunContext[AgentDepsT],
@@ -382,6 +398,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
     ) -> dict[str, Any]:
         """Refuse a call a rule denies, and hold one asked about until it is approved, unless remembered."""
+        # Decide again rather than reuse what `after_tool_validate` decided: core validates every call in a model
+        # response before running any, and an earlier call can change the workspace in between (a symlink into a
+        # protected folder, then a write through it), so the protected check has to read the workspace now.
         person, ceiling = self._modes(ctx)
         decision = await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)
         mode = _stricter(person, ceiling)
@@ -398,13 +417,14 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return decision
         person_only = decision.person_only
         if ctx.tool_call_approved:
-            if person_only and _reviewed(ctx.tool_call_metadata):
-                # An `ApprovalReviewer` approved a protected call whose request did not say so: ask a person.
-                return decision
+            if person_only and (by := approved_by(ctx.tool_call_metadata)) != 'person':
+                # An agent's approval leaves the call for a person; one recording no one is refused, so it ends
+                # visibly instead of being asked about again and again.
+                return decision if by == 'agent' else decision._replace(verdict='deny', source='approved')
             if (
                 asked is not None
                 and not person_only
-                and not in_durable_context(ctx)
+                and not ctx.durability.active
                 and _remember(ctx.tool_call_metadata)
             ):
                 self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, asked.subject))
@@ -415,7 +435,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         return decision
 
     def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, subject: str) -> bool:
-        if in_durable_context(ctx):
+        if ctx.durability.active:
             # In-process memory would not survive a replay or a move to another worker; history does.
             return _remembered_in(
                 ctx.messages, _Remembered(conversation_id=ctx.conversation_id, subject=subject), tool_name
@@ -432,7 +452,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Inside a durable run, record a call approved with `remember=True` in its `ToolReturnPart`'s metadata."""
-        if not (ctx.tool_call_approved and in_durable_context(ctx) and _remember(ctx.tool_call_metadata)):
+        if not (ctx.tool_call_approved and ctx.durability.active and _remember(ctx.tool_call_metadata)):
             return result
         asked = (await self._decide(ctx, *self._modes(ctx), tool_def=tool_def, args=args)).asked
         if asked is None or asked.person_only or _nests_tool_return(result):
@@ -495,36 +515,50 @@ class Permissions(AbstractCapability[AgentDepsT]):
     async def _protected(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str] | None, *, posix: bool
     ) -> _Asked | None:
-        if subject is None or not await self._protects(ctx, subject, posix=posix):
+        if subject is None or (matched := await self._protects(ctx, subject, posix=posix)) is None:
             return None
         action, text = subject
-        return _Asked(action=action, subject=text, reason=_PROTECTED_REASONS[action], person_only=True)
+        return _Asked(
+            action=action, subject=text, reason=_PROTECTED_REASONS[action], person_only=True, protected_matches=matched
+        )
 
     async def _protects(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str], *, posix: bool
-    ) -> bool:
-        """Whether a file write or command changes one of `protected_paths` or runs one of `protected_commands`."""
+    ) -> tuple[ProtectedMatch, ...] | None:
+        """The `protected_paths` a protected file write or command matched, `None` when it isn't protected.
+
+        Empty for one of `protected_commands`, a command that can't be checked and so counts as protected, or one
+        naming a variable, whose value, maybe a secret, the request's metadata would otherwise hold.
+        """
         action, text = subject
         if not (self.protected_paths or self.protected_commands):
-            return False
+            return None
         if action == 'command' and (
             # Too long to check in reasonable time: it counts as protected.
             len(text) > COMMAND_LIMIT or command_matches(self._protected_rules, text, posix=posix)
         ):
-            return True
+            return ()
         if not self.protected_paths:
-            return False
+            return None
+        durable = ctx.durability.active
         if action == 'write':
-            locations = await write_locations(ctx.workspace, text)
+            found = protected_matches(await write_locations(ctx.workspace, text), self.protected_paths, posix=posix)
         else:
+            cwd = await working_dir(ctx.workspace)
             # Inside a durable run, expanding `~` or a variable from this process's environment could decide
             # differently on replay: such a command counts as protected.
-            found = await command_locations(ctx.workspace, text, posix=posix, expand=not in_durable_context(ctx))
-            if found is None:
-                return True
-            locations = found
-        pattern = action == 'command'
-        return matches_any(locations, self.protected_paths, posix=posix, pattern=pattern)
+            locations = await command_locations(ctx.workspace, text, cwd=cwd, posix=posix, expand=not durable)
+            found = (
+                None
+                if locations is None
+                else protected_matches(
+                    locations, self.protected_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
+                )
+            )
+            # This process's `os.path.expandvars` reads `%X%` on a Windows host, whatever the workspace.
+            if found and names_variable(text, posix=False):
+                return ()
+        return () if found is None else tuple(found) or None
 
     def _mode_asks(
         self,
@@ -543,20 +577,25 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if mode == 'full':
             return None
         label = f'The maximum permission mode, {mode!r},' if ceiling else f'{mode.capitalize()} mode'
-        if tool_def.tool_kind in _WRITE_KINDS:
-            # The file tools only reach files inside their root, so `'auto'` lets them write.
+        if tool_def.tool_kind in WRITE_TOOL_KINDS:
+            # The `FileSystem` tools only reach files inside their root, so `'auto'` lets them write. The ACP editor's
+            # `write_file` has the same kind but its reach is the client's, and `'auto'` lets it write too.
             path = args.get('path')
             if mode == 'read-only' and not allowed and isinstance(path, str):
                 reason = f'{label} asks before every file write.'
                 return _Asked(action='write', subject=path, reason=reason, person_only=ceiling)
             return None
+        what = 'command'
+        if tool_def.tool_kind == IPYTHON_RUN_CODE_KIND.id and isinstance(code := args.get('code'), str):
+            # A cell can write files and run `!` shell lines, so it asks as a command does.
+            command, what = code, 'IPython cell'
         if command is None:
             return None
         if mode == 'read-only' and not allowed:
-            reason = f'{label} asks before every command.'
+            reason = f'{label} asks before every {what}.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
         if any(pattern.search(command) for pattern in self._patterns):
-            reason = f'{label} asks before commands that delete, push, install, or reach the network.'
+            reason = f'{label} asks before {what}s that delete, push, install, or reach the network.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
         return None
 
@@ -595,7 +634,7 @@ def _subject(
     if command is not None:
         return 'command', command
     path = args.get('path')
-    if tool_def.tool_kind in _WRITE_KINDS and isinstance(path, str):
+    if tool_def.tool_kind in WRITE_TOOL_KINDS and isinstance(path, str):
         return 'write', path
     return None
 
@@ -614,9 +653,17 @@ def _rule_asks(
     return _Asked(action=subject[0], subject=subject[1], reason=reason, person_only=managed)
 
 
+_UNRECORDED = (
+    "Only a person may approve this call, and its approval doesn't record that a person gave it, so it did not run."
+)
+"""Why a `person_only` call approved without `approval_metadata('person')` is refused."""
+
+
 def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
     """The exception that refuses a call `decision` denies, or holds one it asks about."""
     asked, reason = decision.asked, decision.reason
+    if decision.verdict == 'deny' and decision.source == 'approved':
+        return SkipToolExecution(ToolDenied(_UNRECORDED))
     if decision.verdict == 'deny':
         what = 'tool call' if decision.action is None else _WHAT[decision.action]
         source = 'A managed permission rule' if decision.managed else 'A permission rule'
@@ -668,27 +715,6 @@ def person_only_request(metadata: object) -> bool:
         return False
 
 
-def marks_reviewer_approvals(ctx: RunContext[Any]) -> bool:
-    """Whether an `ApprovalReviewer` must mark its approvals in this run, as `Permissions` holds calls for a person.
-
-    The run's own capability tree is searched, so a per-run copy, such as one a delegate inherits, counts. A run
-    without such a `Permissions` gets no marker, so its tool calls' metadata stays as it was.
-    """
-    found = False
-
-    def visit(capability: AbstractCapability[Any]) -> None:
-        nonlocal found
-        while isinstance(capability, WrapperCapability):
-            capability = capability.wrapped
-        if isinstance(capability, Permissions):
-            found |= _holds_for_a_person(capability)
-
-    # A run always has one; only a context built by hand, as for calling the reviewer directly, has none.
-    if ctx.root_capability is not None:  # pragma: no branch
-        ctx.root_capability.apply(visit)
-    return found
-
-
 def _holds_for_a_person(permissions: Permissions[Any]) -> bool:
     """Whether `permissions` can hold a call that only a person may approve.
 
@@ -700,23 +726,31 @@ def _holds_for_a_person(permissions: Permissions[Any]) -> bool:
     )
 
 
-def reviewed_approval_metadata() -> dict[str, Any]:
-    """The metadata an `ApprovalReviewer` attaches to a call it approves, so `Permissions` won't take it for a person's."""
-    return _ReviewedMetadata(approval_reviewer=_Reviewed(approved=True)).model_dump()
+def approval_metadata(approved_by: ApprovedBy, *, remember: bool = False) -> dict[str, Any]:
+    """The `DeferredToolResults.metadata` entry for an approved call, recording who approved it.
+
+    A `person_only` call runs only on an approval recorded as `'person'`. With `remember`, `Permissions` also runs
+    the same tool on the same subject without asking, for the rest of the conversation.
+    """
+    return _ApprovalMetadata(approval=_Approval(approved_by=approved_by, remember=remember)).model_dump()
 
 
-def _reviewed(metadata: object) -> bool:
+def approved_by(metadata: object) -> ApprovedBy | None:
+    """Who approved a call, from its metadata, such as `ctx.tool_call_metadata`; `None` when it doesn't record it."""
+    approval = _approval(metadata)
+    return None if approval is None else approval.approved_by
+
+
+def _approval(metadata: object) -> _Approval | None:
     try:
-        return _ReviewedMetadata.model_validate(metadata).approval_reviewer.approved
+        return _ApprovalMetadata.model_validate(metadata).approval
     except ValidationError:
-        return False
+        return None
 
 
 def _remember(metadata: object) -> bool:
-    try:
-        return _AnsweredMetadata.model_validate(metadata).permissions.remember
-    except ValidationError:
-        return False
+    approval = _approval(metadata)
+    return approval is not None and approval.remember
 
 
 def permission_requests(requests: DeferredToolRequests) -> list[PermissionRequest]:
@@ -734,6 +768,7 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
                 subject=asked.subject,
                 reason=asked.reason,
                 person_only=asked.person_only,
+                protected_matches=asked.protected_matches,
             )
         )
     return found
@@ -744,7 +779,8 @@ async def ask_permissions(requests: DeferredToolRequests, approver: Approver) ->
 
     Call it from the handler of a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls]
     capability, or pass `approval_ask(approver)` to one as its handler. Approvals other capabilities asked
-    for are left for the next handler.
+    for are left for the next handler. `approver` must be a person's answer: each approval is recorded as the person's (see
+    `approval_metadata`).
     """
     asked = permission_requests(requests)
     if not asked:
@@ -758,8 +794,7 @@ async def ask_permissions(requests: DeferredToolRequests, approver: Approver) ->
             approvals[call_id] = ToolDenied(denial_message(request, reason=decision.reason))
             continue
         approvals[call_id] = ToolApproved()
-        if decision.remember:
-            metadata[call_id] = _AnsweredMetadata(permissions=_Answered(remember=True)).model_dump()
+        metadata[call_id] = approval_metadata('person', remember=decision.remember)
     return DeferredToolResults(approvals=approvals, metadata=metadata)
 
 

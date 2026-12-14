@@ -14,23 +14,28 @@ integrations.
 import sys
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, TypeAlias, TypeVar
 
+from pydantic_ai._model_request_attempts import AttemptTiming, mark_attempt_timing
 from pydantic_ai._run_context import get_current_request_attempt
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._utils import disable_threads
 from pydantic_ai.agent import Agent, EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import Instrumentation
-from pydantic_ai.capabilities.abstract import leaf_capabilities
+from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
+from pydantic_ai.capabilities.retry_on_model_errors import RetryOnModelErrors
+from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ModelResponseStreamEvent
 from pydantic_ai.models import CompletedStreamedResponse, Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models._request_timeout import RequestDeadline
+from pydantic_ai.models._streamed_before_failing import mark_streamed_before_failing, streamed_before_failing
 from pydantic_ai.models._unwrap import unwrap_model
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
@@ -38,15 +43,19 @@ from pydantic_ai.usage import RequestUsage
 __all__ = [
     'CountTokensResult',
     'DurableModel',
+    'ResolvedOutputModeResult',
     'SegmentExecutor',
     'StreamedActivityResult',
     'StreamedModelRequestResult',
+    'TimedStreamResult',
     'agent_instrumentation_settings',
     'disable_threads',
     'consume_event_stream',
     'managed_model_scope',
+    'mark_resolved_output_mode',
     'mark_streamed_before_failing',
     'reject_serving_wrapper',
+    'resolved_output_mode',
     'streamed_before_failing',
     'unwrap_model',
 ]
@@ -107,17 +116,54 @@ class StreamedActivityResult:
     """The streamed model request result recorded by durability capabilities before 2.60.
 
     Carries both the final `ModelResponse` and the raw events captured from the live
-    model stream inside the boundary. New results are the bare `ModelResponse`; this
-    shape is only decoded from histories, steps, and task results recorded earlier, whose
-    events are replayed exactly as recorded.
+    model stream inside the boundary. New results are the bare `ModelResponse`, or a
+    `ResolvedOutputModeResult`; this shape is only decoded from histories, steps, and task
+    results recorded earlier, whose events are replayed exactly as recorded.
     """
 
     response: ModelResponse
     events: list[ModelResponseStreamEvent]
 
 
-StreamedModelRequestResult: TypeAlias = ModelResponse | StreamedActivityResult
-"""What a streamed model request's durable unit returns: the final response, or a recorded `StreamedActivityResult`."""
+@dataclass(kw_only=True)
+class ResolvedOutputModeResult:
+    """A streamed model request's final response, with the output mode the model that answered resolved `'auto'` to.
+
+    The run replays the response against the parameters it prepares again, in which the model resolves `'auto'`. A
+    model that answers through others, like a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], leaves
+    `'auto'` to the one that answers, so for such a model a durable unit returns this instead of the bare
+    `ModelResponse`, and the run prepares the replay's parameters with that mode.
+    """
+
+    response: ModelResponse
+    output_mode: StructuredOutputMode
+
+
+@dataclass(kw_only=True)
+class TimedStreamResult:
+    """A streamed model request's final response, with when its durable unit started the request and how long it ran.
+
+    Returned by the unit of an engine that checks what the run hands its durable units on a replay, like Hatchet,
+    whose run times an attempt a hook cut short by the stream the unit ran (see
+    `_ContinuationStreamedResponse.durable_timing`). Measured in workflow code instead, the timing would differ on a
+    replay, and with it the `ModelResponseRejectedEvent` handed to the event stream handler's unit.
+
+    Attributes:
+        response: The final response.
+        timing: When the unit started the request, and how long it ran until the stream ended.
+        output_mode: The output mode the model that answered resolved `'auto'` to, as on a `ResolvedOutputModeResult`.
+    """
+
+    response: ModelResponse
+    timing: AttemptTiming
+    output_mode: StructuredOutputMode | None = None
+
+
+StreamedModelRequestResult: TypeAlias = (
+    ModelResponse | ResolvedOutputModeResult | TimedStreamResult | StreamedActivityResult
+)
+"""What a streamed model request's durable unit returns: the final response, alone or with the output mode it resolved
+`'auto'` to and the unit's timing, or a recorded `StreamedActivityResult`."""
 
 
 @dataclass(kw_only=True)
@@ -139,41 +185,51 @@ class CountTokensResult:
     error: tuple[Literal['NotImplementedError', 'UserError'], str] | None = None
 
 
-_STREAMED_BEFORE_FAILING = '_pydantic_ai_streamed_before_failing'
+_RESOLVED_OUTPUT_MODE = '_pydantic_ai_resolved_output_mode'
 
 
-def mark_streamed_before_failing(error: BaseException, response: ModelResponse) -> None:
-    """Mark `error` as having ended a model stream in a durable unit after it produced output, with that output.
+def mark_resolved_output_mode(error: BaseException, output_mode: StructuredOutputMode) -> None:
+    """Mark `error`, which ended a model stream partway through, with the output mode its answering model resolved.
 
-    The unit consumes the stream, delivering its events to any in-boundary event handler, before the run sees any
-    of it. A failure partway through therefore reaches the run before the stream it opened, where it would read as
-    a failure to open one: something to retry or fall back from, with no response to count the usage of. The mark
-    lets the run treat it as the failure of a stream that had started, as it does outside durable execution.
+    Like a completed stream's `ResolvedOutputModeResult`, this is only set when the unit's model answers through
+    others, like a `FallbackModel`, alongside what the stream produced (see `mark_streamed_before_failing`). The
+    run replays that output against the parameters prepared with this mode, as it can't resolve `'auto'` itself.
     """
-    setattr(error, _STREAMED_BEFORE_FAILING, response)
+    setattr(error, _RESOLVED_OUTPUT_MODE, output_mode)
 
 
-def streamed_before_failing(error: BaseException) -> ModelResponse | None:
-    """What a durable unit's model stream produced before `error` ended it, if `mark_streamed_before_failing` marked it."""
-    response = getattr(error, _STREAMED_BEFORE_FAILING, None)
-    return response if isinstance(response, ModelResponse) else None
+def resolved_output_mode(error: BaseException) -> StructuredOutputMode | None:
+    """The output mode `mark_resolved_output_mode` put on `error`, if any."""
+    output_mode = getattr(error, _RESOLVED_OUTPUT_MODE, None)
+    return output_mode if output_mode in ('tool', 'native', 'prompted') else None
 
 
 def _completed_stream(
-    result: StreamedModelRequestResult, model_request_parameters: ModelRequestParameters
+    result: StreamedModelRequestResult,
+    replay_request_parameters: Callable[[StructuredOutputMode | None], ModelRequestParameters],
 ) -> CompletedStreamedResponse:
     """The stream the run consumes for what a durable unit's streamed model request returned."""
+    output_mode: StructuredOutputMode | None = None
+    timing: AttemptTiming | None = None
+    replay_events: bool | list[ModelResponseStreamEvent] = True
     if isinstance(result, StreamedActivityResult):
         response, replay_events = result.response, result.events
+    elif isinstance(result, ResolvedOutputModeResult):
+        response, output_mode = result.response, result.output_mode
+    elif isinstance(result, TimedStreamResult):
+        response, output_mode, timing = result.response, result.output_mode, result.timing
     else:
         # The durable unit consumed the live stream, delivering it to any in-boundary handler;
         # workflow-side, each part replays as one event carrying its full content.
-        response, replay_events = result, True
-    return CompletedStreamedResponse(
+        response = result
+    stream = CompletedStreamedResponse(
         response,
-        model_request_parameters=model_request_parameters,
+        model_request_parameters=replay_request_parameters(output_mode),
         replay_events=replay_events,
     )
+    if timing is not None:
+        mark_attempt_timing(stream, timing)
+    return stream
 
 
 class _StreamedThenFailed(CompletedStreamedResponse):
@@ -263,12 +319,21 @@ class DurableModel(WrapperModel):
             attempt=get_current_request_attempt(),
         )
 
-        def replay_request_parameters() -> ModelRequestParameters:
+        def replay_request_parameters(output_mode: StructuredOutputMode | None = None) -> ModelRequestParameters:
             # The replay classifies each part against the parameters the unit's model sent, such as the output mode
             # `'auto'` resolves to. They're prepared once the unit returns, so a request the model rejects still fails
-            # inside the unit; the unit's model already warned about the settings it ignores.
+            # inside the unit; the unit's model already warned about the settings it ignores. A stream from a model
+            # that answers through others, like a `FallbackModel`, comes with the mode the answering model resolved
+            # `'auto'` to, whether it completed or failed partway through, as preparing the request again here
+            # wouldn't resolve it.
+            parameters = model_request_parameters
+            if output_mode is not None:
+                parameters = parameters.with_default_output_mode(output_mode)
+                if output_mode != 'tool':
+                    # As the answering model sent them: Native and Prompted Output don't offer the output tools.
+                    parameters = replace(parameters, output_tools=[])
             with suppress_unsupported_setting_warnings():
-                return self.wrapped.prepare_request(model_settings, model_request_parameters)[1]
+                return self.wrapped.prepare_request(model_settings, parameters)[1]
 
         try:
             result = await self._request_stream_segment(segment_context)
@@ -278,10 +343,10 @@ class DurableModel(WrapperModel):
             # The stream failed after it produced output, so it's handed over as a stream that fails partway
             # through rather than one that failed to open.
             stream: CompletedStreamedResponse = _StreamedThenFailed(
-                partial, model_request_parameters=replay_request_parameters(), error=error
+                partial, model_request_parameters=replay_request_parameters(resolved_output_mode(error)), error=error
             )
         else:
-            stream = _completed_stream(result, replay_request_parameters())
+            stream = _completed_stream(result, replay_request_parameters)
         yield stream
 
     async def cancel_suspended_response(self, response: ModelResponse) -> None:
@@ -355,3 +420,21 @@ async def consume_event_stream(
 
     async for _ in events:
         pass
+
+
+def has_retry_on_model_errors(capability: AbstractCapability[Any]) -> bool:
+    """Whether the agent's capabilities include `RetryOnModelErrors`, including one a wrapper capability wraps.
+
+    `apply` doesn't visit what a wrapper wraps, like the capability a `DynamicCapability` returned for the run, whose
+    hooks still run, so wrappers are unwrapped here.
+    """
+    found = False
+
+    def visit(cap: AbstractCapability[Any]) -> None:
+        nonlocal found
+        if isinstance(cap, WrapperCapability):
+            found = found or has_retry_on_model_errors(cap.wrapped)
+        found = found or isinstance(cap, RetryOnModelErrors)
+
+    capability.apply(visit)
+    return found
