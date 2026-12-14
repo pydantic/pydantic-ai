@@ -148,6 +148,7 @@ async def test_off_by_default_and_a_note_is_recalled_in_the_next_session(tmp_pat
 
 
 def test_runs_in_one_process_share_the_store(tmp_path: Path) -> None:
+    """Unit test, not VCR: in-process store caching, with no model request."""
     # `FileMemoryStore` serializes writes with a lock on the instance, so overlapping runs (a `/fork` beside the
     # foreground turn, web UI sessions) must share one.
     assert project_store(tmp_path, 'a') is project_store(tmp_path, 'a')
@@ -216,6 +217,7 @@ async def test_not_on_windows(tmp_path: Path, repository: Path, monkeypatch: pyt
 
 
 def test_folder_names_read_as_the_project_and_stay_apart(tmp_path: Path) -> None:
+    """Unit test, not VCR: memory folder naming, with no model request."""
     named = tmp_path / 'My Repo!'
     unnamed = tmp_path / '+++'
     elsewhere = tmp_path / 'b' / 'My Repo!'
