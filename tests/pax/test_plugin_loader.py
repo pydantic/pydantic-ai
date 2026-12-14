@@ -1713,20 +1713,30 @@ def _routing_session(
     )
 
 
-def _routing_plugin(monkeypatch: pytest.MonkeyPatch, prepared: list[str]) -> ProcessPlugins[None]:
+def _routing_plugin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, seen: list[str]) -> ProcessPlugins[None]:
+    """A process with a process-scoped plugin that records the workspace it sees as it is built, prepared and collected."""
     module = ModuleType('routes_sessions')
 
     class Routes(Plugin):
         scope = 'process'
 
+        @classmethod
+        def from_host(cls, host: PluginHost[None]) -> 'Routes':
+            seen.append(f'build {host.workspace.name}')
+            return super().from_host(host)
+
         async def prepare(self) -> None:
-            prepared.append(self.host.workspace.name)
+            seen.append(f'prepare {self.host.workspace.name}')
+
+        def get_commands(self) -> list[Command]:
+            seen.append(f'collect {self.host.workspace.name}')
+            return []
 
     Routes.__module__ = module.__name__
     module.__dict__['Routes'] = Routes
     monkeypatch.setitem(sys.modules, module.__name__, module)
     return ProcessPlugins[None](
-        store=SettingsStore(Path(prepared[0]) / 'config.db'),
+        store=SettingsStore(tmp_path / 'config.db'),
         builtin=(PluginSettings(id='routes', factory=module.__name__),),
     )
 
@@ -1735,7 +1745,7 @@ async def test_a_process_plugin_host_routes_every_optional_callback_to_the_sessi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A headless session loading it first does not freeze `wake` and friends off for an interactive one."""
-    process = _routing_plugin(monkeypatch, [str(tmp_path)])
+    process = _routing_plugin(monkeypatch, tmp_path, [])
     headless = _routing_session(process, tmp_path, 'a', interactive=False)
     interactive = _routing_session(process, tmp_path, 'b', interactive=True)
     await headless.load_all()
@@ -1762,15 +1772,15 @@ async def test_a_process_plugin_host_routes_every_optional_callback_to_the_sessi
 async def test_a_process_plugin_loads_with_the_loading_session_handled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Loading it while another session is handled builds and prepares it against the loading one."""
-    prepared = [str(tmp_path)]
-    process = _routing_plugin(monkeypatch, prepared)
+    """Loading it while another session is handled builds, prepares and collects it against the loading one."""
+    seen: list[str] = []
+    process = _routing_plugin(monkeypatch, tmp_path, seen)
     other = _routing_session(process, tmp_path, 'a', interactive=False)
     loading = _routing_session(process, tmp_path, 'b', interactive=False, wake=True)
     process.join(other)
     with handling(other.live_session):
         await loading.load_all()
-    assert prepared[1:] == ['b']
+    assert seen == ['build b', 'prepare b', 'collect b']
     loaded = loading.entries()[0].loaded
     assert loaded is not None
     with handling(other.live_session):
