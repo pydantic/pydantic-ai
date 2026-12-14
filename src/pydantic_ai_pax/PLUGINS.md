@@ -2200,15 +2200,15 @@ IDs are in `ignoring=` do not count, though the view is not `'idle'` while one i
 ### `workspaces`: checkouts for sessions of their own
 
 The built-in `workspaces` plugin (`pydantic_ai_pax.builtin_plugins.workspaces`) starts disabled.
-Enable it with `/plugins enable workspaces`. A workspace is a checkout of a repository on its own
+Enable it with `/plugins enable worktrees`. A workspace is a checkout of a repository on its own
 branch, for sessions of their own: the web UI lists it under its repository, on its branch, as any
 other worktree, and its sessions are live sessions of the same Pax.
 
 | Command | Does |
 |---|---|
-| `/workspaces` or `/workspaces list` | every workspace: its ID, kind, branch, and folder |
-| `/workspaces create KIND [REPO [REF]]` | check out REPO at REF on a new branch named after the workspace's ID; the kind's own repository and ref fill in what is left out; a relative REPO is in the session's folder |
-| `/workspaces destroy ID` | remove the checkout (or keep it, as the kind says) and forget it; the branch is kept. Before removing the checkout it closes this Pax's live sessions there, so run it from a session outside the checkout: in one of its own, it refuses. A kept checkout's sessions go on |
+| `/worktrees` or `/worktrees list` | every workspace: its ID, kind, branch, and folder |
+| `/worktrees create KIND [REPO [REF]]` | check out REPO at REF on a new branch named after the workspace's ID; the kind's own repository and ref fill in what is left out; a relative REPO is in the session's folder |
+| `/worktrees destroy ID` | remove the checkout (or keep it, as the kind says) and forget it; the branch is kept. Before removing the checkout it closes this Pax's live sessions there, so run it from a session outside the checkout: in one of its own, it refuses. A kept checkout's sessions go on |
 
 **Kinds.** The settings are named kinds of workspace, each a backend with its options, edited in
 the settings menu (`/plugins configure workspaces`, or the web UI's plugins panel), which also adds
@@ -2240,7 +2240,7 @@ directly inside the folder it was made in, through `git worktree remove`, which 
 anything that is not a worktree.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
-`/workspaces` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
+`/worktrees` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
 from `host.plugins` (the `workspaces` row's `settings`, a `WorkspacesSettings`). Its methods:
 `listing()`, `get(id)`, `create(kind=, repo=, ref=, base=host.workspace)` (a relative `repo` is in
 `base`), `attach(id, conversation)`, which records the session run there, and
@@ -2308,7 +2308,7 @@ orchestrator's conversation picked the option `Destroy ID` for that workspace; t
 ask that way. Its questions show only in the orchestrator chat and only you answer them there,
 never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
-session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
+session with no one there to confirm it (`/worktrees destroy` there, for one), so the tools refuse
 it and the model asks you to type it yourself. A settings dialog you open in the page never
 shows to the orchestrator.
 

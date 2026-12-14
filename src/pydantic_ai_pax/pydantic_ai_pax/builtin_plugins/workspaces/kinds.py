@@ -9,7 +9,7 @@ Teardown = Literal['remove', 'keep']
 """What destroying a workspace does to its checkout: remove it, or keep it on disk."""
 
 KindName = Annotated[str, StringConstraints(pattern=r'^[a-z][a-z0-9-]{0,31}$')]
-"""A kind's name, as `/workspaces create KIND` takes it."""
+"""A kind's name, as `/worktrees create KIND` takes it."""
 
 LOCAL_WORKTREE = 'local-worktree'
 
@@ -76,7 +76,7 @@ def _default_kinds() -> dict[str, WorktreeKind]:
 
 
 class WorkspacesSettings(BaseModel):
-    """The kinds of workspace `/workspaces create` and the orchestrator can make, by name."""
+    """The kinds of workspace `/worktrees create` and the orchestrator can make, by name."""
 
     model_config = ConfigDict(extra='forbid', frozen=True)
 

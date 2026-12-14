@@ -84,7 +84,7 @@ QUESTION = {
     'questions': [{'question': 'Which colour?', 'header': 'Colour', 'options': [{'label': 'Red'}, {'label': 'Blue'}]}]
 }
 WEB = PluginSettings(id='web', factory='pydantic_ai_pax.builtin_plugins.web', settings={'open_browser': False})
-WORKSPACES = PluginSettings(id='workspaces', factory='pydantic_ai_pax.builtin_plugins.workspaces')
+WORKSPACES = PluginSettings(id='worktrees', factory='pydantic_ai_pax.builtin_plugins.workspaces')
 
 
 def git(directory: Path, *args: str) -> str:
@@ -887,12 +887,12 @@ async def test_a_live_change_queued_before_a_switch_does_not_end_the_stream(tmp_
 
 
 async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> None:
-    """A `/command` would run in the workspace's session with no one to confirm it, as `/workspaces destroy` would."""
+    """A `/command` would run in the workspace's session with no one to confirm it, as `/worktrees destroy` would."""
     async with parent(tmp_path) as made:
         workspace = await created(made.tools, repository)
-        refusal = 'Error: Send prompts only. A `/command`, such as `/workspaces destroy`'
+        refusal = 'Error: Send prompts only. A `/command`, such as `/worktrees destroy`'
         starting = tools_module.reported(made.tools.session_start)
-        assert (await starting(made.ctx, workspace, ' /workspaces destroy other')).startswith(refusal)
+        assert (await starting(made.ctx, workspace, ' /worktrees destroy other')).startswith(refusal)
         assert (await made.tools.workspaces().get(workspace)).conversation is None, 'nothing started'
         await made.tools.session_start(made.ctx, workspace, 'hi')
         sending = tools_module.reported(made.tools.session_send)
@@ -1091,7 +1091,7 @@ async def test_the_workspace_session_is_the_users_too(
         before = channel.id
 
         refused = applied(view, lambda message: isinstance(message, Notice), monkeypatch)
-        channel.send(f'/workspaces destroy {workspace}')
+        channel.send(f'/worktrees destroy {workspace}')
         with anyio.fail_after(10):
             await refused.wait()
         assert 'Run this from a session outside it.' in view.notices[-1].text

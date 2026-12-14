@@ -830,11 +830,11 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
     )
 
     workspaces = load_plugin(WorkspacesPlugin, _host('workspaces'))
-    assert workspaces.commands.runs_during_turn('/workspaces')
-    assert workspaces.commands.runs_during_turn('/workspaces list')
+    assert workspaces.commands.runs_during_turn('/worktrees')
+    assert workspaces.commands.runs_during_turn('/worktrees list')
     assert not any(
         workspaces.commands.runs_during_turn(text)
-        for text in ('/workspaces create default', '/workspaces destroy ws1', '/workspaces list extra')
+        for text in ('/worktrees create default', '/worktrees destroy ws1', '/worktrees list extra')
     )
 
     compaction = collect(CompactionPlugin.from_host(_host('compaction')))
@@ -1037,7 +1037,7 @@ async def test_read_only_and_quick_control_commands_run_mid_turn(
 
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.PromptSurface', Surface)
     timers_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'timers')
-    sandbox_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
+    sandbox_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
     store = SettingsStore(tmp_path / 'config.db')
     agent = Agent(TestModel(call_tools=['work'], custom_output_text='Finished work'), deps_type=type(None))
 

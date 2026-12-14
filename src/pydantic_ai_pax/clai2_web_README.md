@@ -330,10 +330,10 @@ with `/web` running comes back with it running.
 ## Workspaces
 
 The `workspaces` plugin makes workspaces: a checkout of a repository on its own branch, for
-sessions of their own. Turn it on with `/plugins enable workspaces`, then:
+sessions of their own. Turn it on with `/plugins enable worktrees`, then:
 
 ```text
-/workspaces create local-worktree ~/code/pydantic-ai main
+/worktrees create local-worktree ~/code/pydantic-ai main
 ```
 
 `create KIND [REPO [REF]]` checks out REPO (a local path, or a URL that Pax clones once and
@@ -341,7 +341,7 @@ fetches afterwards) at REF on a new branch, the kind's `branch_prefix` (`clai-` 
 the ID. The sidebar lists the checkout under its repository, grouped by that branch as any other
 worktree, so **New session** there starts a session in it, in this same Pax. `destroy ID` closes
 the sessions open in it and removes the checkout, unless the kind's `teardown` is `keep`, keeping
-the branch either way. `/workspaces` lists them all, from any Pax: they are kept in Pax's state
+the branch either way. `/worktrees` lists them all, from any Pax: they are kept in Pax's state
 directory. The kinds of workspace are the plugin's settings (`/plugins configure workspaces`, or
 the web UI's plugins panel); `local-worktree`, a Git worktree on this machine, is the one backend so
 far. See [the plugin guide](PLUGINS.md#workspaces-checkouts-for-sessions-of-their-own).

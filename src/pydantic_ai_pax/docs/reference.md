@@ -649,7 +649,7 @@ run right away instead of queueing:
   menus.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
   `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
-  `/project list`), `/workspaces` (and `/workspaces list`), and bare sign-in
+  `/project list`), `/worktrees` (and `/worktrees list`), and bare sign-in
   status commands (`/linear`, `/day_ai`, `/notion`, `/posthog`, `/logfire`,
   `/logfire_mcp`, `/ordinal`).
 - Quick controls (with or without arguments): `/theme`, `/spinner`, `/timers`,
@@ -4129,7 +4129,7 @@ on exit, Pax warns and offers the existing Git cleanup prompt instead. If Git
 metadata cannot be read to prepare a registered command, Pax keeps the checkout
 and reports the error. `.pax/settings.json` cannot set `worktree_remove_commands`;
 Pax refuses to start if it does. Automatic removal and
-`/workspaces destroy` continue to use Git.
+`/worktrees destroy` continue to use Git.
 
 When you no longer need the checkout, use Git's own cleanup commands from your
 original repository root. Without `--force`, Git refuses to remove a dirty worktree:

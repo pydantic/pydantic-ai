@@ -190,7 +190,7 @@ async def test_interrupting_a_turn(tmp_path: Path) -> None:
 
 async def test_dialogs_are_answered(tmp_path: Path) -> None:
     """A settings menu's dialog makes `wait` stop; answering it lets the action finish."""
-    workspaces = PluginSettings(id='workspaces', factory='pydantic_ai_pax.builtin_plugins.workspaces')
+    workspaces = PluginSettings(id='worktrees', factory='pydantic_ai_pax.builtin_plugins.workspaces')
     async with serving(Agent(TestModel()), tmp_path, workspaces) as served:
         view, client = served.view, served.client
         headers = {HEADER: served.web.token}

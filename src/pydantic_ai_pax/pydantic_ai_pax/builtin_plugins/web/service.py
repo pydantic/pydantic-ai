@@ -58,6 +58,7 @@ from pydantic_ai_pax.builtin_plugins.web.sidebar import project_folder, project_
 from pydantic_ai_pax.builtin_plugins.web.workers import task_entry
 from pydantic_ai_pax.builtin_plugins.web.workspaces import checkouts
 from pydantic_ai_pax.cli.self_update import installed
+from pydantic_ai_pax.config.settings_store import canonical_plugin_id
 from pydantic_ai_pax.config.theme_names import names as theme_names
 from pydantic_ai_pax.plugins import (
     CommandEnd,
@@ -444,7 +445,8 @@ class WebService:
         return [self._plugin_row(info) for info in self.plugin_catalog.listing()]
 
     def _plugin(self, name: str) -> PluginInfo:
-        found = next((info for info in self.plugin_catalog.listing() if info.name == name), None)
+        current = canonical_plugin_id(name)
+        found = next((info for info in self.plugin_catalog.listing() if info.name == current), None)
         if found is None:
             raise LookupError(f'Unknown plugin: {name}')
         return found

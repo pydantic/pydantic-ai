@@ -34,7 +34,7 @@ from tests.pax.test_web import TOKEN, WIRE, MakeWeb, Web, make_web, receive_unti
 
 __all__ = ('make_web',)
 
-WORKSPACES = PluginSettings(id='workspaces', factory='pydantic_ai_pax.builtin_plugins.workspaces')
+WORKSPACES = PluginSettings(id='worktrees', factory='pydantic_ai_pax.builtin_plugins.workspaces')
 QUESTION = {'questions': [{'question': 'Make one?', 'header': 'Make', 'options': [{'label': 'Yes'}, {'label': 'No'}]}]}
 EventT = TypeVar('EventT')
 

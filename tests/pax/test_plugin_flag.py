@@ -322,7 +322,7 @@ def test_unknown_plugin_lists_the_available_ones(tmp_path: Path, run_cli: CliRun
     result = run_cli('--database', str(tmp_path / 'config.db'), '-x', 'sandbox', '-x', 'nope', cwd=tmp_path)
     assert result.returncode == 2
     assert 'Unknown plugin nope; available: ' in result.stderr
-    assert 'sandbox' in result.stderr.split('available: ')[1]
+    assert 'workspace' in result.stderr.split('available: ')[1]
 
 
 def test_plugins_reach_the_session(tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:

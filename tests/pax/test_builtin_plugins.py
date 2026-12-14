@@ -83,8 +83,8 @@ CURATED = {
     'macroscope',
     'web',
     'web_search',
-    'sandbox',
-    'workspaces',
+    'workspace',
+    'worktrees',
 }
 OPT_IN = {
     'aoe',
@@ -105,7 +105,7 @@ OPT_IN = {
     'slack',
     'web',
     'web_search',
-    'workspaces',
+    'worktrees',
 }
 
 
@@ -573,6 +573,19 @@ async def test_legacy_logfire_add_replaces_observability_without_duplicate_hosts
         assert len(plugins.capabilities()) == 1
         assert await plugins.command(['disable', 'logfire']) == 'Disabled observability.'
         assert not plugins.capabilities()
+    finally:
+        await plugins.close('exit')
+
+
+async def test_old_sandbox_and_workspaces_ids_reach_workspace_and_worktrees(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    renamed = tuple(plugin for plugin in DEFAULT_PLUGINS if plugin.id in ('workspace', 'worktrees'))
+    plugins = _loader(store, renamed)
+    try:
+        await plugins.load_all()
+        assert await plugins.command(['disable', 'sandbox']) == 'Disabled workspace.'
+        assert (await plugins.command(['enable', 'workspaces'])).startswith('Enabled worktrees.')
+        assert [entry.name for entry in plugins.entries()] == ['workspace', 'worktrees']
     finally:
         await plugins.close('exit')
 

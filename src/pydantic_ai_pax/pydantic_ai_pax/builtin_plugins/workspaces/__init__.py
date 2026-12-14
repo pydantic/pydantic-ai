@@ -1,4 +1,4 @@
-"""Workspaces: checkouts of a repository on their own branch, made, listed, and destroyed with /workspaces.
+"""Workspaces: checkouts of a repository on their own branch, made, listed, and destroyed with /worktrees.
 
 The built-in `workspaces` plugin, off by default. Its settings are the kinds of workspace there are: named
 profiles of a backend with its options. This release has one backend, `local-worktree`, a Git worktree on
@@ -6,7 +6,7 @@ this machine. A workspace's sessions run in the Pax that opens them, in its chec
 does, so the web UI's sidebar lists them under their repository, by branch.
 
 The workspaces are kept in a registry in Pax's state directory, so every Pax lists the same ones;
-see `registry`. `Workspaces` in `manager` is what `/workspaces` and the web UI's orchestrator call.
+see `registry`. `Workspaces` in `manager` is what `/worktrees` and the web UI's orchestrator call.
 """
 
 from collections.abc import Iterable, Sequence
@@ -38,14 +38,14 @@ __all__ = (
     'describe',
 )
 
-NAME = 'workspaces'
+NAME = 'worktrees'
 """The plugin's id, as `/plugins` lists it."""
-USAGE = 'Usage: /workspaces [list | create KIND [REPO [REF]] | destroy ID]'
+USAGE = 'Usage: /worktrees [list | create KIND [REPO [REF]] | destroy ID]'
 _SUBCOMMANDS = ('list', 'create', 'destroy')
 
 
 def configured(plugins: PluginCatalog | None) -> Workspaces | None:
-    """The registry with the kinds the `workspaces` plugin is configured with, for another plugin; `None` while it is off."""
+    """The registry with the kinds the `worktrees` plugin is configured with, for another plugin; `None` while it is off."""
     rows = plugins.listing() if plugins is not None else []
     row = next((row for row in rows if row.name == NAME and row.status == 'on'), None)
     if row is None or row.settings is None:
@@ -60,10 +60,10 @@ def describe(workspace: Workspace) -> str:
 
 
 class WorkspacesPlugin(Plugin[WorkspacesSettings]):
-    """Checkouts of a repository on their own branch: /workspaces makes, lists, and destroys them."""
+    """Checkouts of a repository on their own branch: /worktrees makes, lists, and destroys them."""
 
     scope = 'process'
-    """One registry for the process; `host.workspace` follows the session that runs `/workspaces`."""
+    """One registry for the process; `host.workspace` follows the session that runs `/worktrees`."""
 
     def __init__(self, host: PluginHost[None], settings: WorkspacesSettings) -> None:
         super().__init__(host, settings)
@@ -72,8 +72,18 @@ class WorkspacesPlugin(Plugin[WorkspacesSettings]):
     def get_commands(self) -> Sequence[Command]:
         return (
             Command(
+                name='worktrees',
+                description='List worktrees; create KIND [REPO [REF]] or destroy ID',
+                handler=self.command,
+                complete=self.complete,
+                during_turn=True,
+                during_turn_subcommands=('list',),
+                live=True,
+            ),
+            # The old name, kept working for existing habits.
+            Command(
                 name='workspaces',
-                description='List workspaces; create KIND [REPO [REF]] or destroy ID',
+                description='Deprecated: use /worktrees',
                 handler=self.command,
                 complete=self.complete,
                 during_turn=True,
@@ -100,19 +110,19 @@ class WorkspacesPlugin(Plugin[WorkspacesSettings]):
             case [] | ['list']:
                 listing = await self.workspaces.listing()
                 if not listing:
-                    return 'No workspaces. Make one with /workspaces create KIND [REPO [REF]].'
+                    return 'No worktrees. Make one with /worktrees create KIND [REPO [REF]].'
                 return '\n'.join(describe(workspace) for workspace in listing)
             case ['create', kind, *rest] if len(rest) <= 2:
                 repo, ref = (*rest, '', '')[:2]
                 workspace = await self.workspaces.create(kind=kind, repo=repo, ref=ref, base=self.host.workspace)
                 return (
-                    f'Created workspace {workspace.id} at {workspace.path} on branch {workspace.branch}. '
+                    f'Created worktree {workspace.id} at {workspace.path} on branch {workspace.branch}. '
                     "Start a session there with the web UI's New session, or run Pax in it."
                 )
             case ['destroy', workspace_id]:
                 workspace = await self.workspaces.destroy(workspace_id, live=self.host.live)
                 kept = 'removed' if workspace.teardown == 'remove' else 'kept'
-                return f'Destroyed workspace {workspace.id}; its checkout at {workspace.path} was {kept}.'
+                return f'Destroyed worktree {workspace.id}; its checkout at {workspace.path} was {kept}.'
             case _:
                 raise ValueError(USAGE)
 
@@ -130,7 +140,7 @@ _TEARDOWN_LABELS = {'remove': 'Remove the checkout', 'keep': 'Keep the checkout'
 class WorkspacesSource:
     """The settings menu: each kind's options, then rows to add and remove kinds; a `plugins.menus.FieldSource`."""
 
-    title = 'Workspaces settings'
+    title = 'Worktrees settings'
 
     def __init__(self, host: PluginHost[None]) -> None:
         self._host = host
