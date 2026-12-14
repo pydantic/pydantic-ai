@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Sequence
+from array import array
+from bisect import bisect_right
 
 HIDDEN = re.compile(
     '[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164'
     '\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]'
 )
-"""Unicode's default-ignorable code points, which render as nothing, removed before the phrase patterns run.
+"""Unicode's default-ignorable code points, which render as nothing, removed by `fold` before matching.
 
 The `Default_Ignorable_Code_Point` property in Unicode 16's `DerivedCoreProperties.txt`
 (<https://www.unicode.org/Public/16.0.0/ucd/DerivedCoreProperties.txt>, verified 2026-10). Python's `re`
@@ -27,18 +28,52 @@ def fold(text: str) -> str:
     return HIDDEN.sub('', FILLERS.sub(' ', unicodedata.normalize('NFKC', text)))
 
 
-def fold_spans(text: str) -> tuple[str, Sequence[int], Sequence[int]]:
-    """`text` folded, with the start and end in `text` of each folded character.
+class FoldMap:
+    """Where a fold's characters came from in the text, kept per segment so its size follows the text's."""
+
+    def __init__(self) -> None:
+        self._at = array('q')
+        self._starts = array('q')
+        self._ends = array('q')
+        self._identity = bytearray()
+        self._length = 0
+
+    def add(self, start: int, end: int, length: int, *, identity: bool) -> None:
+        """Map the next `length` folded characters to `text[start:end]`, one to one when `identity`."""
+        if length:
+            self._at.append(self._length)
+            self._starts.append(start)
+            self._ends.append(end)
+            self._identity.append(identity)
+            self._length += length
+
+    def absorb(self, end: int) -> None:
+        """Extend the last folded character's source to `end`, over characters the fold removed."""
+        if self._ends:
+            self._ends[-1] = end
+
+    def source(self, start: int, end: int) -> tuple[int, int]:
+        """The span of the text that the folded span `[start, end)` came from."""
+        first, last = bisect_right(self._at, start) - 1, bisect_right(self._at, end - 1) - 1
+        source_start = self._starts[first] + (start - self._at[first] if self._identity[first] else 0)
+        segment_end = self._at[last + 1] if last + 1 < len(self._at) else self._length
+        if self._identity[last] and end < segment_end:
+            return source_start, self._starts[last] + end - self._at[last]
+        return source_start, self._ends[last]
+
+
+def fold_spans(text: str) -> tuple[str, FoldMap]:
+    """`text` folded, with the map from each folded character back to the text.
 
     ASCII and already-folded runs are their own fold, so only the other non-ASCII runs, each with the base
     character its marks attach to, fold per base character and its combining marks. A removed character
     joins the span of the one before it, so replacing a match also removes the hidden characters inside it.
     """
+    spans = FoldMap()
     if text.isascii():
-        return text, range(len(text)), range(1, len(text) + 1)
+        spans.add(0, len(text), len(text), identity=True)
+        return text, spans
     pieces: list[str] = []
-    starts: list[int] = []
-    ends: list[int] = []
     done = 0
     for run in _NON_ASCII.finditer(text):
         i, stop = run.span()
@@ -47,17 +82,15 @@ def fold_spans(text: str) -> tuple[str, Sequence[int], Sequence[int]]:
         if unicodedata.is_normalized('NFKC', text[i:stop]) and not HIDDEN.search(text, i, stop):
             continue
         pieces.append(text[done:i])
-        starts += range(done, i)
-        ends += range(done + 1, i + 1)
-        _fold_run(text, i, stop, pieces, starts, ends)
+        spans.add(done, i, i - done, identity=True)
+        _fold_run(text, i, stop, pieces, spans)
         done = stop
     pieces.append(text[done:])
-    starts += range(done, len(text))
-    ends += range(done + 1, len(text) + 1)
-    return ''.join(pieces), starts, ends
+    spans.add(done, len(text), len(text) - done, identity=True)
+    return ''.join(pieces), spans
 
 
-def _fold_run(text: str, i: int, stop: int, pieces: list[str], starts: list[int], ends: list[int]) -> None:
+def _fold_run(text: str, i: int, stop: int, pieces: list[str], spans: FoldMap) -> None:
     """Fold `text[i:stop]` per base character and its combining marks, appending to the outputs."""
     while i < stop:
         j = i + 1
@@ -65,8 +98,7 @@ def _fold_run(text: str, i: int, stop: int, pieces: list[str], starts: list[int]
             j += 1
         if piece := fold(text[i:j]):
             pieces.append(piece)
-            starts += [i] * len(piece)
-            ends += [j] * len(piece)
-        elif ends:
-            ends[-1] = j
+            spans.add(i, j, len(piece), identity=False)
+        else:
+            spans.absorb(j)
         i = j

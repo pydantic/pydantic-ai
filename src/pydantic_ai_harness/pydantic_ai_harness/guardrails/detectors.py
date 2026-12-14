@@ -31,13 +31,13 @@ for narrowing the defaults.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import Literal
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ToolReturn
-from pydantic_ai_harness._unicode_fold import fold, fold_spans
+from pydantic_ai_harness._unicode_fold import FoldMap, fold, fold_spans
 from pydantic_ai_harness.guardrails._shared import GuardrailResult, TextDetector as TextDetector
 from pydantic_ai_harness.guardrails._tool_guardrail import ToolResultInfo
 from pydantic_ai_harness.guardrails._tool_return_text import (
@@ -287,7 +287,7 @@ def _require_text(value: object) -> str:
 
 def _spans(
     text: str,
-    folding: tuple[str, Sequence[int], Sequence[int]],
+    folding: tuple[str, FoldMap],
     pattern: re.Pattern[str],
     valid: Callable[[str], bool] | None,
 ) -> list[tuple[int, int]]:
@@ -295,14 +295,14 @@ def _spans(
 
     Both are searched: folding can remove a boundary a pattern needs, as a zero-width space before a key does.
     """
-    folded, starts, ends = folding
+    folded, fold_map = folding
 
     def found(source: str) -> list[re.Match[str]]:
         return [m for m in pattern.finditer(source) if m.end() > m.start() and (valid is None or valid(m.group()))]
 
     spans = [m.span() for m in found(text)]
     if folded != text:
-        spans += [(starts[m.start()], ends[m.end() - 1]) for m in found(folded)]
+        spans += [fold_map.source(*m.span()) for m in found(folded)]
     return spans
 
 
