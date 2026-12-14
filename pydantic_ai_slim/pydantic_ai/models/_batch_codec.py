@@ -71,6 +71,10 @@ def refuse_http_client_auth(http_client: object, provider: str) -> None:
         raise UserError(f'Batching requires the credential on the {provider} client, not an `auth` on its HTTP client.')
 
 
+_TRANSPORT_HEADERS = frozenset({'user-agent', 'accept', 'accept-encoding', 'connection'})
+"""The headers an HTTP client sends by default, which vary with the HTTP library rather than the client's configuration."""
+
+
 def credential_hash(header_layers: Sequence[Mapping[str, object]], query: object) -> str:
     """A hash of the headers and query a client sends with every request, which include its credentials.
 
@@ -91,7 +95,7 @@ def credential_hash(header_layers: Sequence[Mapping[str, object]], query: object
                 'headers': {
                     name: value
                     for name, value in sorted(headers.items())
-                    if name != 'user-agent' and not name.startswith('x-stainless-')
+                    if name not in _TRANSPORT_HEADERS and not name.startswith('x-stainless-')
                 },
                 'query': query,
             }
