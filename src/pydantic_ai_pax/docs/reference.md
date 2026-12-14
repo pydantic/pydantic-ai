@@ -1623,7 +1623,8 @@ alter an already running request or revoke credentials at the provider.
 `/usage` prints a table of the current conversation: one row per turn with the
 request count, input tokens, cache read and write tokens when a turn used them,
 output tokens, and cost, followed by rows for recorded auxiliary sources (such as
-`compaction` summaries and relevance judgements, and background `naming`) and a totals row. `/cost` prints
+`compaction` summaries and relevance judgements, background `naming`, and the `commit_message` and
+`pull_request` drafts of `/commit` and `/pr`) and a totals row. `/cost` prints
 the combined total on one line, naming each auxiliary source with its request
 count and cost. Turns are derived from retained messages and auxiliary usage is
 stored per conversation beside the saved history (so the model's history stays
