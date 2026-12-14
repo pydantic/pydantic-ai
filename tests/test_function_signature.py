@@ -938,7 +938,7 @@ def _chain_of_non_object_defs(depth: int) -> dict[str, Any]:
 
 def test_ref_chain_of_non_object_defs_stops_expanding_at_the_budget(monkeypatch: pytest.MonkeyPatch):
     """A def whose expansion passes the limit resolves to `Any`, so a chain that doubles at each level is bounded."""
-    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 1_000)
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
     within_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(3))
     assert str(within_budget.params['x'].type) == snapshot(
         'str | list[str] | list[str | list[str]] | list[str | list[str] | list[str | list[str]]] | None'
@@ -958,7 +958,7 @@ def test_ref_chain_of_non_object_defs_stops_expanding_at_the_budget(monkeypatch:
 
 def test_shared_non_object_def_is_not_charged_per_reference(monkeypatch: pytest.MonkeyPatch):
     """A def many properties refer to costs its own size once, so the budget does not turn the last ones into `Any`."""
-    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 100)
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 3)
     status = {'enum': [f'v{i}' for i in range(30)]}
     sig = FunctionSignature.from_schema(
         name='shared',
@@ -1184,7 +1184,7 @@ def test_refs_the_resolver_does_not_enter_add_nothing_to_a_def(
     monkeypatch: pytest.MonkeyPatch, keyword_schema: dict[str, Any], expected: str
 ):
     """A `$ref` under a keyword that is not resolved is not expanded, so it does not count toward the limit."""
-    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 1_000)
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
     sig = FunctionSignature.from_schema(
         name='keyword',
         parameters_schema={
@@ -1200,7 +1200,7 @@ def test_refs_the_resolver_does_not_enter_add_nothing_to_a_def(
 @pytest.mark.parametrize('field', ['default', 'enum', 'const', 'examples', 'x'])
 def test_doubling_chain_through_object_fields_stops_at_the_limit(monkeypatch: pytest.MonkeyPatch, field: str):
     """A field named like a keyword is still a field, so the objects it sits in count toward the limit."""
-    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 1_000)
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
     sig = FunctionSignature.from_schema(
         name='fields',
         parameters_schema={
@@ -1219,7 +1219,7 @@ def test_mutually_recursive_defs_near_the_limit_render_the_same_in_every_propert
     monkeypatch: pytest.MonkeyPatch, order: list[str]
 ):
     """A def is resolved where it is referred to, with the defs being resolved cut, so no property order changes it."""
-    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 120)
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 5)
     literal = ', '.join(repr(f'v{i}') for i in range(40))
     defs = {
         'C': {'anyOf': [{'$ref': '#/$defs/D'}, {'type': 'array', 'items': {'$ref': '#/$defs/D'}}]},
@@ -1244,7 +1244,7 @@ def test_mutually_recursive_defs_near_the_limit_render_the_same_in_every_propert
 
 def test_over_budget_refs_do_not_rebuild_the_types_built_once_beside_them(monkeypatch: pytest.MonkeyPatch):
     """A `$ref` past the limit keeps the titled types it did not count, so a second reference reuses them."""
-    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 1_000)
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
     builds: Counter[str] = Counter()
     build = function_signature._build_type_signature  # pyright: ignore[reportPrivateUsage]
 
@@ -1279,20 +1279,20 @@ def _ref(name: str) -> dict[str, Any]:
 def _over_budget_signature(
     properties: dict[str, Any], defs: dict[str, Any], required: list[str]
 ) -> tuple[str, list[str]]:
-    """Render a signature in which `Big` passes the limit, so each `$ref` to it renders `Any`."""
+    """Render a signature in which `B0` takes more resolutions than the limit, so each `$ref` to it renders `Any`."""
     return _rendered_with_types(
         {
             'type': 'object',
             'properties': properties,
             'required': required,
-            '$defs': {**defs, 'Big': {'enum': list(range(300))}},
+            '$defs': {**defs, **_doubling_defs('B', 10, lambda ref: ref)},
         }
     )
 
 
 def test_a_ref_past_the_limit_keeps_the_signature_valid(monkeypatch: pytest.MonkeyPatch):
     """The types an abandoned `$ref` registered stay only when the signature renders them, and none is left unfinished."""
-    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 100)
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
     integer = {'type': 'integer'}
 
     # A type the abandoned `$ref` left unfinished, which a titled type built meanwhile names, renders `Any`.
@@ -1303,7 +1303,7 @@ def test_a_ref_past_the_limit_keeps_the_signature_valid(monkeypatch: pytest.Monk
     }
     assert _over_budget_signature(
         {'x': _ref('L'), 'y': titled},
-        {'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'-': titled, 'z': _ref('Big')}}}},
+        {'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'-': titled, 'z': _ref('B0')}}}},
         ['x'],
     ) == snapshot(
         (
@@ -1330,7 +1330,7 @@ class T(TypedDict):
     }
     assert _over_budget_signature(
         {'x': _ref('L'), 'y': nested},
-        {'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'t': nested, 'z': _ref('Big')}}}},
+        {'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'t': nested, 'z': _ref('B0')}}}},
         ['x'],
     ) == snapshot(
         (
@@ -1351,7 +1351,7 @@ class T2(TypedDict):
     # A titled type built inside the abandoned `$ref`, which nothing refers to, is not rendered.
     orphan = {'type': 'object', 'title': 'Orphan', 'properties': {'n': integer}}
     assert _over_budget_signature(
-        {'x': _ref('L')}, {'L': {'type': 'array', 'items': {'anyOf': [orphan, _ref('Big')]}}}, ['x']
+        {'x': _ref('L')}, {'L': {'type': 'array', 'items': {'anyOf': [orphan, _ref('B0')]}}}, ['x']
     ) == snapshot(('def tool(*, x: Any) -> Any:\n    ...', []))
 
     # Nor are the titled and path-named types nested inside it, however deep.
@@ -1360,7 +1360,7 @@ class T2(TypedDict):
         'properties': {
             'deep': {
                 'type': 'object',
-                'properties': {'v': _ref('Big'), 'w': {'type': 'object', 'properties': {'q': {'type': 'string'}}}},
+                'properties': {'v': _ref('B0'), 'w': {'type': 'object', 'properties': {'q': {'type': 'string'}}}},
             }
         },
     }
@@ -1368,8 +1368,8 @@ class T2(TypedDict):
     assert _over_budget_signature(
         {'x': _ref('L'), 'y': _ref('L')},
         {
-            'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'t': mid, 'u': _ref('Big')}}},
-            'M': {'type': 'array', 'items': {'type': 'object', 'properties': {'g': _ref('Big'), 'h': _ref('L')}}},
+            'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'t': mid, 'u': _ref('B0')}}},
+            'M': {'type': 'array', 'items': {'type': 'object', 'properties': {'g': _ref('B0'), 'h': _ref('L')}}},
         },
         ['x'],
     ) == snapshot(('def tool(*, x: Any, y: Any | None = None) -> Any:\n    ...', []))
@@ -1384,14 +1384,14 @@ class T2(TypedDict):
     }
     assert _over_budget_signature(
         {'x': _ref('L')},
-        {'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'t': keep, 'u': _ref('Big')}}}},
+        {'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'t': keep, 'u': _ref('B0')}}}},
         ['x'],
     ) == snapshot(('def tool(*, x: Any) -> Any:\n    ...', []))
 
 
 def test_a_return_schema_ref_past_the_limit_keeps_the_signature_valid(monkeypatch: pytest.MonkeyPatch):
     """The return schema is resolved on its own, so its abandoned types are dropped from it and not from the parameters."""
-    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 100)
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
     orphan = {'type': 'object', 'title': 'Orphan', 'properties': {'n': {'type': 'integer'}}}
     kept = {'type': 'object', 'title': 'Kept', 'properties': {'n': {'type': 'integer'}}}
     sig = FunctionSignature.from_schema(
@@ -1400,8 +1400,8 @@ def test_a_return_schema_ref_past_the_limit_keeps_the_signature_valid(monkeypatc
         return_schema={
             '$ref': '#/$defs/L',
             '$defs': {
-                'L': {'type': 'array', 'items': {'anyOf': [orphan, _ref('Big')]}},
-                'Big': {'enum': list(range(300))},
+                'L': {'type': 'array', 'items': {'anyOf': [orphan, _ref('B0')]}},
+                **_doubling_defs('B', 10, lambda ref: ref),
             },
         },
     )
@@ -1414,6 +1414,31 @@ class Kept(TypedDict):
 """
         ]
     )
+
+
+@pytest.mark.parametrize('keyword', ['examples', 'default', '$defs'])
+def test_values_the_resolver_does_not_read_do_not_count_toward_the_limit(keyword: str):
+    """The limit counts inline resolutions, so a def with a large payload under an unread keyword still renders."""
+    payload: Any = {'Z': {'enum': list(range(300_000))}} if keyword == '$defs' else list(range(300_000))
+    sig = FunctionSignature.from_schema(
+        name='payload',
+        parameters_schema={
+            'type': 'object',
+            'properties': {f'p{i}': {'$ref': '#/$defs/D'} for i in range(20)},
+            'required': [f'p{i}' for i in range(20)],
+            '$defs': {'D': {'type': 'string', keyword: payload}},
+        },
+    )
+    assert {str(param.type) for param in sig.params.values()} == {'str'}
+
+
+@pytest.mark.parametrize(('limit', 'expected'), [(15, 'not Any'), (14, 'Any | None')])
+def test_the_limit_counts_each_inline_resolution_of_a_def(monkeypatch: pytest.MonkeyPatch, limit: int, expected: str):
+    """A chain of 3 levels takes 15 resolutions: the def, then twice each def it refers to, down the chain."""
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', limit)
+    sig = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(3))
+    rendered = str(sig.params['x'].type)
+    assert ('Any' not in rendered) if expected == 'not Any' else (rendered == expected)
 
 
 def test_recursive_non_object_type_ref_renders_any():

@@ -29,8 +29,6 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, TypeAlias, assert_never, cast
 
-from ._json_schema import InlinedSchemaTooLargeError, InlinedValues
-
 # Set during rendering and consulted by `TypeSignature.display_name`. A type uses the name `get_conflicting_type_names`
 # gave it when rendering with the set that call returned. The mapping (e.g. {'User': 'tool_a_User'}) covers the types
 # such a set has no name for, and all of them when rendering with any other set.
@@ -624,11 +622,33 @@ _JSON_TYPE_TO_PYTHON: dict[str, str] = {
 _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', default=frozenset())
 
 
-# The JSON values that resolving one `$ref` to a non-object def has copied so far, counting the defs that def refers
-# to. `None` outside such a resolution. `_ref_to_expr` sets it for the outermost `$ref`, and resolves that one to
-# `Any` once the count passes `MAX_INLINED_SCHEMA_VALUES`: the count follows the resolution itself, so a `$ref` the
-# resolution skips or cuts short counts nothing.
-_inlined_values: ContextVar[InlinedValues | None] = ContextVar('_inlined_values', default=None)
+# The most inline `$ref` resolutions that resolving one `$ref` to a non-object def may take, counting the defs it
+# refers to. A chain of defs that each refer to the next twice takes 2**(n + 1) - 1 of them for n levels, so this lets
+# 16 levels resolve and sets 17 or more to `Any`.
+_MAX_INLINE_RESOLUTIONS = 131_072
+
+
+class _InlineResolutionsExceeded(Exception):
+    """Resolving a `$ref` took more than `_MAX_INLINE_RESOLUTIONS` inline resolutions."""
+
+
+@dataclass
+class _InlineResolutions:
+    """The inline `$ref` resolutions taken so far by resolving one `$ref` to a non-object def."""
+
+    count: int = 0
+
+    def add(self) -> None:
+        self.count += 1
+        if self.count > _MAX_INLINE_RESOLUTIONS:
+            raise _InlineResolutionsExceeded
+
+
+# `None` outside such a resolution. `_ref_to_expr` sets it for the outermost `$ref`, and resolves that one to `Any`
+# once it takes more than `_MAX_INLINE_RESOLUTIONS`: the count follows the resolution itself, so a `$ref` the
+# resolution skips or cuts short counts nothing, and the values in a def that the resolution does not render count
+# nothing either.
+_inlined_values: ContextVar[_InlineResolutions | None] = ContextVar('_inlined_values', default=None)
 
 
 @dataclass
@@ -823,9 +843,9 @@ def _schema_to_type_expr(
 
 
 def _over_budget_ref_to_expr(
-    outer: InlinedValues | None, referenced_types: dict[str, TypeSignature], registered: int
+    outer: _InlineResolutions | None, referenced_types: dict[str, TypeSignature], registered: int
 ) -> TypeExpr:
-    """Resolve a `$ref` whose resolution passed `MAX_INLINED_SCHEMA_VALUES`, while handling that error.
+    """Resolve a `$ref` whose resolution took more than `_MAX_INLINE_RESOLUTIONS`, while handling that error.
 
     A `$ref` inside another one's resolution re-raises, so the outermost one resolves to `Any`: that keeps one
     oversized tool from failing the listing of every tool. The types the abandoned resolution registered stay, so a
@@ -900,12 +920,12 @@ def _ref_to_expr(
             outer = _inlined_values.get()
             registered = len(referenced_types)
             token = _resolving_refs.set(resolving | {ref_name})
-            values = outer or InlinedValues(subject=tool_name)
-            values_token = _inlined_values.set(values)
+            resolutions = outer or _InlineResolutions()
+            values_token = _inlined_values.set(resolutions)
             try:
-                values.add_copy(ref_schema)
+                resolutions.add()
                 return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
-            except InlinedSchemaTooLargeError:
+            except _InlineResolutionsExceeded:
                 return _over_budget_ref_to_expr(outer, referenced_types, registered)
             finally:
                 _inlined_values.reset(values_token)
@@ -1079,7 +1099,7 @@ def _build_and_register_type(
     token = _inlined_values.set(_inlined_values.get() if counted else None)
     try:
         built = _build_type_signature(name, schema, defs, referenced_types, tool_name, path)
-    except InlinedSchemaTooLargeError:
+    except _InlineResolutionsExceeded:
         # The `$ref` this type is counted in passed the limit, so the type is left without its fields. Another
         # reference to it would find it as it is, so it goes, and is built again where it is next referred to.
         _abandoned_types.get().unfinished.append(referenced_types.pop(name))
