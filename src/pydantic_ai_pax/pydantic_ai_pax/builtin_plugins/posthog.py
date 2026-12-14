@@ -400,9 +400,10 @@ class PostHogSource(ModelFieldSource[PostHogSettings]):
         return super().current(row)
 
     def reset(self, row: FieldRow) -> str:
-        """Restore one option's default."""
+        """Restore one option's default, or forget the chosen key."""
         if row.key == 'key':
-            return 'The API key has no default: choose another one, or delete keys in /keys.'
+            _KEY_SLOT.clear()
+            return 'PostHog no longer uses a /keys entry; choose one again, or sign in through the browser.'
         return super().reset(row)
 
     async def pick_key(self, dialogs: Dialogs) -> list[str]:

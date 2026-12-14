@@ -187,12 +187,18 @@ def sign_in_subcommands(
     return dict(_sign_in_handlers(method, dialogs=dialogs))
 
 
-def sign_in_command(name: str, method: SignInMethod) -> Command:
-    """`/NAME [login | logout | status]`, for a plugin whose command does nothing else."""
+def sign_in_command(name: str, method: SignInMethod, *, status: SubcommandHandler | None = None) -> Command:
+    """`/NAME [login | logout | status]`, for a plugin whose command does nothing else.
+
+    `status` replaces the sign-in's own, for a plugin that can also connect another way, such as with a key.
+    """
+    handlers = sign_in_subcommands(method)
+    if status is not None:
+        handlers['status'] = status
     return Command.subcommands(
         name,
         f'Sign in to {method.service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
-        sign_in_subcommands(method),
+        handlers,
         default='status',
         during_turn=True,
     )

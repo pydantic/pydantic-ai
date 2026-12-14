@@ -142,6 +142,14 @@ async def test_activate_without_a_key_warns_and_fails_closed_on_use() -> None:
     assert 'Run /google_workspace' in warning
     commands = load_plugin(google_workspace.GoogleWorkspacePlugin, plugin).commands
     assert [command.name for command in commands] == ['google_workspace']
+    assert await commands.execute_async('/google_workspace status') == (
+        f'{google_workspace.missing("GOOGLE_ACCESS_TOKEN")} Products: gmail, calendar, drive; read-only tools true.'
+    )
+    api_keys.save_key(name='GOOGLE_ACCESS_TOKEN', value='token')
+    assert await commands.execute_async('/google_workspace status') == (
+        'Google Workspace uses GOOGLE_ACCESS_TOKEN from /keys. Products: gmail, calendar, drive; read-only tools true.'
+    )
+    api_keys.delete_key(name='GOOGLE_ACCESS_TOKEN')
     with pytest.raises(UserError) as error:
         run_token(loaded(plugin))
     assert str(error.value) == google_workspace.missing('GOOGLE_ACCESS_TOKEN')
@@ -306,8 +314,10 @@ async def test_menu_edits_options_and_saves_each_one_immediately(
     settings = source(plugin)
     rows = {row.key: row for row in settings.rows()}
     assert settings.current(rows['services']) == 'drive, docs, calendar'
-    assert settings.problem(rows['read_only'], 'maybe') == 'Choose true or false.'
+    assert settings.problem(rows['read_only'], 'maybe') == 'Input should be a valid boolean'
     assert settings.problem(rows['read_only'], 'true') is None
+    assert settings.problem(rows['token'], 'WORK_GOOGLE') is None, 'chosen through its action'
+    assert settings.problem(rows['services'], 'drive, docs') is None, 'chosen through its action'
     settings.reset(rows['read_only'])
     settings.reset(rows['include_instructions'])
     settings.reset(rows['services'])

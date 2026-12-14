@@ -103,9 +103,9 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
         )
 
     def get_commands(self) -> Sequence[Command]:
-        if self.settings.auth != 'oauth':
-            return ()
-        return (sign_in_command('linear', sign_in(self.settings.read_only)),)
+        settings = self.settings
+        status = None if settings.auth == 'oauth' else lambda: to_thread.run_sync(_key_status, abandon_on_cancel=True)
+        return (sign_in_command('linear', sign_in(settings.read_only), status=status),)
 
     async def for_run(self, ctx: RunContext[DepsT]) -> Linear[DepsT] | None:
         """The browser sign-in's `Linear`, or nothing until one is stored. Checked per run, so no reload is needed."""
@@ -239,6 +239,15 @@ class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
 def reference() -> KeyReference:
     """The key Linear uses: the one chosen in the settings menu, else `LINEAR_API_KEY`."""
     return _KEY_SLOT.load() or KeyReference(name=KEY_NAME)
+
+
+def _key_status() -> str:
+    key = saved_key()
+    try:
+        key(None)
+    except UserError as exc:
+        return str(exc)
+    return f'Linear uses {key.name} from /keys.'
 
 
 def saved_key() -> SavedKey:

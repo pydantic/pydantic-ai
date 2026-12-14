@@ -153,8 +153,8 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
         return super().current(row)
 
     def problem(self, row: FieldRow, text: str) -> str | None:
-        """Only the true/false rows take typed values, and their choices are fixed."""
-        return None if text in _BOOLEAN else 'Choose true or false.'
+        """The token and products are chosen through their actions; the other rows are checked by the model."""
+        return None if row.key in ('token', 'services') else super().problem(row, text)
 
     def apply(self, row: FieldRow, raw: str) -> str:
         """Save one true/false option."""
@@ -226,10 +226,12 @@ class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
 
     def get_commands(self) -> Sequence[Command]:
         return (
-            Command(
-                name='google_workspace',
-                description='Google Workspace settings: products, read-only tools, and the /keys token',
-                handler=self._command,
+            Command.subcommands(
+                'google_workspace',
+                'Google Workspace settings: products, read-only tools, and the /keys token (/google_workspace status)',
+                {'status': lambda: to_thread.run_sync(_status, self.current_settings(), abandon_on_cancel=True)},
+                default=self.configure,
+                usage='Usage: /google_workspace [status] (bare opens the settings menu)',
                 during_turn=True,
             ),
         )
@@ -246,7 +248,8 @@ class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
         except UserError as exc:
             self.host.warn(str(exc))
 
-    async def _command(self, args: list[str]) -> str:
-        if args:
-            raise ValueError('Usage: /google_workspace (opens the settings menu)')
-        return await self.configure()
+
+def _status(settings: GoogleWorkspaceSettings) -> str:
+    name = load_connection().token.name
+    connection = f'Google Workspace uses {name} from /keys.' if name in load_keys() else missing(name)
+    return f'{connection} Products: {", ".join(settings.services)}; read-only tools {str(settings.read_only).lower()}.'
