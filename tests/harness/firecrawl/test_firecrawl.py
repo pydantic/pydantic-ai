@@ -232,6 +232,14 @@ This domain is for use in documentation examples without needing permission. Thi
             WebSearchTool(blocked_domains=['b.dev'])
         ]
 
+    def test_web_fetch_tool_is_get_page_as_a_core_web_fetch_fallback(self):
+        """`WebFetch(local=...)` gets `get_page` under core's tool name; no request is made."""
+        search = FirecrawlSearch[None](client=FakeClient())
+        tool = search.web_fetch_tool()
+
+        assert tool.name == 'web_fetch'
+        assert tool.function.__name__ == 'get_page'
+
     def test_web_search_tool_is_a_core_web_search_fallback(self):
         tool = FirecrawlSearch[None](client=FakeClient()).web_search_tool()
 

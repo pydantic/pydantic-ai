@@ -197,6 +197,14 @@ class TestKeenableSearch:
         assert '`get_page`' in instructions
         assert 'untrusted' in instructions
 
+    def test_web_fetch_tool_is_get_page_as_a_core_web_fetch_fallback(self) -> None:
+        """`WebFetch(local=...)` gets `get_page` under core's tool name; no request is made."""
+        keenable = KeenableSearch[object](client=FakeClient(results=[]))
+        tool = keenable.web_fetch_tool()
+
+        assert tool.name == 'web_fetch'
+        assert tool.function.__name__ == 'get_page'
+
     @pytest.mark.parametrize(('native_web_search', 'sent_tools'), [(False, ['web_search']), (True, [])])
     async def test_web_search_tool_is_a_core_web_search_fallback(self, native_web_search: bool, sent_tools: list[str]):
         client = FakeClient(results=[_result('https://example.com/one', 'One')])

@@ -784,6 +784,14 @@ class TestAgentSpec:
         assert tools == ['web_search', 'get_page']
         assert natives == []
 
+    def test_web_fetch_tool_is_get_page_as_a_core_web_fetch_fallback(self) -> None:
+        """`WebFetch(local=...)` gets `get_page` under core's tool name; no request is made."""
+        exa = ExaSearch[object](client=_FakeExaClient())
+        tool = exa.web_fetch_tool()
+
+        assert tool.name == 'web_fetch'
+        assert tool.function.__name__ == 'get_page'
+
     async def test_web_search_tool_is_a_core_web_search_fallback(self) -> None:
         client = _FakeExaClient(search_response=_response(_result('https://a.dev', title='A', highlights=['alpha'])))
         exa = ExaSearch[object](max_results=3, client=client)
