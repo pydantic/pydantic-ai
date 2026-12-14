@@ -36,7 +36,7 @@ from .._judge import (
     ask_claimed,
     claim_offset_limits,
     judge_span,
-    reported_confidence,
+    run_within,
     tool_call_prompt,
 )
 from .._models import is_request_response_model
@@ -159,6 +159,13 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     `tool_call_id`.
     """
 
+    timeout: float | None = None
+    """Seconds the whole review may take, the reviewer's own retries included, or `None` for no deadline.
+
+    When it passes, the review counts as a model failure and the call is left for the person. Under durable
+    execution the timeout is recorded with the review, so a replay reuses it instead of asking again.
+    """
+
     _reviewer: Agent[None, JudgeAnswer] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -199,6 +206,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         tools: SerializableToolSelector = 'all',
         include_conversation: bool = False,
         conversation_window: int = 4_000,
+        timeout: float | None = None,
         id: str | None = None,
         description: str | None = None,
         defer_loading: bool = False,
@@ -210,6 +218,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             tools=tools,
             include_conversation=include_conversation,
             conversation_window=conversation_window,
+            timeout=timeout,
             id=id,
             description=description,
             defer_loading=defer_loading,
@@ -291,19 +300,23 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             return review
 
     @durable_operation('review')
-    async def _ask(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[JudgeAnswer, float | None]:
+    async def _ask(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[JudgeAnswer | None, float | None]:
         """Ask the reviewing model, as a durable operation when the run is inside a workflow or flow.
 
         Checkpointing the review keeps a reviewed call's fate stable under replay: the recorded
         answer is reused instead of the model being asked, and paid for, again. The run's limits
-        are raised by the request `_review_call` claimed, which is already counted in `usage`.
+        are raised by the request `_review_call` claimed, which is already counted in `usage`. A passed
+        `timeout` is returned as an answer of `None`, not raised, so the engine records it instead of
+        retrying the operation.
         """
         with second_model_prompt():
-            result = await self._reviewer.run(
-                prompt,
-                model=cheap_model(ctx) if self.model is None else None,
-                model_settings=inherited_run_settings(ctx.model_settings) if self.model is None else None,
-                usage=ctx.usage,
-                usage_limits=claim_offset_limits(ctx.usage_limits),
+            return await run_within(
+                self.timeout,
+                lambda: self._reviewer.run(
+                    prompt,
+                    model=cheap_model(ctx) if self.model is None else None,
+                    model_settings=inherited_run_settings(ctx.model_settings) if self.model is None else None,
+                    usage=ctx.usage,
+                    usage_limits=claim_offset_limits(ctx.usage_limits),
+                ),
             )
-        return result.output, reported_confidence(result.response.provider_details)

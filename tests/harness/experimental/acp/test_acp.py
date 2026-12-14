@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import FrozenInstanceError, dataclass, fields
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from uuid import uuid4
 
 import acp
@@ -89,6 +89,7 @@ from pydantic_ai_harness.experimental.acp._serialize import (
 from pydantic_ai_harness.experimental.acp._session import SessionState
 from pydantic_ai_harness.file_system import FILE_SYSTEM_TOOL_NAMES, FileSystemToolset, FileWrittenEvent
 from pydantic_ai_harness.shell import SHELL_TOOL_NAMES, CommandFinishedEvent, CommandOutputEvent
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.experimental.acp._acp_clients import (
     RecordingClient,
     RecordingClientBase,
@@ -1535,6 +1536,9 @@ class TestPermission:
         [(start_id, _title, start_status)] = client.tool_starts()
         assert start_status == 'pending'  # announced as awaiting approval
         assert (start_id, 'failed') in [(cid, status) for cid, status, _out in client.tool_completions()]
+        # The unanswered approval call is closed out, so the next prompt is not refused for it.
+        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)
+        assert follow_up.stop_reason == 'end_turn'
 
     async def test_cancel_during_permission_cancels_the_turn(self) -> None:
         executed: list[str] = []
@@ -1548,6 +1552,9 @@ class TestPermission:
         assert executed == []
         # The tool the dismissed dialog was for is closed out as failed, not left pending forever.
         assert 'failed' in [status for _id, status, _out in client.tool_completions()]
+        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)
+        assert follow_up.stop_reason == 'end_turn'
+        assert executed == []
 
     async def test_external_tool_calls_are_rejected(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
@@ -1646,7 +1653,114 @@ class TestCancellation:
 
         assert client.tool_completions() == []
 
-    async def test_cancelled_turn_with_a_store_persists_nothing(self) -> None:
+    async def test_cancel_keeps_the_completed_tool_exchange_for_the_next_turn(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[list[ModelMessage]] = []
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            calls.append(messages)
+            if _last_prompt(messages) == 'next':
+                yield 'done'
+            elif not any(isinstance(part, ToolReturnPart) for m in messages for part in m.parts):
+                yield {0: DeltaToolCall(name='write', json_args='{}')}
+            else:
+                yield {0: DeltaToolCall(name='slow_tool', json_args='{}')}
+
+        agent = Agent(FunctionModel(stream_function=stream))
+
+        @agent.tool_plain
+        def write() -> str:
+            return 'written'
+
+        @agent.tool_plain
+        async def slow_tool() -> str:
+            started.set()
+            await release.wait()
+            return 'done'  # pragma: no cover - cancelled before returning
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+
+        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.cancel(session_id=session_id)
+        response = await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)
+        assert response.stop_reason == 'cancelled'
+
+        # The prompt and the completed `write` exchange survive; the cut-short call is closed out.
+        history = adapter.session_history(session_id)
+        assert history is not None
+        assert _user_texts(history) == ['go']
+        returns = [
+            part for m in history if isinstance(m, ModelRequest) for part in m.parts if isinstance(part, ToolReturnPart)
+        ]
+        assert [part.tool_name for part in returns] == ['write', 'slow_tool']
+        assert returns[0].content == 'written'
+        assert returns[1].metadata == {'pydantic_ai_synthesized_tool_return': True}
+
+        # The next prompt sees all of it and is not refused for the dangling call.
+        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)
+        assert follow_up.stop_reason == 'end_turn'
+        assert _user_texts(calls[-1]) == ['go', 'next']
+        assert any(
+            isinstance(part, ToolReturnPart) and part.content == 'written' for m in calls[-1] for part in m.parts
+        )
+
+    async def test_cancel_before_the_model_answers_keeps_the_prompt(self) -> None:
+        started = asyncio.Event()
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            if _last_prompt(messages) == 'next':
+                yield 'done'
+            else:
+                started.set()
+                await asyncio.Event().wait()  # the model never answers; cancel unwinds the turn
+                yield 'unreachable'  # pragma: no cover
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(FunctionModel(stream_function=stream)))
+        session_id = await _start(adapter, FakeClient())
+
+        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.cancel(session_id=session_id)
+        assert (await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)).stop_reason == 'cancelled'
+
+        history = adapter.session_history(session_id)
+        assert history is not None and _user_texts(history) == ['go']
+        assert (await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)).stop_reason == 'end_turn'
+
+    async def test_cancel_before_the_prompt_reaches_the_run_commits_nothing(self) -> None:
+        store = InMemorySessionStore()
+        entered = asyncio.Event()
+
+        class _SlowEntryToolset(FunctionToolset[None]):
+            async def __aenter__(self) -> Self:
+                entered.set()
+                await asyncio.Event().wait()  # still connecting when the cancel lands
+                raise AssertionError('unreachable')  # pragma: no cover
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel()),
+            session_store=store,
+            session_config=lambda _s: ACPSessionConfig(deps=None, toolsets=[_SlowEntryToolset()]),
+        )
+        session_id = await _start(adapter, FakeClient())
+
+        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        await asyncio.wait_for(entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.cancel(session_id=session_id)
+        assert (await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)).stop_reason == 'cancelled'
+
+        assert adapter.session_history(session_id) == []
+        stored = await store.load(session_id)
+        assert stored is not None and stored.messages == [] and stored.updates == []
+
+    async def test_cancelled_turn_with_a_store_persists_what_it_did(self) -> None:
         store = InMemorySessionStore()
         started = asyncio.Event()
         release = asyncio.Event()
@@ -1669,9 +1783,13 @@ class TestCancellation:
         response = await asyncio.wait_for(turn, timeout=5)
 
         assert response.stop_reason == 'cancelled'
-        # The store still holds the pre-turn (empty) snapshot: a cancelled turn commits nothing.
+        # The store holds the cancelled turn alongside the live history, so `session/load` restores it.
         assert before is not None and before.messages == [] and before.updates == []
-        assert await store.load(session_id) == before
+        stored = await store.load(session_id)
+        assert stored is not None
+        assert stored.messages == adapter.session_history(session_id)
+        assert _user_texts(stored.messages) == ['go']
+        assert stored.updates  # the replayable transcript: the prompt and the failed tool call
 
     async def test_cancel_during_terminal_create_kills_the_terminal_end_to_end(self) -> None:
         # The full leak path: session/cancel raw-cancels the turn (which pierces anyio shields)
@@ -1848,7 +1966,10 @@ class TestMultiTurn:
         response = await asyncio.wait_for(turn, timeout=5)
 
         assert response.stop_reason == 'cancelled'
-        assert cancel_adapter.session_history(cancel_session_id) == before_cancel
+        # The cancelled turn is committed (see `test_cancel_keeps_the_completed_tool_exchange_for_the_next_turn`).
+        assert before_cancel == []
+        cancelled_history = cancel_adapter.session_history(cancel_session_id)
+        assert cancelled_history is not None and _user_texts(cancelled_history) == ['cancel me']
 
     async def test_history_persists_across_turns(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
