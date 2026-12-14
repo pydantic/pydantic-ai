@@ -61,6 +61,7 @@ from pydantic_ai_harness._code_tools import (
     NestedCallOutcome,
     can_be_sandboxed,
     contains_multimodal,
+    from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
@@ -1133,6 +1134,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     # Keyword-only: `os_access`, `mount`, and `dynamic_catalog` shipped as positional parameters,
     # so inserting these into the positional sequence would silently rebind existing callers'
     # arguments (an `OSAccess` passed fourth would land in `max_tool_calls`).
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = field(default=(), kw_only=True)
+    """Capability classes whose tools stay native, matched against each tool's contributing capability."""
+
     max_tool_calls: int = field(default=100, kw_only=True)
     """Maximum nested tool calls dispatched by one `run_code` invocation.
 
@@ -1533,6 +1537,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     async def _selects(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
         """Whether `tools` sandboxes `tool_def`; `'all'` leaves `ToolDefinition.defer` tools native."""
         if self.tools == 'all' and tool_def.defer:
+            return False
+        if from_native_capability(ctx, tool_def, self.native_capabilities):
             return False
         return await matches_tool_selector(self.tools, ctx, tool_def)
 
