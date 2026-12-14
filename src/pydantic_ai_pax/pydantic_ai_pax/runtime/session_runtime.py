@@ -1439,6 +1439,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.trust = self.session.trust
         child.folder_trust = self.session.folder_trust
         child.agent_folder = self.session.agent_folder
+        child.untrusted_paths = self.session.untrusted_paths
+        child.global_instruction_files = self.session.global_instruction_files
+        child.project_instructions = self.session.project_instructions
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model
         child.saved_context_window = self.session.saved_context_window
