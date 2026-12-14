@@ -468,10 +468,12 @@ PLUGINS_USAGE = (
     'Usage: plugins list|add ID MODULE[:ATTR] [JSON]|enable ID|disable ID|remove ID'
     '\nGit repositories can be installed only inside a Pax session: /plugins add GIT_URL'
 )
+"""Unused by Pax, which shows `SESSION_PLUGINS_USAGE`; kept unchanged for code that imports it."""
 SESSION_PLUGINS_USAGE = (
     'Usage: /plugins [list|add GIT_URL|add ID MODULE[:ATTR] [JSON]|enable ID|disable ID|remove ID|reload ID'
     '|configure ID]'
 )
+"""The `/plugins` usage a session shows for a bad command."""
 _SHELL_PLUGINS_USAGE = (
     'Usage: plugins list\nAdd, enable, disable, or remove plugins with /plugins inside a Pax session.'
 )
