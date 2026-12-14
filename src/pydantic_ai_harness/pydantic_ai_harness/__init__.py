@@ -111,7 +111,7 @@ if TYPE_CHECKING:
     from .notion import Notion
     from .opensandbox_sandbox import OpenSandbox, OpenSandboxBackend
     from .ordinal import Ordinal
-    from .peers import Peers
+    from .peers import PeerInboxReader, Peers
     from .permissions import DEFAULT_ASK_COMMANDS, Permissions
     from .pgtask import PGTaskDurability
     from .pixeltable import Pixeltable
@@ -277,6 +277,7 @@ __all__ = [
     'OutputGuardrail',
     'OutputGuardrailFunc',
     'PGTaskDurability',
+    'PeerInboxReader',
     'Peers',
     'Permissions',
     'Pixeltable',
@@ -454,6 +455,7 @@ _LAZY_EXPORTS = {
     'OutputGuardrail': 'guardrails',
     'OutputGuardrailFunc': 'guardrails',
     'PGTaskDurability': 'pgtask',
+    'PeerInboxReader': 'peers',
     'Peers': 'peers',
     'Permissions': 'permissions',
     'Pixeltable': 'pixeltable',

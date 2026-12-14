@@ -41,8 +41,97 @@ member instead of joining again. A collected agent's entry stays, as its handle 
 """
 
 
+class _PeerInboxCapability(AbstractCapability[AgentDepsT]):
+    """Shared inbox-reading lifecycle for `Peers` and `PeerInboxReader`."""
+
+    _reading: bool
+    _delivering: dict[str, str]
+
+    def _target_inbox(self) -> PeerInbox | None:
+        raise NotImplementedError
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Two readers under one id must agree: merging inboxes would widen the agent's access."""
+        return one_per_id(capabilities)
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        """Not spec-serializable: the capability holds a live inbox."""
+        return None
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
+        """Start each run with its own reading state and taken messages."""
+        return replace(self)
+
+    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        try:
+            return await handler()
+        finally:
+            inbox = self._target_inbox()
+            if self._reading and inbox is not None:
+                assert ctx.run_id is not None
+                await inbox.release(ctx.run_id)
+
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        # This hook runs inside request wrappers, after input guards allow the request. Core drains its
+        # enqueued parts into this same request, so queued peer context neither bypasses guards nor costs a call.
+        await self._take(ctx)
+        return request_context
+
+    async def after_model_request(
+        self, ctx: RunContext[AgentDepsT], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        # A message that arrived during the request is enqueued before core decides whether the run ends,
+        # so core's end-of-run drain turns it into one more request in this run instead of leaving it pending.
+        await self._take(ctx)
+        return response
+
+    async def _take(self, ctx: RunContext[AgentDepsT]) -> None:
+        inbox = self._target_inbox()
+        if inbox is None:
+            return
+        assert ctx.run_id is not None
+        self._reading = True
+        for message in await inbox.take(ctx.run_id):
+            enqueue_id = ctx.enqueue(make_peer_message(message), priority=message.priority)
+            assert enqueue_id is not None
+            self._delivering[enqueue_id] = message.id
+
+    @on_event(EnqueuedMessagesEvent)
+    async def _delivered(self, ctx: RunContext[AgentDepsT], event: EnqueuedMessagesEvent) -> None:
+        message_id = self._delivering.pop(event.enqueue_id, None)
+        inbox = self._target_inbox()
+        if inbox is not None and message_id is not None:
+            await inbox.acknowledge(message_id)
+
+
 @dataclass
-class Peers(AbstractCapability[AgentDepsT]):
+class PeerInboxReader(_PeerInboxCapability[AgentDepsT]):
+    """Read incoming messages from a `PeerInbox` without adding peer tools, instructions, or network membership.
+
+    Reads `inbox` before and after each model request with `take`/`acknowledge`/`release` semantics, enqueuing
+    each message as a `PeerMessagePart` at its `priority` (`'asap'` or `'when_idle'`).
+    """
+
+    inbox: PeerInbox
+    _: KW_ONLY
+    id: str | None = 'peer_inbox'
+    _reading: bool = field(default=False, init=False, repr=False, compare=False)
+    _delivering: dict[str, str] = field(default_factory=dict[str, str], init=False, repr=False, compare=False)
+
+    def _target_inbox(self) -> PeerInbox | None:
+        return self.inbox
+
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Refuse every durable engine: inbox reads are not recorded, so a replay could deliver different messages."""
+        return 'inbox reads are not recorded, so a replay could deliver different messages'
+
+
+@dataclass
+class Peers(_PeerInboxCapability[AgentDepsT]):
     """Let an agent list and message other sessions over a network.
 
     Given an `InMemoryPeerNetwork`, the agent joins it when the agent is built, under `handle` or the agent's
@@ -119,11 +208,6 @@ class Peers(AbstractCapability[AgentDepsT]):
         """Two networks under one id must agree: merging recipients would widen the agent's access."""
         return one_per_id(capabilities)
 
-    @classmethod
-    def get_serialization_name(cls) -> str | None:
-        """Not spec-serializable: the capability holds a live network and inbox."""
-        return None
-
     def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
         """Refuse every durable engine: it records neither inbox reads nor sends, so a replay could diverge."""
         return 'inbox reads and peer sends are not recorded, so a replay could deliver different messages'
@@ -162,9 +246,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         memberships[handle] = (ref[object](agent), connection, inbox)
         return replace(self, network=connection, inbox=inbox, handle=None)
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
-        """Start each run with its own send count, duplicate set and taken messages."""
-        return replace(self)
+    def _target_inbox(self) -> PeerInbox | None:
+        return self.inbox
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return _INSTRUCTIONS
@@ -173,46 +256,6 @@ class Peers(AbstractCapability[AgentDepsT]):
         network = self.network
         assert not isinstance(network, InMemoryPeerNetwork), '`for_agent` replaces the network with a connection'
         return _PeerTools(self, network)
-
-    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
-        try:
-            return await handler()
-        finally:
-            if self._reading and self.inbox is not None:
-                assert ctx.run_id is not None
-                await self.inbox.release(ctx.run_id)
-
-    async def before_model_request(
-        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        # This hook runs inside request wrappers, after input guards allow the request. Core drains its
-        # enqueued parts into this same request, so queued peer context neither bypasses guards nor costs a call.
-        await self._take(ctx)
-        return request_context
-
-    async def after_model_request(
-        self, ctx: RunContext[AgentDepsT], *, request_context: ModelRequestContext, response: ModelResponse
-    ) -> ModelResponse:
-        # A message that arrived during the request is enqueued before core decides whether the run ends,
-        # so core's end-of-run drain turns it into one more request in this run instead of leaving it pending.
-        await self._take(ctx)
-        return response
-
-    async def _take(self, ctx: RunContext[AgentDepsT]) -> None:
-        if self.inbox is None:
-            return
-        assert ctx.run_id is not None
-        self._reading = True
-        for message in await self.inbox.take(ctx.run_id):
-            enqueue_id = ctx.enqueue(make_peer_message(message), priority='asap')
-            assert enqueue_id is not None
-            self._delivering[enqueue_id] = message.id
-
-    @on_event(EnqueuedMessagesEvent)
-    async def _delivered(self, ctx: RunContext[AgentDepsT], event: EnqueuedMessagesEvent) -> None:
-        message_id = self._delivering.pop(event.enqueue_id, None)
-        if self.inbox is not None and message_id is not None:
-            await self.inbox.acknowledge(message_id)
 
 
 class _PeerTools(FunctionToolset[AgentDepsT]):

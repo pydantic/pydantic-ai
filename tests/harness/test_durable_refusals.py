@@ -27,7 +27,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunDurability
 from pydantic_ai_harness.cdp_browser import CDPBrowser
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, PeerInboxReader, Peers
 from tests.conftest import try_import
 
 with try_import() as imports_successful:
@@ -124,6 +124,7 @@ ENGINES = [pytest.param(engine, marks=_needs_sdk(engine)) for engine in _SDKS]
 _REFUSING: dict[str, Callable[[], AbstractCapability[None]]] = {
     'PlaywrightBrowser': lambda: PlaywrightBrowser(),
     'CDPBrowser': CDPBrowser,
+    'PeerInboxReader': lambda: PeerInboxReader[None](LocalPeerInbox()),
     'Peers': lambda: Peers[None](InMemoryPeerNetwork()),
     'IPythonCodeMode': lambda: IPythonCodeMode[None](),
 }
@@ -134,6 +135,7 @@ _REASONS: dict[str, Callable[[DurabilityEngineSpec], str]] = {
         f'a live Chromium browser cannot survive {spec.durable_unit_noun} replay or worker restart'
     ),
     'CDPBrowser': lambda spec: f'a live Chrome cannot survive {spec.durable_unit_noun} replay or worker restart',
+    'PeerInboxReader': lambda _: 'inbox reads are not recorded, so a replay could deliver different messages',
     'Peers': lambda _: 'inbox reads and peer sends are not recorded, so a replay could deliver different messages',
     'IPythonCodeMode': lambda _: "a kernel's state cannot be replayed",
 }

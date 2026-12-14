@@ -13,6 +13,9 @@ PeerStatus = Literal['idle', 'running', 'waiting']
 DeliveryStatus = Literal['delivered', 'queued', 'refused']
 """Accepted by an active run, queued for the next run, or rejected without delivery."""
 
+DeliveryPriority = Literal['asap', 'when_idle']
+"""When an active run reads an enqueued peer message: `'asap'` at the next request, or `'when_idle'` before ending the run."""
+
 MAX_MESSAGE_BYTES = 16_384
 """Default UTF-8 text limit, shared with transports that reject oversized messages before inbox delivery."""
 
@@ -73,6 +76,8 @@ class PeerMessage:
     """The sending host's timestamp."""
     reply_to: str | None = None
     """Identifier of an earlier message this one answers, if any."""
+    priority: DeliveryPriority = 'asap'
+    """When an active run reads this message: `'asap'` at the next request, or `'when_idle'` before ending."""
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -109,7 +109,7 @@ from pydantic_ai_harness.github import GitHub
 from pydantic_ai_harness.linear import Linear
 from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.notion import Notion
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, PeerInboxReader, Peers
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
@@ -1203,6 +1203,13 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__ask_user__call_tool', 'capability__ask_user__ask'),
             requests=('ask_user.answer',),
         ),
+    ),
+    'PeerInboxReader': CapabilityCase(
+        Narrows(
+            'one peer inbox per id; merging two readers would widen which inbox is read',
+            lambda cls: (cls(inbox=LocalPeerInbox()), cls(inbox=LocalPeerInbox())),
+        ),
+        build=lambda _: PeerInboxReader(inbox=LocalPeerInbox()),
     ),
     'Peers': CapabilityCase(
         Narrows(

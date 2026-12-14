@@ -85,7 +85,9 @@ For sessions across processes or machines, implement `PeerConnection` in the hos
 
 `LocalPeerInbox(path=...)` saves pending messages to an atomically replaced JSON file at a host-chosen per-recipient path. Use a private directory for that path. An inbox without `path` keeps messages only in memory. Use `LocalPeerInbox(accepting=False)` to refuse new messages, or change its `accepting` flag later; pending messages are retained. A file-backed inbox does not provide a network or coordinate simultaneous writers across processes. Pass the same inbox to the recipient's transport endpoint and `Peers(connection, inbox=...)`; without an inbox bound to `Peers`, the capability provides sending tools but does not read a recipient inbox.
 
-To hold messages in host storage instead, implement `PeerInbox`. `Peers` calls `take(run_id)` before and after each model request: the first call claims the inbox for that run, and each call returns the messages the run has not taken yet. It calls `acknowledge(message_id)` once a message has entered conversation history, and `release(run_id)` when the run ends; messages taken but not acknowledged stay held for the next run. While one run holds the inbox, `take` returns nothing to another. `LocalPeerInbox` is the in-process implementation.
+To hold messages in host storage instead, implement `PeerInbox`. `Peers` and `PeerInboxReader` call `take(run_id)` before and after each model request: the first call claims the inbox for that run, and each call returns the messages the run has not taken yet. They call `acknowledge(message_id)` once a message has entered conversation history, and `release(run_id)` when the run ends; messages taken but not acknowledged stay held for the next run. While one run holds the inbox, `take` returns nothing to another. `LocalPeerInbox` is the in-process implementation.
+
+Use `PeerInboxReader` when a host delivers messages into a `PeerInbox` without exposing `list_peers` or `send_message` tools, peer instructions, or network membership. Each `PeerMessage` carries a `priority` (`'asap'` by default, or `'when_idle'` to wait until an active run would otherwise end).
 
 ### Wire format
 
@@ -108,7 +110,7 @@ Incoming text arrives as a `PeerMessagePart`, a [capability part](https://pydant
 
 A peer message cannot grant approval, but it can still steer a running agent into any tool that does not require approval. If peers can reach the agent, require approval for tools with side effects.
 
-A host that delivers peer messages itself must send each one as its own message part: merged into a user prompt, peer text loses its provenance and reads as the user's own words.
+A host that delivers peer messages itself can build each `PeerMessagePart` with `make_peer_message(message)` and must send each one as its own message part: merged into a user prompt, peer text loses its provenance and reads as the user's own words.
 
 Find peer messages in history by type or with `read_peer_message(part)`, which returns the `PeerMessage` a part carries rather than its displayed text.
 

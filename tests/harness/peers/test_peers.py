@@ -43,10 +43,12 @@ from pydantic_ai_harness.peers import (
     InMemoryPeerNetwork,
     LocalPeerInbox,
     PeerDelivery,
+    PeerInboxReader,
     PeerInfo,
     PeerMessage,
     PeerMessagePart,
     PeerSender,
+    make_peer_message,
     read_peer_message,
 )
 from tests.harness._legacy_durable_wrappers import (
@@ -755,7 +757,8 @@ class TestPeers:
           "recipient": "<id>",
           "text": "while tool runs",
           "sent_at": "<datetime>",
-          "reply_to": null
+          "reply_to": null,
+          "priority": "asap"
         }
       }
     ],
@@ -1311,3 +1314,141 @@ class TestPeers:
             Peers(network=network, max_listed=limit)
         with pytest.raises(UserError, match='positive'):
             Peers(network=network, max_message_bytes=limit)
+
+
+class TestPeerInboxReader:
+    def test_make_peer_message_exported(self) -> None:
+        msg = message('from pax')
+        part = make_peer_message(msg)
+        assert isinstance(part, PeerMessagePart)
+        assert read_peer_message(part) == msg
+
+    async def test_reads_inbox_without_tools_or_instructions(self, tmp_path: Path) -> None:
+        inbox = LocalPeerInbox(path=tmp_path / 'inbox.json')
+        await inbox.receive(message('hello from outside', id='m1'))
+
+        seen_tools: list[str] = []
+        seen_instructions: list[str | None] = []
+        requests: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_tools.extend(tool.name for tool in info.function_tools)
+            seen_instructions.append(info.instructions)
+            requests.append(deepcopy(messages))
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            respond(messages, info)
+            yield 'done'
+
+        agent = Agent(FunctionModel(respond, stream_function=stream), capabilities=[PeerInboxReader(inbox)])
+        result = await agent.run('work')
+
+        assert seen_tools == []
+        assert seen_instructions == [None]
+        assert len(sent_peer_frames(requests[0])) == 1
+        assert [read_peer_message(p) for p in peer_parts(result.all_messages())] == [
+            message('hello from outside', id='m1')
+        ]
+        assert await inbox.pending() == []
+        assert not inbox.running
+
+    async def test_releases_inbox_and_keeps_unacknowledged_on_error(self) -> None:
+        inbox = LocalPeerInbox()
+        await inbox.receive(message('stay pending', id='m1'))
+
+        class FailBeforeDelivery(AbstractCapability[object]):
+            async def before_model_request(
+                self, ctx: RunContext[object], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                assert inbox.running
+                raise RuntimeError('before delivery')
+
+        agent = Agent(
+            text_model(),
+            deps_type=object,
+            capabilities=[PeerInboxReader[object](inbox), FailBeforeDelivery()],
+        )
+        with pytest.raises(RuntimeError, match='before delivery'):
+            await agent.run('work')
+
+        assert not inbox.running
+        assert [m.id for m in await inbox.pending()] == ['m1']
+
+    def test_refuses_durable_execution(self) -> None:
+        with pytest.raises(UserError, match='replay'):
+            Agent(TestModel(), capabilities=[PeerInboxReader(LocalPeerInbox()), RecordingDurability()])
+
+    async def test_priority_asap_vs_when_idle_and_persistence(self, tmp_path: Path) -> None:
+        inbox_path = tmp_path / 'inbox.json'
+        inbox = LocalPeerInbox(path=inbox_path)
+        await inbox.receive(
+            PeerMessage(
+                id='idle-msg',
+                sender=PeerSender(id='a', handle='api'),
+                recipient='b',
+                text='low priority',
+                sent_at=datetime(2026, 1, 1, tzinfo=UTC),
+                priority='when_idle',
+            )
+        )
+        # Verify priority survives disk persistence and legacy JSON without priority defaults to 'asap'.
+        reloaded = LocalPeerInbox(path=inbox_path)
+        (persisted,) = await reloaded.pending()
+        assert persisted.priority == 'when_idle'
+        legacy = TypeAdapter(PeerMessage).validate_json(
+            '{"id":"old","sender":{"id":"a","handle":"api"},"recipient":"b","text":"hi","sent_at":"2026-01-01T00:00:00Z"}'
+        )
+        assert legacy.priority == 'asap'
+
+        # Now verify runtime scheduling: a 'when_idle' message arriving mid-run waits until the run
+        # would otherwise end (after tool returns), whereas 'asap' enters the next model request.
+        live_inbox = LocalPeerInbox()
+        requests: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append(deepcopy(messages))
+            if len(requests) == 1:
+                return ModelResponse(parts=[ToolCallPart('ping', {}, tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            part = respond(messages, info).parts[0]
+            if isinstance(part, ToolCallPart):
+                yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id='c1')}
+            else:
+                yield 'done'
+
+        agent = Agent(FunctionModel(respond, stream_function=stream), capabilities=[PeerInboxReader(live_inbox)])
+
+        @agent.tool_plain
+        async def ping() -> str:
+            await live_inbox.receive(
+                PeerMessage(
+                    id='idle-1',
+                    sender=PeerSender(id='a', handle='api'),
+                    recipient='b',
+                    text='when idle',
+                    sent_at=datetime(2026, 1, 1, tzinfo=UTC),
+                    priority='when_idle',
+                )
+            )
+            await live_inbox.receive(
+                PeerMessage(
+                    id='asap-1',
+                    sender=PeerSender(id='a', handle='api'),
+                    recipient='b',
+                    text='right now',
+                    sent_at=datetime(2026, 1, 1, tzinfo=UTC),
+                    priority='asap',
+                )
+            )
+            return 'pong'
+
+        result = await agent.run('start')
+        # Request 1: user prompt + tool call
+        # Request 2: tool return + asap-1 (idle-1 is held until the run would end)
+        # Request 3: idle-1 delivered when_idle before run ends
+        assert len(requests) == 3
+        assert [len(sent_peer_frames(r)) for r in requests] == [0, 1, 2]
+        assert [p.id for p in peer_parts(result.all_messages())] == ['asap-1', 'idle-1']

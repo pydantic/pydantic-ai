@@ -43,7 +43,7 @@ from pydantic_ai_harness import (
     SummarizingCompaction,
     SystemReminders,
 )
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, read_peer_message
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, PeerInboxReader, read_peer_message
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.report_stale_files import StaleFilesPart
 from pydantic_ai_harness.sub_agents import (
@@ -618,6 +618,30 @@ def _peer_message(
     return [Peers(network=view, inbox=inbox)], Scenario(between_runs=send), delivered_once
 
 
+def _peer_inbox_reader_message(
+    tmp_path: Path,
+) -> tuple[list[AbstractCapability[None]], Scenario, Callable[[ConversationResult], None]]:
+    """A peer message arrives between runs for `PeerInboxReader` without adding tools or instructions."""
+    inbox = LocalPeerInbox()
+    network = InMemoryPeerNetwork()
+    recipient_info = network.join(handle='worker', inbox=inbox)
+    del recipient_info
+    sender = network.join(handle='ops')
+
+    async def send() -> None:
+        (recipient,) = await sender.peers()
+        await sender.send(recipient.id, _PEER_NOTE, key='ops:1')
+
+    def delivered_once(result: ConversationResult) -> None:
+        parts = [
+            part for message in result.history for part in getattr(message, 'parts', ()) if _PEER_NOTE in str(part)
+        ]
+        assert len(parts) == 1, f'expected the peer message in history once, found {len(parts)}'
+        assert read_peer_message(parts[0]) is not None, f'expected a peer message, found {parts[0]!r}'
+
+    return [PeerInboxReader(inbox=inbox)], Scenario(between_runs=send), delivered_once
+
+
 def _stale_files(
     tmp_path: Path,
 ) -> tuple[list[AbstractCapability[None]], Scenario, Callable[[ConversationResult], None]]:
@@ -648,6 +672,7 @@ def _stale_files(
 
 
 CONVERSATIONS = {
+    'PeerInboxReader': _peer_inbox_reader_message,
     'Peers': _peer_message,
     'ReportStaleFiles': _stale_files,
     'DelegationReports': _delegation_reports,
