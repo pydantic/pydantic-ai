@@ -365,7 +365,12 @@ def _batch_group(model: GoogleModel) -> str:
         'credential': credential_hash(
             [
                 {name: value for name, value in http_client.headers.items() if name != 'accept-encoding'},
-                request_headers,
+                # Differently cased names are each sent, so a request's header layer keeps every value under a
+                # lowercased name.
+                {
+                    name: '\n'.join(sorted(value for key, value in request_headers.items() if key.lower() == name))
+                    for name in {key.lower() for key in request_headers}
+                },
             ],
             None,
         ),

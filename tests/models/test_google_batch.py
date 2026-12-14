@@ -250,6 +250,16 @@ async def test_gemini_batch_group_follows_the_http_client_headers() -> None:
     assert first != await group()
 
 
+async def test_gemini_batch_group_keeps_each_value_sent_under_a_differently_cased_name() -> None:
+    async def group(api_key: str) -> str:
+        client = Client(api_key=api_key, http_options=HttpOptions(headers={'X-Goog-Api-Key': 'shared'}))
+        model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(client=client))
+        return (await model.batch_encode(_request())).group
+
+    assert await group('first-key') != await group('second-key')
+    assert await group('first-key') == await group('first-key')
+
+
 async def test_gemini_batch_group_ignores_the_http_clients_accept_encoding() -> None:
     async def group(**headers: str) -> str:
         http_client = httpx2.AsyncClient(headers=headers)
