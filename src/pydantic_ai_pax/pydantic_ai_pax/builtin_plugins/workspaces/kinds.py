@@ -1,4 +1,4 @@
-"""The `workspaces` plugin's settings: named kinds of workspace, each a backend with its options."""
+"""The `worktrees` plugin's settings: named kinds of workspace, each a backend with its options."""
 
 from pathlib import Path
 from typing import Annotated, Literal

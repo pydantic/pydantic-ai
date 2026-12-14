@@ -209,7 +209,7 @@ def test_the_orchestrator_needs_workspaces(make_web: MakeWeb) -> None:
     web_ = orchestrated(make_web, workspaces=False)
     assert web_.get('/api/orchestrator/state').json()['enabled'] is False
     refused = web_.post('/api/orchestrator/input', {'text': 'Hi'})
-    assert (refused.status_code, refused.json()['detail']) == (409, 'Turn the `workspaces` plugin on first.')
+    assert (refused.status_code, refused.json()['detail']) == (409, 'Turn the `worktrees` plugin on first.')
     assert web_.post('/api/plugins/workspaces/enable').status_code == 204
     assert web_.get('/api/orchestrator/state').json()['enabled'] is True
 

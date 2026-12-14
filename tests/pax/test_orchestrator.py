@@ -858,7 +858,7 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
 async def test_without_the_workspaces_plugin(tmp_path: Path) -> None:
     async with parent(tmp_path, workspaces=False) as made:
         listing = tools_module.reported(made.tools.workspace_list)
-        assert await listing() == 'Error: The `workspaces` plugin is off. Ask the user to turn it on.'
+        assert await listing() == 'Error: The `worktrees` plugin is off. Ask the user to turn it on.'
         assert await checkouts(made.web.host.plugins) == []
     assert await checkouts(None) == []
     with pytest.raises(RuntimeError, match='plugin is off'):

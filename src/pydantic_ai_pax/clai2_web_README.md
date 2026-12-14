@@ -329,7 +329,7 @@ with `/web` running comes back with it running.
 
 ## Workspaces
 
-The `workspaces` plugin makes workspaces: a checkout of a repository on its own branch, for
+The `worktrees` plugin makes workspaces: a checkout of a repository on its own branch, for
 sessions of their own. Turn it on with `/plugins enable worktrees`, then:
 
 ```text

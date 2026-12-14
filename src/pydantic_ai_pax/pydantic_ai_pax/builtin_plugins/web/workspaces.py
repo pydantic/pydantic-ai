@@ -17,10 +17,10 @@ if TYPE_CHECKING:
 
 
 def required_workspaces(plugins: PluginCatalog | None) -> Workspaces:
-    """The configured workspaces; `RuntimeError` while the `workspaces` plugin is off."""
+    """The configured workspaces; `RuntimeError` while the `worktrees` plugin is off."""
     workspaces = configured(plugins)
     if workspaces is None:
-        raise RuntimeError('The `workspaces` plugin is off. Ask the user to turn it on.')
+        raise RuntimeError('The `worktrees` plugin is off. Ask the user to turn it on.')
     return workspaces
 
 

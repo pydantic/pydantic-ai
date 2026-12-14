@@ -794,7 +794,7 @@ class OrchestratorState:
 
     type: Literal['orchestrator_state'] = 'orchestrator_state'
     enabled: bool
-    """Whether the `workspaces` plugin is on; the orchestrator runs only then."""
+    """Whether the `worktrees` plugin is on; the orchestrator runs only then."""
     running: bool
     model: str | None
     """The model its next turn runs on: the saved default a new session starts with, not a session's own choice."""

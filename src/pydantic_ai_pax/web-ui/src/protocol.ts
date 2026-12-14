@@ -267,7 +267,7 @@ export type ChatMessage =
 /** The orchestrator chat: sent on connect, as a turn starts, and when it starts over. */
 export interface OrchestratorState {
   type: 'orchestrator_state'
-  /** Whether the `workspaces` plugin is on; the orchestrator runs only then. */
+  /** Whether the `worktrees` plugin is on; the orchestrator runs only then. */
   enabled: boolean
   running: boolean
   /** The model its next turn runs on: the saved default a new session starts with, not a session's own choice. */

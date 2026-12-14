@@ -1,6 +1,6 @@
 """Workspaces: checkouts of a repository on their own branch, made, listed, and destroyed with /worktrees.
 
-The built-in `workspaces` plugin, off by default. Its settings are the kinds of workspace there are: named
+The built-in `worktrees` plugin, off by default. Its settings are the kinds of workspace there are: named
 profiles of a backend with its options. This release has one backend, `local-worktree`, a Git worktree on
 this machine. A workspace's sessions run in the Pax that opens them, in its checkout, as any other session
 does, so the web UI's sidebar lists them under their repository, by branch.

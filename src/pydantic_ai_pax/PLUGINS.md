@@ -2199,7 +2199,7 @@ IDs are in `ignoring=` do not count, though the view is not `'idle'` while one i
 
 ### `workspaces`: checkouts for sessions of their own
 
-The built-in `workspaces` plugin (`pydantic_ai_pax.builtin_plugins.workspaces`) starts disabled.
+The built-in `worktrees` plugin (`pydantic_ai_pax.builtin_plugins.workspaces`) starts disabled.
 Enable it with `/plugins enable worktrees`. A workspace is a checkout of a repository on its own
 branch, for sessions of their own: the web UI lists it under its repository, on its branch, as any
 other worktree, and its sessions are live sessions of the same Pax.
@@ -2241,7 +2241,7 @@ anything that is not a worktree.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
 `/worktrees` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
-from `host.plugins` (the `workspaces` row's `settings`, a `WorkspacesSettings`). Its methods:
+from `host.plugins` (the `worktrees` row's `settings`, a `WorkspacesSettings`). Its methods:
 `listing()`, `get(id)`, `create(kind=, repo=, ref=, base=host.workspace)` (a relative `repo` is in
 `base`), `attach(id, conversation)`, which records the session run there, and
 `destroy(id, live=host.live)`, which closes the live sessions in the checkout before it removes it
@@ -2264,7 +2264,7 @@ destroying one, clean up saved sessions by archiving them), and only the tools b
 `ask_user_question`. It has no shell, file, code mode, or other Pax tools, and the session's agent,
 in the terminal or the browser, gets none of these.
 
-It works over the `workspaces` plugin's registry and kinds, so it needs that plugin on; while it is
+It works over the `worktrees` plugin's registry and kinds, so it needs that plugin on; while it is
 off, the chat says so and **Enable workspaces** turns it on. It works for the whole Pax, not one
 session, so it runs on the model a new session starts with (`host.default_model()`: the saved
 default, which `/set model NAME` changes, else the agent's own). One turn runs at a time, with a small

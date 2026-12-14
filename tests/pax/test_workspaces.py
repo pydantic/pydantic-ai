@@ -1,4 +1,4 @@
-"""The `workspaces` plugin: kinds, the registry, and Git worktrees from local and cloned repositories."""
+"""The `worktrees` plugin: kinds, the registry, and Git worktrees from local and cloned repositories."""
 
 import json
 import os

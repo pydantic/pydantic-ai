@@ -154,7 +154,7 @@ class Orchestrator:
         return self._saved
 
     def enabled(self) -> bool:
-        """Whether the `workspaces` plugin is on, which the orchestrator's tools work over."""
+        """Whether the `worktrees` plugin is on, which the orchestrator's tools work over."""
         return configured(self.host.plugins) is not None
 
     async def state(self) -> OrchestratorState:
@@ -204,12 +204,12 @@ class Orchestrator:
     # What the browser does.
 
     async def send(self, text: str) -> None:
-        """Start a turn with `text`; one runs at a time, and only while the `workspaces` plugin is on."""
+        """Start a turn with `text`; one runs at a time, and only while the `worktrees` plugin is on."""
         text = text.strip()
         if not text:
             raise ValueError('Type a message for the orchestrator.')
         if not self.enabled():
-            raise RuntimeError('Turn the `workspaces` plugin on first.')
+            raise RuntimeError('Turn the `worktrees` plugin on first.')
         saved = await self.load()
         if self.running:  # Checked after the read, as another request may have started a turn meanwhile.
             raise RuntimeError('The orchestrator is still working. Wait for it, or stop it.')
