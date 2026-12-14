@@ -24,7 +24,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins import memory
-from pydantic_ai_pax.builtin_plugins.memory import memory_root, project_folder
+from pydantic_ai_pax.builtin_plugins.memory import memory_root, project_folder, project_store
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -145,6 +145,13 @@ async def test_off_by_default_and_a_note_is_recalled_in_the_next_session(tmp_pat
     # A subfolder of the repository is the same project.
     (repository / 'src').mkdir()
     assert recalled(await turns(tmp_path, repository / 'src', 'Hi'))
+
+
+def test_runs_in_one_process_share_the_store(tmp_path: Path) -> None:
+    # `FileMemoryStore` serializes writes with a lock on the instance, so overlapping runs (a `/fork` beside the
+    # foreground turn, web UI sessions) must share one.
+    assert project_store(tmp_path, 'a') is project_store(tmp_path, 'a')
+    assert project_store(tmp_path, 'a') is not project_store(tmp_path, 'b')
 
 
 async def test_another_project_does_not_see_the_note(tmp_path: Path, repository: Path) -> None:

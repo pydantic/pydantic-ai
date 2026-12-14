@@ -9,6 +9,7 @@ gets no memory.
 import hashlib
 import re
 from collections.abc import Sequence
+from functools import cache
 from pathlib import Path
 
 import anyio
@@ -50,6 +51,12 @@ def project_folder(workspace: Path) -> str | None:
     return f'{name}-{digest}'
 
 
+@cache
+def project_store(root: Path, folder: str) -> FileMemoryStore:
+    """One store per memory folder, so overlapping runs in this process share its write lock."""
+    return FileMemoryStore(folder, workspace=LocalWorkspaceBackend(root))
+
+
 class MemoryPlugin(Plugin[NoSettings, DepsT]):
     """Harness `Memory` with a `FileMemoryStore` in `memory_root()`, in the session's project's folder."""
 
@@ -69,9 +76,7 @@ class MemoryPlugin(Plugin[NoSettings, DepsT]):
             return None
         root = memory_root()
         await anyio.Path(root).mkdir(mode=0o700, parents=True, exist_ok=True)
-        return Memory[DepsT](
-            store=FileMemoryStore(folder, workspace=LocalWorkspaceBackend(root)), agent_name=AGENT_NAME
-        )
+        return Memory[DepsT](store=project_store(root, folder), agent_name=AGENT_NAME)
 
     async def _show(self, _args: list[str]) -> str:
         if not supports_local_workspace():
