@@ -319,11 +319,16 @@ class SettingsMenu:
 
     source: FieldSource
     actions: Mapping[str, Action] = field(default_factory=dict[str, Action])
-    """Row key to what choosing that row does, instead of editing its value."""
+    """Row key to what choosing that row does, instead of editing its value.
+
+    Looked up each time a row is chosen, like `menus`.
+    """
     menus: 'Mapping[str, Callable[[], SettingsMenu]]' = field(default_factory=dict[str, 'Callable[[], SettingsMenu]'])
     """Row key to the menu choosing that row opens, built when it opens; leaving it returns to this one.
 
-    Read as this menu opens, so a row an action adds meanwhile opens its menu once this one opens again.
+    Looked up each time a row is chosen. A plain `dict` keeps the rows it was built with, so a row an action
+    adds meanwhile opens its menu once this menu is built again; any other `Mapping` that follows the rows,
+    computing its keys when read, gives that row its menu at once.
     """
     searchable: bool = True
     """Whether the terminal list can be filtered.

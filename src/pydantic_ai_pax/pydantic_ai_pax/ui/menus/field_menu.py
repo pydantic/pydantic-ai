@@ -280,7 +280,7 @@ class FieldMenu:
         return next((row for row in self.rows if row.key == key), None)
 
 
-@dataclass
+@dataclass(eq=False)
 class RowHandlers(Mapping[str, T]):
     """`handler(key)` for each row of `source` that `handles`, so a row added after the menu was built gets one too.
 

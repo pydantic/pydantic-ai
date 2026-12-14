@@ -988,8 +988,10 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins`) has:
 - `menus`, for rows that open another `SettingsMenu`, such as each saved model's
   settings in `/model`'s menu: the row's key maps to a zero-argument callable that
   builds it when it opens. Leaving it returns to this menu, in the terminal and in
-  the web UI, which shows it beneath the row. The keys are read as the menu opens, so
-  a row an action adds meanwhile opens its menu once the menu opens again.
+  the web UI, which shows it beneath the row. `actions` and `menus` are looked up each
+  time a row is chosen: a plain `dict` keeps the rows it was built with, so a row an
+  action adds meanwhile opens its menu once the menu is built again, while a `Mapping`
+  that computes its keys when read gives that row its menu at once.
 - `searchable`, whether the terminal list can be filtered (default `True`): `/`
   starts search when the list offers Space cycling; otherwise, typing filters.
 
