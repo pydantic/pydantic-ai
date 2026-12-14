@@ -10,8 +10,10 @@ from pydantic import SecretStr
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelHTTPError, UserError
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ThinkingPart, UserPromptPart
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
@@ -376,3 +378,32 @@ def test_anthropic_model(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('ANTHROPIC_CUSTOM_HEADERS', 'Authorization: Bearer gateway-token')
     with pytest.raises(UserError, match='Unset ANTHROPIC_CUSTOM_HEADERS'):
         compatible.model('anthropic-compatible:glm-5.3')
+
+
+@pytest.mark.parametrize(('recorded_on', 'replayed'), [('anthropic-compatible:glm-5.3', False), ('anthropic', True)])
+@pytest.mark.usefixtures('allow_model_requests')
+async def test_anthropic_compatible_thinking_stays_off_anthropic(recorded_on: str, *, replayed: bool) -> None:
+    """Signed thinking from a compatible server is not sent to Anthropic, unlike Anthropic's own."""
+    compatible.save_connection(compatible.Connection(url='http://localhost:8000'), account='anthropic-compatible')
+    server = compatible.model('anthropic-compatible:glm-5.3')
+    assert (server.system, server.canonical_system) == ('anthropic-compatible', 'anthropic-compatible')
+    system = server.system if recorded_on != 'anthropic' else 'anthropic'
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        ModelResponse(
+            parts=[ThinkingPart('hmm', signature='sig', provider_name=system), TextPart('hello')],
+            provider_name=system,
+            canonical_system=system,
+        ),
+    ]
+    bodies: list[bytes] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(request.content)
+        return httpx2.Response(400, json={'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'x'}})
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    anthropic = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key='key', http_client=client))
+    with pytest.raises(ModelHTTPError):  # Only the request matters.
+        await Agent(anthropic).run('again', message_history=history)
+    assert (b'"signature":"sig"' in bodies[0].replace(b' ', b'')) is replayed

@@ -193,9 +193,22 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
         from pydantic_ai.models.anthropic import AnthropicModel
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
+        class CompatibleProvider(AnthropicProvider):
+            """Records the server as itself, so Anthropic's signed thinking and results never cross to or from it."""
+
+            @property
+            @override
+            def name(self) -> str:
+                return ANTHROPIC
+
+            @property
+            @override
+            def canonical_system(self) -> str:
+                return ANTHROPIC
+
         # The Anthropic SDK adds `/v1` itself; the key placeholder keeps `ANTHROPIC_API_KEY` from being sent.
         root = (base_url or api_url(connection.url)).rstrip('/').removesuffix('/v1')
-        return AnthropicModel(ref.name, provider=AnthropicProvider(base_url=root, api_key=key))
+        return AnthropicModel(ref.name, provider=CompatibleProvider(base_url=root, api_key=key))
     # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back.
     openai = RetryingProvider(
         ref.provider, base_url=base_url or api_url(connection.url), api_key=key, profile=VLLMProvider.model_profile
