@@ -758,7 +758,7 @@ agent = Agent('{{ openai:medium }}', deps_type=Tenant, capabilities=[TenantCrede
 
 The result is merged over the request's settings: `extra_headers` header by header, with header names matched in any case, and other keys replaced. Every capability is asked, in order, and a later one wins a conflict. The settings aren't added to [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], and aren't recorded on spans.
 
-A model request a capability makes with an agent run of its own, such as a summary or a review, is asked about by the capabilities of the run it was started in too, before its own agent's, so it gets the same settings. Check `model` before adding a credential that only one provider should see.
+A model request a capability makes with an agent run of its own, such as a summary or a review, is asked about by the capabilities of the run it was started in too, before its own agent's, so it gets the same settings. Check `model` before adding a credential that only one provider should see. `model` is the model the request is handed to: a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings go to whichever of its models serves the request.
 
 ## Wrapping the model
 
