@@ -5122,3 +5122,53 @@ async def test_distinct_ids_keep_both_one_off_capabilities() -> None:
     await agent.run('hi', capabilities=[WebSearch(native=False, local=run_level, id='run')])
 
     assert offered == [['agent_level', 'run_level']]
+
+
+@dataclass
+class _FlagCap(AbstractCapability[Any]):
+    detect_loops: bool = False
+
+    @classmethod
+    def from_spec(cls, detect_loops: bool = False) -> _FlagCap:
+        return cls(detect_loops=detect_loops)
+
+
+@dataclass
+class _NumericCap(AbstractCapability[Any]):
+    retries: int = 1
+    threshold: float | None = None
+
+    @classmethod
+    def from_spec(cls, retries: int = 1, threshold: float | None = None) -> _NumericCap:
+        return cls(retries=retries, threshold=threshold)
+
+
+def test_agent_from_spec_rejects_quoted_bool_scalar() -> None:
+    with pytest.raises(ValueError, match="Failed to instantiate capability '_FlagCap'"):
+        Agent.from_spec(
+            {'model': 'test', 'capabilities': [{'_FlagCap': {'detect_loops': 'false'}}]},
+            custom_capability_types=[_FlagCap],
+        )
+
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': [{'_FlagCap': {'detect_loops': False}}]},
+        custom_capability_types=[_FlagCap],
+    )
+    cap = next(c for c in agent._root_capability.capabilities if isinstance(c, _FlagCap))  # pyright: ignore[reportPrivateUsage]
+    assert cap.detect_loops is False
+
+
+def test_agent_from_spec_rejects_quoted_int_and_accepts_valid_optional_scalar() -> None:
+    with pytest.raises(ValueError, match="Failed to instantiate capability '_NumericCap'"):
+        Agent.from_spec(
+            {'model': 'test', 'capabilities': [{'_NumericCap': {'retries': '3'}}]},
+            custom_capability_types=[_NumericCap],
+        )
+
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': [{'_NumericCap': {'retries': 3, 'threshold': 0.5}}]},
+        custom_capability_types=[_NumericCap],
+    )
+    cap = next(c for c in agent._root_capability.capabilities if isinstance(c, _NumericCap))  # pyright: ignore[reportPrivateUsage]
+    assert cap.retries == 3
+    assert cap.threshold == 0.5
