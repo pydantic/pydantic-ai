@@ -25,7 +25,7 @@ from pydantic_ai_pax.ui.menus.key_menu import (
     run_keys_flow,
     storage,
 )
-from tests.pax.menu_script import Script, pick, typed
+from tests.pax.menu_script import Script, labels, pick, preview, typed
 
 
 async def test_management_flow() -> None:
@@ -207,11 +207,9 @@ async def test_status_rows_are_single_lines_and_save_and_close_previews_its_deta
     results = iter([pick(KeyAction(action='add')), MenuResult(cancelled=True)])
     script = Script(lists=[], choices=[], texts=[typed('KEY'), typed('secret')])
     await run_keys_flow(runners=Runners(run_list=run_list, run_choice=script.run_choice, run_text=script.run_text))
-    for menu in menus:
-        items = menu._items  # pyright: ignore[reportPrivateUsage]
-        assert all('\n' not in item.label and item.label for item in items)
-        preview = menu._preview  # pyright: ignore[reportPrivateUsage]
-        assert preview is not None and preview(items[-1]) == SAVE_AND_CLOSE_DETAILS
-    [first, second] = [[i.label for i in m._items if i.disabled] for m in menus]  # pyright: ignore[reportPrivateUsage]
-    assert first == ['No saved API keys', storage()]
-    assert second == ['Saved KEY in the OS keyring.', storage()]
+    close = save_and_close_item()
+    assert [labels(menu) for menu in menus] == [
+        ['No saved API keys', 'Add API key...', storage(), close.label],
+        ['KEY', 'Add API key...', 'Saved KEY in the OS keyring.', storage(), close.label],
+    ]
+    assert {preview(menu, close) for menu in menus} == {SAVE_AND_CLOSE_DETAILS}
