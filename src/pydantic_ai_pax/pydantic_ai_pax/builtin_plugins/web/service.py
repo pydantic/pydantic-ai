@@ -471,6 +471,7 @@ class WebService:
 
     async def plugin_action(self, name: str, action: PluginAction) -> None:
         """Turn a plugin on or off, or reload it, as `/plugins` does; a plugin's own menu stays closed."""
+        name = canonical_plugin_id(name)
         if name == self.host.name and action != 'enable':
             raise ValueError(SERVING)
         catalog = self.plugin_catalog
@@ -487,6 +488,7 @@ class WebService:
 
         The rest keep their saved values. Raises `ValidationError` naming each setting its model rejects.
         """
+        name = canonical_plugin_id(name)
         if name == self.host.name:
             # Loading it again stops this server and starts one with a new token, which this page lacks.
             raise ValueError(SERVING)
@@ -536,6 +538,7 @@ class WebService:
         self, name: str, edit: Callable[[SettingsMenu], Awaitable[list[str]]], path: Sequence[str]
     ) -> MenuEdited:
         """One edit, after which the plugin loads again if it saved new settings; shown here and in the terminal."""
+        name = canonical_plugin_id(name)
         if name == self.host.name:
             raise ValueError(SERVING)
         catalog = self.plugin_catalog

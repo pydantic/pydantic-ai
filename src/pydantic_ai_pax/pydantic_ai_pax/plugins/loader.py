@@ -433,7 +433,7 @@ class SessionPlugins(Generic[DepsT]):
         return [*shipped, *(entry for entry in entries if entry.name not in order)]
 
     def _entry(self, name: str) -> PluginEntry[DepsT]:
-        entry = {entry.name: entry for entry in self.entries()}.get(canonical_plugin_id(name))
+        entry = {entry.name: entry for entry in self.entries()}.get(name)
         if entry is None:
             raise ValueError(f'Unknown plugin: {name}')
         return entry
