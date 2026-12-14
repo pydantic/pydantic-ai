@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai.messages import ModelRequestPart, ToolResultSource, UserPromptPart
+from pydantic_ai.messages import ModelRequestPart, ToolResultSource
 from pydantic_ai.workspaces import CommandResult, Workspace
 from pydantic_ai_pax.cli.shell_terminal import COMMAND_ENVIRONMENT, PtyRun, attached_terminal, ctrl_c_as_key
 from pydantic_ai_pax.errors import error_message
@@ -47,20 +47,29 @@ _OUTPUT_DRAIN_GRACE = 0.1
 _MAX_OUTPUT_CHARS = 100_000
 
 
-def _captured_parts(
-    header: str, *, command: str, exit_code: int | None, status: str, stdout: str, stderr: str
-) -> list[ModelRequestPart]:
-    """Split a captured `!` line into the user's command and its untrusted output."""
+def _shell_output(command: str, *, exit_code: int | None, content: str) -> list[ModelRequestPart]:
+    """A `!` line as untrusted data, its command and exit code named in the frame."""
     return [
-        UserPromptPart(f'{header}:\n$ {command}'),
         ShellOutputPart(
             command=command,
             exit_code=exit_code,
-            content=f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}',
+            content=content,
             # `user_shell` is a label for a directly run shell command, not a registered tool; its source keeps lookalike-frame notes active without user authority.
             source=ToolResultSource(tool_name='user_shell'),
-        ),
+        )
     ]
+
+
+def _captured(command: str, *, exit_code: int | None, status: str, stdout: str, stderr: str) -> list[ModelRequestPart]:
+    return _shell_output(command, exit_code=exit_code, content=f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}')
+
+
+def _uncaptured(command: str, *, exit_code: int | None, status: str) -> list[ModelRequestPart]:
+    return _shell_output(
+        command,
+        exit_code=exit_code,
+        content=f'{status}\n\nThe command had the terminal, so its output was not captured.',
+    )
 
 
 class _ShellOutput(asyncio.SubprocessProtocol):
@@ -173,11 +182,10 @@ async def run_shell_command(
     if pty is not None and pty.handed_over:
         console.print('Full-screen command: only its exit status is saved', style=theme.color(theme.MUTED))
         status = _report(console, error=error, completed=completed, exit_code=output.exit_code, started=started)
-        return [UserPromptPart(_interactive_context(command, status))]
+        return _uncaptured(command, exit_code=output.exit_code, status=status)
     status = _report(console, error=error, completed=completed, exit_code=output.exit_code, started=started)
-    return _captured_parts(
-        'The user ran a local shell command (not an agent tool call)',
-        command=command,
+    return _captured(
+        command,
         status=status,
         exit_code=output.exit_code,
         stdout=output.stdout.getvalue(),
@@ -233,9 +241,8 @@ async def run_workspace_command(
                     soft_wrap=True,
                 )
     status = _report(console, error=error, completed=completed, exit_code=exit_code, started=started)
-    return _captured_parts(
-        f'The user ran a shell command in {place.name} (not an agent tool call)',
-        command=command,
+    return _captured(
+        command,
         status=status,
         exit_code=exit_code,
         stdout=stdout,
@@ -322,14 +329,14 @@ async def run_in_terminal(command: str, *, console: Console, cwd: Path) -> list[
     )
     started = time.monotonic()
     error: str | None = None
-    exit_code = 0
+    exit_code: int | None = None
     with full_terminal(), terminal_modes_kept(), _ctrl_c_ignored():
         try:
             exit_code = await _wait_in_terminal(command, cwd=cwd)
         except (OSError, ValueError) as exc:  # `ValueError`: the command text contains a NUL byte.
             error = str(exc)
     status = _report(console, error=error, completed=True, exit_code=exit_code, started=started)
-    return [UserPromptPart(_interactive_context(command, status))]
+    return _uncaptured(command, exit_code=exit_code, status=status)
 
 
 def _report(console: Console, *, error: str | None, completed: bool, exit_code: int | None, started: float) -> str:
@@ -349,13 +356,6 @@ def _report(console: Console, *, error: str | None, completed: bool, exit_code: 
         console.print(f'Done{elapsed}', style=theme.color(theme.SUCCESS), highlight=False)
     console.print()
     return status
-
-
-def _interactive_context(command: str, status: str) -> str:
-    return (
-        'The user ran an interactive local shell command in the terminal (not an agent tool call); '
-        f'its output was not captured:\n$ {command}\n{status}'
-    )
 
 
 async def _wait_in_terminal(command: str, *, cwd: Path) -> int:

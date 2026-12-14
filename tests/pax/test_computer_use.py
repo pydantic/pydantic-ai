@@ -49,7 +49,7 @@ from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.computer_use import ActionsPerformedEvent, Display, SupportsDisplay
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
-from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, _Sandbox, history_sandbox  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.builtin_plugins.sandbox import SandboxCommandPart, SandboxPlugin, _Sandbox, history_sandbox  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import (
     COMPUTER_USE,
     format_action,
@@ -243,6 +243,10 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     # Toggling `/computer-use` off disables the `computer` tool while keeping the sandbox running, and survives resume and compaction.
     disabled = await plugin.computer_use_command([])
     assert 'Computer use is off' in disabled
+    off = plugin.host.conversation.messages[-2]
+    assert isinstance(off, ModelRequest)
+    [part] = off.parts
+    assert isinstance(part, SandboxCommandPart) and part.content == '/computer-use off'
     assert [segment() for segment in plugin.get_status_segments()] == ['fake sandbox', '']
     await session.prompt('without desktop')
     assert 'computer' not in seen_tools[-1]

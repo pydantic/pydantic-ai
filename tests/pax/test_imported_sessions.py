@@ -602,7 +602,8 @@ def test_claude_code_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     note, listing = closing.parts
     child_id = claude_code_sessions.tasks(path, 'conversation')[1].id
     assert context(note)[1].split("Claude Code's sub-agents")[1] == (
-        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
+        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. "
+        'The accompanying `<claude_code_notice>` lists them.'
     )
     assert context(listing) == (
         'sub_agents',
@@ -783,7 +784,8 @@ def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(
     assert sorted(tasks) == sorted(present)
     note, listing = claude_code_sessions.messages(path)[-1].parts[:2]
     assert context(note)[1].split("Claude Code's sub-agents")[1] == (
-        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
+        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. "
+        'The accompanying `<claude_code_notice>` lists them.'
     )
     assert context(listing)[1] == '\n'.join(
         [
@@ -1207,7 +1209,8 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
     retained = [p for p in requests if imported_kind(p) == 'compaction_retained:user']
     assert len(retained) == 3 and all(isinstance(p, UserPromptPart) for p in retained)
     encrypted, local = [body for kind, body in contexts if kind == 'compaction']
-    assert 'only OpenAI can read' in encrypted and 'the summary that follows, and' in local
+    assert 'only OpenAI can read' in encrypted and 'only OpenAI' not in local
+    assert not any('follows' in body for body in (encrypted, local)), 'names the summary, not its position'
     # The readable summaries, of older versions and of compactions Codex ran itself.
     assert [part.content for part in requests if is_summary_part(part)] == [
         'Summary so far',
@@ -1540,7 +1543,7 @@ def test_codex_sub_agents_become_tasks(tmp_path: Path) -> None:
     )
     note, listing = requests[-2:]
     assert context(note)[0] == 'import_end'
-    assert context(note)[1].endswith('before it answered; the list follows.')
+    assert context(note)[1].endswith('before it answered; the accompanying `<codex_context>` lists them.')
     assert (context(listing)[0], isinstance(listing, CodexContextPart)) == ('sub_agents', True)
     assert all(task.id in context(listing)[1] for task in tasks.values())
     assert not any(task.id in context(note)[1] for task in tasks.values())
