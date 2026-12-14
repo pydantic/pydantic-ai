@@ -1315,14 +1315,15 @@ class LivePrompt:
 
         def resized() -> None:
             self.output.resize_notice()
-            loop.call_soon_threadsafe(self.paint)
+            self.paint()
 
         original = self.console.file
         self._opened = True
         self.console.file = self.output
         try:
             with (
-                resize_notifications(resized),
+                # The handler can interrupt a paint holding the surface's lock in this same thread.
+                resize_notifications(lambda: loop.call_soon_threadsafe(resized)),
                 holding_output(self.output.held),
                 keyboard_hints(lambda: self.keyboard_labels()),
             ):

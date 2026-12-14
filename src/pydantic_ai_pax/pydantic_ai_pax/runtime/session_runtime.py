@@ -662,7 +662,7 @@ def create_shell(
     )
 
     def reset_screen() -> None:
-        console.clear()
+        _clear_screen(console)
         # Forget the old output too, or a resize or the exit printout would show it again.
         if shell.terminal is not None:
             shell.terminal.transcript.clear()
@@ -926,6 +926,14 @@ def create_shell(
     if not headless or console.is_terminal:
         _show_in_terminal(shell, transcript=transcript, shows_others=not headless)
     return shell
+
+
+def _clear_screen(console: Console) -> None:
+    """Clear the screen; Rich's clear controls never reach the terminal through the live panel."""
+    if isinstance(console.file, PromptSurface):
+        console.file.clear()
+    else:
+        console.clear()
 
 
 def _follow_imports(
