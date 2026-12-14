@@ -223,7 +223,6 @@ async def test_dbos_replays_the_recorded_timeout(dbos: DBOS) -> None:
     assert [v.verdict for v in _hung_verdicts] == ['block', 'block']
 
 
-@pytest.mark.anyio
 async def test_dbos_warns_about_a_tool_the_run_never_had(dbos: DBOS) -> None:
     """The per-run coverage copy is seen through DBOS: the misnamed judge checks nothing and says so."""
     with SetWorkflowID(str(uuid.uuid4())), pytest.warns(UserWarning, match="names 'refund'"):
