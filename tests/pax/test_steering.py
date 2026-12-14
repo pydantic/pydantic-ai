@@ -1198,13 +1198,16 @@ async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_pat
 
 
 async def test_closing_names_unread_peer_messages(tmp_path: Path) -> None:
-    """A peer message no run read is listed with its sender when the session closes."""
+    """A peer message no run read is listed with its sender, its terminal controls inert, when the session closes."""
     transcript = StringIO()
     shell = _headless_shell(Agent(TestModel()), tmp_path, transcript, width=200)
     shell.session.peer_input.put(peer_message('please look', sender='bob', recipient='x'), steer=False)
+    shell.session.peer_input.put(peer_message('copy', sender='eve\x1b]52;c;aGk=\x07', recipient='x'), steer=False)
     await shell.close('exit')
     dropped = transcript.getvalue().partition('Input that never ran is dropped:\n')[2]
     assert 'please look (from bob)' in dropped
+    assert 'copy (from eve\\x1b]52;c;aGk=\\x07)' in dropped
+    assert '\x1b' not in dropped
 
 
 async def test_closing_with_nothing_queued_says_nothing(tmp_path: Path) -> None:

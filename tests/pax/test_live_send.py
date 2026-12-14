@@ -353,3 +353,34 @@ async def test_a_message_too_late_for_a_completed_run_starts_the_next(tmp_path: 
             await until(fleet.live, lambda: peer_parts(runtime.session.messages) != [] and runtime.idle)
     assert replies == ['queued']
     assert peer_parts(runtime.session.messages) == [('bob', 'after')]
+
+
+async def test_a_message_sent_during_a_failed_run_waits_for_the_next_prompt(tmp_path: Path) -> None:
+    """One sent during a run that fails stays pending, starts no turn, and reaches the next prompt's run."""
+    fleet = Fleet(tmp_path)
+    agent = Agent(TestModel(custom_output_text='ok'), instructions='Be brief.')
+    failed: list[bool] = []
+
+    @agent.output_validator
+    def fail_once(output: str) -> str:
+        if not failed:
+            failed.append(True)
+            next(iter(fleet.runtimes.values())).send_message('during', sender='bob')
+            raise RuntimeError('boom')
+        return output
+
+    fleet.agents['home'] = agent
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(workspace=fleet.folder('home'))
+            runtime = fleet.runtimes[home.id]
+            home.send_input('go')
+            await until(fleet.live, lambda: failed != [] and runtime.idle)
+            await anyio.wait_all_tasks_blocked()
+            assert runtime.idle
+            assert len(runtime.session.peer_input.pending) == 1
+            assert peer_parts(runtime.session.messages) == []
+            home.send_input('next')
+            await until(fleet.live, lambda: peer_parts(runtime.session.messages) != [] and runtime.idle)
+    assert peer_parts(runtime.session.messages) == [('bob', 'during')]
+    assert not runtime.session.peer_input.pending
