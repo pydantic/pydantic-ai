@@ -358,6 +358,7 @@ async def test_shell_lines_run_in_bubblewrap(
     assert f'Runs in the bubblewrap wrapper; command and output saved for the next prompt\n{folder}\nDone (' in text
     assert '!! needs this terminal, which the bubblewrap wrapper does not have. Nothing ran.' in text
     assert (folder / 'made').exists()
+    assert saved_prompts(shell) == [], 'no unframed preamble'
     outputs = saved_shell_outputs(shell)
     assert [part.command for part in outputs] == [
         'pwd -P',
