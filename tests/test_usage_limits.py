@@ -42,7 +42,6 @@ from pydantic_ai import (
 )
 from pydantic_ai._agent_graph import AgentNode, UserPromptNode
 from pydantic_ai._genai_prices import best_effort_price, calculate_price_for_usage
-from pydantic_ai._tool_call_reservations import reserved_tool_calls
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionRequest,
@@ -58,7 +57,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits, enclosing_tool_calls
 
 from ._inline_snapshot import snapshot
 from .conftest import IsDatetime, IsInstance, IsNow, IsStr
@@ -1595,6 +1594,17 @@ async def test_tool_calls_limit_inline_approvals_within_limit(
     assert result.usage.tool_calls == expected_executed
 
 
+async def _assert_no_tool_calls_reserved(usage: RunUsage) -> None:
+    """A run sharing `usage` can still make the one call left under its limit, so no call is left reserved."""
+    agent = Agent(TestModel())
+
+    @agent.tool_plain
+    def noop() -> None:
+        pass
+
+    await agent.run('Go', usage=usage, usage_limits=UsageLimits(tool_calls_limit=usage.tool_calls + 1))
+
+
 def _delegating_agent(*, delegations: int, child_tool_calls: int) -> Agent[object, str]:
     """A parent that delegates `delegations` tasks in parallel to a child run sharing its usage and limits."""
 
@@ -1644,7 +1654,7 @@ async def test_tool_calls_limit_is_exact_across_runs_sharing_usage(
     result = await agent.run('Delegate', usage=usage, usage_limits=UsageLimits(tool_calls_limit=tool_calls_limit))
     assert result.output == 'all delegated'
     assert usage.tool_calls == tool_calls_limit
-    assert reserved_tool_calls(usage) == 0
+    await _assert_no_tool_calls_reserved(usage)
 
     # One tool call fewer and a delegate's call is refused, where it used to be counted only after it ran.
     agent = _delegating_agent(delegations=delegations, child_tool_calls=child_tool_calls)
@@ -1658,7 +1668,7 @@ async def test_tool_calls_limit_is_exact_across_runs_sharing_usage(
     ):
         await agent.run('Delegate', usage=usage, usage_limits=UsageLimits(tool_calls_limit=tool_calls_limit - 1))
     assert usage.tool_calls < tool_calls_limit - 1
-    assert reserved_tool_calls(usage) == 0
+    await _assert_no_tool_calls_reserved(usage)
 
 
 async def test_tool_call_counted_inside_another_keeps_its_reservation() -> None:
@@ -1681,20 +1691,20 @@ async def test_tool_call_counted_inside_another_keeps_its_reservation() -> None:
         return ModelResponse(parts=[TextPart('delegated')])
 
     parent = Agent(FunctionModel(parent_model))
-    reserved_after_child: list[int] = []
+    enclosing_after_child: list[int] = []
 
     @parent.tool
     async def delegate(ctx: RunContext[object]) -> str:
         # Without limits of its own, the delegate reserves nothing, but its call is still counted.
         result = await child.run('Work', usage=ctx.usage)
-        reserved_after_child.append(reserved_tool_calls(ctx.usage))
+        enclosing_after_child.append(enclosing_tool_calls(ctx.usage))
         return result.output
 
     usage = RunUsage()
     await parent.run('Delegate', usage=usage, usage_limits=UsageLimits(tool_calls_limit=2))
-    assert reserved_after_child == [1]
+    assert enclosing_after_child == [1]
     assert usage.tool_calls == 2
-    assert reserved_tool_calls(usage) == 0
+    await _assert_no_tool_calls_reserved(usage)
 
 
 async def test_tool_call_approved_with_override_args_is_released_once_counted() -> None:
@@ -1723,14 +1733,16 @@ async def test_tool_call_approved_with_override_args_is_released_once_counted() 
 
     parent = Agent(FunctionModel(parent_model), output_type=[str, DeferredToolRequests])
 
+    quick_ran = asyncio.Event()
+
     @parent.tool_plain(requires_approval=True)
     def quick(value: str) -> str:
+        quick_ran.set()
         return value
 
     @parent.tool(requires_approval=True)
     async def delegate(ctx: RunContext[object]) -> str:
-        while not ctx.usage.tool_calls:  # start the delegate once `quick` is counted
-            await asyncio.sleep(0)
+        await quick_ran.wait()  # start the delegate once `quick` is counted
         result = await child.run('Work', usage=ctx.usage, usage_limits=ctx.usage_limits)
         return result.output
 
@@ -1747,7 +1759,7 @@ async def test_tool_call_approved_with_override_args_is_released_once_counted() 
     )
     assert result.output == 'done'
     assert usage.tool_calls == 3
-    assert reserved_tool_calls(usage) == 0
+    await _assert_no_tool_calls_reserved(usage)
 
 
 async def test_tool_calls_limit_counts_call_approved_inline() -> None:
@@ -1773,7 +1785,7 @@ async def test_tool_calls_limit_counts_call_approved_inline() -> None:
     result = await agent.run('Go', usage=usage, usage_limits=UsageLimits(tool_calls_limit=1))
     assert result.output == 'done'
     assert usage.tool_calls == 1
-    assert reserved_tool_calls(usage) == 0
+    await _assert_no_tool_calls_reserved(usage)
 
 
 def test_usage_unknown_provider():

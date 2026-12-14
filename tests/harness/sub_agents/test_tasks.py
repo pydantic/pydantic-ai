@@ -22,7 +22,6 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai._tool_call_reservations import reserved_tool_calls
 from pydantic_ai.capabilities import ReinjectSystemPrompt
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
@@ -1946,6 +1945,8 @@ async def test_child_tool_call_budget_ignores_sibling_calls_approved_at_launch()
     # Sibling calls approved alongside the delegation may still fail and never be counted, so a child's
     # budget doesn't start from them: once they fail, the child still gets only its own one call.
     launched = asyncio.Event()
+    siblings_failed = asyncio.Event()
+    failed: list[None] = []
     usage = RunUsage()
 
     def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1962,8 +1963,7 @@ async def test_child_tool_call_budget_ignores_sibling_calls_approved_at_launch()
         calls_made = sum(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
         if not calls_made:
             launched.set()
-            while reserved_tool_calls(usage) > 1:  # until only the delegation itself is still reserved
-                await asyncio.sleep(0)
+            await siblings_failed.wait()
         if calls_made < 3:
             yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{calls_made}')}
         else:
@@ -1990,6 +1990,9 @@ async def test_child_tool_call_budget_ignores_sibling_calls_approved_at_launch()
             @parent.tool_plain
             async def flaky() -> str:
                 await launched.wait()
+                failed.append(None)
+                if len(failed) == 3:
+                    siblings_failed.set()
                 raise ModelRetry('try again later')
 
             await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=10))
