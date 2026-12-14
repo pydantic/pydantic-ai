@@ -293,16 +293,24 @@ def _redact(
     valid: Callable[[str], bool] | None,
     out: str,
 ) -> str:
-    """`text` with each valid match on its `fold` replaced by `out`, over the match's span of `text`."""
+    """`text` with every valid match, on it or on its `fold`, replaced by `out`.
+
+    Both are searched: folding can remove a boundary a pattern needs, as a zero-width space before a key does.
+    """
     folded, starts, ends = fold
+
+    def found(source: str) -> list[re.Match[str]]:
+        return [m for m in pattern.finditer(source) if m.end() > m.start() and (valid is None or valid(m.group()))]
+
+    spans = [m.span() for m in found(text)]
+    if folded != text:
+        spans += [(starts[m.start()], ends[m.end() - 1]) for m in found(folded)]
     parts: list[str] = []
     kept = 0
-    for match in pattern.finditer(folded):
-        start, end = match.span()
-        if start == end or (valid is not None and not valid(match.group())) or starts[start] < kept:
-            continue
-        parts += [text[kept : starts[start]], out]
-        kept = ends[end - 1]
+    for start, end in sorted(spans):
+        if start >= kept:
+            parts += [text[kept:start], out]
+        kept = max(kept, end)
     return ''.join(parts) + text[kept:] if parts else text
 
 
@@ -413,7 +421,7 @@ def blocked_keywords(
         text = _require_text(text)
         folded = fold(text)
         for pattern in compiled:
-            match = pattern.search(folded)
+            match = pattern.search(text) or pattern.search(folded)
             if match:
                 return GuardrailResult.block(message or f'Blocked term: {match.group()!r}.')
         return GuardrailResult.allow()

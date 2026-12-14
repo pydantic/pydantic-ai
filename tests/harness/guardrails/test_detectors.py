@@ -602,6 +602,12 @@ class TestUnicodeEvasion:
     def test_matches_inside_one_expanded_character_replace_it_once(self):
         assert secret_data(only=[], extra={'one': '1'})('a \u2152 b').replacement == 'a [redacted:one] b'
 
+    def test_a_match_folding_would_lose_is_still_found(self):
+        """Removing the zero-width space joins `x` to the key, which removes the word boundary its pattern needs."""
+        text = f'x\u200b{_ANTHROPIC_KEY}'
+        assert secret_data(only=['anthropic_key'])(text).replacement == 'x\u200b[redacted:anthropic_key]'
+        assert blocked_keywords(['Atlas'], whole_words=True)('x\u200bAtlas').action == 'block'
+
     def test_an_empty_match_is_not_redacted(self):
         assert secret_data(only=[], extra={'empty': 'q*'})('abc').action == 'allow'
 
