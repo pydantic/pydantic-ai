@@ -15,6 +15,8 @@ import plugin types and helpers (including `Plugin`, `PluginHost`, `Command`,
 `SettingsMenu`, `StatusSegment`, `Spinner`, `KeyReference`, `SavedKey`,
 `OAuthSignIn`, `PKCESignIn`, and sign-in helpers) from `pydantic_ai_pax.plugins`.
 `Command` also remains importable from `pydantic_ai_pax.commands`.
+The terminal shows command results and errors as plain text, escaping control characters
+except newlines and tabs. `CommandEnd.output` and `CommandEnd.error` retain the original values.
 
 ## Startup
 
@@ -1573,7 +1575,19 @@ earlier of two skills with one name wins. It reads the folders once when it
 loads, in `prepare`, from the launch directory, for the `/skill-name` commands
 and the startup notices, and harness reads them again at the start of every turn for the model's catalog. A
 `/skill-name` command reads them again when it runs, so it sends the current
-`SKILL.md`, and fails with a message when the skill is gone.
+`SKILL.md`, and fails with a message when the skill is gone. It submits the command
+line as the prompt; the next turn you start, whatever an `on_turn_start` makes of its text, reads
+the skill once more when its run starts, with the line's arguments as the shell left them (`+high`
+and image markers out), or the command's own if a plugin rewrote the line. A skill that is yours
+takes the line's place in the prompt, as before. One whose `SKILL.md` has less than `'operator'`
+authority leaves the line and follows it as a `SkillCommandPart` with its `WorkspaceSource`, as
+data. A skill outside the repository (the git root above the launch directory), such as a personal
+one, is yours unless a `workspace.untrusted_paths` entry covers it. A run in another workspace, such
+as a sandbox's, judges the `SKILL.md` in the launch directory with the folder's trust
+(`run_folder_authority`) and lowered paths. A cancelled turn sends nothing later.
+`TurnStart.text` is the command line (`/review app.py`), not the rendered `SKILL.md`, so `on_turn_start`
+hooks see what you typed. Text a plugin adds after the line stays after the skill. Only the turn's own run
+sends the skill, never another run of the agent already going, such as a background delegate's.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
 harness leaves skills with `disable-model-invocation: true` out of the model's
 catalog. Frontmatter fields harness ignores, such as `allowed-tools`, belong to
@@ -1712,7 +1726,12 @@ whose run the fork kept, copied when the session shows the fork (`on_session_sta
 at its first run in a `before_run` hook for a fork that runs unshown. The source is read from the conversation ID
 the fork's copied messages carry, since no plugin moment reports a fork. `on_conversation_deleted` deletes a
 conversation's log whatever the strategy. A saved `reset` is tagged `compaction-reset` (only that value, so a
-build without it keeps a saved `truncation`). With the experimental `background_compaction` on, the chain also
+build without it keeps a saved `truncation`). With `summarization` and `native` on (the default, tagged
+`compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
+through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
+prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
+and a provider error falls back to the summary. With the experimental `background_compaction` on, which
+leaves `NativeCompaction` out since the background summary is the chain's first strategy, the chain also
 gets harness's `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
@@ -1727,7 +1746,7 @@ terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `t
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
 so the plugin reloads for the next turn. `/plugins configure compaction` edits its settings (`threshold`
 and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
-`summarization_model`, `search_history`, and the experimental `background_compaction` and
+`summarization_model`, `search_history`, `native`, and the experimental `background_compaction` and
 `background_start`; see the [reference](docs/reference.md#compacting-the-conversation)) and reloads it
 for the next turn. A declaration under the same name changes them too:
 
@@ -1964,6 +1983,10 @@ terminal menu, such as `/model`, opens it in the terminal; the browser's model p
 service, a command that opens a terminal menu or prompt, such as `/model add`, fails with an error
 notice instead of closing as cancelled; `/login openai-codex` and a plugin's `read_line` ask in the
 page instead.
+
+In a restored transcript, a captured `!command` shows its saved output without running again.
+Pax saves the command as user text and the output as a separate, untrusted `ShellOutputPart`.
+See [reading the conversation](docs/writing-plugins.md#reach-the-conversation-and-the-status-row-hostconversation-hoststatus).
 
 The sidebar's **Workers** tree, under the current session, is what `/tasks` shows, from
 `host.tasks` and `on_task_progress`: each delegated task under the one that started it, with its
@@ -2999,9 +3022,8 @@ sandbox is out of the browser's reach. Chromium's own renderer sandbox stays on
 unless you set `chromium_sandbox: false`.
 
 Besides `allowed_domains`, the built-in accepts `headless` (for a visible window;
-note that a visible window lets the model paste from your desktop clipboard,
-lets `mailto:` and other app links open desktop apps, and lets Chromium send
-Reporting API reports outside `allowed_domains`, see
+note that a visible window lets the model paste from your desktop clipboard
+and lets `mailto:` and other app links open desktop apps, see
 [#16822](https://github.com/pydantic/pydantic-ai/issues/16822)),
 `block_private_addresses` (set `false` to reach a local dev server; that lifts
 the check for every private address, cloud metadata included, so pair it with
@@ -3387,11 +3409,16 @@ context `all_turns`, mode `standard`, summary `detailed`, and verbosity `low`.
 Explicit per-model values win; reset restores the family default without saving
 it as an override. Other models keep their existing defaults. Family defaults
 follow the model each request uses and sit beneath the settings of
-capabilities, a plugin's or your agent's, so a capability can change them; an
-agent's own `model_settings` stay beneath the defaults. The values you saved for
+capabilities, a plugin's or your agent's, so a capability can change them. The values you saved for
 the session's model (the one you chose, or Pax's default) are passed to each run
 and win over everything else on requests to that model; a request on a model a
-capability selected instead gets only that model's family defaults. Provider-specific
+capability selected instead gets only that model's family defaults. An agent you
+supply (`pax --agent`, `Agent.to_cli()`) keeps its own `model_settings`: the family
+defaults and saved values only fill what it leaves unset, including provider-specific settings
+that would override its unified `thinking`, `thinking_summary`, `cache` or `service_tier`.
+Saved custom parameters keep only the request-body fields the agent's own settings don't
+set, such as provider routing. `/model settings` and `/fast` then change only what the
+agent leaves unset. Provider-specific
 fields are consumed only by APIs that support them; this does not add Responses
 controls to Chat Completions or other protocols.
 
