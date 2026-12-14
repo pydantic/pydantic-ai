@@ -873,8 +873,8 @@ class RunCodeExecution:
     """
 
     parent_tool_call_id: str
-    code: str = ''
-    """The code fed so far: the whole snippet, or under eager execution the statements run while the model writes it."""
+    feeds: list[str] = field(default_factory=list[str])
+    """The code of each feed so far: the whole snippet, or under eager execution each statement run while it streams."""
     capture: PrintCapture = field(default_factory=PrintCapture)
     call_count: int = 0
     budget_exhausted: bool = False
@@ -996,7 +996,10 @@ def running_cell() -> RunningCell | None:
     if execution is None:
         return None
     return RunningCell(
-        execution.parent_tool_call_id, execution.code, dict(execution.nested_calls), dict(execution.nested_returns)
+        execution.parent_tool_call_id,
+        '\n'.join(execution.feeds),
+        dict(execution.nested_calls),
+        dict(execution.nested_returns),
     )
 
 
@@ -1775,7 +1778,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """
         if execution.output_accepted:
             return None
-        execution.code = f'{execution.code}\n{code}' if execution.code else code
+        execution.feeds.append(code)
         result: Any = None
         try:
             result = await self._run_feed(code, ctx, tool, execution)

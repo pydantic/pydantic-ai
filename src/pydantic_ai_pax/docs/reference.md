@@ -2907,9 +2907,9 @@ calls for approval outside `full` mode and while plan mode is on; other tools, s
 `auto`, a reviewer model (the session's own, through harness
 [`ApprovalReviewer`](../../../docs/harness/approval-reviewer.md)) sees each command no rule decides, as the call the
 model made (the `run_code` cell, in code mode, when the command is written in it) with your prompt for the turn, but
-never tool results: it runs what it clears, and the rest asks you as above, every time for the rest of the session
-unless you approve it for the session. A command you denied earlier, or one a cell computes, asks again; a cell's
-command that runs while the model is still writing the cell waits for the whole cell. A delegate's or fork's commands are reviewed for harm only, without your prompt. Every command
+never tool results: it runs what it clears, and the rest asks you as above. A command you denied earlier, or one a
+cell computes, asks again; a command a cell runs while the model is still writing it is reviewed with the cell as
+written so far. A delegate's or fork's commands are reviewed for harm only, without your prompt. Every command
 follows the rule-based `auto` when the session's model can't review. Reviews count toward the session's cost. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
