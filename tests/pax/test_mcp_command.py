@@ -273,6 +273,7 @@ async def test_missing_program_is_reported(tmp_path: Path, monkeypatch: pytest.M
 def test_editor_command_on_windows_keeps_backslashes(
     value: str, expected: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv('EDITOR', raising=False)
     monkeypatch.setenv('VISUAL', value)
     assert editor_command(windows=True) == expected
 
@@ -287,6 +288,7 @@ def test_the_form_hints_at_a_missing_command_by_the_lookup_that_starts_it(
 ) -> None:
     """On Windows a program only in the working directory is not started, so the form must say it is not on `PATH`."""
     plant_programs(tmp_path, monkeypatch, 'tool.exe')
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
     monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
     monkeypatch.setattr(mcp_form.shutil, 'which', which_in_working_directory)
     store = MCPStore(tmp_path / 'config', workspace=tmp_path / 'repo')

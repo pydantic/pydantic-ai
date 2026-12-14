@@ -41,14 +41,8 @@ def editor_command(*, default: str = '', windows: bool = os.name == 'nt') -> lis
     value = os.environ.get('VISUAL') or os.environ.get('EDITOR') or default
     if not windows:
         return shlex.split(value)
-    return [_unquote(token) for token in shlex.split(value, posix=False)]
-
-
-def _unquote(token: str) -> str:
-    """`token` without the quotes around it, which `shlex.split(..., posix=False)` keeps."""
-    if len(token) >= 2 and token[0] == token[-1] and token[0] in '"\'':
-        return token[1:-1]
-    return token
+    # `posix=False` keeps the quotes around a quoted token, and a token that opens with one also closes with it.
+    return [token[1:-1] if token[0] in '"\'' else token for token in shlex.split(value, posix=False)]
 
 
 def launch_editor(command: Sequence[str]) -> int:
