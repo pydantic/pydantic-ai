@@ -444,6 +444,9 @@ async def test_run_evaluator_without_an_evaluator_span_leaves_the_current_span_a
     """Without `logfire`, `logfire-api` opens no evaluator span, so the span that is current belongs to someone else.
 
     An exception whose message is withheld is then recorded nowhere, rather than on that span.
+
+    A unit test, not a VCR one: it exercises the branch that records spans when no evaluator span exists, and there is
+    no provider request for a cassette to capture.
     """
 
     def no_span(*args: object, **kwargs: object) -> nullcontext[NonRecordingSpan]:
@@ -451,7 +454,7 @@ async def test_run_evaluator_without_an_evaluator_span_leaves_the_current_span_a
 
     monkeypatch.setattr('pydantic_evals.evaluators._run_evaluator.logfire_span', no_span)
 
-    class Raising(Evaluator[Any, Any, Any]):
+    class Raising(Evaluator):
         def evaluate(self, ctx: EvaluatorContext) -> bool:
             raise ValueError('could not judge')
 
