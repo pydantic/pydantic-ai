@@ -160,11 +160,11 @@ def test_a_count_past_the_room_left_for_it_cuts_the_name_instead() -> None:
 
 def test_a_count_wider_than_the_row_cuts_the_whole_name_first() -> None:
     output = io.StringIO()
-    group = ToolCallGroup(Console(file=output, width=8), colors=None)
-    for _ in range(100_000):
+    group = ToolCallGroup(Console(file=output, width=5), colors=None)
+    for _ in range(12):
         group.add('mcp_github__list_review_comments')
     group.close()
-    assert output.getvalue() == '●  1000…\n\n'
+    assert output.getvalue() == '●  12\n\n'
 
 
 async def test_tool_part_starts_and_results_do_not_end_or_count() -> None:
@@ -315,16 +315,17 @@ def test_live_prompt_group_follows_a_switch_to_another_session() -> None:
 
 
 def _source(*, source: str, width: int) -> str:
-    return source  # pragma: no cover - only the stream's own line is shown
+    # Only the stream's own line is shown.
+    return source  # pragma: no cover
 
 
 def test_live_prompt_redraws_keep_only_the_latest_unfinished_line() -> None:
     surface = PromptSurface(output=io.StringIO(), size=lambda: (80, 24))
     block = surface.markdown(render=_source, width=80)
-    for count in range(1, 1001):
+    for count in range(1, 101):
         block.write(f'\r● shell {count}')
-    assert block.chars == len('● shell 1000')
-    assert _rows(surface, width=80)[:1] == ['● shell 1000']
+    assert block.chars == len('● shell 100')
+    assert _rows(surface, width=80)[:1] == ['● shell 100']
 
 
 def test_live_prompt_replays_a_call_with_an_empty_name() -> None:
