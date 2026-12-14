@@ -6,7 +6,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 
 - [Quick reference](#quick-reference): [commands](#commands), [command-line options](#command-line-options), [settings](#settings), [environment variables](#environment-variables-at-a-glance), [files](#files)
 - [Getting started](#getting-started): [Start chatting](#start-chatting), [File access and safety](#file-access-and-safety), [Startup](#startup), [Updating](#updating), [Environment variables](#environment-variables), [Settings and commands](#settings-and-commands), [Project settings](#project-settings)
-- [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [vllm connection](#vllm-connection), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
+- [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [OpenAI- and Anthropic-compatible servers](#openai-and-anthropic-compatible-servers), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
 - [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
@@ -163,7 +163,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PAX_BLEEDING_URL` | Where the `main` update channel looks for builds; see [Updating](#updating) (falls back to `CLAI_BLEEDING_URL`) |
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
-| `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
+| `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
 | `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
@@ -1125,7 +1125,7 @@ context, mode, and summary, and Claude classic/adaptive thinking and effort.
 The editor hides generic request fields such as timeouts and penalties.
 Reasoning GPT models do not show sampling controls. Previously saved overrides
 remain visible so they can be reset. Choices depend on the model and API: Chat Completions does not get Responses
-controls. OpenRouter and vLLM GPT routes, and Azure GPT-6 and GPT-5.6 models, expose Chat Completions reasoning effort,
+controls. OpenRouter and `openai-compatible` GPT routes, and Azure GPT-6 and GPT-5.6 models, expose Chat Completions reasoning effort,
 verbosity, and service tier, not Responses-only controls. `all_turns` appears only on compatible models, and adaptive Claude
 models do not get a token budget. Classic thinking budgets must be at least
 1024 and below an explicit `max_tokens`. Without one, Pydantic AI
@@ -1135,6 +1135,10 @@ Explicit native thinking settings take precedence over generic `thinking`.
 GPT-6 and GPT-5.6 families, including provider-qualified and namespaced names,
 default to `thinking=true`, `service_tier=default`, reasoning effort `medium`,
 context `all_turns`, mode `standard`, summary `detailed`, and verbosity `low`.
+Claude models that support adaptive thinking default to `thinking=true` on the Anthropic API,
+the Pydantic AI Gateway, and Claude Code, under any profile. Pydantic AI sends that as adaptive
+thinking at Anthropic's default effort; **Extended Thinking** or **Effort** set for the model take
+precedence over it.
 Explicit per-model values win; reset restores the family default without saving
 it as an override. Other models keep their existing defaults. Family defaults
 follow the model each request uses and sit beneath the settings of
@@ -1229,7 +1233,7 @@ The plain model's `api_key` also applies to its `@default` account, which uses t
 environment's key; a profile such as `openai@work` keeps its own sign-in unless its
 own model sets `api_key`. When `accounts.pool` runs a plain model on every signed-in
 account, each keeps its own key, so its `api_key` reaches only the `@default` account,
-if that is one of them. OpenRouter, vLLM, GitHub Copilot, Codex, chains, `@*` pools,
+if that is one of them. OpenRouter, compatible servers, GitHub Copilot, Codex, chains, `@*` pools,
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
 before this setting ignore it and use the environment's key, sending it to any saved
 `base_url`, so don't downgrade while a model relies on both.
@@ -1304,7 +1308,7 @@ in an interactive session, then retry your message. This replaces the generic
 connection error that can hide an expired login. Headless runs show the same
 advice on stderr and exit with code 1. Pax does not retry the turn automatically.
 
-Other connection failures (with an OpenAI key, a vllm server, a gateway, or any
+Other connection failures (with an OpenAI key, a compatible server, a gateway, or any
 other provider) name the model, the transport phase when known, and the
 underlying transport cause in the terminal and stderr message, without changing
 `TurnEnd.error`. The Codex refresh advice above takes precedence over this format.
@@ -1315,7 +1319,7 @@ Service's default collection stays locked (`Failed to unlock the collection!`), 
 does not retain the key, typical on a headless Linux box, over SSH or WSL, or on KDE / Steam Deck
 with KWallet disabled or unconfigured), credentials go to a `0600` file in
 `$XDG_CONFIG_HOME/pydantic-ai-pax/` (`~/.config/pydantic-ai-pax/` by default) instead, named for
-the account: Codex uses `credentials-openai-codex.json`, and the GitHub Copilot, vllm and
+the account: Codex uses `credentials-openai-codex.json`, and the GitHub Copilot, compatible-server, and
 openrouter connections use their own files. Like keyring entries, these files are per user, so
 `--database PATH` does not move them; `/login` says so in its confirmation. Reading or writing
 one logs a single warning per process, ending with the keyring's error when it raised one.
@@ -1425,7 +1429,8 @@ Pax asks which account runs it, or **all accounts**. All accounts saves the mode
 as `PROVIDER@*:MODEL`: it runs on the first signed-in account and moves to the next
 when a request fails with a model API error, such as a rate or usage limit. Signing
 in to another account adds it to the rotation, with nothing else to change. If
-every account fails, Pax lists why each one did.
+every account fails, Pax lists why each one did. An account a plugin signs in to
+that needs signing in again is left out until you do, so it doesn't stop the others.
 
 A model that names no account, such as `claude-code:claude-opus-5-5`, runs on the
 default account. `/set accounts.pool true` makes it work like `@*` instead: once its
@@ -1440,7 +1445,7 @@ Under the menus, an account other than the default is a profile, written
 /login openai-codex@work         # a second ChatGPT/Codex account
 /login github-copilot@work       # a second GitHub login
 /login openrouter@team           # an OpenRouter browser sign-in or key
-/login vllm@lab                  # another vLLM server
+/login openai-compatible@lab     # another OpenAI-compatible server
 /login openai@work               # any provider that takes an API key: a /keys entry or a typed key
 /model openai-codex@work:gpt-6-astra
 /model openai-codex@*:gpt-6-astra  # every signed-in Codex account, in /accounts order
@@ -1448,7 +1453,7 @@ Under the menus, an account other than the default is a profile, written
 ```
 
 The default account is the one without `@PROFILE`. For Codex, Copilot,
-OpenRouter, and vLLM that is the existing login. Providers such as
+OpenRouter, and compatible servers that is the existing login. Providers such as
 `openai` and `anthropic` still read their usual environment variables by default;
 a profile uses the key saved at `/login`. Anything else a provider needs, such as an
 Azure endpoint or an Ollama URL, still comes from the environment, and `/login`
@@ -1527,11 +1532,13 @@ to wait. Try again later, or pick another model or a chain with `/model`.
 
 For response-header details, see the [plugin contract](writing-plugins.md#run-models-under-your-own-prefix-get_model_providers).
 
-### vllm connection
+### OpenAI- and Anthropic-compatible servers
 
-Open `/model add`, choose `vllm`, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. When the server lists the picked model's `max_model_len` (vLLM) or `context_length` (OpenAI-compatible gateways), Pax saves it as that model's **Context Window** in `/model settings`, unless one is saved already; reset the row there to clear it. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks. The connection is saved like Codex's, see [Codex authentication](#codex-authentication).
+Open `/model add`, choose `openai-compatible` for a server with OpenAI's Chat Completions API, such as vLLM, SGLang, or LiteLLM, or `anthropic-compatible` for one with Anthropic's Messages API, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. When the server lists the picked model's `max_model_len` (vLLM) or `context_length` (OpenAI-compatible gateways), Pax saves it as that model's **Context Window** in `/model settings`, unless one is saved already; reset the row there to clear it. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks. The connection is saved like Codex's, see [Codex authentication](#codex-authentication).
 
-A `vllm` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry.
+An `openai-compatible` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry. An `anthropic-compatible` model uses the Anthropic SDK's default retries, which do not retry 403, and refuses to run while `ANTHROPIC_CUSTOM_HEADERS` is set, since the SDK would send those headers, which may hold another service's token, to this server.
+
+`vllm` is the deprecated earlier name of `openai-compatible`: saved `vllm` connections, `/login vllm@PROFILE`, and `vllm:` models keep working, and `/model add` offers a saved `vllm` connection to reuse for `openai-compatible`.
 
 ### openrouter connection
 
@@ -1577,14 +1584,14 @@ which lists the names, says what uses each, and asks the same steps as dialogs; 
 value goes from the page to Pax, never back.
 
 The compatibility command `/set api_key` prompts for a name and masked API key. Names are trimmed
-and uppercased automatically, so `my_vllm_key` becomes `MY_VLLM_KEY`. Use letters,
+and uppercased automatically, so `my_lab_key` becomes `MY_LAB_KEY`. Use letters,
 numbers, and underscores, starting with a letter or underscore. Saving an existing
 name asks before replacing it. Ctrl+C or Ctrl+D cancels without saving. Do not put
 the secret on the command line.
 
 Consumers store a key's name, not its value, and look it up each time they
 connect, so replacing a value in `/keys` updates every consumer and a deleted key
-makes them fail with an error. Renaming a key that vLLM, OpenRouter, or a
+makes them fail with an error. Renaming a key that a compatible server, OpenRouter, or a
 plugin uses is refused until they are pointed at another key; if a third-party
 plugin was removed, run `/keys forget SLOT` to clear its orphaned key slot. Several
 consumers can share one entry: name keys with the conventional variable name for
@@ -1592,9 +1599,9 @@ the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for th
 service can pick the same entry. The names are labels only; Pax does not export
 them as environment variables.
 
-When saved keys exist, vLLM's token prompt and OpenRouter's **Enter API key** flow
+When saved keys exist, a compatible server's token prompt and OpenRouter's **Enter API key** flow
 show a searchable list of names. Choose one, enter a different key privately, or
-choose **No API key** for vLLM. Esc closes the picker without connecting. Browser
+choose **No API key** for a compatible server. Esc closes the picker without connecting. Browser
 login flows are unchanged. Select keys only for endpoints you trust.
 
 Named keys use the existing credential backend, separate from provider logins and
@@ -1630,7 +1637,7 @@ Conversations named by an earlier Pax version have no `naming` cost breakdown;
 spending totals or a billing ledger.
 
 Prices come from core's genai-prices data for the response's model and provider.
-When there is no price data (a local model, `openrouter` and `vllm` models it
+When there is no price data (a local model, `openrouter` and compatible-server models it
 does not list, or an unreleased model), the cost cell reads `unknown` rather
 than zero, the line under the table names the model, and only the cost total
 excludes those responses. Their requests and tokens remain in the usage totals. Cost is shown to four decimal places; a nonzero amount below that
@@ -2691,8 +2698,11 @@ Editing opens `$VISUAL`, or `$EDITOR` when `$VISUAL` is unset, on a temporary
 Markdown file. Save and quit the editor to keep your changes. Unchanged text
 changes nothing, and an editor that exits with an error, such as Vim's `:cq`,
 cancels. A graphical editor must wait for its window to close, for example
-`code --wait`. On Windows, when neither variable is set, or when the editor
-cannot start, a built-in editor opens instead: Ctrl+S saves, Esc cancels.
+`code --wait`. When neither variable is set, or when the editor cannot start,
+a built-in editor opens instead: Ctrl+S saves, Esc cancels. On Windows the
+built-in editor always opens here; `$VISUAL` and `$EDITOR` apply only to
+`/mcp` **JSON Configuration**, where a backslash in a path is kept, a path with
+spaces needs quotes, and a UNC path works only in single quotes.
 
 Your instructions are the `run.instructions` setting, saved with your other
 preferences, so later sessions and `/fork` use them too. They apply from your
@@ -3011,7 +3021,8 @@ It uses harness's `FallbackCompaction` with
 (the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
 truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
-still empties tool results older than its last three tool calls. `ModelAPIError`,
+empties tool results older than its last three tool calls; past the `compaction` threshold the `compaction` chain (native compaction first, where the model has it), listed
+before `coder`, answers first, and clearing runs there only where the chain declines. `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` during summarisation fall
 back to truncation; other exceptions propagate. The summary request is billed
 to the current model unless `summarization_model` selects another.
@@ -3125,7 +3136,7 @@ Each conversation has its own log, a file in `work-logs/` beside `sessions.db` n
 conversation's ID, so `/resume` finds it again. A fork's log starts with what the conversation it was forked from
 logged up to the fork. A delegated task's log is a file in a folder beside the log of the conversation that started
 it, so a task resumed after Pax restarts finds it too. Deleting a conversation deletes its log and its tasks' logs
-while `compaction` is on, whatever its strategy; a task this session is still running logs in memory from then on.
+whether or not `compaction` is on; a task this session is still running logs in memory from then on.
 Logs hold full tool results, so the folder is owner-only. `pax acp` saves no conversations, so it keeps their logs
 in memory.
 `/compact` resets too, whatever the threshold; words after it are ignored, since there is no summary to focus.
@@ -3614,6 +3625,11 @@ data to list, it reports an error instead of omitting that process silently; clo
 sessions and try again. On Windows, it reports that Unix sockets are required and exits
 unsuccessfully.
 
+The listing is a convenience for one user, not a monitor. Outside `/permissions full`, a change
+to the files it reads asks first, like a change to Pax's own settings, but an agent running as
+you can still remove its own process from the listing with a command that builds their path
+when it runs.
+
 Saved conversations that are not open remain available through `/resume`.
 
 `pax sessions send TARGET TEXT` messages a live session from another terminal, script, or
@@ -3826,7 +3842,10 @@ Pax's own tools handle what comes next.
 
 Pax also keeps what the other agent's harness added to the conversation. From
 Claude Code: attached files, reminders, skill bodies, task notifications, and
-slash commands and `!` lines with their output. From Codex: its developer
+slash commands and `!` lines with their output. Claude Code's listings of its
+own skills, sub-agents, tools, MCP server instructions, environment, model and
+session context become a one-line note, since they don't apply in Pax; your
+`CLAUDE.md` instructions are kept in full. From Codex: its developer
 instructions, environment, `AGENTS.md` and other context, and messages between
 its agents. Each reaches the model as data from Claude Code or Codex, with no
 authority: the model is told which harness added it, and it isn't sent as
@@ -3963,6 +3982,11 @@ transaction. Shared content-addressed media is retained; deletion is not secure
 erasure. Snapshot retention keeps eight recent checkpoints per run, plus the
 latest settled recovery point when needed. There is no whole-session TTL or media
 garbage collection.
+
+Deleting sessions frees space inside `sessions.db` but does not shrink the file. To return
+it to the disk, close every Pax, then run `sqlite3 sessions.db 'VACUUM'` in the folder
+that holds it. `VACUUM` locks the database until it finishes, minutes for a large file,
+and can need free disk of up to twice the file's size.
 
 ### Forking a conversation: `/fork`
 
@@ -4688,6 +4712,11 @@ whatever the provider, and relies on argument repair and retries instead. A tool
 keeps it (on Gemini, whose mode is request-wide, only while no tool is non-strict), and a `NativeOutput` schema keeps the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
+The built-in `current_time` plugin tells the model today's date in your time zone, from `TZ` or
+the system's zone, as harness [Announce Current Time](../../../docs/harness/announce-current-time.md)
+does. When the date changes during a conversation, the new date is added to the conversation
+instead of rewriting the instructions, so the cached prompt stays as it was. Turn it off with
+`/plugins disable current_time`.
 The built-in `label_cross_model_history` plugin, harness
 [Label Cross Model History](../../../docs/harness/label-cross-model-history.md), tells the model when
 earlier answers in the conversation came from another model: after `/model` switches models mid-session,

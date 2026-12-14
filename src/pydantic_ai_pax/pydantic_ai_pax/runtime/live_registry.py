@@ -144,9 +144,19 @@ def _check_private_directory(path: Path) -> Path:
     return path
 
 
-def _socket_directory() -> Path:
+def discovery_directories() -> tuple[Path, Path] | None:
+    """The folders `pax sessions` finds processes through, their records' and their control sockets'; `None` off Unix."""
+    if os.name != 'posix':
+        return None
     base = os.environ.get('XDG_RUNTIME_DIR') or os.environ.get('TMPDIR')
-    return _private_directory((Path(base).absolute() if base else Path('/tmp')) / f'pydantic-clai2-{os.getuid()}')
+    sockets = (Path(base).absolute() if base else Path('/tmp')) / f'pydantic-clai2-{os.getuid()}'
+    return state_dir() / 'live', sockets
+
+
+def _socket_directory() -> Path:
+    directories = discovery_directories()
+    assert directories is not None, 'only Unix publishes a socket'
+    return _private_directory(directories[1])
 
 
 def _owned_socket(path: Path) -> bool:

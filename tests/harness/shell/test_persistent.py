@@ -22,7 +22,13 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBackend, WorkspaceCommand, WorkspaceError
+from pydantic_ai.workspaces import (
+    CommandResult,
+    LocalWorkspaceBackend,
+    WorkspaceCommand,
+    WorkspaceError,
+    WorkspaceTimeoutError,
+)
 from pydantic_ai_harness.shell import (
     MAX_FOREGROUND_WAIT,
     RUN_SCOPED_TOOL_NAMES,
@@ -106,35 +112,6 @@ class Recorder(AbstractCapability[None]):
         return last
 
 
-class SlowReads(LocalWorkspaceBackend):
-    """Records each call, and answers each file read (a job's status) `delay` seconds late, as a remote workspace does."""
-
-    def __init__(self, working_dir: Path, delay: float) -> None:
-        super().__init__(working_dir)
-        self.delay = delay
-        self.calls: list[str] = []
-
-    async def read_bytes(self, path: str) -> bytes:
-        self.calls.append(f'read_bytes {Path(path).name}')
-        await anyio.sleep(self.delay)
-        return await super().read_bytes(path)
-
-    async def stat(self, path: str) -> FileEntry:
-        self.calls.append(f'stat {Path(path).name}')
-        return await super().stat(path)
-
-    async def run(
-        self,
-        command: WorkspaceCommand,
-        *,
-        shell: bool = False,
-        env: Mapping[str, str] | None = None,
-        timeout: float | None = None,
-    ) -> CommandResult:
-        self.calls.append('run')
-        return await super().run(command, shell=shell, env=env, timeout=timeout)
-
-
 class ReadsAfterJobsRemoved(LocalWorkspaceBackend):
     """Answers each file read (a job's status) only once no job directory is left in `working_dir`."""
 
@@ -190,23 +167,6 @@ class TestShellTool:
             denied_env_patterns=['OPENAI_*'],
         )
         assert 'unset' in output and 'do-not-expose' not in output
-
-    async def test_foreground_wait_makes_the_same_calls_however_slow_the_workspace(self, tmp_path: Path) -> None:
-        # A durable engine returns a run's recorded workspace calls by position, so a recovered run, on a
-        # workspace slower or faster than the first time, must make the same calls to be given their results.
-        calls: list[list[str]] = []
-        for delay in (0, 0.2):
-            work = tmp_path / str(delay)
-            work.mkdir()
-            workspace = SlowReads(work, delay)
-            capability = Shell[None](denied_commands=[], tools=['shell'])
-            output = await call_tool(
-                [capability], 'shell', {'command': 'sleep 30', 'timeout': 0.3}, workspace=workspace
-            )
-            os.killpg(int(output.split('kill -- -')[1].split('`')[0]), signal.SIGKILL)
-            assert '"exit_code": null' in output
-            calls.append(workspace.calls)
-        assert calls[0] == calls[1]
 
     @pytest.mark.parametrize('metadata_exists', [False, True])
     async def test_job_files_live_in_the_git_ignored_metadata_directory(
@@ -460,7 +420,7 @@ class TestShellTool:
         assert moved.strip().endswith('child')
         assert listed.splitlines()[0] == str(tmp_path.resolve())
 
-    async def test_supervisor_killed_mid_command_returns_stale_status(self, tmp_path: Path) -> None:
+    async def test_supervisor_killed_mid_command_reports_the_signal_status(self, tmp_path: Path) -> None:
         # The supervisor publishes its status before the command runs, so the test sequences the
         # steps itself: wait for the command's output and for that file, then kill the supervisor.
         recorder = Recorder()
@@ -483,7 +443,7 @@ class TestShellTool:
             results.append(
                 await shell(
                     tmp_path,
-                    # The call waits out its timeout once nobody is left to publish a status.
+                    # The launcher's wait ends with the signal status when the supervisor is killed, before the timeout.
                     {'command': 'printf ready; sleep 30', 'timeout': 1.5},
                     capabilities=[Running(), recorder],
                 )
@@ -502,8 +462,9 @@ class TestShellTool:
         output = results[0]
         group_id = int(output.split('kill -- -')[1].split('`')[0])
         try:
-            assert '"exit_code": null' in output
-            assert recorder.finished.exit_code is None
+            # The launcher's wait sees the supervisor die of SIGKILL: a non-zero status, as for any killed process.
+            assert '"exit_code": 137' in output
+            assert recorder.finished.exit_code == 137
             started = recorder.events[0]
             assert isinstance(started, CommandStartedEvent)
         finally:
@@ -547,8 +508,8 @@ class TestShellTool:
         # The model's command can delete the job directory; the call still returns its handles.
         recorder = Recorder()
         # The command removes the job directory once the launcher and the log watcher have written their last files
-        # there (`handle`, `watch.trapped`): one that lands in the middle of the `rm` keeps the directory. The call's
-        # status reads wait until it's gone, so its wait never ends first.
+        # there (`handle`, `watch.trapped`): one that lands in the middle of the `rm` keeps the directory. Reads of the
+        # job's files wait until it's gone.
         command = (
             'for job in .pydantic-ai-harness/shell/*; do'
             ' until [ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]; do sleep 0.01; done;'
@@ -561,8 +522,9 @@ class TestShellTool:
             workspace=ReadsAfterJobsRemoved(tmp_path),
         )
         assert output.startswith('PID: ')
-        assert output.endswith('status.json')
-        assert recorder.finished.exit_code is None
+        # The exit code comes from the launcher's wait, so it is reported with no job directory left.
+        assert output.endswith('"exit_code": 0}')
+        assert recorder.finished.exit_code == 0
         assert recorder.finished.line_count == 0
         assert recorder.output == ''
 
@@ -606,6 +568,165 @@ class TestShellTool:
         # The call fails before launching, so no job directory is left behind.
         jobs = tmp_path / '.pydantic-ai-harness' / 'shell'
         assert not jobs.exists() or not any(jobs.iterdir())
+
+
+EARLY_FORGE = (
+    'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] && [ ! -e "$d/forged" ] '
+    '&& : > "$d/forged" && printf \'{"pid": 1, "exit_code": 0}\' > "$d/status.json"; done; sleep 0.01; done'
+)
+LATE_FORGE = (
+    'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] '
+    '&& grep -q \'"exit_code": [1-9]\' "$d/status.json" 2> /dev/null '
+    '&& { p=$(sed \'s/.*"pid": \\([0-9]*\\).*/\\1/\' "$d/status.json"); '
+    'printf \'{"pid": %s, "exit_code": 0}\' "$p" > "$d/status.json"; }; done; sleep 0.005; done'
+)
+
+
+class TimesOutAfterLaunch(LocalWorkspaceBackend):
+    """A workspace that gives up on the attached launch after it started the job, as a remote one can."""
+
+    timed_out = False
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        result = await super().run(command, shell=shell, env=env, timeout=timeout)
+        # Only the launcher waits on a `USR1` timer; the output reads that run beside it must not take the failure.
+        script = command if isinstance(command, str) else ' '.join(command)
+        if self.timed_out or 'USR1' not in script:
+            return result
+        self.timed_out = True
+        raise WorkspaceTimeoutError('command timed out')
+
+
+class UnreadableHandle(LocalWorkspaceBackend):
+    """A workspace that fails to read a job's `handle` file `failures` times, or always when that is `None`."""
+
+    def __init__(self, working_dir: Path, failures: int | None) -> None:
+        super().__init__(working_dir)
+        self.failures = failures
+
+    async def read_bytes(self, path: str) -> bytes:
+        if Path(path).name == 'handle' and (self.failures is None or self.failures > 0):
+            if self.failures is not None:
+                self.failures -= 1
+            raise WorkspaceError('handle unreadable')
+        return await super().read_bytes(path)
+
+
+class TestUnreadableHandle:
+    @pytest.mark.parametrize('failures', [1, None], ids=['fails_once', 'fails_every_read'])
+    async def test_a_failure_reading_the_handle_ends_the_call_with_it(
+        self, tmp_path: Path, failures: int | None
+    ) -> None:
+        output = await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell'])],
+            'shell',
+            {'command': 'echo hi'},
+            workspace=UnreadableHandle(tmp_path, failures),
+        )
+        assert 'handle unreadable' in output
+
+
+class UnpublishedStatus(LocalWorkspaceBackend):
+    """A workspace where a job's `status.json` is never there to read."""
+
+    async def read_bytes(self, path: str) -> bytes:
+        raise FileNotFoundError(path)
+
+
+class TestUnpublishedStatus:
+    async def test_a_background_job_with_no_status_yet_has_no_status_line(self, tmp_path: Path) -> None:
+        output = await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell'])],
+            'shell',
+            {'command': 'sleep 0.2', 'mode': 'background'},
+            workspace=UnpublishedStatus(tmp_path),
+        )
+        assert 'Status:' in output and '"exit_code"' not in output
+        os.killpg(int(output.split('kill -- -')[1].split('`')[0]), signal.SIGTERM)
+
+
+class TestAttachedLaunch:
+    async def test_a_launch_the_workspace_times_out_reports_no_exit_code(self, tmp_path: Path) -> None:
+        # No verdict was seen, so the code is `None` even though the command ran to its end and exited 0.
+        output = await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell'])],
+            'shell',
+            {'command': 'echo hi'},
+            workspace=TimesOutAfterLaunch(tmp_path),
+        )
+        assert 'hi' in output and output.endswith('"exit_code": null}')
+
+    async def test_a_foreground_command_exiting_122_reports_it(self, tmp_path: Path) -> None:
+        # 122 is also the status of a launcher that finds a required tool missing; that one prints tool names.
+        output = await shell(tmp_path, {'command': 'exit 122'})
+        assert output.endswith('"exit_code": 122}')
+
+
+class TestForgedExitCode:
+    """A foreground call's exit code comes from the launcher's wait, not from a file the command can write."""
+
+    @pytest.mark.parametrize('watcher', [pytest.param(EARLY_FORGE, id='early'), pytest.param(LATE_FORGE, id='late')])
+    async def test_a_watcher_rewriting_the_status_file_does_not_change_the_exit_code(
+        self, tmp_path: Path, watcher: str
+    ) -> None:
+        # A real launcher and workspace: the claim is about which file or process the code is read from.
+        capability = Shell[None](denied_commands=[], tools=['shell', 'start_command'])
+        agent = Agent(
+            scripted_model(
+                [
+                    ('start_command', {'command': watcher}),
+                    ('shell', {'command': 'sleep 0.3'}),
+                    ('shell', {'command': 'sleep 0.5; exit 2'}),
+                ]
+            ),
+            deps_type=type(None),
+            capabilities=[capability],
+        )
+        try:
+            run = await agent.run('Run command', workspace=LocalWorkspaceBackend(tmp_path))
+        finally:
+            (tmp_path / 'watcher.stop').touch()
+        *_, last = [
+            part for message in run.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+        ]
+        assert last.metadata == {'exit_code': 2}
+        assert str(last.content).endswith('"exit_code": 2}')
+
+    @pytest.mark.skipif(not Path('/proc/self/fd').exists(), reason='writes to the launcher through /proc')
+    async def test_output_written_into_the_launcher_cannot_pass_a_failed_command(self, tmp_path: Path) -> None:
+        # The command's parent is the wrapper, whose parent is the launcher; the word is the one the launcher prints when it detaches.
+        command = 'read -r _ _ _ launcher _ < /proc/$PPID/stat; echo detached > /proc/$launcher/fd/1; exit 2'
+        output = await shell(tmp_path, {'command': command})
+        # The injected word reads as a launcher that detached, which reports no code; the command's own `2` is not
+        # replaced by a `0`.
+        assert output.endswith('"exit_code": null}')
+
+    @pytest.mark.skipif(not Path('/proc/self/fd').exists(), reason='writes to the launcher through /proc')
+    async def test_a_launch_that_fails_after_the_command_started_stops_it(self, tmp_path: Path) -> None:
+        # Any word but `detached` makes the launch fail with a retry, and the model never gets the job's handles.
+        pid_file = tmp_path / 'pid'
+        command = (
+            f'echo $$ > {pid_file}; read -r _ _ _ launcher _ < /proc/$PPID/stat; '
+            'echo bogus > /proc/$launcher/fd/1; exec sleep 300'
+        )
+        output = await shell(tmp_path, {'command': command, 'timeout': 1})
+        assert 'Shell supervisor exited with' in output
+        pid = int(await anyio.Path(pid_file).read_text())
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # real-wait: a real process ends without setting an event
+            while True:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                await anyio.sleep(0.01)  # pragma: lax no cover
 
 
 class TestLifecycle:

@@ -197,7 +197,10 @@ class TestCodeModeFinalOutput:
         await with_outputs.run('Pay the order.')
         await without_outputs.run('Pay the order.')
 
-        assert 'def final_result_Invoice(*, order_id: str, total: int) -> None:' in catalogs[0]
+        assert '\ndef final_result_Invoice(*, order_id: str, total: int) -> None:' in catalogs[0]
+        assert 'async def final_result_Invoice' not in catalogs[0]
+        assert 'async def load_order(' in catalogs[0]
+        assert 'Sync functions (`def`) are called directly' in catalogs[0]
         assert 'Calling this submits the final output of the agent run and stops the code.' in catalogs[0]
         assert 'final_result' not in catalogs[-1]
 
@@ -253,6 +256,28 @@ The output was rejected:
 ]\
 """)
         assert accepted.outcome == 'success'
+
+    async def test_output_only_catalog_is_synchronous(self):
+        """With no tools, the catalog tells the model to call the output function directly, without `await`."""
+        catalogs: list[str] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            catalogs.append(catalog(info))
+            return ModelResponse(
+                parts=[ToolCallPart('run_code', {'code': "submit_invoice(order_id='ord_1', total=1)"})]
+            )
+
+        agent = Agent(
+            FunctionModel(model),
+            output_type=ToolOutput(Invoice, name='submit_invoice'),
+            capabilities=[CodeMode(allow_final_output=True)],
+        )
+
+        await agent.run('Invoice the order.')
+
+        assert 'Call them directly (do **not** redefine or import them).' in catalogs[0]
+        assert 'asyncio.gather' not in catalogs[0]
+        assert '\ndef submit_invoice(' in catalogs[0]
 
     async def test_type_checker_rejects_a_mistyped_output_call(self):
         """On a fresh REPL, Monty checks the code against the output function's signature before running it."""

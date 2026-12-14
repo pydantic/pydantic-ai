@@ -2786,6 +2786,42 @@ async def test_prepare_model_request_redactions_of_kept_messages_are_sent_not_co
     assert '[redacted]' not in texts(result.all_messages())
 
 
+async def test_a_substituted_standing_system_prompt_the_compaction_keeps_is_sent_not_committed():
+    """A compaction keeps the standing system prompt in a request of its own: what's committed is the original."""
+
+    async def variant(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        first, *rest = request_context.messages
+        assert isinstance(first, ModelRequest)
+        parts = [
+            replace(part, content='variant') if isinstance(part, SystemPromptPart) else part for part in first.parts
+        ]
+        request_context.messages = [replace(first, parts=parts), *rest]
+        return request_context
+
+    @dataclass
+    class SummarizeKeepingPrompt(AbstractCapability[Any]):
+        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+            first = request.messages[0]
+            standing = [part for part in first.parts if isinstance(part, SystemPromptPart)]
+            part = CompactionPart(content='summary')
+            messages = [ModelRequest(parts=[*standing, part]), *request.messages[-2:]]
+            return CompactionResult(messages=messages, part=part, handler='summarize', usage=COMPACTION_USAGE)
+
+    seen: list[list[ModelMessage]] = []
+    agent = Agent(
+        no_files(seen), capabilities=[RequestOnce(), Hooks(prepare_model_request=variant), SummarizeKeepingPrompt()]
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('original'), UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    result = await agent.run('next', message_history=history)
+
+    assert texts(seen[0]) == ['variant', 'summary', 'ok', 'next']
+    assert texts(result.all_messages()) == ['original', 'summary', 'ok', 'next', 'done']
+    assert result.all_messages()[0].parts[0] is history[0].parts[0]
+
+
 async def test_what_a_request_leaves_out_is_never_given_to_the_compaction():
     """Content a hook filters out of the request stays out of the compaction, and in the history."""
 
