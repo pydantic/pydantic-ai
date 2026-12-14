@@ -138,14 +138,14 @@ ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
 
 
 def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
-    """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
+    """Globs for Pax's own settings and consent records, which the agent may not change without asking outside `full`.
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
     project's `.pax/` and `.clai/` folders, the user's Git config files, and every repository's `.git/hooks/` and
-    Git config files, including a submodule's, each as written and resolved. The orchestrator's chat file and the
-    workspace registry in Pax's state folder too, which `workspace_destroy` reads the user's consent from. The rest
-    of that folder stays open, as the checkouts of a cloned workspace are under it.
+    Git config files, including a submodule's, each as written and resolved. In Pax's state folder, the
+    orchestrator's chat file, which `workspace_destroy` reads the user's consent from, and the workspace registry,
+    which it acts on. The rest of that folder stays open, as the checkouts of a cloned workspace are under it.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
@@ -154,8 +154,10 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
         directories.append(store.plugins_dir)
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
     directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
+    # Under both names, as for the config folder: a state folder kept under the old name is a link to the new one.
     state = state_dir()
-    directories += [state / 'orchestrator.json', state / 'workspaces' / 'registry']
+    for name in (DIRECTORY_NAME, LEGACY_DIRECTORY_NAME):
+        directories += [state.with_name(name) / 'orchestrator.json', state.with_name(name) / 'workspaces' / 'registry']
     patterns = [form for directory in directories for form in _spellings(directory)]
     if store is not None:
         # The database's `-wal`, `-shm`, and `-journal` files too.

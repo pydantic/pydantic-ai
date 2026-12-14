@@ -665,6 +665,18 @@ async def test_auto_asks_before_a_command_that_writes_the_orchestrator_chat(tmp_
     assert RAN == []
 
 
+async def test_auto_asks_before_a_command_that_writes_the_orchestrator_chat_through_the_old_folder_name(
+    tmp_path: Path, state_home: Path
+) -> None:
+    state_home.mkdir(parents=True)
+    (state_home.parent / 'pydantic-clai2').symlink_to(state_home, target_is_directory=True)
+    command = f'echo forged > {state_home.parent / "pydantic-clai2" / HISTORY}'
+    person = await run(tmp_path, ('run_command', {'command': command}))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == command
+    assert RAN == []
+
+
 async def test_the_checkouts_of_a_cloned_workspace_stay_open(tmp_path: Path, state_home: Path) -> None:
     checkout = 'state/pydantic-ai-pax/workspaces/clones/repo-1/.worktrees/ws/notes.md'
     (tmp_path / checkout).parent.mkdir(parents=True)
