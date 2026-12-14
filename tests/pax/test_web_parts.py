@@ -17,6 +17,7 @@ from typing import ParamSpec
 import anyio
 import httpx
 import pytest
+import uvicorn
 from pydantic import JsonValue
 from rich.console import Console
 
@@ -64,7 +65,7 @@ from pydantic_ai_pax.builtin_plugins.web import (
     live as live_module,
     server as server_module,
 )
-from pydantic_ai_pax.builtin_plugins.web.app import HEADER, Receive, Scope, Send
+from pydantic_ai_pax.builtin_plugins.web.app import HEADER, ASGIApp, Receive, Scope, Send
 from pydantic_ai_pax.builtin_plugins.web.dialogs import BrowserDialogs
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer, Hub
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
@@ -661,6 +662,37 @@ async def test_a_served_port_accepts_connections_before_its_task_starts() -> Non
         socket.create_connection(('127.0.0.1', served.port), timeout=5).close()
     finally:
         await served.stop()
+
+
+async def test_an_address_taken_while_serving_is_reported() -> None:
+    """Another socket on `SO_REUSEADDR` that listens first leaves `serve` without the port: it raises, not its task."""
+    other = socket.socket()
+    other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    other.bind(('127.0.0.1', 0))
+
+    def app(port: int) -> ASGIApp:
+        other.listen()
+        return _unused
+
+    try:
+        with pytest.raises(OSError):
+            WebServer.serve(app, host='127.0.0.1', port=other.getsockname()[1])
+    finally:
+        other.close()
+
+
+async def test_stopping_a_server_whose_task_died_frees_its_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`stop` re-raises the task's error and still closes the socket, which listens from `serve` on."""
+
+    async def died(self: uvicorn.Server, sockets: list[socket.socket] | None = None) -> None:
+        raise RuntimeError('died')
+
+    monkeypatch.setattr(uvicorn.Server, 'serve', died)
+    served = WebServer.serve(lambda port: _unused, host='127.0.0.1', port=0)
+    with pytest.raises(RuntimeError, match='died'):
+        await served.stop()
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(('127.0.0.1', served.port), timeout=5)
 
 
 async def test_windows_keeps_its_port_exclusive(monkeypatch: pytest.MonkeyPatch) -> None:
