@@ -1351,6 +1351,8 @@ class TestMCPToolsetIntegration:
 
         A request the limits refuse fails the tool call. A crossed `request_limit` or `total_tokens_limit` also refuses
         the run's next model request; a per-request limit leaves the run to go on.
+
+        Not a VCR test: the exact token counts and limit crossings that trigger each refusal are set by the `FunctionModel`, and the provider-reported usage path has its own recorded test.
         """
         sampled: list[str] = []
 
@@ -1392,6 +1394,8 @@ class TestMCPToolsetIntegration:
         """A direct tool call's sampling requests count in the current run context's usage, when there is one.
 
         Outside any run there is no usage to count them in, and a run context without `usage_limits` checks none.
+
+        Not a VCR test: the exact token counts and limit crossings that trigger each refusal are set by the `FunctionModel`, and the provider-reported usage path has its own recorded test.
         """
         sampled: list[str] = []
 
@@ -1414,6 +1418,8 @@ class TestMCPToolsetIntegration:
         """Once a sampling request crosses the run's `output_tokens_limit`, the next one is refused before it is sent.
 
         The server receives each refusal as an error, so one that catches it and asks again gets no more paid requests.
+
+        Not a VCR test: the exact token counts and limit crossings that trigger each refusal are set by the `FunctionModel`, and the provider-reported usage path has its own recorded test.
         """
         server: FastMCP[None] = FastMCP('sampler')
 
@@ -1457,7 +1463,10 @@ class TestMCPToolsetIntegration:
     # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
     @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
     async def test_in_process_sampling_cost_counts_against_the_cost_limit(self, sampling_server: FastMCP[None]):
-        """A sampling response is priced like the run's own, so its cost counts in the run's usage and `cost_limit`."""
+        """A sampling response is priced like the run's own, so its cost counts in the run's usage and `cost_limit`.
+
+        Not a VCR test: the exact token counts and limit crossings that trigger each refusal are set by the `FunctionModel`, and the provider-reported usage path has its own recorded test.
+        """
         sampled: list[str] = []
 
         def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
