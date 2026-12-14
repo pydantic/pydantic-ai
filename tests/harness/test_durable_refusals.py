@@ -192,8 +192,8 @@ _WAITS: dict[_Engine, tuple[bool, bool]] = {
     'azure_durable_task': (False, True),
     # No waiter: Render has no wait for an outside event. A sleep is a plain sleep in the task's process.
     'render': (False, True),
-    # No waiter yet (#12975); `aio_sleep_for` waits in the durable task's own coroutine.
-    'hatchet': (False, True),
+    # A Hatchet event wakes the durable task, which Hatchet evicts while it waits: its child tasks don't survive that.
+    'hatchet': (True, False),
 }
 """What a run can do while it waits, under each engine."""
 

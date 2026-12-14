@@ -215,6 +215,9 @@ makes the wait durable on an engine that supports it:
   recovered workflow doesn't ask again, and the workflow waits for an answer sent through a resume
   token. The same rule applies: return quickly.
 - On [Absurd](absurd.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a replay doesn't ask again, and the task is suspended on an Absurd event while it waits for an answer sent through a resume token. The same rule applies: return quickly.
+- On [Hatchet](../durable_execution/hatchet.md#waiting-for-approvals-and-answers), the answerer runs in a child task
+  that the durable task's event log records, so a replay doesn't ask again, and the durable task waits for a Hatchet
+  event sent through a resume token. The same rule applies: return quickly.
 - On [Prefect](../durable_execution/prefect.md#waiting-for-approvals-and-answers), the answerer runs in a
   cached task, so a retried flow run doesn't ask again, and the flow polls the Prefect API, in its own
   process, for an answer sent through a resume token. The same rule applies: return quickly. The tool runs

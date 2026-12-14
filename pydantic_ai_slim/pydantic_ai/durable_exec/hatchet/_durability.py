@@ -55,6 +55,7 @@ from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._clock import advance_durable_clock, durable_clock
 from ._event_stream import HatchetAgentRunEvents, HatchetEventStream, publish_event, task_event_stream_handler
+from ._external_events import HatchetExternalEventWaiter
 from ._operation_backend import (
     HatchetOperationBackend,
     HatchetTaskConfig,
@@ -425,6 +426,10 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         durable_ctx = self._durable_context()
         await durable_ctx.aio_sleep_for(timedelta(seconds=seconds))
         advance_durable_clock(await durable_ctx.aio_now())
+
+    def external_event_waiter(self) -> HatchetExternalEventWaiter:
+        """Wait for external events durably, with a Hatchet event the durable task waits for."""
+        return HatchetExternalEventWaiter(self._durable_context)
 
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:

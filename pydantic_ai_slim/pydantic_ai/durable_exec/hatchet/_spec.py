@@ -46,4 +46,8 @@ HATCHET_ENGINE_SPEC = DurabilityEngineSpec(
     # completed, so `ctx.in_flight` work could spawn its tasks in another order than on the original run (#14500).
     _steps_identified_by_start_order=True,
     nondeterminism_error_types=(NonDeterminismError,),
+    # Hatchet evicts a durable task that has waited past its eviction policy's idle time (15 minutes by default),
+    # cancelling its code, and replays it from its event log once the wait ends, so tasks the run has running
+    # don't survive a wait.
+    _suspends_by_ending_run=True,
 )
