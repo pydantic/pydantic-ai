@@ -1234,7 +1234,7 @@ class TestNestedAttachmentsThroughAnAgent:
     async def test_outer_scope_reduces_the_nested_content_the_model_receives(self):
         """Scoped to `run_code` only, the nested call's content reaches the model reduced, with its attribution."""
         cap: ToolOutputLimits[None] = ToolOutputLimits(
-            bands=[Band(over=100, action=Truncate(max_chars=150))], tool_filter=['run_code']
+            bands=[Band(over=100, action=Truncate(max_chars=150))], tools=['run_code']
         )
         agent, seen = _code_mode_fetch_agent(cap, 'P' * 2000)
 
