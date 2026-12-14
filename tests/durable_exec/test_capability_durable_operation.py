@@ -4439,6 +4439,8 @@ async def test_wrapper_toolset_leaf_rebuilt_with_a_different_json_schema_is_refu
 
 
 async def test_unbound_operation_from_resolved_override() -> None:
+    """The override resolves before a model request, so no cassette can capture its rejection."""
+
     class ResolveOperations(AbstractCapability[Any]):
         async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
             return Operations()
@@ -4450,6 +4452,8 @@ async def test_unbound_operation_from_resolved_override() -> None:
 
 
 async def test_unbound_operation_from_combined_run_capabilities() -> None:
+    """Only the in-process engine sees the operation introduced by combine before the first request."""
+
     @dataclass
     class CombineOperations(AbstractCapability[Any]):
         id: str | None = 'operations'
@@ -4499,12 +4503,14 @@ class UnboundCase:
     ids=lambda case: case.id,
 )
 async def test_unbound_run_operations(case: UnboundCase) -> None:
+    """The engine checks its bound declarations before any provider call."""
     agent = Agent(TestModel(), name='unbound', capabilities=case.agent())
     with pytest.raises(UserError, match='not bind'):
         await agent.run('test', capabilities=case.run())
 
 
 async def test_wrapped_run_replacement_dispatches_bound_operation() -> None:
+    """A model cassette cannot show whether the wrapper dispatched a recorded unit."""
     engine = RecordingDurability()
     agent = Agent(TestModel(), name='wrapped_run', capabilities=[RegisteredEcho('agent'), engine])
     replacement = RegisteredEcho('run')
@@ -4514,6 +4520,7 @@ async def test_wrapped_run_replacement_dispatches_bound_operation() -> None:
 
 
 async def test_override_cannot_replace_a_bound_method_with_another_implementation() -> None:
+    """The engine compares method identities before the first model request."""
     agent = Agent(
         TestModel(),
         name='replace_method',
@@ -4527,6 +4534,7 @@ async def test_override_cannot_replace_a_bound_method_with_another_implementatio
 
 
 async def test_override_preserves_agent_for_run_replacements() -> None:
+    """Only the in-process journal shows whether the replacement ran in a durable unit."""
     bodies: list[str] = []
     engine = RecordingDurability()
     agent = Agent(TestModel(), name='keep_method', capabilities=[SpecializedForRun(bodies), engine])
