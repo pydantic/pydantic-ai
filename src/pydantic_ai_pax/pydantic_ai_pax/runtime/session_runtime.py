@@ -39,7 +39,14 @@ from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponse,
+    TextPart,
+)
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
@@ -194,10 +201,10 @@ from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.history import render_history
-from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
+from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, linkify_text, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text, terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
@@ -390,6 +397,7 @@ def create_shell(
     transcript: TranscriptBuffer | None = None,
     headless: bool = False,
     load_plugins: bool = True,
+    kept_plugins: frozenset[str] = frozenset(),
     workspace: Path | None = None,
     process: ClaiProcess[DepsT] | None = None,
     signals: bool = True,
@@ -409,6 +417,7 @@ def create_shell(
     `settings_for` gives the settings Pax starts with beside a project file, which `/project` applies from.
     A `launch_plugins` name that no plugin has, or one only `project` declares, raises `ValueError`, as does
     `launch_plugins` with `load_plugins=False`.
+    `kept_plugins` stay listed with `load_plugins=False` and never come from an unapproved project declaration.
     `trust` is whether you trust the session's directory; by default, what you decided before, else untrusted.
     """
     settings = (
@@ -440,7 +449,12 @@ def create_shell(
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
     session.instructions = settings.instructions
-    models = ModelResolver(console=console, store=store, codex_providers=process.codex_providers)
+    models = ModelResolver(
+        console=console,
+        store=store,
+        codex_providers=process.codex_providers,
+        hold_codex_provider=process.hold_codex_provider,
+    )
     session.resolve_model = models.resolve
     session.expand_model = models.expand
     session.saved_context_window = partial(saved_context_window, store)
@@ -737,6 +751,7 @@ def create_shell(
         session_id=lambda: shell.session_id,
         status=status,
         enabled=load_plugins,
+        kept=kept_plugins,
         agent_includes=agent_included(agent_capabilities(agent) or ()),
         agent_yields=agent_yielded(agent_capabilities(agent) or ()),
         submit_prompt=lambda text: shell.submit_prompt(text),
@@ -2008,11 +2023,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     async def _dispatch_input(self, text: str) -> bool:
         if (command := shell_command(text)) is not None:
             async with self.forks.busy(), self._released():
-                context = await self._shell_line(command)
-                if context is not None:
-                    await self.session.commit_messages(
-                        [*self.session.messages, ModelRequest(parts=[UserPromptPart(context)])]
-                    )
+                parts = await self._shell_line(command)
+                if parts is not None:
+                    await self.session.commit_messages([*self.session.messages, ModelRequest(parts=parts)])
             return self.interrupts.exit_requested
         if is_command_input(text):
             return await self._command(text)
@@ -2036,7 +2049,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             linked=self.session.linked_root(folder),
         )
 
-    async def _shell_line(self, command: str) -> str | None:
+    async def _shell_line(self, command: str) -> list[ModelRequestPart] | None:
         """Run a `!` line where the conversation's runs work, its sandbox, wrapper or this machine; return what to save."""
         session = self.session
         # What a run's workspace is chosen from: the agent's own capabilities, then the next run's.
@@ -2453,11 +2466,11 @@ async def _execute_command(commands: Commands, text: str, *, console: Console) -
         # The echoed command already ends in a blank line; a menu closed without changes adds nothing.
         if not is_silent(result):
             ended.output = result
-            console.print(result, markup=False, highlight=False)
+            console.print(linkify_text(terminal_plain_text(result)), highlight=False)
             console.print()
     except Exception as exc:  # noqa: BLE001 -- command failures must not exit the interactive shell.
         ended.error = exc
-        console.print(str(exc), style=theme.color(theme.ERROR), markup=False, highlight=False)
+        console.print(terminal_plain_text(str(exc)), style=theme.color(theme.ERROR), markup=False, highlight=False)
         console.print()
     return ended
 

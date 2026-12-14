@@ -2,6 +2,7 @@
 
 import importlib
 import re
+import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
@@ -872,6 +873,8 @@ class ConversationDeleted:
     conversation_id: str
     reason: ConversationDeletedReason = 'deleted'
     """`'deleted'` when a saved conversation was deleted; `'reused'` when a new conversation claimed an unused ID."""
+    workspace: Path | None = None
+    """The deleted conversation's workspace, or the claiming session's for `'reused'`. `None` if unknown."""
 
 
 @dataclass(kw_only=True)
@@ -1375,8 +1378,8 @@ class PluginHost(Generic[DepsT]):
     def submit_prompt(self, text: str, /) -> None:
         """Run `text` as the next turn, as if typed at the prompt but without echoing it.
 
-        Call it from a `/command` handler that starts a turn, such as a skill command sending the
-        skill's instructions. The prompt runs once the command returns, before input queued in the
+        Call it from a `/command` handler that starts a turn, such as a skill command sending its
+        command line, which the skill then replaces or follows. The prompt runs once the command returns, before input queued in the
         editor, and goes through `on_turn_start` like any prompt. A `during_turn` command opened over a
         running turn must not call it. Text starting with `/` or `!` is a prompt here, not
         a command. Raises `RuntimeError` outside a command handler run between turns, and on a host
@@ -1689,6 +1692,14 @@ class Plugin(Generic[SettingsT, DepsT]):
             cls.settings_type = settings
         if cls.requires and (settings is not None or not getattr(cls, '__parameters__', ())):
             _validate_requires(cls.settings_type, cls.requires)
+        # TODO(1.0): stop calling a subclass's `configure` override and drop this.
+        if 'configure' in vars(cls):
+            warnings.warn(
+                f'`{cls.__name__}` overrides `Plugin.configure()`, which is deprecated and ignored from 1.0; '
+                'declare the menu with `settings_menu()` instead.',
+                PydanticAIDeprecationWarning,
+                stacklevel=2,
+            )
 
     def __init__(self, host: PluginHost[DepsT], settings: SettingsT) -> None:
         """Keep the host and validated settings; override to set up state the `get_*` methods share."""
@@ -1779,9 +1790,11 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def configure(self) -> str:
         """Show the settings menu in the terminal: `/plugins configure NAME`, `c` in `/plugins`, and on enable or add.
 
-        By default it shows `settings_menu` and returns what changed. Override it only for a menu
-        that cannot be declared, which then opens in the terminal alone.
+        It shows `settings_menu` and returns what changed. Overriding it is deprecated: declare the menu instead.
         """
+        return await self._configure()
+
+    async def _configure(self) -> str:
         menu = self.settings_menu()
         if menu is None:
             raise NotImplementedError(f'{type(self).__name__} has no settings menu.')
