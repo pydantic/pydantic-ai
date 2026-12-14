@@ -6,10 +6,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, get_args
+from uuid import NAMESPACE_URL, uuid5
 
 from pydantic_ai import ModelRequestNode, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import SkipModelRequest, UserError
 from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import (
     DataCapabilityPart,
@@ -24,7 +25,7 @@ from pydantic_ai_harness.guardrails._capability import is_input_block
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
-    from pydantic_ai.capabilities import AgentNode
+    from pydantic_ai.capabilities import AgentNode, WrapModelRequestHandler
     from pydantic_ai.models import ModelRequestContext
 
 TaskAuthority: TypeAlias = Literal['none', 'user']
@@ -89,34 +90,40 @@ BLOCKED_TASK_NOTE = 'An earlier task I sent you was blocked by a guardrail, so i
 """What a sub-agent reads, as the delegating agent's message, in place of a task or message an input guardrail blocked."""
 
 
-def without_blocked_tasks(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """`messages` with the task or messages of each request an input guardrail blocked replaced by `BLOCKED_TASK_NOTE`.
+def drop_blocked_tasks(messages: list[ModelMessage]) -> None:
+    """Replace the task or messages of each request an input guardrail blocked in `messages` with `BLOCKED_TASK_NOTE`.
 
-    A blocked request is followed in history by the guard's refusal, which records the verdict, so this depends on the
-    history alone and never runs the guard again. Its other parts, such as system prompts, are kept.
+    A blocked request is followed in history by the guard's refusal, which records the verdict and stays as the record
+    of it, so this depends on the history alone and never runs the guard again. The request's other parts, such as
+    system prompts, are kept. A request already holding only the note is left as it is.
     """
-    kept = list(messages)
-    for index, (request, response) in enumerate(pairwise(messages)):
+    for index, (request, response) in enumerate(pairwise(list(messages))):
         if isinstance(request, ModelRequest) and isinstance(response, ModelResponse) and is_input_block(response):
-            kept[index] = _with_note(request)
-    return kept
+            messages[index] = _with_note(request)
 
 
 def _with_note(request: ModelRequest) -> ModelRequest:
-    """A copy of the blocked `request` with `BLOCKED_TASK_NOTE` in place of its task or messages."""
+    """The blocked `request`, or a copy of it with `BLOCKED_TASK_NOTE` in place of its task or messages."""
     blocked = [part for part in request.parts if isinstance(part, UserPromptPart | ParentMessagePart)]
-    if not blocked:
+    if not blocked or _is_note(blocked):
         return request
-    # Made from the blocked part, keeping its timestamp, so the request is the same on every replay of the run.
     first = blocked[0]
     if isinstance(first, ParentMessagePart):
+        # Made from the blocked part, keeping its timestamp and record id, so every replay rebuilds the same part.
         note = replace(first, content=BLOCKED_TASK_NOTE)
     else:
-        note = replace(parent_message(BLOCKED_TASK_NOTE), timestamp=first.timestamp)
+        stamp = first.timestamp
+        record_id = str(uuid5(NAMESPACE_URL, f'pydantic-ai-harness:blocked-task:{stamp.isoformat()}'))
+        note = replace(parent_message(BLOCKED_TASK_NOTE), timestamp=stamp, record_id=record_id)
     dropped = {id(part) for part in blocked[1:]}
     return replace(
         request, parts=[note if part is first else part for part in request.parts if id(part) not in dropped]
     )
+
+
+def _is_note(parts: Sequence[ModelRequestPart]) -> bool:
+    """Whether `parts` are a blocked request's task or messages already replaced by `BLOCKED_TASK_NOTE`."""
+    return len(parts) == 1 and isinstance(parts[0], ParentMessagePart) and parts[0].content == BLOCKED_TASK_NOTE
 
 
 def task_message(text: str, authority: TaskAuthority) -> ModelRequestPart:
@@ -133,8 +140,8 @@ class DelegatedTask(AbstractCapability[Any]):
     the delegating agent's voice. The run starts from the task as any run starts from its prompt, so system prompts
     and `ctx.prompt` see it as before. The first request is recorded with the parts the sub-agent reads in place of
     the prompt part, before any request hook or wrapper runs, so the task is never in history as its user's words:
-    not even when an input guardrail blocks it and a later message resumes the task from that history. Each request
-    of a resumed task sends `BLOCKED_TASK_NOTE` in place of a task or message an input guardrail blocked.
+    not even when an input guardrail blocks it and a later message resumes the task from that history. A task or
+    message an input guardrail blocked is dropped from the task's history, with `BLOCKED_TASK_NOTE` in its place.
     """
 
     # It contributes no tools or durable operations, and changes the request deterministically, so it can be added to a
@@ -158,6 +165,10 @@ class DelegatedTask(AbstractCapability[Any]):
         return AGENT_TASK_INSTRUCTIONS if self.task_authority == 'none' else AGENT_CONSENT_INSTRUCTION
 
     async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+        # Before every node, so a resumed task's history loses a task blocked in an earlier run before anything reads
+        # it: the model, a compaction, or the task record it is saved to. `wrap_model_request` drops one blocked in
+        # this run.
+        drop_blocked_tasks(ctx.messages)
         # The first request node, before it records its request in history and before the request hooks and
         # wrappers run. Its request holds the prompt part the run started from, after any system prompts; content
         # queued before the run started may already follow it.
@@ -171,13 +182,19 @@ class DelegatedTask(AbstractCapability[Any]):
         ]
         return node
 
-    async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        # A task resumed after an input guardrail blocked it never sends the sub-agent the blocked text, in any voice.
-        # Only this request changes: the history keeps what was blocked, beside the refusal that records why.
-        request_context.messages = without_blocked_tasks(request_context.messages)
-        return request_context
+    async def wrap_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        try:
+            return await handler(request_context)
+        except SkipModelRequest as skip:
+            # An input guardrail, which sits innermost, blocked this request: it is already in history, and loses its
+            # task now, however the run is driven, as a streamed run can end on the refusal without another node.
+            if is_input_block(skip.response):
+                request = ctx.messages[-1]
+                assert isinstance(request, ModelRequest), 'a request is recorded before its hooks run'
+                ctx.messages[-1] = _with_note(request)
+            raise
 
     def _delivers(self) -> bool:
         """Whether the run starts from a prompt that the sub-agent reads as something other than its user's."""
