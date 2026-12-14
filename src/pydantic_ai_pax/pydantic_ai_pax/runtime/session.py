@@ -1422,10 +1422,8 @@ class Session(Generic[DepsT, OutputT]):
         assert self.write_diffs is not None
         source = self._write_diff_store(source_id)
         assert source is not None
-        self.write_diffs.seed_committed(source.load())
-        self.write_diffs.retain(messages)
-        self.write_diffs.bind_store(self._write_diff_store(target_id))
-        self.write_diffs.sync_store()
+        source.copy_to(target_id, messages)
+        self.write_diffs.bind_store(self._write_diff_store(target_id), load=True)
 
     def locate_part(self, part: TextPart) -> tuple[ModelResponse, int] | None:
         """The latest response holding `part`, with its index there; `None` when none does.

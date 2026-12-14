@@ -43,7 +43,7 @@ class SqliteWriteDiffs:
                 'CREATE TABLE IF NOT EXISTS write_diffs ('
                 'conversation_id TEXT NOT NULL, tool_call_id TEXT NOT NULL, path TEXT NOT NULL, '
                 'diff TEXT NOT NULL, truncated INTEGER NOT NULL, '
-                'PRIMARY KEY (conversation_id, tool_call_id, path))'
+                'PRIMARY KEY (conversation_id, tool_call_id))'
             )
             with conn:
                 yield conn
@@ -58,6 +58,12 @@ class SqliteWriteDiffs:
                 'INSERT INTO write_diffs (conversation_id, tool_call_id, path, diff, truncated) VALUES (?, ?, ?, ?, ?)',
                 [(self.conversation_id, call_id, *entry) for call_id, entry in entries.items()],
             )
+
+    def copy_to(self, conversation_id: str, messages: Sequence[ModelMessage]) -> None:
+        """Store this conversation's diffs whose call is still in `messages` as `conversation_id`'s set."""
+        kept = _return_ids(messages)
+        entries = {call_id: entry for call_id, entry in self.load().items() if call_id in kept}
+        SqliteWriteDiffs(database=self.database, conversation_id=conversation_id).replace(entries)
 
     def delete(self) -> None:
         self.replace({})

@@ -366,13 +366,16 @@ class Sessions(Generic[DepsT, OutputT]):
         """Save a copy of a conversation under a new ID, as `--fork-session` does, without switching to it.
 
         A copy of an interrupted conversation keeps its unanswered tool calls closed, so none is replayed.
-        The copy gets its own copy of the session's Monty state, as `/fork` and `--fork-session` give theirs.
+        The copy gets its own copy of the session's Monty state and of the write diffs it keeps, as `/fork` and
+        `--fork-session` give theirs.
         """
         saved = await self.store.get(conversation_id=conversation_id)
         messages = saved.messages
         if saved.summary.outcome in ('running', 'failed', 'cancelled'):
             messages = interrupted_history(messages)
         copy = await self.store.save(summary=fork_summary(saved.summary), messages=messages)
+        source = SqliteWriteDiffs(database=self.store.database, conversation_id=saved.summary.id)
+        await run_sync(source.copy_to, copy.id, messages)
         if self.session.repl_states is not None:
             await run_sync(partial(self.session.repl_states.copy, source=saved.summary.id, target=copy.id))
         return copy

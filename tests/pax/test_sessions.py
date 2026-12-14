@@ -1298,7 +1298,10 @@ async def test_sessions_of_a_session_without_a_repl_fork_and_delete(
 
 
 async def test_unsaved_session_retains_write_diffs_on_replace_and_clear_resets_them() -> None:
-    """`replace_messages` keeps only the diffs whose call survives, and `clear` resets the recorder."""
+    """`replace_messages` keeps only the diffs whose call survives, and `clear` resets the recorder.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
     write = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
     session = Session(Agent(TestModel()), deps=None, message_history=[write])
     session.track_write_diffs({'w1': ('a.py', '-a', False), 'gone': ('b.py', '-b', False)})
@@ -1313,7 +1316,10 @@ async def test_unsaved_session_retains_write_diffs_on_replace_and_clear_resets_t
 
 
 async def test_unsaved_clear_with_id_skips_write_diff_store() -> None:
-    """Clearing an unsaved session under an explicit ID has no side store to delete."""
+    """Clearing an unsaved session under an explicit ID has no side store to delete.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
     session = Session(Agent(TestModel()), deps=None, message_history=[ModelRequest(parts=[UserPromptPart('hi')])])
     session.track_write_diffs()
     await session.clear('fresh-id', notify=False)
@@ -1322,7 +1328,10 @@ async def test_unsaved_clear_with_id_skips_write_diff_store() -> None:
 
 
 async def test_fork_without_write_diff_recorder_skips_store_copy(tmp_path: Path) -> None:
-    """A saved session with no recorder forks without copying any side-store rows."""
+    """A saved session with no recorder forks without copying any side-store rows.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
     session = saved_session(tmp_path)
     await session.prompt('first')
     assert session.write_diffs is None
@@ -1336,7 +1345,10 @@ async def test_fork_without_write_diff_recorder_skips_store_copy(tmp_path: Path)
 
 
 async def test_clear_to_a_saved_id_deletes_its_write_diffs(tmp_path: Path) -> None:
-    """Clearing to an explicit ID drops any write diffs a deleted conversation left under it."""
+    """Clearing to an explicit ID drops any write diffs a deleted conversation left under it.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
     session = saved_session(tmp_path)
     session.track_write_diffs()
     stale = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id='fresh-id')
@@ -1347,7 +1359,10 @@ async def test_clear_to_a_saved_id_deletes_its_write_diffs(tmp_path: Path) -> No
 
 
 async def test_busy_resume_fork_copies_the_write_diffs_still_in_its_history(tmp_path: Path) -> None:
-    """Resuming a busy session as a fork copies the source's write diffs whose calls the fork keeps."""
+    """Resuming a busy session as a fork copies the source's write diffs whose calls the fork keeps.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
     write = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
     first = saved_session(tmp_path)
     assert first.conversations is not None
@@ -1364,3 +1379,29 @@ async def test_busy_resume_fork_copies_the_write_diffs_still_in_its_history(tmp_
     assert second.write_diff_entries() == {'w1': ('a.py', '-a', False)}
     fork = SqliteWriteDiffs(database=database, conversation_id=second.summary.id)
     assert await anyio.to_thread.run_sync(fork.load) == {'w1': ('a.py', '-a', False)}
+
+
+async def test_sessions_fork_copies_the_write_diffs_it_keeps(tmp_path: Path) -> None:
+    """`Sessions.fork`, as the web UI's Fork uses it, copies the source's diffs whose calls the copy keeps.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    write = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
+    await store.save(summary=ConversationSummary(id='saved', workspace=str(tmp_path)), messages=[write])
+    rows = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id='saved')
+    await anyio.to_thread.run_sync(rows.replace, {'w1': ('a.py', '-a', False), 'gone': ('b.py', '-b', False)})
+    session = Session[None, str](Agent(TestModel(), deps_type=type(None)), deps=None, workspace=tmp_path)
+    sessions = Sessions(
+        session=session,
+        store=store,
+        context=CommandContext(
+            settings=Settings(), store=SettingsStore(tmp_path / 'config.db'), apply_setting=lambda _key, _settings: None
+        ),
+    )
+    try:
+        copy = await sessions.fork('saved')
+    finally:
+        sessions.close()
+    copied = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=copy.id)
+    assert await anyio.to_thread.run_sync(copied.load) == {'w1': ('a.py', '-a', False)}
