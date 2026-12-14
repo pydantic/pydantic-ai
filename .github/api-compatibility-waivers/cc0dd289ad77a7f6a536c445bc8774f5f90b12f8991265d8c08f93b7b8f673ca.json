@@ -1,5 +1,0 @@
-{
-  "against": "v2.78.0",
-  "reason": "Pax 0.x: adds `RequireVerification` factories under `coder` in `INCLUDED` so a separate `RequireVerification` plugin stays off while `coder` binds it (`require_verification=true`). With the default `require_verification=false`, behavior is unchanged.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15051"
-}

@@ -4,21 +4,26 @@ Not VCR tests: `/config`, `/set` and `/reload` are commands that make no model r
 """
 
 import io
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
+import httpx2
 import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_pax import app
+from pydantic_ai_pax import app, warm_imports
+from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from tests.pax.test_app_edges import inputs
 
@@ -181,6 +186,7 @@ async def test_reload_checks_project_permissions_against_the_saved_mode(
     (tmp_path / '.clai').mkdir()
     (tmp_path / '.clai' / 'settings.json').write_text('{"permissions": "full"}')
     store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.permissions', 'full')
     project = load_project_settings(tmp_path, store=store)
     assert project.overrides == {'run.permissions': 'full'}
     settings_for = cli._settings_for(store, model=None, request_limit=None)  # pyright: ignore[reportPrivateUsage]
@@ -198,3 +204,97 @@ async def test_reload_checks_project_permissions_against_the_saved_mode(
     # As at a restart: the project's `full` is wider than the saved `auto`, so the saved mode applies.
     assert shell.context.settings.permissions == 'auto'
     assert shell.context.project.pending == {'run.permissions': 'full'}
+
+
+async def test_exit_stops_import_warming_and_reload_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: list[SessionRuntime[None, str]]
+) -> None:
+    """`/exit` stops warming between modules instead of waiting; `/reload` leaves it to finish."""
+    warmings: list[warm_imports.Warming] = []
+    start = warm_imports.start
+
+    def recorded(modules: Sequence[str] = ()) -> warm_imports.Warming:
+        warmings.append(warming := start(()))
+        return warming
+
+    monkeypatch.setattr(warm_imports, 'start', recorded)
+    stopped_at_reload: list[bool] = []
+    rebuild = app.reload_clai
+
+    def reload(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
+        [warming] = warmings
+        stopped_at_reload.append(warming.stopped.is_set())
+        return rebuild(build)
+
+    monkeypatch.setattr(app, 'reload_clai', reload)
+    inputs(monkeypatch, ['/reload', '/exit'])
+    await app.chat(
+        Agent(TestModel()),
+        deps=None,
+        settings=Settings(model='test'),
+        console=Console(file=io.StringIO()),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[],
+    )
+    assert stopped_at_reload == [False]
+    [warming] = warmings
+    assert warming.stopped.is_set()
+
+
+_ReloadT = TypeVar('_ReloadT')
+
+
+async def test_chat_closes_codex_providers_on_reload_and_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`chat` keeps providers across a failed `/reload`, closes old ones on a successful `/reload`, and closes active ones on exit.
+
+    Not a VCR test: tests process-boundary cleanup of local HTTP clients without sending model requests.
+    """
+    monkeypatch.setattr('pydantic_ai.providers._oauth_provider.create_async_httpx2_client', httpx2.AsyncClient)
+    store = SettingsStore(tmp_path / 'config.db')
+    providers: list[OpenAICodexProvider] = []
+    real_open = ClaiProcess.open
+
+    @classmethod
+    def capturing_open(cls: type[ClaiProcess[None]], *args: object, **kwargs: object) -> ClaiProcess[None]:
+        process = real_open(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+        providers.append(
+            CodexAuth(Console(file=io.StringIO()), providers=process.codex_providers).account_provider('openai-codex')
+        )
+        return process
+
+    monkeypatch.setattr(ClaiProcess, 'open', capturing_open)
+    attempts = 0
+    closed_after_failed_reload: list[bool] = []
+    closed_after_good_reload: list[bool] = []
+
+    def reload_once_after_failure(build: Callable[[], _ReloadT]) -> _ReloadT:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError('syntax error in edit')
+        closed_after_failed_reload.append(providers[0].client.is_closed())
+        return build()
+
+    monkeypatch.setattr(app, 'reload_clai', reload_once_after_failure)
+    real_start = app._start_session  # pyright: ignore[reportPrivateUsage]
+
+    async def observe_start(shell: SessionRuntime[object, object], **kwargs: object) -> None:
+        if len(providers) == 2:
+            closed_after_good_reload.append(providers[0].client.is_closed())
+            assert not providers[1].client.is_closed()
+        await real_start(shell, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(app, '_start_session', observe_start)
+    inputs(monkeypatch, ['/reload', '/reload', '/exit'])
+    await app.chat(
+        Agent(TestModel()),
+        deps=None,
+        settings=Settings(model='test', session_namer=False),
+        store=store,
+        console=Console(file=io.StringIO()),
+        builtin_plugins=(),
+    )
+    assert len(providers) == 2
+    assert closed_after_failed_reload == [False], 'a failed reload keeps the existing process providers open'
+    assert closed_after_good_reload == [True], 'a successful reload closes the abandoned process providers'
+    assert providers[0].client.is_closed() and providers[1].client.is_closed()

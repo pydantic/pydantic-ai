@@ -30,6 +30,7 @@ from pydantic_ai_pax.builtin_plugins.workspaces.registry import (
 )
 from pydantic_ai_pax.config import private_files
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, load_plugin
+from pydantic_ai_pax.plugins.loader import plugin_summary
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime import worktrees
 from pydantic_ai_pax.runtime.worktrees import add_worktree, clone_or_fetch, commit_of, remove_worktree, repository_root
@@ -132,7 +133,7 @@ async def run(plugin: LoadedPlugin[None], text: str) -> str:
 async def test_a_workspace_from_creation_to_destruction(directory: Path, repository: Path) -> None:
     """`/workspaces` makes a worktree on its own branch, lists it, and removes it, keeping the branch."""
     plugin = loaded(directory)
-    assert plugin.summary() == '1 command'
+    assert plugin_summary(plugin) == '1 command'
     assert await run(plugin, '/workspaces') == 'No workspaces. Make one with /workspaces create KIND [REPO [REF]].'
 
     created = await run(plugin, f'/workspaces create local-worktree "{repository}" feature')

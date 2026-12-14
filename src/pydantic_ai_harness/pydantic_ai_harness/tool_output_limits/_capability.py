@@ -873,11 +873,11 @@ def _with_handles(
 
 def _is_ui_event(value: object) -> bool:
     """Whether `value` is a single AG-UI event or Vercel AI data chunk the UI adapters pass through."""
-    try:
+    # No value is an AG-UI event before something imports `ag_ui`. Importing it here would be a late
+    # import inside a Temporal workflow, which its sandbox warns about.
+    if 'ag_ui.core' in sys.modules:
         from ag_ui.core import BaseEvent
-    except ImportError:
-        pass
-    else:
+
         if isinstance(value, BaseEvent):
             return True
     try:
