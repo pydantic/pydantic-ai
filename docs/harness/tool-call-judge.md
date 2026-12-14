@@ -95,13 +95,15 @@ Native tools that the provider executes server-side (hosted web search, code exe
 
 ## Uncertainty and failure
 
-`on_uncertain` covers every case where the judge did not produce a usable `yes` or `no`: the model answered `unsure`, it raised, it exceeded the run's usage limits, or its output failed validation.
+`on_uncertain` covers every case where the judge did not produce a usable `yes` or `no`: the model answered `unsure`, it raised, it passed `timeout`, it exceeded the run's usage limits, or its output failed validation.
 
 | `on_uncertain` | What happens |
 |---|---|
 | `'block'` (default) | the call does not run; the model sees `denial_message` |
 | `'allow'` | the call runs |
 | `'ask'` | the call becomes a human approval request |
+
+`timeout` is the number of seconds the whole judgement may take, the judge's own retries included. It is `None` by default, which sets no deadline. A request timeout in the judge model's settings bounds each request instead, so retries multiply it. A judgement that passes `timeout` counts as a failed model call: the span records `model_result='error'` with `error.type='TimeoutError'`, and `on_uncertain` decides the call.
 
 `'block'` is the default because a judge that is down or overloaded should not be a way to get a call through. Use `'ask'` when a person is available: an uncertain judge escalates instead of guessing, and the call reaches the caller in the run's [`DeferredToolRequests`](../deferred-tools.md) output. Include `DeferredToolRequests` in the agent's output type when you use it.
 
@@ -209,6 +211,8 @@ Judging adds a model request in the path of every selected tool call, before the
 
 Inside a durable workflow or flow (Temporal, DBOS, Prefect) the judgement is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.judge`, so a replay reuses the recorded verdict instead of asking the model again: the same call is allowed or blocked the same way every time, and the judge is billed once.
 
+A judgement that passes `timeout` is recorded the same way. The durable operation returns the timeout instead of raising it, so the engine does not retry the judgement with a fresh deadline, and a replay reuses the recorded timeout instead of asking the model again.
+
 The judgement is made from `before_tool_execute`, which runs in orchestration context rather than inside a checkpointed unit. Without the checkpoint, the model call would be re-made and billed on every replay, and could answer differently, allowing the same call on one replay and blocking it on the next.
 
 `on_verdict` is not part of the durable operation. It runs from the same hook as the judgement, so a replay calls it again with the recorded verdict. Deduplicate on `ToolCallVerdict.tool_call_id` when the callback writes metrics or records to an external system.
@@ -268,7 +272,7 @@ Unlike [`OutputGuardrail`](guardrails.md), this capability does not inspect the 
 
 ## Agent specs
 
-`ToolCallJudge` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `on_uncertain`, `denial_message`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_verdict` callback are code-only.
+`ToolCallJudge` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `on_uncertain`, `denial_message`, `timeout`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_verdict` callback are code-only.
 
 ## API reference
 
