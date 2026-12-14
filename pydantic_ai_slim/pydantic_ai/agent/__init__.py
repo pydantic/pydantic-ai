@@ -103,6 +103,7 @@ from ..capabilities import (
     AgentCapability,
     AgentModel,
     CombinedCapability,
+    Egress,
     ModelSelection,
     ModelSelector,
     ToolSearch as ToolSearchCap,
@@ -6320,6 +6321,22 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
             )
 
 
+def _check_deferrable(cap: AbstractCapability[Any]) -> None:
+    """Raise `UserError` for a capability that sets up something for the whole run and so can't be deferred."""
+    if cap.defer_loading is not True:
+        return
+    if cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        raise exceptions.UserError(
+            f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
+            "can't be deferred. Remove `defer_loading=True`."
+        )
+    if isinstance(cap, Egress):
+        raise exceptions.UserError(
+            "`Egress` configures the run's network, which applies for the whole run, so it can't be deferred. "
+            'Remove `defer_loading=True`.'
+        )
+
+
 def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) -> set[str]:
     """Validate capability `id`s and return the set of explicit ones.
 
@@ -6337,11 +6354,7 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
     """
     owners: dict[str, AbstractCapability[Any]] = {}
     for cap in capabilities:
-        if cap.defer_loading is True and cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
-            raise exceptions.UserError(
-                f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
-                "can't be deferred. Remove `defer_loading=True`."
-            )
+        _check_deferrable(cap)
         if cap.defer_loading is True and cap.id is None:
             raise exceptions.UserError(
                 'Deferred capabilities must use stable explicit `id` values. '

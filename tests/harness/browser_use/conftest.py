@@ -10,4 +10,8 @@ import importlib.util
 # coverage traces statement arcs, and no single environment can take both arms
 # of an install-dependent branch.
 
-collect_ignore = ['test_browser_use.py', 'test_model.py'] if importlib.util.find_spec('browser_use') is None else []
+collect_ignore = (
+    ['test_browser_use.py', 'test_egress_refusal.py', 'test_model.py']
+    if importlib.util.find_spec('browser_use') is None
+    else []
+)

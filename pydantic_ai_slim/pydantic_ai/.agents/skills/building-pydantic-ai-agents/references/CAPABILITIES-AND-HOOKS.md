@@ -29,6 +29,8 @@ Provider-adaptive capabilities to reach for first:
 - `FileUnderstanding`
 - `MCP`
 
+To send URL downloads and local web fetches through an egress proxy, use `Egress` (see `docs/egress.md`): it fails closed with no direct fallback, and a launched browser capability raises `UserError` under it.
+
 For stricter safety handling, use `RaiseContentFilterError` to raise `ContentFilterError` whenever a model response has `finish_reason='content_filter'`, including responses with partial text.
 
 Use capabilities when the user wants behavior that should survive model/provider changes.

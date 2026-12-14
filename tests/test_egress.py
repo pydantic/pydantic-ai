@@ -704,3 +704,10 @@ class TestDurableEgress:
         worker = Agent(TestModel(), capabilities=[Egress('http://proxy-a.internal:3128')])
         with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
             DurableRunContext.restore(serialized, deps=None, agent=worker, engine_spec=self.spec)
+
+
+def test_a_deferred_egress_is_refused() -> None:
+    egress = Egress('http://127.0.0.1:4750')
+    egress.defer_loading = True
+    with pytest.raises(UserError, match="can't be deferred"):
+        Agent(TestModel(), capabilities=[egress])
