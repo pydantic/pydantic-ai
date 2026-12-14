@@ -5,7 +5,9 @@ VCR/public-API agent runs: the evaluators' contract is defined in terms of the
 instrumentation span shapes (v2 and v3+), and building the spans directly lets
 us pin both naming schemes — plus malformed/edge-case spans a live run can't
 reliably produce — deterministically and without model access. All assertions
-go through the public evaluator API.
+go through the public evaluator API. The one exception is
+`test_uninstrumented_agent_does_not_pass_absence_checks`, which runs a real
+`Agent` through `Dataset.evaluate_sync`.
 """
 
 from __future__ import annotations
@@ -496,7 +498,12 @@ def test_agent_span_with_no_calls_passes(index: int):
 @needs_logfire
 @pytest.mark.parametrize('instrument', [False, True])
 def test_uninstrumented_agent_does_not_pass_absence_checks(instrument: bool, capfire: CaptureLogfire):
-    """With zero-tolerance evaluators, a run that called a tool fails whether or not the agent is instrumented."""
+    """With zero-tolerance evaluators, a run that called a tool fails whether or not the agent is instrumented.
+
+    This runs a real `Agent` rather than hand-built spans because the claim is about which spans an
+    uninstrumented agent emits inside `Dataset.evaluate_sync`'s task tree, which a fixture cannot show.
+    A `FunctionModel` makes the run deterministic and needs no cassette: no provider request is made.
+    """
     assert capfire
     calls: list[str] = []
 
