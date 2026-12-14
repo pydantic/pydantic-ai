@@ -145,8 +145,8 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
     project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's `.git/hooks/` and
     Git config files, including a submodule's, the files Pax keeps beside the `store`'s settings database (its
-    saved conversations, plans, work logs, prompt history, and logs), and the folders `pax sessions` finds live
-    processes through, each as written and resolved.
+    saved conversations, plans, code mode's state, work logs, prompt history, and logs), and the folders
+    `pax sessions` finds live processes through, each as written and resolved.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
@@ -169,8 +169,8 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
             'sessions.repl',
             'work-logs',
             'input-history',
-            'telemetry.log',
-            'asyncio.log',
+            'telemetry.log*',
+            'asyncio.log*',
         )
         patterns += [f'{directory}/{name}' for directory in _spellings(store.path.parent) for name in siblings]
     patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']

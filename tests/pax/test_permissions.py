@@ -628,6 +628,8 @@ def write(path: str) -> tuple[str, Mapping[str, object]]:
         pytest.param('db/input-history', id='input-history-next-to-database-elsewhere'),
         pytest.param('db/telemetry.log', id='telemetry-log-next-to-database-elsewhere'),
         pytest.param('db/asyncio.log', id='asyncio-log-next-to-database-elsewhere'),
+        pytest.param('db/telemetry.log.1', id='rotated-telemetry-log-next-to-database-elsewhere'),
+        pytest.param('db/asyncio.log.1', id='rotated-asyncio-log-next-to-database-elsewhere'),
     ],
 )
 async def test_auto_asks_before_a_write_to_paxs_settings(tmp_path: Path, config_home: Path, path: str) -> None:
