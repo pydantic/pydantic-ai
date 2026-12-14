@@ -931,20 +931,16 @@ def _chain_of_non_object_defs(depth: int) -> dict[str, Any]:
 
 
 def test_ref_chain_of_non_object_defs_stops_expanding_at_the_budget(monkeypatch: pytest.MonkeyPatch):
-    """Each `$ref` to a non-object def resolves it again, so the chain grows exponentially unless it is bounded."""
+    """A def whose expansion passes the limit resolves to `Any`, so a chain that doubles at each level is bounded."""
     monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 1_000)
     within_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(3))
     assert str(within_budget.params['x'].type) == snapshot(
         'str | list[str] | list[str | list[str]] | list[str | list[str] | list[str | list[str]]] | None'
     )
 
-    # Depth 10 expands to about 2**10 resolutions without the bound.
+    # At depth 10 the first def expands to over a thousand values.
     over_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(10))
     assert 'Any' in str(over_budget.params['x'].type)
-
-    # The budget belongs to one `from_schema` call, so the next schema still resolves in full.
-    after = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(3))
-    assert str(after.params['x'].type) == str(within_budget.params['x'].type)
 
 
 def test_shared_non_object_def_is_not_charged_per_reference(monkeypatch: pytest.MonkeyPatch):

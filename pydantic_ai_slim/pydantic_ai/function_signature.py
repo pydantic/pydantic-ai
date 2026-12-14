@@ -639,7 +639,11 @@ class _InlineState:
     """What one `from_schema` call knows about the non-object defs it resolved inline.
 
     A def resolves once per schema document, however many `$ref`s point at it, so defs that each refer to the next
-    one twice cost one resolution each. A def whose size passes `MAX_INLINED_SCHEMA_VALUES` resolves to `Any`.
+    one twice cost one resolution each. A def whose size, the JSON values it expands to, passes
+    `MAX_INLINED_SCHEMA_VALUES` resolves to `Any`.
+
+    The bound is on each def's expansion, not on the whole signature: K references to a def under the bound render
+    K copies of it.
     """
 
     resolved: dict[tuple[int, str], tuple[TypeExpr, int | None, set[str]]] = field(
@@ -652,7 +656,7 @@ class _InlineState:
     """The def being resolved."""
 
 
-_inline_state: ContextVar[_InlineState] = ContextVar('_inline_state', default=_InlineState())
+_inline_state: ContextVar[_InlineState] = ContextVar('_inline_state')
 
 
 def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
