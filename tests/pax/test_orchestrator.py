@@ -435,6 +435,16 @@ async def test_an_idle_workspace_session_is_no_longer_followed(tmp_path: Path, r
             await turn.wait()
             await asyncio.gather(link.task, return_exceptions=True)
         assert (tools.links, session.watchers) == ({}, 0), 'released once settled, with no tool call'
+        assert 'Last turn: completed.' in await tools.session_read(workspace), 'kept while nothing ran since'
+
+        # A turn run in the page meanwhile, which a snapshot does not say how it ended, leaves the earlier one out.
+        channel = made.service.channel(session)
+        with made.service.hub.subscribe() as page:
+            made.service.watch(page, [channel.id])
+            channel.send('fail')
+            await published(page.queue, TurnEnded)
+            made.service.unwatch(page)
+        assert 'Last turn:' not in await tools.session_read(workspace)
 
         # A new orchestrator chat stops following the sessions the old one drove.
         orchestrator = made.orchestrator

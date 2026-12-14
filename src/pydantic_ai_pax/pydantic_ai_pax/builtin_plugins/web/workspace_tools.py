@@ -168,8 +168,8 @@ class WorkspaceTools:
         """Per workspace, the live session a run tracks and its work, until it settles."""
         self._reported: defaultdict[str, set[str]] = defaultdict(set[str])
         """Per workspace, the open approvals `session_wait` has reported, which it no longer returns for."""
-        self._ended: dict[str, tuple[str, TurnEnded]] = {}
-        """Per workspace no longer followed, its live session and how its last turn ended, which a snapshot leaves out."""
+        self._ended: dict[str, tuple[tuple[str, int], TurnEnded]] = {}
+        """Per workspace no longer followed, how its last turn ended, which a snapshot leaves out, by `_place`."""
 
     def workspaces(self) -> Workspaces:
         """The registry with the kinds the `workspaces` plugin is configured with; `RuntimeError` while it is off."""
@@ -184,8 +184,6 @@ class WorkspaceTools:
             await self.disconnect(workspace_id)
             channel = await workspace_session(self.service, workspace_id, start=start)
             view = SessionView(LocalClient(self.service, channel.session.id))
-            if (ended := self._ended.pop(workspace_id, None)) is not None and ended[0] == channel.session.id:
-                view.last_turn = ended[1]
             task = asyncio.create_task(view.follow(), name=f'pax-orchestrator-{workspace_id}')
             self.links[workspace_id] = _Link(view=view, task=task, live_id=channel.session.id)
             with anyio.move_on_after(CONNECT_TIMEOUT):
@@ -193,6 +191,9 @@ class WorkspaceTools:
             if view.session is None:
                 await self.disconnect(workspace_id)
                 raise RuntimeError(f'Could not follow the session of workspace {workspace_id}.')
+            ended = self._ended.pop(workspace_id, None)
+            if ended is not None and view.last_turn is None and ended[0] == _place(channel.session.id, view):
+                view.last_turn = ended[1]  # Nothing ran since.
             return view
 
     async def _in_checkout(self, workspace_id: str, live_id: str) -> bool:
@@ -234,7 +235,7 @@ class WorkspaceTools:
         del self.links[workspace_id]
         link.task.cancel()
         if link.view.last_turn is not None:
-            self._ended[workspace_id] = (link.live_id, link.view.last_turn)
+            self._ended[workspace_id] = (_place(link.live_id, link.view), link.view.last_turn)
         return True
 
     async def disconnect(self, workspace_id: str) -> None:
@@ -439,6 +440,11 @@ class WorkspaceTools:
             given = None if answers is None else [_answer(answer) for answer in answers]
             await view.answer(request, given)
         return 'Answered. Wait with `session_wait`.'
+
+
+def _place(live_id: str, view: SessionView) -> tuple[str, int]:
+    """The live session and its transcript's length, which a later turn changes; item IDs differ in a snapshot."""
+    return live_id, len(view.items)
 
 
 async def _ended(link: _Link) -> None:
