@@ -5685,10 +5685,12 @@ async def test_adapter_client_held_history_refuses_a_capability_whose_load_needs
     adapter = AGUIAdapter(agent=agent, run_input=create_input(UserMessage(id='msg0', content='Hi')), accept=None)
 
     with pytest.raises(
-        UserError, match="`defer_loading='require_approval'` on 'refunds' needs the conversation history"
-    ):
+        UserError, match=r"^A capability with `defer_loading='require_approval'` needs the conversation history"
+    ) as exc_info:
         async for _ in adapter.run_stream_native():
             pass  # pragma: no cover
+    # The adapter streams this text to the client, so it names no capability ID.
+    assert 'refunds' not in str(exc_info.value)
 
 
 async def test_adapter_server_held_history_runs_a_capability_whose_load_needs_approval() -> None:

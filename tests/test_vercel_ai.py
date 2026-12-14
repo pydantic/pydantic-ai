@@ -15466,9 +15466,10 @@ async def test_client_held_history_refuses_a_capability_whose_load_needs_approva
         async for _ in adapter.run_stream_native():
             pass  # pragma: no cover
 
+    # Adapters stream this text to the client, so it names no capability ID.
     assert str(exc_info.value) == snapshot(
-        "`defer_loading='require_approval'` on 'refunds' needs the conversation history held on the server, but the "
-        'client holds it here, so it could send a `load_capability` result that loads the capability without the '
+        "A capability with `defer_loading='require_approval'` needs the conversation history held on the server, but "
+        'the client holds it here, so it could send a `load_capability` result that loads the capability without the '
         "user's approval. Use a `conversation_store` or `manage_message_history='server'`."
     )
     assert tools_seen == []

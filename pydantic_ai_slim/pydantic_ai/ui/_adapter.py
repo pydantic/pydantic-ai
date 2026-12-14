@@ -901,13 +901,12 @@ class _RejectLoadApprovalsOnClientHeldHistory(AbstractCapability[AgentDepsT]):
     _safe_at_runtime: ClassVar[bool] = True
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        if ids := sorted(
-            cap_id for cap_id, capability in ctx.capabilities.items() if requires_load_approval(capability)
-        ):
+        # Adapters stream the error's text to the client, so it names no capability: their IDs are server config.
+        if any(requires_load_approval(capability) for capability in ctx.capabilities.values()):
             raise UserError(
-                f"`defer_loading='require_approval'` on {', '.join(map(repr, ids))} needs the conversation history "
-                'held on the server, but the client holds it here, so it could send a `load_capability` result that '
-                "loads the capability without the user's approval. "
+                "A capability with `defer_loading='require_approval'` needs the conversation history held on the "
+                'server, but the client holds it here, so it could send a `load_capability` result that loads the '
+                "capability without the user's approval. "
                 "Use a `conversation_store` or `manage_message_history='server'`."
             )
 
