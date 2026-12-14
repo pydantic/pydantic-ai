@@ -38,11 +38,16 @@ def _tool_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
 
 
 def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Adds a step, marks it in progress, reads the plan, then answers with what `read_plan` returned."""
+    """Adds two steps at once, marks the first in progress, reads the plan, then answers with what `read_plan` returned."""
     returns = _tool_returns(messages)
     if not returns:
-        return ModelResponse(parts=[ToolCallPart('add_task', {'content': 'step one'}, tool_call_id='add')])
-    if len(returns) == 1:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('add_task', {'content': 'step one'}, tool_call_id='add-1'),
+                ToolCallPart('add_task', {'content': 'step two'}, tool_call_id='add-2'),
+            ]
+        )
+    if len(returns) == 2:
         match = re.search(r'with id: (\w+)', str(returns[0].content))
         assert match is not None
         return ModelResponse(
@@ -52,7 +57,7 @@ def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
                 )
             ]
         )
-    if len(returns) == 2:
+    if len(returns) == 3:
         return ModelResponse(parts=[ToolCallPart('read_plan', {}, tool_call_id='read')])
     return ModelResponse(parts=[TextPart(str(returns[-1].content))])
 
@@ -90,9 +95,12 @@ async def test_plan_written_in_one_activity_is_read_in_the_next_and_on_replay() 
             )
         history = await client.get_workflow_handle(workflow_id).fetch_history()
 
-    assert output.startswith('Current plan:\n1. [~] [')
-    assert '] step one\n' in output
-    assert output.endswith('Summary: 0 completed, 1 in progress, 0 pending')
+    # Both steps added at once made it into the plan, and the next call changed the plan the first two left.
+    assert re.fullmatch(
+        r'Current plan:\n1\. \[~\] \[\w+\] step one\n2\. \[ \] \[\w+\] step two\n\n'
+        r'Summary: 0 completed, 1 in progress, 1 pending',
+        output,
+    ), output
 
     # Replaying the history runs no activity, so the plan only comes back if the recorded results carry it.
     await Replayer(workflows=[PlanningWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=runner).replay_workflow(

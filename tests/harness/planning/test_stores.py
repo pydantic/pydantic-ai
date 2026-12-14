@@ -19,7 +19,7 @@ from pydantic_ai_harness.planning import (
     SqlitePlanStore,
     TaskStatus,
 )
-from pydantic_ai_harness.planning._store import validate_table_name
+from pydantic_ai_harness.planning._store import RunPlan, RunStatePlanStore, validate_table_name
 
 pytestmark = [
     pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning'),
@@ -29,10 +29,19 @@ pytestmark = [
 StoreFactory = Callable[[PlanEventEmitter | None], PlanStore]
 
 
-@pytest.fixture(params=['memory', 'sqlite'])
+def _run_state_store(emitter: PlanEventEmitter | None) -> PlanStore:
+    if emitter is not None:
+        pytest.skip('the store a durable run keeps its plan in takes no emitter')
+    plan = RunPlan()
+    return RunStatePlanStore(lambda: plan)
+
+
+@pytest.fixture(params=['memory', 'sqlite', 'run_state'])
 def store_factory(request: pytest.FixtureRequest, tmp_path: Path) -> StoreFactory:
     if request.param == 'memory':
         return lambda emitter: InMemoryPlanStore(event_emitter=emitter)
+    if request.param == 'run_state':
+        return _run_state_store
     database = str(tmp_path / 'plan.db')
     return lambda emitter: SqlitePlanStore(database, event_emitter=emitter)
 
@@ -127,6 +136,16 @@ class TestCrudAcrossBackends:
             ('original', ['first']),
             ('updated', ['second']),
         ]
+
+
+@pytest.mark.parametrize(
+    'factory', [lambda: InMemoryPlanStore(), lambda: _run_state_store(None)], ids=['memory', 'run_state']
+)
+async def test_add_rejects_an_id_already_in_the_plan(factory: Callable[[], PlanStore]) -> None:
+    store = factory()
+    item = await store.add_item(_item('first'))
+    with pytest.raises(ValueError, match=f'A step with id {item.id!r} is already in this plan.'):
+        await store.add_item(_item('again', id=item.id))
 
 
 class TestEvents:
