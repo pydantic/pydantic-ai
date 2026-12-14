@@ -113,6 +113,7 @@ def render_plain(renderable: object) -> str:
 
 
 def test_computer_use_state_reads_the_former_metadata_key() -> None:
+    """Saved history from before the `pax_` keys still says whether the sandbox has a desktop; no model request."""
     assert computer_use_state([ModelResponse(parts=[], metadata={'clai2_computer_use': True})]) is True
     assert (
         computer_use_state([ModelResponse(parts=[], metadata={'clai2_computer_use': True, COMPUTER_USE: False})])

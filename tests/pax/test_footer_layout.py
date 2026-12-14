@@ -288,6 +288,7 @@ def test_text_age_uses_only_finite_numeric_local_metadata(saved: object, expecte
 
 
 def test_text_age_reads_the_key_saved_before_pax() -> None:
+    """A response saved under `clai2_last_text_at` still restores the text age; no model request."""
     response = ModelResponse(parts=[TextPart('saved text')], metadata={'clai2_last_text_at': 142})
     status = Status()
     status.restore_text_age([response])

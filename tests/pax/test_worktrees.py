@@ -304,6 +304,13 @@ def test_existing_pax_branch_does_not_block_worktrees(
     assert git(worktree.path, 'branch', '--show-current') == worktree.branch
 
 
+def test_the_pax_branch_wins_over_a_former_clai_one(repository: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git(repository, 'branch', 'pax-feature')
+    git(repository, 'branch', 'clai-feature')
+    monkeypatch.chdir(repository)
+    assert open_worktree(name='feature').branch == 'pax-feature'
+
+
 @pytest.mark.parametrize('branch', ['pax-feature', 'clai-feature'])
 def test_existing_branch_is_checked_out(repository: Path, monkeypatch: pytest.MonkeyPatch, branch: str) -> None:
     git(repository, 'branch', branch)

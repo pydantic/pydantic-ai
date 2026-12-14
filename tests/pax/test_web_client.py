@@ -242,7 +242,10 @@ async def test_refusals(tmp_path: Path) -> None:
 
 
 async def test_requests_carry_the_token_under_both_header_names(monkeypatch: pytest.MonkeyPatch) -> None:
-    """So a Pax from before the `pax` name, which reads only the former header, still lets the client in."""
+    """So a Pax from before the `pax` name, which reads only the former header, still lets the client in.
+
+    Only the headers `WebClient` builds are checked: no model or provider request is involved.
+    """
     sent: list[httpx.Request] = []
 
     async def send(self: httpx.AsyncClient, request: httpx.Request, **kwargs: object) -> httpx.Response:

@@ -617,6 +617,7 @@ def project_parts(messages: list[ModelMessage]) -> list[ProjectInstructionsPart]
 
 
 def test_saved_project_instructions_under_the_former_namespace_still_load() -> None:
+    """History serialized under the `clai2` part namespace loads as `ProjectInstructionsPart`; no model request."""
     part = ProjectInstructionsPart(content='Rule.', source=OperatorSource(), path='settings.json')
     saved = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])]).decode()
     assert '"kind":"pax.project_instructions"' in saved

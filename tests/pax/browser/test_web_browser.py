@@ -1666,6 +1666,21 @@ async def test_sidebar_ignores_saved_state_of_another_shape(page: Page, web_ui: 
     await expect(sidebar.get_by_text('Browser Alpha', exact=True)).to_be_visible()
 
 
+async def test_storage_that_refuses_the_move_keeps_its_state_and_the_page_starts(page: Page, web_ui: WebUI) -> None:
+    """Full or blocked storage leaves the `clai-*` key where it is instead of stopping the page from loading."""
+    await page.add_init_script("""
+      localStorage.setItem('clai-probe', 'old');
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === 'pax-probe') throw new DOMException('full', 'QuotaExceededError');
+        return setItem.call(this, key, value);
+      };
+    """)
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await expect(page.locator('.sidebar').get_by_text('Browser Alpha', exact=True)).to_be_visible()
+    assert await page.evaluate("() => localStorage.getItem('clai-probe')") == 'old'
+
+
 async def test_page_state_saved_under_former_names_moves_to_pax_names(page: Page, web_ui: WebUI) -> None:
     """What a page from before the `pax` name kept under `clai-*` keys is read under `pax-*` ones, never over them."""
     await page.add_init_script("""
