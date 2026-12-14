@@ -103,9 +103,9 @@ The small model comes from one table, keyed by the provider:
 
 | Run's provider | Reviewer model |
 | --- | --- |
-| Anthropic | `claude-haiku-5-5` |
-| OpenAI | `gpt-6-luna` |
-| Google (Gemini API) | `gemini-3.1-flash-lite` |
+| Anthropic | `anthropic:claude-haiku-5-5` |
+| OpenAI | `openai:gpt-6-luna` |
+| Google (Gemini API) | `google:gemini-3.1-flash-lite` |
 
 The small model keeps the run model's provider, gateway route and settings, such as `openai_store=False`. A run on any other provider or server, such as Bedrock, Vertex AI, Foundry, Azure OpenAI or an OpenAI-compatible server, on a `FallbackModel`, or behind a wrapper such as `ConcurrencyLimitedModel`, is reviewed by the run's own model. Pass a `model` to choose the reviewer yourself.
 
