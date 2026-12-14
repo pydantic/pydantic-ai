@@ -101,6 +101,7 @@ def test_input_rows_show_binding_defaults_and_take_typed_keys(tmp_path: Path) ->
     assert source.problem(rows['send'], 'nope') is not None
     assert source.problem(rows['send'], 'ctrl-s') is None
     assert source.problem(rows['test'], 'enter') is not None
+    assert source.problem(rows['input.questions'], 'composer') is None
     source.apply(rows['send'], 'ctrl-s')
     assert context.settings.input_bindings.send == 'ctrl-s'
     assert source.apply(rows['send'], 'nope') == f'send: {source.problem(rows["send"], "nope")}'
