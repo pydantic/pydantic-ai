@@ -1955,6 +1955,8 @@ class TestWebFetchToolFactory:
         """The HTTP client's rejection of a header value doesn't put the value in the fetch error text.
 
         Connection errors redact the same text. The transport raises the message h11 gives for a value with a newline.
+
+        Not a VCR test: a cassette can't replay a raised transport error, so the transport is a mock.
         """
 
         def reject_header_value(request: httpx2.Request) -> httpx2.Response:
@@ -1980,7 +1982,10 @@ class TestWebFetchToolFactory:
         assert exc_info.value.message == "Failed to fetch https://93.184.215.14/: Illegal header value '[redacted]'"
 
     async def test_per_request_headers_value_error_becomes_model_retry(self, monkeypatch: pytest.MonkeyPatch):
-        """A `ValueError` from the function reaches the model as a `ModelRetry`; other exceptions leave the tool."""
+        """A `ValueError` from the function reaches the model as a `ModelRetry`; other exceptions leave the tool.
+
+        Not a VCR test: the error is raised locally before any response exists, so there is no exchange to record.
+        """
         monkeypatch.setattr('pydantic_ai._ssrf.resolve_hostname', AsyncMock(return_value=['93.184.215.14']))
 
         def sign_with_bad_key(request: OutgoingRequest) -> dict[str, str]:
@@ -2005,6 +2010,8 @@ class TestWebFetchToolFactory:
         """`web_fetch_tool(per_request_headers=...)` adds the headers the function computes to the request it sends.
 
         Served through the real `safe_download` with a mock transport, so the assertion is on the wire request.
+
+        Not a VCR test: it asserts the request the library builds, and no provider exchange is involved.
         """
         monkeypatch.setattr('pydantic_ai._ssrf.resolve_hostname', AsyncMock(return_value=['93.184.215.14']))
         sent: list[httpx2.Request] = []
