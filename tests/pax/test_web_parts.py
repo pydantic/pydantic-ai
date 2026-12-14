@@ -914,7 +914,7 @@ def test_web_flag_reads_a_private_token_file(
 
     def enter_worktree(*, name: str, headless: bool, store: object) -> Worktree:
         os.chdir(elsewhere)
-        return Worktree(path=elsewhere, branch='clai-x', head='0', created=False)
+        return Worktree(path=elsewhere, branch='pax-x', head='0', created=False)
 
     monkeypatch.setattr(cli, '_enter_worktree', enter_worktree)
     argv = ['pax', '--web', '--database', 'c.db', '--port', '4567', '--token-file', 'token', '--worktree', 'x']
