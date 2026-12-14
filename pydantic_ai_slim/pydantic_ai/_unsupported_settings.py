@@ -97,11 +97,11 @@ def suppress_warnings(settings: Iterable[ModelSettingName] | None = None) -> Gen
     """
     names = (*GUARANTEE_SETTINGS, 'thinking', 'thinking_summary') if settings is None else settings
     token = SUPPRESSED_WARNINGS.set(SUPPRESSED_WARNINGS.get() | frozenset(names))
-    deprecation_token = PREPARE_WARNINGS_SUPPRESSED.set(settings is None or PREPARE_WARNINGS_SUPPRESSED.get())
+    prepare_token = PREPARE_WARNINGS_SUPPRESSED.set(settings is None or PREPARE_WARNINGS_SUPPRESSED.get())
     try:
         yield
     finally:
-        PREPARE_WARNINGS_SUPPRESSED.reset(deprecation_token)
+        PREPARE_WARNINGS_SUPPRESSED.reset(prepare_token)
         SUPPRESSED_WARNINGS.reset(token)
 
 

@@ -164,7 +164,7 @@ async def test_warning_names_each_lossy_tool_and_the_request_keeps_its_constrain
         _lookup('lookup_invoice', True, _INVOICE_SCHEMA),
         _lookup('lookup_plain', True, _PLAIN_SCHEMA),
     )
-    with pytest.warns(UserWarning) as record:
+    with pytest.warns(AnthropicLossyStrictSchemaWarning) as record:
         if streamed:
             async with agent.run_stream('Reply briefly.') as result:
                 output = await result.get_output()
@@ -215,7 +215,7 @@ async def test_warning_names_a_lossy_tool_on_a_cloud_client(
         output_type=[str, DeferredToolRequests],
         model_settings={'max_tokens': 256},
     )
-    with pytest.warns(UserWarning, match="Tool 'lookup_order': .*`pattern`"):
+    with pytest.warns(AnthropicLossyStrictSchemaWarning, match="Tool 'lookup_order': .*`pattern`"):
         result = await agent.run('Reply briefly.')
 
     assert result.output == 'done'
@@ -243,7 +243,7 @@ async def test_strict_output_tool_warns_in_a_run(allow_model_requests: None, req
         provider=AnthropicProvider(anthropic_client=AsyncAnthropic(api_key='x', http_client=http_client)),
     )
     agent = Agent(model, output_type=ToolOutput(_Invoice, strict=True), model_settings={'max_tokens': 256})
-    with pytest.warns(UserWarning, match="Tool 'final_result': .*`minLength`, `pattern`"):
+    with pytest.warns(AnthropicLossyStrictSchemaWarning, match="Tool 'final_result': .*`minLength`, `pattern`"):
         result = await agent.run('Reply briefly.')
 
     assert result.output == _Invoice(invoice_id='INV-123456')
@@ -274,7 +274,7 @@ async def test_default_output_mode_resolution_does_not_repeat_the_warning(
         output_type=_Invoice,
         model_settings={'max_tokens': 256},
     )
-    with pytest.warns(UserWarning) as record:
+    with pytest.warns(AnthropicLossyStrictSchemaWarning) as record:
         result = await agent.run('Reply briefly.')
 
     assert result.output == _Invoice(invoice_id='INV-123456')
@@ -309,7 +309,7 @@ def test_warning_names_a_strict_output_tool():
     Unit (not VCR): the warning comes before any request, so a recording adds nothing.
     """
     parameters = ModelRequestParameters(output_mode='tool', output_tools=[_lookup('final_result', True)])
-    with pytest.warns(UserWarning, match="Tool 'final_result': .*`pattern`"):
+    with pytest.warns(AnthropicLossyStrictSchemaWarning, match="Tool 'final_result': .*`pattern`"):
         customized = _prepare(_model(), parameters)
     assert customized.output_tools[0].parameters_json_schema == transform_schema(_ORDER_SCHEMA)
 
@@ -392,7 +392,7 @@ def test_non_constraint_keywords_do_not_warn(schema: JsonSchema, expected_warnin
             warnings.simplefilter('error')
             _prepare(_model(), parameters)
     else:
-        with pytest.warns(UserWarning, match=expected_warning):
+        with pytest.warns(AnthropicLossyStrictSchemaWarning, match=expected_warning):
             _prepare(_model(), parameters)
 
 
@@ -433,7 +433,7 @@ def test_lost_keyword_is_reported(schema: JsonSchema, expected_warning: str):
     Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
     """
     parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
-    with pytest.warns(UserWarning, match=expected_warning):
+    with pytest.warns(AnthropicLossyStrictSchemaWarning, match=expected_warning):
         _prepare(_model(), parameters)
 
 
@@ -452,7 +452,7 @@ def test_warning_is_kept_out_of_the_warning_registry_and_raised_once_per_tool():
         tools = [_lookup(name, True) for name in names]
         _prepare(model, ModelRequestParameters(function_tools=tools))
 
-    with pytest.warns(UserWarning) as record:
+    with pytest.warns(AnthropicLossyStrictSchemaWarning) as record:
         warnings.simplefilter('default')
         prepare(*(f'lookup_{index}' for index in range(20)))
         prepare('lookup_0', 'lookup_1')
@@ -471,7 +471,7 @@ def test_registry_stays_bounded_and_each_tool_still_warns():
     """
     limit = strict_schema_warning._REGISTRY_LIMIT  # pyright: ignore[reportPrivateUsage]
     names = [f'lookup_{index}' for index in range(limit + 10)]
-    with pytest.warns(UserWarning) as record:
+    with pytest.warns(AnthropicLossyStrictSchemaWarning) as record:
         warnings.simplefilter('default')
         for name in names:
             strict_schema_warning.warn_lossy_strict_tool(name, ('pattern',))
@@ -488,7 +488,7 @@ def test_warning_clips_a_tool_name_and_keywords_a_client_submits():
     """
     schema: JsonSchema = {'type': 'object', 'properties': {'id': {'type': 'string', 'x' * 10_000: 1}}}
     parameters = ModelRequestParameters(function_tools=[_lookup('n' * 10_000, True, schema)])
-    with pytest.warns(UserWarning) as record:
+    with pytest.warns(AnthropicLossyStrictSchemaWarning) as record:
         _prepare(_model(), parameters)
     assert len(str(record[0].message)) < 1_000
 
@@ -500,7 +500,7 @@ async def test_only_the_tools_tool_choice_keeps_warn(allow_model_requests: None,
     """
     http_client = _mock_client(request_capture)
     agent = _agent(http_client, _lookup('kept', True), _lookup('excluded', True))
-    with pytest.warns(UserWarning) as record:
+    with pytest.warns(AnthropicLossyStrictSchemaWarning) as record:
         await agent.run('Reply briefly.', model_settings={'tool_choice': ToolOrOutput(function_tools=['kept'])})
 
     assert [str(w.message).split(':')[0] for w in record] == ["Tool 'kept'"]
@@ -554,11 +554,11 @@ def test_warning_follows_the_warning_filters():
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         for _ in range(2):
-            with pytest.raises(UserWarning, match="Tool 'lookup_filtered'"):
+            with pytest.raises(AnthropicLossyStrictSchemaWarning, match="Tool 'lookup_filtered'"):
                 _prepare(model, parameters)
 
     for _ in range(2):
-        with pytest.warns(UserWarning, match="Tool 'lookup_filtered'"):
+        with pytest.warns(AnthropicLossyStrictSchemaWarning, match="Tool 'lookup_filtered'"):
             _prepare(model, parameters)
 
 
@@ -595,7 +595,7 @@ def test_moved_definitions_keep_their_removed_keywords():
         },
     }
     parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
-    with pytest.warns(UserWarning, match="Tool 'lookup': .*`pattern`"):
+    with pytest.warns(AnthropicLossyStrictSchemaWarning, match="Tool 'lookup': .*`pattern`"):
         customized = _prepare(_model(), parameters)
     assert '$defs' in customized.function_tools[0].parameters_json_schema
 
@@ -607,7 +607,7 @@ def test_warning_escapes_control_characters_in_keywords():
     """
     schema: JsonSchema = {'type': 'object', 'properties': {'id': {'type': 'string', 'x\nforged': 1}}}
     parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
-    with pytest.warns(UserWarning, match=r'`x\\nforged`') as record:
+    with pytest.warns(AnthropicLossyStrictSchemaWarning, match=r'`x\\nforged`') as record:
         _prepare(_model(), parameters)
     assert all('\n' not in str(w.message) for w in record)
 

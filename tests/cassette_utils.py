@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard
@@ -17,7 +17,6 @@ from urllib.parse import urlparse
 
 import pytest
 import yaml
-from pydantic import JsonValue
 
 from pydantic_ai._utils import is_str_dict
 
@@ -635,6 +634,6 @@ class CassetteContext:
             last_index = current_index
 
 
-def sse_event(event: str, data: dict[str, JsonValue]) -> str:
+def sse_event(event: str, data: Mapping[str, object]) -> str:
     """One server-sent event, as a mock transport streams it."""
     return f'event: {event}\ndata: {json.dumps(data)}\n\n'
