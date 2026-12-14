@@ -1266,7 +1266,7 @@ async def _mark_compacted_size(
     *,
     sends: bool,
 ) -> None:
-    """Record the history a compaction kept ahead of what it replaced, and the responses it left, if it's sent.
+    """Record the leading messages a compaction kept unchanged, and the responses it left, if it's sent.
 
     The record goes on the request the compacted history ends with.
     A conversation store keeps the messages the compaction replaced, so a reloaded history can hold more than the

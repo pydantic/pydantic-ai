@@ -49,7 +49,7 @@ _INITIAL_INPUT_TOKENS_KEY = 'initial_input_tokens'
 # the compacted history's size. Responses rather than messages, as a request is sent merged with the ones next to it.
 _COMPACTION_KEPT_RESPONSES_KEY = 'compaction_kept_responses'
 # Internal, not public API: on the request a compaction with its part in a request ends with, the compacted history's
-# `[leading messages before the part, responses]`. A conversation store keeps the messages that compaction replaced, so
+# `[leading messages it kept unchanged, responses]`. A conversation store keeps the messages that compaction replaced, so
 # `_token_estimate` reads it back to find those in a reloaded history, which the compacted request never sent.
 _COMPACTED_SIZE_KEY = 'compacted_size'
 # Internal, not public API: on a response a durable model unit returned, the context window of the model that served
@@ -77,7 +77,7 @@ def marked_context_input_tokens(response: ModelResponse | StreamedResponse) -> i
 
 
 def mark_compacted_size(request: ModelRequest, prefix: int, responses: int) -> None:
-    """Record on the request a compaction ends with the messages it kept ahead of its part and the responses it holds.
+    """Record on the request a compaction ends with the leading messages it kept unchanged and the responses it holds.
 
     Responses rather than messages, as a request is sent merged with the ones next to it.
     """

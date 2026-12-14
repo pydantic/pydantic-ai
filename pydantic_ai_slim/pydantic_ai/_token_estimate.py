@@ -376,7 +376,9 @@ def estimate_context_tokens(
     parameters.
 
     A response before the latest `CompactionPart`, or one a compaction kept as it was, measured the
-    history the compaction replaced, so it's no anchor: see `_latest_usage_anchor`.
+    history the compaction replaced, so it's no anchor: see `_latest_usage_anchor`. When the anchor is from
+    the run that compacted, the messages that compaction replaced and a history reloaded from a conversation
+    store still holds are estimated too, since that run's requests never sent them but the next one does.
 
     A history rewritten *after* the anchor's request went out (a capability editing older
     messages mid-cycle) is overestimated, because the anchor still describes the pre-rewrite
@@ -505,7 +507,7 @@ def _unmeasured_prefix(
 ) -> tuple[int, int]:
     """The slice of messages a reloaded history holds that the compacted request, and so `anchor`, never sent.
 
-    Those are the messages the compaction replaced: after the ones it kept ahead of its part, which stay at the start
+    Those are the messages the compaction replaced: after the leading ones it kept unchanged, which stay at the start
     of the stored history, and before the responses it holds. Only a response of the compacting run measured the
     compacted history alone: a later run sent what it reloaded.
     """
