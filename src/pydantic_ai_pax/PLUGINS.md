@@ -1934,8 +1934,8 @@ page lists them by project, or all together, in the order they were created
 (`ConversationSummary.created_at`). Archived ones are left out except in its Archived view
 (`GET /api/sessions?include_archived=true`; `POST /api/sessions/ID/archive` and `/unarchive`, and
 `POST /api/sessions/archive` for a branch's or project's sessions at once). Archiving or deleting one an idle
-live session holds closes it first, even while a browser keeps it; the terminal's, the shown one, and a busy
-one are refused. A session imported from
+live session holds closes it first, even while a browser keeps it; the terminal's, the launch, and the
+default session (the one a page opened or started last), and a busy one, are refused (`LiveEntry.kept`). A session imported from
 Claude Code or Codex carries that agent's name (`source`), shown beside its title.
 
 Under `pax --web`, clicking a session opens it live (`POST /api/sessions/ID/open`, which calls

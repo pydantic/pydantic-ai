@@ -48,11 +48,12 @@ means it waits for your answer; a bold title with a dot means it changed since y
 it, or use **Mark as read**); a red or amber dot means its last turn failed or was interrupted.
 **Attention** (Cmd/Ctrl+Alt+U) lists only the sessions running, waiting for you, or unread. Use a
 session's menu to rename, fork, archive, or delete it, or to archive every session of its branch,
-and a project's menu to archive all its chats; these skip the open and running sessions, and are off
-during a search, which lists only some of them. Archiving hides a session from the sidebar and
+and a project's menu to archive all its chats; these skip the sessions that cannot be archived, and are
+off during a search, which lists only some of them. Archiving hides a session from the sidebar and
 `/resume` without deleting anything; **Archived** lists archived sessions, each with **Unarchive**
-in its menu. The shown session and running ones cannot be archived, and resuming an archived one, or
-a new turn in it, unarchives it. A session open in Pax cannot be deleted. A session whose directory
+in its menu. Archiving or deleting an idle live session closes it first, even while a page keeps it;
+the shown, the terminal's, the launch, and the last-opened session, and running ones, cannot be archived
+or deleted (`kept` in `live`). Resuming an archived one, or a new turn in it, unarchives it. A session whose directory
 is gone, such as a removed worktree, opens read-only; so does, with `/web` from a terminal, a
 session saved in another directory, since the terminal works where it started. Keyboard: Enter
 sends, Shift+Enter adds a line, Esc interrupts the shown session's turn and no other, Cmd/Ctrl+K
@@ -383,7 +384,7 @@ Sessions are named by their conversation ID, the `id` the sidebar lists.
   carry no `session`; every `snapshot` lists the open dialogs.
 - `live` lists the live sessions, sent on connect and whenever one opens, closes, switches
   conversation, or changes state:
-  `{"type": "live", "sessions": [{"id": "…", "state": "running" | "queued" | "asking" | "idle", "busy": true | false, "title": "…" | null, "workspace": "/abs/path"}]}`.
+  `{"type": "live", "sessions": [{"id": "…", "state": "running" | "queued" | "asking" | "idle", "busy": true | false, "title": "…" | null, "workspace": "/abs/path", "kept": true | false}]}`. `kept` marks the terminal's, the launch, and the default session, which archiving and deleting refuse even while idle.
   `queued` means input waits while that session's turn runs; `asking` means a question its turn
   asked waits for the user. `busy` is `LiveSession.busy`, true past the turn while its `TurnEnd`
   hooks run: the page offers Edit and Retry only once it is false.
@@ -416,6 +417,7 @@ Routes for one live session, `{id}` its conversation ID; each answers 404 when i
 | `POST /api/sessions/{id}/rewind/{run_id}` | Edit or Retry: drop the turn that `run_id` (a `user` item's `run_id`) started and every later one, then send body `{"text": "…"}` with that prompt's images in its place, or the prompt as saved for `{"text": null}` (`text` is required); answers 204, 400 for a `/command` or `!` line, 404 once that prompt can no longer be rewound to, 409 while the session is busy |
 | `POST /api/sessions/{id}/queue/{input_id}/steer` | send a queued prompt to the running turn, taking it out of the queue; answers `{"steered": false}` and leaves it queued when nothing takes it |
 | `GET /api/sessions/{id}/complete?text=…` | Tab completions |
+| `GET /api/sessions/{id}/panels` | plugins' side panels as this session's plugins declare them, each view awaited as this session's, as `/api/panels` |
 | `GET /api/sessions/{id}/files?q=…` | the composer's `@` picker: the 50 files and folders in the session's folder that best match `q` (Git's tracked and unignored files in a checkout), each a completion of `@q` |
 | `POST /api/sessions/{id}/model` | select a model, body `{"name": "…"}` |
 | `POST /api/sessions/{id}/switch` | turn a `/set` switch on or off, body `{"key": "…", "on": true}`, as `/api/switch` |
@@ -441,7 +443,8 @@ Pax shares, such as `display.*`, still reach every session, as typing `/set` doe
 (`/api/plugins/…`) and dialogs belong to the page.
 
 The unprefixed routes (`/api/state`, `/api/images/…`, `/api/changes`, `/api/input`, `/api/steer`, `/api/queue/…`, `/api/rewind/…`, `/api/interrupt`,
-`/api/complete`, `/api/files`, `/api/model`, `/api/switch`, `/api/dialogs/…`, `/api/commands/…`) and a `/ws` without `watch` keep working on the
+`/api/complete`, `/api/files`, `/api/model`, `/api/switch`, `/api/dialogs/…`, `/api/commands/…`, `/api/panels`) and a `/ws` without `watch` keep working on the
 default session: the one this page last opened or started while it stays live, else the most recently opened.
+`/api/panels` followed the launch session before; with no session live it lists the host's panels.
 `/api/questions/…` answers any live session's question by its ID, as before. `web/client.py` and the
 orchestrators of other Pax versions use them.

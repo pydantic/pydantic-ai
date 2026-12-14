@@ -84,9 +84,9 @@ class SessionTools:
         if not found:
             return 'No saved sessions match.'
         shown = found[: max(limit, 1)]
-        # The page's default and the launch session, which archiving refuses.
-        current = {self.service.default_id(), self.service.host.session_id}
-        live = {entry.id: entry.state for entry in self.service.live_message().sessions}
+        sessions = self.service.live_message().sessions
+        live = {entry.id: entry.state for entry in sessions}
+        current = {entry.id for entry in sessions if entry.kept}
         lines = [
             f'{len(shown)} of {len(found)} matching sessions, newest first.',
             '| id | title | project | worktree | last active | live | archived |',
