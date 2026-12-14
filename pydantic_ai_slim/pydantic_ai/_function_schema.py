@@ -281,11 +281,14 @@ class FunctionSchema:
             try:
                 sig.bind(ctx, **args_dict)
             except TypeError:
-                args, kwargs = self._call_args(args_dict, ctx)
-                if not self.takes_ctx:
-                    args.insert(0, ctx)
-                return args_validator(*args, **kwargs)
-            return args_validator(ctx, **args_dict)
+                pass
+            else:
+                return args_validator(ctx, **args_dict)
+            # Outside the handler, so the validator's own exceptions don't chain onto the `bind` error.
+            args, kwargs = self._call_args(args_dict, ctx)
+            if not self.takes_ctx:
+                args.insert(0, ctx)
+            return args_validator(*args, **kwargs)
 
         return call_args_validator
 

@@ -7667,7 +7667,8 @@ async def test_args_validator_custom_toolset_tool_keeps_keyword_arguments():
     assert received == [((), {'args': ['--delete']})]
 
 
-async def test_args_validator_does_not_mutate_arguments_or_hide_them_from_hooks():
+async def test_args_validator_leaves_arguments_intact_for_call_tool():
+    """The validator's positional split doesn't pop the arguments that `call_tool` receives afterwards."""
     seen: list[dict[str, Any]] = []
 
     def sum_all(ctx: RunContext[None], first: int, /, *rest: int) -> int:
@@ -7705,3 +7706,16 @@ async def test_args_validator_var_positional_tool_exceptions(exc: Exception, rai
     toolset = FunctionToolset([Tool(sum_all, args_validator=validate)])
     with pytest.raises(raised, match=message):
         await _run_validated_call(toolset, 'sum_all', {'nums': [1]})
+
+
+async def test_args_validator_positional_call_does_not_chain_bind_error():
+    def sum_all(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)
+
+    def validate(ctx: RunContext[None], *nums: int) -> None:
+        raise ValueError('boom')
+
+    toolset = FunctionToolset([Tool(sum_all, args_validator=validate)])
+    with pytest.raises(ValueError, match='boom') as exc_info:
+        await _run_validated_call(toolset, 'sum_all', {'nums': [1]})
+    assert exc_info.value.__context__ is None
