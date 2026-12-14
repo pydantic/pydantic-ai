@@ -18,7 +18,8 @@ from unittest.mock import MagicMock
 
 import pytest
 from dirty_equals import IsJson, IsPartialDict
-from pydantic import BaseModel, Field, Json, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, Json, JsonValue, TypeAdapter, ValidationError
+from pydantic_core import to_jsonable_python
 from pytest_mock import MockerFixture
 
 from pydantic_ai import (
@@ -81,6 +82,7 @@ from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai.agent import Agent, AgentRunResult
 from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
+from pydantic_ai.computer_use import ComputerCallPart
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -204,6 +206,17 @@ with try_import() as google_imports_successful:
 
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
+
+with try_import() as bedrock_imports_successful:
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
+
+with try_import() as native_computer_imports_successful:
+    from openai.types.responses import ResponseComputerToolCall
+    from openai.types.responses.computer_action import Click as OpenAIClick
+
+    from pydantic_ai.models.anthropic._computer import ComputerBlock, NativeComputer as AnthropicNativeComputer
+    from pydantic_ai.models.openai._computer import stored_computer_call as openai_stored_computer_call
 
 with try_import() as computer_use_imports_successful:
     from pydantic_ai_harness.computer_use import ComputerUse
@@ -3614,17 +3627,24 @@ async def _gemini_signatures(mocker: MockerFixture, history: list[ModelMessage])
 
 @requires_ag_ui('0.1.11')
 @pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
-@pytest.mark.parametrize('text', [pytest.param('Let me check.', id='text'), pytest.param('', id='empty-text')])
+@pytest.mark.parametrize(
+    'text, expected',
+    [
+        pytest.param('Let me check.', [b'text-sig', b'call-sig', None, None], id='text'),
+        pytest.param('', [b'call-sig', None, None], id='empty-text'),
+    ],
+)
 async def test_dump_load_roundtrip_gemini_thought_signatures(
-    allow_model_requests: None, mocker: MockerFixture, text: str
+    allow_model_requests: None, mocker: MockerFixture, text: str, expected: list[bytes | None]
 ) -> None:
     """Gemini's thought signatures on text and function calls come back from the round trip, and are sent again.
 
     `GoogleModel` keeps them in the parts' `provider_details`, and sends them only to the system that issued them, so
     the parts' `provider_name` and the response's `canonical_system` come back too. Lost, the text's signature is
-    dropped and the function call gets the dummy `skip_thought_signature_validator`. Gemini can sign empty text, which
-    `GoogleModel` keeps for its signature, so that comes back too. Gemini signs only the first of parallel calls, so
-    the second comes back unsigned.
+    dropped and the function call gets the dummy `skip_thought_signature_validator`. Gemini signs only the first of
+    parallel calls, so the second comes back unsigned. Gemini can also sign empty text beside a call. The load doesn't
+    restore that part, since adding it would change the request every other provider is sent for the same history, so
+    only the call's signature comes back.
 
     The client is mocked rather than recorded because the claim is that two renderings match: the request that
     continues the reloaded history sends what the request continuing the server's own history sends.
@@ -3632,9 +3652,9 @@ async def test_dump_load_roundtrip_gemini_thought_signatures(
     history = await _gemini_history(mocker, text)
     reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
 
-    sent = await _gemini_signatures(mocker, reloaded)
-    assert sent == snapshot([b'text-sig', b'call-sig', None, None])
-    assert sent == await _gemini_signatures(mocker, history)
+    assert await _gemini_signatures(mocker, reloaded) == expected
+    if text:
+        assert expected == await _gemini_signatures(mocker, history)
 
 
 def _openai_history(text: TextPart, call: ToolCallPart) -> list[ModelMessage]:
@@ -3936,6 +3956,193 @@ async def test_dump_load_confirmed_computer_call_goes_back_as_a_plain_call(
             {'result': {'return_value': 'Ran 1 action. Screenshot attached (1280x800).'}},
         ]
     )
+
+
+_PROVIDER_DATA_KEYS = frozenset({'thought_signature', 'phase', 'extra_content'})
+"""The request keys a model fills from a part's `provider_details`: Gemini's signatures, OpenAI's `phase` and `extra_content`."""
+
+
+def _without_provider_data(value: JsonValue) -> JsonValue:
+    if isinstance(value, dict):
+        return {key: _without_provider_data(item) for key, item in value.items() if key not in _PROVIDER_DATA_KEYS}
+    if isinstance(value, list):
+        return [_without_provider_data(item) for item in value]
+    return value
+
+
+async def _request_to(target: str, history: list[ModelMessage], mocker: MockerFixture) -> JsonValue:
+    """The messages `target` sends to continue `history`, as JSON, with a mocked client."""
+    if target == 'google':
+        model, generate = _gemini_model(mocker, [Part(text='Done.')])
+        await Agent(model).run('Again', message_history=history)
+        sent = generate.call_args.kwargs['contents']
+    elif target == 'openai-chat':
+        chat_client = MockOpenAI.create_mock(
+            openai_completion_message(ChatCompletionMessage(content='Done.', role='assistant'))
+        )
+        await Agent(OpenAIChatModel('gpt-5.5', provider=OpenAIProvider(openai_client=chat_client))).run(
+            'Again', message_history=history
+        )
+        sent = get_mock_chat_completion_kwargs(chat_client)[0]['messages']
+    elif target == 'openai-responses':
+        responses_client = MockOpenAIResponses.create_mock(
+            openai_response_message(
+                [
+                    ResponseOutputMessage(
+                        id='msg-2',
+                        content=[ResponseOutputText(text='Done.', type='output_text', annotations=[])],
+                        role='assistant',
+                        status='completed',
+                        type='message',
+                    )
+                ]
+            )
+        )
+        await Agent(OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(openai_client=responses_client))).run(
+            'Again', message_history=history
+        )
+        sent = get_mock_responses_kwargs(responses_client)[0]['input']
+    else:
+        bedrock = BedrockConverseModel(
+            'us.amazon.nova-micro-v1:0',
+            provider=BedrockProvider(region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test'),
+        )
+        _, sent = await bedrock._map_messages(  # pyright: ignore[reportPrivateUsage]
+            [*history, ModelRequest(parts=[UserPromptPart(content='Again')])], ModelRequestParameters(), {}
+        )
+    return TypeAdapter(JsonValue).validate_python(to_jsonable_python(sent))
+
+
+def _issued_history(*responses: Sequence[ModelResponsePart], provider: str) -> list[ModelMessage]:
+    """A history of consecutive `provider` responses, each followed by the results of its tool calls."""
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='Look it up')])]
+    for parts in responses:
+        history.append(ModelResponse(parts=list(parts), provider_name=provider, canonical_system=provider))
+        returns = [
+            ToolReturnPart(tool_name=part.tool_name, content='found', tool_call_id=part.tool_call_id)
+            for part in parts
+            if isinstance(part, ToolCallPart)
+        ]
+        if returns:
+            history.append(ModelRequest(parts=returns))
+    return history
+
+
+_SIGNED = {'thought_signature': 'c2ln'}
+_PHASED = {'phase': 'commentary'}
+
+
+def _signed_call(signed: bool = True) -> ToolCallPart:
+    return ToolCallPart(
+        'lookup',
+        {'q': 1},
+        tool_call_id='call-1',
+        provider_name='google' if signed else None,
+        provider_details=_SIGNED if signed else None,
+    )
+
+
+RELOAD_CASES = {
+    'signed-text-and-call': _issued_history(
+        [TextPart('Let me check.', provider_name='google', provider_details=_SIGNED), _signed_call()],
+        provider='google',
+    ),
+    'signed-empty-text-and-call': _issued_history(
+        [TextPart('', provider_name='google', provider_details=_SIGNED), _signed_call()], provider='google'
+    ),
+    'signed-empty-text-and-unsigned-call': _issued_history(
+        [TextPart('', provider_name='google', provider_details=_SIGNED), _signed_call(signed=False)],
+        provider='google',
+    ),
+    'signed-empty-text-only': _issued_history(
+        [TextPart('', provider_name='google', provider_details=_SIGNED)], provider='google'
+    ),
+    'signed-empty-response-then-call-response': _issued_history(
+        [TextPart('', provider_name='google', provider_details=_SIGNED)], [_signed_call()], provider='google'
+    ),
+    'phased-empty-text-and-call': _issued_history(
+        [
+            TextPart('', provider_name='openai', provider_details=_PHASED),
+            ToolCallPart('lookup', {'q': 1}, tool_call_id='call-1', provider_name='openai'),
+        ],
+        provider='openai',
+    ),
+}
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.skipif(not bedrock_imports_successful(), reason='bedrock not installed')
+@pytest.mark.parametrize('target', ['google', 'openai-chat', 'openai-responses', 'bedrock'])
+@pytest.mark.parametrize('case', RELOAD_CASES)
+async def test_reload_sends_what_main_sends_besides_provider_data(
+    allow_model_requests: None, mocker: MockerFixture, case: str, target: str
+) -> None:
+    """After a round trip, a request differs from the request without the carrier only by provider data.
+
+    The carrier decorates the parts the load builds anyway: it adds a part's provider fields, such as Gemini's
+    signatures, and never adds, drops or reshapes a part, so a history that moves to another provider, as with a
+    `FallbackModel` from Google to Bedrock, is sent as before. A reload at 0.1.10 carries nothing, which is what the
+    request is compared with. The same mocked clients take both, as the claim is that two renderings match.
+    """
+    history = RELOAD_CASES[case]
+    carried = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+    uncarried = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.10'))
+
+    assert _without_provider_data(await _request_to(target, carried, mocker)) == _without_provider_data(
+        await _request_to(target, uncarried, mocker)
+    )
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not native_computer_imports_successful(), reason='openai or anthropic not installed')
+@pytest.mark.parametrize('provider', ['openai', 'anthropic'])
+def test_reload_leaves_a_computer_call_without_its_replay_data(provider: str) -> None:
+    """A computer call reloads as a plain call, so a model isn't told its own call ran.
+
+    OpenAI and Anthropic send a `computer` call back as the item or block the provider issued when the part's
+    `provider_details` hold it, which differs from the plain call the same history sends without the carrier. The
+    carrier decorates and never reshapes, so it leaves those details off every computer call.
+    """
+    if provider == 'openai':
+        item = ResponseComputerToolCall(
+            id='cu_1',
+            call_id='call-1',
+            actions=[OpenAIClick(type='click', x=10, y=20, button='left')],
+            pending_safety_checks=[],
+            status='completed',
+            type='computer_call',
+        )
+        call = ComputerCallPart(
+            'computer',
+            {'actions': [{'type': 'click', 'x': 10, 'y': 20, 'button': 'left', 'count': 1}]},
+            tool_call_id='call-1',
+            provider_name='openai',
+            provider_details={'computer_call': item.model_dump(mode='json', exclude_none=True)},
+        )
+    else:
+        block = ComputerBlock(id='call-1', name='computer', input={'action': 'left_click', 'coordinate': [10, 20]})
+        call = AnthropicNativeComputer('computer', 'computer_20250124', (1280, 800)).map_computer_call(
+            block, 'anthropic'
+        )
+    history = _issued_history([call], provider=provider)
+
+    def reloaded_call(ag_ui_version: str) -> ToolCallPart:
+        with warnings.catch_warnings():
+            # Below 0.1.11 a typed part loses its `tool_kind`, which `dump_messages` warns about on `main` too.
+            warnings.filterwarnings('ignore', 'ag-ui-protocol 0.1.10 predates', UserWarning)
+            reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version=ag_ui_version))
+        response = reloaded[1]
+        assert isinstance(response, ModelResponse)
+        (part,) = response.parts
+        assert isinstance(part, ToolCallPart)
+        return part
+
+    assert (reloaded_call('0.1.11').provider_name, reloaded_call('0.1.11').provider_details) == (None, None)
+    assert reloaded_call('0.1.10').provider_details is None
+    if provider == 'openai':
+        assert openai_stored_computer_call(reloaded_call('0.1.11')) is None
 
 
 def _stamped_script(messages: list[ModelMessage]) -> list[ModelResponsePart]:

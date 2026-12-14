@@ -22,7 +22,7 @@ from pydantic import TypeAdapter, ValidationError
 from ... import ExternalToolset, ToolDefinition
 from ..._mcp_apps import get_mcp_app_tool_result
 from ..._utils import is_str_dict
-from ...computer_use import ComputerCallPart
+from ...computer_use import COMPUTER_KIND
 from ...conversation_store import ConversationEntry, ConversationStore
 from ...exceptions import UserError
 from ...messages import (
@@ -839,11 +839,15 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
           `.provider_name` and `.provider_details` the parts that have either agree on, and none when
           they differ. Parts that have neither don't count, so the merged text can carry fields that
           only some of its parts had.
+        - The `.provider_name` and `.provider_details` of an empty `TextPart` beside tool calls are lost,
+          and so is the part: a load only decorates the parts it builds without the carrier, so a signed
+          empty text that Gemini put beside a function call isn't restored. The function call's own
+          signature is.
         - `ToolCallPart.id` is lost, and so are `.provider_name` and `.provider_details` when
           `ag_ui_version < '0.1.11'`. From 0.1.11 those two ride the `ToolCall`'s `encrypted_value`,
-          except on a computer call with a
-          [`confirmation`][pydantic_ai.computer_use.ComputerCallPart.confirmation]: whether a person
-          confirmed it is on the result's `metadata`, which is lost, so the call reloads without them.
+          except on a computer call, which reloads without them and goes back as a plain call, since
+          its provider's own call is replayed from them and a flagged Gemini call needs the result's
+          `metadata`, which is lost.
         - `ToolCallPart.args` and `NativeToolCallPart.args` that don't parse as a JSON object are
           rewritten to `'{"INVALID_JSON":"<raw args>"}'` (see
           [`args_as_json_str`][pydantic_ai.messages.BaseToolCallPart.args_as_json_str]), so the raw
@@ -1011,15 +1015,20 @@ def _load_assistant_message(assistant_msg: AssistantMessage, context: _LoadMessa
     # An empty answer only marks a response boundary, so content that follows it in the same
     # response replaces it rather than joining it.
     last = builder.messages[-1] if builder.messages else None
-    if (content or tool_calls_list) and isinstance(last, ModelResponse) and last.parts == [TextPart(content='')]:
+    if (
+        (content or tool_calls_list)
+        and isinstance(last, ModelResponse)
+        and len(last.parts) == 1
+        and isinstance(last.parts[0], TextPart)
+        and last.parts[0].content == ''
+    ):
         builder.messages.pop()
     provider = parse_encrypted_text_provider_metadata(
         assistant_msg.encrypted_value if context.use_encrypted_value else None
     )
     # An empty answer still keeps its place as a response, so the request after it doesn't
-    # merge into the one before it. Empty text that carries provider fields, such as a Gemini
-    # thought signature, is kept beside tool calls too.
-    if content or (content == '' and (not tool_calls_list or provider)):
+    # merge into the one before it.
+    if content or (content == '' and not tool_calls_list):
         builder.add(
             TextPart(
                 content=content,
@@ -1487,12 +1496,13 @@ def _dump_thinking_part(part: ThinkingPart, context: _DumpResponseContext) -> No
 
 
 def _dump_tool_call_part(part: ToolCallPart, context: _DumpResponseContext) -> None:
-    # The provider's reply to a call a person had to confirm says whether they did, and that answer is on the result's
-    # `metadata`, which AG-UI doesn't carry. Replayed as the provider's own call, an approved call would be reported as
-    # unconfirmed, so it reloads without its provider fields and goes back as a plain call with its result.
+    # A model sends a computer call back as the item or block its provider issued when `provider_details` hold it,
+    # and Gemini's reply to a flagged call needs the result's `metadata`, which AG-UI doesn't carry. A load only
+    # decorates the parts it builds without the carrier, so a computer call reloads without these fields and goes
+    # back as the plain call and result it would without them.
     provider: PartProviderMetadata = (
         {}
-        if isinstance(part, ComputerCallPart) and part.confirmation is not None
+        if part.tool_kind == COMPUTER_KIND.id
         else part_provider_metadata(part, canonical_system=part_canonical_system(context.msg, part.provider_name))
     )
     context.tool_calls_list.append(
