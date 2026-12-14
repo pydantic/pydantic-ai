@@ -57,6 +57,7 @@ from pydantic_ai_harness.sub_agents import (
 )
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.web.protocol import history_items
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
@@ -580,6 +581,18 @@ async def test_live_partial_tail_is_bounded_without_changing_history() -> None:
     assert not ui.partial_truncated
 
 
+async def test_snapshots_share_history_instead_of_copying_it() -> None:
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
+    record = task()
+    record.messages = [ModelResponse(parts=[TextPart('settled')])]
+    ui.owner.records[record.id] = record
+    await ui.observe(DelegationTaskEvent(task=record, event=PartStartEvent(index=0, part=TextPart('live'))))
+    (snapshot,) = ui.snapshots()
+    assert snapshot.messages[0] is record.messages[0]
+    assert isinstance(live := snapshot.messages[1], ModelResponse) and live.parts == [TextPart('live')]
+    assert len(record.messages) == 1
+
+
 async def test_main_user_interrupt_marks_foreground_child_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1066,7 +1079,7 @@ async def test_a_custom_agent_with_task_control_shows_its_tasks_questions(tmp_pa
         plugins=(),
         usage_limits=None,
         console=Console(file=output, width=200),
-        settings=None,
+        settings=Settings(model=None, permissions='full'),
         store=SettingsStore(tmp_path / 'config.db'),
         builtin_plugins=(),
         project=ProjectSettings(),

@@ -31,7 +31,7 @@ images="$repo/src/pydantic_ai_pax/docs/images"
 tapes=("$@")
 if [ ${#tapes[@]} -eq 0 ]; then
   tapes=(resume model model-add accounts keys plugins set theme spinner system-prompt
-    ask-user shell code-mode rewind usage fork)
+    ask-user shell code-mode rewind usage fork diffs)
 fi
 # The real model renders `hero` and nothing else: the scripted tapes wait on `demo:tour`'s answers.
 if [ "$model" = demo:tour ]; then
@@ -75,7 +75,7 @@ run() {
     PATH="$home/bin:$repo/.venv/bin$tools:/usr/bin:/bin" \
     TERM=xterm-256color COLORTERM=truecolor LANG=en_US.UTF-8 \
     PYTHONPATH="$here" PYTHON_KEYRING_BACKEND=demo_keyring.Keyring \
-    PROJECT="$project" PAX_SHOTS_MODEL="$model" ${key[@]+"${key[@]}"} \
+    PROJECT="$project" PAX_SHOTS_MODEL="$model" PAX_SHOTS_BIN="$repo/.venv/bin" ${key[@]+"${key[@]}"} \
     "$@"
 }
 
@@ -197,9 +197,10 @@ git checkout -q . && git clean -qfd
 # A clear screen and scrollback: no shell prompt above Pax, and VHS's Wait+Screen reads from the top.
 printf '\033[H\033[2J\033[3J'
 # `pax config` refuses run settings, since the agent can run it too; this is the user's own setup.
-python -c "from pydantic_ai_pax.config.settings_store import SettingsStore as S; s = S(); s.set('model', '$PAX_SHOTS_MODEL'); s.reset('run.speculative_code_mode')"
-pax config reset display.theme > /dev/null
-exec pax "$@"
+# By absolute path: VHS's shell puts ~/.local/bin first on `PATH`, where an installed Pax would win.
+"$PAX_SHOTS_BIN/python" -c "from pydantic_ai_pax.config.settings_store import SettingsStore as S; s = S(); s.set('model', '$PAX_SHOTS_MODEL'); s.reset('run.speculative_code_mode')"
+"$PAX_SHOTS_BIN/pax" config reset display.theme > /dev/null
+exec "$PAX_SHOTS_BIN/pax" "$@"
 EOF
 chmod +x "$home/bin/pax-demo"
 # Both projects are trusted, as yours would be, so no tape stops at the trust question.

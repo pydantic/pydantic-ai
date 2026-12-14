@@ -304,6 +304,26 @@ async def test_fallback_reprojects_openai_delta_to_anthropic_tool_addition(allow
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+def test_failed_attempt_span_records_provider_request_id(capfire: CaptureLogfire) -> None:
+    """The attempt span of a model `FallbackModel` moved past keeps the provider's request ID, since `chat` succeeded."""
+
+    def failure_with_request_id(_model_messages: list[ModelMessage], _agent_info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(
+            status_code=500, model_name='test-function-model', body=None, headers={'x-request-id': 'req_123'}
+        )
+
+    fallback_model = FallbackModel(FunctionModel(failure_with_request_id), success_model)
+    agent = Agent(model=fallback_model, capabilities=[Instrumentation(settings=InstrumentationSettings())])
+    agent.run_sync('hello')
+
+    spans = capfire.exporter.exported_spans_as_dict()
+    [attempt] = [s for s in spans if s['name'].startswith('model request attempt ')]
+    assert attempt['attributes']['pydantic_ai.provider.request_id'] == 'req_123'
+    [chat] = [s for s in spans if s['name'].startswith('chat ')]
+    assert 'pydantic_ai.provider.request_id' not in chat['attributes']
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 def test_first_failed_instrumented(capfire: CaptureLogfire) -> None:
     fallback_model = FallbackModel(failure_model, success_model)
     agent = Agent(model=fallback_model, capabilities=[Instrumentation(settings=InstrumentationSettings())])
@@ -690,6 +710,7 @@ async def test_first_failed_instrumented_stream(capfire: CaptureLogfire) -> None
                     'gen_ai.usage.output_tokens': 2,
                     'gen_ai.response.model': 'function::success_response_stream',
                     'gen_ai.client.operation.time_to_first_chunk': IsFloat(),
+                    'gen_ai.response.time_to_first_chunk': IsFloat(),
                     'logfire.json_schema': {
                         'type': 'object',
                         'properties': {
@@ -1158,6 +1179,40 @@ async def test_all_failed_streaming() -> None:
     assert exceptions[0].status_code == 500
     assert exceptions[0].model_name == 'test-function-model'
     assert exceptions[0].body == {'error': 'test error'}
+
+
+@pytest.mark.parametrize('method', ['stream_response', 'stream_output', 'stream_text'])
+async def test_fallback_exception_group_survives_debounce(
+    method: Literal['stream_response', 'stream_output', 'stream_text'],
+) -> None:
+    def failing(name: str) -> FunctionModel:
+        async def stream(_messages: list[ModelMessage], _agent_info: AgentInfo) -> AsyncIterator[str]:
+            raise ModelAPIError(name, 'Connection was closed')
+            yield ''  # pragma: no cover
+
+        return FunctionModel(stream_function=stream, model_name=name)
+
+    agent = Agent(FallbackModel(failing('first'), failing('second')))
+
+    # `run_stream()` would raise on entry, before the debounced iterator exists; `node.stream()` doesn't.
+    async with agent.iter('hello') as agent_run:
+        node = agent_run.next_node
+        assert Agent.is_user_prompt_node(node)
+        node = await agent_run.next(node)
+        assert Agent.is_model_request_node(node)
+        with pytest.raises(FallbackExceptionGroup) as exc_info:
+            async with node.stream(agent_run.ctx) as stream:
+                iterators: dict[str, Callable[..., AsyncIterator[object]]] = {
+                    'stream_response': stream.stream_response,
+                    'stream_output': stream.stream_output,
+                    'stream_text': stream.stream_text,
+                }
+                await anext(iterators[method](debounce_by=0.1))
+
+    group = exc_info.value
+    assert [attempt.model_name for attempt in group.attempts] == ['first', 'second']
+    assert all(attempt.outcome == 'error' for attempt in group.attempts)
+    assert [type(error) for error in group.exceptions] == [ModelAPIError, ModelAPIError]
 
 
 async def failure_before_first_event_stream(
@@ -1862,6 +1917,7 @@ Don't include any text or Markdown fencing before or after.
                         {'role': 'assistant', 'parts': [{'type': 'text', 'content': '{"bar":"baz"}'}]}
                     ],
                     'gen_ai.system_instructions': [{'type': 'text', 'content': 'Be kind'}],
+                    'pydantic_ai.instructions': [{'source': {'kind': 'agent'}, 'name': None, 'dynamic': False}],
                     'gen_ai.usage.input_tokens': 51,
                     'gen_ai.usage.output_tokens': 4,
                     'gen_ai.response.model': 'function:prompted_output_func:',
@@ -1871,6 +1927,7 @@ Don't include any text or Markdown fencing before or after.
                             'gen_ai.input.messages': {'type': 'array'},
                             'gen_ai.output.messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'model_request_parameters': {'type': 'object'},
                         },
                     },
@@ -1899,11 +1956,13 @@ Don't include any text or Markdown fencing before or after.
                     ],
                     'final_result': {'bar': 'baz'},
                     'gen_ai.system_instructions': [{'type': 'text', 'content': 'Be kind'}],
+                    'pydantic_ai.instructions': [{'source': {'kind': 'agent'}, 'name': None, 'dynamic': False}],
                     'logfire.json_schema': {
                         'type': 'object',
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'final_result': {'type': 'object'},
                         },
                     },

@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeGuard
 
 from typing_extensions import TypeIs
 
-from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelRequestPart, ModelResponsePart
+from pydantic_ai.messages import (
+    CompactionPart,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponsePart,
+    SystemPromptPart,
+)
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness._provenance import harness_origin
 
 SUMMARY_METADATA_KEY = 'pydantic-ai-harness.compaction.summary.v1'
 """`CompactionPart.metadata` key marking a summary `SummarizingCompaction` wrote.
@@ -36,6 +43,8 @@ class WrittenSummary:
     created_at: datetime
     summary_calls: int = 1
     """The number of requests the summary was written in; a result recorded before it was kept wrote it in one."""
+    usage: RequestUsage | None = None
+    """The tokens and cost of writing it; a result recorded before it was kept counted them in the run's usage."""
 
 
 def summary_request(summary: str, created_at: datetime | None = None) -> ModelRequest:
@@ -83,14 +92,19 @@ def is_summary_part(part: ModelRequestPart | ModelResponsePart) -> TypeIs[Compac
     )
 
 
-def without_summaries(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """*messages* without the summaries `SummarizingCompaction` wrote, dropping a request left with nothing else."""
-    out: list[ModelMessage] = []
-    for message in messages:
-        if isinstance(message, ModelRequest) and any(is_summary_part(part) for part in message.parts):
-            parts = [part for part in message.parts if not is_summary_part(part)]
-            if not parts:
-                continue
-            message = replace(message, parts=parts)
-        out.append(message)
-    return out
+SUMMARY_PREFIX = 'Summary of previous conversation:\n\n'
+"""The text opening the summary `SystemPromptPart` that earlier releases wrote; summaries are now a `CompactionPart`."""
+
+
+def is_legacy_summary(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[SystemPromptPart]:
+    """Whether *part* is a summary written by a release that stored it as a system prompt.
+
+    Recognized by its text, since those releases set no metadata on it, so a user system prompt that opens with the
+    same sentence counts too. A system prompt a harness capability marked with its `origin`, such as a lasting
+    `SystemReminders` reminder, is that capability's and never a summary.
+    """
+    return (
+        isinstance(part, SystemPromptPart)
+        and part.content.startswith(SUMMARY_PREFIX)
+        and harness_origin(part.metadata) is None
+    )

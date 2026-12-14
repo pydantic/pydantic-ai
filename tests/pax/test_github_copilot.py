@@ -28,7 +28,7 @@ from pydantic_ai_pax import chat
 from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.config.credential_store import credentials_path, load_codex_credentials, save_codex_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import github_copilot
+from pydantic_ai_pax.models import SignInCancelled, github_copilot
 from pydantic_ai_pax.models.model_catalog import github_copilot_models
 from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, open_add_model_menu
 from tests.pax.dialog_script import Back, ScriptedDialogs
@@ -353,6 +353,7 @@ async def test_cancelled_login_adds_no_models(
         ['github-copilot'], codex=CodexAuth(QUIET), store=store, dialogs=ScriptedDialogs([Back()])
     )
     assert message == github_copilot.CANCELLED
+    assert isinstance(message, SignInCancelled)
     assert requests == []
     assert store.models() == []
 
