@@ -2,6 +2,7 @@
 
 import gc
 import io
+import re
 import weakref
 from collections import deque
 from collections.abc import Iterable
@@ -15,6 +16,7 @@ from rich.text import Span, Text
 from termflow.ansi.utils import visible_length
 from termflow.themes import PALETTES
 
+from pydantic_ai.messages import TextPart
 from pydantic_ai_pax.ui.prompt.prompt_transcript import (
     DROP,
     PREVIEW,
@@ -22,6 +24,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import (
     TranscriptBuffer,
     TranscriptDecoder,
     render_ansi,
+    replay_osc,
     style_prefix,
 )
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
@@ -101,6 +104,9 @@ def test_hyperlinks_survive_wrapping_and_replay(*, terminator: str, split: bool)
 
 @pytest.mark.parametrize('payload', ['52;c;Y2xpcGJvYXJk', '0;title', '8;malformed', '8;;https://bad\x01url'])
 def test_replay_drops_other_or_malformed_osc(*, payload: str) -> None:
+    match = re.fullmatch(r'\x1b\]([^\x07\x1b]*)\x1b\\', f'\x1b]{payload}\x1b\\')
+    assert match is not None
+    assert replay_osc(match) == ''
     buffer = TranscriptBuffer()
     buffer.write(f'before\x1b]{payload}\x1b\\after')
     snapshot = buffer.frame(width=80, height=10)
@@ -643,6 +649,25 @@ def test_branding_keeps_its_colours_when_the_theme_changes() -> None:
         ]
 
 
+def test_transcript_drops_tmux_passthrough_and_title_stack_controls() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('hello \x1bPtmux;\x1b\x1b]9;Task finished.\x07\x1b\\\x1b[22;0t\x1b]0;Tab\x07\x1b[23;0tworld\n')
+    assert [Text.from_ansi(row).plain for row in buffer.frame(width=80, height=5).rows] == ['hello world', '']
+
+
+def test_transcript_split_tmux_passthrough_preserves_following_text() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('before \x1bPtmux;\x1b\x1b]9;Task finished.\x07')
+    buffer.write('\x1b\\after\n')
+    assert [Text.from_ansi(row).plain for row in buffer.frame(width=80, height=5).rows] == ['before after', '']
+
+    block = _block(buffer)
+    block.write('part \x1bPtmux;\x1b\x1b]9;4;3\x07')
+    block.write('\x1b\\done\n')
+    block.freeze()
+    assert [Text.from_ansi(row).plain for row in buffer.rows(1, width=80)] == ['part done']
+
+
 def _cached_rows(buffer: TranscriptBuffer) -> int:
     return buffer._cached_rows  # pyright: ignore[reportPrivateUsage]
 
@@ -907,6 +932,17 @@ def test_transcript_eviction_releases_an_evicted_blocks_cache() -> None:
     del evicted
     gc.collect()
     assert evicted_ref() is None
+
+
+def test_part_ignores_an_id_the_buffer_no_longer_holds() -> None:
+    buffer = TranscriptBuffer(max_lines=2, max_chars=10_000)
+    for name in ('old', 'middle', 'newest'):
+        block = _block(buffer)
+        block.part = TextPart(content=name)
+        block.write(f'{name}\n')
+    assert buffer.ids().start > 0, 'the oldest answer was evicted'
+    assert buffer.part(0) is None, 'an evicted id must not index a newer answer'
+    assert buffer.part(buffer.end) is None
 
 
 def test_rebind_restores_row_cache_budget_enforcement() -> None:

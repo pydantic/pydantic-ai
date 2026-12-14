@@ -52,7 +52,13 @@ from ..._utils import (
     number_to_datetime,
 )
 from ..._warnings import alias_deprecated_hooks
-from ...exceptions import ModelEmptyResponseError, ModelInvalidResponseError, ModelRequestRejectedError, UserError
+from ...exceptions import (
+    ModelEmptyResponseError,
+    ModelInvalidResponseError,
+    ModelRequestRejectedError,
+    UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
+)
 from ...messages import (
     AudioUrl,
     BinaryContent,
@@ -356,9 +362,22 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         with a 400 (verified live on every GPT-5.6, GPT-6, GPT-6.1 and GPT-6.2 model), while the Responses API on the same
         models accepts it, and the providers declare their tiers per model rather than per API.
 
-        `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
+        `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule. On
+        `OpenAIProvider`, documents are narrowed to PDF and text types, which Chat Completions accepts.
         """
         profile = merge_profile(profile, ModelProfile(supports_compaction_on_demand=False))
+        if self._provider.name == 'openai':
+            # OpenAI's Chat Completions takes PDF as its only `file` type, answering Word, Excel and PowerPoint with a 400,
+            # where the Responses API reads them (`tests/models/test_file_format_support.py`). Text documents are
+            # inlined into the prompt, so they stay. Set here so a user's `profile=` can still opt back in.
+            document_media_types = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            profile = merge_profile(
+                profile,
+                ModelProfile(
+                    supported_document_media_types=document_media_types
+                    & (TEXT_DOCUMENT_MEDIA_TYPES | {'application/pdf'})
+                ),
+            )
         if 'deprecation' in profile and is_azure(self._provider.client, self._provider.name):
             profile = merge_profile(profile, ModelProfile(deprecation=None))
         retentions = profile.get('supported_cache_retentions', ())
@@ -1560,7 +1579,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 type='file',
             )
         elif item.is_video:
-            raise NotImplementedError('VideoUrl is not supported in OpenAI Chat Completions user prompts')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'video_input', 'VideoUrl is not supported in OpenAI Chat Completions user prompts'
+            )
         else:  # pragma: no cover
             raise RuntimeError(f'Unsupported binary content type: {item.media_type}')
 
@@ -1622,7 +1643,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
     async def _map_video_url_item(self, item: VideoUrl) -> ChatCompletionContentPartParam:
         """Map a VideoUrl to a chat completion content part."""
-        raise NotImplementedError('VideoUrl is not supported in OpenAI Chat Completions user prompts')
+        raise _FeatureUnsupportedNotImplementedError(
+            self.model_name, 'video_input', 'VideoUrl is not supported in OpenAI Chat Completions user prompts'
+        )
 
     async def _map_content_item(
         self,

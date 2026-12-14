@@ -38,7 +38,6 @@ from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._inherited_settings import inherit_run_model_settings, inherited_settings_adapter
 from pydantic_ai_harness.compaction._handler import (
     context_for_compaction,
@@ -218,7 +217,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
 
     def _check_durable_id(self, ctx: RunContext[AgentDepsT]) -> None:
         """Ask for an `id` when a durable run would record a nested strategy under it and there is none."""
-        if self.id is None and self._holds_durable_strategy() and in_durable_context(ctx):
+        if self.id is None and self._holds_durable_strategy() and ctx.durability.active:
             name = type(self).__name__
             raise UserError(
                 f'`{name}` holds a strategy with durable operations, such as `SummarizingCompaction`, so under '

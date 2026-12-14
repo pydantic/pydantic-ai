@@ -259,7 +259,9 @@ def _is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[Abstrac
     return isinstance(capability, AbstractCapability)
 
 
-def _leaves(granted: Sequence[AgentCapability[AgentDepsT]] | None) -> list[AbstractCapability[AgentDepsT]] | None:
+def capability_leaves(
+    granted: Sequence[AgentCapability[AgentDepsT]] | None,
+) -> list[AbstractCapability[AgentDepsT]] | None:
     """Every capability `granted` binds, groups such as an agent's root capability flattened.
 
     `None` when `granted` is unknown or holds a capability function, which only resolves at run time.
@@ -304,13 +306,13 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
     tools = set(file_system.tools)
     if file_system.allowed_patterns or file_system.denied_patterns or 'read_file' not in tools:
         return None
-    if _guarded(leaves, _READ_TOOLS):
+    if guarded_tools(leaves, _READ_TOOLS):
         return None
     writable = (
         'write_file' in tools
         and not file_system.read_only
         and not file_system.read_only_patterns
-        and not _guarded(leaves, _WRITING_TOOLS)
+        and not guarded_tools(leaves, _WRITING_TOOLS)
     )
     return 'read-write' if writable else 'read-only'
 
@@ -321,8 +323,11 @@ _READ_TOOLS = frozenset({'read_file'})
 _WRITING_TOOLS = frozenset({'write_file', 'edit_file', 'create_directory', 'shell', 'run_code'})
 """Tools whose guard a writable mount would bypass; eager `pathlib` writes run before `run_code`'s."""
 
+HOST_GUARDED_TOOLS = _READ_TOOLS | _WRITING_TOOLS
+"""File, shell, and `run_code` tools whose guards host-level Python execution could bypass."""
 
-def _guarded(leaves: Sequence[AbstractCapability[AgentDepsT]], names: frozenset[str]) -> bool:
+
+def guarded_tools(leaves: Sequence[AbstractCapability[AgentDepsT]], names: frozenset[str]) -> bool:
     """Whether a `ToolGuardrail`, `ToolCallJudge` or `Hooks` may check or hide any tool in `names`."""
     return any(_checks(leaf, names) for leaf in leaves)
 
@@ -480,7 +485,7 @@ class WorkspaceCodeMode(CodeMode[AgentDepsT]):
         return _MountWorkspace(code_mode, mode=self.mount_mode, permissions=self.permissions)
 
 
-def _sandboxed(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
+def sandboxed_tool(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
     """Every tool except `NATIVE_TOOLS` and, in a run that prompts a task, the delegate tool its script calls."""
     if tool_def.name in NATIVE_TOOLS:
         return False
@@ -719,12 +724,12 @@ def speculative_capabilities(
     sandbox mount follows their `FileSystem` and guardrails. `repl_states` keeps each session's REPL
     between prompts; without it the REPL ends with the run.
     """
-    leaves = _leaves(granted)
+    leaves = capability_leaves(granted)
     mode = _mount_mode(leaves)
     permissions = tuple(leaf for leaf in leaves or () if isinstance(leaf, Permissions)) or None
     return [
         WorkspaceCodeMode(
-            tools=_sandboxed,
+            tools=sandboxed_tool,
             # `SpeculativeExecution.prepare_tools` writes the declarations from `SPECULATIVE_TOOLS`.
             speculate='declared' if speculate else None,
             # Eager runs each streamed statement as it closes; speculation launches the

@@ -8,7 +8,7 @@ from `PATH`, runs as it would.
 import io
 import stat
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -16,12 +16,19 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, LocalWorkspace
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CombinedCapability,
+    DynamicCapability,
+    LocalWorkspace,
+)
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
+from pydantic_ai_harness import Coder, Shell, SSHWorkspace
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session
 from pydantic_ai_pax.app import create_stock_agent
@@ -43,6 +50,7 @@ from pydantic_ai_pax.runtime.session import (
     wrapped_shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.rendering.status import Status
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='bubblewrap and its launcher need a POSIX shell')
@@ -204,7 +212,7 @@ async def test_an_agent_that_sandboxes_its_own_workspace_keeps_its_sandbox(
     """Bubblewrap leaves the agent's own wrapper as it is, grouped or not, rather than wrap its workspace again."""
     probe = Probe()
     own = LocalWorkspace[None](folder)
-    sandboxed = BubblewrappedWorkspace[None](CombinedCapability([own]) if grouped else own, network=False)
+    sandboxed = BubblewrappedWorkspace[None](CombinedCapability([own]) if grouped else own, allow_internet_access=False)
     agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[sandboxed])
     loaded = load(folder, {'bubblewrap': True})
     session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)
@@ -289,14 +297,18 @@ async def test_a_run_on_another_system_fails_rather_than_run_unwrapped(
 
 
 def bang_shell(
-    loaded: LoadedPlugin[None], folder: Path, tmp_path: Path, agent: Agent[None, str] | None = None
+    loaded: LoadedPlugin[None],
+    folder: Path,
+    tmp_path: Path,
+    agent: Agent[None, str] | None = None,
+    extra: Sequence[AgentCapability[None]] = (),
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     """A headless shell on `folder` with the plugin's capabilities, for `!` lines."""
     output = io.StringIO()
     shell = create_shell(
         agent or Agent(TestModel(), deps_type=type(None)),
         deps=None,
-        plugins=loaded.capabilities,
+        plugins=[*loaded.capabilities, *extra],
         usage_limits=None,
         console=Console(file=output, force_terminal=False, width=200),
         settings=Settings(model='test'),
@@ -320,6 +332,16 @@ def saved_prompts(shell: SessionRuntime[None, str]) -> list[str]:
     ]
 
 
+def saved_shell_outputs(shell: SessionRuntime[None, str]) -> list[ShellOutputPart]:
+    return [
+        part
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ShellOutputPart)
+    ]
+
+
 async def test_shell_lines_run_in_bubblewrap(
     folder: Path, bwrap_log: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -337,12 +359,17 @@ async def test_shell_lines_run_in_bubblewrap(
     assert '!! needs this terminal, which the bubblewrap wrapper does not have. Nothing ran.' in text
     assert (folder / 'made').exists()
     assert saved_prompts(shell) == [
+        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n$ pwd -P',
         'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
-        f'$ pwd -P\nExit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
-        '$ echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3\nExit code 3\n\nstdout:\n\n\nstderr:\nseen:\n',
-        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n'
-        '$ touch made\nExit code 0\n\nstdout:\n\n\nstderr:\n',
+        '$ echo "$PAX_VISIBLE:$OPENAI_API_KEY" >&2; exit 3',
+        'The user ran a shell command in the bubblewrap wrapper (not an agent tool call):\n$ touch made',
+    ]
+    outputs = saved_shell_outputs(shell)
+    assert all(part.source.authority == 'none' for part in outputs)
+    assert [part.content for part in outputs] == [
+        f'Exit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
+        'Exit code 3\n\nstdout:\n\n\nstderr:\nseen:\n',
+        'Exit code 0\n\nstdout:\n\n\nstderr:\n',
     ]
     args = bwrap_log.read_text(encoding='utf-8').splitlines()
     # Probed once with `true`, then one launch per command that ran: none for the refused `!!`.
@@ -403,6 +430,162 @@ async def test_a_shell_line_runs_unwrapped_where_the_agents_commands_do(
 
     assert 'Shell command and output saved for the next prompt' in output.getvalue()
     assert (folder / 'ran').exists() and not bwrap_log.exists()
+
+
+class RemoteGroup(CombinedCapability[None]):
+    """A group that supplies its own workspace, as a sandbox bundle might."""
+
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:  # pragma: no cover
+        raise AssertionError('a `!` line never opens it')
+
+
+@pytest.mark.parametrize('bubblewrap_on', [False, True])
+async def test_a_shell_line_never_runs_here_when_the_agents_workspace_is_elsewhere(
+    folder: Path, tmp_path: Path, bubblewrap_on: bool
+) -> None:
+    """An `--agent` whose workspace is not on this machine gets its `!` lines refused, not run in the launch folder."""
+    agent = Agent(
+        TestModel(), deps_type=type(None), capabilities=[SSHWorkspace('build@remote.example', working_dir='/srv/app')]
+    )
+    shell, output = bang_shell(load(folder, {'bubblewrap': bubblewrap_on}), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert (
+        "This conversation's commands run in SSHWorkspace, which `!` lines cannot reach. Nothing ran."
+        in output.getvalue()
+    )
+    assert saved_prompts(shell) == []
+    assert not (folder / 'ran').exists()
+
+
+async def test_a_run_level_group_that_supplies_the_workspace_refuses_shell_lines(folder: Path, tmp_path: Path) -> None:
+    """A group subclass passed to the run that supplies its own workspace refuses `!` lines, naming it."""
+    shell, output = bang_shell(load(folder), folder, tmp_path, extra=[RemoteGroup([])])
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert (
+        "This conversation's commands run in RemoteGroup, which `!` lines cannot reach. Nothing ran."
+        in output.getvalue()
+    )
+    assert saved_prompts(shell) == []
+    assert not (folder / 'ran').exists()
+
+
+async def test_a_conversation_workspace_that_supplies_none_runs_shell_lines_here(folder: Path, tmp_path: Path) -> None:
+    """A `ConversationWorkspace` decides where its lines run; one that names no place keeps them on this machine."""
+
+    class Always(ConversationWorkspace[None]):
+        def supplies(self, messages: Sequence[ModelMessage]) -> bool:
+            return True
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[Always()])
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert 'Shell command and output saved for the next prompt' in output.getvalue()
+    assert (folder / 'ran').exists()
+
+
+def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:  # pragma: no cover
+    """A capability function, whose workspace is known only once a run starts."""
+    return None
+
+
+@pytest.mark.parametrize(
+    ('extra', 'refused'),
+    [
+        pytest.param([RemoteGroup([], defer_loading=True)], True, id='deferred-group'),
+        pytest.param([later, RemoteGroup([])], True, id='capability-function-then-group'),
+        pytest.param([LocalWorkspace(Path.cwd()), RemoteGroup([])], False, id='local-workspace-then-group'),
+    ],
+)
+async def test_the_first_workspace_supplier_decides_where_a_shell_line_runs(
+    folder: Path, tmp_path: Path, extra: list[AgentCapability[None]], refused: bool
+) -> None:
+    """A group counts loaded or not, as for `supplies_workspace`; a capability function is passed over; a local
+    workspace first keeps the line here."""
+    shell, output = bang_shell(load(folder), folder, tmp_path, extra=extra)
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    refusal = "This conversation's commands run in RemoteGroup, which `!` lines cannot reach. Nothing ran."
+    assert (refusal in output.getvalue()) is refused
+    assert (folder / 'ran').exists() is not refused
+
+
+async def test_a_capability_function_first_does_not_let_a_shell_line_run_here(folder: Path, tmp_path: Path) -> None:
+    """A capability function's workspace is known only once a run starts; the `SSHWorkspace` after it still refuses."""
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[later, SSHWorkspace('build@remote.example', working_dir='/srv/app')],
+    )
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert (
+        "This conversation's commands run in SSHWorkspace, which `!` lines cannot reach. Nothing ran."
+        in output.getvalue()
+    )
+    assert not (folder / 'ran').exists()
+
+
+@pytest.mark.parametrize('make', [Coder, Shell], ids=['coder', 'shell'])
+async def test_a_shell_line_runs_here_when_a_harness_capability_has_a_working_dir(
+    folder: Path, tmp_path: Path, make: type[Coder[None]] | type[Shell[None]]
+) -> None:
+    """`working_dir=` gives the agent a workspace on this machine, so its `!` lines run here as before."""
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[make(working_dir=folder)])
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert 'Shell command and output saved for the next prompt' in output.getvalue()
+    assert (folder / 'ran').exists()
+
+
+async def test_a_run_level_workspace_with_the_same_id_lets_a_shell_line_run_here(folder: Path, tmp_path: Path) -> None:
+    """A run-level `LocalWorkspace` replaces the agent's `SSHWorkspace` with the same `id`, so the line runs here."""
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[SSHWorkspace('build@remote.example', working_dir='/srv/app', id='ws')],
+    )
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent, extra=[LocalWorkspace(folder, id='ws')])
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert 'Shell command and output saved for the next prompt' in output.getvalue()
+    assert (folder / 'ran').exists()
+
+
+async def test_a_shell_line_runs_here_in_the_agents_own_local_workspace(folder: Path, tmp_path: Path) -> None:
+    """An `--agent` whose `LocalWorkspace` is on this machine keeps running its `!` lines here."""
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[LocalWorkspace(folder)])
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert 'Shell command and output saved for the next prompt' in output.getvalue()
+    assert (folder / 'ran').exists()
 
 
 @pytest.mark.parametrize(
@@ -656,6 +839,14 @@ def test_a_conversation_workspace_wraps_nothing_by_default(folder: Path) -> None
     assert runs_unwrapped([plain], [], folder=None, attaches=True)
     assert shell_line_workspace([plain], []) is None
     assert wrapped_shell_line_workspace([plain], folder, folder) is None
+
+
+def test_a_capability_function_first_runs_unwrapped_only_beside_a_bare_workspace(folder: Path) -> None:
+    """What a capability function supplies is known only once the run starts, so a bare workspace beside it counts."""
+    dynamic = DynamicCapability[None](lambda ctx: LocalWorkspace[None](folder))
+    own = LocalWorkspace[None](folder)
+    assert runs_unwrapped([dynamic, own], [], folder=folder, attaches=True)
+    assert not runs_unwrapped([dynamic, BubblewrappedWorkspace[None](own)], [], folder=folder, attaches=True)
 
 
 def test_a_wrapper_that_does_not_wrap_shell_lines_refuses_them(folder: Path) -> None:

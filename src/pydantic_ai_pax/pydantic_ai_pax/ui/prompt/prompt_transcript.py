@@ -15,10 +15,12 @@ from rich.style import Style
 from rich.text import Text
 from termflow.ansi.utils import ANSI_ESCAPE_RE, visible_length
 
+from pydantic_ai.messages import TextPart
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.recolor import recolor
+from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
 
-# Rich does not recognize palette OSC commands and renders their payload as text.
+# Rich does not recognize OSC commands and renders their payload as text.
 _OSC = re.compile(r'\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)')
 PREVIEW, DROP = '\ufdd2', '\ufdd3'
 """Marks in a Markdown part's stream: what follows `PREVIEW` shows until `DROP` removes it.
@@ -38,6 +40,12 @@ def replay_osc(match: re.Match[str]) -> str:
         if separator and (not url or url.isprintable()):
             return f'\x1b]8;;{url}\x1b\\'
     return ''
+
+
+def _strip_terminal_controls(text: str) -> str:
+    """Drop terminal-only DCS/CSI/OSC controls while keeping safe OSC 8 hyperlinks."""
+    _, content, tail = scan_terminal_controls(text)
+    return _OSC.sub(replay_osc, content) + tail
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -243,7 +251,7 @@ class _Lines:
 
     def _write(self, text: str) -> None:
         started = self.pending_theme if self.pending else theme.painted_in()
-        self.pending = _OSC.sub(replay_osc, self.pending + text)
+        self.pending = _strip_terminal_controls(self.pending + text)
         *done, self.pending = self.pending.split('\n')
         for line in done:
             decoded = self._decoder.decode_line(line.removesuffix('\r'))[-self.max_chars :]
@@ -316,6 +324,8 @@ class MarkdownBlock(io.StringIO):
         self._render = render
         self.expanded = expanded
         self.details = False
+        self.part: TextPart | None = None
+        """The assistant text part this block shows, set once the part ends."""
         self._key = (width, theme.name())
         self._stream = _Lines(max_chars=max_chars, max_lines=max_lines)
         self.changed: Callable[[], None] = _ignore
@@ -342,6 +352,7 @@ class MarkdownBlock(io.StringIO):
         vars(block).setdefault('_resized_while_streaming', False)
         vars(block).setdefault('expanded', None)
         vars(block).setdefault('details', False)
+        vars(block).setdefault('part', None)
         vars(block).setdefault('_revision', 0)
         vars(block).setdefault('_extra_chars', 0)
         # Blocks from before a reload have no wrap flags, so render their rows again.
@@ -403,6 +414,7 @@ class MarkdownBlock(io.StringIO):
     def clear(self) -> None:
         """Drop this block's rows, e.g. when provisional text folds into a compact process block."""
         self.source = None
+        self.part = None
         self._stream = _Lines(max_chars=self._stream.max_chars, max_lines=self._stream.max_lines)
         self.streaming = False
         self._resized_while_streaming = False
@@ -632,7 +644,7 @@ class TranscriptBuffer:
             text = '\n' + text
             self._discard_until_newline = False
         started = self._pending_theme if self._pending else theme.painted_in()
-        self._pending = _OSC.sub(replay_osc, self._pending + text)
+        self._pending = _strip_terminal_controls(self._pending + text)
         lines = self._pending.split('\n')
         self._pending = lines.pop()
         for line in lines:
@@ -688,6 +700,18 @@ class TranscriptBuffer:
         block.changed = self._watch(block, item=self.end)
         self._append(block)
         return block
+
+    def part(self, item: int) -> TextPart | None:
+        """The assistant text part `item` shows, if it shows a finished one."""
+        if not self._first <= item < self.end:
+            return None
+        entry = self._items[item - self._first]
+        return entry.part if isinstance(entry, MarkdownBlock) else None
+
+    def parts(self) -> list[TextPart]:
+        """The finished assistant text parts retained, oldest first."""
+        parts = {id(part): part for item in self.ids() if (part := self.part(item)) is not None}
+        return list(parts.values())
 
     def toggle_details(self) -> bool:
         """Switch every retained block, and those started later, between its expanded and usual rendering.

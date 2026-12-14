@@ -11,6 +11,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Generator,
+    Iterable,
     Mapping,
     Sequence,
 )
@@ -32,7 +33,7 @@ import anyio
 from opentelemetry.trace import get_current_span
 from pydantic_core import PydanticSerializationError
 
-from pydantic_ai import FunctionToolset, ToolsetTool
+from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
@@ -56,7 +57,11 @@ from pydantic_ai.exceptions import (
     UserError,
     _TokenCountingUnavailableError,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.external_events import _refuse_unsupported_external_events  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.external_events import (
+    ExternalEventWaiter,
+    _refuse_unsupported_external_events,  # pyright: ignore[reportPrivateUsage]
+    external_event_scope,
+)
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     AgentStreamEvent,
@@ -108,6 +113,9 @@ from ._capability_operation import (
     call_declaration,
     capability_operation_result_type,
     collect_capability_operations,
+    dispatches_history_processed,
+    history_processed_scope,
+    operation_capability,
     recover_capability,
 )
 from ._engine_support import dump_function_call_args
@@ -158,6 +166,7 @@ from ._toolset import (
     ToolConfig,
     apply_unit_side_effects,
     call_dynamic_tool,
+    discovered_fingerprint_of,
     get_dynamic_tools,
     guard_run_context,
     opts_out_of_durable_unit,
@@ -729,6 +738,10 @@ def _project_request_context(args: tuple[Any, ...], kwargs: dict[str, Any]) -> t
     )
 
 
+def _type_names(capabilities: Iterable[AbstractCapability[Any]]) -> str:
+    return ', '.join(sorted(type(capability).__name__ for capability in capabilities))
+
+
 def _operation_capability_id(capability: AbstractCapability[Any]) -> str | None:
     """The `id` a capability's durable operations bind under, or `None` for an id-less one that opted out of binding."""
     if capability.id is not None:
@@ -866,6 +879,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self._bound_event_operation: BoundDurableOperation[EventStreamHandlerParams, Any, None] | None = None
         self._bound_capability_operations: dict[tuple[str, str], CapabilityBoundOperation] = {}
         self._capability_declarations: dict[tuple[str, str], CapabilityMethodDeclaration] = {}
+        self._stand_in_capability_ids: frozenset[str] = frozenset()
         self._bound_workspace_operation: BoundDurableOperation[WorkspaceCallParams, Any, WorkspaceCallResult] | None = (
             None
         )
@@ -1077,11 +1091,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     def _bind_capability_operations(self, agent: AbstractAgent[AgentDepsT, Any]) -> None:
         self._bound_capability_operations = {}
         self._capability_declarations = {}
+        stand_in_capability_ids: set[str] = set()
         backend = self.get_durable_operation_backend()
         for capability in leaf_capabilities(agent.root_capability):
-            declarations = collect_capability_operations(capability)
+            declaring = operation_capability(capability)
+            declarations = collect_capability_operations(declaring)
             if not declarations or (capability_id := _operation_capability_id(capability)) is None:
                 continue
+            if declaring is not capability:
+                stand_in_capability_ids.add(capability_id)
             for operation_name, declaration in declarations.items():
                 key = (capability_id, operation_name)
 
@@ -1113,7 +1131,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                                 HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
                             )
                             usage_before = copy.copy(durable_ctx.usage)
-                            with recording_unit_side_effects() as effects:
+                            with recording_unit_side_effects() as effects, history_processed_scope(params):
                                 result = await call_declaration(
                                     declaration,
                                     recovered,
@@ -1151,6 +1169,16 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 )
                 self._bound_capability_operations[key] = backend.bind(operation)
                 self._capability_declarations[key] = declaration
+        self._stand_in_capability_ids = frozenset(stand_in_capability_ids)
+
+    def _dispatches_wrapped_capability_operations_in_run(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether this run dispatches the operations of a capability a `WrapperCapability` stands in for.
+
+        Asked inside the durable container as the run installs its dispatchers, before any hook can dispatch, and
+        only when such a wrapper is bound, so other runs record nothing for it. An engine answers `False` for a
+        container recorded while those operations ran inline in it, so it replays as recorded.
+        """
+        return True
 
     def _prepare_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         """Register dispatchers on `RunContext` for worker-side and per-run capability recovery."""
@@ -1174,9 +1202,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 "capability's `id`: it identifies the capability across the run, and persisted "
                 'operation identity and worker-side recovery are built on it.'
             )
+        inline = (
+            self._stand_in_capability_ids
+            if self._stand_in_capability_ids and not self._dispatches_wrapped_capability_operations_in_run(ctx)
+            else frozenset[str]()
+        )
         for capability_id, capability in run_capabilities.items():
             for bound_capability_id, operation_name in self._bound_capability_operations:
-                if capability_id != bound_capability_id:
+                if capability_id != bound_capability_id or capability_id in inline:
                     continue
 
                 async def dispatch(
@@ -1219,7 +1252,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return await bind_declaration_body(declaration, capability)(*args, **kwargs)
         if in_durable_unit():
             # The body runs as the capability, as it would in its own unit, so the events it emits
-            # are its own rather than those of the capability whose tool called it.
+            # are its own rather than those of the capability whose tool called it. A wrapper standing in
+            # for the declaring capability is the one named, as it would be inline: it carries the lower
+            # of their authorities.
             args = tuple(_as_capability(value, capability) for value in args)
             kwargs = {key: _as_capability(value, capability) for key, value in kwargs.items()}
             return await bind_declaration_body(declaration, capability)(*args, **kwargs)
@@ -1235,7 +1270,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             result = cast(
                 CapabilityOperationResult[Any],
                 await self._bound_capability_operations[key](
-                    CapabilityOperationParams(run_context=ctx, arguments=arguments, model_id=model_id)
+                    CapabilityOperationParams(
+                        run_context=ctx,
+                        arguments=arguments,
+                        model_id=model_id,
+                        history_processed=dispatches_history_processed(declaration, capability),
+                    )
                 ),
             )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
@@ -1360,22 +1400,56 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], capabilities: Sequence[AbstractCapability[AgentDepsT]]
     ) -> None:
         """Reject capabilities added per-run inside a durable workflow or flow."""
-        if not self.in_durable_context or not isinstance(
-            self.get_durable_operation_backend(), RegisteredOperationBackend
-        ):
+        if not self.in_durable_context:
             return
-        unsafe_capabilities = [capability for capability in capabilities if not capability._safe_at_runtime]
-        if not unsafe_capabilities:
-            return
-        names = ', '.join(sorted(type(capability).__name__ for capability in unsafe_capabilities))
-        raise UserError(
-            f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} are not '
-            f'supported: {names}. {self.engine_name} registers durable {self.durable_unit_plural} when a '
-            f'capability is bound to the agent, before the {self.durable_container_noun} starts. A capability '
-            f'added per-run therefore has no registered durable {self.durable_unit_plural} for the toolsets it '
-            f'contributes or its own `@durable_operation` methods. Attach all capabilities at agent construction '
-            f'time so `{type(self).__name__}.for_agent()` can register their durable {self.durable_unit_plural}.'
+        prefix = (
+            f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} are not supported'
         )
+        if isinstance(self.get_durable_operation_backend(), RegisteredOperationBackend):
+            # A durability capability added by the run validates the run's other additions.
+            if names := _type_names(
+                capability for capability in capabilities if capability is not self and not capability._safe_at_runtime
+            ):
+                raise UserError(
+                    f'{prefix}: {names}. {self.engine_name} registers durable {self.durable_unit_plural} when a '
+                    f'capability is bound to the agent, before the {self.durable_container_noun} starts. A '
+                    f'capability added per-run therefore has no registered durable {self.durable_unit_plural} for '
+                    f'the toolsets it contributes or its own `@durable_operation` methods. Attach all capabilities '
+                    f'at agent construction time so `{type(self).__name__}.for_agent()` can register their durable '
+                    f'{self.durable_unit_plural}.'
+                )
+        # Engines that create a unit per call accept per-run capabilities, but durable operations bind only when
+        # the agent is built, so an unbound one would run in the workflow without being recorded.
+        elif names := _type_names(
+            capability for capability in capabilities if self._has_unbound_operations(capability)
+        ):
+            raise UserError(
+                f'{prefix} when they have `@durable_operation` methods the agent did not bind: {names}. '
+                f'Attach them at agent construction time so `{type(self).__name__}.for_agent()` binds their '
+                f'operations to {self.engine_name} {self.durable_unit_plural}, or replace a capability the agent was '
+                f'constructed with, keeping its `id` and implementation of each operation, '
+                f'to dispatch through its bound operations.'
+            )
+
+    def _has_unbound_operations(self, capability: AbstractCapability[AgentDepsT]) -> bool:
+        """Check the same declaring capability as binding and dispatch."""
+        declaring = operation_capability(capability)
+        operations = collect_capability_operations(declaring)
+        if (capability_id := capability.id) is None:
+            if operations and capability._durable_operations_need_id:
+                return True
+        elif any(
+            (bound := self._capability_declarations.get((capability_id, name))) is None
+            or bound.function is not declaration.function
+            for name, declaration in operations.items()
+        ):
+            return True
+        # A renamed wrapper or one with operations of its own leaves its wrapped methods inline.
+        while isinstance(declaring, WrapperCapability):
+            declaring = declaring.wrapped
+            if collect_capability_operations(declaring):
+                return True
+        return False
 
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
         """Validate what `override(capabilities=...)` keeps of the agent's own capabilities.
@@ -1631,9 +1705,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     @contextmanager
     def _durable_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
-        """Guard `ctx.enqueue()` and install the guarded context as the ambient run context."""
+        """Guard `ctx.enqueue()` and install the guarded context as the ambient run context.
+
+        A unit runs outside the run's own context, so the run's `user_id` is bound from the serialized run context: a
+        run the unit starts (a tool, an event handler, a model request through a Gateway-backed model) inherits it.
+        """
         guarded = self._durable_run_context(ctx)
-        with set_current_run_context(guarded):
+        with set_current_run_context(guarded), _run_user.bind_user_id(ctx.user_id):
             yield guarded
 
     @asynccontextmanager
@@ -1785,10 +1863,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Refuse external-event waits the engine can't record, wait with `durable_sleep`, and force sequential tool execution when required by a sequence-keyed durable engine.
+        """Wait for external events with `external_event_waiter`, wait with `durable_sleep`, and force sequential tool execution when required by a sequence-keyed durable engine.
 
-        An engine that supports waiting for external events installs its own waiter with
-        `external_event_scope` before calling this, and that waiter is kept.
+        Without a waiter from `external_event_waiter`, a wait for an external event is refused with a `UserError`,
+        unless the code around the run already installed one with `external_event_scope`.
         """
         if not self.in_durable_context:
             return await handler()
@@ -1799,7 +1877,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         sleep_scope = (
             set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id)) if has_timer else nullcontext()
         )
-        with _refuse_unsupported_external_events(self.engine_name), sleep_scope:
+        waiter = self.external_event_waiter()
+        waiter_scope = (
+            external_event_scope(waiter)
+            if waiter is not None
+            else _refuse_unsupported_external_events(self.engine_name)
+        )
+        with waiter_scope, sleep_scope:
             if not self.engine_spec.sequential_tools_in_durable_context or agent is None:
                 return await handler()
             with agent.parallel_tool_call_execution_mode('sequential'):
@@ -1824,6 +1908,25 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         is that plain sleep.
         """
         await anyio.sleep(max(seconds, 0))  # workflow-nondeterminism-ok: the default without a durable timer
+
+    def external_event_waiter(self) -> ExternalEventWaiter | None:
+        """The waiter that records a run's waits for an external event, such as an approval or an answer, or `None`.
+
+        [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event] waits through it in the
+        durable container, as [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] does for a
+        handler that takes a resume token. Override this to return the engine's
+        [`ExternalEventWaiter`][pydantic_ai.external_events.ExternalEventWaiter], which records the wait and suspends
+        the run until the token is resolved. `wrap_run` installs it for each run with
+        [`external_event_scope`][pydantic_ai.external_events.external_event_scope], and
+        [`RunDurability.waits_for_external_events`][pydantic_ai.tools.RunDurability.waits_for_external_events] reports
+        whether it returns one. It's only called in container code, and may be called more than once per run, so
+        build the waiter without side effects.
+
+        The default `None` refuses the wait with a [`UserError`][pydantic_ai.exceptions.UserError]: a wait in process
+        would not be recorded, so a replay would ask again and could get a different answer than the one the run
+        already acted on.
+        """
+        return None
 
     async def _sleep_in_container(self, run_id: str | None, seconds: float) -> None:
         """The agent graph's sleep for the run `run_id`: `durable_sleep` in container code, a plain sleep in a unit.
@@ -1874,6 +1977,24 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 ctx.usage_limits.check_tokens(ctx.usage)
                 ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
         return self._unwrap_tool_result(payload)
+
+    async def _patched(self, patch_id: str) -> bool:
+        """Whether this run takes the code path a change identified by `patch_id` introduced.
+
+        For a change to what a run records, like a durable unit added or removed: a run the engine recorded before
+        the change returns `False` and keeps its old path, so its replay finds its recorded results where it
+        recorded them. A run that starts on code with the change, or that got past the point where this was first
+        asked, returns `True`. The answer is deterministic on replay, and the engine records it as its own
+        versioning does, so the first call for a `patch_id` must come at the same point of the run every time and
+        not race other durable units.
+
+        Called in workflow code only: capabilities ask through `pydantic_ai.durable_exec._patches.replay_patched`,
+        which answers `True` anywhere else without calling this. Async because some engines, like DBOS, can only
+        look up a recorded marker asynchronously from workflow code.
+
+        Engines with no deterministic way to tell a run recorded before the change apart answer `True`.
+        """
+        return True
 
     def _rolls_up_child_workflow_usage(self) -> bool:
         """Whether the run adds the usage a tool call's child workflow recorded to its own.
@@ -1932,6 +2053,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         params.tool_args,
                         durable_ctx,
                         tool_def=params.tool_def,
+                        discovered_fingerprint=params.discovered_fingerprint,
                     )
                 )
 
@@ -2092,6 +2214,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         params.tool_args,
                         durable_ctx,
                         tool_def=params.tool_def,
+                        discovered_fingerprint=params.discovered_fingerprint,
                     )
                 )
 
@@ -2142,7 +2265,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> Any:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
-                    DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
+                    DynamicToolsetCallToolParams(
+                        name,
+                        tool_args=tool_args,
+                        ctx=ctx,
+                        tool_def=tool.tool_def,
+                        discovered_fingerprint=discovered_fingerprint_of(tool),
+                    ),
                     config=config,
                 )
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
@@ -2157,7 +2286,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> None:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
-                    DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
+                    DynamicToolsetCallToolParams(
+                        name,
+                        tool_args=tool_args,
+                        ctx=ctx,
+                        tool_def=tool.tool_def,
+                        discovered_fingerprint=discovered_fingerprint_of(tool),
+                    ),
                     config=config,
                 )
             await self._recorded_tool_result(payload, ctx, run_here=run_here)

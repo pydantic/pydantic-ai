@@ -1,0 +1,29 @@
+"""How Prefect runs each capability case and scenario: the cells of its support table measured so far.
+
+Prefect doesn't run `DurableEngineSuite` yet (#12291), so it lists every cell measured elsewhere, `supported` ones
+included: `BackgroundTools`' scenarios and `FunctionToolset.returns_file_shaped_data`, which its own engine tests
+measure, and `Timers`' refusal, which it makes under every engine. `scripts/durable_exec_support.py` renders the docs
+table from it, showing every other cell as untested. Plain data: it imports nothing from Prefect's SDK.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+from .._support import Recovery, Support
+
+__all__ = ('RECOVERY', 'SUPPORT')
+
+RECOVERY = Recovery()
+
+SUPPORT: Mapping[str, Support] = {
+    'FunctionToolset.returns_file_shaped_data': Support('supported'),
+    'BackgroundTools.runs_in_background': Support('supported'),
+    'BackgroundTools.survives_approval_wait': Support('supported'),
+    'Timers': Support(
+        'refused',
+        'in-process timers cannot survive replay or worker restart',
+        match='`Timers` does not support durable execution with',
+    ),
+}
+"""The cells measured so far, by case or scenario name."""
