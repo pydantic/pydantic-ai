@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import typing
+from collections import Counter
 from collections.abc import Callable
 from copy import deepcopy
 from enum import Enum
@@ -13,6 +14,7 @@ import pytest
 import typing_extensions
 from pydantic import BaseModel, RootModel, create_model
 
+from pydantic_ai import function_signature
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.function_signature import (
     FunctionParam,
@@ -1236,6 +1238,31 @@ def test_mutually_recursive_defs_near_the_limit_render_as_without_one(
         name: {'x': 'Any | Literal[<40>] | list[Any | Literal[<40>]]', 'y': 'Any | list[Any] | Literal[<40>]'}[name]
         for name in order
     }
+
+
+def test_over_budget_refs_do_not_rebuild_the_types_built_once_beside_them(monkeypatch: pytest.MonkeyPatch):
+    """A `$ref` past the limit keeps the titled types it did not count, so each is built once, as without a limit."""
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 1_000)
+    builds: Counter[str] = Counter()
+    build = function_signature._build_type_signature  # pyright: ignore[reportPrivateUsage]
+
+    def counting_build(name: str, *args: Any) -> TypeSignature:
+        builds[name] += 1
+        return build(name, *args)
+
+    monkeypatch.setattr(function_signature, '_build_type_signature', counting_build)
+    depth = 8
+    defs = _chain_of_non_object_defs(10)['$defs']
+    for i in range(depth):
+        fields = {name: {'$ref': f'#/$defs/E{i + 1}'} for name in ('a', 'b')}
+        defs[f'E{i}'] = {'anyOf': [{'type': 'object', 'title': f'T{i}', 'properties': fields}, {'$ref': '#/$defs/D0'}]}
+    defs[f'E{depth}'] = {'type': 'string'}
+    sig = FunctionSignature.from_schema(
+        name='rebuild',
+        parameters_schema={'type': 'object', 'properties': {'x': {'$ref': '#/$defs/E0'}}, '$defs': defs},
+    )
+    assert str(sig.params['x'].type) == snapshot('Any | None')
+    assert builds == {f'T{i}': 1 for i in range(depth)}
 
 
 def test_recursive_non_object_type_ref_renders_any():

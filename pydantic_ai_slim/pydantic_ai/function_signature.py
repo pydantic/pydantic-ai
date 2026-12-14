@@ -617,11 +617,20 @@ _JSON_TYPE_TO_PYTHON: dict[str, str] = {
 # registering a placeholder before it walks the fields.
 _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', default=frozenset())
 
-# The JSON values that resolving one `$ref` to a non-object def has copied so far, counting the defs that def refers
-# to. `None` outside such a resolution. `_ref_to_expr` sets it for the outermost `$ref`, and resolves that one to
-# `Any` once the count passes `MAX_INLINED_SCHEMA_VALUES`: the count follows the resolution itself, so a `$ref` the
+
+@dataclass
+class _InlineBudget:
+    """What resolving one `$ref` to a non-object def has copied so far, counting the defs that def refers to."""
+
+    values: InlinedValues
+    counted_types: list[str] = field(default_factory=list[str])
+    """The types it registered that are another type at each path, so they are part of what it counts."""
+
+
+# `None` outside such a resolution. `_ref_to_expr` sets it for the outermost `$ref`, and resolves that one to `Any`
+# once the count passes `MAX_INLINED_SCHEMA_VALUES`: the count follows the resolution itself, so a `$ref` the
 # resolution skips or cuts short counts nothing.
-_inlined_values: ContextVar[InlinedValues | None] = ContextVar('_inlined_values', default=None)
+_inlined_values: ContextVar[_InlineBudget | None] = ContextVar('_inlined_values', default=None)
 
 
 def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
@@ -803,16 +812,17 @@ def _schema_to_type_expr(
 
 
 def _over_budget_ref_to_expr(
-    outer: InlinedValues | None, referenced_types: dict[str, TypeSignature], registered: int
+    outer: _InlineBudget | None, referenced_types: dict[str, TypeSignature], budget: _InlineBudget
 ) -> TypeExpr:
     """Resolve a `$ref` whose resolution passed `MAX_INLINED_SCHEMA_VALUES`, while handling that error.
 
     A `$ref` inside another one's resolution re-raises, so the outermost one resolves to `Any`: that keeps one
-    oversized tool from failing the listing of every tool. The types the abandoned resolution registered go with it.
+    oversized tool from failing the listing of every tool. The types it counted go with it, since the abandoned
+    resolution left them unfinished. The ones it did not count are built once and are kept for later references.
     """
     if outer is not None:
         raise
-    for name in list(referenced_types)[registered:]:
+    for name in budget.counted_types:
         del referenced_types[name]
     return _ANY
 
@@ -842,15 +852,14 @@ def _ref_to_expr(
                 # TypedDict to name, so `Any` keeps the rendered signature self-contained.
                 return _ANY
             outer = _inlined_values.get()
-            registered = len(referenced_types)
             token = _resolving_refs.set(resolving | {ref_name})
-            values = outer or InlinedValues(subject=tool_name)
-            values_token = _inlined_values.set(values)
+            budget = outer or _InlineBudget(InlinedValues(subject=tool_name))
+            values_token = _inlined_values.set(budget)
             try:
-                values.add_copy(ref_schema)
+                budget.values.add_copy(ref_schema)
                 return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
             except InlinedSchemaTooLargeError:
-                return _over_budget_ref_to_expr(outer, referenced_types, registered)
+                return _over_budget_ref_to_expr(outer, referenced_types, budget)
             finally:
                 _inlined_values.reset(values_token)
                 _resolving_refs.reset(token)
@@ -1020,7 +1029,10 @@ def _build_and_register_type(
     placeholder = TypeSignature(name=name)
     referenced_types[name] = placeholder
     # A type built once under its own name adds nothing to the `$ref` it is first reached from, unless `counted`.
-    token = _inlined_values.set(_inlined_values.get() if counted else None)
+    budget = _inlined_values.get() if counted else None
+    if budget is not None:
+        budget.counted_types.append(name)
+    token = _inlined_values.set(budget)
     try:
         built = _build_type_signature(name, schema, defs, referenced_types, tool_name, path)
     finally:
