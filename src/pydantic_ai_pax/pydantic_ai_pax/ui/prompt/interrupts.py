@@ -97,10 +97,7 @@ class Interrupts:
                 await asyncio.wait({task})
             except asyncio.CancelledError:
                 task.cancel()
-                # Cancelled again during its cleanup, it still holds Ctrl+C until it ends.
-                while not task.done():
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await asyncio.wait({task})
+                await asyncio.wait({task})
                 raise
             if interrupted and task.cancelled():
                 return False

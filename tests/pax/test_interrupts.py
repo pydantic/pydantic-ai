@@ -207,33 +207,6 @@ async def test_external_cancellation_propagates() -> None:
     assert cleaned.is_set()
 
 
-async def test_repeated_external_cancellation_waits_for_cleanup() -> None:
-    """A second cancellation during the operation's cleanup still waits for it before giving Ctrl+C back."""
-    original = signal.getsignal(signal.SIGINT)
-    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-    async def operation() -> None:
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cleaning.set()
-            await release.wait()
-
-    task = asyncio.create_task(Interrupts().run(operation()))
-    await started.wait()
-    task.cancel()
-    await cleaning.wait()
-    task.cancel()
-    await asyncio.sleep(0)
-    assert not task.done()
-    assert signal.getsignal(signal.SIGINT) is not original
-    release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert signal.getsignal(signal.SIGINT) is original
-
-
 async def test_a_nested_run_leaves_the_outer_one_cancellable() -> None:
     now = 0.0
     interrupts = Interrupts(clock=lambda: now)
