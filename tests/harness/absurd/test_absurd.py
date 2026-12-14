@@ -410,7 +410,13 @@ class TestDurability:
         )
 
         async with running_task_context(absurd, 'diverge') as ctx:
-            assert (await agent.run('go')).output == 'done'
+            first = await agent.run('go')
+        assert {
+            p.tool_call_id: p.content for m in first.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)
+        } == {
+            'lookup_a': 'A',
+            'lookup_b': 'B',
+        }
         async with reenter_running_task(absurd, ctx.task_id):
             with pytest.raises(ReplayDivergenceError, match='call_tool:lookup'):
                 await agent.run('go', model='v2')
