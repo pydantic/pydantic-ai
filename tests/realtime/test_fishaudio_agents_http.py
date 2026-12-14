@@ -401,6 +401,7 @@ async def test_fishaudio_agents_sync_update_in_place_and_end_on_join_failure(
 
 async def test_fishaudio_agents_live_webrtc_session(
     fishaudio_api_key: str,
+    request_capture: RequestCapture,
     request: pytest.FixtureRequest,
 ) -> None:
     """Record and replay an end-to-end Fish Audio LiveKit WebRTC session (fixed opener, tool call, interrupt, follow-up)."""
@@ -409,7 +410,7 @@ async def test_fishaudio_agents_live_webrtc_session(
 
     model = FishAudioAgentsRealtimeModel(
         LIVE_WEBRTC_AGENT_ID,
-        provider=FishAudioProvider(api_key=fishaudio_api_key),
+        provider=FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client),
         settings=FishAudioAgentsRealtimeModelSettings(
             fishaudio_agents_tool_sync='error',
             fishaudio_agents_record_audio=False,
@@ -532,3 +533,20 @@ async def test_fishaudio_agents_live_webrtc_session(
     checker.finish()
     await inbound_only.close()
     assert checker.issues == []
+    assert request_capture.body('/v1/agent/sessions') == snapshot(
+        {
+            'agent_id': LIVE_WEBRTC_AGENT_ID,
+            'overrides': {
+                'system_prompt': (
+                    'You are a helpful voice assistant. Always call get_weather when asked about weather. '
+                    'Keep answers concise.'
+                ),
+                'first_message': 'Hello! Ready to help.',
+            },
+            'name': 'pydantic-ai-live-webrtc',
+            'timezone': 'UTC',
+            'context': {'current_time': True},
+            'metadata': {'suite': 'pydantic-ai'},
+            'record_audio': False,
+        }
+    )

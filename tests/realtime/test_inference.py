@@ -173,6 +173,7 @@ def test_infer_realtime_model_elevenlabs_agents_with_a_provider_factory() -> Non
 
 
 def test_infer_realtime_model_fishaudio_agents(env: TestEnv) -> None:
+    """Not a VCR test: `infer_realtime_model` constructs the Fish Audio model/provider locally without requests."""
     env.set('FISH_API_KEY', 'test')
     with try_import() as livekit_installed:
         import livekit  # noqa: F401  # pyright: ignore[reportUnusedImport]
@@ -187,6 +188,7 @@ def test_infer_realtime_model_fishaudio_agents(env: TestEnv) -> None:
 
 
 def test_infer_realtime_model_fishaudio_agents_with_provider_factory() -> None:
+    """Not a VCR test: exercises local `provider_factory` routing without opening any connection."""
     with try_import() as livekit_installed:
         import livekit  # noqa: F401  # pyright: ignore[reportUnusedImport]
     if not livekit_installed():  # pragma: lax no cover

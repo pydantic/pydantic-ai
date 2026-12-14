@@ -24,7 +24,7 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, Tool
 from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import (
     AudioUrl,
@@ -67,7 +67,10 @@ with try_import() as imports_successful:
     from livekit import rtc
     from livekit.rtc.participant import PublishDataError, PublishTrackError
     from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+    from pydantic_ai.models.instrumented import InstrumentationSettings
     from pydantic_ai.realtime import fishaudio_agents as rt_fish
     from pydantic_ai.realtime.fishaudio_agents import (
         FishAudioAgentsContextSettings,
@@ -2038,17 +2041,84 @@ async def test_livekit_connect_publish_track_runtime_error_surfaces_as_realtime_
     assert room.disconnected is True
 
 
-def test_schema_and_override_helper_edge_cases() -> None:
-    """Verify `_AgentVersionDetail.tool_ids`, `_deep_merge`, empty `required` normalization, and `_parse_json_or_str(None)`."""
-    assert rt_fish._AgentVersionDetail(version_number=1, config_hash='h').tool_ids == []  # pyright: ignore[reportPrivateUsage]
-    merged: dict[str, Any] = {'asr': {'model': 'deepgram'}}
-    rt_fish._deep_merge(merged, {'asr': {'extra': True}})  # pyright: ignore[reportPrivateUsage]
-    assert merged == {'asr': {'model': 'deepgram', 'extra': True}}
-    assert rt_fish._schemas_match(  # pyright: ignore[reportPrivateUsage]
-        {'type': 'object', 'properties': {}, 'required': []},
-        {'type': 'object', 'properties': {}},
+async def test_schema_and_override_helper_edge_cases() -> None:
+    """Connecting without config tools, deep-merged overrides, empty `required`, and `None` tool payloads work."""
+
+    def _no_config_version(request: httpx2.Request) -> httpx2.Response | None:
+        if request.method == 'GET' and request.url.path == f'/v1/agent/agents/{AGENT_ID}/versions/2':
+            return httpx2.Response(
+                200,
+                json={'version_number': 2, 'config_hash': 'sha256:live_v2', 'is_live': True},
+            )
+        return None
+
+    rest_no_cfg = FakeFishRest(custom_handler=_no_config_version)
+    transport_no_cfg = FakeLiveKitTransport()
+    model_no_cfg = _make_model(
+        rest_no_cfg,
+        transport_no_cfg,
+        settings=FishAudioAgentsRealtimeModelSettings(
+            fishaudio_agents_asr_model='deepgram',
+            fishaudio_agents_overrides={'asr': {'extra': True}},
+        ),
     )
-    assert rt_fish._parse_json_or_str(None) is None  # pyright: ignore[reportPrivateUsage]
+    async with Agent().realtime(model_no_cfg).session() as session:
+        transport_no_cfg.push_agent_event(
+            {'type': 'tool.started', 'callId': 'n_none', 'toolName': 'search', 'toolSource': 'webhook', 'input': None}
+        )
+        transport_no_cfg.push_agent_event(
+            {
+                'type': 'tool.completed',
+                'callId': 'n_none',
+                'toolName': 'search',
+                'toolSource': 'webhook',
+                'output': None,
+            }
+        )
+        transport_no_cfg.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+
+    session_reqs = [req for req in rest_no_cfg.requests if req[0] == 'POST' and req[1] == '/v1/agent/sessions']
+    assert len(session_reqs) == 1
+    session_body = session_reqs[0][2]
+    assert session_body is not None
+    assert session_body['overrides']['asr'] == {'model': 'deepgram', 'extra': True}
+    all_parts = [part for msg in session.all_messages() for part in msg.parts]
+    native_calls = [p for p in all_parts if isinstance(p, NativeToolCallPart) and p.tool_call_id == 'n_none']
+    native_returns = [p for p in all_parts if isinstance(p, NativeToolReturnPart) and p.tool_call_id == 'n_none']
+    assert [(p.tool_name, p.args, p.provider_name) for p in native_calls] == [('webhook:search', {}, 'fishaudio')]
+    assert [(p.tool_name, p.content, p.provider_name, p.outcome) for p in native_returns] == [
+        ('webhook:search', None, 'fishaudio', 'success')
+    ]
+
+    async def _noop() -> str:  # pragma: no cover
+        return 'ok'
+
+    ping_tool = Tool.from_schema(
+        _noop,
+        name='ping',
+        description='Ping.',
+        json_schema={'type': 'object', 'properties': {}, 'required': []},
+    )
+    rest_empty_req = FakeFishRest(
+        live_tool_ids=['t_ping'],
+        tools={
+            't_ping': {
+                'tool_id': 't_ping',
+                'name': 'ping',
+                'description': 'Ping.',
+                'tool_type': 'client',
+                'parameters': {'type': 'object', 'properties': {}},
+                'expects_response': True,
+            }
+        },
+    )
+    transport_empty_req = FakeLiveKitTransport()
+    async with (
+        Agent(tools=[ping_tool]).realtime(_make_model(rest_empty_req, transport_empty_req)).session() as req_session
+    ):
+        transport_empty_req.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in req_session]
 
 
 async def test_tool_sync_error_mode_passes_on_matching_schema() -> None:
@@ -2554,8 +2624,12 @@ async def test_livekit_transport_shielded_close_and_late_callbacks_ignored(
 # pagination, fixed-opener/unspoken-reply grace windows) that live sessions do not reliably trigger.
 
 
-def test_schema_comparison_normalizes_combinators_and_preserves_const_null() -> None:
-    """`_schemas_match` normalizes nested combinators and never drops `const: null` as absent."""
+async def test_schema_comparison_normalizes_combinators_and_preserves_const_null() -> None:
+    """Tool schema reconciliation normalizes nested combinators and never drops `const: null` as absent."""
+
+    async def _noop(**_kwargs: Any) -> str:  # pragma: no cover
+        return 'ok'
+
     local_schema: dict[str, Any] = {
         'type': 'object',
         'properties': {
@@ -2584,15 +2658,69 @@ def test_schema_comparison_normalizes_combinators_and_preserves_const_null() -> 
             }
         },
     }
-    assert rt_fish._schemas_match(local_schema, remote_schema)  # pyright: ignore[reportPrivateUsage]
-    assert not rt_fish._schemas_match(  # pyright: ignore[reportPrivateUsage]
-        {'type': 'object', 'properties': {'x': {'const': None}}},
-        {'type': 'object', 'properties': {'x': {}}},
+    combinator_tool = Tool.from_schema(_noop, name='search_items', description='Search.', json_schema=local_schema)
+    rest_match = FakeFishRest(
+        live_tool_ids=['t1'],
+        tools={
+            't1': {
+                'tool_id': 't1',
+                'name': 'search_items',
+                'description': 'Search.',
+                'tool_type': 'client',
+                'parameters': remote_schema,
+                'expects_response': True,
+            }
+        },
     )
-    assert rt_fish._schemas_match(  # pyright: ignore[reportPrivateUsage]
-        {'type': 'object', 'properties': {'x': {'const': None, 'title': 'NullOnly'}}},
-        {'type': 'object', 'properties': {'x': {'const': None}}},
+    t_match = FakeLiveKitTransport()
+    async with Agent(tools=[combinator_tool]).realtime(_make_model(rest_match, t_match)).session() as s1:
+        t_match.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in s1]
+
+    const_null_local = {'type': 'object', 'properties': {'x': {'const': None}}}
+    const_null_tool = Tool.from_schema(_noop, name='null_arg', description='Check null.', json_schema=const_null_local)
+    rest_mismatch = FakeFishRest(
+        live_tool_ids=['t2'],
+        tools={
+            't2': {
+                'tool_id': 't2',
+                'name': 'null_arg',
+                'description': 'Check null.',
+                'tool_type': 'client',
+                'parameters': {'type': 'object', 'properties': {'x': {}}},
+                'expects_response': True,
+            }
+        },
     )
+    with pytest.raises(UserError, match='do not match this agent run'):
+        async with (
+            Agent(tools=[const_null_tool]).realtime(_make_model(rest_mismatch, FakeLiveKitTransport())).session()
+        ):
+            pass  # pragma: no cover
+
+    const_title_tool = Tool.from_schema(
+        _noop,
+        name='null_arg',
+        description='Check null.',
+        json_schema={'type': 'object', 'properties': {'x': {'const': None, 'title': 'NullOnly'}}},
+    )
+    rest_const_match = FakeFishRest(
+        live_tool_ids=['t3'],
+        tools={
+            't3': {
+                'tool_id': 't3',
+                'name': 'null_arg',
+                'description': 'Check null.',
+                'tool_type': 'client',
+                'parameters': {'type': 'object', 'properties': {'x': {'const': None}}},
+                'expects_response': True,
+            }
+        },
+    )
+    t_const = FakeLiveKitTransport()
+    async with Agent(tools=[const_title_tool]).realtime(_make_model(rest_const_match, t_const)).session() as s2:
+        t_const.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in s2]
 
 
 async def test_override_deep_merge_isolates_shared_model_settings() -> None:
@@ -3044,7 +3172,7 @@ async def test_malformed_session_response_sanitizes_join_token() -> None:
     assert exc_info.value.__suppress_context__ is True
 
 
-def test_recorded_model_settings_scrubs_dataclass_llm_fallback() -> None:
+async def test_recorded_model_settings_scrubs_dataclass_llm_fallback() -> None:
     """Dataclass nested under `fishaudio_agents_overrides['llm']` still scrubs `fallback` in spans."""
 
     @dataclass
@@ -3052,20 +3180,50 @@ def test_recorded_model_settings_scrubs_dataclass_llm_fallback() -> None:
         temperature: float
         fallback: dict[str, Any]
 
-    model = FishAudioAgentsRealtimeModel(AGENT_ID, provider=FishAudioProvider(api_key='fish-test-key'))
-    scrubbed = model._recorded_model_settings(  # pyright: ignore[reportPrivateUsage]
-        FishAudioAgentsRealtimeModelSettings(
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+    agent: Agent[None, str] = Agent()
+    agent.instrument = InstrumentationSettings(tracer_provider=tracer_provider)
+    async with agent.realtime(
+        model,
+        model_settings=FishAudioAgentsRealtimeModelSettings(
             fishaudio_agents_overrides={'llm': _LlmOverride(temperature=0.3, fallback={'api_key': 'secret_dc_key'})}
-        )
-    )
-    assert scrubbed == {'fishaudio_agents_overrides': {'llm': {'temperature': 0.3}}}
+        ),
+    ).session() as session:
+        transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+
+    spans = exporter.get_finished_spans()
+    for span in spans:
+        assert 'secret_dc_key' not in json.dumps(dict(span.attributes or {}))
+        for event in span.events:
+            assert 'secret_dc_key' not in json.dumps(dict(event.attributes or {}))
+    session_attributes = {s.name: s for s in spans}['invoke_agent agent'].attributes
+    assert session_attributes is not None
+    assert json.loads(str(session_attributes['model_settings'])) == {
+        'fishaudio_agents_tool_sync': 'off',
+        'fishaudio_agents_overrides': {'llm': {'temperature': 0.3}},
+    }
 
 
-def test_rest_transport_error_redacts_header_details() -> None:
+async def test_rest_transport_error_redacts_header_details() -> None:
     """REST transport failures omit raw exception text so invalid header values cannot leak API keys."""
+
+    def _raise_connect_error(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError('Illegal header value b"Bearer fish-secret-token\\n"')
+
+    provider = FishAudioProvider(
+        api_key='fish-test-key',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(_raise_connect_error)),
+    )
+    model = FishAudioAgentsRealtimeModel(AGENT_ID, provider=provider)
     with pytest.raises(RealtimeError, match=r'Could not reach the Fish Audio API \(ConnectError\)\.') as rest_exc:
-        with rt_fish._map_rest_errors(AGENT_ID):  # pyright: ignore[reportPrivateUsage]
-            raise httpx2.ConnectError('Illegal header value b"Bearer fish-secret-token\\n"')
+        async with Agent().realtime(model).session():
+            pass  # pragma: no cover
     assert 'fish-secret-token' not in str(rest_exc.value)
     assert rest_exc.value.__cause__ is None
     assert rest_exc.value.__suppress_context__ is True

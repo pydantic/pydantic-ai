@@ -373,7 +373,9 @@ Key facts for building realtime agents:
   (Fish Audio Agents has no non-responding context verb, so `respond=False` raises `UserError` there).
 - **Instructions are re-resolved before each model turn**, as in a standard run, and every change is appended (a
   `<pyai:context>` element on the same operator channel, recorded as an `InstructionDeltaPart`; on GPT-Live, appended to
-  the backend's instructions; on Fish Audio Agents, mid-session instruction changes raise `UserError`), whatever the block's `on_change`. Only instructions with an id can change: name an
+  the backend's instructions; on Fish Audio Agents, which has no non-responding context verb
+  (`supports_context_input=False`), a mid-session instruction change warns once and keeps the session's
+  opening instructions), whatever the block's `on_change`. Only instructions with an id can change: name an
   instruction function (`@agent.instructions(name=...)`) whose text changes mid-call, or the session warns and keeps
   the text it opened with.
 - **History handoff is the marquee integration**: `session.all_messages()` / `session.new_messages()`
