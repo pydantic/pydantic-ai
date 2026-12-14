@@ -286,9 +286,9 @@ def _settings_key_users(name: str) -> list[_KeyUser]:
 
 def _names_key(value: JsonValue, name: str) -> bool:
     """Whether `value` holds a `KeyReference` to `name` at any depth."""
-    if not isinstance(value, dict):
-        return False
-    return value == {'name': name} or any(_names_key(item, name) for item in value.values())
+    if isinstance(value, dict):
+        return value == {'name': name} or any(_names_key(item, name) for item in value.values())
+    return isinstance(value, list) and any(_names_key(item, name) for item in value)
 
 
 def key_users(*, name: str) -> list[str]:

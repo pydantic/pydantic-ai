@@ -181,7 +181,7 @@ def _model_setting(store: SettingsStore) -> None:
 
 
 def _plugin_setting(store: SettingsStore) -> None:
-    settings: dict[str, JsonValue] = {'service_name': 'pax', 'account': {'token': {'name': 'KEY'}}}
+    settings: dict[str, JsonValue] = {'service_name': 'pax', 'tags': ['pax'], 'accounts': [{'token': {'name': 'KEY'}}]}
     store.save_plugin(
         PluginSettings(id='observability', factory='pydantic_ai_pax.builtin_plugins.logfire', settings=settings)
     )
