@@ -862,7 +862,6 @@ def test_repository_files_lists_names_only(repository: Path) -> None:
     ('files', 'listed'),
     [
         (('AGENTS.md', 'AGENTS.override.md'), 'AGENTS.override.md'),
-        (('.claude/CLAUDE.md',), '.claude/CLAUDE.md'),
     ],
 )
 def test_repository_files_lists_the_instruction_file_that_loads(

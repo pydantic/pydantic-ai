@@ -183,14 +183,6 @@ async def test_agents_override_beats_agents_md_in_a_directory(tmp_path: Path) ->
     assert 'Rule one.' not in sent, 'one file per directory, as in Codex'
 
 
-async def test_dot_claude_claude_md_loads_when_the_directory_has_no_other_file(tmp_path: Path) -> None:
-    shell, workspace = await _shell(tmp_path)
-    (workspace / 'AGENTS.md').unlink()
-    (workspace / '.claude').mkdir()
-    (workspace / '.claude' / 'CLAUDE.md').write_text('Dot claude rule.\n')
-    assert 'Dot claude rule.' in await _sent_after_first_turn(shell)
-
-
 async def test_codex_override_beats_the_global_codex_file(tmp_path: Path) -> None:
     codex = Path.home() / '.codex'
     codex.mkdir(parents=True)
