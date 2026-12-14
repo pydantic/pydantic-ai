@@ -287,6 +287,13 @@ def test_text_age_uses_only_finite_numeric_local_metadata(saved: object, expecte
     assert status.last_text_at == expected
 
 
+def test_text_age_reads_the_key_saved_before_pax() -> None:
+    response = ModelResponse(parts=[TextPart('saved text')], metadata={'clai2_last_text_at': 142})
+    status = Status()
+    status.restore_text_age([response])
+    assert status.last_text_at == 142
+
+
 def test_only_nonempty_assistant_text_refreshes_age() -> None:
     now = 100.0
     status = Status(fields=lambda: ['assistant_age'], clock=lambda: now)

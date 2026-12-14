@@ -241,10 +241,19 @@ async def test_refusals(tmp_path: Path) -> None:
         WebClient(url='ws://127.0.0.1:1/', token='x')
 
 
-def test_requests_carry_the_token_under_both_header_names() -> None:
+async def test_requests_carry_the_token_under_both_header_names(monkeypatch: pytest.MonkeyPatch) -> None:
     """So a Pax from before the `pax` name, which reads only the former header, still lets the client in."""
-    headers = WebClient(url='http://127.0.0.1:1/', token='x')._http.headers  # pyright: ignore[reportPrivateUsage]
-    assert (headers[HEADER], headers[FORMER_HEADER]) == ('x', 'x')
+    sent: list[httpx.Request] = []
+
+    async def send(self: httpx.AsyncClient, request: httpx.Request, **kwargs: object) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(409, json={'detail': 'Busy.'}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, 'send', send)
+    with pytest.raises(RuntimeError, match='Pax answered 409'):
+        await WebClient(url='http://127.0.0.1:1/', token='x').state()
+    [request] = sent
+    assert (request.headers[HEADER], request.headers[FORMER_HEADER]) == ('x', 'x')
 
 
 def test_errors_map_as_the_app_raised_them() -> None:
