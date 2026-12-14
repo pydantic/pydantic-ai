@@ -40,11 +40,12 @@ from pydantic_ai_pax.runtime.live_registry import (
     ControlProtocolError,
     LiveProcess,
     LiveRegistry,
+    discovery_directories,
     listing as live_listing,
 )
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.permissions import TOOL_APPROVAL_WAIT
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -98,7 +99,7 @@ class Fleet:
         Recorder.ended.clear()
         self.root = root
         self.load_plugins = load_plugins
-        self.process = ClaiProcess[None].open(SettingsStore(root / 'config.db'), builtin_plugins=builtin)
+        self.process = PaxProcess[None].open(SettingsStore(root / 'config.db'), builtin_plugins=builtin)
         self.agents: dict[str, Agent[None, str]] = {}
         self.projects: dict[str, ProjectSettings] = {}
         self.runtimes: dict[str, SessionRuntime[None, str]] = {}
@@ -306,6 +307,7 @@ async def test_no_unix_sockets_serves_silently(
         assert fleet.live.registry.socket_path is None
         assert not (fleet.live.registry.directory / f'{os.getpid()}.json').exists()
         assert await live_listing(directory=fleet.live.registry.directory) == []
+        assert discovery_directories() is None
     monkeypatch.undo()
     assert caplog.records == []
     assert capsys.readouterr() == ('', '')

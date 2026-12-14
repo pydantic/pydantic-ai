@@ -442,7 +442,7 @@ async def test_failed_load_leaves_nothing_registered(tmp_path: Path) -> None:
     assert "Plugin 'clash'" in harness.text and "Plugin 'syntax'" in harness.text
     assert harness.loader.capabilities() == []
     with pytest.raises(PluginError, match='duplicate command: help'):
-        await harness.loader.load('clash')
+        await harness.loader.load('clash', reason='enabled')
 
 
 async def test_saved_settings_persist_and_a_failed_start_after_saving_can_load_again(tmp_path: Path) -> None:
@@ -463,7 +463,7 @@ async def test_saved_settings_persist_and_a_failed_start_after_saving_can_load_a
     [entry] = harness.loader.entries()
     assert entry.state == 'enabled, failed: RuntimeError: first start fails'
     assert harness.store.plugins()[0].settings == {'level': 2}
-    await harness.loader.load('tuned')
+    await harness.loader.load('tuned', reason='enabled')
     assert harness.loader.entries()[0].state == 'enabled, loaded'
     assert harness.store.plugins()[0].settings == {'level': 3}
 
@@ -472,7 +472,7 @@ async def test_enable_disable_reload_persist_and_refresh_module(tmp_path: Path) 
     harness = Harness(tmp_path)
     harness.write('counter', end_body='pass')
     await harness.loader.load_all()
-    await harness.loader.load('counter')
+    await harness.loader.load('counter', reason='enabled')
     assert await harness.loader.command(['disable', 'counter']) == 'Disabled counter.'
     assert 'counter stopped exit' in harness.text
     assert harness.loader.capabilities() == []
@@ -494,6 +494,89 @@ async def test_enable_disable_reload_persist_and_refresh_module(tmp_path: Path) 
     assert message.startswith('Disabled counter. Delete ')
     assert not harness.store.plugins()[0].enabled
     assert harness.loader.entries()[0].state == 'disabled'
+
+
+async def test_session_start_says_why_the_plugin_loaded(tmp_path: Path) -> None:
+    """Not a VCR test: loading plugins and dispatching `SessionStart` make no model request."""
+    harness = Harness(tmp_path)
+    (harness.store.plugins_dir / 'why.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin, SessionStart\n'
+        'class Why(Plugin):\n'
+        '    async def on_session_start(self, event: SessionStart) -> None:\n'
+        "        self.host.console.print('why ' + event.reason)\n"
+    )
+    await harness.loader.load_all()
+    await harness.loader.disable('why')
+    await harness.loader.enable('why')
+    await harness.loader.reload('why')
+    await harness.loader.reload_here('why')
+    # Catching up with another session's change: a reload there, or a load there.
+    await harness.loader.follow('why', again=True)
+    await harness.loader.unload('why')
+    await harness.loader.follow('why', again=False)
+    await harness.loader.unload('why')
+    await harness.loader.follow('why', again=True)
+    assert re.findall(r'why (\w+)', harness.text) == [
+        'startup',
+        'enabled',
+        'reloaded',
+        'requested',
+        'reloaded',
+        'enabled',
+        'enabled',
+    ]
+
+
+async def test_session_start_reason_after_settings_remove_add_and_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`reloaded` only when it was loaded here just before, else `enabled`.
+
+    Not a VCR test: loading plugins and dispatching `SessionStart` make no model request.
+    """
+    (tmp_path / 'why_plugin.py').write_text(
+        'from pydantic import BaseModel\n'
+        'from pydantic_ai_pax.plugins import Plugin, SessionStart\n'
+        'class WhySettings(BaseModel):\n'
+        '    level: int = 0\n'
+        'class Why(Plugin[WhySettings]):\n'
+        '    async def on_session_start(self, event: SessionStart) -> None:\n'
+        "        self.host.console.print('why ' + event.reason)\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))  # pyright: ignore[reportUnknownMemberType]
+    harness = Harness(tmp_path, builtin=(PluginSettings(id='why', factory='why_plugin'),))
+    loader = harness.loader
+    await loader.load_all()
+    loaded = loader.loaded('why')
+    assert loaded is not None
+    await loader.save_settings('why', loaded.plugin.settings.model_copy(update={'level': 1}))
+    await loader.command(['remove', 'why'])
+    await loader.disable('why')
+    await loader.command(['remove', 'why'])
+    await loader.command(['add', 'why', 'why_plugin', '{"level": 2}'])
+    await loader.command(['remove', 'why'])
+    with pytest.raises(PluginSettingsError):
+        await loader.command(['add', 'why', 'why_plugin', '{"level": "x"}'])
+    await loader.restart(project=())
+    assert re.findall(r'why (\w+)', harness.text) == [
+        'startup',
+        'reloaded',  # settings saved
+        'reloaded',  # defaults restored while loaded
+        'enabled',  # defaults restored while disabled
+        'reloaded',  # added over the loaded built-in
+        'reloaded',  # removed again
+        'reloaded',  # the rejected add puts it back
+        'reloaded',  # restart, as for another folder
+    ]
+    (harness.store.plugins_dir / 'late.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin, SessionStart\n'
+        'class Late(Plugin):\n'
+        '    async def on_session_start(self, event: SessionStart) -> None:\n'
+        "        self.host.console.print('late ' + event.reason)\n"
+    )
+    await loader.restart(project=())
+    assert re.findall(r'why (\w+)', harness.text)[-1] == 'reloaded'
+    assert re.findall(r'late (\w+)', harness.text) == ['enabled'], 'not loaded here before the restart'
 
 
 async def test_plugins_unloaded_during_a_turn_end_after_it(tmp_path: Path) -> None:
@@ -545,7 +628,7 @@ async def test_save_settings_keeps_a_declaration_saved_after_load(tmp_path: Path
 
     harness = Harness(tmp_path)
     path = harness.write('counter')
-    await harness.loader.load('counter')
+    await harness.loader.load('counter', reason='enabled')
     newer = PluginSettings(id='counter', factory='counter:Recorder', path=str(path), settings={'level': 1})
     harness.store.save_plugin(newer)
     loaded = harness.loader.entries()[0].loaded
@@ -580,8 +663,8 @@ async def test_plugins_catalog_saves_only_a_loaded_plugins_own_settings(tmp_path
     harness = Harness(tmp_path)
     harness.write('plain')
     (harness.store.plugins_dir / 'tuned.py').write_text(TUNED)
-    await harness.loader.load('plain')
-    await harness.loader.load('tuned')
+    await harness.loader.load('plain', reason='enabled')
+    await harness.loader.load('tuned', reason='enabled')
     loaded = harness.loader.entries()[0].loaded
     assert loaded is not None and loaded.host.plugins is harness.loader
     [plain, tuned] = harness.loader.listing()
@@ -647,6 +730,26 @@ class Declared(Plugin[LevelSettings]):
 """
 
 
+MAYBE_DECLARED = """
+from pydantic_ai_pax.plugins import Plugin
+
+
+class MaybeDeclared(Plugin):
+    def settings_menu(self):
+        return None
+"""
+
+
+async def test_a_settings_menu_that_returns_none_is_no_menu(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    (harness.store.plugins_dir / 'maybe.py').write_text(MAYBE_DECLARED)
+    await harness.loader.load('maybe', reason='enabled')
+    [info] = harness.loader.listing()
+    assert (info.has_menu, info.settings_menu, harness.loader.configurable('maybe')) == (False, False, False)
+    with pytest.raises(ValueError, match='Plugin maybe has no settings menu'):
+        await harness.loader.configure('maybe')
+
+
 async def test_plugins_catalog_edits_only_a_declared_menu_one_edit_at_a_time(tmp_path: Path) -> None:
     """`edit_settings` runs one edit on a declared menu and reloads after a change; other edits wait their turn."""
     harness = Harness(tmp_path)
@@ -654,7 +757,7 @@ async def test_plugins_catalog_edits_only_a_declared_menu_one_edit_at_a_time(tmp
     (harness.store.plugins_dir / 'tuned.py').write_text(TUNED)
     (harness.store.plugins_dir / 'declared.py').write_text(DECLARED)
     for name in ('declared', 'plain', 'tuned'):
-        await harness.loader.load(name)
+        await harness.loader.load(name, reason='enabled')
     assert [(info.name, info.settings_menu) for info in harness.loader.listing()] == [
         ('declared', True),
         ('plain', False),
@@ -1087,7 +1190,7 @@ async def test_failed_start_reports_cleanup_error_without_masking_start_failure(
         f'        raise {error}("cleanup failed")\n'
     )
     with pytest.raises(PluginError, match='start failed'):
-        await harness.loader.load('broken_start')
+        await harness.loader.load('broken_start', reason='enabled')
     assert 'cleanup reason error' in harness.text
     assert 'cleanup failed' in harness.text
     assert 'temporary' not in {command.name for command in harness.commands}
@@ -1124,7 +1227,7 @@ async def test_external_cancellation_during_failed_start_cleanup_propagates(
         nonlocal task
         task = asyncio.current_task()
         try:
-            await harness.loader.load('cancel')
+            await harness.loader.load('cancel', reason='enabled')
         except asyncio.CancelledError:
             cancelled.set()
             raise
@@ -1170,7 +1273,7 @@ async def test_failed_load_cleanup_is_bounded_and_continues_after_timeout(
 
     async def load() -> None:
         try:
-            await harness.loader.load('stalled')
+            await harness.loader.load('stalled', reason='enabled')
         except PluginError as exc:
             assert not cancel_scope
             assert 'startup failed' in str(exc)
@@ -1240,6 +1343,103 @@ async def test_a_change_in_one_session_reaches_every_live_one(tmp_path: Path) ->
         a.store.plugins_dir / 'alpha.py'
     )
     assert [entry.status for entry in a.loader.entries()] == ['off']
+
+
+SHARED_PACKAGE = """
+from pydantic_ai_pax.plugins import Plugin, SessionEnd
+
+from . import helper
+
+
+class Shared(Plugin):
+    async def on_session_end(self, event: SessionEnd) -> None:
+        from .helper import Marker
+
+        self.host.console.print('same helper' if Marker is helper.Marker else 'other helper')
+"""
+
+
+def drop_in_modules(before: set[str]) -> set[str]:
+    return {name for name in set(sys.modules) - before if name.startswith('pax_plugins_')}
+
+
+async def test_sessions_loading_one_drop_in_keep_their_own_modules(tmp_path: Path) -> None:
+    """A second session importing a drop-in leaves the first's module graph in `sys.modules`, until both unload.
+
+    Not a VCR test: loading and unloading drop-in plugins makes no model request.
+    """
+    before = set(sys.modules)
+    a, b = two_sessions(tmp_path)
+    package = a.store.plugins_dir / 'shared'
+    package.mkdir()
+    (package / '__init__.py').write_text(SHARED_PACKAGE)
+    (package / 'helper.py').write_text('class Marker:\n    pass\n')
+    await a.loader.load_all()
+    first = sys.modules[type(next(entry.loaded for entry in a.loader.entries() if entry.loaded).plugin).__module__]
+    await b.loader.load_all()
+    assert sys.modules[first.__name__] is first
+    assert sys.modules[f'{first.__name__}.helper'] is first.helper
+    await a.loader.unload('shared')
+    assert 'same helper' in a.text
+    assert drop_in_modules(before)
+    await b.loader.unload('shared')
+    assert 'same helper' in b.text
+    assert not drop_in_modules(before)
+
+
+async def test_a_process_scoped_drop_in_keeps_its_modules_until_its_last_session_closes(tmp_path: Path) -> None:
+    """Not a VCR test: loading drop-in plugins and closing sessions makes no model request."""
+    before = set(sys.modules)
+    a, b = two_sessions(tmp_path)
+    package = a.store.plugins_dir / 'shared'
+    package.mkdir()
+    (package / '__init__.py').write_text(
+        SHARED_PACKAGE.replace('class Shared(Plugin):', "class Shared(Plugin):\n    scope = 'process'\n")
+    )
+    (package / 'helper.py').write_text('class Marker:\n    pass\n')
+    await a.loader.load_all()
+    await b.loader.load_all()
+    modules = drop_in_modules(before)
+    assert len({name.partition('.')[0] for name in modules}) == 1, 'built once, so imported once'
+    await a.loader.close('exit')
+    assert drop_in_modules(before) == modules
+    await b.loader.close('eof')
+    assert 'same helper' in b.text
+    assert not drop_in_modules(before)
+
+
+async def test_a_drop_in_failing_to_load_leaves_no_modules(tmp_path: Path) -> None:
+    """Neither a package failing mid-import nor a drop-in failing to start leaves modules behind.
+
+    Not a VCR test: loading drop-in plugins makes no model request.
+    """
+    before = set(sys.modules)
+    harness = Harness(tmp_path)
+    package = harness.store.plugins_dir / 'broken'
+    package.mkdir()
+    (package / '__init__.py').write_text('from . import helper\nraise RuntimeError("boom")\n')
+    (package / 'helper.py').write_text('')
+    (harness.store.plugins_dir / 'late.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class Late(Plugin):\n'
+        '    async def on_session_start(self, event):\n'
+        '        raise RuntimeError("no start")\n'
+    )
+    await harness.loader.load_all()
+    assert 'boom' in harness.text and 'no start' in harness.text
+    assert not drop_in_modules(before)
+
+
+async def test_reloading_and_removing_a_drop_in_prunes_its_modules(tmp_path: Path) -> None:
+    """Not a VCR test: reloading and removing a drop-in plugin makes no model request."""
+    before = set(sys.modules)
+    harness = Harness(tmp_path)
+    harness.write('alpha')
+    await harness.loader.load_all()
+    await harness.loader.reload('alpha')
+    assert len({name.partition('.')[0] for name in drop_in_modules(before)}) == 1
+    await harness.loader.remove('alpha')
+    assert not drop_in_modules(before)
 
 
 async def test_a_change_that_fails_in_its_session_still_reaches_the_others(tmp_path: Path) -> None:
@@ -1339,6 +1539,26 @@ async def test_a_process_plugin_lets_go_of_the_session_that_loaded_it_once_that_
     assert host.session_id == 'conversation-b' and b.text == 'turn in b for conversation-b\n'
     await b.loader.close('eof')
     assert b.text.count('shared stopped') == 1 and b.text.endswith('shared stopped eof\n')
+
+
+async def test_a_retiring_process_plugin_hands_its_host_on_when_its_session_closes(tmp_path: Path) -> None:
+    """Unloaded while another session's turn runs, it still leaves the session that closes before it ends."""
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    a, b, c = (Harness(tmp_path, process=process, name=name) for name in 'abc')
+    (a.store.plugins_dir / 'shared.py').write_text(SHARED)
+    for session in (a, b, c):
+        await session.loader.load_all()
+    [in_a] = a.loader.entries()
+    assert in_a.loaded is not None
+    host = in_a.loaded.plugin.host
+    async with b.loader.turn():
+        await a.loader.unload('shared')
+        await c.loader.close('exit')
+        assert host.conversation is a.conversation, 'c never had its host'
+        await a.loader.close('exit')
+        assert host.conversation is not a.conversation and host.sessions is None
+    assert 'shared stopped' not in a.text + b.text + c.text, 'no session holds it: none lends it a console'
+    await b.loader.close('eof')
 
 
 async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_path: Path) -> None:
@@ -1479,7 +1699,7 @@ async def test_a_session_waits_for_a_process_plugin_that_fails_to_start(
 
     async def load_late() -> None:
         with pytest.raises(PluginError, match='no start'):
-            await a.loader.load('late')
+            await a.loader.load('late', reason='enabled')
 
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(load_late)

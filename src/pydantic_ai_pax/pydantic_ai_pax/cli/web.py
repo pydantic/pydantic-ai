@@ -21,7 +21,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import DepsT, SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace, workspace_directory
 from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
@@ -134,7 +134,7 @@ def _web_session(
     agent: AbstractAgent[object, object] | None,
     deps: object = None,
     store: SettingsStore | None = None,
-    process: ClaiProcess[object] | None = None,
+    process: PaxProcess[object] | None = None,
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
     agent_folder: Path | None = None,
@@ -213,7 +213,7 @@ async def _serve_web(
                 )
             await shell.loader.load_all()
             if _loaded_web(shell.loader) is None:
-                await shell.loader.load(WEB)
+                await shell.loader.load(WEB, reason='startup')
             web = _loaded_web(shell.loader)
             assert web is not None, 'a failed load raises'
             # An agent of your own gets its approvals answered in the browser, but no tool it didn't define.
