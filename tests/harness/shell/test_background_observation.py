@@ -105,8 +105,7 @@ class _WindowsWorkspaceBackend:
         if path.endswith('status.json'):
             self.status_reads += 1
             return self.status
-        if self.started is None:
-            raise FileNotFoundError(path)
+        assert self.started is not None  # `stat` already raised for a missing start time
         return self.started
 
     async def write_bytes(self, path: str, data: bytes) -> None:
