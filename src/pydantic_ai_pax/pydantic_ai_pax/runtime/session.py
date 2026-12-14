@@ -934,14 +934,19 @@ def _readings(path: Path) -> list[Path]:
     return readings
 
 
-def _reaches_into(path: str, folder: Path) -> bool:
-    """Whether `path` is in `folder` in any way it can be read: as written, with `..` collapsed, or where links lead."""
+def _read_into(readings: Sequence[Path], folder: Path) -> bool:
+    """Whether any of `readings` is in `folder`, whatever its case."""
     # A case-folded overlap counts too, as it may on a case-insensitive filesystem: conservatively, a folder you
     # rejected is never beaten by a longer spelling of it.
     return any(
         reading.is_relative_to(folder) or PurePath(str(reading).casefold()).is_relative_to(str(folder).casefold())
-        for reading in _readings(Path(path).expanduser())
+        for reading in readings
     )
+
+
+def _reaches_into(path: str, folder: Path) -> bool:
+    """Whether `path` is in `folder` in any way it can be read: as written, with `..` collapsed, or where links lead."""
+    return _read_into(_readings(Path(path).expanduser()), folder)
 
 
 _MAX_SUBMODULES = 1000
@@ -1065,7 +1070,10 @@ def workspace_path_authority(
 
 def _inside_any(path: str, caps: Sequence[Path]) -> bool:
     """Whether `path`, in any way it can be read, is in one of `caps`, whatever its case."""
-    return any(_reaches_into(path, cap) for cap in caps)
+    if not caps:
+        return False
+    readings = _readings(Path(path).expanduser())  # resolved once, not once per cap
+    return any(_read_into(readings, cap) for cap in caps)
 
 
 def local_workspace(

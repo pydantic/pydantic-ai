@@ -2,9 +2,10 @@
 
 import io
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from inspect import isawaitable
 from pathlib import Path
+from typing import NamedTuple
 
 import acp
 import pytest
@@ -22,7 +23,7 @@ from pydantic_ai_harness.repo_context import ContextFilePart
 from pydantic_ai_pax.app import DEFAULT_PLUGINS, create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
-from pydantic_ai_pax.cli.acp import _session_config, open_acp_agent  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.cli.acp import open_acp_agent
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -362,12 +363,22 @@ async def test_the_shell_gives_your_home_files_operator_authority_in_an_untruste
     assert '- theirs: Their skill.' not in instructions[0]
 
 
-async def acp_instructions(opened: Path, store: SettingsStore) -> str:
-    """The instructions the model gets from `pax acp` for a session the client opens in `opened`."""
-    instructions: list[str] = []
+class Turn(NamedTuple):
+    instructions: str
+    """The instructions the model got."""
+    request: str
+    """The request's own parts, where a change to what a capability says in a later turn arrives."""
+
+
+async def acp_turns(opened: Path, store: SettingsStore, *, between: Callable[[], None] | None = None) -> list[Turn]:
+    """What the model gets from `pax acp` on a prompt in a session the client opens in `opened`, and on a second one.
+
+    `between` runs after the first prompt, to change what the second turn reads; without it, one prompt is sent.
+    """
+    turns: list[Turn] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        instructions.append(info.instructions or '')
+        turns.append(Turn(info.instructions or '', repr(messages[-1].parts)))
         yield 'done'
 
     model = FunctionModel(stream_function=stream)
@@ -375,8 +386,16 @@ async def acp_instructions(opened: Path, store: SettingsStore) -> str:
         async with wire_agent(adapter, RecordingClientBase()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
-            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('go')])
-    return instructions[0]
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('one')])
+            if between is not None:
+                between()
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('two')])
+    return turns
+
+
+async def acp_instructions(opened: Path, store: SettingsStore) -> str:
+    """The instructions the model gets from `pax acp` for a session the client opens in `opened`."""
+    return (await acp_turns(opened, store))[0].instructions
 
 
 async def test_pax_acp_keeps_your_home_files_yours_in_an_untrusted_folder(repo: Path, tmp_path: Path) -> None:
@@ -515,41 +534,29 @@ async def test_pax_acp_checks_where_your_skills_folder_leads_each_turn(home: Pat
     link = home / '.agents' / 'skills'
     link.parent.mkdir()
     link.symlink_to(home / 'mine')
-    acp_session = ACPSession(
-        cwd=str(checkout), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='sid'
-    )
-    store = SettingsStore(tmp_path / 'config.db')
-    config = await _session_config(acp_session, store=store, global_file_paths=(), coder=CoderSettings())
-    probe = AuthorityProbe(link / 'shared' / 'SKILL.md')
-    assert config.capabilities is not None
-    capabilities: list[AgentCapability[None]] = [*config.capabilities, probe]
-    agent = Agent(TestModel(), deps_type=type(None))
 
-    await agent.run('one', capabilities=capabilities)
-    assert probe.seen[link / 'shared' / 'SKILL.md'] == 'operator'
-    link.unlink()
-    link.symlink_to(checkout / 'skills')
-    await agent.run('two', capabilities=capabilities)
-    assert probe.seen[link / 'shared' / 'SKILL.md'] == 'none'
+    def lead_into_the_checkout() -> None:
+        link.unlink()
+        link.symlink_to(checkout / 'skills')
+
+    first, second = await acp_turns(checkout, SettingsStore(tmp_path / 'config.db'), between=lead_into_the_checkout)
+
+    assert '- shared: Your skill.' in first.instructions
+    assert '- shared:' not in second.instructions
 
 
 async def test_pax_acp_reads_your_untrusted_paths_each_turn(repo: Path, home: Path, tmp_path: Path) -> None:
     """The per-turn workspace caps your own files with the `workspace.untrusted_paths` saved at that turn."""
     store = SettingsStore(tmp_path / 'config.db')
-    acp_session = ACPSession(
-        cwd=str(repo), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='sid'
-    )
-    config = await _session_config(acp_session, store=store, global_file_paths=(), coder=CoderSettings())
-    probe = AuthorityProbe(home / 'AGENTS.md')
-    assert config.capabilities is not None
-    capabilities: list[AgentCapability[None]] = [*config.capabilities, probe]
-    agent = Agent(TestModel(), deps_type=type(None))
 
-    await agent.run('one', capabilities=capabilities)
-    assert probe.seen[home / 'AGENTS.md'] == 'operator'
-    store.set('workspace.untrusted_paths', ['~/AGENTS.md'])
-    await agent.run('two', capabilities=capabilities)
-    assert probe.seen[home / 'AGENTS.md'] == 'none'
+    first, second = await acp_turns(
+        repo, store, between=lambda: store.set('workspace.untrusted_paths', ['~/AGENTS.md'])
+    )
+
+    note = f'was written by the author of `{home / "AGENTS.md"}`'
+    assert 'Home sentinel.' in first.instructions
+    assert note not in first.request
+    assert note in second.request
 
 
 async def test_a_global_file_linked_into_an_untrusted_folder_is_the_folders(repo: Path, home: Path) -> None:
