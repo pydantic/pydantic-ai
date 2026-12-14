@@ -11,7 +11,14 @@ from anyio import to_thread
 
 from pydantic_ai_pax.builtin_plugins.workspaces.kinds import WorktreeKind
 from pydantic_ai_pax.builtin_plugins.workspaces.registry import Workspace
-from pydantic_ai_pax.runtime.worktrees import add_worktree, clone_or_fetch, commit_of, remove_worktree, repository_root
+from pydantic_ai_pax.runtime.worktrees import (
+    add_worktree,
+    clone_or_fetch,
+    commit_of,
+    linked_branch,
+    remove_worktree,
+    repository_root,
+)
 
 _SCP_URL = re.compile(r'[\w.-]+@[\w.-]+:')
 """Git's scp-like syntax, `git@github.com:owner/repo.git`."""
@@ -86,4 +93,8 @@ class LocalWorktrees:
         if path.parent != root or path.name != workspace.id:
             raise ValueError(f'Refusing to remove {path}: it is not the folder of workspace {workspace.id} in {root}.')
         if await to_thread.run_sync(path.exists):
+            if await to_thread.run_sync(lambda: linked_branch(path=path)) != workspace.branch:
+                raise ValueError(
+                    f'Refusing to remove {path}: Git does not list it as a worktree on branch {workspace.branch}.'
+                )
             await to_thread.run_sync(lambda: remove_worktree(path=path))

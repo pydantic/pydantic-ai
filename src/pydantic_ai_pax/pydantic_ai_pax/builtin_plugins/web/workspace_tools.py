@@ -9,7 +9,7 @@ other. Only the orchestrator's own agent gets these tools (`web.orchestrator`), 
 import asyncio
 import functools
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ParamSpec
 
@@ -18,7 +18,14 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from pydantic_ai import RunContext
 from pydantic_ai.in_flight import InFlightWork
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart, ToolReturnPart
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    FunctionToolResultEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ToolReturnPart,
+)
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WaitOutcome
 from pydantic_ai_pax.builtin_plugins.web.local_client import LocalClient, live_session
@@ -104,22 +111,24 @@ def _timed_out(workspace: str, *, running: bool, approval: bool) -> str:
 _PICKED: TypeAdapter[dict[str, list[str]]] = TypeAdapter(dict[str, list[str]])
 
 
-def confirmed(messages: Sequence[ModelMessage], workspace_id: str) -> bool:
+def confirmed(messages: Sequence[ModelMessage], workspace_id: str, answers: Mapping[str, dict[str, list[str]]]) -> bool:
     """Whether the user's latest pick of `Destroy ID` or `Keep ID` in an `ask_user_question` answer was `Destroy ID`.
 
-    A later `Keep ID` takes an earlier `Destroy ID` back.
+    `answers` holds what the user picked in this process, by tool call ID. `messages` only orders them: an answer
+    that is in the history but not in `answers` came from the saved chat file, which anything running as the user
+    can write, so it counts for nothing. A later `Keep ID` takes an earlier `Destroy ID` back.
     """
     destroy, keep = f'Destroy {workspace_id}', f'Keep {workspace_id}'
     approved = False
-    for message in messages:
-        if not isinstance(message, ModelRequest):
+    parts = (part for message in messages if isinstance(message, ModelRequest) for part in message.parts)
+    for part in parts:
+        if not isinstance(part, ToolReturnPart):
             continue
-        for part in message.parts:
-            for labels in _picked(part).values():
-                if destroy in labels:
-                    approved = True
-                elif keep in labels:
-                    approved = False
+        for labels in answers.get(part.tool_call_id, {}).values():
+            if destroy in labels:
+                approved = True
+            elif keep in labels:
+                approved = False
     return approved
 
 
@@ -163,8 +172,15 @@ class WorkspaceTools:
         self.links: dict[str, _Link] = {}
         self._locks: defaultdict[str, anyio.Lock] = defaultdict(anyio.Lock)
         """One per workspace, so tool calls the model makes at once follow its session once, not once each."""
+        self.answers: dict[str, dict[str, list[str]]] = {}
+        """What the user picked in each `ask_user_question` answer this process saw, by tool call ID."""
         self._turns: dict[str, tuple[str, InFlightWork[None]]] = {}
         """Per workspace, the live session a run tracks and its work, until it settles."""
+
+    def record(self, event: AgentStreamEvent) -> None:
+        """Keep the picks of an `ask_user_question` answer the run just received from the user."""
+        if isinstance(event, FunctionToolResultEvent):
+            self.answers[event.tool_call_id] = _picked(event.part)
 
     def workspaces(self) -> Workspaces:
         """The registry with the kinds the `workspaces` plugin is configured with; `RuntimeError` while it is off."""
@@ -277,7 +293,7 @@ class WorkspaceTools:
 
         Only after the user picked `Destroy ID` in `ask_user_question`, with ID the workspace's.
         """
-        if not confirmed(ctx.messages, workspace):
+        if not confirmed(ctx.messages, workspace, self.answers):
             return (
                 f'Not destroyed. Ask the user first with `ask_user_question`, offering `Destroy {workspace}` '
                 f'and `Keep {workspace}`, and call this again only if they pick `Destroy {workspace}`.'

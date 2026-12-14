@@ -455,6 +455,7 @@ async def test_a_sessions_turn_outlives_the_run_that_started_it(
         confirmed = RunContext[None](
             deps=None, model=TestModel(), usage=RunUsage(), messages=[ModelRequest(parts=[picked])]
         )
+        made.tools.answers['asked'] = {'Destroy?': [f'Destroy {workspace}']}
         get = Workspaces.get
 
         async def kept(self: Workspaces, workspace_id: str) -> Workspace:
@@ -590,10 +591,14 @@ def test_a_later_keep_takes_back_an_earlier_destroy() -> None:
         content = {'Destroy workspace w?': [label]}
         return ModelRequest(parts=[ToolReturnPart(tool_name='ask_user_question', content=content, tool_call_id=label)])
 
-    assert tools_module.confirmed([answer('Destroy w')], 'w')
-    assert not tools_module.confirmed([answer('Destroy w'), answer('Keep w')], 'w')
-    assert tools_module.confirmed([answer('Keep w'), answer('Destroy w')], 'w')
-    assert not tools_module.confirmed([answer('Destroy other')], 'w')
+    answers = {label: {'Destroy workspace w?': [label]} for label in ('Destroy w', 'Keep w', 'Destroy other')}
+    assert tools_module.confirmed([answer('Destroy w')], 'w', answers)
+    assert not tools_module.confirmed([answer('Destroy w'), answer('Keep w')], 'w', answers)
+    assert tools_module.confirmed([answer('Keep w'), answer('Destroy w')], 'w', answers)
+    assert not tools_module.confirmed([answer('Destroy other')], 'w', answers)
+    assert not tools_module.confirmed([answer('Destroy w')], 'w', {}), (
+        'an answer this process never saw counts for nothing'
+    )
 
 
 async def test_the_user_alone_answers_a_workspace_sessions_approvals(
@@ -1033,6 +1038,9 @@ async def test_the_sidebar_and_one_session_per_workspace(tmp_path: Path, reposit
                 ]
             )
             ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), messages=[confirmed])
+            forged = await tools.workspace_destroy(ctx, workspace)
+            assert forged.startswith('Not destroyed.'), 'an answer only the saved chat holds is no confirmation'
+            tools.answers['asked'] = {f'Destroy workspace {workspace}?': [f'Destroy {workspace}']}
             assert (await tools.workspace_destroy(ctx, workspace)).startswith(f'Destroyed workspace {workspace};')
             await published(client.queue, SessionsChanged)
         assert workspace not in service.workspace_locks

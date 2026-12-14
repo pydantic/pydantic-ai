@@ -177,6 +177,8 @@ class Orchestrator:
         self._publish(OrchestratorMessage(message=message))
 
     def _observe(self, event: AgentStreamEvent) -> None:
+        assert self._tools is not None  # Events only come from a run of the agent made with the tools.
+        self._tools.record(event)
         for message in self._translator.translate(event):
             self._turn.apply(message)
             self._send(message)

@@ -193,6 +193,22 @@ def remove_worktree(*, path: Path) -> None:
         raise ValueError(f'Cannot remove worktree {path}: {exc}') from exc
 
 
+def linked_branch(*, path: Path) -> str | None:
+    """The branch `git worktree list` says the linked worktree at `path` has, `None` if Git lists no such worktree."""
+    try:
+        common = _common_directory(path=path)
+        listing = _git('-C', str(common), 'worktree', 'list', '--porcelain')
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    target = os.path.realpath(path)
+    # The first entry is the repository's own checkout, which is not a linked worktree.
+    for entry in listing.split('\n\n')[1:]:
+        fields = dict(line.split(' ', 1) for line in entry.splitlines() if ' ' in line)
+        if os.path.realpath(fields.get('worktree', '')) == target:
+            return fields.get('branch', '').removeprefix('refs/heads/') or None
+    return None
+
+
 def _check_out(*, path: Path, name: str) -> Worktree:
     """Add the checkout on `clai-NAME`, creating that branch from `HEAD` only if it is missing."""
     # Flat on purpose: Git refs are paths, so a nested `clai/NAME` cannot coexist with a user's `clai` branch.
