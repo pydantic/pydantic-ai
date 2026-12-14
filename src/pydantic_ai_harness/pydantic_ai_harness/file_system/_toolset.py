@@ -68,6 +68,7 @@ from pydantic_ai_harness.file_system._events import (
     FileWrittenEvent,
     SearchKind,
 )
+from pydantic_ai_harness.file_system._long_lines import MAX_LINE_CHARS, cut_around_search, cut_match_line
 from pydantic_ai_harness.file_system._matching import glob_match, glob_parts, linear_time_search, matching_lines
 from pydantic_ai_harness.file_system._ripgrep import Record, RipgrepNotFoundError, Unreadable, run_ripgrep
 from pydantic_ai_harness.file_system._tool_kinds import FILE_SYSTEM_TOOL_KINDS
@@ -112,8 +113,19 @@ _MAX_UNREADABLE_NAMED = 5
 
 _FILE_TYPE_NEEDS_RIPGREP = '`file_type` needs ripgrep, which this workspace cannot run; use `glob` instead.'
 
-_MAX_MATCH_COLUMNS = 4096
-"""Bytes of a matching or context line `grep` shows before ripgrep cuts it with an omission marker."""
+_MAX_MATCH_COLUMNS = 128 << 10
+"""Bytes of a matching or context line `rg` prints before it cuts the line with a preview suffix.
+
+`max_line_chars` cuts lines far shorter on the host; this bound keeps one line from taking much of the
+`MAX_OUTPUT_BYTES` a search brings back, at the cost of not showing a match past it.
+"""
+
+_PREVIEW_SUFFIX = re.compile(r' \[\.\.\. (?:\d+ more match(?:es)?|omitted end of long line)\]\Z')
+"""What `rg --max-columns-preview` appends to a line longer than `_MAX_MATCH_COLUMNS` bytes.
+
+With `--column`, a match line ends in ` [... N more matches]` (or `match`); a context line ends in
+` [... omitted end of long line]`.
+"""
 
 _RG_ONLY_GLOB = re.compile(r'\*\*|[{}\\]|\[\^|^[!/]')
 """Glob syntax `rg --glob` gives a meaning `fnmatch` lacks: `**`, `{a,b}`, escapes, `[^...]`, and a leading `!` or `/`."""
@@ -189,6 +201,87 @@ No file hashes to a bracketed marker, so one that appears while the create is
 announced fails the check before the write even when it is empty -- which the
 empty file's own hash would have matched.
 """
+
+
+@dataclass(frozen=True)
+class _Hit:
+    """A line a content search shows, and what the count header counts it as."""
+
+    line: str
+    path: str
+    match: bool
+    """Whether the line matched, rather than being context around a match."""
+
+
+def _count_header(hits: Sequence[_Hit], *, partial: bool, cap: int) -> str:
+    """The line a search result starts with, counting its matching lines and the files they are in.
+
+    A `partial` search stopped before it saw every match, so the counts are lower bounds, and one that
+    stopped with `cap` lines says it shows only those.
+    """
+    matches = sum(hit.match for hit in hits)
+    files = len({hit.path for hit in hits if hit.match})
+    bound = 'at least ' if partial else ''
+    shown = f', showing the first {len(hits)} lines' if partial and len(hits) >= cap else ''
+    lines = f'{matches} matching line{"" if matches == 1 else "s"}'
+    return f'[{bound}{lines} in {bound}{files} file{"" if files == 1 else "s"}{shown}]'
+
+
+def _with_count_header(lines: list[str], hits: Sequence[_Hit], *, partial: bool, cap: int) -> list[str]:
+    """`lines` led by `_count_header`, when any of `hits` matched; else as they are, which may be no lines at all."""
+    if not any(hit.match for hit in hits):
+        return lines
+    return [_count_header(hits, partial=partial, cap=cap), *lines]
+
+
+def _char_offset(text: str, byte_offset: int) -> int:
+    """The character offset in `text` of a UTF-8 `byte_offset`, as `rg` reports a match column; past its end if beyond."""
+    encoded = text.encode('utf-8', 'surrogatepass')
+    if byte_offset > len(encoded):
+        return len(text) + 1
+    return len(encoded[:byte_offset].decode('utf-8', 'replace'))
+
+
+def _split_number(text: str) -> tuple[str, str, str]:
+    """The digits a search record starts with, the separator after them, and the rest."""
+    digits = len(text) - len(text.lstrip('0123456789'))
+    return text[:digits], text[digits : digits + 1], text[digits + 1 :]
+
+
+def _cut_search_line(
+    text: str, number: int, max_chars: int, *, match: bool, ripgrep: bool, column: int | None, regex: str | None
+) -> str:
+    """A search line longer than `max_chars`, cut around its first match, or from its start for context.
+
+    `column` is the byte column `rg` reports for a match. It is used only on a line with no U+FFFD: the
+    workspace decodes output with `errors='replace'`, which turns each invalid byte into three bytes, so on
+    such a line the column lands before the match. Otherwise, and on a POSIX search, which reports no column,
+    the match is found again with `regex`. `rg` adds its preview suffix to every line over `_MAX_MATCH_COLUMNS`
+    bytes, but cuts only lines over that many characters, so only a line still that long has lost its end.
+    """
+    longer = False
+    if (
+        ripgrep
+        and len(text.encode('utf-8', 'surrogatepass')) > _MAX_MATCH_COLUMNS
+        and (suffix := _PREVIEW_SUFFIX.search(text))
+    ):
+        text = text[: suffix.start()]
+        longer = len(text) >= _MAX_MATCH_COLUMNS
+    if column is not None and '\ufffd' not in text:
+        return cut_match_line(text, number, max_chars, _char_offset(text, column - 1), longer=longer)
+    search = _focus_search(regex) if match and regex is not None else None
+    if search is None:
+        return cut_match_line(text, number, max_chars, None, longer=longer)
+    return cut_around_search(text, number, max_chars, search, longer=longer)
+
+
+@functools.lru_cache(maxsize=32)
+def _focus_search(regex: str) -> Callable[[str], bool] | None:
+    """A linear-time search for `regex` that finds where a POSIX `grep` match is, or `None` if it can't compile it."""
+    try:
+        return linear_time_search(regex)
+    except ValueError:
+        return None
 
 
 class _EventLocation(TypedDict):
@@ -331,6 +424,7 @@ def _search_files_arguments(
         '--with-filename',
         '--sort',
         'path',
+        '--column',
         '--max-columns',
         str(_MAX_MATCH_COLUMNS),
         '--max-columns-preview',
@@ -365,6 +459,7 @@ def _grep_arguments(
         '--with-filename',
         '--sort',
         'path',
+        '--column',
         '--max-columns',
         str(_MAX_MATCH_COLUMNS),
         '--max-columns-preview',
@@ -587,6 +682,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         read_only_patterns: Sequence[str] | None = None,
         max_read_lines: int,
         max_read_chars: int | None = None,
+        max_line_chars: int | None = MAX_LINE_CHARS,
         max_list_results: int,
         max_search_results: int,
         max_find_results: int,
@@ -610,9 +706,12 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         # A workspace path, absolute or relative to the workspace's working directory, resolved
         # against the workspace a call acts on; `None` bounds calls by the working directory itself.
         self._root_spelling = root_spelling(root_dir)
-        # The bounds each workspace's first call resolved, reused by later calls against it. Keyed
-        # weakly by the workspace, so one toolset serves concurrent runs and holds no finished one.
-        self._bounds: weakref.WeakKeyDictionary[Workspace, _Bounds] = weakref.WeakKeyDictionary()
+        # The bounds each workspace's first call resolved, reused by later calls against it. Keyed by
+        # the identity of the workspace as given (the run's `Workspace`, or the backend passed to a
+        # direct call) and dropped when it is collected, so one toolset serves concurrent runs and
+        # holds no finished one. A backend may be unhashable or equal to another, which rules out a
+        # `WeakKeyDictionary` on it.
+        self._bounds: dict[int, _Bounds] = {}
         # One lock per file a write or edit is in progress on, keyed by the identity of the workspace
         # the call was given and the resolved path. An entry lives only while a call holds or awaits
         # it, and that call keeps the workspace alive, so the identity cannot be reused meanwhile.
@@ -622,6 +721,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         )
         self._max_read_lines = max_read_lines
         self._max_read_chars = max_read_chars
+        self._max_line_chars = max_line_chars
         self._max_list_results = max_list_results
         self._max_search_results = max_search_results
         self._max_find_results = max_find_results
@@ -684,7 +784,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         working directory is outside `root_dir`.
         """
         facade = workspace if isinstance(workspace, Workspace) else Workspace(workspace)
-        if (bounds := self._bounds.get(facade)) is not None:
+        key = id(workspace)
+        if (bounds := self._bounds.get(key)) is not None:
             return _Scope(facade, bounds, workspace)
         paths = facade.paths
         cwd = paths.normpath(await facade.working_dir())
@@ -705,7 +806,13 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         bounds = _Bounds(
             root=root, cwd=cwd, checks_realpath=not _is_filesystem_root(paths, root) or bool(self._patterns)
         )
-        self._bounds[facade] = bounds
+        try:
+            # The entry goes when the workspace does, before its identity can be reused.
+            weakref.finalize(workspace, self._bounds.pop, key, None)
+        except TypeError:
+            # No telling when a workspace without weak references is gone, so it resolves on every call.
+            return _Scope(facade, bounds, workspace)
+        self._bounds[key] = bounds
         return _Scope(facade, bounds, workspace)
 
     @asynccontextmanager
@@ -995,7 +1102,14 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         window = split_lines(str(memoryview(raw)[start:end], 'utf-8', 'replace'))
         # Format before emitting: an out-of-range offset is a failed read, and
         # a failed read must not look like a successful one to subscribers.
-        body = format_lines(window, offset, total, self._body_budget(header))
+        body = format_lines(
+            window,
+            offset,
+            total,
+            self._body_budget(header),
+            max_line_chars=self._max_line_chars,
+            line_hint=self._long_line_hint(),
+        )
         await self._emit_read(scope, ctx, resolved, content_hash)
         return header + body
 
@@ -1038,6 +1152,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if len(raw) <= self._max_media_bytes:
             return [header, BinaryContent(data=raw, media_type=media_type)]
         return f'{header}Too large to view: the limit is {self._max_media_bytes} bytes.\n'
+
+    def _long_line_hint(self) -> str:
+        """How the note on a cut `read_file` line says to see the rest of it: with a search this toolset offers."""
+        search = next((name for name in ('grep', 'search_files') if name in self._tools), None)
+        return '' if search is None else f'; {search} with a pattern shows the text around each match'
 
     def _path_label(self, path: str) -> str:
         if self._max_read_chars is not None and len(path) > self._max_read_chars // 4:
@@ -1456,7 +1575,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 also spans `/`: '*.py' for every Python file, 'src/*.py' for those anywhere under `src`.
 
         Returns:
-            Matching lines formatted as file:line_number:text, with paths relative to the working directory.
+            A count of matching lines and files, then the matching lines formatted as file:line_number:text,
+            with paths relative to the working directory. A long line is cut to a window around its match.
         """
         return await self._search_files(
             await self._scope(ctx.workspace),
@@ -1497,7 +1617,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             scope, entry, resolved, include_hidden=include_hidden
         )
 
-        results: list[str] = []
+        hits: list[_Hit] = []
         skipped: list[str] = []
         capped = False
         for file in sorted(files, key=lambda child: _sort_key(child.path)):
@@ -1506,24 +1626,16 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             )
             if text is None:
                 continue
+            relative = scope.relative(file.path, scope.bounds.cwd)
             matches, capped = matching_lines(
-                text, search, scope.relative(file.path, scope.bounds.cwd), self._max_search_results - len(results)
+                text, search, relative, self._max_search_results - len(hits), self._max_line_chars
             )
-            results.extend(matches)
+            hits.extend(_Hit(line, relative, match=True) for line in matches)
             if capped:
                 break
 
-        await self._finish_search(
-            scope,
-            ctx,
-            resolved,
-            pattern,
-            results,
-            search='grep',
-            capped=capped,
-            cap=self._max_search_results,
-            unit='matches',
-            walk_cut=walk_cut,
+        results = await self._finish_content_search(
+            scope, ctx, resolved, pattern, hits, capped=capped, unit='matches', walk_cut=walk_cut
         )
         if skipped:
             results.append(
@@ -1617,9 +1729,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             if scope.bounds.lacks_ripgrep:
                 raise RipgrepNotFoundError
             if not targets:  # None of the glob's directories exists.
-                results, capped, unreadable = [], False, []
+                hits, capped, unreadable = [], False, []
             else:
-                results, capped, unreadable = await run_ripgrep(
+                hits, capped, unreadable = await run_ripgrep(
                     scope.workspace,
                     _search_files_arguments(
                         pattern,
@@ -1632,7 +1744,14 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     cwd=cwd,
                     limit=self._max_search_results,
                     accept=lambda record: (
-                        self._match_line(scope, cwd, record, include_hidden=include_hidden or bool(hidden_flag))
+                        self._match_line(
+                            scope,
+                            cwd,
+                            record,
+                            include_hidden=include_hidden or bool(hidden_flag),
+                            columns=True,
+                            regex=pattern,
+                        )
                         if (not fnmatch_only or _glob_selects(include_glob, prefix, record)) and permitted(record)
                         else None
                     ),
@@ -1640,7 +1759,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 )
         except RipgrepNotFoundError:
             _fall_back_from_ripgrep(scope)
-            results, capped, unreadable = await run_posix_search(
+            hits, capped, unreadable = await run_posix_search(
                 scope.workspace,
                 cwd=cwd,
                 target=target,
@@ -1656,19 +1775,12 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     prefix=prefix,
                     include_hidden=include_hidden,
                     permitted=permitted,
+                    regex=pattern,
                 ),
                 prepare=prepare,
             )
-        await self._finish_search(
-            scope,
-            ctx,
-            resolved,
-            pattern,
-            results,
-            search='grep',
-            capped=capped,
-            cap=self._max_search_results,
-            unit='lines or search output byte limit',
+        results = await self._finish_content_search(
+            scope, ctx, resolved, pattern, hits, capped=capped, unit='lines or search output byte limit'
         )
         return self._with_unreadable(scope, cwd, results or ['No matches found.'], unreadable)
 
@@ -1682,7 +1794,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         prefix: str,
         include_hidden: bool,
         permitted: Callable[[Record], bool],
-    ) -> str | None:
+        regex: str,
+    ) -> _Hit | None:
         """The line `search_files` shows for a POSIX search match, or `None` when `include_glob` or a check drops it."""
         if not _glob_selects(include_glob, prefix, record):
             return None
@@ -1692,6 +1805,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             record,
             include_hidden=include_hidden,
             permitted=permitted,
+            regex=regex,
         )
 
     def _with_unreadable(self, scope: _Scope, cwd: str, lines: list[str], unreadable: list[Unreadable]) -> str:
@@ -1720,6 +1834,34 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             match_count=match_count,
             truncated=truncated,
         )
+
+    async def _finish_content_search(
+        self,
+        scope: _Scope,
+        ctx: RunContext[AgentDepsT] | None,
+        resolved: str,
+        pattern: str,
+        hits: list[_Hit],
+        *,
+        capped: bool,
+        unit: str,
+        walk_cut: bool = False,
+    ) -> list[str]:
+        """Announce a content search, then return its lines, led by the count header and ended by any truncation notice."""
+        lines = [hit.line for hit in hits]
+        await self._finish_search(
+            scope,
+            ctx,
+            resolved,
+            pattern,
+            lines,
+            search='grep',
+            capped=capped,
+            cap=self._max_search_results,
+            unit=unit,
+            walk_cut=walk_cut,
+        )
+        return _with_count_header(lines, hits, partial=capped or walk_cut, cap=self._max_search_results)
 
     async def _finish_search(
         self,
@@ -1966,7 +2108,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             context: Lines of context to show around each match (0 to 20).
 
         Returns:
-            Matches as `file:line:text`; context lines as `file-line-text`. Paths are relative to the working directory.
+            A count of matching lines and files, then matches as `file:line:text` and context lines as
+            `file-line-text`. Paths are relative to the working directory. A long line is cut to a window
+            around its match.
         """
         return await self._grep(
             await self._scope(ctx.workspace),
@@ -2019,6 +2163,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         prepare, permitted = self._batch_authorizer(scope, cwd)
         include_hidden = bool(glob and _explicit_hidden(glob))
         hidden_flag = _ripgrep_hidden(glob)
+        regex = _grep_regex(pattern, ignore_case=ignore_case, literal=literal)
         arguments = _grep_arguments(
             pattern,
             target,
@@ -2032,13 +2177,20 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         try:
             if scope.bounds.lacks_ripgrep:
                 raise RipgrepNotFoundError
-            results, capped, unreadable = await run_ripgrep(
+            hits, capped, unreadable = await run_ripgrep(
                 scope.workspace,
                 arguments,
                 cwd=cwd,
                 limit=self._max_search_results,
                 accept=lambda record: (
-                    self._match_line(scope, cwd, record, include_hidden=include_hidden or bool(hidden_flag))
+                    self._match_line(
+                        scope,
+                        cwd,
+                        record,
+                        include_hidden=include_hidden or bool(hidden_flag),
+                        columns=True,
+                        regex=regex,
+                    )
                     if permitted(record)
                     else None
                 ),
@@ -2048,7 +2200,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             _fall_back_from_ripgrep(scope)
             if file_type is not None:
                 raise ValueError(_FILE_TYPE_NEEDS_RIPGREP)
-            results, capped, unreadable = await run_posix_search(
+            hits, capped, unreadable = await run_posix_search(
                 scope.workspace,
                 cwd=cwd,
                 target=target,
@@ -2060,21 +2212,17 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 include_hidden=include_hidden,
                 limit=self._max_search_results,
                 accept=functools.partial(
-                    self._globbed_match, scope, cwd, glob=glob, include_hidden=include_hidden, permitted=permitted
+                    self._globbed_match,
+                    scope,
+                    cwd,
+                    glob=glob,
+                    include_hidden=include_hidden,
+                    permitted=permitted,
+                    regex=regex,
                 ),
                 prepare=prepare,
             )
-        await self._finish_search(
-            scope,
-            ctx,
-            resolved,
-            pattern,
-            results,
-            search='grep',
-            capped=capped,
-            cap=self._max_search_results,
-            unit='lines',
-        )
+        results = await self._finish_content_search(scope, ctx, resolved, pattern, hits, capped=capped, unit='lines')
         return self._with_unreadable(scope, cwd, results or ['No matches found.'], unreadable)
 
     def _batch_authorizer(
@@ -2155,11 +2303,14 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         glob: str | None,
         include_hidden: bool,
         permitted: Callable[[Record], bool],
-    ) -> str | None:
+        regex: str,
+    ) -> _Hit | None:
         """The line `grep` shows for a POSIX search match, or `None` when `glob` or a check drops it."""
         if glob is not None and not fnmatch.fnmatch(posixpath.normpath(record.path), glob):
             return None
-        return await self._authorized_match(scope, cwd, record, include_hidden=include_hidden, permitted=permitted)
+        return await self._authorized_match(
+            scope, cwd, record, include_hidden=include_hidden, permitted=permitted, regex=regex
+        )
 
     async def _authorized_entry(
         self,
@@ -2183,10 +2334,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         *,
         include_hidden: bool = False,
         permitted: Callable[[Record], bool] | None = None,
-    ) -> str | None:
+        regex: str,
+    ) -> _Hit | None:
         if await self._authorized_entry(scope, cwd, record, include_hidden=include_hidden, permitted=permitted) is None:
             return None
-        return self._match_line(scope, cwd, record, include_hidden=include_hidden)
+        return self._match_line(scope, cwd, record, include_hidden=include_hidden, regex=regex)
 
     def _ripgrep_entry(self, scope: _Scope, cwd: str, record: Record, *, include_hidden: bool = False) -> str | None:
         """Authorize a path `rg` printed and return it relative to the working directory, or `None` to drop it.
@@ -2198,13 +2350,37 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             return None
         return scope.relative(target, scope.bounds.cwd)
 
-    def _match_line(self, scope: _Scope, cwd: str, record: Record, *, include_hidden: bool = False) -> str | None:
-        """Rebuild ripgrep's `path:line:text` (match) or `path-line-text` (context) line for an authorized path."""
+    def _match_line(
+        self,
+        scope: _Scope,
+        cwd: str,
+        record: Record,
+        *,
+        include_hidden: bool = False,
+        columns: bool = False,
+        regex: str | None = None,
+    ) -> _Hit | None:
+        """Rebuild ripgrep's `path:line:text` (match) or `path-line-text` (context) line for an authorized path.
+
+        With `columns`, a match record carries `rg --column`'s byte column after its line number, which is
+        dropped. A line longer than `max_line_chars` is cut around that column, or, for a POSIX search, around
+        where `regex` matches it.
+        """
         entry = self._ripgrep_entry(scope, cwd, record, include_hidden=include_hidden)
         if entry is None:
             return None
-        digits = len(record.text) - len(record.text.lstrip('0123456789'))
-        return f'{entry}{record.text[digits : digits + 1]}{record.text}'
+        number, separator, text = _split_number(record.text)
+        match = separator == ':'
+        column: int | None = None
+        if match and columns:
+            column_text, _, text = _split_number(text)
+            column = int(column_text)
+        max_chars = self._max_line_chars
+        if max_chars is not None and len(text) > max_chars:
+            text = _cut_search_line(
+                text, int(number), max_chars, match=match, ripgrep=columns, column=column, regex=regex
+            )
+        return _Hit(f'{entry}{separator}{number}{separator}{text}', entry, match)
 
     async def create_directory(self, path: str, *, workspace: WorkspaceBackend) -> str:
         """Create a directory in `workspace` directly, outside an agent run."""

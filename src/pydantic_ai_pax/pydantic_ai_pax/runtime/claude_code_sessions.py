@@ -21,6 +21,7 @@ import re
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 from uuid import UUID, uuid5
 
 from pydantic_ai.messages import (
@@ -46,16 +47,24 @@ from pydantic_ai_pax.runtime.imported_history import (
     JsonObject,
     final_answer,
     framed,
-    imported_context,
     imported_summary,
     number,
     obj,
     objects,
+    plain_identifier,
     records,
     tail_records,
     text,
     timestamp,
     title_text,
+)
+from pydantic_ai_pax.runtime.imported_parts import (
+    CLAUDE_CODE,
+    ClaudeCodeNoticePart,
+    claude_code_attachment,
+    claude_code_command,
+    claude_code_meta,
+    claude_code_queued,
 )
 
 PROVIDER = 'anthropic'
@@ -74,7 +83,7 @@ _HAND_BACK = re.compile(
 """A background sub-agent's final report, which Claude Code indents by two spaces under its own framing."""
 
 _OPENING = (
-    '{subject} was imported from Claude Code session {session_id}. Up to the note at its end, it ran in '
+    '{subject} was imported from {source}. Up to the note at its end, it ran in '
     "Claude Code's harness: the tool calls in it (such as Bash, Read, Edit, Write, Agent, SendMessage, Skill and "
     "ToolSearch), its `<system-reminder>` blocks and the other context it added are Claude Code's, and its "
     "sub-agents' reports appear as `<task_output>` blocks."
@@ -139,18 +148,29 @@ def messages(path: Path) -> list[ModelMessage]:
     """The conversation the session ended on, as Pydantic AI messages, framed by notes on the change of harness."""
     # Task IDs derive from the session alone, and a report names no conversation, so none is needed here.
     agents = _agents(path, conversation_id='')
-    lines = [
-        f'- Claude Code agent {agent_id} is task {task.id} ({_agent_type(task)}: {task.prompt})'
-        for agent_id, task in agents.items()
-    ]
+    reported: list[str] = []
+    stopped: list[str] = []
+    for agent_id, task in agents.items():
+        line = f'- Claude Code agent {agent_id} is task {task.id} ({_agent_type(task)}: {task.prompt})'
+        (stopped if _read(path, agent_id, agents).output is None else reported).append(line)
+    # What the session's files name is data, so the note says only that the list follows.
     closing = _CLOSING + (
-        "\n\nClaude Code's sub-agents were imported as tasks, by task ID. One whose report is not above stopped "
-        'before it reported:\n' + '\n'.join(lines)
-        if lines
+        "\n\nClaude Code's sub-agents were imported as tasks, by task ID. A report that isn't above, such as one "
+        "from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
+        if agents
         else ''
     )
-    opening = _OPENING.format(subject='This conversation', session_id=path.stem)
-    return framed(_history(list(records(path)), agents), source=SOURCE, opening=opening, closing=closing)
+    sections = [
+        *(['These reported:', *reported] if reported else []),
+        *(['These stopped before they reported:', *stopped] if stopped else []),
+    ]
+    listing = (
+        ClaudeCodeNoticePart(content='\n'.join(sections), source=CLAUDE_CODE, type='sub_agents') if sections else None
+    )
+    opening = _OPENING.format(subject='This conversation', source=_source(path.stem))
+    return framed(
+        _history(list(records(path)), agents), scope=path.stem, opening=opening, closing=closing, listing=listing
+    )
 
 
 def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
@@ -161,10 +181,10 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
     agents = _agents(path, conversation_id)
     found: list[DelegationTask] = []
     for agent_id, task in agents.items():
-        entries = list(records(_agent_path(path, agent_id)))
-        opening = _OPENING.format(subject=f'This sub-agent conversation ({agent_id})', session_id=path.stem)
-        history = _history(entries, agents, main=False)
-        output = _output(history)
+        entries, history, output = _read(path, agent_id, agents)
+        safe_id = plain_identifier(agent_id)
+        subject = f'This sub-agent conversation ({safe_id})' if safe_id else 'This Claude Code sub-agent conversation'
+        opening = _OPENING.format(subject=subject, source=_source(path.stem))
         times = [timestamp(entry.get('timestamp')) for entry in entries if entry.get('timestamp')]
         prompt = next(
             (
@@ -182,13 +202,27 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
             replace(
                 task,
                 prompt=prompt or task.prompt,
-                messages=framed(history, source=SOURCE, opening=opening, closing=_CLOSING),
+                messages=framed(history, scope=task.id, opening=opening, closing=_CLOSING),
                 output=_STOPPED if output is None else output,
                 started_at=times[0].timestamp() if times else task.started_at,
                 finished_at=times[-1].timestamp() if times else None,
             )
         )
     return found
+
+
+class _Transcript(NamedTuple):
+    entries: list[JsonObject]
+    history: list[ModelMessage]
+    output: str | None
+    """The report, or `None` when the sub-agent never finished."""
+
+
+def _read(path: Path, agent_id: str, agents: dict[str, DelegationTask]) -> _Transcript:
+    """A sub-agent's transcript, which `messages` and `tasks` both read to agree on whether it reported."""
+    entries = list(records(_agent_path(path, agent_id)))
+    history = _history(entries, agents, main=False)
+    return _Transcript(entries, history, _output(history))
 
 
 def _name(path: Path) -> str:
@@ -210,6 +244,12 @@ def _prompt_title(content: object) -> str:
 
 def _prompt_text(content: object) -> str:
     return content if isinstance(content, str) else '\n'.join(text(b.get('text')) for b in objects(content))
+
+
+def _source(session_id: str) -> str:
+    """The session as an opening note names it, or generically when its ID is not a plain identifier."""
+    safe_id = plain_identifier(session_id)
+    return f'Claude Code session {safe_id}' if safe_id else 'a Claude Code session'
 
 
 def _agent_path(path: Path, agent_id: str) -> Path:
@@ -423,6 +463,10 @@ def _user(history: HistoryBuilder, content: object, *, at: datetime) -> None:
             prompt.append(item)
     if isinstance(content, str):
         prompt = [content]
+    if len(prompt) == 1 and isinstance(prompt[0], str) and (command := claude_code_command(prompt[0], at=at)):
+        # The user's slash commands and `!` lines, and what answered them, which Claude Code wrote.
+        history.request(command, at=at)
+        return
     history.prompt(prompt[0] if len(prompt) == 1 and isinstance(prompt[0], str) else prompt, at=at)
 
 
@@ -458,7 +502,7 @@ def _meta(
             replace(task, output=report.strip(), generation=generation).report(), timestamp=at
         )
     elif body or files:
-        part = imported_context(body, source=SOURCE, kind='meta', files=files, at=at)
+        part = claude_code_meta(body, files, at=at)
     else:
         return
     history.request(part, at=at)
@@ -478,12 +522,16 @@ def _attachment(history: HistoryBuilder, entry: JsonObject, *, at: datetime) -> 
             return
         # A background task's notification, or a message from another session.
         rendered = rendered or _prompt_text(prompt)
-        kind = f'queued_command:{text(attachment.get("commandMode"))}'
-    elif kind in _EPHEMERAL:
+        if rendered:
+            peer = obj(attachment.get('origin')).get('kind') == 'peer'
+            kind = f'queued_command:{text(attachment.get("commandMode"))}'
+            history.request(claude_code_queued(rendered, type=kind, from_peer=peer, at=at), at=at)
+        return
+    if kind in _EPHEMERAL:
         return
     # Attachments with nothing rendered were Claude Code's own bookkeeping, never sent to the model.
     if rendered:
-        history.request(imported_context(rendered, source=SOURCE, kind=kind, at=at), at=at)
+        history.request(claude_code_attachment(kind, rendered, at=at), at=at)
 
 
 def _assistant(history: HistoryBuilder, message: JsonObject, *, at: datetime) -> None:
