@@ -184,8 +184,8 @@ class GrainPlugin(Plugin[GrainSettings]):
             searchable=False,
         )
 
-    async def configure(self) -> str:
-        message = await super().configure()
+    async def _configure(self) -> str:
+        message = await super()._configure()
         if self.host.console.is_terminal:
             # Closing the terminal menu counts as configuring it; the web UI's panel has no close to hook.
             await to_thread.run_sync(self.connection.mark_configured)
