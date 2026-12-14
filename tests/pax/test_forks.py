@@ -805,21 +805,24 @@ async def test_cancelled_loop_lets_forks_finish_their_cleanup(tmp_path: Path, mo
         project=ProjectSettings(),
         headless=True,
     )
-    await shell.loader.load_all()
-    await shell.commands.execute_async('/fork block')
-    await model.started.wait()
+    try:
+        await shell.loader.load_all()
+        await shell.commands.execute_async('/fork block')
+        await model.started.wait()
 
-    reading = anyio.Event()
+        reading = anyio.Event()
 
-    async def read_until_cancelled() -> str:
-        reading.set()
-        await anyio.sleep_forever()
-        raise AssertionError  # pragma: no cover
+        async def read_until_cancelled() -> str:
+            reading.set()
+            await anyio.sleep_forever()
+            raise AssertionError  # pragma: no cover
 
-    monkeypatch.setattr(shell, '_read_loop', read_until_cancelled)
-    with anyio.CancelScope() as scope:
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(shell.loop)
-            await reading.wait()
-            scope.cancel()
-    assert [end.fork.status for end in SlowForkEnd.ends] == ['cancelled']
+        monkeypatch.setattr(shell, '_read_loop', read_until_cancelled)
+        with anyio.CancelScope() as scope:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                await reading.wait()
+                scope.cancel()
+        assert [end.fork.status for end in SlowForkEnd.ends] == ['cancelled']
+    finally:
+        await shell.close('exit')

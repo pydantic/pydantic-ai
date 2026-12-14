@@ -26,6 +26,7 @@ from anyio import (
     create_memory_object_stream,
     create_task_group,
     get_cancelled_exc_class,
+    move_on_after,
     to_thread,
 )
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -987,6 +988,8 @@ def _refresh_status_cost(status: Status, messages: Sequence[ModelMessage], sessi
 
 
 _DROPPED_SHOWN = 20
+_FORKS_CLOSE_TIMEOUT = 15
+"""Seconds to wait for forks to unwind; each spends at most 10 on its own `turn_end` and `fork_end`."""
 _PREVIEW_CHARS = 200
 
 
@@ -1701,8 +1704,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     return reason
         finally:
             self.session.delegations = None
-            # Shielded, so forks finish their `turn_end`/`fork_end` before `close` ends plugins and models.
-            with CancelScope(shield=True):
+            # Shielded, so forks finish their `turn_end`/`fork_end` before `close` ends plugins and models;
+            # bounded, so a fork that swallows its cancellation cannot hang shutdown.
+            with move_on_after(_FORKS_CLOSE_TIMEOUT, shield=True):
                 await self.forks.close()
             if self.terminal is not None:
                 self.terminal.ended(self, reason)
