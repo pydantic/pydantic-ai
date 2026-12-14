@@ -406,6 +406,23 @@ def test_trust_covers_the_repository_program_a_project_server_runs(
     assert store.trust_state(mcp_file) == 'changed'
 
 
+def test_trust_leaves_out_the_data_files_a_project_server_is_given(tmp_path: Path) -> None:
+    """Only a server's script is trusted with its contents: a database it writes keeps it loaded."""
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    (repo / 'server.py').write_text('first')
+    (repo / 'data.db').write_text('empty')
+    mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
+    server = {'command': 'python', 'args': ['-u', 'server.py', '--db-path', './data.db']}
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(mcp_file)
+    (repo / 'data.db').write_text('written')
+    assert store.trust_state(mcp_file) == 'trusted'
+    (repo / 'server.py').write_text('second')
+    assert store.trust_state(mcp_file) == 'changed'
+
+
 def test_a_file_a_project_server_runs_is_never_trusted_as_a_project_file(tmp_path: Path) -> None:
     """Trust in a file a stdio server names covers it only as that server's, so a shadowed fallback stays untrusted."""
     repo = tmp_path / 'repo'

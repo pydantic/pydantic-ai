@@ -3,7 +3,7 @@
 A repository can ship `.pax/mcp_servers.json` (with `.clai/mcp_servers.json` fallback) and Claude Code's `.mcp.json`. A stdio server
 runs a program, so a cloned repository must not be able to start one by shipping either.
 Trust is recorded on the user side, keyed by the file's path and a SHA-256 of its bytes, and of each
-repository file its stdio servers run (`command_files`): any edit to either makes the file untrusted
+repository program or script its stdio servers run (`_runs`): any edit to either makes the file untrusted
 again, and a repository cannot trust itself. A symlinked file
 (or `.pax`/`.clai` folder) is never trusted, so a repository cannot borrow trust given to a file
 elsewhere. Files are opened with `O_NOFOLLOW` where the platform has it, so a symlink swapped
@@ -201,13 +201,21 @@ class MCPStore:
         return servers
 
     def _runs(self, path: Path, servers: Servers) -> list[Path]:
-        """The repository files the stdio `servers` of the project file at `path` run, from the folder each starts in."""
+        """The repository files the stdio `servers` of the project file at `path` run, from the folder each starts in.
+
+        A server's `command`, and its first argument that is not an option, such as the script an interpreter runs.
+        Files it is given after that, such as a database it writes, are its data.
+        """
         root = _root(path)
         return [
             file
             for server in servers.values()
             if isinstance(server, StdioServer)
-            for file in command_files([server.command, *server.args], root, self.workspace / (server.cwd or ''))
+            for file in command_files(
+                [server.command, *next(([arg] for arg in server.args if not arg.startswith('-')), [])],
+                root,
+                self.workspace / (server.cwd or ''),
+            )
         ]
 
 

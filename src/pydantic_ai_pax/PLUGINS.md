@@ -238,10 +238,12 @@ contents: any change to a file unloads its servers until you accept again, and
 a repository cannot trust itself. A stdio server whose `command` is a relative
 path (such as `./scripts/mcp-server`) resolves against the folder holding
 `.mcp.json`, `.pax`, or `.clai`, while its `cwd` stays relative to the session's
-folder. Trust also covers the contents of each repository file a stdio server
-runs: its `command` when that is a path inside the project, and each of its
-`args` naming a file there, such as the script in `python scripts/server.py`. A
-change to one unloads the servers the same way. In the `/mcp` menu, trust
+folder. Trust also covers the contents of the repository files a stdio server
+runs: its `command` when that is a path inside the project, and its first
+argument that is not an option when it names a file there, such as the script
+in `python scripts/server.py`. A change to one unloads the servers the same way.
+Files given after that, such as `./data.db` in `--db-path ./data.db`, are the
+server's data and are not covered, so a server can write them. In the `/mcp` menu, trust
 covers the bytes you reviewed, not the file as it is when you accept.
 A symlinked project file or `.pax`/`.clai` folder is never trusted, so a
 repository cannot point at a file you trusted elsewhere. `/mcp stop` on a
