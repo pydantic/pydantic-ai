@@ -1268,7 +1268,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
-                metadata={'__pydantic_ai__': {'compacted_size': [3, 1]}},
+                metadata={'__pydantic_ai__': {'compacted_size': [3, 0]}},
                 parts=[
                     ToolReturnPart(
                         tool_name='my_tool', content='tool result', tool_call_id='call_1', timestamp=IsDatetime()

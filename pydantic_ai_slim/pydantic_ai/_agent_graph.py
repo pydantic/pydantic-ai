@@ -1286,7 +1286,10 @@ async def _mark_compacted_size(
         return
     kept = {id(message) for message in committed}
     prefix = next((i for i, message in enumerate(history) if id(message) not in kept), len(history))
-    mark_compacted_size(last, prefix, sum(isinstance(message, _messages.ModelResponse) for message in committed))
+    # Responses after the kept prefix: the prefix stays at the start of a stored history, apart from the compacted tail.
+    mark_compacted_size(
+        last, prefix, sum(isinstance(message, _messages.ModelResponse) for message in committed[prefix:])
+    )
 
 
 def _drop_added_request(
