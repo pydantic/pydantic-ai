@@ -114,6 +114,10 @@ class Feature:
     """The profile flag that says whether the model supports the feature, if there is one."""
 
 
+PROMPT_PARTS = RequestShape(('probe',), parameters=BARE)
+"""The request without a prompt-content feature: the prompt as the same list of parts, so a plain string prompt that an
+adapter serializes differently from a list can't make the payload move."""
+
 FEATURES = [
     Feature(
         'function_tools',
@@ -153,10 +157,14 @@ FEATURES = [
         RequestShape(parameters=ModelRequestParameters(allow_image_output=True)),
         flag='supports_image_output',
     ),
-    Feature('cache_point', RequestShape(('probe', CachePoint()), parameters=BARE)),
-    Feature('image_input', RequestShape(('probe', PNG), parameters=BARE), flag='supports_image_input'),
-    Feature('document_input', RequestShape(('probe', PDF), parameters=BARE), flag='supports_document_input'),
-    Feature('audio_input', RequestShape(('probe', WAV), parameters=BARE), flag='supports_audio_file_input'),
+    Feature('cache_point', RequestShape(('probe', CachePoint()), parameters=BARE), PROMPT_PARTS),
+    Feature('image_input', RequestShape(('probe', PNG), parameters=BARE), PROMPT_PARTS, flag='supports_image_input'),
+    Feature(
+        'document_input', RequestShape(('probe', PDF), parameters=BARE), PROMPT_PARTS, flag='supports_document_input'
+    ),
+    Feature(
+        'audio_input', RequestShape(('probe', WAV), parameters=BARE), PROMPT_PARTS, flag='supports_audio_file_input'
+    ),
     Feature(
         'replayed_signed_thinking',
         RequestShape(history=_replayed_answer(with_thinking=True), parameters=BARE),
@@ -209,14 +217,41 @@ CHAT_IMAGE_OUTPUT_GAP = 'tracked gap: https://github.com/pydantic/pydantic-ai/is
 CACHE_POINT_HINT = 'documented: "Models that don\'t support caching will filter these out" (`CachePoint`)'
 MCP_GAP = 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14774'
 
+CACHE_POINT_FILTERED = frozenset(
+    {
+        'OpenAIChatModel',
+        'OpenAIResponsesModel',
+        'OpenAICodexModel',
+        'OpenAIResponsesModel (ChatGPT plan usage)',
+        'CerebrasModel',
+        'CrusoeModel',
+        'DeepSeekChatModel',
+        'DeepSeekResponsesModel',
+        'GitHubCopilotModel',
+        'OllamaModel',
+        'OpenRouterModel',
+        'SnowflakeModel',
+        'ZaiModel',
+        'BedrockMantleChatModel',
+        'BedrockMantleResponsesModel',
+        'GroqModel',
+        'MistralModel',
+        'CohereModel',
+        'HuggingFaceModel',
+        'CloudflareChatModel',
+        'GoogleInteractionsModel',
+        'GoogleModel',
+        'MCPSamplingModel',
+        'XaiModel',
+    }
+)
+"""The classes that filter out a `CachePoint` instead of sending it."""
+
 DROPPED_BECAUSE: dict[tuple[str, str], str] = {
+    **{(case_id, 'cache_point'): CACHE_POINT_HINT for case_id in CACHE_POINT_FILTERED},
     ('GitHubCopilotModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('OpenRouterModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('SnowflakeModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
-    ('GoogleInteractionsModel', 'cache_point'): CACHE_POINT_HINT,
-    ('GoogleModel', 'cache_point'): CACHE_POINT_HINT,
-    ('MCPSamplingModel', 'cache_point'): CACHE_POINT_HINT,
-    ('XaiModel', 'cache_point'): CACHE_POINT_HINT,
     ('HuggingFaceModel', 'native_output'): 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14789',
     ('MCPSamplingModel', 'function_tools'): MCP_GAP,
     ('MCPSamplingModel', 'output_tools'): MCP_GAP,
@@ -258,11 +293,15 @@ def _expected(case: Case, feature: Feature, flag: bool | None) -> str:
 
 
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id, marks=case.marks) for case in FEATURE_CASES])
-async def test_request_features_match_the_profile(case: Case, allow_model_requests: None):
+async def test_request_features_match_the_profile(
+    case: Case, allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+):
     """A flagged feature is sent when its flag is on and raises when it's off; an unflagged one is sent.
 
     Each exception table entry overrides that for its pair, and fails once it's no longer needed.
     """
+    # `BedrockProvider` prefers this token to the probe's dummy access keys, so a real one would be signed into the probe.
+    monkeypatch.delenv('AWS_BEARER_TOKEN_BEDROCK', raising=False)
     observed = {feature.id: (feature, *await _outcome(case, feature)) for feature in FEATURES}
     outcomes = {feature_id: outcome for feature_id, (_, outcome, _, _) in observed.items()}
     expected = {feature_id: _expected(case, feature, flag) for feature_id, (feature, _, flag, _) in observed.items()}
