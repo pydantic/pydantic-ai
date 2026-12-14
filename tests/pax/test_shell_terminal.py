@@ -6,8 +6,8 @@ import os
 import signal
 import struct
 import sys
-from collections.abc import Generator, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 
 import anyio
@@ -325,3 +325,41 @@ async def test_only_ctrl_c_interrupts_while_keys_are_read_as_keys(
         os.write(user, b'\x03')
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await interrupted.wait()
+
+
+@contextmanager
+def _pty_run(terminal: Terminal, interrupt: Callable[[], object]) -> Generator[None]:
+    run = PtyRun(terminal=terminal, capture=lambda _: None, interrupt=interrupt)
+    run.start()
+    try:
+        yield
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize('relay', [ctrl_c_as_key, _pty_run])
+@pytest.mark.parametrize('hangup', [False, True])
+async def test_closed_input_is_read_once(
+    monkeypatch: pytest.MonkeyPatch,
+    relay: Callable[[Terminal, Callable[[], object]], AbstractContextManager[None]],
+    hangup: bool,
+) -> None:
+    """Input at its end, or hung up, stops being read rather than waking the event loop on every turn."""
+    write, fd = os.openpty() if hangup else os.pipe()[::-1]
+    os.close(write)
+    reads = 0
+    read = os.read
+
+    def reading(source: int, size: int) -> bytes:
+        nonlocal reads
+        reads += source == fd
+        return read(source, size)
+
+    monkeypatch.setattr(os, 'read', reading)
+    try:
+        with relay(Terminal(input=fd, output=fd), lambda: None):
+            for _ in range(10):  # real-wait: loop turns, on each of which a reader left on the input runs
+                await asyncio.sleep(0)
+    finally:
+        os.close(fd)
+    assert reads == 1
