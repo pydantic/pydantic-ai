@@ -1752,3 +1752,83 @@ async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_pa
             assert 'Unsupported terminal key report' not in '\n'.join(live.frame())
             live.feed('escape')
         assert not live.interrupts.active and live.notice == ''
+
+
+@pytest.mark.parametrize('end', ['discard', 'search', 'read'])
+async def test_a_queue_edit_kept_as_the_draft_folds_in_the_set_aside_composer(end: str) -> None:
+    async with editor() as (live, _, _):
+        live.buffer.history.append('alpha')
+        live.submit('queued')
+        (entry,) = live.queued_prompts()
+        live.buffer.insert('earlier')
+        live.edit_queue_entry(entry)
+        live.buffer.replace('edited')
+        if end == 'discard':
+            live.discard(entry)
+        elif end == 'search':
+            for key in ('ctrl-r', 'l', 'enter'):
+                live.feed(key)
+        else:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.read)
+                await anyio.wait_all_tasks_blocked()
+                tasks.cancel_scope.cancel()
+        assert live.buffer.text == ('alpha' if end == 'search' else 'edited') + '\nearlier'
+        live.buffer.replace('fresh')
+        live.feed('enter')
+        assert live.buffer.text == ''
+
+
+@pytest.mark.parametrize(
+    ('end', 'expected'),
+    [('interrupt', 'earlier'), ('rewind', 'rewound'), ('append', 'earlier\n\nappended')],
+)
+async def test_ending_a_queue_edit_restores_the_set_aside_composer(end: str, expected: str) -> None:
+    async with editor() as (live, _, _):
+        live.submit('queued')
+        (entry,) = live.queued_prompts()
+        live.buffer.insert('earlier')
+        earlier = live.buffer
+        live.edit_queue_entry(entry)
+        live.buffer.replace('edited')
+        if end == 'interrupt':
+            live.feed('ctrl-c')
+        elif end == 'rewind':
+            live.restore_draft('rewound')
+        else:
+            assert live.append_to_draft('appended')
+        assert live.buffer is earlier and earlier.text == expected
+        live.buffer.replace('fresh')
+        live.feed('enter')
+        assert live.buffer.text == ''
+
+
+async def test_a_submission_taken_to_edit_before_the_reader_resumes_does_not_wake_it() -> None:
+    async with editor() as (live, _, _):
+        received: list[str] = []
+
+        async def read() -> None:
+            received.append(await live.read())
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(read)
+            await anyio.wait_all_tasks_blocked()
+            live.submit('queued')
+            live.edit_queue_entry(live.queued_prompts()[0])
+            await anyio.wait_all_tasks_blocked()
+            assert received == [] and "Editing - won't send while you edit it" in '\n'.join(live.frame())
+            live.stop_editing()
+        assert received == ['queued']
+
+
+async def test_discarding_a_queue_edit_keeps_the_walked_composer_draft_in_history() -> None:
+    async with editor() as (live, _, _):
+        live.submit('queued')
+        (entry,) = live.queued_prompts()
+        live.buffer.history.append('older prompt')
+        live.buffer.insert('unsent draft')
+        live.buffer.recall(backwards=True)
+        live.edit_queue_entry(entry)
+        live.discard(entry)
+        assert live.buffer.text == 'queued\nolder prompt'
+        assert live.buffer.history[-1] == 'unsent draft'
