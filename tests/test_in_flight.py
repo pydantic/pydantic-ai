@@ -1566,7 +1566,7 @@ async def test_a_failed_run_stops_its_work_before_the_capabilities_wrap_run_unwi
             return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
         return ModelResponse(parts=[ToolCallPart(tool_name='fail', args={})])
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[ReleasesResources()])
+    agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[ReleasesResources()])
 
     @agent.tool
     async def start(ctx: RunContext) -> str:
