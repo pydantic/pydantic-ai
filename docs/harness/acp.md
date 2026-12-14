@@ -155,7 +155,7 @@ def session_config(session: ACPSession) -> ACPSessionConfig[None]:
 
 Each helper returns a core `Toolset` capability wrapping the client-backed toolset. Pass it in `capabilities`, not `toolsets`. To use a bare toolset directly, construct `ACPFileSystemToolset` or `ACPTerminalToolset` instead. These wrappers add no telemetry spans; core already traces their tool calls.
 
-Each helper returns `None` when the client did not advertise the capability, so the `or` falls back to local and the agent works either way. The tool names match the local `FileSystem`/`Shell`, so rich rendering stays identical.
+Each helper returns `None` when the client did not advertise the capability, so the `or` falls back to local and the agent works either way. The tool names match the local `FileSystem`/`Shell`, so rich rendering stays identical. The editor's `write_file` also has the same tool kind, so [`Permissions`](permissions.md) and [`PlanMode`](plan-mode.md) gate it like `FileSystem`'s.
 
 If a client advertises filesystem reads but not writes, `acp_filesystem` keeps editor-native reads and sends writes through the session's workspace (`ACPSessionConfig.workspace`), bounded by `session.cwd`; without one, they go to this machine at `session.cwd`. Use this only when that workspace shares the editor's disk; for a remote editor, those writes land on the agent's side.
 
@@ -169,11 +169,11 @@ def delete_file(path: str) -> str:
     ...
 ```
 
-The lifecycle the client sees is `pending` (awaiting approval) -> `in_progress` (granted, running) -> `completed`/`failed`, so an unapproved action is never shown as already running. "Always allow"/"always reject" decisions are remembered for the session, scoped by default to the exact call (tool name plus arguments) so approving one call does not approve a different one. Pass `permission_policy` to widen or narrow that scope.
+The lifecycle the client sees is `pending` (awaiting approval) -> `in_progress` (granted, running) -> `completed`/`failed`, so an unapproved action is never shown as already running. "Always allow"/"always reject" decisions are remembered for the session, scoped by default to the exact call (tool name plus arguments) so approving one call does not approve a different one. Pass `permission_policy` to widen or narrow that scope. A [`person_only`](permissions.md) request, such as a write to a protected path, is only offered the once options and is asked every time.
 
 ## Rich tool rendering
 
-By default the adapter recognizes the harness `FileSystem` and `Shell` tool calls by name and annotates them with an ACP `kind` (`read`/`edit`/`search`/`execute`), the file `locations` they touch, and an inline diff for edits, so the editor renders click-to-file links and diff views instead of opaque JSON. Pass `tool_presenter` to add rendering for your own tools (optionally with `chain_presenters` ahead of the default `default_coding_presenter`), or `lambda _call: None` to disable it.
+By default the adapter recognizes the harness `FileSystem` and `Shell` tool calls by name and annotates them with a descriptive `title` (such as the command text for shell calls, `Read <path>`, `Edit <path>`, or `Search '<pattern>'`), an ACP `kind` (`read`/`edit`/`search`/`execute`), the file `locations` they touch, and an inline diff for edits, so the editor renders readable labels, click-to-file links, and diff views instead of bare tool names and opaque JSON. Tool completions include bounded text `content` alongside `raw_output` without overwriting start-time diffs. When the client advertises `_meta.terminal_output`, `execute` tool calls register a display-only terminal (`terminal_info`), stream live `Shell` output (`CommandOutputEvent`) via `terminal_output`, and close with `terminal_exit`. Pass `tool_presenter` to add rendering for your own tools (optionally with `chain_presenters` ahead of the default `default_coding_presenter`), or `lambda _call: None` to disable it.
 
 ## MCP servers
 
@@ -232,9 +232,13 @@ A model id is any string a Pydantic AI model accepts, so models not listed in `K
 - **Images.** Prompt image blocks are off by default and must be enabled via `prompt_capabilities` with a model that accepts them.
 - **Slash commands.** The adapter does not yet advertise any commands, so no slash commands appear in the client.
 
+## Telemetry
+
+The adapter emits no spans of its own. It runs the agent through its normal run, so core's agent run, model request, and tool spans cover each prompt turn, and it translates the run's stream events into ACP session updates for the client. A session store failure is logged as an error through `logging` and does not fail the turn; a cancellation that lands during the save is logged as a warning and the prompt answers `cancelled`.
+
 ## API
 
-```python {test="skip"}
+```python {test="skip - signature listing, not a complete call"}
 run_acp_stdio(            # async; serve until the client disconnects
     agent,
     *,

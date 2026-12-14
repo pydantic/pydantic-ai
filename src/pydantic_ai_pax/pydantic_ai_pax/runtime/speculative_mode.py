@@ -44,9 +44,16 @@ from pydantic_ai.capabilities import (
     WrapToolExecuteHandler,
 )
 from pydantic_ai.messages import AgentStreamEvent, ToolCallPart, ToolReturnPart
-from pydantic_ai.tools import AgentDepsT, ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
+from pydantic_ai.tools import AgentDepsT, ToolDefinition, ToolSelector
+from pydantic_ai.toolsets import (
+    AbstractToolset,
+    ApprovalRequiredToolset,
+    CombinedToolset,
+    FunctionToolset,
+    WrapperToolset,
+)
 from pydantic_ai.workspaces import Workspace
+from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
     CodeMode,
@@ -252,7 +259,9 @@ def _is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[Abstrac
     return isinstance(capability, AbstractCapability)
 
 
-def _leaves(granted: Sequence[AgentCapability[AgentDepsT]] | None) -> list[AbstractCapability[AgentDepsT]] | None:
+def capability_leaves(
+    granted: Sequence[AgentCapability[AgentDepsT]] | None,
+) -> list[AbstractCapability[AgentDepsT]] | None:
     """Every capability `granted` binds, groups such as an agent's root capability flattened.
 
     `None` when `granted` is unknown or holds a capability function, which only resolves at run time.
@@ -280,8 +289,13 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
     or `DynamicCapability`, which may only resolve to a file system at run time. A `ToolGuardrail`,
     `ToolCallJudge` or `Hooks` is a restriction `pathlib` would bypass too (`_guarded`): one that may
     check `read_file` leaves nothing mounted, and one that may check a tool that writes, `run_code`
-    included, keeps the mount read-only. `leaves` is `None` when the agent does not expose its
-    capabilities, which may guard tools too: nothing is mounted.
+    included, keeps the mount read-only. `Permissions` mode/rules (`_permitted`) narrow the mount
+    in `_MountWorkspace.for_run`, and `ApprovalRequiredToolset` wrappers (`_toolset_mode`) narrow
+    it in `WorkspaceCodeMode.get_wrapper_toolset`; an `.approval_required()` wrapper on or inside
+    a `DynamicToolset` (`@agent.toolset` or `Toolset(func)`), on an opaque toolset, or applied by
+    a capability ordered outside `CodeMode` (`CapabilityOrdering(position='outermost', wraps=[CodeMode])`)
+    isn't inspected, so the mount follows the other rules. `leaves` is `None` when the agent does
+    not expose its capabilities, which may guard tools too: nothing is mounted.
     """
     if leaves is None:
         return None
@@ -292,24 +306,37 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
     tools = set(file_system.tools)
     if file_system.allowed_patterns or file_system.denied_patterns or 'read_file' not in tools:
         return None
-    if _guarded(leaves, frozenset({'read_file'})):
+    if guarded_tools(leaves, _READ_TOOLS):
         return None
     writable = (
         'write_file' in tools
         and not file_system.read_only
         and not file_system.read_only_patterns
-        and not _guarded(leaves, _WRITING_TOOLS)
+        and not guarded_tools(leaves, _WRITING_TOOLS)
     )
     return 'read-write' if writable else 'read-only'
 
 
-_WRITING_TOOLS = frozenset({'write_file', 'edit_file', 'shell', 'run_code'})
+_READ_TOOLS = frozenset({'read_file'})
+"""File read tool whose guard or approval wrapper leaves nothing mounted."""
+
+_WRITING_TOOLS = frozenset({'write_file', 'edit_file', 'create_directory', 'shell', 'run_code'})
 """Tools whose guard a writable mount would bypass; eager `pathlib` writes run before `run_code`'s."""
 
+HOST_GUARDED_TOOLS = _READ_TOOLS | _WRITING_TOOLS
+"""File, shell, and `run_code` tools whose guards host-level Python execution could bypass."""
 
-def _guarded(leaves: Sequence[AbstractCapability[AgentDepsT]], names: frozenset[str]) -> bool:
+
+def guarded_tools(leaves: Sequence[AbstractCapability[AgentDepsT]], names: frozenset[str]) -> bool:
     """Whether a `ToolGuardrail`, `ToolCallJudge` or `Hooks` may check or hide any tool in `names`."""
     return any(_checks(leaf, names) for leaf in leaves)
+
+
+def _selector_matches(tools: ToolSelector[AgentDepsT], names: frozenset[str]) -> bool:
+    """Whether `tools` may select a tool in `names`; strings, metadata dicts, and predicates may select any."""
+    if isinstance(tools, str | dict) or callable(tools):
+        return True
+    return not names.isdisjoint(tools)
 
 
 def _checks(leaf: AbstractCapability[AgentDepsT], names: frozenset[str]) -> bool:
@@ -325,12 +352,56 @@ def _checks(leaf: AbstractCapability[AgentDepsT], names: frozenset[str]) -> bool
         )
     if isinstance(leaf, Hooks):
         return True
-    if not isinstance(leaf, ToolCallJudge):
-        return False
-    tools = leaf.tools
-    if isinstance(tools, str | dict) or callable(tools):
-        return True
-    return not names.isdisjoint(tools)
+    return isinstance(leaf, ToolCallJudge) and _selector_matches(leaf.tools, names)
+
+
+def _rule_matches(permission: Permissions[AgentDepsT], names: frozenset[str]) -> bool:
+    """Whether any non-command ask/deny rule on `permission` may match a tool in `names`.
+
+    Rules with a `command` filter only match shell commands, not file tools.
+    """
+    return any(
+        rule.verdict != 'allow' and rule.command is None and _selector_matches(rule.tools, names)
+        for rule in permission.rules
+    )
+
+
+def _toolset_requires_approval(
+    toolset: AbstractToolset[AgentDepsT],
+    names: frozenset[str],
+    *,
+    under_approval: bool = False,
+) -> bool:
+    """Whether `toolset` wraps a `FunctionToolset` containing any tool in `names` in `ApprovalRequiredToolset`."""
+    match toolset:
+        case ApprovalRequiredToolset():
+            return _toolset_requires_approval(toolset.wrapped, names, under_approval=True)
+        case CombinedToolset():
+            return any(
+                _toolset_requires_approval(member, names, under_approval=under_approval) for member in toolset.toolsets
+            )
+        case WrapperToolset():
+            return _toolset_requires_approval(toolset.wrapped, names, under_approval=under_approval)
+        case FunctionToolset():
+            return under_approval and not names.isdisjoint(toolset.tools)
+        case _:
+            return False
+
+
+def _toolset_mode(mode: _MountMode | None, toolset: AbstractToolset[AgentDepsT]) -> _MountMode | None:
+    """`mode`, narrowed when `toolset` wraps `read_file` or a writing tool in `ApprovalRequiredToolset`.
+
+    Opaque toolsets such as `MCPToolset` or `DynamicToolset` (`@agent.toolset`, `Toolset(func)`)
+    aren't inspected: `FileSystem`'s own tools are always a `FunctionToolset`, so an approval wrapper
+    around an unrelated MCP server keeps the workspace mounted. An `.approval_required()` wrapper
+    applied by a capability ordered outside `CodeMode` (`CapabilityOrdering(position='outermost', wraps=[CodeMode])`)
+    runs after `WorkspaceCodeMode.get_wrapper_toolset` and isn't visible here either.
+    """
+    if mode is None or _toolset_requires_approval(toolset, _READ_TOOLS):
+        return None
+    if mode == 'read-write' and _toolset_requires_approval(toolset, _WRITING_TOOLS):
+        return 'read-only'
+    return mode
 
 
 async def _workspace_mount(workspace: Workspace, mode: _MountMode | None) -> MountDir | None:
@@ -350,9 +421,21 @@ def _permitted(
     permissions: _RunPermissions[AgentDepsT],
     ctx: RunContext[AgentDepsT],
 ) -> _MountMode | None:
-    """`mode`, read-only while any of `permissions` is in `read-only` mode, whose file writes ask first."""
+    """`mode`, narrowed when any of `permissions` asks before file writes or has ask/deny rules on file tools.
+
+    Writes ask in `read-only` mode, and outside `full` with `protected_paths`, which `pathlib` could change unasked.
+    """
+    if mode is None:
+        return None
     bound = (permissions,) if isinstance(permissions, Permissions) else permissions or ()
-    if mode == 'read-write' and any(permission.mode_for(ctx) == 'read-only' for permission in bound):
+    if any(_rule_matches(permission, _READ_TOOLS) for permission in bound):
+        return None
+    if mode == 'read-write' and any(
+        (held := permission.mode_for(ctx)) == 'read-only'
+        or (held != 'full' and bool(permission.protected_paths))
+        or _rule_matches(permission, _WRITING_TOOLS)
+        for permission in bound
+    ):
         return 'read-only'
     return mode
 
@@ -363,7 +446,7 @@ class _MountWorkspace(WrapperToolset[AgentDepsT]):
 
     mode: _MountMode | None = None
     permissions: _RunPermissions[AgentDepsT] = None
-    """The run's `Permissions`: in `read-only` mode `pathlib` must not write what the file tools would ask about."""
+    """The run's `Permissions`: `read-only` mode and ask/deny rules limit the mount for the run."""
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         code_mode = self.wrapped
@@ -382,16 +465,27 @@ class WorkspaceCodeMode(CodeMode[AgentDepsT]):
 
     mount_mode: _MountMode | None = None
     permissions: _RunPermissions[AgentDepsT] = None
-    """The run's `Permissions`, one or several; any of them in `read-only` mode mounts the directory read-only for that run."""
+    """The run's `Permissions`, one or several; `read-only` mode and ask/deny rules restrict the mount for that run."""
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> 'WorkspaceCodeMode[AgentDepsT]':
+        """Return a fresh per-run instance so concurrent runs do not share `mount_mode`."""
+        clone = await super().for_run(ctx)
+        assert isinstance(clone, WorkspaceCodeMode)
+        if clone is self:
+            clone = replace(self)
+            clone.speculation_stats = self.speculation_stats
+        return clone
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """`CodeMode`'s toolset, mounted per run by `_MountWorkspace`."""
+        # Safe to update in place because `for_run` always returns a fresh per-run clone.
+        self.mount_mode = _toolset_mode(self.mount_mode, toolset)
         code_mode = super().get_wrapper_toolset(toolset)
         assert code_mode is not None
         return _MountWorkspace(code_mode, mode=self.mount_mode, permissions=self.permissions)
 
 
-def _sandboxed(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
+def sandboxed_tool(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
     """Every tool except `NATIVE_TOOLS` and, in a run that prompts a task, the delegate tool its script calls."""
     if tool_def.name in NATIVE_TOOLS:
         return False
@@ -429,15 +523,16 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
     repl_states: ReplStates | None = None
     """Where `WorkspaceCodeMode` keeps the session's REPL, so the guidance says whether state outlives the run."""
     permissions: _RunPermissions[AgentDepsT] = None
-    """The run's `Permissions`, one or several; any of them in `read-only` mode mounts the directory read-only, as the guidance then says."""
+    """The run's `Permissions`, one or several; `read-only` mode and ask/deny rules restrict the mount for that run, as the guidance then says."""
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str]:
         """Code Puppy's guidance, with Pax's tool and argument names, the run's actual mount, and its REPL's lifetime."""
 
         def describe(ctx: RunContext[AgentDepsT]) -> str:
-            local = self.mount is None or _is_local(ctx.workspace)
+            code_mode = next((cap for cap in ctx.capabilities.values() if isinstance(cap, WorkspaceCodeMode)), None)
+            effective = _permitted(self.mount if code_mode is None else code_mode.mount_mode, self.permissions, ctx)
             keeps_state = self.repl_states is not None and self.repl_states.keeps(ctx)
-            mount = _permitted(self.mount, self.permissions, ctx) if local else 'remote'
+            mount = effective if effective is None or _is_local(ctx.workspace) else 'remote'
             return guidance(mount, speculate=self.speculate, keeps_state=keeps_state)
 
         return describe
@@ -520,14 +615,22 @@ class ShowSandboxCalls(AbstractCapability[AgentDepsT]):
             )
             await ctx.emit(event_type(tool_call_id=call.tool_call_id, call=call))
         try:
-            value = await handler(args)
+            value: object = await handler(args)
         except Exception as exc:
             failure = ToolReturnPart(
                 tool_name=call.tool_name, content=str(exc), tool_call_id=call.tool_call_id, outcome='retried'
             )
             await self._finish(ctx, call, failure, speculative=speculative)
             raise
-        returned = ToolReturnPart(tool_name=call.tool_name, content=value, tool_call_id=call.tool_call_id)
+        if is_tool_return(value):
+            returned = ToolReturnPart(
+                tool_name=call.tool_name,
+                content=value.return_value,
+                tool_call_id=call.tool_call_id,
+                metadata=value.metadata,
+            )
+        else:
+            returned = ToolReturnPart(tool_name=call.tool_name, content=value, tool_call_id=call.tool_call_id)
         await self._finish(ctx, call, returned, speculative=speculative)
         return value
 
@@ -621,12 +724,12 @@ def speculative_capabilities(
     sandbox mount follows their `FileSystem` and guardrails. `repl_states` keeps each session's REPL
     between prompts; without it the REPL ends with the run.
     """
-    leaves = _leaves(granted)
+    leaves = capability_leaves(granted)
     mode = _mount_mode(leaves)
     permissions = tuple(leaf for leaf in leaves or () if isinstance(leaf, Permissions)) or None
     return [
         WorkspaceCodeMode(
-            tools=_sandboxed,
+            tools=sandboxed_tool,
             # `SpeculativeExecution.prepare_tools` writes the declarations from `SPECULATIVE_TOOLS`.
             speculate='declared' if speculate else None,
             # Eager runs each streamed statement as it closes; speculation launches the

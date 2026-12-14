@@ -9,11 +9,11 @@ from temporalio import activity, workflow
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import FunctionToolset, ToolsetTool
+from pydantic_ai.durable_exec._engine_support import dump_json_function_args
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
     ToolConfig,
-    dump_json_function_args,
     holds_tool_instance_defaults,
     listing_tools_before_tool_instance_defaults,
     unwrap_tool_call_result,
@@ -23,7 +23,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._activity_execution import execute_activity
-from ._run_context import TemporalRunContext, deserialize_run_context
+from ._run_context import TemporalRunContext, activity_run_context
 from ._toolset import (
     CallToolParams,
     call_tool_in_activity,
@@ -65,22 +65,22 @@ def temporalize_function_toolset(
 ) -> DurableFunctionToolset[AgentDepsT]:
     async def call_tool_activity(params: CallToolParams, deps: AgentDepsT) -> CallToolResult:
         async with heartbeating():
-            ctx = deserialize_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent)
-            try:
-                if params.tool_def is not None:
-                    # Rebuild the tool from the definition the workflow prepared, so a tool's `prepare`
-                    # function isn't run a second time here against the activity's limited run context.
-                    tool = toolset.tool_for_tool_def(params.tool_def, ctx=ctx, original_name=params.original_name)
-                else:
-                    # Only reachable for an activity scheduled by a worker predating `tool_def` on these
-                    # params; re-prepare so in-flight executions still complete across the upgrade.
-                    tool = (await toolset.get_tools(ctx))[params.name]
-            except KeyError as exc:
-                raise UserError(
-                    f'Tool {params.name!r} not found in toolset {toolset.id!r}. '
-                    'Removing or renaming tools during an agent run is not supported with Temporal.'
-                ) from exc
-            return await call_tool_in_activity(toolset, params.name, params.tool_args, ctx, tool)
+            with activity_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent) as ctx:
+                try:
+                    if params.tool_def is not None:
+                        # Rebuild the tool from the definition the workflow prepared, so a tool's `prepare`
+                        # function isn't run a second time here against the activity's limited run context.
+                        tool = toolset.tool_for_tool_def(params.tool_def, ctx=ctx, original_name=params.original_name)
+                    else:
+                        # Only reachable for an activity scheduled by a worker predating `tool_def` on these
+                        # params; re-prepare so in-flight executions still complete across the upgrade.
+                        tool = (await toolset.get_tools(ctx))[params.name]
+                except KeyError as exc:
+                    raise UserError(
+                        f'Tool {params.name!r} not found in toolset {toolset.id!r}. '
+                        'Removing or renaming tools during an agent run is not supported with Temporal.'
+                    ) from exc
+                return await call_tool_in_activity(toolset, params.name, params.tool_args, ctx, tool)
 
     call_tool_activity.__annotations__['deps'] = deps_type
     registered_activity = activity.defn(name=f'{activity_name_prefix}__toolset__{toolset.id}__call_tool')(
@@ -120,8 +120,8 @@ def temporalize_function_toolset(
                 args=[
                     CallToolParams(
                         name=name,
-                        # `PydanticAIPayloadConverter` dumps with `to_json`'s defaults.
-                        tool_args=dump_json_function_args(toolset, tool, tool_args, by_alias=None),
+                        # `PydanticAIPayloadConverter` dumps with `to_json`, which dumps by alias by default.
+                        tool_args=dump_json_function_args(toolset, tool, tool_args, by_alias=True),
                         serialized_run_context=run_context_type.serialize_run_context(ctx),
                         tool_def=tool.tool_def,
                         # A `prepare` function can expose a tool under a different name than the toolset

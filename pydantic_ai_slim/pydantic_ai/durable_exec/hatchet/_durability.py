@@ -123,6 +123,8 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
     """
 
     engine_spec = HATCHET_ENGINE_SPEC
+    # A replay checks each child task's input against the one it recorded, a `ModelResponseRejectedEvent` included.
+    _times_streamed_responses = True
 
     hatchet: Hatchet
     """The Hatchet client the capability registers its tasks on."""

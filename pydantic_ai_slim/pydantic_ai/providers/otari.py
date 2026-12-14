@@ -3,7 +3,10 @@ from __future__ import annotations as _annotations
 import os
 from typing import Literal, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._family import (
@@ -97,7 +100,7 @@ class OtariProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         region: OtariRegion | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None: ...
@@ -106,7 +109,7 @@ class OtariProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None: ...
@@ -117,7 +120,7 @@ class OtariProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         region: OtariRegion | None = None,
         openai_client: AsyncOpenAI | None = None,
@@ -134,7 +137,7 @@ class OtariProvider(_OpenAISDKProvider):
             openai_client: An existing `AsyncOpenAI` client to use. Cannot be combined with `base_url` or `region`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
-        api_key = api_key or os.getenv('OTARI_API_KEY')
+        api_key = secret_value(api_key) or os.getenv('OTARI_API_KEY')
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `OTARI_API_KEY` environment variable or pass it via '

@@ -20,6 +20,7 @@ from pydantic_graph.step import NodeStep
 
 from . import (
     _agent_graph,
+    _run_user,
     _utils,
     exceptions,
     messages as _messages,
@@ -47,6 +48,7 @@ from .tools import AgentDepsT, DeferredToolRequests
 if TYPE_CHECKING:
     from ._run_context import RunContext
     from .agent.abstract import EventStreamHandler
+    from .capabilities.abstract import AbstractCapability
     from .result import FinalResult
     from .workspaces import Workspace
 
@@ -539,6 +541,24 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         ],
         events_handler: EventStreamHandler[AgentDepsT] | None = None,
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
+        """Run the post-stream portion of the node lifecycle with this run's `user_id` bound, as `_run_node_with_hooks` does."""
+        try:
+            with _run_user.bind_user_id(self.ctx.state.user_id):
+                return await self._wrap_and_advance_streaming_unbound(run_context, node, step_fn, events_handler)
+        finally:
+            # See _node_error: cached tracebacks must not retain this run or bound callbacks.
+            del self, run_context, node, step_fn, events_handler
+
+    async def _wrap_and_advance_streaming_unbound(
+        self,
+        run_context: RunContext[AgentDepsT],
+        node: _agent_graph.AgentNode[AgentDepsT, Any],
+        step_fn: Callable[
+            [_agent_graph.AgentNode[AgentDepsT, Any]],
+            Awaitable[_agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]],
+        ],
+        events_handler: EventStreamHandler[AgentDepsT] | None = None,
+    ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
         """Run the post-stream portion of the node lifecycle.
 
         This is the documented `run_stream()` exception to wrap-outermost ordering:
@@ -571,6 +591,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         _utils.raise_if_cancelling()
         pre_hook_result = result
         result = await cap.after_node_run(run_context, node=node, result=result)
+        result = await self.ctx.deps.in_flight._after_step(run_context, result)  # pyright: ignore[reportPrivateUsage]
         result = drain_pending_messages_at_end(run_context, result)
 
         # If a capability hook or the pending-message drain changed the result, sync the graph
@@ -585,6 +606,27 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         return result
 
     async def _run_node_with_hooks(
+        self,
+        node: _agent_graph.AgentNode[AgentDepsT, Any],
+        step_fn: Callable[
+            [_agent_graph.AgentNode[AgentDepsT, Any]],
+            Awaitable[_agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]],
+        ],
+        events_handler: EventStreamHandler[AgentDepsT] | None = None,
+    ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
+        """Run the node's lifecycle with this run's `user_id` as what a run started from it inherits.
+
+        Bound for the node alone rather than for the run's lifetime, so interleaved runs, or one driven from
+        another task, each start nested runs as their own user.
+        """
+        try:
+            with _run_user.bind_user_id(self.ctx.state.user_id):
+                return await self._run_node_with_hooks_unbound(node, step_fn, events_handler)
+        finally:
+            # See _node_error: cached tracebacks must not retain this run or bound callbacks.
+            del self, node, step_fn, events_handler
+
+    async def _run_node_with_hooks_unbound(
         self,
         node: _agent_graph.AgentNode[AgentDepsT, Any],
         step_fn: Callable[
@@ -641,7 +683,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 else:
                     result = await lifecycle(node)
             # After every capability hook, `wrap_node_run` included, so a message a hook enqueued while
-            # the run was ending still gets its turn instead of being lost.
+            # the run was ending still gets its turn instead of being lost. In-flight work the run waits for
+            # before it ends queues its results first.
+            result = await self.ctx.deps.in_flight._after_step(run_context, result)  # pyright: ignore[reportPrivateUsage]
             result = drain_pending_messages_at_end(run_context, result)
             if not self._graph_reflects(result):
                 self._sync_graph_state(result)
@@ -943,7 +987,14 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         self._graph_run.state.pending_messages.append(pending)
         return pending.enqueue_id
 
-    def request_compaction(self, *, reason: _messages.CompactionReason = 'manual', focus: str | None = None) -> None:
+    def request_compaction(
+        self,
+        *,
+        reason: _messages.CompactionReason = 'manual',
+        focus: str | None = None,
+        capability: AbstractCapability[Any] | None = None,
+        fallback: bool = False,
+    ) -> None:
         """Ask for the message history to be compacted before the run's next model request attempt.
 
         Like [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction], from outside the run:
@@ -954,16 +1005,26 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         it, keeping the more important reason and every focus, as `RunContext.request_compaction` describes. To
         compact before the run's first request, pass `compact=` to the run method instead.
 
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
+
         Args:
             reason: Why compaction is needed, passed on to the hooks and the compaction events.
             focus: What the compaction should keep, like the argument to a `/compact` command.
+            capability: The capability to compact with, or `None` for any of them, as
+                [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction] describes.
+            fallback: Let the other capabilities compact when `capability` declines. Only valid with `capability`.
 
         Raises:
-            UserError: If the run has ended, since there's no next request to compact for.
+            UserError: If the run has ended, since there's no next request to compact for, or if `fallback` is set
+                without `capability`.
         """
         if self._result_override is not None or self._graph_run.output is not None:
             raise exceptions.UserError('The run has ended, so there is no next request to compact for.')
-        self._graph_run.state.compaction_requests.request(RequestedCompaction(reason=reason, focus=focus))
+        self._graph_run.state.compaction_requests.request(
+            RequestedCompaction.scoped(reason=reason, focus=focus, capability=capability, fallback=fallback)
+        )
 
     def dequeue(self, enqueue_id: str) -> bool:
         """Remove a message queued with [`enqueue`][pydantic_ai.run.AgentRun.enqueue] before it's delivered.
