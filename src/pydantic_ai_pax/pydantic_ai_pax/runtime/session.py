@@ -321,7 +321,7 @@ def supplies_workspace(
     include_dynamic: bool = True,
     messages: Sequence[ModelMessage] = (),
 ) -> bool:
-    """Whether a plugin, such as a sandbox, supplies the workspace of a run over `messages`, so clai adds no `LocalWorkspace`.
+    """Whether a plugin, such as a sandbox, supplies the workspace of a run over `messages`, so Pax adds no `LocalWorkspace`.
 
     A plugin counts when it has a leaf, loaded up front, that overrides `get_workspace`. With
     `include_dynamic`, a capability function counts too, as its capability is known only once the run starts.
@@ -859,9 +859,9 @@ def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapabi
 
 
 def command_env() -> dict[str, str]:
-    """The environment clai's commands get: this process's, minus LLM API keys.
+    """The environment Pax's commands get: this process's, minus LLM API keys.
 
-    clai is a local coding CLI, so the model's commands see the user's shell environment the way
+    Pax is a local coding CLI, so the model's commands see the user's shell environment the way
     the user's own commands would; only provider credentials are held back.
     """
     return without_api_keys(os.environ)

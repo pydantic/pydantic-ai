@@ -29,7 +29,7 @@ from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_summary, plugin_tool_names
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
-from pydantic_ai_pax.runtime.reloading import reload_clai
+from pydantic_ai_pax.runtime.reloading import reload_pax
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
@@ -598,7 +598,7 @@ def _reload_shell(
         rebuilt.session.track_write_diffs(shell.session.write_diff_entries())
         return rebuilt
 
-    return reload_clai(rebuild)
+    return reload_pax(rebuild)
 
 
 def _continued_conversation(
