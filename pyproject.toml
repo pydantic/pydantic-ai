@@ -101,6 +101,8 @@ constraint-dependencies = [
     # release resolved under `--resolution lowest-direct` still imports, and the test suite treats
     # warnings as errors. Dev/CI-only (not in published metadata).
     "click<8.5",
+    # Temporary ceiling, dev/CI only: uncalled-for 0.7.0 breaks pydocket 0.20.2's worker dependency resolution.
+    "uncalled-for<0.7",
     "ray>=2.55.0",
     "authlib>=1.6.7",
     # Security-driven floors for purely transitive deps. Each line lifts the
