@@ -207,16 +207,12 @@ class MCPStore:
         Files it is given after that, such as a database it writes, are its data.
         """
         root = _root(path)
-        return [
-            file
-            for server in servers.values()
-            if isinstance(server, StdioServer)
-            for file in command_files(
-                [server.command, *next(([arg] for arg in server.args if not arg.startswith('-')), [])],
-                root,
-                self.workspace / (server.cwd or ''),
-            )
-        ]
+        files: list[Path] = []
+        for server in servers.values():
+            if isinstance(server, StdioServer):
+                script = [arg for arg in server.args if not arg.startswith('-')][:1]
+                files += command_files([server.command, *script], root, self.workspace / (server.cwd or ''))
+        return files
 
 
 def _root(path: Path) -> Path:
