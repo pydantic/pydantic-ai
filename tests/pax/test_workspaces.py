@@ -437,3 +437,28 @@ async def test_a_failed_save_removes_the_new_checkout_and_branch(
         await workspaces.create(kind='local-worktree', repo=str(repository))
     assert list((repository / '.worktrees').iterdir()) == []
     assert git(repository, 'branch', '--list', 'clai-*') == ''
+
+
+async def test_a_cancelled_save_removes_the_new_checkout_and_branch(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspaces = workspaces_in(directory)
+    saving = anyio.Event()
+
+    async def stalled(workspace: Workspace) -> Workspace:
+        saving.set()
+        await anyio.sleep_forever()
+        return workspace  # pragma: no cover
+
+    async def create() -> None:
+        await workspaces.create(kind='local-worktree', repo=str(repository))
+
+    monkeypatch.setattr(workspaces, '_save', stalled)
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(create)
+            await saving.wait()
+            scope.cancel()
+    assert scope.cancelled_caught
+    assert list((repository / '.worktrees').iterdir()) == []
+    assert git(repository, 'branch', '--list', 'clai-*') == ''
