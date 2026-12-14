@@ -234,7 +234,7 @@ async def test_footer_paints_the_context_figure_on_alert(monkeypatch: pytest.Mon
     async with StatusLine(Console(file=output, force_terminal=True, width=80, height=24), status):
         pass
     painted = output.getvalue()
-    assert f'{sgr(WARNING)}9{sgr(WARNING)}0' in painted and f'{sgr(WARNING)}m' not in painted
+    assert f'{sgr(WARNING)}90/?' in painted and f'{sgr(WARNING)}m' not in painted
 
 
 def test_clearing_the_conversation_resets_its_figures() -> None:
@@ -604,7 +604,7 @@ async def test_status_accents_follow_the_theme(
         async with StatusLine(Console(file=output, force_terminal=True, width=160, height=24), status):
             pass
         painted = output.getvalue().partition('\x1b[24;1H\x1b[2K')[2].partition('\x1b8')[0]
-        expected = ''.join(sgr(role) + char for role, text in fragments for char in text)
+        expected = ''.join(sgr(role) + text for role, text in fragments)
         assert painted == expected + '\x1b[0m'
 
 
@@ -754,9 +754,32 @@ async def test_plugin_segments_are_painted_muted(monkeypatch: pytest.MonkeyPatch
         pass
     muted = sgr(MUTED)
     painted = output.getvalue()
-    assert f'{muted}c{muted}w{muted}d' in painted
-    assert f'{muted}m{muted}p' in painted
+    assert f'{muted}cwd: /tmp' in painted
+    assert f'{muted}m{muted} | ' in painted
     assert sgr(WARNING) not in painted
+
+
+@pytest.mark.parametrize(
+    ('status', 'width', 'shown'),
+    [
+        (
+            Status(model='m', workspace='/' + 'a' * 50, status_segments=(lambda: 'café ✓\x1b',)),
+            121,
+            'm | …' + 'a' * 39 + ' | context: ?/? tokens | ~0 streamed tokens | ready | café ✓?',
+        ),
+        (Status(model='m', activity='漢' * 80), 61, '?/? | ' + '漢' * 27),
+    ],
+)
+async def test_the_row_paints_unicode_once_per_fragment_and_cuts_by_cells(
+    monkeypatch: pytest.MonkeyPatch, status: Status, width: int, shown: str
+) -> None:
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    output = io.StringIO()
+    async with StatusLine(Console(file=output, force_terminal=True, width=width, height=24), status):
+        pass
+    painted = output.getvalue().partition('\x1b[24;1H\x1b[2K')[2].partition('\x1b8')[0]
+    assert Text.from_ansi(painted).plain == shown
+    assert painted.count('38;2;') == len(status.toolbar(width=width - 1))
 
 
 async def test_a_fragment_wider_than_the_terminal_gives_way_to_the_built_in_fields() -> None:

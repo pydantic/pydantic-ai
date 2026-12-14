@@ -436,9 +436,10 @@ class StatusLine:
         remaining = max(0, width - 1)
         painted = ''
         for role, fragment in fragments:
-            text = _printable(fragment)[:remaining]
-            painted += ''.join(theme.sgr(role) + char for char in text)
-            remaining -= len(text)
+            text = _printable(fragment)
+            cells = min(remaining, cell_len(text))
+            painted += theme.sgr(role) + set_cell_size(text, cells)
+            remaining -= cells
         if rows == 4:
             inner_width = width - 3
             glyph = self.spinner().frame(self.clock())
@@ -530,4 +531,4 @@ def _segment_text(segment: StatusSegment) -> str:
 
 
 def _printable(text: str) -> str:
-    return ''.join(char if (char.isascii() and char.isprintable()) or char == LINK_MARK else '?' for char in text)
+    return ''.join(char if char.isprintable() else '?' for char in text)
