@@ -458,6 +458,26 @@ async def test_an_idle_workspace_session_is_no_longer_followed(tmp_path: Path, r
         assert 'Last turn:' not in await tools.session_read(workspace)
 
 
+async def test_a_switched_conversation_keeps_no_earlier_turn(tmp_path: Path, repository: Path) -> None:
+    """A conversation the page switched to while unfollowed, as long as the earlier one, shows no earlier outcome."""
+    async with parent(tmp_path) as made:
+        tools = made.tools
+        workspace = await created(tools, repository)
+        await tools.session_start(made.ctx, workspace, 'say hi')
+        assert 'last turn: completed' in await tools.session_wait(made.ctx, workspace, timeout=10)
+        [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
+        channel = made.service.channel(session)
+        with made.service.hub.subscribe() as page:
+            made.service.watch(page, [channel.id])
+            for text in ('/new', 'fail', 'fail'):
+                channel.send(text)
+            for _ in range(2):
+                await published(page.queue, TurnEnded)
+            made.service.unwatch(page)
+        read = await tools.session_read(workspace)
+        assert 'Last 2 of 2 items:' in read and 'Last turn:' not in read
+
+
 async def test_a_sessions_turn_outlives_the_run_that_started_it(
     tmp_path: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -684,6 +704,8 @@ async def test_the_user_alone_answers_a_workspace_sessions_approvals(
         )
         view.apply(QuestionClosed(id='task'))
         assert await tools.session_wait(made.ctx, workspace, timeout=0) == still
+        await tools.close()
+        assert await tools.session_wait(made.ctx, workspace, timeout=10) == held, 'a new chat is told again'
 
         returned_waits: list[str] = []
 
