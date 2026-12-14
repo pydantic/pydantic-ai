@@ -31,6 +31,7 @@ from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.app import create_agent
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.customization import customization_guide
 from pydantic_ai_pax.pax_docs import CAPABILITY_ID, PaxDocs
 from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
@@ -229,6 +230,13 @@ async def test_loading_docs_does_not_read_docs_or_inject_the_guide(monkeypatch: 
     assert loaded.content is not None
     assert 'search_pax_docs' in loaded.content and 'read_pax_docs' in loaded.content
     assert '# Customizing Pax' not in loaded.content
+
+
+def test_guide_names_the_built_in_coder_as_it_ships() -> None:
+    guide = files('pydantic_ai_pax').joinpath('customization.md').read_text(encoding='utf-8')
+    [coder] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    assert f'{coder.factory} (built-in)' in guide
+    assert '/plugins add coder pydantic_ai_harness' not in guide
 
 
 async def test_guide_concise_example_reads_through_the_workspace(tmp_path: Path) -> None:

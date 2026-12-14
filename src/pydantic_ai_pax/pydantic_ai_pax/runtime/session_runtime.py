@@ -156,6 +156,7 @@ from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
+from pydantic_ai_pax.runtime.task_prompts import configured_delegate_tool
 from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
@@ -1320,6 +1321,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             prompt_task=self.prompt_task,
             show_task_models=lambda: self.context.settings.task_models,
             task_renderers=self.loader.task_renderers,
+            delegate_tool=lambda: configured_delegate_tool(self._existing_capabilities()),
         )
         self.status.subagent = self.tasks.focused
 
@@ -1521,8 +1523,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return f'Task {record.id[:8]} moved to background.'
         await self.tasks.owner.allow_resume(record.id)
         if self.editor is None:
-            return f'Task {record.id} may now be resumed with delegate_task(resume={record.id!r}).'
-        self.editor.submit(resume_prompt(record))
+            return f'Task {record.id} may now be resumed with {self.tasks.delegate_tool()}(resume={record.id!r}).'
+        self.editor.submit(resume_prompt(record, self.tasks.delegate_tool()))
         return f'Resume requested for task {record.id[:8]}.'
 
     async def prompt_task(self, record: DelegationTask, text: str) -> None:

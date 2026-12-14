@@ -145,7 +145,7 @@ determines how fast it runs:
    when its call has all-literal keyword arguments:
 
        hits = await grep(pattern="SpeculationCounters")
-       src = await read_file(path="src/pydantic_ai_pax/speculation.py")
+       src = await read_file(path="src/pydantic_ai_pax/pydantic_ai_pax/runtime/speculation.py")
 
    Each such line runs while you are still writing the lines below it.
    Computing arguments forfeits that speculative head start. Literal

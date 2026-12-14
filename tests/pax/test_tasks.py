@@ -555,6 +555,38 @@ async def test_task_commands_and_plugin_lifetime(tmp_path: Path) -> None:
     await shell.forks.close()
 
 
+async def test_resume_names_the_configured_delegate_tool(tmp_path: Path) -> None:
+    from pydantic_ai.models.test import TestModel
+
+    child = Agent(TestModel(), name='worker')
+    agent = Agent(
+        FunctionModel(stream_function=ForkModel().respond),
+        capabilities=[SubAgents(agents=[SubAgent(child)], tool_name='hand_off', agent_folders=None)],
+    )
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    record = task()
+    record.conversation_id, record.status = shell.session.summary.id, 'finished'
+    shell.tasks.owner.records[record.id] = record
+    entered: list[str] = []
+    shell.tasks.send_input = entered.append
+    async with shell.tasks.owner.opened():
+        assert 'hand_off(resume=' in await shell.tasks_command(['resume', 'aaaa'])
+        await shell.tasks.resume(record.id)
+    assert entered and 'using hand_off with' in entered[0]
+    await shell.forks.close()
+
+
 async def test_tasks_without_arguments_opens_the_live_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     screens: list[str] = []
     monkeypatch.setattr(session_runtime, 'open_tasks', partial(open_tasks, run=drive('escape', screens=screens)))

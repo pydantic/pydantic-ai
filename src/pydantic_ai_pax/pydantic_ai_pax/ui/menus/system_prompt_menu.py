@@ -44,18 +44,10 @@ _ADDED = (
 def sent_instructions(messages: Sequence[ModelMessage]) -> str | None:
     """What the model received with the latest request in `messages` it answered; `None` before any.
 
-    That is the conversation's system prompt parts, which an agent's `system_prompt` adds to its first
-    request and history repeats, then the instructions of the request the latest response answers, then
-    the instruction changes appended since, such as an edited AGENTS.md. A request after that response,
-    such as a final tool return, was never sent.
+    That is the system prompt parts it still saw, then the instructions of the request the latest response
+    answers, then the instruction changes appended since, such as an edited AGENTS.md. A request after that
+    response, such as a final tool return, was never sent.
     """
-    parts = [
-        part.content
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, SystemPromptPart)
-    ]
     answered = [
         (index, request)
         for index, (request, response) in enumerate(zip(messages, messages[1:]))
@@ -64,9 +56,39 @@ def sent_instructions(messages: Sequence[ModelMessage]) -> str | None:
     if not answered:
         return None
     index, latest = answered[-1]
-    changes = [change.render() for change in _appended_changes(messages[: index + 1])]
+    sent = messages[: index + 1]
+    changes = [change.render() for change in _appended_changes(sent)]
     instructions = [latest.instructions] if latest.instructions else []
-    return '\n\n'.join([*parts, *instructions, *changes])
+    return '\n\n'.join([*_system_prompts(sent), *instructions, *changes])
+
+
+def _system_prompts(messages: Sequence[ModelMessage]) -> list[str]:
+    """The system prompt parts the last request in `messages` was sent with, in history order.
+
+    The first request's leading parts are the standing prompt, which a compaction keeps; another part counts from
+    the latest compaction on, and a `'request'`-scoped one only in its own request.
+    """
+    standing = _standing_prompt(next(message for message in messages if isinstance(message, ModelRequest)))
+    parts = [(part, message) for message in messages for part in message.parts]
+    compacted = max((i for i, (part, _) in enumerate(parts) if isinstance(part, CompactionPart)), default=-1)
+    later = [
+        part
+        for part, message in parts[compacted + 1 :]
+        if isinstance(part, SystemPromptPart)
+        and (part.scope == 'conversation' or message is messages[-1])
+        and not any(part is kept for kept in standing)
+    ]
+    return [part.content for part in [*standing, *later]]
+
+
+def _standing_prompt(request: ModelRequest) -> list[SystemPromptPart]:
+    """The conversation-scoped system prompt parts `request` opens with."""
+    standing: list[SystemPromptPart] = []
+    for part in request.parts:
+        if not isinstance(part, SystemPromptPart) or part.scope == 'request':
+            break
+        standing.append(part)
+    return standing
 
 
 def _appended_changes(messages: Sequence[ModelMessage]) -> list[InstructionDeltaPart]:

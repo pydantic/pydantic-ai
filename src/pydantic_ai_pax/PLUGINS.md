@@ -1278,7 +1278,7 @@ Three ways to install one:
 
    ```text
    /plugins add notify my_package.notify
-   /plugins add coder pydantic_ai_harness.coder:Coder '{"unrestricted_filesystem": true}'
+   /plugins add exa pydantic_ai_harness.exa:ExaSearch '{"max_results": 5}'
    ```
 3. From inside Pax, clone a trusted Git repository:
 
