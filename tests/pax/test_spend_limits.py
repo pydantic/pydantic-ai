@@ -21,7 +21,7 @@ from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.spend_limits import SpendLimitExceeded, SpendLimits, UnpricedModelError, UnpricedModelWarning
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session, chat
 from pydantic_ai_pax.app import create_stock_agent
-from pydantic_ai_pax.builtin_plugins.spend_limits import SpendLimitsPlugin, SpendLimitsSettings, SpendLimitsSource
+from pydantic_ai_pax.builtin_plugins.spend_limits import SpendLimitsPlugin, SpendLimitsSettings, settings_source
 from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -69,7 +69,7 @@ def loader(tmp_path: Path, declaration: PluginSettings) -> PluginLoader[None]:
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(declaration,),
     )
 
@@ -299,7 +299,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
     host = PluginHost[None](
         name='spend_limits', console=Console(file=io.StringIO()), settings={}, save_settings=saved.append
     )
-    source = SpendLimitsSource(host)
+    source = settings_source(host)
     budgets, unpriced = source.rows()
     assert [source.current(row) for row in source.rows()] == ['[]', 'zero']
     assert unpriced.choices == ('zero', 'raise') and not unpriced.allow_custom
@@ -311,12 +311,12 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
     host = PluginHost[None](
         name='spend_limits', console=Console(file=io.StringIO()), settings=saved[-1], save_settings=saved.append
     )
-    source = SpendLimitsSource(host)
+    source = settings_source(host)
     assert source.apply(unpriced, 'raise') == 'Saved Unpriced models.'
     host = PluginHost[None](
         name='spend_limits', console=Console(file=io.StringIO()), settings=saved[-1], save_settings=saved.append
     )
-    source = SpendLimitsSource(host)
+    source = settings_source(host)
     assert source.current(unpriced) == 'raise'
     assert source.reset(budgets) == 'Reset Budgets.'
     assert saved[-1] == {'on_unpriced': 'raise'}, 'only chosen settings are saved'

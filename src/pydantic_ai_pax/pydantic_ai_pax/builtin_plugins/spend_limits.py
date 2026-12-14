@@ -18,7 +18,6 @@ from pydantic import (
     Field,
     JsonValue,
     SerializerFunctionWrapHandler,
-    TypeAdapter,
     field_validator,
     model_serializer,
     model_validator,
@@ -29,8 +28,8 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, on_eve
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.spend_limits import BudgetSpec, SpendLimitExceeded, SpendLimits, SpendRecordedEvent, Window
 from pydantic_ai_pax.plugins import Plugin, PluginHost, TurnEnd
-from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
-from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
+from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.ui.menus.field_menu import shown
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.usage_report import format_cost
@@ -146,17 +145,14 @@ class _SpendGauge(AbstractCapability[None]):
             )
 
 
-class SpendLimitsSource:
+def settings_source(host: PluginHost[None]) -> ModelFieldSource[SpendLimitsSettings]:
     """The budgets as one JSON row and the unpriced-model policy, saved through the validated model."""
-
-    title = 'Spend limits settings'
-
-    def __init__(self, host: PluginHost[None]) -> None:
-        self.host = host
-
-    def rows(self) -> tuple[FieldRow, ...]:
-        fields = SpendLimitsSettings.model_fields
-        return (
+    fields = SpendLimitsSettings.model_fields
+    return ModelFieldSource(
+        host,
+        SpendLimitsSettings,
+        title='Spend limits settings',
+        rows=(
             FieldRow(
                 key='budgets', label='Budgets', description=fields['budgets'].description or '', default=shown([])
             ),
@@ -168,33 +164,8 @@ class SpendLimitsSource:
                 choices=('zero', 'raise'),
                 allow_custom=False,
             ),
-        )
-
-    def current(self, row: FieldRow) -> str:
-        values: dict[str, JsonValue] = self.host.settings(SpendLimitsSettings).model_dump(mode='json')
-        return shown(values.get(row.key, [] if row.key == 'budgets' else 'zero'))
-
-    def _updated(self, row: FieldRow, raw: str) -> SpendLimitsSettings:
-        data: dict[str, JsonValue] = self.host.settings(SpendLimitsSettings).model_dump(mode='json')
-        data[row.key] = TypeAdapter(JsonValue).validate_json(raw) if row.key == 'budgets' else raw
-        return SpendLimitsSettings.model_validate(data)
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        try:
-            self._updated(row, text)
-        except ValueError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        self.host.save_settings(self._updated(row, raw))
-        return f'Saved {row.label}.'
-
-    def reset(self, row: FieldRow) -> str:
-        data: dict[str, JsonValue] = self.host.settings(SpendLimitsSettings).model_dump(mode='json')
-        data.pop(row.key, None)
-        self.host.save_settings(SpendLimitsSettings.model_validate(data))
-        return f'Reset {row.label}.'
+        ),
+    )
 
 
 class SpendLimitsPlugin(Plugin[SpendLimitsSettings]):
@@ -215,7 +186,7 @@ class SpendLimitsPlugin(Plugin[SpendLimitsSettings]):
         return (self._segment,)
 
     def settings_menu(self) -> SettingsMenu:
-        return SettingsMenu(source=SpendLimitsSource(self.host))
+        return SettingsMenu(source=settings_source(self.host))
 
     async def on_turn_end(self, event: TurnEnd) -> None:
         if isinstance(event.error, SpendLimitExceeded):
