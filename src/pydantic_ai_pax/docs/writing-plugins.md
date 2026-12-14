@@ -127,8 +127,8 @@ Twelve `async` methods fire outside the agent run, in the shell:
 
 `SessionStart.reason` says why the plugin loaded: `startup` with the session; `enabled` by
 `/plugins enable` or `add`, another session's change, or a plugin that included it being unloaded;
-`reloaded` when it was loaded here just before, as with `/plugins reload` or after its settings
-changed; or `requested` when the model loaded it. Work that must happen once, such as a greeting or
+`reloaded` when it was loaded here just before, as with `/plugins reload`, after its settings
+changed, after `/reload`, or when the session moves to another folder; or `requested` when the model loaded it. Work that must happen once, such as a greeting or
 restoring a conversation, checks `event.reason == 'startup'`.
 
 Use these hooks for Pax's side: the terminal, settings, and conversations. Anything that

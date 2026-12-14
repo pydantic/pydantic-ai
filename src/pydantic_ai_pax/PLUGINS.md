@@ -3175,7 +3175,8 @@ What "load" and "unload" mean for your plugin:
 
 - Load builds the plugin class, calls its `get_*` methods once, and then runs
   `on_session_start`, so a plugin loaded mid-session sees the same first event as
-  one loaded at start.
+  one loaded at start; its `reason` (`startup`, `enabled`, `reloaded`, or
+  `requested`) says which.
 - Unload runs `on_session_end`, then drops everything the plugin declared:
   commands, capabilities, renderers, status segments, spinners, and model
   providers. Nothing else is touched.

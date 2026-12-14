@@ -833,12 +833,12 @@ async def test_interrupted_startup_shuts_down_plugin_providers(
     if cancel:
         with anyio.fail_after(10):
             async with anyio.create_task_group() as tasks:
-                tasks.start_soon(partial(loader.load, 'observability', reason='enabled'))
+                tasks.start_soon(partial(loader.load, 'observability', reason='startup'))
                 await started.wait()
                 tasks.cancel_scope.cancel()
     else:
         with pytest.raises(PluginError, match='startup failed'):
-            await loader.load('observability', reason='enabled')
+            await loader.load('observability', reason='startup')
     assert recorder.exporters[0].closed
     assert not loader.capabilities()
     assert loader.entries()[0].loaded is None

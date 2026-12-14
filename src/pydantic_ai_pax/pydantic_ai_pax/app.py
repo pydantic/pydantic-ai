@@ -475,7 +475,7 @@ async def _start_session(
             resume=resume, resume_from=resume_from, session_id=session_id, fork=fork, defer_notify=True
         )
     with shell.defer_identity() if browse else nullcontext():
-        await shell.loader.load_all(fresh=fresh)
+        await shell.loader.load_all(fresh=fresh, reason='reloaded' if fresh else 'startup')
         _report_project_plugins(shell.loader, console)
         _report_own_plugins(shell.loader, console)
         await _serve_again(shell.loader, web, console=console)

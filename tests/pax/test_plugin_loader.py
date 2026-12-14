@@ -526,6 +526,46 @@ async def test_session_start_says_why_the_plugin_loaded(tmp_path: Path) -> None:
     ]
 
 
+async def test_session_start_reason_after_settings_remove_add_and_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`reloaded` only when it was loaded here just before, else `enabled`."""
+    (tmp_path / 'why_plugin.py').write_text(
+        'from pydantic import BaseModel\n'
+        'from pydantic_ai_pax.plugins import Plugin, SessionStart\n'
+        'class WhySettings(BaseModel):\n'
+        '    level: int = 0\n'
+        'class Why(Plugin[WhySettings]):\n'
+        '    async def on_session_start(self, event: SessionStart) -> None:\n'
+        "        self.host.console.print('why ' + event.reason)\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))  # pyright: ignore[reportUnknownMemberType]
+    harness = Harness(tmp_path, builtin=(PluginSettings(id='why', factory='why_plugin'),))
+    loader = harness.loader
+    await loader.load_all()
+    loaded = loader.loaded('why')
+    assert loaded is not None
+    await loader.save_settings('why', loaded.plugin.settings.model_copy(update={'level': 1}))
+    await loader.command(['remove', 'why'])
+    await loader.disable('why')
+    await loader.command(['remove', 'why'])
+    await loader.command(['add', 'why', 'why_plugin', '{"level": 2}'])
+    await loader.command(['remove', 'why'])
+    with pytest.raises(PluginSettingsError):
+        await loader.command(['add', 'why', 'why_plugin', '{"level": "x"}'])
+    await loader.restart(project=())
+    assert re.findall(r'why (\w+)', harness.text) == [
+        'startup',
+        'reloaded',  # settings saved
+        'reloaded',  # defaults restored while loaded
+        'enabled',  # defaults restored while disabled
+        'reloaded',  # added over the loaded built-in
+        'reloaded',  # removed again
+        'reloaded',  # the rejected add puts it back
+        'reloaded',  # restart, as for another folder
+    ]
+
+
 async def test_plugins_unloaded_during_a_turn_end_after_it(tmp_path: Path) -> None:
     """The running agent still holds what they declared, so `session_end` waits for the turn."""
     harness = Harness(tmp_path)

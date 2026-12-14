@@ -559,7 +559,9 @@ class SessionPlugins(Generic[DepsT]):
             return model
         return f'{provider.settings_from}:{name}'
 
-    async def load_all(self, *, fresh: bool = False, exclude: Collection[str] = ()) -> None:
+    async def load_all(
+        self, *, fresh: bool = False, exclude: Collection[str] = (), reason: SessionStartReason = 'startup'
+    ) -> None:
         """Load enabled plugins, re-importing after a shell reload so host event types match.
 
         `exclude` names plugins to skip even when enabled or launched (such as `ask_user` without a terminal).
@@ -572,7 +574,7 @@ class SessionPlugins(Generic[DepsT]):
         self._process.join(self)
         failures: list[PluginLoadFailed] = []
         for entry in self._registration_order():
-            await self._start_entry(entry, fresh=fresh, failures=failures, exclude=exclude)
+            await self._start_entry(entry, fresh=fresh, failures=failures, exclude=exclude, reason=reason)
         # A process-scoped plugin loaded for this launch alone, as `--web` loads `web`, joins every session.
         await self._attach_shared(exclude=exclude)
         # Observers can load after a failing plugin, so report only once startup loading finishes.
@@ -606,6 +608,7 @@ class SessionPlugins(Generic[DepsT]):
         fresh: bool,
         failures: list[PluginLoadFailed],
         exclude: Collection[str] = (),
+        reason: SessionStartReason,
     ) -> None:
         """Load one wanted, non-excluded, unloaded startup entry, or notice once when the agent already provides it."""
         if entry.name in exclude or not self.wanted(entry) or entry.loaded is not None:
@@ -616,7 +619,7 @@ class SessionPlugins(Generic[DepsT]):
                 self._console.print(agent_skip_notice(entry.name), style=theme.color(theme.WARNING), markup=False)
             return
         try:
-            await self.load(entry.name, fresh=fresh, reason='startup')
+            await self.load(entry.name, fresh=fresh, reason=reason)
         except PluginError as exc:
             if not _module_absent(entry, exc.error):
                 failures.append(PluginLoadFailed(plugin=entry.name, error=exc.error))
@@ -964,7 +967,7 @@ class SessionPlugins(Generic[DepsT]):
             if name not in kept:
                 await self.unload(name)
         self._project = canonical_plugin_declarations(project)
-        await self.load_all()
+        await self.load_all(reason='reloaded')
         for name in [name for name in self._loaded if name in kept]:
             self._loaded[name] = self._loaded.pop(name)
 

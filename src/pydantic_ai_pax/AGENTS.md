@@ -199,8 +199,8 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `pax --web` keeps its terminal on the session it started with. With one live
   session nothing changes, and the toolbar adds `N live` only for more (with `M waiting` when other live sessions wait on the user).
 - **Load runs `on_session_start` for that plugin; unload runs `on_session_end`.** A
-  plugin cannot tell whether it was loaded at startup or later, and must not
-  need to.
+  plugin tells why from `SessionStart.reason` (`startup`, `enabled`, `reloaded`,
+  `requested`); one-time work checks `startup`.
 - **`reload` is unload, re-import, load.** Drop-in entry modules use fresh source.
   Installed modules use `importlib.reload`, which retains globals absent from the
   new source. Plugins keep their state on the instance, set up in `__init__`.
