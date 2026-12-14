@@ -1133,6 +1133,10 @@ Explicit native thinking settings take precedence over generic `thinking`.
 GPT-6 and GPT-5.6 families, including provider-qualified and namespaced names,
 default to `thinking=true`, `service_tier=default`, reasoning effort `medium`,
 context `all_turns`, mode `standard`, summary `detailed`, and verbosity `low`.
+Claude models that support adaptive thinking default to `thinking=true` on the Anthropic API,
+the Pydantic AI Gateway, and Claude Code, under any profile. Pydantic AI sends that as adaptive
+thinking at Anthropic's default effort; **Extended Thinking** or **Effort** set for the model take
+precedence over it.
 Explicit per-model values win; reset restores the family default without saving
 it as an override. Other models keep their existing defaults. Family defaults
 follow the model each request uses and sit beneath the settings of
@@ -1423,7 +1427,8 @@ Pax asks which account runs it, or **all accounts**. All accounts saves the mode
 as `PROVIDER@*:MODEL`: it runs on the first signed-in account and moves to the next
 when a request fails with a model API error, such as a rate or usage limit. Signing
 in to another account adds it to the rotation, with nothing else to change. If
-every account fails, Pax lists why each one did.
+every account fails, Pax lists why each one did. An account a plugin signs in to
+that needs signing in again is left out until you do, so it doesn't stop the others.
 
 A model that names no account, such as `claude-code:claude-opus-5-5`, runs on the
 default account. `/set accounts.pool true` makes it work like `@*` instead: once its
@@ -1618,7 +1623,8 @@ alter an already running request or revoke credentials at the provider.
 `/usage` prints a table of the current conversation: one row per turn with the
 request count, input tokens, cache read and write tokens when a turn used them,
 output tokens, and cost, followed by rows for recorded auxiliary sources (such as
-`compaction` summaries and relevance judgements, and background `naming`) and a totals row. `/cost` prints
+`compaction` summaries and relevance judgements, background `naming`, and the `commit_message` and
+`pull_request` drafts of `/commit` and `/pr`) and a totals row. `/cost` prints
 the combined total on one line, naming each auxiliary source with its request
 count and cost. Turns are derived from retained messages and auxiliary usage is
 stored per conversation beside the saved history (so the model's history stays
@@ -3129,7 +3135,7 @@ Each conversation has its own log, a file in `work-logs/` beside `sessions.db` n
 conversation's ID, so `/resume` finds it again. A fork's log starts with what the conversation it was forked from
 logged up to the fork. A delegated task's log is a file in a folder beside the log of the conversation that started
 it, so a task resumed after Pax restarts finds it too. Deleting a conversation deletes its log and its tasks' logs
-while `compaction` is on, whatever its strategy; a task this session is still running logs in memory from then on.
+whether or not `compaction` is on; a task this session is still running logs in memory from then on.
 Logs hold full tool results, so the folder is owner-only. `pax acp` saves no conversations, so it keeps their logs
 in memory.
 `/compact` resets too, whatever the threshold; words after it are ignored, since there is no summary to focus.
@@ -3617,6 +3623,11 @@ It prints `No live sessions.` when none are reachable. If a process has too much
 data to list, it reports an error instead of omitting that process silently; close some idle
 sessions and try again. On Windows, it reports that Unix sockets are required and exits
 unsuccessfully.
+
+The listing is a convenience for one user, not a monitor. Outside `/permissions full`, a change
+to the files it reads asks first, like a change to Pax's own settings, but an agent running as
+you can still remove its own process from the listing with a command that builds their path
+when it runs.
 
 Saved conversations that are not open remain available through `/resume`.
 
@@ -4682,6 +4693,11 @@ whatever the provider, and relies on argument repair and retries instead. A tool
 keeps it (on Gemini, whose mode is request-wide, only while no tool is non-strict), and a `NativeOutput` schema keeps the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
+The built-in `current_time` plugin tells the model today's date in your time zone, from `TZ` or
+the system's zone, as harness [Announce Current Time](../../../docs/harness/announce-current-time.md)
+does. When the date changes during a conversation, the new date is added to the conversation
+instead of rewriting the instructions, so the cached prompt stays as it was. Turn it off with
+`/plugins disable current_time`.
 The built-in `label_cross_model_history` plugin, harness
 [Label Cross Model History](../../../docs/harness/label-cross-model-history.md), tells the model when
 earlier answers in the conversation came from another model: after `/model` switches models mid-session,
