@@ -1273,6 +1273,7 @@ async def test_a_task_saved_without_usage_has_its_history_parsed_once_off_the_lo
 
 
 async def test_stopping_a_sessions_prompts_cancels_its_usage_reads(tmp_path: Path) -> None:
+    """Not a VCR test: it checks that local usage-read tasks are cancelled on close, which a cassette cannot show."""
     task_id = await saved_task(tmp_path)
     path = tmp_path / f'{task_id}.json'
     data = json.loads(path.read_text())

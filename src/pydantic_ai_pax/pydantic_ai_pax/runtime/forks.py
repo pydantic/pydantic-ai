@@ -315,8 +315,7 @@ class Forks(Generic[DepsT, OutputT]):
                     # A fork gets no next prompt or runtime close, so retry a locked end-of-turn save now.
                     await session.save_unsaved_turn()
                 finally:
-                    with move_on_after(5, shield=True):
-                        await session.close_models()
+                    await session.close_models()
             except asyncio.CancelledError:
                 record = self._finish(fork_id, 'cancelled', session)
                 self._notify(f'{record.tag} cancelled after {record.elapsed:.1f}s', theme.MUTED)

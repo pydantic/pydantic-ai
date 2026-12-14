@@ -880,6 +880,7 @@ async def test_an_ended_fork_closes_its_models_and_keeps_no_session_alive(
     failing_hook: type[HostEvent] | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Not a VCR test: it checks what an ended fork still keeps alive, which a cassette cannot show."""
     model = Model()
     sessions: list[weakref.ref[Session[None, str]]] = []
     closed: list[str] = []

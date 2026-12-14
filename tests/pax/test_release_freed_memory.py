@@ -129,9 +129,13 @@ def test_releasing_memory_does_nothing_where_it_cannot(
     assert loaded == expected_loads
 
 
-def test_releasing_memory_soon_starts_no_thread_off_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(('platform', 'started'), [('linux', True), ('darwin', False)])
+def test_releasing_memory_soon_starts_a_thread_only_on_linux(
+    platform: str, started: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: it pins which platforms start a local trimming thread, which no model request shows."""
     thread = Mock()
     monkeypatch.setattr(memory.threading, 'Thread', thread)
-    monkeypatch.setattr(memory.sys, 'platform', 'darwin')
+    monkeypatch.setattr(memory.sys, 'platform', platform)
     memory.release_freed_memory_soon()
-    thread.assert_not_called()
+    assert thread.return_value.start.called is started

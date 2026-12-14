@@ -666,6 +666,7 @@ async def test_an_answer_to_a_question_not_waited_on_ends_no_wait(tmp_path: Path
 
 
 async def test_a_settled_turn_keeps_no_stream_renderer(tmp_path: Path) -> None:
+    """Not a VCR test: it checks what the idle session still references, which a cassette cannot show."""
     process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     try:
@@ -676,6 +677,8 @@ async def test_a_settled_turn_keeps_no_stream_renderer(tmp_path: Path) -> None:
 
 
 async def test_context_usage_is_reported_per_response_not_per_streamed_delta() -> None:
+    """Not a VCR test: it counts local observer calls per streamed delta, which a cassette cannot show."""
+
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         for word in ('one ', 'two ', 'three ', 'four ', 'five '):
             yield word

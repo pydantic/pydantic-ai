@@ -879,6 +879,7 @@ class TestIPythonKernelLifecycle:
 async def test_leaving_ipython_code_mode_shuts_its_kernel_down_by_the_next_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: tuple[str, str]
 ) -> None:
+    """Not a VCR test: it checks when the local kernel is shut down, which no model request shows."""
     shell = _make_shell(tmp_path, Agent(TestModel(call_tools=[])), code_mode=True, backend='ipython')
     try:
         shell.run_plugins()

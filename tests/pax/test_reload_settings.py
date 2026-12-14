@@ -248,6 +248,7 @@ async def test_exit_stops_import_warming_and_reload_does_not(
 
 
 async def test_a_failed_run_stops_import_warming(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: it checks local import warming after the run raises, with no model request."""
     warmings: list[warm_imports.Warming] = []
     start = warm_imports.start
 

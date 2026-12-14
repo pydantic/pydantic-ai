@@ -1177,6 +1177,7 @@ async def test_step_store_without_sessions_uses_conversation_scope_and_stock_age
 async def test_saved_history_cache_stays_within_its_message_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Not a VCR test: the cache's message budget is internal memory behavior that no provider exchange shows."""
     monkeypatch.setattr(coder_recall, '_CACHE_MAX_MESSAGES', 10)
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     repo = _init_repo(tmp_path / 'repo')
