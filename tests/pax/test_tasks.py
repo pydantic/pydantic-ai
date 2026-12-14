@@ -65,12 +65,13 @@ from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.runtime.tasks import Status, TaskPresentation, Tasks, task_row, task_tree
+from pydantic_ai_pax.runtime.tasks import Status, TaskPresentation, TaskRouter, Tasks, task_row, task_tree
 from pydantic_ai_pax.ui.menus.task_view import open_tasks, task_rows, transcript_blocks
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering.history import turn_starts
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.live_script import press
 from tests.pax.test_forks import Model as ForkModel, shell_for
 
@@ -1269,3 +1270,51 @@ async def test_a_task_saved_without_usage_has_its_history_parsed_once_off_the_lo
             assert 'top-secret-value' not in caplog.text
             assert 'secret_key' not in caplog.text
             assert 'messages:' in caplog.text
+
+
+async def test_a_session_leaving_cancels_every_task_of_its_own_before_the_last_closes_the_owner(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One task failing to drain leaves the others cancelled, and the last session waits for the cancelling (#17925).
+
+    Not a VCR test: it checks the lock and cancellation order of local task teardown, with no model request.
+    """
+    router = TaskRouter(directory=None)
+    first, last = (
+        Tasks(console=Console(file=io.StringIO()), conversation_id=lambda name=name: name, router=router)
+        for name in ('first', 'last')
+    )
+    stuck, other = task(conversation_id='first'), task(task_id='b' * 32, conversation_id='first')
+    router.owner.records = {stuck.id: stuck, other.id: other}
+    cancelled: list[str] = []
+    left: list[str] = []
+    release = anyio.Event()
+
+    async def cancel(task_id: str, *, user: bool = True) -> None:
+        cancelled.append(task_id)
+        await release.wait()
+        if task_id == stuck.id:
+            raise RuntimeError('did not finish')
+
+    monkeypatch.setattr(router.owner, 'cancel', cancel)
+    sessions = {view.conversation_id(): router.opened(view=view) for view in (first, last)}
+    for session in sessions.values():
+        await session.__aenter__()
+
+    async def leave(name: str) -> None:
+        await sessions[name].__aexit__(None, None, None)
+        left.append(name)
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(leave, 'first')
+            await anyio.wait_all_tasks_blocked()
+            group.start_soon(leave, 'last')
+            await anyio.wait_all_tasks_blocked()
+            try:
+                assert left == []
+            finally:
+                release.set()
+    assert cancelled == [stuck.id, other.id]
+    assert left == ['first', 'last']
+    assert f'Delegated task {stuck.id} did not cancel cleanly' in caplog.text

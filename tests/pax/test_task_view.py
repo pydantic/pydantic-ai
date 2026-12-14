@@ -1,8 +1,12 @@
-"""The live `/tasks` view: the sidebar, the selected task's transcript, and steering it."""
+"""The live `/tasks` view: the sidebar, the selected task's transcript, and steering it.
+
+Not VCR tests: they drive the local terminal UI with injected callbacks and make no provider request.
+"""
 
 import asyncio
 import io
 import time
+from collections.abc import Callable, Sequence
 from itertools import count
 from pathlib import Path
 
@@ -63,12 +67,18 @@ def marked(screen: str) -> str:
 class Driver:
     """A `TaskView` over real `Tasks`, with the actions it asks for recorded instead of run."""
 
-    def __init__(self, *records: DelegationTask, size: tuple[int, int] = SIZE, error: str | None = None) -> None:
+    def __init__(
+        self,
+        *records: DelegationTask,
+        size: tuple[int, int] = SIZE,
+        error: str | None = None,
+        history: Callable[[str], Sequence[ModelMessage]] | None = None,
+    ) -> None:
         self.ui = tasks_ui()
         self.ui.owner.records = {record.id: record for record in records}
         self.acts: list[tuple[Action, str, str]] = []
         self.error = error
-        self.view = TaskView(snapshot=lambda: task_rows(self.ui), act=self.act, size=lambda: size)
+        self.view = TaskView(snapshot=lambda: task_rows(self.ui), act=self.act, size=lambda: size, history=history)
         self.view.app.running = True
 
     def act(self, action: Action, task_id: str, text: str) -> str:
@@ -285,6 +295,33 @@ def test_enter_steers_a_running_task_and_prompts_a_finished_one() -> None:
     driver.press('enter')
     assert driver.acts[-1] == ('prompt', 'b', 'and the docs?')
     assert driver.press('enter') and len(driver.acts) == 2, 'an empty message is not sent'
+
+
+def test_an_unhandled_key_does_not_turn_enter_into_a_pasted_line_break() -> None:
+    driver = Driver(task())
+    driver.type('focus')
+    driver.press('left', 'enter')
+    assert driver.acts == [('steer', 'a', 'focus')]
+
+
+def test_wide_text_keeps_its_tail_and_the_cursor_in_view() -> None:
+    driver = Driver(task())
+    line = next(line for line in driver.type('漢字' * 60 + 'end').splitlines() if '›' in line)
+    assert 'end▌' in line
+
+
+def test_an_unreadable_history_is_reported_and_read_once() -> None:
+    reads: list[str] = []
+
+    def history(task_id: str) -> list[ModelMessage]:
+        reads.append(task_id)
+        raise FileNotFoundError(2, 'No such file or directory')
+
+    driver = Driver(task(outcome='ok'), history=history)
+    screen = driver.screen(refresh=True)
+    assert "Prompt · Could not read aaaaaaaa's history: [Errno 2] No such file" in screen
+    assert '│ inspect a' in screen
+    assert len(reads) == 1
 
 
 def test_a_message_that_could_not_be_sent_stays_in_the_input() -> None:
