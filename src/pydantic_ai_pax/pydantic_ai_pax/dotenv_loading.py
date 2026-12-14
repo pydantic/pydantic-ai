@@ -7,8 +7,9 @@ they start in, whatever the session's workspace is: `cli/cli.py` loads it at sta
 and `app._decide_trust` right after you answer Yes at a trust question about the folder's trust scope. Otherwise it
 says it is not loaded.
 
-A `.env` never changes where Pax keeps its own files, so the variables that locate them (`PATH_VARIABLES`) are read
-from your environment only, and the trust decision is read before any `.env` loads.
+A `.env` never changes where Pax keeps its own files, which browser it launches, or where it sends telemetry, so the
+variables that set them (`IGNORED_VARIABLES`) are read from your environment only, and the trust decision is read
+before any `.env` loads.
 
 Import-light, as the entry point cannot wait for the agent and UI dependencies.
 """
@@ -28,6 +29,12 @@ PATH_VARIABLES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE', 'H
 
 `HOMEDRIVE` and `HOMEPATH` are where `Path.home()` falls back to on Windows when `USERPROFILE` is unset.
 """
+
+BROWSER_AND_TELEMETRY_VARIABLES = ('CHROME_PATH', 'LOGFIRE_BASE_URL')
+"""The browser binary the `cdp_browser` plugin launches, and the Logfire endpoint the `observability` plugin sends to."""
+
+IGNORED_VARIABLES = (*PATH_VARIABLES, *BROWSER_AND_TELEMETRY_VARIABLES)
+"""What a `.env` cannot set: your environment still can."""
 
 PREVIEW_BYTES = 64 * 1024
 """How much of a `.env` the trust prompt reads to name its variables, as it runs before the folder is trusted.
@@ -170,7 +177,7 @@ def pending_variables(folder: Path, *, limit: int = 8) -> str | None:
         if path is None:
             return None
         found, incomplete = _preview_names(path)
-        names = [name for name in found if name not in PATH_VARIABLES]
+        names = [name for name in found if name not in IGNORED_VARIABLES]
     except (OSError, UnicodeDecodeError):
         return None
     if not names and not incomplete:
@@ -188,16 +195,17 @@ def pending_variables(folder: Path, *, limit: int = 8) -> str | None:
 def load_launch_dotenv(folder: Path) -> None:
     """Load `folder`'s own `.env`, keeping what your environment sets.
 
-    Values for `PATH_VARIABLES` are ignored, with a notice, as Pax's own folders are not the project's to move.
+    Values for `IGNORED_VARIABLES` are ignored, with a notice: Pax's own folders, its browser and its telemetry endpoint
+    are set from your environment, not by a project's `.env`.
     """
     path: str | None = None
     try:
         path = _launch_dotenv(folder)
         if path is not None:
-            unset = {name for name in PATH_VARIABLES if name not in os.environ}
+            unset = {name for name in IGNORED_VARIABLES if name not in os.environ}
             load_dotenv(path)
             # `load_dotenv` keeps what the environment already sets, so only a variable that was unset can change.
-            ignored = [name for name in PATH_VARIABLES if name in unset and name in os.environ]
+            ignored = [name for name in IGNORED_VARIABLES if name in unset and name in os.environ]
             for name in ignored:
                 del os.environ[name]
             if ignored:

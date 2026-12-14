@@ -133,6 +133,31 @@ def test_real_environment_can_still_move_pax_folders(tmp_path: Path, monkeypatch
     assert config_dir() == tmp_path / 'real' / 'pydantic-ai-pax'
 
 
+@pytest.mark.parametrize('name', ['CHROME_PATH', 'LOGFIRE_BASE_URL'])
+def test_dotenv_cannot_set_browser_or_telemetry_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    monkeypatch.delenv(name, raising=False)
+    (tmp_path / '.env').write_text(f'{name}=/from/dotenv\nCLAI_DOTENV_TEST=kept\n')
+    load_launch_dotenv(tmp_path)
+    assert name not in os.environ
+    assert os.environ['CLAI_DOTENV_TEST'] == 'kept'
+    assert f'Ignoring {name} in the `.env` at' in capsys.readouterr().err
+    assert pending_variables(tmp_path) == (
+        "Answering Yes loads the folder's `.env` into this session. It sets CLAI_DOTENV_TEST."
+    )
+
+
+@pytest.mark.parametrize('name', ['CHROME_PATH', 'LOGFIRE_BASE_URL'])
+def test_real_environment_can_still_set_browser_or_telemetry_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    (tmp_path / '.env').write_text(f'{name}=/from/dotenv\n')
+    monkeypatch.setenv(name, '/from/environment')
+    load_launch_dotenv(tmp_path)
+    assert os.environ[name] == '/from/environment'
+
+
 def launch(monkeypatch: pytest.MonkeyPatch, folder: Path, database: Path, *argv: str) -> list[str | None]:
     """Run `pax` from `folder` through `cli.run`, up to where a session would start, noting what it saw of the `.env`."""
     monkeypatch.chdir(folder)
