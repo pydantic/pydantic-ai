@@ -51,7 +51,7 @@ from pydantic_ai_pax.runtime.pending_deferred import (
     unanswered_deferred_results,
 )
 from pydantic_ai_pax.runtime.permissions import UNANSWERED, approval_handler
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
@@ -81,7 +81,7 @@ def _shell(
     permissions: PermissionMode = 'auto',
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     output = io.StringIO()
-    process = ClaiProcess.open(SettingsStore(db_dir / 'config.db'))
+    process = PaxProcess.open(SettingsStore(db_dir / 'config.db'))
     console = Console(file=output, force_terminal=False, width=200)
     shell = create_shell(
         agent,
@@ -1002,7 +1002,7 @@ async def test_cancelled_turn_start_dismisses_pending_without_looping(tmp_path: 
     )
 
     output = io.StringIO()
-    process = ClaiProcess.open(
+    process = PaxProcess.open(
         SettingsStore(tmp_path / 'after' / 'config.db'),
         builtin_plugins=(PluginSettings(id='cancel_turn', factory=f'{__name__}:{_CancelTurnPlugin.__name__}'),),
     )
