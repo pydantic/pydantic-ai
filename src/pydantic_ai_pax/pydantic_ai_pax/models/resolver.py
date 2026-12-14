@@ -162,7 +162,7 @@ class ModelResolver:
 
         probed: dict[str, Model | str] = {}
         names = await self._expand(name, probed)
-        first, *rest = [probed.get(model) or await self._one_account(model) for model in names]
+        first, *rest = [probed.pop(model, None) or await self._one_account(model) for model in names]
         return FallbackModel(first, *rest, fallback_on=(ModelAPIError, ContentFilterError)) if rest else first
 
     async def expand(self, name: str) -> list[str]:
