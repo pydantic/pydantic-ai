@@ -465,11 +465,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return merge_capability_fields(capabilities)
 
-    def replay_patches(self) -> Sequence[str]:
+    def _replay_patches(self) -> Sequence[str]:
         """The replay patch IDs this capability's `for_run` asks `pydantic_ai.durable_exec._patches.replay_patched` about.
 
         The run asks them one at a time before any capability's `for_run`, so the first ask, which a durable engine
-        records, never races another durable unit. Empty by default.
+        records, never races another durable unit. Empty by default. Internal, like `replay_patched`: for Pydantic AI's
+        own packages. A capability a function or `DynamicCapability` returns isn't known yet, so it isn't asked.
         """
         return ()
 

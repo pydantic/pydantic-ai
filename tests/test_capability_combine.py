@@ -1505,8 +1505,8 @@ async def test_a_run_level_bundled_default_keeps_the_agents_namesake(
 def test_a_wrapper_reports_the_replay_patches_of_what_it_wraps() -> None:
     @dataclass
     class Patched(AbstractCapability[Any]):
-        def replay_patches(self) -> Sequence[str]:
+        def _replay_patches(self) -> Sequence[str]:
             return ('patch',)
 
-    assert WrapperCapability(Patched()).replay_patches() == ('patch',)
-    assert WrapperCapability(_Note()).replay_patches() == ()
+    assert WrapperCapability(Patched())._replay_patches() == ('patch',)  # pyright: ignore[reportPrivateUsage]
+    assert WrapperCapability(_Note())._replay_patches() == ()  # pyright: ignore[reportPrivateUsage]
