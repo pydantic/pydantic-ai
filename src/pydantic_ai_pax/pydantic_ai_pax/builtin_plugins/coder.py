@@ -63,7 +63,7 @@ from pydantic_ai_pax.plugins import (
     TurnEnd,
     TurnStart,
 )
-from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SessionModels,
@@ -297,6 +297,14 @@ def _description(key: str) -> str:
     return CoderSettings.model_fields[key].description or ''
 
 
+_INSTRUCTIONS = FieldRow(
+    key='instructions',
+    label='Instructions',
+    description=f'{_description("instructions")}\nChoosing it opens a text editor.',
+    default='',
+)
+
+
 class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
     """File access and delegation settings, saved through the same validated model."""
 
@@ -350,7 +358,7 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
             self._toggle('session_recall', 'Session recall'),
             self._toggle('cache_notices', 'Cache notices'),
             self._toggle('report_stale_files', 'Stale file notices'),
-            FieldRow(key='instructions', label='Instructions', description=_description('instructions'), default=''),
+            _INSTRUCTIONS,
         )
 
     def _default(self, key: str) -> str:
@@ -370,6 +378,29 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
             choices=('true', 'false'),
             allow_custom=False,
         )
+
+    def current(self, row: FieldRow) -> str:
+        """Instructions show their first line, so several lines never reach the row."""
+        text = super().current(row)
+        if row.key == _INSTRUCTIONS.key and '\n' in text:
+            return f'{text.splitlines()[0]} …'
+        return text
+
+    async def edit_instructions(self, dialogs: Dialogs) -> list[str]:
+        """The Instructions row: edit them over several lines; an empty text resets them."""
+        current = await anyio.to_thread.run_sync(lambda: self.settings.instructions or '')
+        text = await dialogs.text(
+            title='Instructions',
+            label='Instructions',
+            initial=current,
+            multiline=True,
+            description=_INSTRUCTIONS.description,
+        )
+        if text is None or text == current:
+            return []
+        if not text:
+            return [await anyio.to_thread.run_sync(self.reset, _INSTRUCTIONS)]
+        return [await anyio.to_thread.run_sync(self.apply, _INSTRUCTIONS, text)]
 
     def reset(self, row: FieldRow) -> str:
         """Restore Pax's built-in value, else the model's default."""
@@ -751,5 +782,6 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             actions={
                 'agent_folders': partial(edit_agent_folders, source),
                 'disabled_skills': partial(edit_skills, source, self._skill_definitions),
+                'instructions': source.edit_instructions,
             },
         )

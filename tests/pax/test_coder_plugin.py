@@ -47,6 +47,7 @@ from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
+from tests.pax.dialog_script import Back, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
 
 
@@ -578,3 +579,23 @@ def test_review_downsizes_images_like_the_other_specialists() -> None:
     (review,) = delegation.agents
     (file_system,) = [c for c in review.agent.root_capability.capabilities if isinstance(c, FileSystem)]
     assert file_system.max_image_side == MAX_IMAGE_SIDE
+
+
+async def test_instructions_are_edited_over_several_lines() -> None:
+    host = coder_host(instructions='Keep it short.')
+    menu = CoderPlugin[object].from_host(host).settings_menu()
+    assert menu is not None
+    edit = menu.actions['instructions']
+    guidance = 'Run the tests.\nThen run the linter.'
+    asked = ScriptedDialogs([Type(text=guidance)])
+    assert await edit(asked) == ['Saved Instructions.']
+    (shown,) = asked.asked
+    assert (shown.kind, shown.initial, shown.multiline) == ('text', 'Keep it short.', True)
+    assert host.settings(CoderSettings).instructions == guidance, 'several lines round-trip unchanged'
+    [row] = [row for row in menu.source.rows() if row.key == 'instructions']
+    assert menu.source.current(row) == 'Run the tests. …'
+    unchanged = ScriptedDialogs([Type(text=guidance)])
+    assert await edit(unchanged) == [] and unchanged.asked[0].initial == guidance
+    assert await edit(ScriptedDialogs([Back()])) == []
+    assert await edit(ScriptedDialogs([Type(text='')])) == ['Reset Instructions.']
+    assert host.settings(CoderSettings).instructions is None
