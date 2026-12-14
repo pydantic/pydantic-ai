@@ -143,6 +143,6 @@ Check these when working in specific areas:
 - **[Tools, Toolsets and MCP](tools-and-mcp.md)**: When changing how a tool is defined, listed, validated, called or deferred, a toolset or wrapper, the MCP client, a native tool or a common tool
 - **[Pydantic AI Slim Architecture](pydantic-ai-slim.md)**: When changing agents, tools, output, message history, providers, profiles, capabilities, toolsets, UI adapters, or durable execution
 - **[UI Adapters](../pydantic_ai_slim/pydantic_ai/ui/AGENTS.md)**: When changing the AG-UI or Vercel AI adapter, the event streams, the web chat UI, what a client may send, or what is sent to it
-- **[Provider Adapters](provider-adapters.md)**: When mapping messages to or from a provider's wire format in a model adapter, adding a capability check, or adding a profile flag an adapter reads
+- **[Provider Adapters](provider-adapters.md)**: When changing anything under `models/`, `providers/`, `profiles/`, `embeddings/` or `images/`, or `_model_errors.py`, `_fallback.py` or `direct.py`, or reviewing a pull request that changes any of them
 - **[Cognitive Complexity](complexity.md)**: When pre-commit or CI reports a function's cognitive complexity, or before you add a branch to a function that is already over the limit
 <!-- /braindump -->

@@ -123,7 +123,8 @@ def test_long_answer_wraps_and_keeps_the_cursor_in_view() -> None:
     assert LineInput(prompt='Paste: ', hidden=True).frame(width=40)[1] == '\x1b[7m \x1b[27m'
 
 
-def test_read_line_answer_wraps_at_word_boundaries() -> None:
+def test_read_line_answer_wraps_at_word_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv('COLORTERM', raising=False)
     line = LineInput(prompt='Paste: ')
     line.feed(Paste(text='Best pick for persistence layer in a multi-agent app'))
     rows = list(line.frame(width=40))
