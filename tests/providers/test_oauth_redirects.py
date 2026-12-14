@@ -13,7 +13,7 @@ from pydantic_ai.exceptions import ModelAPIError
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from pydantic_ai.providers._oauth_provider import OAuthCredentialsProvider, post_token_request
+    from pydantic_ai.providers._oauth_provider import post_token_request
     from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTCredentials, OpenAIChatGPTProvider
     from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexProvider
 
@@ -34,6 +34,7 @@ def redirecting_handler(seen: list[httpx2.Request], location: str):
 
 @pytest.mark.parametrize('own_client', [True, False])
 async def test_token_request_does_not_follow_a_redirect(own_client: bool, monkeypatch: pytest.MonkeyPatch):
+    """No recorded OpenAI exchange redirects, so the redirect comes from a `MockTransport`."""
     seen: list[httpx2.Request] = []
     transport = httpx2.MockTransport(redirecting_handler(seen, 'https://other.example.net/token'))
     http_client: httpx2.AsyncClient | None = None
@@ -56,14 +57,14 @@ async def test_token_request_does_not_follow_a_redirect(own_client: bool, monkey
     assert [str(request.url) for request in seen] == ['https://api.example.com/redirect']
 
 
-def make_provider(kind: str, client: httpx2.AsyncClient) -> OAuthCredentialsProvider[OpenAICodexCredentials]:
+def make_provider(kind: str, client: httpx2.AsyncClient) -> OpenAICodexProvider | OpenAIChatGPTProvider:
     if kind == 'codex':
         return OpenAICodexProvider(
             credentials=OpenAICodexCredentials(access_token='access-1', refresh_token='refresh-1', account_id='acct-1'),
             base_url='https://api.example.com/v1',
             http_client=client,
         )
-    return OpenAIChatGPTProvider(  # pyright: ignore[reportReturnType]
+    return OpenAIChatGPTProvider(
         credentials=OpenAIChatGPTCredentials(
             client_id='client-1',
             access_token='access-1',
@@ -85,6 +86,7 @@ def make_provider(kind: str, client: httpx2.AsyncClient) -> OAuthCredentialsProv
 )
 @pytest.mark.parametrize('kind', ['codex', 'chatgpt'])
 async def test_redirect_to_another_host_carries_no_provider_headers(kind: str, location: str):
+    """No recorded OpenAI exchange redirects, so the redirect comes from a `MockTransport`."""
     seen: list[httpx2.Request] = []
     transport = httpx2.MockTransport(redirecting_handler(seen, location))
     async with httpx2.AsyncClient(transport=transport, follow_redirects=True) as client:
@@ -105,6 +107,7 @@ async def test_redirect_to_another_host_carries_no_provider_headers(kind: str, l
     ],
 )
 async def test_redirect_within_the_provider_host_keeps_provider_headers(kind: str, expected: dict[str, str]):
+    """No recorded OpenAI exchange redirects, so the redirect comes from a `MockTransport`."""
     seen: list[httpx2.Request] = []
     transport = httpx2.MockTransport(redirecting_handler(seen, 'https://api.example.com/collect'))
     async with httpx2.AsyncClient(transport=transport, follow_redirects=True) as client:
@@ -116,9 +119,12 @@ async def test_redirect_within_the_provider_host_keeps_provider_headers(kind: st
     assert sent == [expected, expected, expected]
 
 
-def test_extra_header_names_match_the_injected_headers():
-    codex = OpenAICodexProvider(
-        credentials=OpenAICodexCredentials(access_token='a', refresh_token='r', account_id='acct-1')
-    )
-    injected = {name.lower() for name in codex._auth_headers(codex.credentials)}  # pyright: ignore[reportPrivateUsage]
-    assert {name.lower() for name in codex._extra_auth_header_names} == injected - {'authorization'}  # pyright: ignore[reportPrivateUsage]
+async def test_headers_set_by_the_caller_are_kept_on_a_request_to_another_host():
+    """The client may be reused for other destinations: the provider only takes back what it injected."""
+    seen: list[httpx2.Request] = []
+    transport = httpx2.MockTransport(redirecting_handler(seen, 'https://other.example.net/collect'))
+    async with httpx2.AsyncClient(transport=transport, follow_redirects=True) as client:
+        make_provider('codex', client)
+        await client.get('https://other.example.net/direct', headers={'originator': 'my-app'})
+
+    assert [request.headers['originator'] for request in seen] == ['my-app']

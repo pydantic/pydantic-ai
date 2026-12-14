@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapp
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
-from typing import Any, ClassVar, Generic, Protocol, TypeVar
+from typing import Any, Generic, Protocol, TypeVar
 
 import anyio
 import httpx2
@@ -43,6 +43,10 @@ __all__ = (
 
 # 30s pre-expiry refresh hint (unverified JWT `exp` is a hint, not an authority).
 _TOKEN_EXPIRY_BUFFER = timedelta(seconds=30)
+
+# Request extension naming the headers `OAuthCredentialsAuth` injected. httpx copies a request's extensions onto the
+# requests that follow its redirects.
+_INJECTED_HEADERS_EXTENSION = 'pydantic_ai.oauth_injected_headers'
 
 
 class _CredentialsError(ModelAPIError):
@@ -221,20 +225,23 @@ class OAuthCredentialsAuth(httpx2.Auth):
         # `httpx.Auth`'s default would send the request unauthenticated; refresh-and-replay is async.
         raise UserError(f'`{type(self._provider).__name__}` requires an async HTTP client to inject credentials.')
 
-    async def drop_extra_headers_for_other_hosts(self, request: httpx2.Request) -> None:
-        """Request event hook: remove the provider's extra headers from a request to another host.
+    def _targets_provider(self, url: httpx2.URL) -> bool:
+        return url.scheme == 'https' and (url.host, url.port) == self._provider._origin  # pyright: ignore[reportPrivateUsage]
 
-        httpx runs `auth` once per call and not for the requests a redirect follows. Those copy the headers
-        of the request before them, except `Authorization`, so this hook runs for every request instead.
+    async def drop_injected_headers_for_other_hosts(self, request: httpx2.Request) -> None:
+        """Request event hook: remove the headers `async_auth_flow` injected from a request to another host.
+
+        httpx runs `auth` once per call and not for the requests a redirect follows. Those copy the
+        headers and extensions of the request before them, except `Authorization`, so this hook runs for every
+        request. It drops only the names recorded on the request by `async_auth_flow`, never a header the caller set.
         """
-        provider = self._provider
-        if request.url.scheme != 'https' or (request.url.host, request.url.port) != provider._origin:  # pyright: ignore[reportPrivateUsage]
-            for name in provider._extra_auth_header_names:  # pyright: ignore[reportPrivateUsage]
+        if not self._targets_provider(request.url):
+            for name in request.extensions.get(_INJECTED_HEADERS_EXTENSION, ()):
                 request.headers.pop(name, None)
 
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         provider = self._provider
-        if request.url.scheme != 'https' or (request.url.host, request.url.port) != provider._origin:  # pyright: ignore[reportPrivateUsage]
+        if not self._targets_provider(request.url):
             # Never send subscription credentials to a foreign destination or over plaintext:
             # a caller-supplied client may be reused for arbitrary requests.
             yield request
@@ -247,7 +254,9 @@ class OAuthCredentialsAuth(httpx2.Auth):
         # whatever context the provider's mode (in-memory single-flight, or application credential
         # source) needs.
         credentials, replay = await provider._prepare_request_credentials()  # pyright: ignore[reportPrivateUsage]
-        request.headers.update(provider._auth_headers(credentials))  # pyright: ignore[reportPrivateUsage]
+        headers = provider._auth_headers(credentials)  # pyright: ignore[reportPrivateUsage]
+        request.headers.update(headers)
+        request.extensions = {**request.extensions, _INJECTED_HEADERS_EXTENSION: tuple(headers)}
         response = yield request
         if response.status_code != 401:
             return
@@ -345,9 +354,6 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
             http_client=http_client,
         )
 
-    _extra_auth_header_names: ClassVar[tuple[str, ...]] = ()
-    """Names of the headers `_auth_headers` returns besides `Authorization`, which httpx drops itself on a redirect to another host."""
-
     @abstractmethod
     def _auth_headers(self, credentials: CredentialsT) -> dict[str, str]:
         """The headers carrying `credentials` on a request to the provider's host."""
@@ -364,13 +370,12 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
     def _create_http_client(self) -> httpx2.AsyncClient:
         """Factory used when a closed provider-owned client is reopened."""
         client = create_async_httpx2_client()
-        self._bind_auth(client)
         self._http_client = client
         return client
 
     def _bind_auth(self, http_client: httpx2.AsyncClient) -> None:
         http_client.auth = self._auth
-        http_client.event_hooks['request'].append(self._auth.drop_extra_headers_for_other_hosts)
+        http_client.event_hooks['request'].append(self._auth.drop_injected_headers_for_other_hosts)
 
     def _set_http_client(self, http_client: AsyncHTTPClient) -> None:
         self._bind_auth(http_client)  # pyright: ignore[reportArgumentType]
