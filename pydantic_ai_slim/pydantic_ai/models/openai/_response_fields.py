@@ -22,6 +22,7 @@ RESPONSES_FINISH_REASON_MAP: dict[
     FinishReason,
 ] = {
     'max_output_tokens': 'length',
+    # A persistent reasoning turn ran out of time: https://developers.openai.com/api/docs/guides/persistent-reasoning
     'reasoning_deadline_exceeded': 'length',
     'content_filter': 'content_filter',
     'completed': 'stop',

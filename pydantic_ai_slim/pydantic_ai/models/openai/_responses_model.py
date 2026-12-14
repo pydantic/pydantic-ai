@@ -1644,7 +1644,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         tools: list[responses.ToolParam] = (
             self._get_native_tools(wire_request_parameters) + list(extra_native_tools) + function_tools
         )
-        add_clock(model_settings, tools)
+        if model_settings.get('openai_reasoning_deadline'):
+            add_clock(tools)
         if not tools and not history_declared_tool_names:
             tool_choice = None
 
@@ -2303,10 +2304,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Build the include list for retrieve/create requests."""
         profile = self.profile
         include: list[responses.ResponseIncludable] = []
-        if (
-            profile.get('openai_supports_encrypted_reasoning_content', False)
-            or model_settings.get('openai_reasoning_deadline')
-        ) and not is_retrieve:
+        if profile.get('openai_supports_encrypted_reasoning_content', False) and not is_retrieve:
             # OpenAI rejects `reasoning.encrypted_content` on any retrieve of a background
             # response ('Encrypted content cannot be requested for persisted responses'),
             # so only request it on create. Nothing is lost: a retrieved background response
@@ -2400,8 +2398,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
 
         reasoning: Reasoning = {}
-        if model_settings.get('openai_reasoning_deadline'):
-            reasoning = persistent_reasoning()
+        if deadline := model_settings.get('openai_reasoning_deadline'):
+            # The deadline replaces effort, so an explicit effort would be dropped from the request.
+            if model_settings.get('openai_reasoning_effort') is not None:
+                raise UserError('`openai_reasoning_effort` cannot be combined with `openai_reasoning_deadline`.')
+            # A stateless continuation replays the reasoning by its IDs; without them it would lose the turn's state.
+            if model_settings.get('openai_send_reasoning_ids') is False:
+                raise UserError('`openai_reasoning_deadline` needs `openai_send_reasoning_ids` to replay its history.')
+            reasoning = persistent_reasoning(deadline)
         elif reasoning_effort:
             reasoning['effort'] = reasoning_effort
         if reasoning_mode and self.profile.get('openai_responses_supports_reasoning_mode', False):
@@ -3033,9 +3037,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             model_request_parameters=model_request_parameters,
             persistent=bool(model_settings.get('openai_reasoning_deadline')),
             send_item_ids=model_settings.get(
-                'openai_send_reasoning_ids',
-                bool(model_settings.get('openai_reasoning_deadline'))
-                or profile.get('openai_supports_encrypted_reasoning_content', False),
+                'openai_send_reasoning_ids', profile.get('openai_supports_encrypted_reasoning_content', False)
             ),
             # Items from a response that wasn't stored can't be looked up by their ID later on.
             store_disabled=self._resolve_store(model_settings) is False,
@@ -3085,13 +3087,6 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 raise _unconverted_speech_part_error()
             else:
                 assert_never(part)
-
-        if context.persistent and (message.metadata or {}).get('openai_renew_reasoning_deadline') is True:
-            context.openai_messages.append(
-                responses.ResponseConfigurationUpdateItemParamParam(
-                    type='configuration_update', reasoning=persistent_reasoning()
-                )
-            )
 
     def _map_model_settings_delta_part(
         self, part: ModelSettingsDeltaPart, context: _ResponsesMapMessagesContext
@@ -3376,7 +3371,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     ) -> None:
         phase = (item.provider_details or {}).get('phase')
         send_phase = (
-            (context.persistent or self.profile.get('openai_supports_phase', False))
+            self.profile.get('openai_supports_phase', False)
             and item.provider_name == self.system
             and phase in ('commentary', 'final_answer')
         )
@@ -3738,7 +3733,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         signature: str | None = None
         if (
             item.signature
-            and (context.persistent or profile.get('openai_supports_encrypted_reasoning_content', False))
+            and profile.get('openai_supports_encrypted_reasoning_content', False)
             and self.accepts_stateless_artifacts(response_context.message, item)
         ):
             signature = item.signature

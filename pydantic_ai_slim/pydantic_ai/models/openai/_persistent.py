@@ -1,4 +1,8 @@
-"""Persistent reasoning beta items not yet typed by openai-python 3.50."""
+"""Persistent reasoning, an experimental Responses API beta that openai-python doesn't type yet.
+
+The `reasoning.experimental.persistent` block, the hosted `clock` tool and the four timing item types are from
+https://developers.openai.com/api/docs/guides/persistent-reasoning.
+"""
 
 from __future__ import annotations as _annotations
 
@@ -8,28 +12,17 @@ from openai.types import responses
 from openai.types.shared_params import Reasoning
 
 from ..._utils import is_str_dict
-from ...exceptions import UserError
 from ...messages import NativeToolCallPart, NativeToolReturnPart, ThinkingPart
-from ._settings import OpenAIResponsesModelSettings
 
 _TIMING_TYPES = {'reasoning_deadline', 'current_time_reminder', 'clock_call', 'clock_call_output'}
 
 
-def persistent_reasoning() -> Reasoning:
-    return cast(Reasoning, {'experimental': {'persistent': {'deadline': '24h'}}})
+def persistent_reasoning(deadline: str) -> Reasoning:
+    return cast(Reasoning, {'experimental': {'persistent': {'deadline': deadline}}})
 
 
-def add_clock(settings: OpenAIResponsesModelSettings, tools: list[responses.ToolParam]) -> None:
-    deadline: str | None = settings.get('openai_reasoning_deadline')
-    if deadline is None:
-        return
-    if str(deadline) != '24h':
-        raise UserError("`openai_reasoning_deadline` only supports '24h'.")
-    for key in ('openai_reasoning_effort', 'openai_reasoning_mode', 'openai_conversation_id', 'openai_truncation'):
-        if settings.get(key) is not None:
-            raise UserError(f'`openai_reasoning_deadline` cannot be combined with `{key}`.')
-    if settings.get('openai_send_reasoning_ids') is False:
-        raise UserError('Persistent reasoning requires `openai_send_reasoning_ids` for history replay.')
+def add_clock(tools: list[responses.ToolParam]) -> None:
+    """Add the hosted clock, which a persistent turn reads the time from."""
     if not any(str(tool['type']) == 'clock' for tool in tools):
         tools.append(cast(responses.ToolParam, {'type': 'clock'}))
 
@@ -37,10 +30,12 @@ def add_clock(settings: OpenAIResponsesModelSettings, tools: list[responses.Tool
 def timing_part(
     item: responses.ResponseOutputItem, provider: str
 ) -> ThinkingPart | NativeToolCallPart | NativeToolReturnPart | None:
+    """The part a timing item is kept on, with the item as OpenAI sent it under `provider_details['timing_item']`."""
     # The SDK can construct an unknown item as a ResponseOutputMessage. Dispatch by wire type first.
     kind = str(item.type)
     if kind not in _TIMING_TYPES:
         return None
+    # `exclude_unset` keeps only the fields on the wire, not the defaults of the class the SDK picked.
     data = item.model_dump(mode='json', exclude_unset=True, warnings=False)
     details = {'timing_item': data}
     if kind == 'clock_call':
@@ -49,11 +44,7 @@ def timing_part(
         )
     if kind == 'clock_call_output':
         return NativeToolReturnPart(
-            'clock',
-            data['output'],
-            tool_call_id=data['call_id'],
-            provider_name=provider,
-            provider_details=details,
+            'clock', data['output'], tool_call_id=data['call_id'], provider_name=provider, provider_details=details
         )
     return ThinkingPart('', id=item.id, provider_name=provider, provider_details=details)
 

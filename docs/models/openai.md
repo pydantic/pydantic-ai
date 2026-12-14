@@ -330,15 +330,19 @@ The features below are specific to the Responses API and only available on [`Ope
 
 ### Persistent reasoning
 
-For a long task on GPT-6.3 Astra, set `OpenAIResponsesModelSettings(openai_reasoning_deadline='24h')`.
-[Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) replaces fixed effort
-and adds OpenAI's hosted clock. Don't combine it with explicit effort, reasoning mode, Conversations, truncation or multi-agent.
+For a long task on GPT-6.3 Astra, set [`openai_reasoning_deadline`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_reasoning_deadline] to `'24h'` to use [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning). It's experimental on OpenAI's side (the `reasoning.experimental` field) and may change. The deadline replaces the reasoning effort, so it can't be combined with [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_reasoning_effort], and it overrides the unified [`thinking`](../capabilities/thinking.md) setting. Pydantic AI adds OpenAI's hosted clock tool, which needs no handler of yours.
 
-Keep the setting and tools on each continuation. Use `openai_previous_response_id='auto'` for stored responses,
-or retain the full message history with `openai_store=False`. Timing items are in `part.provider_details['timing_item']`;
-the clock needs no local handler. Tool runtime counts toward the deadline. Expiry sets `finish_reason='length'` and
-`provider_details['finish_reason']='reasoning_deadline_exceeded'`. To renew mid-turn, set
-`metadata={'openai_renew_reasoning_deadline': True}` on the `ModelRequest` returning the tool result.
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+
+model = OpenAIResponsesModel('gpt-6.3-astra')
+settings = OpenAIResponsesModelSettings(openai_reasoning_deadline='24h', openai_background=True)
+agent = Agent(model, model_settings=settings)
+...
+```
+
+Keep the setting and the tools on every continuation of the turn, and either continue a stored response with [`openai_previous_response_id='auto'`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_previous_response_id] or keep the full message history with [`openai_store=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store]. The timing items OpenAI sends are kept in each part's `provider_details['timing_item']` and sent back in order. Use [background mode](#background-mode) for long turns: a long foreground request runs into the HTTP client's or a proxy's timeout, and time spent queued or running tools counts toward the deadline. When the deadline expires, the response's [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] is `'length'` and `provider_details['finish_reason']` is `'reasoning_deadline_exceeded'`. Renewing the deadline mid-turn isn't supported yet ([#17878](https://github.com/pydantic/pydantic-ai/issues/17878)).
 
 ### Reasoning mode
 
