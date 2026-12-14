@@ -1340,7 +1340,8 @@ class TestProtectedCallsDeferredBeforePermissions:
         self, permissions: list[AbstractCapability[None]]
     ) -> None:
         seen = await _reviewer_approved_call(*permissions)
-        assert seen.tool_call_approved and approved_by(seen.tool_call_metadata) == 'agent'
+        assert seen.tool_call_approved and seen.tool_call_metadata == approval_metadata('agent')
+        assert approved_by(seen.tool_call_metadata) == 'agent'
 
     @pytest.mark.parametrize(
         ('metadata', 'runs'),
