@@ -3,12 +3,12 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://api.cloudflare.com/client/v4/accounts/test-account/ai/run/@cf/cloudflare/clairic
+      https://api.cloudflare.com/client/v4/accounts/ACCOUNT/ai/run/@cf/cloudflare/clairic
     headers:
       accept:
       - "*/*"
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
@@ -44,8 +44,6 @@ interactions:
       - 2026-10-01.epoch
       cache-control:
       - no-store
-      connection:
-      - keep-alive
       content-type:
       - application/json
       transfer-encoding:
@@ -54,27 +52,27 @@ interactions:
       type: json
       content:
         result:
-          model: clairic
+          model: clairic-27b
           answers:
             amount:
               type: estimate
-              value: 42.16179193598299
-              mean: 42.16179193598299
-              median: 42.63988109600768
-              p10: 37.22049029920313
-              p90: 46.34961245651281
-              p_below: 0.000010006851880461907
-              p_above: 0.000010178405318583827
+              value: 42.29697559063644
+              mean: 42.29697559063644
+              median: 42.21556608815954
+              p10: 41.823854712445346
+              p90: 42.885174093878994
+              p_below: 0.0002306107198819518
+              p_above: 0.00005903389319428243
           truncated: false
           usage:
             state_tokens: 30
             image_tokens: 0
-            schema_tokens: 232
-            input_tokens: 262
+            schema_tokens: 293
+            input_tokens: 323
             output_tokens: 0
             passes: 1
           state_text: "Estimate the typical invoice amount from these records: $40, $42, $44, $41, $43."
         success: true
         errors: []
         messages: []
-  recorded_at: 2026-10-19T20:33:00.306689+00:00
+  recorded_at: 2026-12-14T08:21:32.634600+00:00

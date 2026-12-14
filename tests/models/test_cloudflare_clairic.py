@@ -1218,7 +1218,7 @@ async def test_live_native_distribution_output():
 
 
 @pytest.mark.vcr()
-async def test_live_pdf_extraction(document_content: BinaryContent):
+async def test_live_pdf_document_input(document_content: BinaryContent):
     """Clairic Flash reads a PDF sent inline as a `documents` entry."""
 
     class Document(BaseModel):
