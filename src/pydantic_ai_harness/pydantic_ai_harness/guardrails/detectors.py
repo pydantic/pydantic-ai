@@ -31,6 +31,7 @@ for narrowing the defaults.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import Literal
@@ -306,39 +307,65 @@ def _spans(
     return spans
 
 
+_Compiled = tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...]
+
+
 def _redact_once(
-    text: str, compiled: tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...], placeholder: str
-) -> str:
-    """`text` with every pattern's matches on it and its fold merged and replaced in one pass."""
+    text: str, compiled: _Compiled, placeholder: str, opaque: list[tuple[int, int]]
+) -> tuple[str, list[tuple[int, int]]]:
+    """`text` with every match on it and its fold merged and replaced, and the placeholders' spans in the result.
+
+    A match overlapping an `opaque` span, a placeholder an earlier pass inserted, is skipped, so a pattern
+    never redacts a placeholder's own text.
+    """
     folding = fold_spans(text)
+    opaque_starts = [start for start, _ in opaque]
+
+    def clear(start: int, end: int) -> bool:
+        i = bisect_left(opaque_starts, end) - 1
+        return i < 0 or opaque[i][1] <= start
+
     matches = sorted(
         (start, rank, end, name)
         for rank, (name, pattern, valid) in enumerate(compiled)
         for start, end in _spans(text, folding, pattern, valid)
+        if clear(start, end)
     )
-    parts: list[str] = []
-    kept = 0
+    replaced: list[tuple[int, int, str]] = []
     for start, _, end, name in matches:
-        if start >= kept:
-            parts += [text[kept:start], placeholder.replace('{name}', name)]
-        kept = max(kept, end)
-    return ''.join(parts) + text[kept:]
+        if replaced and start < replaced[-1][1]:
+            replaced[-1] = (replaced[-1][0], max(replaced[-1][1], end), replaced[-1][2])
+        else:
+            replaced.append((start, end, placeholder.replace('{name}', name)))
+    parts: list[str] = []
+    spans: list[tuple[int, int]] = []
+    kept = length = 0
+    edges = sorted([(start, end, None) for start, end in opaque] + replaced, key=lambda edge: edge[0])
+    for start, end, out in edges:
+        parts.append(text[kept:start])
+        length += start - kept
+        piece = text[start:end] if out is None else out
+        parts.append(piece)
+        spans.append((length, length + len(piece)))
+        length += len(piece)
+        kept = end
+    return ''.join(parts) + text[kept:], spans
 
 
-def _redactor(
-    compiled: tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...], placeholder: str
-) -> TextDetector:
+def _redactor(compiled: _Compiled, placeholder: str) -> TextDetector:
     """A detector that rewrites every match and allows text with none.
 
     Every pattern matches the unchanged text, so one redaction cannot hide part of another match. Overlapping
     matches become one placeholder, named for the earliest, and on a tie for the pattern listed first. The pass
-    repeats on its output, at most once per pattern, so a boundary a placeholder exposes is checked too.
+    repeats on its output, at most once per pattern, so a boundary a placeholder exposes is checked too; the
+    placeholders themselves are never matched again.
     """
 
     def detect(text: object) -> GuardrailResult:
         text = cleaned = _require_text(text)
+        opaque: list[tuple[int, int]] = []
         for _ in compiled:
-            redacted = _redact_once(cleaned, compiled, placeholder)
+            redacted, opaque = _redact_once(cleaned, compiled, placeholder, opaque)
             if redacted == cleaned:
                 break
             cleaned = redacted

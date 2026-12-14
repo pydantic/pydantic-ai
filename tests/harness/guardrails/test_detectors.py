@@ -626,6 +626,15 @@ class TestUnicodeEvasion:
         jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.' + 'a' * 20
         assert redact_secrets('AIza' + 'a' * 35 + jwt).replacement == '[redacted:google_api_key][redacted:jwt]'
 
+    @pytest.mark.parametrize(
+        ('pattern', 'expected'),
+        [(r'[a-z]+', '[redacted:word]'), ('.', '[redacted:word]' * 5)],
+        ids=['word', 'char'],
+    )
+    def test_a_placeholder_is_never_redacted_again(self, pattern: str, expected: str):
+        """A pattern that matches the placeholder's own text must not nest placeholders on a later pass."""
+        assert secret_data(only=['jwt'], extra={'word': pattern})('hello').replacement == expected
+
     def test_an_empty_match_is_not_redacted(self):
         assert secret_data(only=[], extra={'empty': 'q*'})('abc').action == 'allow'
 
