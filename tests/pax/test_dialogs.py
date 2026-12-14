@@ -22,6 +22,7 @@ from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.pager import Pager
 from termflow.tui.textinput import TextInput, TextInputResult
 
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, KeyboardLabels
 from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
@@ -478,11 +479,6 @@ class Bare(Plugin[Settings]):
     pass
 
 
-class Custom(Plugin[Settings]):
-    async def configure(self) -> str:
-        return 'custom'
-
-
 def plugin(cls: type[Plugin[Settings]], *, terminal: bool) -> Plugin[BaseModel]:
     console = Console(file=io.StringIO(), force_terminal=terminal)
     return load_plugin(cls, PluginHost[None](name='sample', console=console, settings={})).plugin
@@ -504,6 +500,12 @@ async def test_a_declared_menu_needs_a_terminal_to_configure_there() -> None:
 
 
 async def test_without_a_menu_there_is_nothing_to_configure() -> None:
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'`Custom` overrides `Plugin.configure\(\)`'):
+
+        class Custom(Plugin[Settings]):
+            async def configure(self) -> str:
+                return 'custom'
+
     custom, bare = plugin(Custom, terminal=True), plugin(Bare, terminal=True)
     assert custom.settings_menu() is None
     assert await custom.configure() == 'custom'

@@ -652,6 +652,8 @@ filterwarnings = [
     # Experimental harness capabilities warn on import by design; tests assert it where it matters.
     # Matched by message: the warning class lives in a package some install cells do not have.
     "ignore:`pydantic_ai_harness\\.experimental\\.[a-z_.]+` is experimental:UserWarning",
+    # Pax test plugins still cover the deprecated `configure()` override until 1.0; `test_dialogs.py` asserts the warning.
+    "ignore:`[A-Za-z]+` overrides `Plugin\\.configure\\(\\)`",
     # browser-use's observability decorators call it at import time.
     "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:browser_use",
     # boto3
