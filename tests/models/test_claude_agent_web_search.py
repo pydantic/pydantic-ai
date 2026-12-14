@@ -283,19 +283,19 @@ async def test_a_run_with_and_one_without_web_search_get_their_own_sessions():
 
 
 @pytest.mark.parametrize(
-    'settings',
+    'tool, setting',
     [
-        {'allowed_domains': ['example.com']},
-        {'blocked_domains': ['example.com']},
-        {'max_uses': 2},
-        {'external_web_access': False},
+        (WebSearchTool(allowed_domains=['example.com']), 'allowed_domains'),
+        (WebSearchTool(blocked_domains=['example.com']), 'blocked_domains'),
+        (WebSearchTool(max_uses=2), 'max_uses'),
+        (WebSearchTool(external_web_access=False), 'external_web_access'),
     ],
 )
-async def test_a_web_search_claude_code_cant_restrict_raises(settings: dict[str, Any]):
+async def test_a_web_search_claude_code_cant_restrict_raises(tool: WebSearchTool, setting: str):
     model, fake = claude_agent()
 
-    with pytest.raises(UserError, match=next(iter(settings))):
-        await Agent(model, capabilities=[NativeTool(WebSearchTool(**settings))]).run('Search.')
+    with pytest.raises(UserError, match=setting):
+        await Agent(model, capabilities=[NativeTool(tool)]).run('Search.')
 
     assert fake.sessions == []
 

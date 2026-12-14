@@ -911,9 +911,11 @@ async def test_a_request_cancelled_while_making_room_leaves_no_process_running(m
         close = evicted.close
 
         async def slow_close() -> None:
-            closing.set()
-            await closed.wait()
-            await close()
+            # Shielded, as the Agent SDK's `disconnect()` is.
+            with anyio.CancelScope(shield=True):
+                closing.set()
+                await closed.wait()
+                await close()
 
         evicted.close = slow_close
         second = asyncio.create_task(agent.run('Second conversation.'))
@@ -923,7 +925,8 @@ async def test_a_request_cancelled_while_making_room_leaves_no_process_running(m
         with pytest.raises(asyncio.CancelledError):
             await second
 
-    assert all(session.closed for session in fake.sessions)
+        # Before the agent exits: the request's own cleanup closed the session it kept.
+        assert [session.closed for session in fake.sessions] == [True, True]
 
 
 async def test_a_session_whose_process_exited_is_replaced():
@@ -1083,6 +1086,27 @@ async def test_thinking_off_on_a_model_whose_api_turns_it_off_between_tools():
     await Agent(model, model_settings={'thinking': False}).run('17*23?')
 
     assert fake.sessions[0].options.thinking == {'type': 'disabled'}
+
+
+async def test_effort_and_thinking_reach_claude_code_and_a_changed_effort_starts_a_new_session():
+    """Claude Code takes effort and thinking as options its process starts with, so changing one needs a new process."""
+    model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]))
+    agent = Agent(model)
+
+    async with agent:
+        first = await agent.run('Hi', model_settings=AnthropicModelSettings(anthropic_effort='low', thinking=True))
+        await agent.run(
+            'Again',
+            message_history=first.all_messages(),
+            model_settings=AnthropicModelSettings(anthropic_effort='high', thinking=True),
+        )
+
+    assert [(session.options.effort, session.options.thinking) for session in fake.sessions] == snapshot(
+        [
+            ('low', {'type': 'adaptive', 'display': 'summarized'}),
+            ('high', {'type': 'adaptive', 'display': 'summarized'}),
+        ]
+    )
 
 
 async def test_a_thinking_config_claude_code_cant_take():
