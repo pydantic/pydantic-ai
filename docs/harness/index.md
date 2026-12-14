@@ -1,6 +1,6 @@
 ---
 title: Pydantic AI Harness
-description: "Pydantic AI Harness is the official capability SDK and harness for Pydantic AI: a coding agent, file and shell tools, memory, subagents, and context management."
+description: "Pydantic AI Harness is the official capability SDK and harness for Pydantic AI: a coding agent, file and shell tools, memory, sub-agents, and context management."
 ---
 
 # Pydantic AI Harness
@@ -25,6 +25,8 @@ An agent on its own is a loop calling a model and tools. A **harness** is everyt
 | [Pax](pax.md) (`pydantic-ai-pax`) | The TUI in front of `Coder`, and a terminal interface for any Pydantic AI agent; everything in it is a plugin, the coding agent included | You want to use a coding agent rather than build one, or run your own agent in a terminal |
 
 Each package installs the one it is built on: `pydantic-ai-harness` installs `pydantic-ai-slim`, and `pydantic-ai-pax` installs `pydantic-ai-harness`. `Coder` supplies the tools, context management and recovery; you choose the workspace it runs in and any guardrails, and Pax is the interface in front of it. That is why either works without the other: build on `Coder` and never open Pax, or point Pax at an agent that is entirely your own. Neither is [`clai`](../cli.md), the legacy CLI that ships with Pydantic AI.
+
+The [Glossary](glossary.md) defines the terms these pages and Pax's use.
 
 ## Quick start
 
@@ -302,7 +304,7 @@ How the agent thinks and divides the work.
 | [Adaptive Reasoning](adaptive-reasoning.md) | Harness | Raise or lower thinking effort per model request, from what the request answers |
 | [Planning](planning.md) | Harness | Model-owned task plans with a cache-safe live reminder |
 | [Plan Mode](plan-mode.md) | Harness | Read-only planning mode with bundled `Planning` and in-run plan approval |
-| [Subagents](subagents.md) | Harness | Delegate self-contained tasks to named child agents, in this process or [another](subagents.md#remote-sub-agents), optionally as [tasks the model steers and cancels](subagents.md#task-control) |
+| [Sub-agents](subagents.md) | Harness | Delegate self-contained tasks to named child agents, in this process or [another](subagents.md#remote-sub-agents), optionally as [tasks the model steers and cancels](subagents.md#task-control) |
 | [Peers](peers.md) | Harness | Discover and message other agent sessions without controlling their runs |
 | [Dynamic Workflow](dynamic-workflow.md) | Harness | The model orchestrates sub-agents from one Python script: fan-out, chain, vote in a single tool call, with hard `max_agent_calls` budgets |
 | [Advisor](advisor.md) | Harness | Let an executor consult a stronger model mid-run |

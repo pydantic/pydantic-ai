@@ -45,7 +45,7 @@ KEY_NAME = 'PYLON_ACCESS_TOKEN'
 """The `/keys` label for a new token: harness `Pylon`'s documented variable name, used as a label only."""
 
 ACCOUNT = 'pylon'
-"""The credential account holding the key reference, beside the `vllm` and `openrouter` connections."""
+"""The credential account holding the key reference, beside the `openai-compatible` and `openrouter` connections."""
 
 TOKEN_ACCOUNT = 'plugin_pylon'
 """Browser tokens are stored as `mcp-plugin_pylon`; `/mcp` server names cannot contain `_`, so none shares them."""
