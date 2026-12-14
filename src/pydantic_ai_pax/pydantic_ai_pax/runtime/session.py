@@ -1378,6 +1378,8 @@ class Session(Generic[DepsT, OutputT]):
         """Told the conversation so far, history included, after each model response of a streamed run."""
         self.on_usage_changed: Callable[[], None] | None = None
         """Told when recorded auxiliary usage or between-turn committed history changes, so the footer updates."""
+        self.on_history_replaced: Callable[[], Awaitable[None]] | None = None
+        """Told when the saved history changed other than by a turn adding to its end; the shell fires it to plugins."""
         self.on_context_window: Callable[[int], None] | None = None
         """Told the context window of each streamed request's model, when its profile knows one."""
         self.on_setup_error: Callable[[CapabilitySetupError], None] | None = None
@@ -1645,8 +1647,13 @@ class Session(Generic[DepsT, OutputT]):
             await self._persist_messages(messages)
         finally:
             self._running = False
+        await self._replaced()
+
+    async def _replaced(self) -> None:
         if self.on_usage_changed is not None:
             self.on_usage_changed()
+        if self.on_history_replaced is not None:
+            await self.on_history_replaced()
 
     async def compact_history(
         self,
@@ -1697,8 +1704,7 @@ class Session(Generic[DepsT, OutputT]):
             self._running = False
             await self._end_turn_models()
         if committed:
-            if self.on_usage_changed is not None:
-                self.on_usage_changed()
+            await self._replaced()
             release_freed_memory_soon()
         return result
 
@@ -2392,6 +2398,7 @@ class Session(Generic[DepsT, OutputT]):
         # Set synchronously: an await here would open a window where a second prompt, `clear()` or
         # `fork()` also sees no turn running and starts beside this one.
         self._running = self._in_turn = True
+        previous = self._messages
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
@@ -2399,9 +2406,9 @@ class Session(Generic[DepsT, OutputT]):
             submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
             self._accepting_steering = True
             with session_context(self.summary.id), self._folder_authority():
-                return await self._execute_prompt_turn(
+                result = await self._execute_prompt_turn(
                     text,
-                    previous=self._messages,
+                    previous=previous,
                     submitted=submitted,
                     content=content,
                     model=model,
@@ -2419,6 +2426,10 @@ class Session(Generic[DepsT, OutputT]):
             await self._end_turn_models()
             # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
             release_freed_memory_soon()
+        # The turn's compaction replaced older messages.
+        if self._messages[: len(previous)] != previous:
+            await self._replaced()
+        return result
 
     async def _execute_prompt_turn(
         self,

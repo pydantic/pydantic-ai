@@ -32,7 +32,7 @@ capability, or `@on_event` on your own capability); `get_commands` for
 `/commands`; `render` and `render_task` for custom output; `get_status_segments`, `get_spinners`,
 `get_model_providers`, and `get_side_panels` (pages the web UI shows beside the
 chat); `settings_menu` for a settings menu; `on_session_start`,
-`on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, and `on_transcript_selection` for Pax's own moments;
+`on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_history_replaced`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, and `on_transcript_selection` for Pax's own moments;
 `prepare` for async reads the `get_*` methods depend on. The
 settings model is the class's type parameter (`Plugin[Settings]`), validated into
 `self.settings`. `self.host` is a `PluginHost`, the plugin's runtime context
@@ -85,7 +85,7 @@ they agree in the same PR.
   whether `settings_menu`, `configure`, `render`, or `render_task` was overridden
   by comparing against the base-class default on `Plugin`.
 - **Only shell-owned moments.** `on_session_start`, `on_session_end`,
-  `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`,
+  `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_history_replaced`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`,
   `on_fork_end`, `on_install_progress`, `on_transcript_selection`.
   Startup load failures happen before an agent run, so core's `before_run` cannot
   observe them. The loader reports them after trying every enabled plugin so
@@ -95,7 +95,9 @@ they agree in the same PR.
   place `ConversationChanged` is fired from. Deleting a saved conversation in `/resume`
   or `host.sessions.delete`, or claiming an explicit unused ID with `--session-id`, also
   happens outside any agent run; `Session.deleted` is the one place `ConversationDeleted`
-  is fired from. `/commands` never reach the agent, so no core
+  is fired from. `/compact`, the terminal's rewind, and `!` lines replace the saved history between runs,
+  and a run's compaction replaces it within one, where no core hook sees what the session saves;
+  `Session._replaced` is the one place `HistoryReplaced` is fired from. `/commands` never reach the agent, so no core
   hook sees them; the shell fires `CommandEnd` around `_execute_command`, outside the scope
   Esc cancels: a refused `/plugins` fires its refusal instead, and a cancelled command
   fires nothing. A delegated task's own events never enter the parent run's stream, and a

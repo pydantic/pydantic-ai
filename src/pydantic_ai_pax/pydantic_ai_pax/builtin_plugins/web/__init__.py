@@ -34,6 +34,7 @@ from pydantic_ai_pax.plugins import (
     CommandEnd,
     ConversationChanged,
     ForkEnd,
+    HistoryReplaced,
     InstallProgress,
     Plugin,
     PluginHost,
@@ -215,6 +216,9 @@ class WebPlugin(Plugin[WebSettings]):
             await conversation_switched(self.service, event)
         finally:
             self.service.conversation_changed(event)
+
+    async def on_history_replaced(self, event: HistoryReplaced) -> None:
+        self.service.history_replaced(event)
 
     async def on_command_end(self, event: CommandEnd) -> None:
         self.service.command_ended(event)

@@ -3620,7 +3620,7 @@ What does not apply under `pax acp`:
   calls, with `approvals` masked so held writes and commands always reach the ACP client
 - `get_commands()`, `render()`, `get_status_segments()`, `get_spinners()`, `get_side_panels()`,
   and `configure()`
-- Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
+- Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_history_replaced`,
   `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`), so plugins
   that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
 - Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`

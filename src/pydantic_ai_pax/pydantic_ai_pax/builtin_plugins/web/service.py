@@ -6,6 +6,7 @@ and each one's channel is made when it is first seen and dropped once it is gone
 
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -63,6 +64,7 @@ from pydantic_ai_pax.plugins import (
     CommandEnd,
     ConversationChanged,
     ForkEnd,
+    HistoryReplaced,
     InstallProgress,
     LiveSession,
     LiveSessions,
@@ -388,6 +390,11 @@ class WebService:
                 channel.conversation_changed(title=event.title)
         self.live_changed()
         self.hub.publish(SessionsChanged())
+
+    def history_replaced(self, event: HistoryReplaced) -> None:
+        # A session still opening is not listed yet: its first snapshot shows the history.
+        with suppress(LookupError):
+            self.session(event.conversation_id).publish_snapshot()
 
     def command_ended(self, event: CommandEnd) -> None:
         channel = self.current()
