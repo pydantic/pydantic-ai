@@ -41,7 +41,8 @@ class _Toolset(FunctionToolset[Any]):
 
         @self.tool_plain
         def lookup() -> str:
-            return f'{name} looked up'  # pragma: no cover — these tests activate the toolset; the model never calls it
+            # These tests activate the toolset; the model never calls it.
+            return f'{name} looked up'  # pragma: no cover
 
     async def get_tools(self, ctx: RunContext[Any]):
         self.listings += 1

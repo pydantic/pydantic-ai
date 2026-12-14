@@ -175,10 +175,12 @@ async def test_agent_realtime_signaling_does_not_activate_capabilities() -> None
 
     class _ActivationLog(AbstractCapability[None]):
         async def on_activate(self, ctx: RunContext[None]) -> None:
-            log.append('activate')  # pragma: no cover - signaling must not activate
+            # Signaling must not activate.
+            log.append('activate')  # pragma: no cover
 
         async def on_deactivate(self, ctx: RunContext[None]) -> None:
-            log.append('deactivate')  # pragma: no cover - signaling must not deactivate
+            # Signaling must not deactivate.
+            log.append('deactivate')  # pragma: no cover
 
     realtime = Agent[None, str](deps_type=type(None), capabilities=[_ActivationLog()]).realtime(_SignalingModel())
 

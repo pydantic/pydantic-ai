@@ -2767,7 +2767,8 @@ class _ActivationLog(AbstractCapability[None]):
         @toolset.tool_plain(name=f'get_forecast_{self.id}')  # a name of its own, as two toolsets can't share one
         async def get_forecast(city: str) -> str:
             """Look up the weather forecast for a city."""
-            return f'Sunny in {city}.'  # pragma: no cover — these tests activate it; the model never calls the tool
+            # These tests activate it; the model never calls the tool.
+            return f'Sunny in {city}.'  # pragma: no cover
 
         return toolset
 
