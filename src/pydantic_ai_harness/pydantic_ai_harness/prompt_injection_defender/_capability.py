@@ -7,7 +7,6 @@ import sys
 from collections.abc import Awaitable, Callable
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from functools import cached_property
 from typing import Any
 
 import anyio.to_thread
@@ -216,6 +215,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     _defense: PromptDefense = field(init=False, repr=False)
     _coverage: SelectorCoverage = field(init=False, repr=False, compare=False, default_factory=SelectorCoverage)
+    _probe: list[bool] = field(init=False, repr=False, compare=False, default_factory=list[bool])
 
     # Core reads this signature to generate the spec's JSON schema. Inherited, core reads `__init__`, and `defense`'s
     # `PromptDefense` has no JSON schema, so only the bare `'PromptInjectionDefender'` is published.
@@ -297,16 +297,19 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
                 enable_tier2=self.semantic_detection,
             )
 
-    @cached_property
+    @property
     def _classifier_runtime_installed(self) -> bool:
         """Whether the optional dependencies the semantic classifier loads with are installed.
 
         Probed on first use rather than at construction, which can happen away from the worker that classifies,
-        and only once, since searching the import path is file I/O.
+        and only once, since searching the import path is file I/O. `_probe` is shared with per-run copies.
         """
-        return _has_onnx_runtime() and all(
-            importlib.util.find_spec(name) is not None for name in ('tokenizers', 'numpy')
-        )
+        if not self._probe:
+            self._probe.append(
+                _has_onnx_runtime()
+                and all(importlib.util.find_spec(name) is not None for name in ('tokenizers', 'numpy'))
+            )
+        return self._probe[0]
 
     def get_ordering(self) -> CapabilityOrdering:
         """Classify closest to tool execution, before other capabilities reshape the result."""
@@ -322,11 +325,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         await anyio.to_thread.run_sync(self._defense.warmup_tier2)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> PromptInjectionDefender[AgentDepsT]:
-        """Count this run's tools and matches apart from other runs'.
-
-        The classifier dependency probe runs here, on this instance, so per-run copies share its result.
-        """
-        self._classifier_runtime_installed
+        """Count this run's tools and matches apart from other runs'."""
         run = copy(self)
         run._coverage = SelectorCoverage()
         return run
