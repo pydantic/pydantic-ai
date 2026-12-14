@@ -1583,7 +1583,7 @@ class TestCodeMode:
     async def test_max_recursion_depth_truncates_deeply_nested_tool_arguments(self) -> None:
         received: list[object] = []
 
-        def save(items: list[Any]) -> None:
+        def save(items: list[object]) -> None:
             """Record `items`."""
             received.append(items)
 
