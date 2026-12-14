@@ -767,7 +767,7 @@ async def test_a_session_with_no_trust_question_says_the_dotenv_is_not_loaded(
         workspace=folder,
     )
 
-    async def never(target: str, details: str) -> bool | None:
+    async def never(target: str, details: str) -> bool | None:  # pragma: no cover
         pytest.fail('a workspace pinned elsewhere is never asked about')
 
     try:
