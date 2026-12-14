@@ -32,12 +32,12 @@ __all__ = (
     'context_input_tokens',
     'context_tokens',
     'mark_compacted_size',
-    'unmark_compacted_size',
     'mark_compaction_kept_responses',
     'mark_context_input_tokens',
     'mark_context_window',
     'marked_context_input_tokens',
     'recorded_context_window',
+    'unmark_compacted_size',
 )
 
 # Unlike the continuation replace marker in `models/_continuation.py`, this one persists into history, where
