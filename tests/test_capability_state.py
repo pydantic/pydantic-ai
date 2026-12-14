@@ -7,6 +7,8 @@ shows, so they drive `Agent.run` with a `FunctionModel`.
 from __future__ import annotations
 
 import inspect
+import itertools
+import threading
 from copy import copy
 from dataclasses import dataclass, field, fields
 from typing import Any, ClassVar, assert_type
@@ -453,6 +455,52 @@ async def test_parallel_tool_calls_changing_different_states_or_only_reading_don
     # The reading call started before the writing one finished, so it read the value from before.
     assert read == [[]]
     assert notebook.reports == [(['page'], ['margin'], 2)]
+
+
+async def test_parallel_sync_tools_reading_state_first_get_one_value() -> None:
+    """Sync tools run on their own threads, so two can read a state for the first time at once: both get one value."""
+    creations = itertools.count()
+    both_creating = threading.Barrier(2, timeout=READINESS_WAIT_TIMEOUT)
+    first_read = threading.Event()
+
+    def new_allowance() -> list[str]:
+        creation = next(creations)
+        both_creating.wait()
+        if creation == 1:
+            # The second value is made only after the first read has returned, so without an atomic first read the
+            # second would replace the value the first call already holds.
+            assert first_read.wait(READINESS_WAIT_TIMEOUT)
+        return []
+
+    @dataclass
+    class Quota(AbstractCapability[Any]):
+        reports: list[list[str]] = field(default_factory=list[list[str]])
+
+        allowance: ClassVar[CapabilityState[list[str]]] = CapabilityState(new_allowance)
+
+        async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            self.reports.append(sorted(self.allowance(ctx)))
+            return result
+
+    quota = Quota()
+    agent = Agent(FunctionModel(_in_parallel('first', 'second')), capabilities=[quota])
+
+    def take(ctx: RunContext[Any], name: str) -> str:
+        quota.allowance(ctx).append(name)
+        first_read.set()
+        return name
+
+    @agent.tool
+    def first(ctx: RunContext[Any]) -> str:
+        return take(ctx, 'first')
+
+    @agent.tool
+    def second(ctx: RunContext[Any]) -> str:
+        return take(ctx, 'second')
+
+    await agent.run('take')
+
+    assert quota.reports == [['first', 'second']]
 
 
 def test_copy_state_needs_a_value_pydantic_can_serialize() -> None:

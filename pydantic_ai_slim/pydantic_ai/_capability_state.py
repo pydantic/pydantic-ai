@@ -439,9 +439,11 @@ class CapabilityStateValues:
 
     def _get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
         _, values = self._values.setdefault(id(capability), (capability, {}))
-        if state not in values:
-            values[state] = state.factory()
-        return values[state]
+        if state in values:
+            return values[state]
+        # Sync tools run on their own threads, so two can create the value at once: `setdefault` is atomic, so both
+        # get the one stored first, rather than the second replacing the value the first call already holds.
+        return values.setdefault(state, state.factory())
 
     def _set(self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT) -> None:
         _, values = self._values.setdefault(id(capability), (capability, {}))
