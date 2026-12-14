@@ -22,6 +22,7 @@ import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
 from pathlib import Path
@@ -1924,12 +1925,15 @@ class FakeDaytonaSecrets:
     secrets: dict[str, tuple[str, str, list[str]]] = field(default_factory=dict[str, tuple[str, str, list[str]]])
     """Each secret's name, value, and hosts, by id."""
     numbers: Iterator[int] = field(default_factory=lambda: itertools.count(1))
+    created: dict[str, datetime] = field(default_factory=dict[str, datetime])
+    """When each secret `create` made was made; one added directly is old."""
 
     async def create(self, params: object) -> object:
 
         number = next(self.numbers)
         name, value, hosts = getattr(params, 'name'), getattr(params, 'value'), getattr(params, 'hosts')
         self.secrets[f'sec-{number}'] = (name, value, hosts)
+        self.created[f'sec-{number}'] = datetime.now(UTC)
         return SimpleNamespace(id=f'sec-{number}', name=name, placeholder=f'dtn_secret_{number}', hosts=hosts)
 
     delete_error: Exception | None = None
@@ -1944,7 +1948,11 @@ class FakeDaytonaSecrets:
 
     async def list(self, cursor: str | None = None, name: str | None = None) -> object:
         # One secret a page, so a sweep follows the cursor.
-        items = [SimpleNamespace(id=id, name=n) for id, (n, _, _) in self.secrets.items() if name is None or name in n]
+        items = [
+            SimpleNamespace(id=id, name=n, created_at=self.created.get(id, datetime(2026, 1, 1, tzinfo=UTC)))
+            for id, (n, _, _) in self.secrets.items()
+            if name is None or name in n
+        ]
         start = int(cursor or 0)
         return SimpleNamespace(
             items=items[start : start + 1], next_cursor=str(start + 1) if start + 1 < len(items) else None
@@ -2101,12 +2109,16 @@ class TestDaytona:
         kept, backend = await provider.create(github=GITHUB)
         await provider.close(backend)
         account.secrets['sec-own'] = ('USER_OWN', 'x', [])
+        # Another `/workspace daytona` has made its secret but not yet labelled its sandbox.
+        account.secrets['sec-new'] = ('CLAI_GITHUB_NEW', 'gho_y', [])
+        account.created['sec-new'] = datetime.now(UTC)
         # Daytona deleted the first sandbox itself, as on an auto-delete timer, so only its secret is left.
+        account.created['sec-1'] -= daytona_provider.SWEEP_AFTER
         fake.purge(fake.sandboxes[0])
         await provider.delete(gone)
-        assert set(account.secrets) == {'sec-2', 'sec-own'}
+        assert set(account.secrets) == {'sec-2', 'sec-own', 'sec-new'}
         await provider.delete(kept)
-        assert set(account.secrets) == {'sec-own'}
+        assert set(account.secrets) == {'sec-own', 'sec-new'}
 
     async def test_a_failed_secret_delete_keeps_the_sandbox_for_a_retry(
         self,

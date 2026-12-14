@@ -9,6 +9,7 @@ basic-auth check, a wrong password 401.
 
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
@@ -33,6 +34,9 @@ KEY_NAME = 'DAYTONA_API_KEY'
 
 SECRET_PREFIX = 'CLAI_GITHUB_'
 """How a sweep tells Pax's GitHub secrets from the organization's others."""
+
+SWEEP_AFTER = timedelta(minutes=10)
+"""How old a secret no sandbox names must be for a sweep to delete it, well past the time a `create` takes to label it."""
 
 SECRET_LABEL = 'clai-github-secret'
 """The sandbox label naming its GitHub secret, so `delete` deletes the secret too."""
@@ -182,17 +186,20 @@ class DaytonaProvider:
 
 
 async def _delete_unnamed_secrets(client: 'daytona.AsyncDaytona') -> None:
-    """Delete every GitHub secret of Pax's that no sandbox's label names, as one Daytona deleted itself leaves behind.
+    """Delete every GitHub secret of Pax's older than `SWEEP_AFTER` that no sandbox's label names.
 
-    A `/workspace daytona` caught between making its secret and labelling its sandbox loses the secret.
+    Such a secret is one whose sandbox Daytona deleted itself; a younger one may be a running `create`'s, not yet labelled.
     """
+    cutoff = datetime.now(UTC) - SWEEP_AFTER
     named = {sandbox.labels.get(SECRET_LABEL) async for sandbox in client.list()}
     unnamed: list[str] = []
     cursor: str | None = None
     while True:
         page = await client.secret.list(cursor=cursor, name=SECRET_PREFIX)
         unnamed += [
-            secret.id for secret in page.items if secret.name.startswith(SECRET_PREFIX) and secret.id not in named
+            secret.id
+            for secret in page.items
+            if secret.name.startswith(SECRET_PREFIX) and secret.id not in named and secret.created_at < cutoff
         ]
         if (cursor := page.next_cursor) is None:
             break
