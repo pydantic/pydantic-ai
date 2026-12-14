@@ -75,16 +75,6 @@ def spent_earlier(usages: Sequence[RequestUsage]) -> Generator[None]:
         _spent_earlier.reset(token)
 
 
-@contextmanager
-def untraced() -> Generator[None]:
-    """Run handlers without their own `compact_messages` spans, for a compaction that's recorded when it's applied."""
-    token = _traced.set(True)
-    try:
-        yield
-    finally:
-        _traced.reset(token)
-
-
 SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
 goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
