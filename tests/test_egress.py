@@ -58,7 +58,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.network import Network
 from pydantic_ai.tools import RunContext
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.toolsets import FunctionToolset
 
 
 @dataclass(frozen=True)
@@ -243,13 +243,27 @@ def calls_then_replies(name: str, args: dict[str, object]) -> FunctionModel:
 
 
 async def download_under_egress(
-    url: str, proxy: EgressProxy | str, *, timeout: int = 30, **kwargs: Any
+    url: str,
+    proxy: EgressProxy | str,
+    *,
+    timeout: int = 30,
+    allow_local: bool = False,
+    allowed_domains: list[str] | None = None,
+    blocked_domains: list[str] | None = None,
 ) -> httpx2.Response:
     """Run `safe_download(url)` from a tool of an agent under `Egress(proxy)`, and return its response."""
     responses: list[httpx2.Response] = []
 
     async def download(ctx: RunContext[None]) -> str:
-        responses.append(await pydantic_ai._ssrf.safe_download(url, timeout=timeout, **kwargs))
+        responses.append(
+            await pydantic_ai._ssrf.safe_download(
+                url,
+                timeout=timeout,
+                allow_local=allow_local,
+                allowed_domains=allowed_domains,
+                blocked_domains=blocked_domains,
+            )
+        )
         return 'downloaded'
 
     agent = Agent(calls_then_replies('download', {}), capabilities=[Egress(proxy)], tools=[download])
@@ -380,6 +394,18 @@ class TestEgressRouting:
         assert connect_recorded.headers['x-egress-token'] == 'secret'
         assert connect_recorded.headers['proxy-authorization'] == expected_auth
         assert refusing_origin.hits == []
+
+    async def test_a_proxy_authorization_header_alone_reaches_a_plain_http_destination(self) -> None:
+        """Only other proxy headers refuse `http://`: `Proxy-Authorization` is the proxy's to consume."""
+        async with proxied_origin() as (proxy, origin):
+            response = await download_under_egress(
+                'http://origin.internal/hello', EgressProxy(proxy.url, headers={'Proxy-Authorization': 'Bearer tok'})
+            )
+
+        assert response.status_code == 200
+        (recorded,) = proxy.requests
+        assert recorded.headers['proxy-authorization'] == 'Bearer tok'
+        assert origin.hits == ['/hello']
 
     async def test_nothing_is_resolved_locally_under_egress(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A name only the proxy can resolve is exactly the case this covers, so no lookup happens here."""
@@ -675,6 +701,13 @@ class TestEgressProxy:
             EgressProxy('http://user:secret-pass@proxy.internal:3128/gateway', headers={'X-Other': 'reader'})
         )
         assert differs(EgressProxy('http://user@proxy.internal:3128/gateway', headers={'X-Role': 'reader'}))
+        for other_url in (
+            'http://user:secret-pass@other.internal:3128/gateway',
+            'http://user:secret-pass@proxy.internal:3129/gateway',
+            'https://user:secret-pass@proxy.internal:3128/gateway',
+            'http://user:secret-pass@proxy.internal:3128/gateway?scope=a',
+        ):
+            assert differs(EgressProxy(other_url, headers={'X-Role': 'reader'}))
         assert 'secret-pass' not in egress_fingerprint(base)
         assert 'reader' not in egress_fingerprint(base)
 
@@ -738,33 +771,41 @@ class TestDurableEgress:
         durable_container_noun='workflow',
     )
 
-    def serialized(self, agent: Agent[None, str]) -> dict[str, Any]:
-        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), root_capability=agent.root_capability)
-        ctx.network = agent.root_capability._configure_network(ctx, Network())  # pyright: ignore[reportPrivateUsage]
-        return DurableRunContext.serialize_run_context(ctx)
+    async def serialized(self, agent: Agent[None, str]) -> dict[str, Any]:
+        """Serialize the context a tool of a real run under `agent` holds."""
+        captured: list[dict[str, Any]] = []
 
-    def test_the_worker_rebuilds_the_network_from_its_agents_capabilities(self) -> None:
+        async def capture(ctx: RunContext[None]) -> str:
+            captured.append(DurableRunContext.serialize_run_context(ctx))
+            return 'captured'
+
+        await agent.run('go', toolsets=[FunctionToolset([capture])])
+        return captured[0]
+
+    async def test_the_worker_rebuilds_the_network_from_its_agents_capabilities(self) -> None:
         agent = Agent(TestModel(), capabilities=[Egress('http://user:pw@proxy-a.internal:3128')])
-        serialized = self.serialized(agent)
+        serialized = await self.serialized(agent)
         assert 'pw' not in str(serialized['_egress_fingerprint'])
 
         restored = DurableRunContext.restore(serialized, deps=None, agent=agent, engine_spec=self.spec)
         assert restored.network.proxy == EgressProxy('http://user:pw@proxy-a.internal:3128')
 
-    def test_a_run_without_egress_restores_the_default_network(self) -> None:
+    async def test_a_run_without_egress_restores_the_default_network(self) -> None:
         agent = Agent(TestModel())
-        restored = DurableRunContext.restore(self.serialized(agent), deps=None, agent=agent, engine_spec=self.spec)
+        restored = DurableRunContext.restore(
+            await self.serialized(agent), deps=None, agent=agent, engine_spec=self.spec
+        )
         assert restored.network == Network()
         assert restored.agent is agent
 
-    def test_a_run_without_egress_restores_the_default_network_when_no_agent_is_attached(self) -> None:
+    async def test_a_run_without_egress_restores_the_default_network_when_no_agent_is_attached(self) -> None:
         restored = DurableRunContext.restore(
-            self.serialized(Agent(TestModel())), deps=None, agent=None, engine_spec=self.spec
+            await self.serialized(Agent(TestModel())), deps=None, agent=None, engine_spec=self.spec
         )
         assert restored.network == Network()
 
-    def test_a_worker_without_the_matching_egress_refuses_the_unit(self) -> None:
-        serialized = self.serialized(Agent(TestModel(), capabilities=[Egress('http://proxy-a.internal:3128')]))
+    async def test_a_worker_without_the_matching_egress_refuses_the_unit(self) -> None:
+        serialized = await self.serialized(Agent(TestModel(), capabilities=[Egress('http://proxy-a.internal:3128')]))
         for worker in (
             Agent(TestModel()),
             Agent(TestModel(), capabilities=[Egress('http://proxy-b.internal:3128')]),
@@ -773,12 +814,12 @@ class TestDurableEgress:
             with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
                 DurableRunContext.restore(dict(serialized), deps=None, agent=worker, engine_spec=self.spec)
 
-    def test_a_worker_holding_other_credentials_refuses_the_unit(self) -> None:
+    async def test_a_worker_holding_other_credentials_refuses_the_unit(self) -> None:
         run = Agent(
             TestModel(),
             capabilities=[Egress(EgressProxy('http://u:run-pass@proxy.internal:3128', headers={'X-Role': 'reader'}))],
         )
-        serialized = self.serialized(run)
+        serialized = await self.serialized(run)
         for worker_proxy in (
             EgressProxy('http://u:worker-pass@proxy.internal:3128', headers={'X-Role': 'reader'}),
             EgressProxy('http://u:run-pass@proxy.internal:3128', headers={'X-Role': 'admin'}),
@@ -792,8 +833,8 @@ class TestDurableEgress:
                     engine_spec=self.spec,
                 )
 
-    def test_a_worker_with_egress_refuses_a_run_that_had_none(self) -> None:
-        serialized = self.serialized(Agent(TestModel()))
+    async def test_a_worker_with_egress_refuses_a_run_that_had_none(self) -> None:
+        serialized = await self.serialized(Agent(TestModel()))
         worker = Agent(TestModel(), capabilities=[Egress('http://proxy-a.internal:3128')])
         with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
             DurableRunContext.restore(serialized, deps=None, agent=worker, engine_spec=self.spec)

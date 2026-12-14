@@ -32,6 +32,8 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     DynamicCapability,
+    Egress,
+    EgressProxy,
     Hooks,
     Instrumentation,
     ModelInstructions,
@@ -79,6 +81,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
+from pydantic_ai.network import Network
 from pydantic_ai.output import OutputContext
 from pydantic_ai.realtime import (
     RealtimeEvent,
@@ -1981,6 +1984,31 @@ def _forecast_capability() -> Capability[None]:
 
 def _sent_groups(connection: FakeRealtimeConnection) -> list[type]:
     return [type(content) for content in connection.sent]
+
+
+async def test_a_realtime_session_under_egress_has_the_proxy_on_its_network() -> None:
+    """A session derives its `Network` from its capabilities as a run does, so its downloads go to the proxy.
+
+    Not a VCR test: the session talks to a fake connection, and nothing leaves the process.
+    """
+    networks: list[Network] = []
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool
+    async def capture(ctx: RunContext[None]) -> str:
+        networks.append(ctx.network)
+        return 'captured'
+
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None), capabilities=[Egress('http://127.0.0.1:4750')], toolsets=[toolset]
+    )
+
+    async with agent.realtime(model).session() as session:
+        await _converse(session, connection, [_call('capture', '{}', call_id='capture'), _ANSWER])
+
+    assert networks == [Network(proxy=EgressProxy('http://127.0.0.1:4750'))]
 
 
 async def test_loading_a_capability_reveals_its_tools() -> None:

@@ -7,15 +7,13 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, Egress
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 
 
 def loads_the_capability(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-        return ModelResponse(parts=[TextPart('loaded')])
     return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
 
 
