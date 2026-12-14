@@ -386,7 +386,7 @@ class _Denials:
 def _denied_by(part: ToolReturnPart, calls: dict[str, ToolCallPart]) -> list[ToolCallPart]:
     """The calls `part` shows were denied: its own, and those of the `run_code` cell it returns."""
     own = [calls[part.tool_call_id]] if part.outcome == 'denied' and part.tool_call_id in calls else []
-    if part.metadata is None:
+    if part.tool_name != RUN_CODE_TOOL_NAME or part.metadata is None:
         return own
     try:
         cell = _CellRecord.model_validate(part.metadata)

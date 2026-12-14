@@ -496,6 +496,19 @@ async def test_code_mode_holds_a_shell_call_from_run_code(
     cell = {'tool_calls': {'old__1': nested}, 'tool_returns': {'old__1': denied}}
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('look')]),
+        # Returns whose metadata isn't a cell record: another tool's, and a `run_code` one that doesn't validate.
+        ModelResponse(
+            parts=[
+                ToolCallPart('shell', {'command': 'pwd'}, tool_call_id='plain'),
+                ToolCallPart('run_code', {'code': 'y'}, tool_call_id='odd'),
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('shell', 'Denied.', tool_call_id='plain', outcome='denied', metadata=cell),
+                ToolReturnPart('run_code', 'ran', tool_call_id='odd', metadata={'tool_calls': 'none'}),
+            ]
+        ),
         ModelResponse(parts=[ToolCallPart('run_code', {'code': 'x'}, tool_call_id='old')]),
         ModelRequest(parts=[ToolReturnPart('run_code', 'ran', tool_call_id='old', metadata=to_jsonable_python(cell))]),
         ModelResponse(parts=[TextPart('noted')]),
