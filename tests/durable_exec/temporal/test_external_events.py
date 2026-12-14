@@ -210,7 +210,7 @@ class TwoApprovalsWorkflow:
 
 def _logged_delete_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     _current().log.append('model request')
-    if not any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+    if len(messages) > 1 and not any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
         # The turn the run gives the model once the `'drain'` work it waited for at its end has queued its result.
         return ModelResponse(parts=[TextPart('noted')])
     return _delete_then_report(messages, info)
