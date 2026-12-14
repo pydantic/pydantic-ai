@@ -41,6 +41,7 @@ from pydantic_ai.messages import (
     ThinkingPartDelta,
     ToolCallPart,
     ToolCallPartDelta,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -119,6 +120,7 @@ from pydantic_ai_pax.runtime.monty_cells import MontyCell
 from pydantic_ai_pax.runtime.permissions import call_approval_question
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
@@ -333,6 +335,31 @@ def test_history_items() -> None:
     note = MontyCell(code='x = 1', returned='{}').note()
     assert history_items([ModelRequest(parts=[UserPromptPart([note, 'what is x?'])])])[0].text == 'what is x?'
     assert items[3].text.endswith('\n… 5 more characters') and len(items[3].text) < len(long) + 40
+
+
+def test_shell_output_is_a_history_item() -> None:
+    content = 'Exit code 1\n\nstdout:\nchanged\n\nstderr:\n' + 'x' * RESULT_CHARS
+    items = history_items(
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
+                    ShellOutputPart(
+                        command='git status',
+                        exit_code=1,
+                        content=content,
+                        source=ToolResultSource(tool_name='user_shell'),
+                    ),
+                ]
+            )
+        ]
+    )
+    assert [(item.kind, item.name, item.text) for item in items] == [
+        ('user', '', 'The user ran a local shell command (not an agent tool call):\n$ git status'),
+        ('tool', 'shell', content[:RESULT_CHARS] + f'\n… {len(content) - RESULT_CHARS} more characters'),
+    ]
+    assert json.loads(items[1].args) == {'command': 'git status'}
+    assert items[1].exit_code == 1
 
 
 def test_a_reloaded_edit_without_a_diff() -> None:
