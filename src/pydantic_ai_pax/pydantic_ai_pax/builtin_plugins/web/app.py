@@ -747,6 +747,9 @@ def _git(app: FastAPI, service: WebService) -> None:
     def model(conversation_id: str) -> git_actions.ModelSource:
         return _run(lambda: service.session(conversation_id)).session.conversation.resolved_model
 
+    def record_usage(conversation_id: str) -> git_actions.UsageRecorder:
+        return _run(lambda: service.session(conversation_id)).session.conversation.record_usage
+
     @app.get('/api/sessions/{conversation_id}/git')
     async def status(conversation_id: str) -> GitStatus | None:
         return await _wait(git_actions.git_status(workspace(conversation_id)))
@@ -754,7 +757,10 @@ def _git(app: FastAPI, service: WebService) -> None:
     @app.post('/api/sessions/{conversation_id}/git/commit/draft')
     async def draft_commit(conversation_id: str, body: CommitFiles) -> CommitDraft:
         drafted = git_actions.draft_commit_message(
-            workspace(conversation_id), model=model(conversation_id), files=body.files
+            workspace(conversation_id),
+            model=model(conversation_id),
+            files=body.files,
+            record_usage=record_usage(conversation_id),
         )
         return CommitDraft(message=await _wait(drafted))
 
@@ -772,7 +778,10 @@ def _git(app: FastAPI, service: WebService) -> None:
 
     @app.post('/api/sessions/{conversation_id}/git/pr/draft')
     async def draft_pull_request(conversation_id: str) -> PullRequestDraft:
-        return await _wait(git_actions.draft_pull_request(workspace(conversation_id), model=model(conversation_id)))
+        drafted = git_actions.draft_pull_request(
+            workspace(conversation_id), model=model(conversation_id), record_usage=record_usage(conversation_id)
+        )
+        return await _wait(drafted)
 
     @app.post('/api/sessions/{conversation_id}/git/pr')
     async def pull_request(conversation_id: str, body: PullRequestRequest) -> PullRequestOpened:
@@ -841,7 +850,8 @@ def _events(app: FastAPI, service: WebService) -> None:
                                 await socket.send_text(legacy_tags(text) if legacy else text)
                             # The browser fell too far behind; it reconnects and starts from a fresh snapshot.
                             await socket.close(code=1013)
-                        except (WebSocketDisconnect, RuntimeError):  # pragma: no cover -- races the receive loop.
+                        # Races the receive loop.
+                        except (WebSocketDisconnect, RuntimeError):  # pragma: lax no cover
                             # The browser left mid-send.
                             pass
                         connection.cancel_scope.cancel()

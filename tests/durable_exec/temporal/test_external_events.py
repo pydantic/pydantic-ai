@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import sys
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -21,11 +21,23 @@ import pytest
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, Instrumentation
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
+from pydantic_ai.ui import NativeEvent
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -33,7 +45,7 @@ try:
     from temporalio import workflow
     from temporalio.api.enums.v1 import EventType
     from temporalio.api.history.v1 import MarkerRecordedEventAttributes
-    from temporalio.client import Client, WorkflowHandle, WorkflowHistory
+    from temporalio.client import Client, WorkflowExecutionStatus, WorkflowHandle, WorkflowHistory
     from temporalio.common import RetryPolicy
     from temporalio.contrib.pydantic import pydantic_data_converter
     from temporalio.testing import WorkflowEnvironment
@@ -42,6 +54,7 @@ try:
     from temporalio.workflow import ActivityConfig
 
     from pydantic_ai.durable_exec.temporal import (
+        AgentEventStream,
         AgentPlugin,
         PydanticAIPlugin,
         TemporalDurability,
@@ -50,6 +63,12 @@ try:
     )
     from pydantic_ai.durable_exec.temporal._external_events import (
         _ASK_OPERATION_PATCH,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    from .main_recorded_wait import (
+        MAIN_RECORDED_WAIT_HISTORY,
+        MAIN_RECORDED_WAIT_WORKFLOW_ID,
+        MainRecordedWaitWorkflow,
     )
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
@@ -361,6 +380,90 @@ class UpgradedInFlightWorkflow:
         return (await _upgraded_agent.run(prompt)).output
 
 
+_wait_handler_events: list[AgentStreamEvent] = []
+
+
+async def _record_handler_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in stream:
+        _wait_handler_events.append(event)
+
+
+async def _stream_delete_then_report(
+    messages: list[ModelMessage], info: AgentInfo
+) -> AsyncIterator[str | DeltaToolCalls]:
+    response = _delete_then_report(messages, info)
+    for index, part in enumerate(response.parts):
+        if isinstance(part, ToolCallPart):
+            yield {
+                index: DeltaToolCall(
+                    name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id=part.tool_call_id
+                )
+            }
+        elif isinstance(part, TextPart):  # pragma: no branch
+            yield part.content
+
+
+_streaming_durability = TemporalDurability[None](
+    activity_config=ACTIVITY_CONFIG, event_stream_topic='agent_events', event_stream_handler=_record_handler_events
+)
+_streaming_approvals_agent = Agent(
+    FunctionModel(_delete_then_report, stream_function=_stream_delete_then_report),
+    name='temporal_streaming_approvals',
+    deps_type=type(None),
+    capabilities=[_streaming_durability, HandleDeferredToolCalls[None](_hand_on, timeout=timedelta(minutes=30))],
+)
+_streaming_approvals_agent.tool_plain(name='delete', requires_approval=True)(_delete)
+
+
+@workflow.defn
+class StreamingApprovalsWorkflow:
+    @workflow.init
+    def __init__(self, prompt: str) -> None:
+        self.events = AgentEventStream()
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        async with self.events:
+            return (await _streaming_approvals_agent.run(prompt)).output
+
+
+def _delete_both_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('delete', {'path': 'a.txt'}, tool_call_id='call-1'),
+                ToolCallPart('delete', {'path': 'b.txt'}, tool_call_id='call-2'),
+            ]
+        )
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_resumed_instrumentation = InstrumentationSettings()
+_resumed_approvals_agent = Agent(
+    FunctionModel(_delete_both_then_report),
+    name='temporal_resumed_approvals',
+    deps_type=type(None),
+    output_type=[str, DeferredToolRequests],
+    capabilities=[
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+        Instrumentation(settings=_resumed_instrumentation),
+    ],
+)
+_resumed_approvals_agent.tool_plain(name='delete', requires_approval=True)(_delete)
+
+
+@workflow.defn
+class ResumedApprovalsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        asked = await _resumed_approvals_agent.run(prompt)
+        result = await _resumed_approvals_agent.run(
+            message_history=asked.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call-1': True, 'call-2': ToolDenied()}),
+        )
+        return str(result.output)
+
+
 @pytest.fixture(scope='module')
 async def temporal_env() -> AsyncIterator[WorkflowEnvironment]:
     async with await WorkflowEnvironment.start_time_skipping(
@@ -381,7 +484,7 @@ def _worker(
     client: Client,
     task_queue: str,
     workflow_class: type,
-    agent: Agent[None, str],
+    agent: Agent[None, object],
     runner: WorkflowRunner | None = None,
     max_cached_workflows: int = 1000,
 ) -> Worker:
@@ -740,3 +843,152 @@ async def test_an_answer_from_the_operation_is_recorded_and_reused(
         data_converter=pydantic_data_converter,
     ).replay_workflow(history)
     assert records.handler_calls == 2, 'the replay does not call the handler again'
+
+
+async def test_a_wait_recorded_before_the_handler_chain_became_a_task_replays() -> None:
+    """A history of a token-handler wait beside in-flight work, recorded with the code before this change, replays.
+
+    The handler chain now runs as its own task, a loop tick later than the inline await it replaced. A run in flight
+    across the upgrade replays its recorded commands with the new code, so they have to come out in the same order.
+    The history was recorded on `main` at c1a36a7e0b with `main_recorded_wait.py`, not with this code, which a
+    history recorded in the test itself would be.
+    """
+    history = WorkflowHistory.from_json(MAIN_RECORDED_WAIT_WORKFLOW_ID, MAIN_RECORDED_WAIT_HISTORY.read_text())
+    # It waited for the answer, which came as a signal, while the background work's timer ran.
+    assert any(event.HasField('workflow_execution_signaled_event_attributes') for event in history.events)
+    assert any(event.HasField('timer_started_event_attributes') for event in history.events)
+
+    await Replayer(
+        workflows=[MainRecordedWaitWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_the_wait_is_published_while_the_workflow_waits(
+    temporal_env: WorkflowEnvironment, records: Records, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """A consumer outside the workflow sees the wait before anything resolves it.
+
+    The announcement is gated by a patch: a history recorded before it replays without the announcement, because
+    announcing flushes the run's buffered events to the `event_stream_handler`, an activity such a history never
+    scheduled. Faking `workflow.patched` off for this patch stands in for the code before the upgrade; the history
+    it records is then replayed with the real `workflow.patched`, which returns `False` for a history without the
+    marker, as a replay of a workflow started before the upgrade does.
+    """
+    _wait_handler_events.clear()
+    if not patched:
+        real_patched = workflow.patched
+
+        def before_the_patch(patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai:deferred_wait_events' and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    client = temporal_env.client
+    task_queue = f'streaming-approvals-{uuid.uuid4()}'
+    received: list[NativeEvent] = []
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[StreamingApprovalsWorkflow],
+        plugins=[AgentPlugin(_streaming_approvals_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            StreamingApprovalsWorkflow.run,
+            args=['clean up'],
+            id=f'streaming-approvals-{uuid.uuid4()}',
+            task_queue=task_queue,
+        )
+        stream = _streaming_durability.stream_agent_events(
+            client, handle, output_type=str, poll_cooldown=timedelta(milliseconds=50)
+        )
+        if patched:
+            async with stream as events:
+                async for event in events:
+                    received.append(event)
+                    if isinstance(event, DeferredToolCallsWaitStartEvent):
+                        # The workflow is still waiting: nothing has resolved the token.
+                        assert (await handle.describe()).status == WorkflowExecutionStatus.RUNNING
+                        assert [call.tool_call_id for call in event.requests.approvals] == ['call-1']
+                        await resolve_external_event(client, records.tokens[0], {'approvals': {'call-1': True}})
+        else:
+            token = await _until_asked(handle, records)
+            await resolve_external_event(client, token, {'approvals': {'call-1': True}})
+            async with stream as events:
+                received = [event async for event in events]
+        assert await handle.result() == 'success: deleted a.txt'
+    monkeypatch.undo()
+
+    wait_kinds = [event.event_kind for event in received if 'wait' in event.event_kind]
+    handled = [event.event_kind for event in _wait_handler_events if 'wait' in event.event_kind]
+    expected = ['deferred_tool_calls_wait_start', 'deferred_tool_calls_wait_end'] if patched else []
+    assert wait_kinds == expected
+    assert handled == expected
+    handler_kinds = [
+        event.event_kind
+        for event in _wait_handler_events
+        if event.event_kind in ('deferred_tool_requests', 'deferred_tool_results') or 'wait' in event.event_kind
+    ]
+    # The handler saw the batch first, then the wait (when the history has it), then the answer.
+    assert handler_kinds == [
+        'deferred_tool_requests',
+        *expected,
+        'deferred_tool_results',
+    ]
+    if patched:
+        end = next(event for event in received if isinstance(event, DeferredToolCallsWaitEndEvent))
+        assert (end.name, end.tool_call_ids, end.error) == ('deferred_tool_calls', ['call-1'], None)
+    history = await handle.fetch_history()
+    replay = await Replayer(
+        workflows=[StreamingApprovalsWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+async def test_approval_decisions_of_a_resumed_run_are_recorded_on_its_spans(
+    temporal_env: WorkflowEnvironment, records: Records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `opentelemetry-sdk` arrives with the `logfire` extra, which the rest of this module doesn't need.
+    pytest.importorskip('opentelemetry.sdk')
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    spans = InMemorySpanExporter()
+    tracer_provider = TracerProvider(shutdown_on_exit=False)
+    tracer_provider.add_span_processor(SimpleSpanProcessor(spans))
+    monkeypatch.setattr(_resumed_instrumentation, 'tracer', tracer_provider.get_tracer('pydantic-ai'))
+    client = temporal_env.client
+    task_queue = f'approvals-{uuid.uuid4()}'
+    # Caching nothing replays the history on every workflow task, so the denial is applied again on replay.
+    async with _worker(client, task_queue, ResumedApprovalsWorkflow, _resumed_approvals_agent, max_cached_workflows=0):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            output = await client.execute_workflow(
+                ResumedApprovalsWorkflow.run, args=['clean up'], id=f'resumed-{uuid.uuid4()}', task_queue=task_queue
+            )
+
+    assert output == 'done'
+    assert records.deleted == ['a.txt']
+    # Sorted by call id: eviction, not the run, decides the order the spans are exported in.
+    assert sorted(
+        (
+            ((span.attributes or {}).get('gen_ai.operation.name'), dict(event.attributes or {}))
+            for span in spans.get_finished_spans()
+            for event in span.events
+            if event.name == 'pydantic_ai.approval.decision'
+        ),
+        key=lambda decision: str(decision[1]['gen_ai.tool.call.id']),
+    ) == [
+        (
+            'execute_tool',
+            {'gen_ai.tool.call.id': 'call-1', 'gen_ai.tool.name': 'delete', 'pydantic_ai.approval.approved': True},
+        ),
+        (
+            'invoke_agent',
+            {'gen_ai.tool.call.id': 'call-2', 'gen_ai.tool.name': 'delete', 'pydantic_ai.approval.approved': False},
+        ),
+    ]

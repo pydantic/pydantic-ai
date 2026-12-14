@@ -54,6 +54,7 @@ from pydantic_ai_harness.sub_agents import (
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
 from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
+from pydantic_ai_pax.runtime.session import folder_lowered_paths
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 from pydantic_ai_pax.ui.rendering import theme
@@ -94,7 +95,8 @@ async def review_workspace(ctx: RunContext[object], request: DelegationWorkspace
     Its workspace carries the parent's authority, never more: the model picks the directory, so its
     instruction files are no more the operator's than the parent's own are. `SubAgents` puts a directory
     outside the parent's working directory at `'none'`, so another checkout's instruction files reach
-    Review as data.
+    Review as data. What the session's folder lowers stays lowered, such as `workspace.untrusted_paths` naming a
+    root `AGENTS.md` that `RepoContext` walks up to from a subfolder.
     """
     if request.agent_name != REVIEW_AGENT_NAME:
         raise ModelRetry('Only Review accepts `working_directory`; omit it for other delegates.')
@@ -116,7 +118,10 @@ async def review_workspace(ctx: RunContext[object], request: DelegationWorkspace
     except (OSError, WorkspaceError) as exc:
         raise ModelRetry(f'Cannot use Review directory {directory!r}: {exc}') from exc
     authority = ctx.workspace.authority
-    return workspace if authority == 'operator' else AuthorityWorkspace(workspace, authority=authority)
+    lowered = folder_lowered_paths()
+    if authority == 'operator' and not lowered:
+        return workspace
+    return AuthorityWorkspace(workspace, authority=authority, path_authority=lowered)
 
 
 def task_tree(records: Sequence[DelegationTask]) -> list[tuple[int, DelegationTask]]:
@@ -488,7 +493,7 @@ class Tasks:
         return any(asking is record for asking in self.owner.questions(conversation_id=record.conversation_id))
 
     def focused(self) -> Status | None:
-        """The newest subagent the main run is waiting on, whose figures the status row shows until it settles.
+        """The newest sub-agent the main run is waiting on, whose figures the status row shows until it settles.
 
         A background task, or one below a background ancestor, leaves the row to the main run.
         """
@@ -582,9 +587,13 @@ class Tasks:
         return False
 
     def snapshots(self) -> tuple[DelegationTask, ...]:
-        """Display-only copies include uncommitted streamed text without altering replay history."""
-        records = copy.deepcopy(self.records())
+        """Display-only copies include uncommitted streamed text without altering replay history.
+
+        Each copy has its own message list but shares the messages, so a refresh never copies a whole history.
+        """
+        records = tuple(map(copy.copy, self.records()))
         for record in records:
+            record.messages = list(record.messages)
             if text := self.partial.get(record.id):
                 if record.id in self.partial_truncated:
                     text = '[Live preview tail; full text is available when this response settles.]\n' + text

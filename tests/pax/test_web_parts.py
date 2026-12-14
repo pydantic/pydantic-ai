@@ -8,14 +8,17 @@ import os
 import re
 import socket
 import sys
+import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import ParamSpec
 
 import anyio
 import httpx
 import pytest
+import uvicorn
 from pydantic import JsonValue
 from rich.console import Console
 
@@ -31,6 +34,7 @@ from pydantic_ai import (
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     NativeToolCallPart,
@@ -40,6 +44,7 @@ from pydantic_ai.messages import (
     ThinkingPartDelta,
     ToolCallPart,
     ToolCallPartDelta,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -49,9 +54,11 @@ from pydantic_ai.tools import DeferredToolRequests, Tool
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.file_system import (
+    MAX_EVENT_DIFF_CHARS,
     EditFileCallPart,
     FileChangeRequestedEvent,
     FileEditedEvent,
+    FileSystem,
     FileWrittenEvent,
 )
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
@@ -62,7 +69,7 @@ from pydantic_ai_pax.builtin_plugins.web import (
     live as live_module,
     server as server_module,
 )
-from pydantic_ai_pax.builtin_plugins.web.app import HEADER, Receive, Scope, Send
+from pydantic_ai_pax.builtin_plugins.web.app import HEADER, ASGIApp, Receive, Scope, Send
 from pydantic_ai_pax.builtin_plugins.web.dialogs import BrowserDialogs
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer, Hub
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
@@ -117,13 +124,16 @@ from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime.monty_cells import MontyCell
 from pydantic_ai_pax.runtime.permissions import call_approval_question
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.worktrees import Worktree
+from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiffs
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.pax.test_web import WIRE
+from tests.pax.test_web import TOKEN, WIRE, MakeWeb, make_web as make_web, receive_until
 
 REQUEST = AskUserRequest(
     questions=(
@@ -255,6 +265,47 @@ def test_a_streamed_cell_starts_with_its_arguments_so_far(args: str | dict[str, 
     assert isinstance(added, ItemAdded) and added.item.args == shown
 
 
+def test_a_part_the_browser_does_not_show_takes_its_index_over() -> None:
+    """A later response's part at an earlier cell's or text's index does not stream into that item.
+
+    Not a VCR test: translation is in-process, and no recording reliably reuses an index this way.
+    """
+    translate = EventTranslator().translate
+    translate(PartStartEvent(index=0, part=ToolCallPart('run_code', '', tool_call_id='cell')))
+    assert translate(PartStartEvent(index=0, part=ToolCallPart('shell', '', tool_call_id='c2'))) == []
+    assert translate(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{"command"'))) == []
+    translate(PartStartEvent(index=1, part=TextPart('hi')))
+    assert translate(PartStartEvent(index=1, part=NativeToolCallPart('web_search', {}))) == []
+    assert translate(PartDeltaEvent(index=1, delta=TextPartDelta('lost'))) == []
+
+
+def test_reset_forgets_the_turns_parts_writes_and_cells_but_keeps_item_ids_unique() -> None:
+    """Not a VCR test: translation is in-process, and what a turn leaves behind is not in any recording."""
+    translator = EventTranslator()
+    translate = translator.translate
+    cell = ToolCallPart('run_code', '', tool_call_id='cell')
+    called = FunctionToolCallEvent(part=replace(cell, args={'code': 'x'}))
+    added = [ItemAdded(item=Item(id='cell', kind='tool', name='run_code', args='{"code":"x"}', state='running'))]
+    translate(PartStartEvent(index=1, part=cell))
+    assert translate(called) == [ToolArgs(id='cell', args='{"code":"x"}')]
+    assert translate(called) == added, 'a completed cell is no longer streamed'
+    assert translate(PartStartEvent(index=0, part=TextPart(''))) == [
+        ItemAdded(item=Item(id='live1', kind='assistant', text=''))
+    ]
+    translate(PartStartEvent(index=1, part=cell))
+    request = FileChangeRequestedEvent(
+        tool_call_id='w1', path='n.py', root_dir='/w', operation='write', diff='+new', truncated=False
+    )
+    translate(request)
+    translator.reset()
+    assert translate(PartDeltaEvent(index=0, delta=TextPartDelta('lost'))) == []
+    assert translate(FileWrittenEvent(tool_call_id='w1', path='n.py', root_dir='/w', content_hash='h')) == []
+    assert translate(called) == added
+    assert translate(PartStartEvent(index=0, part=TextPart(''))) == [
+        ItemAdded(item=Item(id='live2', kind='assistant', text=''))
+    ]
+
+
 def test_the_item_log_follows_a_cell() -> None:
     log = ItemLog()
     log.apply(ItemAdded(item=Item(id='cell', kind='tool', name='run_code', state='running')))
@@ -326,14 +377,37 @@ def test_history_items() -> None:
     assert (listed.text, listed.images) == ('', [hashlib.sha256(b'png').hexdigest()])
     assert history_items([image_only], image_ids=ids)[0].images == listed.images, 'from the IDs already hashed'
     assert history_items([ModelRequest(parts=[UserPromptPart('plain')])], image_ids=ids)[0].images == []
-    assert ids.find(listed.images[0]) is image
-    ids.keep([image])
-    assert ids.find(listed.images[0]) is image
-    ids.keep([])
-    assert ids.find(listed.images[0]) is None, 'not once the session no longer holds it'
+    freed = weakref.ref(image)
+    del image, image_only, listed
+    assert freed() is None, 'not kept alive by its ID'
     note = MontyCell(code='x = 1', returned='{}').note()
     assert history_items([ModelRequest(parts=[UserPromptPart([note, 'what is x?'])])])[0].text == 'what is x?'
     assert items[3].text.endswith('\n… 5 more characters') and len(items[3].text) < len(long) + 40
+
+
+def test_shell_output_is_a_history_item() -> None:
+    content = 'Exit code 1\n\nstdout:\nchanged\n\nstderr:\n' + 'x' * RESULT_CHARS
+    items = history_items(
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
+                    ShellOutputPart(
+                        command='git status',
+                        exit_code=1,
+                        content=content,
+                        source=ToolResultSource(tool_name='user_shell'),
+                    ),
+                ]
+            )
+        ]
+    )
+    assert [(item.kind, item.name, item.text) for item in items] == [
+        ('user', '', 'The user ran a local shell command (not an agent tool call):\n$ git status'),
+        ('tool', 'shell', content[:RESULT_CHARS] + f'\n… {len(content) - RESULT_CHARS} more characters'),
+    ]
+    assert json.loads(items[1].args) == {'command': 'git status'}
+    assert items[1].exit_code == 1
 
 
 def test_a_reloaded_edit_without_a_diff() -> None:
@@ -356,6 +430,210 @@ def test_a_reloaded_edit_without_a_diff() -> None:
         ),
     ]
     assert [item.diffs for item in history_items(messages)] == [[], [], [], [], []]
+
+
+def test_a_reloaded_write_overwrite_shows_the_live_diff(make_web: MakeWeb) -> None:
+    """A reloaded `write_file` overwrite shows the live diff, rebuilt from the side store when the saved history carries none.
+
+    Not a VCR test: `FunctionModel` drives the turn, with no provider request to record.
+    """
+    Path('a.py').write_text('b\n', encoding='utf-8')
+
+    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield 'Done.'
+        else:
+            yield {
+                0: DeltaToolCall(
+                    name='write_file',
+                    json_args=json.dumps({'path': 'a.py', 'content': 'z\n'}),
+                    tool_call_id='w1',
+                )
+            }
+
+    async def plain_turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Done.'
+
+    web_ = make_web(Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem()]))
+    url = f'/ws?token={TOKEN}&protocol=2'
+    with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
+        socket.receive_text()
+        running = web_.run()
+        web_.post('/api/input', {'text': 'overwrite a.py'})
+        messages, _ = receive_until(socket, TurnEnded)
+        with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as reloaded:
+            reloaded_snapshot = WIRE.validate_json(reloaded.receive_text())
+        web_.post('/api/input', {'text': '/exit'})
+        assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+
+    [live_diff] = [message.diff for message in messages if isinstance(message, DiffAdded) and message.id == 'w1']
+    assert '-b\n+z' in live_diff.diff and not live_diff.truncated
+
+    assert isinstance(reloaded_snapshot, Snapshot)
+    [reloaded_item] = [item for item in reloaded_snapshot.items if isinstance(item, Item) and item.id == 'w1']
+    assert reloaded_item.diffs == [live_diff]
+
+    # The saved-transcript path rebuilds the same diff from the side store (populated branch).
+    transcript = web_.portal.call(web_.plugin.service.transcript, web_.shell.session.summary.id)
+    [transcript_item] = [item for item in transcript.items if isinstance(item, Item) and item.id == 'w1']
+    assert transcript_item.diffs == [live_diff]
+
+    round_tripped = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json(web_.shell.session.messages)
+    )
+    [from_json] = [item for item in history_entries(round_tripped) if isinstance(item, Item) and item.id == 'w1']
+    # Retained/fetched history carries no write diff; transcripts rebuild it from the side-store cache.
+    assert from_json.diffs == []
+    assert web_.shell.session.write_diffs is not None
+    entries = history_entries(round_tripped, write_diffs=web_.shell.session.write_diffs.committed_entries())
+    [rebuilt] = [item for item in entries if isinstance(item, Item) and item.id == 'w1']
+    assert rebuilt.diffs == [live_diff]
+
+    # Resume in a fresh runtime: the side store reloads the diff, and the next turn's
+    # whole-conversation rewrite does not wipe the earlier row. A second `make_web` cannot
+    # share this test's tmp_path (its static dir is built once per fixture), so a fresh
+    # `Session` over the same store stands in for the new runtime.
+    assert web_.shell.session.conversations is not None
+    conversation_id = web_.shell.session.summary.id
+    database = web_.shell.session.conversations.database
+    committed = web_.shell.session.write_diffs.committed_entries()
+    assert SqliteWriteDiffs(database=database, conversation_id=conversation_id).load() == committed
+
+    async def resume_and_turn() -> dict[str, tuple[str, str, bool]]:
+        session = Session[None, str](
+            Agent(FunctionModel(stream_function=plain_turns), capabilities=[FileSystem()]),
+            deps=None,
+            conversations=SqliteSessionStore(database=database),
+            workspace=Path.cwd(),
+        )
+        session.write_diffs = WriteDiffs()
+        await session.resume(conversation_id)
+        assert session.write_diffs.committed_entries() == committed, 'resume loads the saved write diffs'
+        await session.prompt('again')
+        assert session.write_diffs.committed_entries() == committed, 'the next turn keeps the earlier diff'
+        return session.write_diffs.committed_entries()
+
+    resumed_committed = web_.portal.call(resume_and_turn)
+    assert resumed_committed == committed
+    assert SqliteWriteDiffs(database=database, conversation_id=conversation_id).load() == committed
+    transcript = web_.portal.call(web_.plugin.service.transcript, conversation_id)
+    [resumed_item] = [item for item in transcript.items if isinstance(item, Item) and item.id == 'w1']
+    assert resumed_item.diffs == [live_diff], 'the earlier overwrite diff survives the resumed turn'
+
+
+def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web: MakeWeb) -> None:
+    """A huge `write_file` overwrite persists the bounded, truncated live diff rather than an unbounded one.
+
+    Not a VCR test: `FunctionModel` drives the turn, with no provider request to record.
+    """
+    # Over `_MAX_DIFF_LINE_PAIRS` (65_536) line pairs so `unified_diff` returns headers only with `truncated=True`.
+    Path('big.py').write_text('old\n' * 300, encoding='utf-8')
+    replacement = 'new\n' * 300
+
+    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield 'Done.'
+        else:
+            yield {
+                0: DeltaToolCall(
+                    name='write_file',
+                    json_args=json.dumps({'path': 'big.py', 'content': replacement}),
+                    tool_call_id='wbig',
+                )
+            }
+
+    web_ = make_web(Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem()]))
+    url = f'/ws?token={TOKEN}&protocol=2'
+    with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
+        socket.receive_text()
+        running = web_.run()
+        web_.post('/api/input', {'text': 'overwrite big.py'})
+        messages, _ = receive_until(socket, TurnEnded)
+        with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as reloaded:
+            reloaded_snapshot = WIRE.validate_json(reloaded.receive_text())
+        web_.post('/api/input', {'text': '/exit'})
+        assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+
+    [live_diff] = [message.diff for message in messages if isinstance(message, DiffAdded) and message.id == 'wbig']
+    assert live_diff.truncated and len(live_diff.diff) <= MAX_EVENT_DIFF_CHARS
+
+    assert isinstance(reloaded_snapshot, Snapshot)
+    [reloaded_item] = [item for item in reloaded_snapshot.items if isinstance(item, Item) and item.id == 'wbig']
+    assert reloaded_item.diffs == [live_diff]
+    # The saved transcript reads the bounded diff back from the side table.
+    transcript = web_.portal.call(web_.plugin.service.transcript, web_.shell.session.summary.id)
+    [saved_item] = [item for item in transcript.items if isinstance(item, Item) and item.id == 'wbig']
+    assert saved_item.diffs == [live_diff]
+
+
+def test_a_reloaded_write_shows_its_saved_diff_only_when_it_succeeded() -> None:
+    """A saved diff shows on a successful write's card, not on a failed one or a write with none saved.
+
+    Not a VCR test: `history_items` reads hand-built messages and sends no provider request.
+    """
+    saved = ('a.py', '--- a/a.py\n+++ b/a.py', True)
+    ids = ('ok', 'failed', 'unsaved')
+    messages = [
+        ModelResponse(
+            parts=[ToolCallPart('write_file', {'path': 'a.py', 'content': 'b\n'}, tool_call_id=id) for id in ids]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('write_file', 'ok', tool_call_id='ok'),
+                ToolReturnPart('write_file', 'no', tool_call_id='failed', outcome='failed'),
+                ToolReturnPart('write_file', 'ok', tool_call_id='unsaved'),
+            ]
+        ),
+    ]
+    items = history_items(messages, write_diffs={'ok': saved, 'failed': saved})
+    assert [item.diffs for item in items] == [
+        [Diff(path='a.py', diff='--- a/a.py\n+++ b/a.py', truncated=True)],
+        [],
+        [],
+    ]
+
+
+def test_reloaded_shell_exit_code_reads_metadata_only() -> None:
+    """`history_items` reads integer `exit_code` from `ToolReturnPart.metadata` and ignores text or malformed values."""
+    cases: dict[str, tuple[str, object, int | None]] = {
+        'failed': ('out\n{"pid": 1, "exit_code": 3}', {'exit_code': 3}, 3),
+        'ok': ('out\n{"pid": 1, "exit_code": 0}', {'exit_code': 0}, 0),
+        'running': ('out\n{"pid": 1, "exit_code": null}', {'exit_code': None}, None),
+        'user-shell': ('Status: completed\n{"exit_code": 2}', None, None),
+        'bool-true': ('out', {'exit_code': True}, None),
+        'bool-false': ('out', {'exit_code': False}, None),
+        'str-code': ('out', {'exit_code': '3'}, None),
+        'float-code': ('out', {'exit_code': 3.5}, None),
+        'empty-meta': ('out', {}, None),
+        'non-mapping': ('out', 'exit_code=3', None),
+        'list-meta': ('out', ['exit_code', 3], None),
+    }
+    messages = [
+        ModelResponse(parts=[ToolCallPart('shell', {'command': key}, tool_call_id=key) for key in cases]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('shell', content, tool_call_id=key, metadata=metadata)
+                for key, (content, metadata, _) in cases.items()
+            ]
+        ),
+    ]
+    assert [(item.id, item.exit_code) for item in history_items(messages)] == [
+        (key, expected) for key, (_, _, expected) in cases.items()
+    ]
+
+
+def test_live_and_reloaded_non_shell_tool_exit_code_metadata_match() -> None:
+    """Any tool returning integer `exit_code` metadata gets the same `Item.exit_code` live and on reload."""
+    call = ToolCallPart('run_tests', {}, tool_call_id='t1')
+    result = ToolReturnPart('run_tests', '1 failed', tool_call_id='t1', metadata={'exit_code': 2})
+    translator = EventTranslator()
+    log = ItemLog()
+    for event in (FunctionToolCallEvent(part=call), FunctionToolResultEvent(part=result)):
+        for message in translator.translate(event):
+            log.apply(message)
+    [live_item] = log.items.values()
+    [reloaded_item] = history_items([ModelResponse(parts=[call]), ModelRequest(parts=[result])])
+    assert live_item.exit_code == reloaded_item.exit_code == 2
 
 
 def test_history_entries_follow_each_turn_with_its_usage_as_usage_reports_it() -> None:
@@ -585,6 +863,46 @@ async def _unused(scope: Scope, receive: Receive, send: Send) -> None:  # pragma
     pass
 
 
+async def test_a_served_port_accepts_connections_before_its_task_starts() -> None:
+    """`serve` returns before uvicorn's task runs, so the socket must already listen: a connection is not refused."""
+    served = WebServer.serve(lambda port: _unused, host='127.0.0.1', port=0)
+    try:
+        socket.create_connection(('127.0.0.1', served.port), timeout=5).close()
+    finally:
+        await served.stop()
+
+
+async def test_an_address_taken_while_serving_is_reported() -> None:
+    """Another socket on `SO_REUSEADDR` that listens first leaves `serve` without the port: it raises, not its task."""
+    other = socket.socket()
+    other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    other.bind(('127.0.0.1', 0))
+
+    def app(port: int) -> ASGIApp:
+        other.listen()
+        return _unused
+
+    try:
+        with pytest.raises(OSError):
+            WebServer.serve(app, host='127.0.0.1', port=other.getsockname()[1])
+    finally:
+        other.close()
+
+
+async def test_stopping_a_server_whose_task_died_frees_its_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`stop` re-raises the task's error and still closes the socket, which listens from `serve` on."""
+
+    async def died(self: uvicorn.Server, sockets: list[socket.socket] | None = None) -> None:
+        raise RuntimeError('died')
+
+    monkeypatch.setattr(uvicorn.Server, 'serve', died)
+    served = WebServer.serve(lambda port: _unused, host='127.0.0.1', port=0)
+    with pytest.raises(RuntimeError, match='died'):
+        await served.stop()
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(('127.0.0.1', served.port), timeout=5)
+
+
 async def test_windows_keeps_its_port_exclusive(monkeypatch: pytest.MonkeyPatch) -> None:
     """Windows' `SO_REUSEADDR` would let another program bind the same port, so it is left off there."""
     monkeypatch.setattr(server_module.sys, 'platform', 'win32')
@@ -657,7 +975,7 @@ async def test_run_web_serves_until_cancelled(resume: bool, tmp_path: Path, monk
 
 
 async def test_run_web_works_in_each_sessions_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`pax --web` works where a session runs: `--resume` starts in its directory, `/workspace` starts one elsewhere.
+    """`pax --web` works where a session runs: `--resume` starts in its directory, `/cd` starts one elsewhere.
 
     The process's working directory never changes.
     """
@@ -688,7 +1006,7 @@ async def test_run_web_works_in_each_sessions_directory(tmp_path: Path, monkeypa
             found = re.search(r'(http://\S+)/\?token=(\S+)', output.getvalue())
             assert found is not None
             async with httpx.AsyncClient(base_url=found[1], headers={HEADER: found[2]}) as client:
-                sent = await client.post('/api/input', json={'text': f'/workspace {launch}'})
+                sent = await client.post('/api/input', json={'text': f'/cd {launch}'})
                 assert sent.json() == {'menu': None}
                 while 'New session in' not in output.getvalue():
                     await anyio.sleep(0.01)
@@ -902,8 +1220,8 @@ def test_web_flag_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: pytes
 
 
 async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`pax --web --agent` runs that agent, with its tools and model, loading no plugin but `web`: in the session Pax
-    starts with, and in a session opened from the browser.
+    """`pax --web --agent` runs that agent, with its tools, model and deps, loading no plugin but `web`: in the session
+    Pax starts with, and in a session opened from the browser.
 
     Their conversations are saved, so the sidebar can resume them, as for the stock agent.
     """
@@ -923,22 +1241,22 @@ async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: 
                 answered.set()
             yield 'Shouted.'
 
-    agent = Agent(FunctionModel(stream_function=respond, model_name='custom'))
+    agent = Agent(FunctionModel(stream_function=respond, model_name='custom'), deps_type=object)
 
-    shouted: list[str] = []
+    shouted: list[tuple[str, object]] = []
 
-    @agent.tool_plain
-    def shout(text: str) -> str:
+    @agent.tool
+    def shout(ctx: RunContext[object], text: str) -> str:
         """Shout `text`."""
-        shouted.append(text)
+        shouted.append((text, ctx.deps))
         return text.upper()
 
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', 'openai:gpt-5')
-    shells: list[SessionRuntime[None, object]] = []
+    shells: list[SessionRuntime[object, object]] = []
 
-    def recording(build: Callable[_P, SessionRuntime[None, object]]) -> Callable[_P, SessionRuntime[None, object]]:
-        def web_session(*args: _P.args, **kwargs: _P.kwargs) -> SessionRuntime[None, object]:
+    def recording(build: Callable[_P, SessionRuntime[object, object]]) -> Callable[_P, SessionRuntime[object, object]]:
+        def web_session(*args: _P.args, **kwargs: _P.kwargs) -> SessionRuntime[object, object]:
             shells.append(build(*args, **kwargs))
             return shells[-1]
 
@@ -957,6 +1275,7 @@ async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: 
                     project=ProjectSettings(),
                     console=Console(file=output, force_terminal=False, width=500),
                     agent=agent,
+                    deps='launch deps',
                 )
             )
             await output.ready.wait()
@@ -991,8 +1310,8 @@ async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: 
             group.cancel_scope.cancel()
     # Only its own tool: the web UI adds no question tool to an agent of your own, nor any stock plugin's tools.
     assert offered == [['shout']] * 4
-    # Both sessions ran the agent's own tool, once each.
-    assert shouted == ['hello', 'hello']
+    # Both sessions ran the agent's own tool, once each, with the launch's deps.
+    assert shouted == [('hello', 'launch deps')] * 2
     # Nor the guidance that tells the model to call it.
     assert not any('ask_user_question' in text for text in instructions)
     assert len(await SqliteSessionStore(database=store.path.with_name('sessions.db')).listing(limit=10)) == 2
@@ -1112,6 +1431,21 @@ def test_web_flag_returns_after_the_web_ui(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr('pydantic_ai_pax.cli.web.run_web', fake_run_web)
     monkeypatch.setattr(sys, 'argv', ['pax', '--web', '--database', str(tmp_path / 'c.db')])
     cli.run()
+
+
+async def test_cancelling_a_browser_wait_still_closes_its_dialog() -> None:
+    dialogs = BrowserDialogs(publish=lambda message: None)
+
+    async def forever(show: Callable[[str], None]) -> None:
+        await anyio.sleep_forever()
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(partial(dialogs.wait, title='Signing in', description='Finish it.', task=forever))
+            await anyio.wait_all_tasks_blocked()
+            assert dialogs.dialogs
+            group.cancel_scope.cancel()
+    assert dialogs.dialogs == [], 'a cancelled wait left browsers behind its modal'
 
 
 async def test_browser_dialogs_back_out_and_cancel_a_wait() -> None:

@@ -14,8 +14,9 @@ from pydantic_ai.messages import InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._warn import warn_argument_ignored
-from pydantic_ai_harness._workspace import RequireWorkspace
+from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
 from pydantic_ai_harness.coder._instructions import (
     BENCHMARK_INSTRUCTIONS,
     Autonomy,
@@ -23,6 +24,7 @@ from pydantic_ai_harness.coder._instructions import (
     model_specific_instructions,
 )
 from pydantic_ai_harness.compaction import ClearToolResults
+from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
@@ -31,7 +33,7 @@ from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
 from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
-from pydantic_ai_harness.tool_output_limits import Band, ToolOutputLimits, Truncate
+from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
 if TYPE_CHECKING:
@@ -50,7 +52,7 @@ class _BoundToolOutputs(ToolOutputLimits[AgentDepsT]):
     id: str | None = None
 
     def get_toolset(self) -> None:
-        """Coder uses bounded truncation, so no spill-retrieval tool is needed."""
+        """No spill-query tools: spills are files in the run's workspace, which `Coder`'s `read_file` and `grep` read."""
         return None
 
 
@@ -125,7 +127,7 @@ after the full-size upload.
 """
 
 MAX_OUTPUT_CHARS = 64000
-"""Characters kept from any tool result."""
+"""Characters of a tool result over which it is spilled to the workspace, and kept if the spill can't be written."""
 
 MAX_FILE_TOOL_RETRIES = 5
 """Consecutive retries each file tool allows before its execution errors come back as plain failures.
@@ -245,9 +247,8 @@ class Coder(CombinedCapability[AgentDepsT]):
     """Autonomous coding with six tools, delegation, and context management, in the run's workspace.
 
     Files and commands go through `ctx.workspace`, and the project directory is
-    its working directory: attach `LocalWorkspace('.')` (or `WindowsWorkspace('.')`
-    on Windows) for a local checkout, or a sandbox provider's capability for
-    untrusted work, alongside `Coder()`. A run without a workspace fails at its
+    its working directory: pass `working_dir` for a local checkout, or attach a
+    sandbox provider's capability for untrusted work alongside `Coder()`. A run without a workspace fails at its
     start. Only the file tools stay inside the workspace root (unless
     `unrestricted_filesystem=True`); `shell` commands are unrestricted, not
     confined to the workspace root, and can outlive runs. When you need
@@ -255,7 +256,10 @@ class Coder(CombinedCapability[AgentDepsT]):
     `shell` calls, or `FileSystem` without `Shell`.
 
     Args:
-        workspace: Deprecated and ignored; attach a workspace capability instead.
+        workspace: Deprecated and ignored; pass `working_dir` or attach a workspace capability instead.
+        working_dir: A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace`
+            on Windows) of its own. For when the agent has no other workspace: a run that also has one fails
+            at its start.
         instructions: Appended to the default instructions.
         autonomy: How far the agent works on its own. This is guidance to the model, not a
             limit on its tools: nothing stops it from editing if it ignores the sentence.
@@ -272,7 +276,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         repo_context: Include `RepoContext`. Pass `False` when the agent binds its
             own, so the instruction files are not loaded twice. Pass a
             `RepoContext` to use it in place of the bundled
-            `RepoContext(walk_up='repo_root')`; e.g. `RepoContext()` loads only the working directory's instruction files.
+            `RepoContext(walk_up='repo_root')`; e.g. `RepoContext(walk_up=None)` loads only the working directory's instruction files.
         sub_agents: Add `delegate_task`, which hands a self-contained sub-task to a
             fresh run of the same agent `Coder` is bound to, including capabilities
             bound next to `Coder`. This requires binding `Coder` with
@@ -309,14 +313,14 @@ class Coder(CombinedCapability[AgentDepsT]):
             usage limit or the run's `timeout=` is about to stop the run. A `delegate_task` child shares
             the parent's budget and can still spend the last request on its own answer, causing the
             parent to raise. Pass a `WrapUpAtLimits` to use it in place of the bundled one, or `False`
-            to leave it out, such as when the agent binds its own (for example, after a capability like
-            `SummarizingCompaction` that spends from the run's usage before a request).
+            to leave it out, such as when the agent binds its own.
     """
 
     def __init__(
         self,
         workspace: str | Path | None = None,
         *,
+        working_dir: str | Path | None = None,
         instructions: str | None = None,
         autonomy: Autonomy = 'high',
         unrestricted_filesystem: bool = False,
@@ -337,8 +341,8 @@ class Coder(CombinedCapability[AgentDepsT]):
             warn_argument_ignored(
                 'Coder',
                 'workspace',
-                "the project directory is the workspace's working directory; attach "
-                f'`LocalWorkspace({str(workspace)!r})` (or a sandbox) alongside `Coder()`.',
+                "the project directory is the workspace's working directory; pass "
+                f'`working_dir={str(workspace)!r}` (or attach a sandbox) instead.',
                 stacklevel=3,
             )
         bundled_repo_context = (
@@ -354,7 +358,9 @@ class Coder(CombinedCapability[AgentDepsT]):
             repo_context=bundled_repo_context,
         )
         capabilities: list[AbstractCapability[AgentDepsT]] = [
-            RequireWorkspace[AgentDepsT]('Coder'),
+            RequireWorkspace[AgentDepsT]('Coder')
+            if working_dir is None
+            else WorkingDirWorkspace[AgentDepsT]('Coder', working_dir),
             _CoderGuidance[AgentDepsT](
                 guidance,
                 delegated_guidance,
@@ -384,11 +390,17 @@ class Coder(CombinedCapability[AgentDepsT]):
                 tool_names |= {*CONTROL_TOOL_NAMES, ASK_PARENT_TOOL_NAME}
             if delegation.dynamic_agents is not None:
                 tool_names.add(CREATE_AGENT_TOOL_NAME)
+        clear_tool_results = ClearToolResults[AgentDepsT]()
         capabilities += [
-            ClearToolResults[AgentDepsT](max_fraction=0.7),
+            # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
+            # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold.
+            FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results),
+            clear_tool_results,
             _BoundToolOutputs[AgentDepsT](
                 id='coder_tool_output_limits',
-                bands=[Band(over=MAX_OUTPUT_CHARS, action=Truncate(max_chars=MAX_OUTPUT_CHARS))],
+                bands=[
+                    Band(over=MAX_OUTPUT_CHARS, action=Spill(then=Truncate(max_chars=MAX_OUTPUT_CHARS))),
+                ],
             ),
             RepairToolArguments[AgentDepsT](),
             _ReportExhaustedRetries[AgentDepsT](),
@@ -402,3 +414,48 @@ class Coder(CombinedCapability[AgentDepsT]):
         if strict is not None:
             capabilities.append(_SetToolStrict[AgentDepsT](strict=strict, tool_names=frozenset(tool_names)))
         super().__init__(capabilities)
+
+    # Core reads this signature for the spec's JSON schema: a spec can turn the bundled parts on or off, but has no
+    # form for a configured part or a `TaskControl`, whose transport is a live object. `*args`/`**kwargs`, which the
+    # schema leaves out, still pass the deprecated `workspace` and a Python spec's `task_control` on. A configured
+    # part passed here from Python still loads, but is typed only on the constructor, so build `Coder(...)` for that.
+    # A subclass loads through the default `from_spec`.
+    @classmethod
+    def from_spec(
+        cls,
+        *args: Any,
+        working_dir: str | None = None,
+        instructions: str | None = None,
+        autonomy: Autonomy = 'high',
+        unrestricted_filesystem: bool = False,
+        repo_context: bool = True,
+        sub_agents: bool = True,
+        agent_folders: str | Sequence[str] | None = None,
+        caching: bool = True,
+        strict: bool | None = False,
+        max_image_side: int | None = MAX_IMAGE_SIDE,
+        detect_loops: bool = True,
+        wrap_up_at_limits: bool = True,
+        **kwargs: Any,
+    ) -> Coder[Any]:
+        """Build from an agent spec, which can turn `Coder`'s bundled parts on or off but not configure them."""
+        return cls(
+            *args,
+            working_dir=working_dir,
+            instructions=instructions,
+            autonomy=autonomy,
+            unrestricted_filesystem=unrestricted_filesystem,
+            repo_context=repo_context,
+            sub_agents=sub_agents,
+            agent_folders=agent_folders,
+            caching=caching,
+            strict=strict,
+            max_image_side=max_image_side,
+            detect_loops=detect_loops,
+            wrap_up_at_limits=wrap_up_at_limits,
+            **kwargs,
+        )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        use_default_from_spec(cls, Coder)

@@ -80,10 +80,12 @@ class OpenAISimulation(Simulation):
         assert isinstance(connection, OpenAIRealtimeConnection)
         request_response = connection._request_response  # pyright: ignore[reportPrivateUsage]
 
-        async def counted(input_indexes: Sequence[int], *, answers: Sequence[int] | None = None) -> None:
+        async def counted(
+            input_indexes: Sequence[int], *, answers: Sequence[int] | None = None, automatic: bool = False
+        ) -> None:
             if connection._response_active:  # pyright: ignore[reportPrivateUsage]
                 self.deferred_requests += len(input_indexes)
-            await request_response(input_indexes, answers=answers)
+            await request_response(input_indexes, answers=answers, automatic=automatic)
 
         connection._request_response = counted  # pyright: ignore[reportPrivateUsage]
         create_response = connection._create_response  # pyright: ignore[reportPrivateUsage]

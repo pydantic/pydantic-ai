@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import logging
 import os
 import re
@@ -42,7 +43,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
 from pydantic_ai_harness.step_persistence.conversations import process_running
@@ -151,6 +151,10 @@ class DelegationTask:
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     delivered: bool = False
+    cancelled_by_parent: bool = False
+    """Whether the task's parent cancelled it with `cancel_task`, saved so an owner that settles it after a process
+    exit doesn't report a `cancelled` outcome back to the parent that already knows. `False` in a task saved by an
+    older version."""
     generation: int = 1
     run_id: str = field(default_factory=lambda: uuid4().hex)
     owner_pid: int | None = None
@@ -328,7 +332,7 @@ def _valid_identity(record: DelegationTask, file_name: str) -> bool:
 
 async def _read(path: anyio.Path) -> DelegationTask:
     """A saved task, checked to have the identity its file name gives it."""
-    record = _ADAPTER.validate_json(await path.read_bytes(), context=STORED_HISTORY_CONTEXT)
+    record = _ADAPTER.validate_json(await path.read_bytes())
     if not _valid_identity(record, path.name):
         raise ValueError(f'Invalid saved task identity in {path.name!r}')
     return record
@@ -378,7 +382,7 @@ _INDEX_ADAPTER = TypeAdapter(_Index)
 def _read_index(directory: Path) -> dict[str, _IndexEntry]:
     """The entries of `directory`'s index, or none when it is missing, damaged, or from another version."""
     try:
-        index = _INDEX_ADAPTER.validate_json((directory / _INDEX).read_bytes(), context=STORED_HISTORY_CONTEXT)
+        index = _INDEX_ADAPTER.validate_json((directory / _INDEX).read_bytes())
     except (OSError, ValidationError):
         return {}
     return index.tasks if index.version == _INDEX_VERSION else {}
@@ -432,6 +436,11 @@ class _IndexedReader:
             entry = _IndexEntry.of(record, stat)
         self.entries[path.stem] = entry
         return entry.task
+
+
+def _digest(record: DelegationTask) -> bytes:
+    """A short digest of `record` as saved, to tell whether it changed since."""
+    return hashlib.blake2b(_ADAPTER.dump_json(record), digest_size=16).digest()
 
 
 def _ancestry_loops(record: DelegationTask, tasks: Mapping[str, DelegationTask]) -> bool:
@@ -535,10 +544,10 @@ class DelegationTasks:
         self._index_lock = anyio.Lock()
         self._holding: set[str] = set()
         """Settling tasks whose history `save` keeps in memory until their observers have been told."""
-        self._history_on_disk: dict[str, tuple[Path, bytes]] = {}
+        self._history_on_disk: dict[str, bytes] = {}
         """Each settled task whose history is kept in its saved file only, so idle histories don't fill memory.
 
-        Maps its ID to that file and to the rest of the task as saved, so closing saves only a task changed since.
+        Maps its ID to a digest of the rest of the task as saved, so closing saves only a task changed since.
         """
         self._questions: dict[str, _Question] = {}
         self._queued_questions: dict[str, str] = {}
@@ -655,8 +664,9 @@ class DelegationTasks:
                     # Its process still runs it and saves it, so this owner neither shows nor writes it.
                     continue
                 await self._settle_interrupted(record)
+                self._withhold_cancelled_report(record)
             else:
-                self._history_on_disk[record.id] = (directory / f'{record.id}.json', _ADAPTER.dump_json(record))
+                self._history_on_disk[record.id] = _digest(record)
             self.records[record.id] = record
 
     async def _settle_interrupted(self, record: DelegationTask) -> None:
@@ -759,22 +769,32 @@ class DelegationTasks:
         if self.directory is not None:
             if not _SAFE_ID.fullmatch(record.id):
                 raise ValueError('Invalid task identity')
-            async with self._save_locks.setdefault(record.id, anyio.Lock()):
-                destination = anyio.Path(self.directory / f'{record.id}.json')
-                temporary = anyio.Path(self.directory / f'{record.id}.tmp')
-                if (saved := self._saved_history(record)) is not None:
-                    record.messages = (await _read(anyio.Path(saved))).messages
-                self._history_on_disk.pop(record.id, None)
-                record.owner_pid = os.getpid() if record.status == 'running' else None
-                record.usage = _history_usage(record.messages) if record.status == 'finished' else None
-                await temporary.write_bytes(_ADAPTER.dump_json(record))
-                # Taken before the replace, so it is this content's even if another process replaces it next.
-                stat = await temporary.stat()
-                await temporary.replace(destination)
-                if record.status == 'finished':
-                    entry = _IndexEntry.of(record, stat)
-                    async with self._index_lock:
-                        await to_thread.run_sync(_update_index, self.directory, entry)
+            lock = self._save_locks.setdefault(record.id, anyio.Lock())
+            try:
+                async with lock:
+                    destination = anyio.Path(self.directory / f'{record.id}.json')
+                    temporary = anyio.Path(self.directory / f'{record.id}.tmp')
+                    if (saved := self._saved_history(record)) is not None:
+                        record.messages = (await _read(anyio.Path(saved))).messages
+                    self._history_on_disk.pop(record.id, None)
+                    record.owner_pid = os.getpid() if record.status == 'running' else None
+                    record.usage = _history_usage(record.messages) if record.status == 'finished' else None
+                    await temporary.write_bytes(_ADAPTER.dump_json(record))
+                    # Taken before the replace, so it is this content's even if another process replaces it next.
+                    stat = await temporary.stat()
+                    await temporary.replace(destination)
+                    if record.status == 'finished':
+                        entry = _IndexEntry.of(record, stat)
+                        async with self._index_lock:
+                            await to_thread.run_sync(_update_index, self.directory, entry)
+            finally:
+                # Nothing holds or waits for it, so the next save makes its own.
+                if (
+                    self._save_locks.get(record.id) is lock
+                    and not lock.locked()
+                    and not lock.statistics().tasks_waiting
+                ):
+                    self._save_locks.pop(record.id, None)
 
     @contextmanager
     def _holding_history(self, record: DelegationTask) -> Generator[None]:
@@ -789,7 +809,7 @@ class DelegationTasks:
         """Keep a settled, saved task's history in its file only."""
         if self.directory is not None and record.status == 'finished':
             record.messages = []
-            self._history_on_disk[record.id] = (self.directory / f'{record.id}.json', _ADAPTER.dump_json(record))
+            self._history_on_disk[record.id] = _digest(record)
 
     async def restore(self, record: DelegationTask) -> bool:
         """Add a finished task made elsewhere, such as one imported from another agent's session.
@@ -860,7 +880,6 @@ class DelegationTasks:
             resumable=resumable,
             working_directory=working_directory,
         )
-        release = self._released[record.id] = asyncio.Event()  # noqa: TID251  (not converted to anyio yet)
         # Persist acceptance before scheduling: cancellation here cannot leave an orphan worker.
         try:
             await self.save(record)
@@ -875,26 +894,39 @@ class DelegationTasks:
                 await self.save(record)
             return f'Task {record.id} was stopped before execution.'
         worker = await self._schedule(record, run, self._tracker(in_flight))
-        if background:
+        # Also when `background` released it before it was scheduled.
+        if record.background:
             return self._receipt(record)
-        waiter = asyncio.create_task(release.wait(), name=f'delegate-wait-{record.id}')
+        async with self._release_waiter(record.id) as waiter:
+            try:
+                await asyncio.wait((worker, waiter), return_when=asyncio.FIRST_COMPLETED)
+                if worker.done():
+                    output = (
+                        f'Task {record.id} (cancelled): stopped before execution.'
+                        if worker.cancelled()
+                        else await worker
+                    )
+                    record.delivered = True
+                    await self.save(record)
+                    return output
+                return self._receipt(record)
+            except asyncio.CancelledError:
+                if not record.background:
+                    worker.cancel()
+                    with anyio.move_on_after(10, shield=True):
+                        await asyncio.gather(worker, return_exceptions=True)
+                raise
+
+    @asynccontextmanager
+    async def _release_waiter(self, task_id: str) -> AsyncGenerator[asyncio.Task[bool]]:
+        """A wait that `background` ends, for the foreground delegation of `task_id` while the block runs."""
+        release = self._released[task_id] = asyncio.Event()  # noqa: TID251  (not converted to anyio yet)
+        waiter = asyncio.create_task(release.wait(), name=f'delegate-wait-{task_id}')
         try:
-            await asyncio.wait((worker, waiter), return_when=asyncio.FIRST_COMPLETED)
-            if worker.done():
-                output = (
-                    f'Task {record.id} (cancelled): stopped before execution.' if worker.cancelled() else await worker
-                )
-                record.delivered = True
-                await self.save(record)
-                return output
-            return self._receipt(record)
-        except asyncio.CancelledError:
-            if not record.background:
-                worker.cancel()
-                with anyio.move_on_after(10, shield=True):
-                    await asyncio.gather(worker, return_exceptions=True)
-            raise
+            yield waiter
         finally:
+            if self._released.get(task_id) is release:
+                del self._released[task_id]
             waiter.cancel()
             with anyio.move_on_after(5, shield=True):
                 await asyncio.gather(waiter, return_exceptions=True)
@@ -913,12 +945,18 @@ class DelegationTasks:
         self._workers[record.id] = worker
         # A worker cancelled before it ran settles nothing itself.
         worker.add_done_callback(lambda _: self._untrack(record.id, worker))
+        worker.add_done_callback(lambda _: self._forget_done())
         try:
             self._track(tracker, record)
         except UserError:
             await self.cancel(record.id, user=False)
             raise
         return worker
+
+    def _forget_done(self) -> None:
+        """Drop done workers, leaving any a resume has started since."""
+        self._workers = {task_id: worker for task_id, worker in self._workers.items() if not worker.done()}
+        self._stopping.intersection_update(self._workers)
 
     def _track(self, tracker: _Tracker | None, record: DelegationTask) -> None:
         """Track `record`'s worker with `tracker`, if given.
@@ -1027,6 +1065,7 @@ class DelegationTasks:
             record.started_at, record.delivered = time.time(), False
             self._stopping.discard(record.id)
             self._stops.discard(record.id)
+            record.cancelled_by_parent = False
             self._unsteered.pop(record.id, None)
             record.generation += 1
             record.run_id = uuid4().hex
@@ -1089,6 +1128,7 @@ class DelegationTasks:
             self._live.pop(record.id, None)
             self._stops.discard(record.id)
             record.status, record.finished_at = 'finished', time.time()
+            self._withhold_cancelled_report(record)
             # A cancelled/failed parent cannot leave descendants without an observer.
             if record.outcome != 'ok':
                 for child in tuple(self.records.values()):
@@ -1122,7 +1162,8 @@ class DelegationTasks:
             raise ValueError('This workspace cannot outlive its parent run')
         if record.status == 'running':
             record.background = True
-            self._released[task_id].set()
+            if (release := self._released.get(task_id)) is not None:
+                release.set()
 
     async def cancel(self, task_id: str, *, user: bool = True) -> None:
         """Stop and drain this child and descendants, leaving unrelated siblings running."""
@@ -1140,6 +1181,7 @@ class DelegationTasks:
                 # Its run never started to read steering sent meanwhile.
                 self._unsteered.pop(task_id, None)
                 self._settle_unstarted(record)
+                self._withhold_cancelled_report(record)
                 await self.notify(record)
             await self.save(record)
         if cleanup.cancel_called:
@@ -1194,7 +1236,7 @@ class DelegationTasks:
         """
         record = self.records[task_id]
         if (path := self._saved_history(record)) is not None:
-            return _ADAPTER.validate_json(path.read_bytes(), context=STORED_HISTORY_CONTEXT).messages
+            return _ADAPTER.validate_json(path.read_bytes()).messages
         return copy.deepcopy(record.messages)
 
     def usage(self, task_id: str) -> RunUsage:
@@ -1216,13 +1258,14 @@ class DelegationTasks:
 
         History a caller has set on the record since replaces the saved one.
         """
-        saved = None if record.messages else self._history_on_disk.get(record.id)
-        return None if saved is None else saved[0]
+        if self.directory is None or record.messages or record.id not in self._history_on_disk:
+            return None
+        return self.directory / f'{record.id}.json'
 
     def _unchanged_since_saved(self, record: DelegationTask) -> bool:
         """Whether `record`'s history is in its saved file only and the rest of it is as saved there."""
         saved = None if record.messages else self._history_on_disk.get(record.id)
-        return saved is not None and _ADAPTER.dump_json(record) == saved[1]
+        return saved is not None and _digest(record) == saved
 
     async def allow_resume(self, task_id: str) -> None:
         """Explicit user authorization to resume a stopped, resumable child."""
@@ -1457,6 +1500,25 @@ class DelegationTasks:
         question = self._questions.get(task_id)
         if question is not None and not question.answer.done():
             self._resolve(task_id, question, CANCELLED_ANSWER)
+
+    def cancelling(self, task_id: str, *, by: str | None) -> bool:
+        """Note that `by` (a task's id, or `None` for the run) cancelled this child with `cancel_task`.
+
+        When `by` is the child's parent, a `cancelled` outcome isn't reported back to it: it already knows, and
+        a report queued as its run ends would turn its output into another turn. A report of any other outcome,
+        such as a child that finished before it stopped, is still delivered. Set in memory only, so it can't hold
+        up the stop: returns whether it changed, for the caller to save the task once the stop is sent, so an owner
+        that settles it after a process exit withholds the report too.
+        """
+        record = self.records[task_id]
+        if by != record.parent_id or record.cancelled_by_parent:
+            return False
+        record.cancelled_by_parent = True
+        return True
+
+    def _withhold_cancelled_report(self, record: DelegationTask) -> None:
+        if record.outcome == 'cancelled' and record.cancelled_by_parent:
+            record.delivered = True
 
     def stop_requested(self, task_id: str) -> bool:
         """Whether `request_stop` asked this child to stop."""
