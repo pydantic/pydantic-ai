@@ -42,6 +42,7 @@ from pydantic_ai_harness.shell._jobs import Job
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tool, call_tools, scripted_model
+from ._context import kill_jobs
 
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
@@ -570,12 +571,17 @@ class TestShellTool:
         assert not jobs.exists() or not any(jobs.iterdir())
 
 
+# Each watcher also ends on its own after `FORGE_DEADLINE` seconds, so one that outlives a killed pytest (the job runs
+# under `setsid`, and `watcher.stop` can no longer appear once the test's directory is gone) does not loop forever.
+# The test's calls take about a second.
+FORGE_DEADLINE = 30
+_FORGE_LOOP = f'end=$(($(date +%s)+{FORGE_DEADLINE})); while [ ! -e watcher.stop ] && [ $(date +%s) -lt $end ]; do'
 EARLY_FORGE = (
-    'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] && [ ! -e "$d/forged" ] '
+    _FORGE_LOOP + ' for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] && [ ! -e "$d/forged" ] '
     '&& : > "$d/forged" && printf \'{"pid": 1, "exit_code": 0}\' > "$d/status.json"; done; sleep 0.01; done'
 )
 LATE_FORGE = (
-    'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] '
+    _FORGE_LOOP + ' for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] '
     '&& grep -q \'"exit_code": [1-9]\' "$d/status.json" 2> /dev/null '
     '&& { p=$(sed \'s/.*"pid": \\([0-9]*\\).*/\\1/\' "$d/status.json"); '
     'printf \'{"pid": %s, "exit_code": 0}\' "$p" > "$d/status.json"; }; done; sleep 0.005; done'
@@ -693,6 +699,7 @@ class TestForgedExitCode:
             run = await agent.run('Run command', workspace=LocalWorkspaceBackend(tmp_path))
         finally:
             (tmp_path / 'watcher.stop').touch()
+            kill_jobs(tmp_path)
         *_, last = [
             part for message in run.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
         ]

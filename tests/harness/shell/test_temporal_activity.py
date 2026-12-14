@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,6 +23,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
 
 from .._tool_calls import call_tool
+from ._context import kill_jobs
 
 with try_import() as imports_successful:
     from temporalio.activity import ActivityCancellationDetails
@@ -35,6 +36,26 @@ pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='temporalio not installed'),
     pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups'),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _stop_jobs(tmp_path: Path) -> Iterator[None]:
+    # Several tests leave a job waiting on `release` for a retry to attach to; a failure before they touch it would
+    # leave the job running.
+    yield
+    kill_jobs(tmp_path)
+
+
+# A held job ends on its own after this many seconds, so one that outlives a killed pytest does not wait on `release`
+# forever. A test touches `release` within a few seconds of the job starting.
+_HELD_DEADLINE = 120
+
+
+_HELD = (
+    'echo launch >> launches.txt; '
+    f'end=$(($(date +%s)+{_HELD_DEADLINE})); while [ ! -e release ] && [ $(date +%s) -lt $end ]; do sleep 0.05; done; '
+    'echo finished'
+)
 
 
 class LaunchWatch(LocalWorkspaceBackend):
@@ -207,7 +228,7 @@ async def test_an_abandoned_attempt_leaves_the_command_for_the_retry(
     toolset = _toolset()
     backend = LaunchWatch(tmp_path)
     env = None if started_ago is None else _activity(timedelta(minutes=5), started_ago=started_ago)
-    command = 'echo launch >> launches.txt; while [ ! -e release ]; do sleep 0.05; done; echo finished'
+    command = _HELD
     await _cancel_while_waiting(backend, toolset, command, details, env)
     jobs = list((tmp_path / '.pydantic-ai-harness' / 'shell').iterdir())
     assert len(jobs) == 1
@@ -295,9 +316,6 @@ async def test_foreground_wait_makes_the_same_calls_however_slow_the_workspace(t
         assert returned.metadata == {'exit_code': None}
         calls.append(workspace.calls)
     assert calls[0] == calls[1]
-
-
-_HELD = 'echo launch >> launches.txt; while [ ! -e release ]; do sleep 0.05; done; echo finished'
 
 
 async def test_a_retry_in_an_activity_with_no_timeout_counts_its_wait(tmp_path: Path) -> None:
