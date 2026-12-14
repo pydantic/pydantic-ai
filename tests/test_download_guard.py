@@ -71,8 +71,10 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     ),
     'pydantic_ai/providers/_openai_compatible.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/anthropic.py': 'Model provider client; the caller supplies `http_client=`.',
+    'pydantic_ai/providers/assemblyai.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/cloudflare.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/cohere.py': 'Legacy `httpx` model provider client; caller configures `http_client=`.',
+    'pydantic_ai/providers/deepgram.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/elevenlabs.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/github.py': 'Legacy `httpx` model provider client; caller configures `http_client=`.',
     'pydantic_ai/providers/google.py': 'Model provider client; the caller supplies `http_client=`.',
@@ -83,6 +85,10 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     'pydantic_ai/retries.py': (
         'Retrying transport wrappers (`AsyncHTTPX2TenacityTransport`, `HTTPX2TenacityTransport`, and legacy `httpx` '
         'equivalents), configured explicitly by the caller.'
+    ),
+    'pydantic_ai/transcription/google.py': (
+        'Speech-to-Text v2 API client targeting Google or a validated HTTPS `base_url=`, or a caller-supplied '
+        '`http_client=`; audio URLs download via `safe_download`.'
     ),
     'pydantic_ai/ui/_web/app.py': 'The web UI fetches its own static assets from its own base URL, not a model URL.',
     'pydantic_ai_harness/localstack/_container.py': 'Polls the LocalStack container this process started on loopback.',
