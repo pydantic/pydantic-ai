@@ -484,6 +484,10 @@ def _bedrock_voices(body: dict[str, Any]) -> Iterator[tuple[Voice, str]]:
                     yield role, text
 
 
+_INTERACTIONS_ASSISTANT_STEPS = frozenset({'model_output', 'thought', 'function_call'})
+"""The step types the model itself produces; any other type in an Interactions request is a wire-format change."""
+
+
 def _interactions_voices(body: dict[str, Any]) -> Iterator[tuple[Voice, str]]:
     for text in _texts(body.get('system_instruction')):
         yield 'system', text
@@ -495,6 +499,8 @@ def _interactions_voices(body: dict[str, Any]) -> Iterator[tuple[Voice, str]]:
             for text in _texts(step.get('result')):
                 yield 'tool', text
         else:
+            # Fail closed, as `_xai_voices` does: a step type not listed here is not read as the model's own turn.
+            assert step['type'] in _INTERACTIONS_ASSISTANT_STEPS, step['type']
             for text in _texts(step.get('content')):
                 yield 'assistant', text
 
