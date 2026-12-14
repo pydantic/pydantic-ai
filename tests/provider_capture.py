@@ -346,8 +346,8 @@ async def capture(
 ) -> CapturedRequest:
     """The request body `provider`'s model builds for `messages`, through its `prepare_messages` and `request`.
 
-    `params` are the request parameters a run sent, so the tools it offered are on the wire too. `profile` replaces the
-    model's own, for instance to send it with or without `supports_inline_system_prompts`.
+    `params` are the request parameters a run sent, so the tools it offered are on the wire too.
+    `profile` is merged over the model's own, for instance to send it with or without `supports_inline_system_prompts`.
     """
     if not _INSTALLED[provider]():
         pytest.skip(f'the {provider} extra is not installed')

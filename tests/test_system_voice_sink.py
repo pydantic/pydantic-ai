@@ -4,7 +4,7 @@
 that sends lowered text as a system message, and run a history with text at every authority and in every channel
 through each way `prepare_messages` places system messages.
 
-The wire half, at the end, reads the same check at what each provider's adapter builds from such a history: one run in
+The all-authorities wire run, at the end, reads the same check at what each provider's adapter builds from such a history: one run in
 which an `'operator'`, a `'user'` and a `'none'` capability all speak, under both profile variants.
 
 Not VCR tests: the check runs inside `Model.prepare_messages`, before any adapter builds a provider request, so no
