@@ -1409,29 +1409,61 @@ def is_provider_file_url(url: str) -> bool:
     `http(s)` URL on a host in `_PROVIDER_FILE_HOSTS` or a subdomain of one, compared case-insensitively in its IDNA
     form. A URL that can't be parsed, or whose host has no IDNA form or is longer than a DNS name can be, matches too.
     """
+    host = _comparable_http_host(url)
+    return host is None or _on_any_host(host, _PROVIDER_FILE_HOSTS)
+
+
+_YOUTUBE_HOSTS = ('youtube.com', 'youtu.be')
+"""Hosts whose videos `GoogleModel` sends to Google as a `file_uri` for Google to fetch.
+
+Broader than `VideoUrl.is_youtube`, which matches four exact hosts: on Google Cloud every `FileUrl` without
+`force_download` is sent as a `file_uri`, so any subdomain or spelling of these hosts is matched here.
+"""
+
+
+def is_youtube_url(url: str) -> bool:
+    """Whether `url` is an `http(s)` URL on a YouTube host or a subdomain of one, compared as `is_provider_file_url` does.
+
+    `GoogleModel` sends a YouTube video to Google as a `file_uri`, and on Google Cloud, Google fetches it with the
+    application's credentials. So a client-submitted one is kept only when the application opts in, like a provider
+    file URL. A URL `is_provider_file_url` matches because its host can't be compared isn't matched here.
+    """
+    host = _comparable_http_host(url)
+    return host is not None and _on_any_host(host, _YOUTUBE_HOSTS)
+
+
+def _comparable_http_host(url: str) -> str | None:
+    """The host of an `http(s)` URL, lower-cased in its IDNA form without a trailing dot.
+
+    `None` when there is none to compare: a URL that can't be parsed, one whose scheme isn't `http` or `https` or that
+    has no host, or one whose host has no IDNA form or is longer than a DNS name can be.
+    """
     try:
         parsed = urlparse(url)
         host = parsed.hostname
     except ValueError:
-        return True
+        return None
     if parsed.scheme.lower() not in ('http', 'https') or not host or '\\' in parsed.netloc:
-        return True
+        return None
     # Each character of a DNS name takes at most 12 characters percent-encoded (4 UTF-8 bytes), so a longer host is
     # rejected before decoding copies it.
     if len(host) > 12 * _MAX_HOST_LENGTH:
-        return True
+        return None
     host = unquote(host)
     if len(host) > _MAX_HOST_LENGTH:
         # No longer than a DNS name can be, and the IDNA codec's time grows faster than the host's length.
-        return True
+        return None
     try:
         # The IDNA form, so a host written with full-width letters or an ideographic full stop compares as the
         # host it resolves to.
         host = host.encode('idna').decode('ascii')
     except UnicodeError:
-        return True
-    host = host.rstrip('.').lower()
-    return any(host == known or host.endswith(f'.{known}') for known in _PROVIDER_FILE_HOSTS)
+        return None
+    return host.rstrip('.').lower()
+
+
+def _on_any_host(host: str, known_hosts: tuple[str, ...]) -> bool:
+    return any(host == known or host.endswith(f'.{known}') for known in known_hosts)
 
 
 def host_derived_id(url: str) -> str | None:

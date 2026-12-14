@@ -1451,8 +1451,9 @@ def _check_file_provenance(value: Any) -> Any:
 
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
     mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: a URL that
-    isn't a provider file URL (see `_utils.is_provider_file_url`), with `force_download` reset. An `UploadedFile`
-    or a provider file URL, such as a non-HTTP one, stays a mapping.
+    isn't a provider file URL or a YouTube URL (see `_utils.is_provider_file_url` and `_utils.is_youtube_url`),
+    with `force_download` reset. An `UploadedFile`, a provider file URL, such as a non-HTTP one, or a YouTube
+    URL stays a mapping.
     """
     record = _loaded_file_digests.get()
     if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
@@ -1460,7 +1461,12 @@ def _check_file_provenance(value: Any) -> Any:
     mapping = cast(Mapping[str, Any], value)
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
-        if mapping.get('kind') == 'uploaded-file' or not isinstance(url, str) or _utils.is_provider_file_url(url):
+        if (
+            mapping.get('kind') == 'uploaded-file'
+            or not isinstance(url, str)
+            or _utils.is_provider_file_url(url)
+            or _utils.is_youtube_url(url)
+        ):
             raise PydanticCustomError('unrecorded_file', 'Not a file this tool result recorded')
         if mapping.get('force_download', False) is not False:
             return {**mapping, 'force_download': False}
@@ -4054,7 +4060,9 @@ class ToolAvailabilityDeltaPart:
 class CapabilityLoadDeltaPart:
     """Records a change to the set of loaded [on-demand capabilities](../capabilities/on-demand.md) at this point, without a `load_capability` call.
 
-    Additions only, in `loaded`: unloading a capability isn't supported yet.
+    Loads are in `loaded`, and unloads in `unloaded`: a capability a
+    [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops returning is unloaded
+    by one on the request of the step it left at, so if it's returned again later, it has to be loaded again.
 
     [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] records one on the request after the
     tool call that loaded the capability, followed by a
@@ -4065,11 +4073,14 @@ class CapabilityLoadDeltaPart:
     and its model settings and hooks apply.
 
     Never sent to the model: `prepare_messages` drops it, and the model sees the capability's instructions and
-    tools instead.
+    tools instead, or, for an unload, its instructions withdrawn, its tools gone, and the catalog's change.
     """
 
     loaded: list[str] = field(default_factory=lambda: [])
     """IDs of the capabilities loaded at this point in history, in load order."""
+
+    unloaded: list[str] = field(default_factory=lambda: [])
+    """IDs of the capabilities unloaded at this point in history, ahead of any in `loaded`."""
 
     tool_call_id: str | None = None
     """The tool call being handled when the capabilities were loaded, if any."""
@@ -4079,7 +4090,12 @@ class CapabilityLoadDeltaPart:
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: capability IDs aren't user content, so they're always recorded."""
-        changes = ', '.join(f'+{capability_id}' for capability_id in self.loaded)
+        changes = ', '.join(
+            [
+                *(f'-{capability_id}' for capability_id in self.unloaded),
+                *(f'+{capability_id}' for capability_id in self.loaded),
+            ]
+        )
         return [
             _otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}', kind=self.part_kind)
         ]
@@ -7370,8 +7386,10 @@ def sanitize_messages(
       `strip_system_prompts=False`). The system prompt is the server's to own; a client that can inject one can
       override the agent's behavior. [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s are always
       dropped: the UI adapters never send one to a client, one can speak in the system voice, and its content
-      isn't checked like a user prompt's. If stripping leaves a `ModelRequest` with no
-      parts, the request is dropped from history entirely.
+      isn't checked like a user prompt's. A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]
+      always has `unloaded` reset, and is dropped if it loads nothing: the server enforces an unload from the history
+      it holds, so a client can't unload a capability. If stripping leaves a `ModelRequest` with no parts, the
+      request is dropped from history entirely.
       [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s are kept, so the model still
       sees why it corrected itself: feedback that reaches the model in the user voice is kept as
       sent, since a client can write user text anyway, and `'no_output'` feedback, the one cause
@@ -7404,8 +7422,8 @@ def sanitize_messages(
     - [`FileUrl`][pydantic_ai.messages.FileUrl] parts that name a file some model passes on for its provider to
       resolve with the application's credentials, unless `allow_uploaded_files=True`, just like an `UploadedFile`:
       Gemini Files API URLs in any form, including a bare `files/<id>` name, Cloud Storage URLs on
-      `storage.googleapis.com`, and any URL without a scheme. Ordinary public `http(s)` URLs are kept. A non-HTTP
-      scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
+      `storage.googleapis.com`, YouTube URLs, and any URL without a scheme. Other public `http(s)` URLs are kept.
+      A non-HTTP scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
     - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref], resetting it
       to `None` (disable with `strip_workspace_refs=False`). The most recent reference in history is
       otherwise offered to a capability's `get_workspace`, so a client that can set it could point a
@@ -7688,8 +7706,8 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
     if context.dropped_provider_file_urls:
         warnings.warn(
             f'{len(context.dropped_provider_file_urls)} client-submitted file URL(s) naming a file the model provider '
-            f"resolves with the application's credentials, such as a Gemini Files API or Cloud Storage URL, or a "
-            f'URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
+            f"resolves with the application's credentials, such as a Gemini Files API, Cloud Storage or YouTube URL, or "
+            f'a URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
             f'uploaded file, such a reference should only be accepted from trusted clients. To keep them, set '
             f'`allow_uploaded_files=True`, or pass them on trusted server-side `message_history` directly to '
             f'`Agent.run`.',
@@ -7871,6 +7889,8 @@ def _sanitize_request_parts(
         if isinstance(part, CapabilityPart):
             dropped_capability_part = True
             continue
+        if (part := _without_client_unload(part)) is None:
+            continue
         if strip_system_prompts and isinstance(part, SystemPromptPart | InstructionDeltaPart | InstructionBaselinePart):
             stripped_system_prompt = True
             continue
@@ -7906,6 +7926,17 @@ def _sanitize_request_parts(
         else:
             new_parts.append(part)
     return new_parts, stripped_system_prompt, dropped_capability_part
+
+
+def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
+    """`part` without the unload a client-supplied `CapabilityLoadDeltaPart` records, or `None` if it loads nothing.
+
+    The server enforces an unload from the history it holds, so a client's record of one is never taken, whatever the
+    options: it could otherwise deactivate a capability the server loaded, a guardrail included.
+    """
+    if not isinstance(part, CapabilityLoadDeltaPart) or not part.unloaded:
+        return part
+    return replace(part, unloaded=[]) if part.loaded else None
 
 
 def _filter_user_content(
@@ -7982,7 +8013,7 @@ def _keeps_file_url(
 
     One whose scheme isn't in `allowed_file_url_schemes` is dropped and its scheme added to `disallowed_schemes`. Unless
     `allow_uploaded_files` is set, one some model passes on for its provider to resolve with the application's
-    credentials, such as a Gemini Files API URL or a bare `files/<id>` name, is dropped like an
+    credentials, such as a Gemini Files API URL, a bare `files/<id>` name or a YouTube video, is dropped like an
     [`UploadedFile`][pydantic_ai.messages.UploadedFile] and added to `dropped_provider_file_urls`. A non-HTTP scheme
     that `allowed_file_url_schemes` lists is the application's own opt-in for those references, so it is kept.
     """
@@ -7990,7 +8021,11 @@ def _keeps_file_url(
     if scheme and scheme not in allowed_file_url_schemes:
         disallowed_schemes.add(scheme)
         return False
-    if not allow_uploaded_files and scheme in ('', 'http', 'https') and _utils.is_provider_file_url(item.url):
+    if (
+        not allow_uploaded_files
+        and scheme in ('', 'http', 'https')
+        and (_utils.is_provider_file_url(item.url) or _utils.is_youtube_url(item.url))
+    ):
         dropped_provider_file_urls.append(item)
         return False
     return True

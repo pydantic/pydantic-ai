@@ -73,6 +73,8 @@ Unlike OpenAI's reasoning models, Muse accepts `temperature` and `top_p` while r
 
 Meta only accepts `tool_choice='auto'`. When Pydantic AI would force a tool itself, such as an [output tool](../output.md#tool-output), it falls back to `'auto'`. An explicit forcing `tool_choice` (`'required'` or specific tools) raises a `UserError`, and `tool_choice='none'` is rejected by the API: it's sent as `'none'`, or as an `allowed_tools` restriction to the output tools when the Responses API has some, and the API only takes `'auto'`.
 
+Muse models used through [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] on an OpenAI-compatible API, such as the [Pydantic AI Gateway](../gateway.md)'s `doubleword` route, also fall back to `'auto'`, and an explicit forcing `tool_choice` raises a `UserError`.
+
 ## Web search
 
 Muse supports the [`WebSearchTool`][pydantic_ai.native_tools.WebSearchTool], billed per search on top of token usage.

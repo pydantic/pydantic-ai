@@ -319,13 +319,9 @@ _PPTX_NOT_JUDGED = {'document.pptx'}
 """`DocumentMediaType` doesn't list PPTX, so the profile can't judge it, though these adapters refuse it."""
 
 KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
-    # The Gemini API reads TIFF now; it rejected it when the profile was written (2026-11-04).
-    'google_gemini3': {'image.tiff'},
-    'google_interactions': {'image.tiff'},
     # Vertex AI rejects Office documents for `gemini-3-flash-preview`; over Interactions, text documents too.
     'google_vertex': {'document.docx', 'document.xlsx', 'document.pptx'},
     'google_vertex_interactions': {
-        'image.tiff',
         'document.txt',
         'document.md',
         'document.html',
