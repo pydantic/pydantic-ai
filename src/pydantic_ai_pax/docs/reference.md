@@ -2786,16 +2786,17 @@ not the filesystem the file tools act on there.
   replace the content of.
 - **Read-only:** `read_file` registered but `write_file` missing, `read_only`,
   `read_only_patterns` set, a `ToolGuardrail`, `ToolCallJudge`, or `Permissions`
-  ask/deny rule (without a `command` filter) that checks or hides `write_file`,
+  ask/deny rule, managed or not (without a `command` filter), that checks or hides `write_file`,
   `edit_file`, `create_directory`, `shell`, or `run_code`, or an
   `.approval_required()` wrapper gating one of those writing tools without
   `read_file`. Any bound `Permissions` in `read-only` mode (the session's,
   the agent's own, or a plugin's) also mounts it read-only for that run, and so does
   one with protected paths outside `full`, such as the session's under `auto`,
-  since `pathlib` could change Pax's settings without asking.
+  since `pathlib` could change Pax's settings without asking, and one whose
+  `max_mode` is a function, which could tighten it before the turn ends.
 - **Not mounted:** no `read_file`, `allowed_patterns` or `denied_patterns`, a
-  `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule (without a
-  `command` filter) that may check or hide `read_file`, an `.approval_required()`
+  `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule, managed or
+  not (without a `command` filter), that may check or hide `read_file`, an `.approval_required()`
   wrapper around a toolset containing `read_file`, no `FileSystem`, more than
   one, a supplied agent that does not expose its capabilities, or a plugin that
   adds a capability function or `DynamicCapability` (which could supply one at
@@ -2812,7 +2813,9 @@ not the filesystem the file tools act on there.
 While the model writes:
 
 - **Eager execution** runs each complete statement as soon as it has streamed,
-  so a slow `shell` build or test starts before the snippet is finished.
+  so a slow `shell` build or test starts before the snippet is finished. A
+  managed `Permissions` ask or deny rule that may select `run_code` turns it
+  and speculation off, so no nested call runs before `run_code` is checked.
 - **Speculation**, only while its switch is on, starts `list_files`, `read_file`, `grep`,
   `search_pax_docs`, and `read_pax_docs` calls whose arguments are all literals the
   moment their line has streamed. Only these
@@ -4000,12 +4003,23 @@ your next prompt, before switching conversations, or when the session closes.
 A [sandbox](#sandboxes-workspace) run reads its saved trust there too, and stops
 if it is still locked out.
 
-An interrupted session is marked `!`. If a process died mid-run, resume loads its
-newest available step checkpoint and warns you to inspect external effects. A
-completed tool in a partially completed parallel batch may still have no saved
-result. An older settled checkpoint does not undo later file writes or commands.
-There is no automatic tool replay, side-effect deduplication, workspace rollback,
-or restoration of arbitrary plugin state.
+An interrupted session is marked `!`. If Pax exited, closed the session, or
+crashed while waiting on a permission approval or `ask_user_question` prompt and every call in the paused
+batch was still pending, resuming it (`/resume`, `--resume`, `--continue`, or
+reopening in the web UI) in the folder it paused in continues the paused turn:
+questions are asked again, and approvals are checked again under the current
+permissions, so one the current mode or rules allow runs without asking.
+The continued turn starts at once; interrupting it (Esc, Ctrl+C) declines the
+pause, so it is not asked again. An unattended resume with a new prompt (such
+as headless `--resume`) denies or fails the pending calls instead. Continuing
+it in another folder loads it as an interrupted turn. In a mixed batch where a
+sibling tool already ran, no checkpoint is saved and resume instead loads the
+newest available step checkpoint as an interrupted turn, warning you to
+inspect external effects. A completed tool in a partially completed parallel
+batch may still have no saved result. An older settled checkpoint does not
+undo later file writes or commands. There is no automatic tool replay,
+side-effect deduplication, workspace rollback, or restoration of arbitrary
+plugin state.
 
 Deletion removes the conversation and associated run records in the same SQLite
 transaction. Shared content-addressed media is retained; deletion is not secure
