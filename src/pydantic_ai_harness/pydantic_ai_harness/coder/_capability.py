@@ -299,7 +299,8 @@ class Coder(CombinedCapability[AgentDepsT]):
             is offered as data through `list_skills` and `load_skill`, not in the catalog the model reads
             as the operator's instructions. Personal folders such as `~/.agents/skills` are not read; pass
             a `Skills` naming them to use it in place of the bundled one, or `False` to leave skills out.
-            An explicit `Skills` with the same capability ID takes precedence over automatic discovery.
+            An explicit `Skills` with the same capability ID, on the agent or the run, takes precedence over
+            automatic discovery.
         sub_agents: Add `delegate_task`, which hands a self-contained sub-task to a
             fresh run of the same agent `Coder` is bound to, including capabilities
             bound next to `Coder`. This requires binding `Coder` with

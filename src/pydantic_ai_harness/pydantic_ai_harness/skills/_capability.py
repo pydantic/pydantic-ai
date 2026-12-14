@@ -404,6 +404,10 @@ class Skills(AbstractCapability[AgentDepsT]):
         merged._untrusted_toolset = None
         return merged
 
+    def yields_to_earlier_layers(self) -> bool:
+        """A bundled workspace discovery yields to an explicit `Skills` from an earlier layer."""
+        return all(source.confine_to_working_dir for source in self._sources)
+
     def _build_toolset(self) -> FunctionToolset[AgentDepsT] | None:
         if not any(source.read_files for source in self._sources):
             return None

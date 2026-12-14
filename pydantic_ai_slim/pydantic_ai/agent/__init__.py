@@ -4372,6 +4372,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         came from `override(root_capability=...)` (only the graph run supports that today), used solely
         for the native-tool validation error's `source`.
         """
+        extra_capabilities = _without_yielding_namesakes(base_capability, extra_capabilities)
         run_layers: list[AbstractCapability[AgentDepsT]] = [base_capability, *extra_capabilities]
         # Prepend `Instrumentation` (outermost, so its spans wrap everything) unless the user already
         # added one themselves — mirroring the explicit-capability-wins precedence.
@@ -6099,6 +6100,24 @@ def _combine_layer_duplicates(
     if len(ids) == len(set(ids)):
         return layer
     return [_combine_duplicate_capabilities(CombinedCapability(list(layer)), [layer])]
+
+
+def _without_yielding_namesakes(
+    agent_layer: AbstractCapability[AgentDepsT], run_layer: Sequence[AbstractCapability[AgentDepsT]]
+) -> list[AbstractCapability[AgentDepsT]]:
+    """`run_layer` without what yields to an agent-level namesake that doesn't, settled before `for_run` builds it."""
+    ids = {
+        leaf.id
+        for leaf in leaf_capabilities(agent_layer)
+        if leaf.id is not None and not leaf.yields_to_earlier_layers()
+    }
+    if not ids:
+        return list(run_layer)
+
+    def keep(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        return None if capability.id in ids and capability.yields_to_earlier_layers() else capability
+
+    return [kept for capability in run_layer if (kept := capability.visit_and_replace(keep)) is not None]
 
 
 def _compose_run_capabilities(

@@ -1447,3 +1447,47 @@ def test_a_deferred_mcp_capability_still_demands_an_id_of_its_own() -> None:
     # An explicit `id=` is all it ever needed, and the URL is then nowhere near the prompt.
     deferred = MCP[Any](url='https://mcp.example.com/s/sk-live-secret', defer_loading=True, id='docs')
     assert deferred.id == 'docs'
+
+
+@pytest.mark.parametrize(
+    ('agent_text', 'run_text', 'yields', 'expected'),
+    [
+        ('agent', 'bundled', True, 'agent'),
+        ('agent', 'run', False, 'run'),
+        (None, 'bundled', True, 'bundled'),
+    ],
+    ids=['yields', 'overrides', 'alone'],
+)
+async def test_a_run_capability_that_yields_keeps_the_agents_namesake(
+    agent_text: str | None, run_text: str, yields: bool, expected: str
+) -> None:
+    """A default a run-level bundle adds doesn't replace what the agent configured under its `id`."""
+
+    @dataclass
+    class Hint(AbstractCapability[Any]):
+        text: str = ''
+
+        _: KW_ONLY
+
+        yields: bool = False
+        id: str | None = 'hint'
+
+        def get_instructions(self) -> str:
+            return self.text
+
+        def yields_to_earlier_layers(self) -> bool:
+            return self.yields
+
+    seen: list[str | None] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        seen.append(request.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[] if agent_text is None else [Hint(agent_text)])
+
+    await agent.run('hi', capabilities=[CombinedCapability([Hint(run_text, yields=yields)])])
+
+    assert seen == [expected]
