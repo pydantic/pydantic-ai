@@ -434,9 +434,10 @@ compacted history, and retention may delete older ones.
 `.pydantic-ai-harness/step-persistence.db`, which `FileSystem`'s default
 read-only patterns cover (see its [security
 model](https://pydantic.dev/docs/ai/harness/filesystem/#security-model));
-`Shell` can still write there. Unlike the directories other harness capabilities
-create, it is not git-ignored. A store at the old `.step-persistence` or
-`.step-persistence.db` default stays in use until the new one exists.
+`Shell` can still write there. It is git-ignored only once another harness
+capability has created `.pydantic-ai-harness/.gitignore`. A store at the old
+`.step-persistence` or `.step-persistence.db` default stays in use until the new
+one exists.
 
 All implement the async `StepStore` protocol. File and SQLite I/O runs through
 `anyio.to_thread`, so hooks never block the event loop; Mongo and Postgres are

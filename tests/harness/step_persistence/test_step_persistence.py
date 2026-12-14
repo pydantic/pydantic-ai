@@ -1417,17 +1417,22 @@ class TestStepPersistenceCapability:
         assert 'is protected' in result
 
     @pytest.mark.parametrize(('backend', 'name'), [('file', 'step-persistence'), ('sqlite', 'step-persistence.db')])
-    async def test_from_spec_keeps_legacy_default_store(
+    async def test_from_spec_keeps_legacy_default_store_until_moved(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, name: str
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        old = StepPersistence.from_spec(
-            backend=backend, **{'directory' if backend == 'file' else 'database': f'.{name}'}
-        )
+        key = 'directory' if backend == 'file' else 'database'
+        old = StepPersistence.from_spec(backend=backend, **{key: f'.{name}'})
         await old.store.register_run(RunRecord(run_id='run-a'))
         new = await anyio.to_thread.run_sync(partial(StepPersistence.from_spec, backend=backend))
         assert await new.store.get_run(run_id='run-a') is not None
         assert not (tmp_path / '.pydantic-ai-harness').exists()
+
+        moved = StepPersistence.from_spec(backend=backend, **{key: f'.pydantic-ai-harness/{name}'})
+        await moved.store.register_run(RunRecord(run_id='run-b'))
+        new = await anyio.to_thread.run_sync(partial(StepPersistence.from_spec, backend=backend))
+        assert await new.store.get_run(run_id='run-a') is None
+        assert await new.store.get_run(run_id='run-b') is not None
 
 
 # ---------------------------------------------------------------------------
