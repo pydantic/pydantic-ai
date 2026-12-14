@@ -183,6 +183,12 @@ defines it:
   calls `astral-sh/setup-uv`. Never call `$/` from such a job, and never add a `uses:` of a remote action
   to a shell-only action or an `if: false` step that restates one.
 
+A privileged job that runs on `schedule` or `workflow_dispatch` only may check out the workflow's own commit
+(`job.workflow_sha`, or no `ref`) instead of the default branch. A manual run then uses the ref it was started
+on, which only a user with write access can pick; `test_write_permission_caches.py` allows it.
+
+Nothing tests that a job with a read-only token and no secret calls `$/`.
+
 zizmor's `self-repository` audit, which asks for `$/` everywhere, is off in `.github/zizmor.yml`.
 
 # Scripts' Python dependencies install from a hash-locked file
