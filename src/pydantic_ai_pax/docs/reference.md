@@ -161,7 +161,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PAX_BLEEDING_URL` | Where the `main` update channel looks for builds; see [Updating](#updating) (falls back to `CLAI_BLEEDING_URL`) |
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
-| `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
+| `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
 | `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
@@ -395,7 +395,8 @@ instructions: it names the folder's own file there for the model to read with it
 sends the ones above it as the repository's data, and marks the ones it surfaces as the agent
 works in a subfolder. Agent Skills, your own skill
 folders included, stay out of the skill catalog: the model lists them with `list_skills` and
-reads one with `load_skill`, as tool output. The read-only Review specialist keeps the authority
+reads one with `load_skill`, as tool output, and a skill's `/command` sends it after your command
+line as the repository's data. The read-only Review specialist keeps the authority
 for the directory it is sent to. Agent folders do not check it yet, and load as before in both
 cases. A `/workspace` conversation works in the sandbox's own workspace, which does not take the
 decision yet.
@@ -1135,11 +1136,16 @@ context `all_turns`, mode `standard`, summary `detailed`, and verbosity `low`.
 Explicit per-model values win; reset restores the family default without saving
 it as an override. Other models keep their existing defaults. Family defaults
 follow the model each request uses and sit beneath the settings of
-capabilities, a plugin's or your agent's, so a capability can change them; an
-agent's own `model_settings` stay beneath the defaults. The values you saved for
+capabilities, a plugin's or your agent's, so a capability can change them. The values you saved for
 the session's model (the one you chose, or Pax's default) are passed to each run
 and win over everything else on requests to that model; a request on a model a
-capability selected instead gets only that model's family defaults. Provider-specific
+capability selected instead gets only that model's family defaults. An agent you
+supply (`pax --agent`, `Agent.to_cli()`) keeps its own `model_settings`: the family
+defaults and saved values only fill what it leaves unset, including provider-specific settings
+that would override its unified `thinking`, `thinking_summary`, `cache` or `service_tier`.
+Saved custom parameters keep only the request-body fields the agent's own settings don't
+set, such as provider routing. `/model settings` and `/fast` then change only what the
+agent leaves unset. Provider-specific
 fields are consumed only by APIs that support them; this does not add Responses
 controls to Chat Completions or other protocols.
 
@@ -2683,8 +2689,11 @@ Editing opens `$VISUAL`, or `$EDITOR` when `$VISUAL` is unset, on a temporary
 Markdown file. Save and quit the editor to keep your changes. Unchanged text
 changes nothing, and an editor that exits with an error, such as Vim's `:cq`,
 cancels. A graphical editor must wait for its window to close, for example
-`code --wait`. On Windows, when neither variable is set, or when the editor
-cannot start, a built-in editor opens instead: Ctrl+S saves, Esc cancels.
+`code --wait`. When neither variable is set, or when the editor cannot start,
+a built-in editor opens instead: Ctrl+S saves, Esc cancels. On Windows the
+built-in editor always opens here; `$VISUAL` and `$EDITOR` apply only to
+`/mcp` **JSON Configuration**, where a backslash in a path is kept, a path with
+spaces needs quotes, and a UNC path works only in single quotes.
 
 Your instructions are the `run.instructions` setting, saved with your other
 preferences, so later sessions and `/fork` use them too. They apply from your
@@ -3003,10 +3012,18 @@ It uses harness's `FallbackCompaction` with
 (the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
 truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
-still empties tool results older than its last three tool calls. `ModelAPIError`,
+empties tool results older than its last three tool calls; past the `compaction` threshold the `compaction` chain (native compaction first, where the model has it), listed
+before `coder`, answers first, and clearing runs there only where the chain declines. `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` during summarisation fall
 back to truncation; other exceptions propagate. The summary request is billed
 to the current model unless `summarization_model` selects another.
+
+On a model that compacts on demand (the OpenAI Responses API on OpenAI and Azure OpenAI, and Anthropic's Claude
+models that do), core's [`NativeCompaction`](../../../docs/capabilities/compaction.md) comes first: the provider
+compacts the history in one request sent with the conversation's own settings, tools and instructions, so it reads
+the prompt cache, and replaces it with an opaque compaction, keeping only the turn being answered rather than
+`protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, with background compaction, or
+with `native` set to `false`, the chain above runs instead.
 
 The chain runs automatically before requests above `threshold` (85% of the context
 window by default). To change when, run `/auto-compact`, or `/plugins configure compaction`: both
@@ -3074,6 +3091,7 @@ You can also redeclare the plugin with your own settings;
 | `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
 | `background_start` | `0.85` | experimental: with `background_compaction`, the fraction of the trigger (`threshold`, or `threshold_tokens` when set) at which the background summary starts |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
+| `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; off while `background_compaction` is on, and `/compact` with a focus still summarizes |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.
@@ -3492,8 +3510,12 @@ any skills, nothing is added to the prompt and the model gets no extra tool.
 Each skill is also a command: `/code-review src/app.py` sends the
 `code-review` skill as your next prompt, with `src/app.py` in place of
 `$ARGUMENTS`, or appended as `ARGUMENTS: src/app.py` when the skill has no
-`$ARGUMENTS`. The command reads the skill's `SKILL.md` again each time, so it
-sends your latest edits, and says so if the skill is gone. A skill named like a
+`$ARGUMENTS`. Where its `SKILL.md` has no authority, such as in an untrusted
+folder (a sandbox included), your prompt is the command line and the skill follows it as the
+repository's data. A skill outside the repository, such as a personal one, stays
+yours unless `workspace.untrusted_paths` covers it. The command
+reads the skill's `SKILL.md` again each time, so it sends your latest edits, and
+says so if the skill is gone. A skill named like a
 Pax or plugin command, such as `model`, leaves that command alone and stays
 available to the model.
 
@@ -4113,20 +4135,32 @@ views inside the browser with **Ctrl+V** (or `v`):
 - **All**: every change against the branch's merge-base with `origin/HEAD`, `main`, or `master`
   (or against `HEAD` on the base branch, or the empty tree before the first commit). Files with
   uncommitted edits are marked `●`.
-- **Uncommitted**: the working tree, including untracked non-ignored files, against `HEAD`. Staged
-  content that differs from the file on disk is not shown separately.
+- **Uncommitted**: the working tree, including untracked non-ignored files, against `HEAD`. Paths
+  whose staged index differs from both `HEAD` and the working tree are flagged so **Ctrl+A** asks
+  again.
 - **Since review**: changes since you last pressed **Ctrl+A** (mark reviewed). When a review
   checkpoint exists and has new changes, `/diffs` opens here directly so you read only new work.
   Committing reviewed files without editing them does not count as new.
 
+Tabs appear as `→`. Reverse video marks escapes such as `\xa0` (a non-breaking space) and
+`\u{200b}` (a zero-width space), so you can distinguish them from literal text. When two lines
+differ only by a trailing carriage return, the line with it ends in a reversed `␍`.
+Long lines wrap with a blank line-number gutter. Mode changes show `old mode` and `new mode`;
+added or deleted executables and symlinks show `new file mode` or `deleted file mode`.
+
+To rule out timestamp-only changes, `/diffs` compares up to 20 MB of tracked files. If a file
+exceeds both the remaining comparison budget and the snapshot limits, its content change is unknown.
+
 Loading or refreshing `/diffs` hashes tracked changes and untracked non-ignored files up to 2 MB
-into an immutable Git tree in `.git/objects` via a temporary index (untracked files above 2 MB are
-listed as `Too large to diff.` without hashing their contents), and diffs all three views against
-that snapshot so concurrent edits never sneak into what you reviewed. Pressing **Ctrl+A** records
-that exact reviewed tree as the checkpoint and reloads, so any edits made while `/diffs` was open
-appear immediately under **Since review**. Outside **Since review** (or **All** before the first checkpoint), or when the view leaves out files
-or content (cut-short, binary, filtered, or too-large files, or a file filter hides some), **Ctrl+A** asks you
-to press it again. For saved sessions, Pax anchors the tree under
+per file (and 20 MB total per snapshot) into an immutable Git tree in `.git/objects` via a
+temporary index (files past either limit are listed as `Too large to diff.`, and untracked nested
+repositories as `Nested repository, not diffed.`, without hashing their contents), and diffs all
+three views against that snapshot so concurrent edits never sneak into what you reviewed. Pressing
+**Ctrl+A** records that exact reviewed tree as the checkpoint and reloads, so any edits made while
+`/diffs` was open appear immediately under **Since review**. Outside **Since review** (or **All**
+before the first checkpoint), or when the view leaves out files or content (cut-short, binary,
+filtered, converted, staged-divergent, nested-repo, or too-large files, or a file filter hides
+some), **Ctrl+A** asks you to press it again. For saved sessions, Pax anchors the tree under
 `refs/pax/reviews/<session-id>`, so it survives restarts and `git gc` keeps those blobs reachable
 until the saved session is deleted (or you remove the ref manually with
 `git update-ref -d refs/pax/reviews/<session-id>`). Unignored files up to 2 MB such as a local
@@ -4139,7 +4173,8 @@ Move to any diff line and press **Ctrl+N** (or `n`) to attach a note; press **En
 file-level note; saving an empty note (press **Enter** on an inline note row, clear it, and press
 **Enter**) removes it. When you close `/diffs` with **Esc**, **Ctrl+C**, or `q`, Pax appends your
 notes to the prompt draft with each `path:line` anchor and surrounding diff context, ready to edit
-or send.
+or send; when the draft starts with `!` or `/` (a shell or slash command line), or when no prompt
+editor is active, Pax prints the notes instead of appending them.
 
 Additional keys: **Tab** switches between the file list and diff pane, **Up**/**Down** (or
 `k`/`j`), **PageUp**/**PageDown**, and **Ctrl+U**/**Ctrl+D** scroll, `[`/`]` jump between files,
@@ -4613,7 +4648,9 @@ when the session ends or the plugin unloads), requires a local Chrome or Chromiu
 load if unavailable), and can be configured with `/plugins configure cdp_browser`.
 It can upload files (`DOM.setFileInputFiles`, the file chooser, drag and drop) by absolute
 path: a file inside the workspace goes through, and one outside it asks first in every
-permission mode, since a page can send an uploaded file to any site it may reach.
+permission mode, since a page can send an uploaded file to any site it may reach. In a
+`/workspace` sandbox conversation every upload asks first, since Chrome reads this machine's
+files, not the sandbox's.
 Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
 turns it off. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
@@ -4630,9 +4667,9 @@ turns compaction dropped or prior decisions without reaching other repositories.
 recall** (`session_recall`, on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
 `/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
-Pax sends every tool, MCP tool, and output tool with strict mode off, whatever the
-provider, and relies on argument repair and retries instead. A `NativeOutput` schema keeps
-the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
+Pax sends every tool, MCP tool, and output tool that leaves `strict` unset with strict mode off,
+whatever the provider, and relies on argument repair and retries instead. A tool that sets `strict`
+keeps it (on Gemini, whose mode is request-wide, only while no tool is non-strict), and a `NativeOutput` schema keeps the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
 The built-in `label_cross_model_history` plugin, harness
@@ -5168,10 +5205,12 @@ after one of them needs `--` or `-p`: `pax -w "fix the bug"` takes `fix the bug`
 worktree name and opens the interactive shell. `-p` with no text, or the prompt `-`
 before any `--`, reads the prompt from stdin instead, and fails if stdin is a terminal. Only the final answer is printed
 to stdout, without Markdown rendering, wrapping, banners, thinking, or tool output.
-A string output prints as it is; any other output, such as an agent's
+A string prints as text; any other output, such as an agent's
 `output_type=City` model, prints as JSON. `--output-format json` prints a JSON object
 with an `output` key for any output, string or not.
 Errors go to stderr with a nonzero exit status; Ctrl+C exits with status 130.
+On a terminal, Pax escapes control characters in answers and errors (for example, `\x1b` for Esc),
+except for newlines and tabs. Redirect either stream to a pipe or file to keep its original text.
 The turn is saved and can be resumed. With a prompt, `--resume` requires an explicit
 session ID; the browser cannot open. When the resumed session was interrupted, or Pax resumed a fork of it,
 the warning goes to stderr; stdout still holds only the answer. `--continue`, `--session-id`, and `--fork-session` work as

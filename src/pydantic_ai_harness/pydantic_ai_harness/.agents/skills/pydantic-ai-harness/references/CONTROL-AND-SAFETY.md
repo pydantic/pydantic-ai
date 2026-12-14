@@ -374,6 +374,9 @@ Gotchas:
   judge blocks. Do not select tools whose arguments the provider must not receive.
 - `on_uncertain='ask'` needs `DeferredToolRequests` in the outer agent's output type. A tool with
   `requires_approval=True` reaches the judge only after a person approves it; both gates must allow.
+  An escalation records the judge's `answer`, `confidence` and `question` under
+  `requests.metadata[tool_call_id]['tool_call_judge']`, the same shape a blocked call writes to
+  `ToolReturn.metadata`; `answer` is `None` when the judge failed.
 - Judge usage counts against the outer run's `usage` and `usage_limits`. Each selected call adds a
   model request, so scope `tools` to calls where the verdict can change what happens.
 - Provider-native tools execute remotely and do not pass through this hook. This is a model-based
@@ -448,6 +451,8 @@ argument. `Bash(cmd)` without `:*` raises in `'allow'`, and Claude Code tool nam
 such as the agent's own settings: outside `'full'`, a file write to a matching path, a command naming one in a word
 (unless it only runs reading programs such as `cat`), or a matching command always asks, whatever the rules allow,
 and the request is `person_only`: `ApprovalReviewer` never reviews it and `remember=True` doesn't cover later calls.
+`PermissionRequest.protected_matches` names each glob matched and where, as `ProtectedMatch(glob, location)`;
+for a command, the location may be the folder holding a protected path or where a copied file would land.
 A deny rule still refuses it. It is checked best effort, by the command's
 text.
 

@@ -4,6 +4,7 @@ import ast
 import asyncio
 import copy
 import functools
+import hashlib
 import inspect
 import linecache
 import math
@@ -48,7 +49,7 @@ from typing import (
     get_origin,
     overload,
 )
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, unquote_plus, urlparse, urlsplit, urlunsplit
 
 import anyio
 from anyio.to_thread import run_sync
@@ -1654,3 +1655,41 @@ def atomic_write_bytes(path: Path, content: bytes) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+_REDACTED_QUERY_VALUE = re.compile(r'REDACTED-[0-9a-f]{8}')
+
+
+def redact_url(url: str) -> str:
+    """`url` without its user info and with every query value replaced, so it can be recorded or printed.
+
+    Each query value becomes `REDACTED-` and a short digest of its key and value, so that endpoints that differ
+    only in a query value stay distinct. A value already in the `REDACTED-<8 hex>` form is left as is, so a URL
+    read back from history isn't digested twice.
+
+    The path and a fragment are kept. A URL with neither user info nor a query is returned unchanged. One too
+    malformed to split, which may contain user info or a query, becomes `REDACTED`.
+    """
+    # This runs for every response, so most URLs are passed over without being parsed.
+    if '@' not in url and '?' not in url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # a malformed stored URL, such as an unclosed IPv6 bracket, with parts we can't tell apart
+        return 'REDACTED'
+    if '@' not in parts.netloc and not parts.query:
+        return url
+    params: list[str] = []
+    for param in parts.query.split('&'):
+        key, separator, value = param.partition('=')
+        if not separator:  # a parameter without `=` is all value
+            key, value = '', param
+        if param and not _REDACTED_QUERY_VALUE.fullmatch(value):
+            # Bytes that aren't valid UTF-8 stay apart rather than all becoming U+FFFD, and a lone surrogate
+            # doesn't make `encode` raise.
+            unquoted_key = unquote_plus(key, errors='surrogateescape')
+            unquoted_value = unquote_plus(value, errors='surrogateescape')
+            hashed = f'pydantic-ai provider_url v1\0{unquoted_key}={unquoted_value}'.encode(errors='surrogatepass')
+            value = f'REDACTED-{hashlib.sha256(hashed).hexdigest()[:8]}'
+        params.append(f'{key}{separator}{value}')
+    return urlunsplit(parts._replace(netloc=parts.netloc.rpartition('@')[2], query='&'.join(params)))
