@@ -174,6 +174,7 @@ export function App() {
   const closeCommandPalette = useCallback(() => setCommandPalette(false), [])
   // Each session's unsent text draft, by conversation ID, kept across session switches and reloads.
   const [drafts, setDrafts] = useState<Drafts>(loadDrafts)
+  const [orchestratorDraft, setOrchestratorDraft] = useState('')
   const draftRevisions = useRef(new Map<string, number>())
   const draftKey = shown ?? ''
   const draft = drafts.get(draftKey) ?? ''
@@ -795,6 +796,8 @@ export function App() {
             onShowSidebar={sidebar ? null : () => setSidebar(true)}
             onOpenSession={show}
             onError={showError}
+            draft={orchestratorDraft}
+            onDraft={setOrchestratorDraft}
           />
         ) : (
           <>

@@ -13,7 +13,6 @@ from typing import Annotated, TypeVar
 from pydantic import Field, TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, Choices, ModelRetry, RunContext
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.capabilities import AgentCapability, Toolset
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -22,6 +21,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.models import Model
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
