@@ -344,6 +344,7 @@ def test_every_clai_user_doc_is_cataloged() -> None:
 
 
 def test_builtin_plugin_table_lists_default_plugins_in_load_order() -> None:
+    """Not VCR: compares the PLUGINS.md built-in table with `DEFAULT_PLUGINS`, with no model request."""
     section = (PROJECT / 'PLUGINS.md').read_text(encoding='utf-8').split('\n## The built-in plugins\n')[1]
     table = section.split('\n\n| Id |')[1].split('\n\n')[0]
     ids = [row.split('`')[1] for row in table.splitlines() if row.startswith('| `')]
