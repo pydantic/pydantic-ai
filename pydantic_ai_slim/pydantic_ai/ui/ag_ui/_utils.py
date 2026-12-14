@@ -9,6 +9,7 @@ import warnings
 from collections.abc import Mapping
 from typing import Any, Final, Literal, Required
 
+import pydantic_core
 from typing_extensions import TypedDict
 
 from ..._utils import is_str_dict
@@ -23,6 +24,7 @@ from ...messages import (
     tool_return_content_ta,
 )
 from .._adapter import parse_tool_retry, retry_feedback_from_payload, retry_feedback_payload, tool_retry_payload
+from .._utils import without_internal_text_metadata
 
 ENCRYPTED_VALUE_VERSION = (0, 1, 11)
 """AG-UI version that added the `encrypted_value` field to `ToolCall` and to `BaseMessage` (so to
@@ -95,8 +97,14 @@ TOOL_AVAILABILITY_DELTA_ACTIVITY_TYPE: Final[str] = 'pydantic_ai_tool_availabili
 CAPABILITY_LOAD_DELTA_ACTIVITY_TYPE: Final[str] = 'pydantic_ai_capability_load_delta'
 """Activity type for capabilities loaded from code stored as AG-UI ActivityMessages."""
 
+CONVERSATION_SAVED_EVENT_NAME: Final[str] = 'pydantic_ai_conversation_saved'
+"""Custom event name for the entries a `conversation_store` save stored, sent after the run."""
+
 MODEL_SETTINGS_DELTA_ACTIVITY_TYPE: Final[str] = 'pydantic_ai_model_settings_delta'
 """Activity type for changes to the thinking effort in effect stored as AG-UI ActivityMessages."""
+
+MODEL_RESPONSE_REJECTED_EVENT_NAME: Final[str] = 'pydantic_ai_model_response_rejected'
+"""`CustomEvent` name for a streamed response that was rejected, naming the assistant message that streamed it."""
 
 ENQUEUED_MESSAGES_ACTIVITY_TYPE: Final[str] = 'pydantic_ai_enqueued_messages'
 """Activity type for messages delivered into the run by `RunContext.enqueue`, stored as AG-UI ActivityMessages."""
@@ -191,7 +199,7 @@ def _namespaced_encrypted_value(payload: Mapping[str, object]) -> str:
 
 def tool_kind_encrypted_value(
     tool_kind: ToolPartKind | None,
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] | None = None,
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] | None = None,
     retry: RetryInfo[ToolRetryCause] | None = None,
 ) -> str | None:
     """Pack a part's `tool_kind` into an AG-UI `encrypted_value` blob, namespaced under `pydantic_ai`.
@@ -234,12 +242,12 @@ def tool_kind_encrypted_value_kwargs(
     tool_kind: ToolPartKind | None,
     *,
     supported: bool,
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] | None = None,
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] | None = None,
     retry: RetryInfo[ToolRetryCause] | None = None,
 ) -> _EncryptedValueKwargs:
     """`ToolCall`/`ToolMessage` kwargs carrying claims as an `encrypted_value`, or empty to omit it.
 
-    Carries `tool_kind` and an `'interrupted'` result outcome (see `tool_kind_encrypted_value`).
+    Carries `tool_kind` and a non-`'success'` result outcome (see `tool_kind_encrypted_value`).
     Empty when the target version predates the `encrypted_value` field (`supported=False`) or the part
     has nothing to carry, so — like the streaming carrier — the field is only ever set when there's a
     claim to carry, never written as a bare `null` a pre-0.1.11 client wouldn't expect.
@@ -296,7 +304,7 @@ def _parse_encrypted_namespace(encrypted_value: str | None) -> dict[str, Any] | 
         return None
     try:
         data = json.loads(encrypted_value)
-    except (json.JSONDecodeError, RecursionError):  # `RecursionError` on deeply nested JSON
+    except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
         return None
     if not is_str_dict(data):
         return None
@@ -343,7 +351,7 @@ def parse_encrypted_tool_kind(encrypted_value: str | None) -> ToolPartKind | Non
 
 def parse_encrypted_outcome(
     encrypted_value: str | None,
-) -> Literal['failed', 'denied', 'interrupted', 'retried'] | None:
+) -> Literal['failed', 'denied', 'interrupted', 'retried', 'skipped'] | None:
     """Read an outcome claim from the `pydantic_ai` namespace of an AG-UI `encrypted_value` blob.
 
     Only non-`'success'` outcomes are ever carried (`'success'` is the default), so an absent or
@@ -354,7 +362,7 @@ def parse_encrypted_outcome(
     if namespaced is None:
         return None
     outcome = namespaced.get('outcome')
-    if outcome == 'failed' or outcome == 'denied' or outcome == 'interrupted' or outcome == 'retried':
+    if outcome in ('failed', 'denied', 'interrupted', 'retried', 'skipped'):
         return outcome
     return None
 
@@ -410,6 +418,7 @@ def dump_tool_return_content(content: Any) -> str:
       through `tool_return_content_ta`, so nested `BinaryContent`/`ImageUrl`/... become base64/URL dicts
       that the loader restores to their subclasses. Nested raw `bytes` use UTF-8, so they can change the
       model-facing text after a round trip; use `BinaryContent` for binary data.
+      The reserved `__pydantic_ai__` namespace of `TextContent` metadata in it stays server-side.
     - A scalar is JSON-dumped too, but reloads as its string form because AG-UI content is text-only. A
       scalar whose JSON form is a string (a `datetime`, say) is emitted as the same unquoted text the model
       sees, so the reloaded `str` renders to the model exactly as the original value did.
@@ -418,7 +427,7 @@ def dump_tool_return_content(content: Any) -> str:
         return content
     if content is None:
         return ''
-    dumped = tool_return_content_ta.dump_json(content)
+    dumped = tool_return_content_ta.dump_json(without_internal_text_metadata(content))
     if dumped.startswith(b'"'):
         # The model's adapter uses base64 for bytes; this adapter defaults to UTF-8.
         return _tool_return_text(content)
@@ -437,13 +446,15 @@ def rehydrate_tool_return_content(content: Any) -> Any:
     Only a parsed mapping or sequence is run back through the union, since nested multimodal items can
     only live inside those. A non-JSON string (plain-text return) and a parsed JSON scalar (`'123'`,
     `'true'`) are returned as the original string: content is text-only, so a scalar is indistinguishable
-    from a string on the wire and rehydrating it would silently turn `'123'` into `123`. An
-    already-structured (non-string) `content` is validated directly.
+    from a string on the wire and rehydrating it would silently turn `'123'` into `123`. JSON nested past
+    the depth limit of `pydantic_core.from_json` is returned as the original string too, the same limit
+    `RunAgentInput.model_validate_json` applies to the request body. An already-structured (non-string)
+    `content` is validated directly.
     """
     if isinstance(content, str):
         try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError:
+            parsed = pydantic_core.from_json(content)
+        except (ValueError, TypeError):  # `TypeError` on a str holding a lone surrogate
             return content
         if not isinstance(parsed, (dict, list)):
             return content

@@ -145,7 +145,7 @@ async def test_prefect_default_ids_without_a_workspace_survive_a_flow_retry() ->
     first, second = attempts[0]
     assert attempts[1] == attempts[0]
     assert len({*first, *second}) == 4
-    assert first[0].endswith(':0') and second[0].endswith(':1')
+    assert all(uuid.UUID(run_id).version == 4 for run_id, _ in (first, second))
     # Outside a flow, the agent keeps generating fresh UUID7s.
     outside = await agent.run('Outside.')
     assert [uuid.UUID(outside.run_id).version, uuid.UUID(outside.conversation_id).version] == [7, 7]
@@ -253,7 +253,7 @@ async def test_prefect_default_ids_reach_through_a_wrapped_durability_capability
         return result.run_id, result.conversation_id
 
     run_id, conversation_id = await run()
-    assert run_id.endswith(':0')
+    assert uuid.UUID(run_id).version == 4
     assert uuid.UUID(conversation_id).version == 5
 
 
@@ -305,3 +305,37 @@ async def test_prefect_tool_workspace_timeout_is_not_retried_by_task_engine(tmp_
     with pytest.raises(WorkspaceTimeoutError):
         await run_agent()
     assert starts == 1
+
+
+# --- The replay-stable workspace create token ---------------------------------------------------
+
+named_provider = InMemoryProvider('named', in_unit=lambda: TaskRunContext.get() is not None, named_creates=True)
+token_agent = Agent(TestModel(), name='prefect_token', capabilities=[named_provider.capability(), PrefectDurability()])
+
+
+async def test_prefect_flow_retry_after_a_crash_in_ensure_finds_the_environment_it_created() -> None:
+    """The token is a cached task, so the retried flow's `ensure` names its environment as the failed one did."""
+    named_provider.reset()
+    named_provider.crash_after_create = RuntimeError('worker lost')
+
+    @flow(retries=1)
+    async def run() -> str | None:
+        ref = (await token_agent.run('go', run_id='run-1')).workspace.ref
+        return ref.id if ref else None
+
+    created = await run()
+    assert named_provider.log == [f'create:{created}', f'found:{created}']
+    assert _workspace_tasks() == ['ensure', 'ensure']
+
+
+async def test_prefect_flows_given_the_same_run_id_create_their_own_environments() -> None:
+    named_provider.reset()
+
+    @flow
+    async def run() -> str | None:
+        ref = (await token_agent.run('go', run_id='chosen')).workspace.ref
+        return ref.id if ref else None
+
+    first, second = await run(), await run()
+    assert first != second
+    assert len(named_provider.environments) == 2

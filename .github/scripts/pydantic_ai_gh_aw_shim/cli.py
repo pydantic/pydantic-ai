@@ -2,7 +2,7 @@ r"""Claude Code CLI compatibility and shared policy for gh-aw workflows.
 
 Production workflows load `agent.py` through the public `pydantic-ai` engine.
 This module provides the local/development runner and shared policy helpers
-(`run_request_limit`, `failure_details`, `compact_history`) used by that agent.
+(`run_request_limit`, `failure_details`, `provider_error_code`, `compact_history`) used by that agent.
 
 The legacy runner accepts Claude Code CLI arguments:
 
@@ -13,19 +13,15 @@ The legacy runner accepts Claude Code CLI arguments:
 
 With `engine.command` pointing to this shim, `<command>` speaks Claude
 Code's argv, recovers the prompt, builds a `pydantic-ai` agent backed by
-the gh-aw-injected Anthropic-compatible proxy, exposes Claude-named
+the gh-aw-injected API proxy (`OPENAI_BASE_URL` for `openai-chat:` models or
+`ANTHROPIC_BASE_URL` for Anthropic models), exposes Claude-named
 tools plus gh-aw's MCP servers (GitHub + the `safeoutputs` write-sink),
 enforces gh-aw's `--allowed-tools` allow-list, and emits Claude-compatible
 `stream-json` so gh-aw's log parser and token accounting keep working.
 
-Like Claude Code itself, the shim only talks to Anthropic-shape APIs
-(`ANTHROPIC_BASE_URL` → Anthropic or another Anthropic-compatible endpoint).
-No OpenAI path — the legacy `engine.id: claude` contract is
-Anthropic-shape end to end.
-
 Credentials note: under gh-aw the real API key is *excluded* from the
-agent container (`awf --exclude-env ANTHROPIC_API_KEY`). The AWF
-api-proxy injects it transparently; the shim only ever sends a
+agent container (`awf --exclude-env OPENAI_API_KEY` / `ANTHROPIC_API_KEY`).
+The AWF api-proxy injects it transparently; the shim only ever sends a
 placeholder bearer to the proxy base URL — never a real upstream key.
 
 This module is loaded as the `pydantic_ai_gh_aw_shim.cli` submodule;
@@ -53,11 +49,13 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Annotated, Any, ClassVar, TypeAlias, cast
+from urllib.parse import urlparse
 
 import httpx2
 import logfire
 from anthropic import APITimeoutError, AsyncAnthropic
-from mcp.shared.exceptions import McpError
+from fastmcp.exceptions import McpError
+from openai import APITimeoutError as OpenAIAPITimeoutError, AsyncOpenAI
 from opentelemetry.trace import Span, Status, StatusCode, get_current_span, get_tracer
 from pydantic import Field, TypeAdapter, ValidationError
 from tenacity import RetryCallState, wait_random_exponential
@@ -88,6 +86,7 @@ from pydantic_ai.mcp import load_mcp_toolsets
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     InstructionBaselinePart,
     ModelMessage,
     ModelRequest,
@@ -107,15 +106,17 @@ from pydantic_ai.messages import (
     UserPromptPart,
     repair_messages,
 )
-from pydantic_ai.models import Model
-from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models import AbstractModel, Model
+from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
 from pydantic_ai.native_tools import WebFetchTool
 from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.retries import AsyncHTTPX2TenacityTransport, RetryConfig
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, PrefixedToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT
 
 from . import (
     CLAUDE_CODE_TOOL_NAMES,
@@ -139,15 +140,20 @@ TaskCallable: TypeAlias = Callable[[RunContext[object], str, str], Awaitable[str
 PROXY_BEARER_PLACEHOLDER = 'gh-aw-proxy-injected'
 
 
-def _anthropic_native_capabilities() -> list[NativeTool]:
+def _is_anthropic(base_url: str | None) -> bool:
+    """Whether `base_url`, an `ANTHROPIC_BASE_URL` value, is real Anthropic: empty or unset means the SDK default."""
+    return not base_url or urlparse(base_url).hostname == 'api.anthropic.com'
+
+
+def _anthropic_native_capabilities(model: AbstractModel) -> list[NativeTool]:
     """`NativeTool(WebFetchTool())` for real Anthropic only.
 
-    Anthropic-compatible endpoints may not implement Anthropic's
-    `web_fetch_20250910` server-side tool. Detect via `ANTHROPIC_BASE_URL` —
-    empty/unset means the Anthropic SDK default (real Anthropic).
+    Anthropic-compatible and OpenAI-compatible endpoints may not implement Anthropic's
+    `web_fetch_20250910` server-side tool.
     """
-    base_url = os.environ.get('ANTHROPIC_BASE_URL', '')
-    if not base_url or 'api.anthropic.com' in base_url:
+    if not isinstance(model, AnthropicModel):
+        return []
+    if _is_anthropic(os.environ.get('ANTHROPIC_BASE_URL')):
         return [NativeTool(WebFetchTool())]
     return []
 
@@ -266,7 +272,7 @@ class MarkTimedOutSpans(AbstractCapability[object]):
     A cut-off request also has no finish reason, and no usage when the provider reports it only at
     the end of the stream. Other cancellations, such as pydantic-ai stopping a request whose stream
     failed, are left as they are; pydantic-ai already records a cancelled tool span as an error.
-    Each hook runs inside the span pydantic-ai opens for it. Under the CLAI 2 engine, a cut-off run
+    Each hook runs inside the span pydantic-ai opens for it. Under the Pax engine, a cut-off run
     reaches `wrap_run` as the `RunTimeLimitExceeded` that `agent.WorkflowPolicy.on_run_error` raises
     in place of the cancellation, which records an error but no `error.type`.
     """
@@ -319,20 +325,10 @@ REQUEST_LIMIT = 400
 ATTENTION_REQUEST_LIMIT = 50
 SUBAGENT_REQUEST_LIMIT = 150
 ATTENTION_WORKFLOW = 'Pydantic AI Attention Triage'
-CI_REVIEW_WORKFLOW = 'CI Review'
-REVIEW_WORKFLOWS = frozenset({CI_REVIEW_WORKFLOW, 'Pydantic AI UI Security Review'})
 
 
 def _is_attention_run() -> bool:
     return os.environ.get('GITHUB_WORKFLOW') == ATTENTION_WORKFLOW
-
-
-def _is_review_run() -> bool:
-    return os.environ.get('GITHUB_WORKFLOW') in REVIEW_WORKFLOWS
-
-
-def _is_ci_review_run() -> bool:
-    return os.environ.get('GITHUB_WORKFLOW') == CI_REVIEW_WORKFLOW
 
 
 def run_request_limit() -> int:
@@ -383,21 +379,14 @@ def _safe_output_entries(contents: str) -> Iterator[dict[str, object]]:
 def _safe_output_status() -> tuple[bool, list[int] | None]:
     """Return whether output is pending and any Attention candidate IDs still missing decisions."""
     is_attention = _is_attention_run()
-    is_review = _is_review_run()
     path = os.environ.get('GH_AW_SAFE_OUTPUTS')
     if not path:
-        if is_attention or is_review:
-            workflow_kind = 'Attention' if is_attention else 'Review'
-            raise ValueError(f'{workflow_kind} safe-output sink is not configured')
+        if is_attention:
+            raise ValueError('Attention safe-output sink is not configured')
         return False, None
     sink = pathlib.Path(path)
     contents = sink.read_text(encoding='utf-8') if sink.is_file() else ''
     sink_empty = not contents.strip()
-    if is_review:
-        review_submitted = any(
-            entry.get('type') == 'submit_pull_request_review' for entry in _safe_output_entries(contents)
-        )
-        return not review_submitted, None
     if not is_attention or sink_empty:
         return sink_empty, None
 
@@ -436,7 +425,7 @@ def safe_output_pending() -> bool:
     try:
         output_pending, _ = _safe_output_status()
     except (KeyError, OSError, ValueError):
-        if _is_attention_run() or _is_review_run():
+        if _is_attention_run():
             return True
         raise
     return output_pending
@@ -455,12 +444,6 @@ def require_safe_output(output: str) -> str:
         )
     if not output_pending:
         return output
-    if _is_review_run():
-        raise ModelRetry(
-            'Submit the formal pull-request review with `submit_pull_request_review`. '
-            'A noop, inline comment, or missing-data/incomplete signal does not finish a review. '
-            'If coverage is incomplete, submit a COMMENT review explaining the missing coverage; do not approve.'
-        )
     logger.warning('run ended with no safe output emitted; sending the model back')
     raise ModelRetry(
         'You ended your turn without emitting a safe output, so nothing has been posted. '
@@ -476,35 +459,45 @@ def require_safe_output(output: str) -> str:
 _LLM_TIMEOUT = httpx2.Timeout(timeout=120.0, connect=10.0)
 _LLM_MAX_RETRIES = 4
 
-# Transient rate limits can outlast the SDK's retry window. Retry 429 responses
-# below the SDK with jittered exponential backoff for up to this long. Jitter
-# spreads retries when parallel sub-agents hit the limit together.
-#
-# Z.ai `1302` bursts throttle rather than block, and can last hours. During the
-# 2026-11-04 burst, each retry passed about one time in five, however long its
-# request had waited. At that rate, an estimated one request in a million or fewer
-# exhausts this window.
+# Transient rate limits (e.g. HTTP 429 `rate_limit_exceeded`, `model_busy`, `model_warming`)
+# can outlast the SDK's retry window. Retry 429 responses below the SDK with jittered
+# exponential backoff for up to this long. Jitter spreads retries when parallel sub-agents
+# hit the limit together.
 RATE_LIMIT_RETRY_SECS = 10 * 60
 # Every request retries for at least this long, inside the run's time reserve too.
 RATE_LIMIT_MIN_RETRY_SECS = 60
 
-# Z.ai 429 codes for account and plan limits, which cannot clear inside the retry
-# window. Other 429s, such as `1302` request-rate limits and `1305` overload, are transient.
-# Keep these codes aligned with https://docs.z.ai/api-reference/api-code.
+# Refuseless HTTP 402 credit/budget limit codes (https://docs.refuseless.com/guides/errors).
+_REFUSELESS_BUDGET_LIMIT_CODES = frozenset(
+    {'insufficient_credits', 'insufficient_credits_for_hold', 'key_budget_exceeded', 'key_daily_budget_exceeded'}
+)
+
+# Legacy Anthropic-compatible (Z.AI) 429 codes for account and plan limits, which cannot clear
+# inside the retry window (https://docs.z.ai/api-reference/api-code). Kept for the legacy CLI path.
 _ZAI_PLAN_LIMIT_CODES = frozenset(
     {'1113', '1308', '1309', '1310', '1311', '1313', '1314', '1315', '1316', '1317', '1318', '1319', '1320', '1321'}
 )
 _ERROR_BODY_ADAPTER = TypeAdapter(dict[str, object])
 
 
-def _zai_error_code(body: object) -> str | None:
-    """Return the `error.code` of a decoded Z.ai error body, or `None` when it has none."""
+def _error_field(body: object, name: str) -> str | None:
+    """Return `error.<name>` (wrapped) or `<name>` (unwrapped) of a decoded error body, or `None`.
+
+    Anthropic SDK errors and raw HTTP JSON keep the `{"error": {...}}` envelope, whereas
+    `AsyncOpenAI._make_status_error` unwraps `body["error"]` before attaching `body` to `ModelHTTPError`.
+    """
     try:
-        error = _ERROR_BODY_ADAPTER.validate_python(_ERROR_BODY_ADAPTER.validate_python(body).get('error'))
+        parsed = _ERROR_BODY_ADAPTER.validate_python(body)
+        error = _ERROR_BODY_ADAPTER.validate_python(parsed['error']) if 'error' in parsed else parsed
     except ValidationError:
         return None
-    code = error.get('code')
-    return str(code) if isinstance(code, (str, int)) and not isinstance(code, bool) else None
+    value = error.get(name)
+    return str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) else None
+
+
+def provider_error_code(body: object) -> str | None:
+    """Return the `error.code` of a decoded provider error body, or `None` when it has none."""
+    return _error_field(body, 'code')
 
 
 def _give_up_on_rate_limit(state: RetryCallState) -> httpx2.Response | None:
@@ -562,7 +555,7 @@ def rate_limit_retry_transport(wrapped: httpx2.AsyncBaseTransport | None = None)
             body = _ERROR_BODY_ADAPTER.validate_json(await response.aread())
         except ValidationError:
             return True
-        if _zai_error_code(body) in _ZAI_PLAN_LIMIT_CODES:
+        if provider_error_code(body) in _ZAI_PLAN_LIMIT_CODES:
             response.headers['x-should-retry'] = 'false'
             return False
         return True
@@ -615,8 +608,7 @@ SUBAGENT_TIMEOUT_SECS = 15 * 60  # 15 min per Task sub-agent
 COMPACTION_TIMEOUT_SECS = 120  # 2 min for the compaction summariser call
 
 # The run's last minutes belong to the parent: sub-agents are cut off before they start,
-# and the parent is then told to emit its safe output. Successful `CI Review` runs need
-# up to about 4 min between their last sub-agent returning and their posted review.
+# and the parent is then told to emit its safe output before the job hits its timeout.
 RUN_TIME_RESERVE_SECS = 5 * 60
 TIME_BUDGET_NOTICE = (
     '## Time budget nearly spent\n\n'
@@ -624,6 +616,8 @@ TIME_BUDGET_NOTICE = (
     'the limit stops it with nothing posted. Stop investigating. Emit the safe output your '
     'task ends with now, from what you have already found.'
 )
+# What a tool call the time reserve refuses returns to the model.
+TIME_BUDGET_REFUSAL = 'error: the time budget is nearly spent; finish the task from what you already have'
 
 # Monotonic time at which `_run_with_timeout` cancels the run; `None` outside a run.
 run_deadline: float | None = None
@@ -670,17 +664,9 @@ def time_budget_notice() -> str | None:
 
 
 # gh-aw's `safeoutputs` MCP server: the shim's Claude Code tool-name prefix, then the
-# `<server>_` prefix `load_mcp_toolsets` gives it in the CLAI 2 engine. Tools on it are
+# `<server>_` prefix `load_mcp_toolsets` gives it in the Pax engine. Tools on it are
 # named by their safe-output type through `_safe_output_type`, never by prefixed name.
 SAFE_OUTPUT_TOOL_PREFIXES = ('mcp__safeoutputs__', 'safeoutputs_')
-
-# The safe outputs that publish CI Review's review. Inside the time reserve CI Review is offered only
-# these: offered `report_incomplete` or `missing_tool` there, the model called them in a loop until
-# the deadline and never submitted.
-CI_REVIEW_RESERVE_SAFE_OUTPUTS = frozenset({'submit_pull_request_review', 'create_pull_request_review_comment'})
-
-# The shell tool of the CLAI 2 engine's `Coder`, which runs foreground commands for `MAX_FOREGROUND_WAIT` by default.
-CODER_SHELL_TOOL = 'shell'
 
 
 def _safe_output_type(tool_name: str) -> str | None:
@@ -703,16 +689,6 @@ def hold_time_reserve_for_safe_output(
     if time_budget_notice() is None:
         return tool_defs
     return [tool_def for tool_def in tool_defs if _safe_output_type(tool_def.name) is not None]
-
-
-def _withheld_from_ci_review(tool_name: str) -> bool:
-    """Whether `CIReviewToolPolicy` keeps this tool from CI Review's model now."""
-    safe_output = _safe_output_type(tool_name)
-    if safe_output is None:
-        return False
-    return safe_output == 'noop' or (
-        time_budget_notice() is not None and safe_output not in CI_REVIEW_RESERVE_SAFE_OUTPUTS
-    )
 
 
 class RunTimeLimitExceeded(Exception):
@@ -751,8 +727,7 @@ INSTRUCTIONS = (
     'request from inside the agent. Narrow per-item reads may still be used '
     'after the local corpus identifies a specific item. If required prefetched '
     'context is missing or unreadable, report the missing data instead of attempting '
-    'a list request through gh-proxy. CI Review and UI Security must submit a COMMENT '
-    'review explaining incomplete coverage; other workflows may use `mcp__safeoutputs__noop`.'
+    'a list request through gh-proxy, or use `mcp__safeoutputs__noop`.'
 )
 
 # The real task spec rides in `instructions=`; the user message is a trigger.
@@ -821,6 +796,8 @@ def _part_text(part: MessagePart) -> str:
         return ''
     if isinstance(part, ModelSettingsDeltaPart):
         return f'model settings changed: {part.settings!r}'
+    if isinstance(part, CapabilityPart):
+        return f'{part.kind}: {part.model_content()!r}'
     if isinstance(part, CapabilityLoadDeltaPart):
         return f'loaded capabilities changed: loaded={part.loaded!r}'
     return str(part.content)
@@ -934,7 +911,7 @@ async def compact_history(
     ctx: RunContext[object], messages: list[ModelMessage], *, preserve_prompt: bool = False
 ) -> list[ModelMessage]:
     """Cheap trim first; LLM-summarise the middle as fallback if still over budget."""
-    # CLAI supplies the workflow task as the first user message. Keep that exact
+    # Pax supplies the workflow task as the first user message. Keep that exact
     # contract outside the summary, including when summarisation fails.
     if preserve_prompt and messages and isinstance(messages[0], ModelRequest):
         if any(isinstance(part, UserPromptPart) for part in messages[0].parts):
@@ -1116,32 +1093,63 @@ def resolve_prompt(args: Args) -> str:
 def build_model(args: Args) -> tuple[Model, str]:
     """Build the `pydantic-ai` model and a human-readable label.
 
-    Anthropic-only — the shim behaves like the stock Claude Code CLI:
-    gh-aw sets `ANTHROPIC_BASE_URL` (its in-cluster transparent proxy)
-    and the AWF api-proxy injects the real key on outgoing requests.
+    Supports `openai-chat:<name>` (OpenAI Chat Completions via `OPENAI_BASE_URL`,
+    using `DeepSeekProvider` for `deepseek-*` models and `OpenAICompatibleProvider`
+    for other models) as well as Anthropic (`anthropic:<name>` or bare model name
+    for the legacy CLI runner via `ANTHROPIC_BASE_URL`).
 
-    **Why we construct `AsyncAnthropic` ourselves** instead of letting
-    `pydantic-ai`'s `AnthropicProvider` auto-configure: gh-aw runs the
-    agent step in a sandbox that excludes `ANTHROPIC_API_KEY` from the
-    container env (`awf --exclude-env ANTHROPIC_API_KEY` — a security
-    measure so the real key never reaches the agent). `pydantic-ai`'s
-    auto-config requires that env var to be present, so it errors out
-    under gh-aw. The explicit `AsyncAnthropic(auth_token=...)` path lets
-    the SDK construct a request with a bearer `Authorization` header
-    (the non-secret placeholder under AWF). The api-proxy sidecar strips
-    client-supplied `Authorization` and `x-api-key` headers, then injects
-    the real `x-api-key` from its isolated `ANTHROPIC_API_KEY`.
-    This is a gh-aw constraint, not a pydantic-ai one; upstream gh-aw
-    could lift it by allowing the agent to read the key directly, but
-    that would break the credential-isolation guarantee.
+    **Why we construct `AsyncOpenAI` / `AsyncAnthropic` ourselves** instead of letting
+    `pydantic-ai` auto-configure: gh-aw runs the agent step in a sandbox that excludes
+    `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` from the container env (`awf --exclude-env`
+    so the real key never reaches the agent). Constructing the SDK client explicitly
+    lets it send a non-secret placeholder token to the AWF api-proxy sidecar, which
+    replaces the auth header with the real upstream key on the outbound wire.
 
     Model name resolution (in priority order):
-      1. `--model X` argv flag (from Claude Code's CLI surface).
-      2. `ANTHROPIC_MODEL` env var (standard Anthropic SDK convention;
-         gh-aw populates this from the workflow's `engine.model:` field).
+      1. `--model X` argv flag (with optional `openai-chat:` or `anthropic:` prefix).
+      2. `ANTHROPIC_MODEL` env var (legacy CLI convention).
       3. Fallback default `claude-sonnet-4-6`.
     """
-    model_name = args.model or os.environ.get('ANTHROPIC_MODEL') or 'claude-sonnet-4-6'
+    raw_model = args.model
+    if raw_model and raw_model.startswith('openai-chat:'):
+        model_name = raw_model.removeprefix('openai-chat:')
+        openai_base = os.environ.get('OPENAI_BASE_URL')
+        api_key = os.environ.get('OPENAI_API_KEY') or PROXY_BEARER_PLACEHOLDER
+        logger.info('openai-chat model=%s base_url=%s', model_name, openai_base or '(default)')
+        client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=openai_base,
+            timeout=_LLM_TIMEOUT,
+            max_retries=_LLM_MAX_RETRIES,
+            http_client=httpx2.AsyncClient(transport=rate_limit_retry_transport(), timeout=_LLM_TIMEOUT),
+        )
+        # Refuseless's Chat Completions API returns and accepts `reasoning_content` for DeepSeek
+        # reasoning models and uses `max_tokens` rather than `max_completion_tokens`
+        # (https://docs.refuseless.com/api/chat-completions, https://docs.refuseless.com/guides/reasoning,
+        # https://github.com/anomalyco/models.dev/blob/dev/providers/refuseless/models/deepseek-v4.1-flash-fast.toml).
+        # `DeepSeekProvider.model_profile()` matches that wire contract on the pinned runtime.
+        # Refuseless documents `reasoning_efforts: ["off", "low", "high", "max"]` and
+        # `reasoning_default: "low"` for `deepseek-v4.1-flash-fast` (https://docs.refuseless.com/api/models),
+        # rejecting `minimal`, `medium`, and `xhigh` with HTTP 400; pin `'low'` explicitly to keep
+        # low reasoning effort and avoid accidental `'medium'` translation.
+        is_deepseek = model_name.lower().startswith('deepseek-')
+        provider = (
+            DeepSeekProvider(openai_client=client)
+            if is_deepseek
+            else OpenAICompatibleProvider('openai-compatible', openai_client=client)
+        )
+        return (
+            OpenAIChatModel(
+                model_name,
+                provider=provider,
+                settings=OpenAIChatModelSettings(openai_reasoning_effort='low') if is_deepseek else None,
+            ),
+            f'openai-chat:{model_name}',
+        )
+
+    if raw_model and raw_model.startswith('anthropic:'):
+        raw_model = raw_model.removeprefix('anthropic:')
+    model_name = raw_model or os.environ.get('ANTHROPIC_MODEL') or 'claude-sonnet-4-6'
     anthropic_base = os.environ.get('ANTHROPIC_BASE_URL')
     auth_token = (
         os.environ.get('ANTHROPIC_AUTH_TOKEN') or os.environ.get('ANTHROPIC_API_KEY') or PROXY_BEARER_PLACEHOLDER
@@ -1154,8 +1162,16 @@ def build_model(args: Args) -> tuple[Model, str]:
         max_retries=_LLM_MAX_RETRIES,
         http_client=httpx2.AsyncClient(transport=rate_limit_retry_transport(), timeout=_LLM_TIMEOUT),
     )
+    # Legacy Anthropic-compatible endpoints (e.g. Z.AI via AWF api-proxy) map `output_config.effort`
+    # to provider effort levels and any enabled `thinking` budget to `max`:
+    # https://docs.z.ai/devpack/latest-model. A base URL that is unset or names `api.anthropic.com`
+    # keeps Anthropic's default; any other Anthropic-compatible endpoint gets `'low'`.
     return (
-        AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=client)),
+        AnthropicModel(
+            model_name,
+            provider=AnthropicProvider(anthropic_client=client),
+            settings=None if _is_anthropic(anthropic_base) else AnthropicModelSettings(anthropic_effort='low'),
+        ),
         f'anthropic:{model_name}',
     )
 
@@ -1174,7 +1190,7 @@ def source_digest() -> str:
 
     The sources name the code that ran. A commit SHA from the run's environment does not: a
     workflow can run the shim from a different checkout than the one that triggered it.
-    `stage-gh-aw-agent.sh` passes the staged copy's digest to the CLAI 2 engine.
+    `stage-gh-aw-agent.sh` passes the staged copy's digest to the Pax engine.
     """
     digest = hashlib.sha256()
     for source in sorted(pathlib.Path(__file__).parent.glob('*.py')):
@@ -1338,7 +1354,7 @@ def emit_result(
 
 
 def provider_health() -> dict[str, object]:
-    """The run's identity in the record `agent_provider_health.py` reads; callers add `failure`."""
+    """The run's identity in `PAI_RESULT_METADATA` and the legacy result record; callers add `failure`."""
     run_attempt: int | None = None
     try:
         parsed_attempt = int(os.environ.get('PYDANTIC_AI_RUN_ATTEMPT', ''))
@@ -1365,14 +1381,22 @@ def failure_details(error: BaseException | None) -> dict[str, object]:
         kind = 'time_limit'
     elif isinstance(error, (asyncio.TimeoutError, TimeoutError)):
         kind = 'timeout'
-    elif isinstance(error, ModelAPIError) and isinstance(error.__cause__, (APITimeoutError, httpx2.TimeoutException)):
+    elif isinstance(error, ModelAPIError) and isinstance(
+        error.__cause__, (APITimeoutError, OpenAIAPITimeoutError, httpx2.TimeoutException)
+    ):
         kind = 'timeout'
     elif isinstance(error, ModelHTTPError):
         http_status = error.status_code
-        if error.status_code in (401, 403):
+        # AWF's API proxy refuses every request once the run's consecutive cache misses reach its cap.
+        # Its counter spans this run's root agent and sub-agents, independent of the upstream provider.
+        if error.status_code == 403 and _error_field(error.body, 'type') == 'max_cache_misses_exceeded':
+            kind = 'cache_miss_limit'
+        elif error.status_code in (401, 403):
             kind = 'authentication'
+        elif error.status_code == 402 and provider_error_code(error.body) in _REFUSELESS_BUDGET_LIMIT_CODES:
+            kind = 'plan_limit'
         elif error.status_code == 429:
-            kind = 'plan_limit' if _zai_error_code(error.body) in _ZAI_PLAN_LIMIT_CODES else 'rate_limit'
+            kind = 'plan_limit' if provider_error_code(error.body) in _ZAI_PLAN_LIMIT_CODES else 'rate_limit'
     failure: dict[str, object] = {'kind': kind}
     if http_status is not None:
         failure['http_status'] = http_status
@@ -1486,32 +1510,37 @@ def _subagent_time_limit() -> float:
     return min(SUBAGENT_TIMEOUT_SECS, seconds_left - RUN_TIME_RESERVE_SECS)
 
 
+def _recorded_noops() -> int:
+    """How many `noop` entries the safe-outputs sink holds."""
+    path = os.environ.get('GH_AW_SAFE_OUTPUTS')
+    sink = pathlib.Path(path) if path else None
+    if sink is None or not sink.is_file():
+        return 0
+    return sum(entry.get('type') == 'noop' for entry in _safe_output_entries(sink.read_text(encoding='utf-8')))
+
+
 @dataclass
-class CIReviewToolPolicy(AbstractCapability[object]):
-    """Keep CI Review's model on the way to a submitted review.
+class EndRunAfterReserveNoop(AbstractCapability[object]):
+    """Offer the model no tools once a `noop` it posts inside the time reserve leaves no safe output pending.
 
-    - `noop` is withheld. gh-aw allows one per run and the model spent it on progress notes; CI
-      Review's only `noop` is the one its stale-PR skip step writes before the model starts.
-    - Inside the time reserve only the safe outputs that publish the review are offered.
-    - Each foreground `shell` command returns to the model when the reserve starts, as `task` stops
-      sub-agents; a command still running then continues in the background. The reserve takes effect
-      between model requests, and runs that waited on long `uv` commands posted no review.
-
-    Withheld tools leave the request, not the run's tools: a call to a tool the run does not have
-    counts against the model's single tool retry, so a second one would end the run. A call the
-    model makes anyway is answered here instead.
+    Still offered tools after that `noop`, a model can call safe outputs with no per-run limit, such as
+    `missing_data`, until the run's deadline. With no tools offered, its next text answer ends the run. A call it
+    still makes is answered without running. A `noop` before the reserve changes nothing: some runs post one early
+    as a progress note, and some workflows record several outputs.
     """
+
+    _finished: bool = False
+
+    async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
+        return EndRunAfterReserveNoop()
 
     async def before_model_request(
         self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if not _is_ci_review_run():
+        if not self._finished:
             return request_context
-        parameters = request_context.model_request_parameters
-        offered = [tool_def for tool_def in parameters.function_tools if not _withheld_from_ci_review(tool_def.name)]
-        return dataclasses.replace(
-            request_context, model_request_parameters=dataclasses.replace(parameters, function_tools=offered)
-        )
+        parameters = dataclasses.replace(request_context.model_request_parameters, function_tools=[])
+        return dataclasses.replace(request_context, model_request_parameters=parameters)
 
     async def wrap_tool_execute(
         self,
@@ -1522,22 +1551,16 @@ class CIReviewToolPolicy(AbstractCapability[object]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> object:
-        if not _is_ci_review_run():
+        if self._finished:
+            return TIME_BUDGET_REFUSAL
+        if _safe_output_type(tool_def.name) != 'noop' or time_budget_notice() is None:
             return await handler(args)
-        if _withheld_from_ci_review(tool_def.name):
-            return (
-                'error: this tool is not available to CI Review now. Finish by submitting your review with '
-                '`submit_pull_request_review`, as a COMMENT review if coverage is incomplete.'
-            )
-        seconds_left = _run_seconds_left()
-        if tool_def.name != CODER_SHELL_TOOL or seconds_left is None:
-            return await handler(args)
-        before_reserve = math.floor(seconds_left - RUN_TIME_RESERVE_SECS)
-        if before_reserve <= 0:
-            return 'error: the time budget is nearly spent; finish the task from what you already have'
-        requested = args.get('timeout')
-        timeout = requested if isinstance(requested, int | float) and requested > 0 else MAX_FOREGROUND_WAIT
-        return await handler({**args, 'timeout': min(timeout, before_reserve)})
+        recorded = _recorded_noops()
+        result = await handler(args)
+        # Set, never cleared: a parallel `noop` that gh-aw rejects must not undo one that it recorded.
+        if _recorded_noops() > recorded and not safe_output_pending():
+            self._finished = True
+        return result
 
 
 async def task(ctx: RunContext[object], description: str, prompt: str) -> str:
@@ -1550,7 +1573,7 @@ async def task(ctx: RunContext[object], description: str, prompt: str) -> str:
     timeout = _subagent_time_limit()
     if timeout <= 0:
         logger.info('Task refused, time budget nearly spent: %s', description[:120])
-        return 'error: the time budget is nearly spent; finish the task from what you already have'
+        return TIME_BUDGET_REFUSAL
     logger.info('Task spawn: %s', description[:120])
     # Fresh dedupe set per sub-agent — otherwise inheriting the parent's
     # `seen` AGENTS.md set would silently hide context the sub-agent needs.
@@ -1569,7 +1592,7 @@ async def task(ctx: RunContext[object], description: str, prompt: str) -> str:
         capabilities=[
             local_workspace(),
             MarkTimedOutSpans(),
-            *_anthropic_native_capabilities(),
+            *_anthropic_native_capabilities(ctx.model),
             ProcessEventStream(_stream_events),
         ],
     )
@@ -1653,7 +1676,7 @@ async def _run_with_timeout(
     usage = RunUsage()
     try:
         async with AsyncExitStack() as stack:
-            if isinstance(model, AnthropicModel):
+            if isinstance(model, (AnthropicModel, OpenAIChatModel)):
                 await stack.enter_async_context(model.client)
             async with _wall_clock_cap(budget):
                 return await run(prompt, model, label, claude_code_toolset, mcp_servers, session_id, usage=usage)
@@ -1704,12 +1727,12 @@ async def run(
             # The Claude tools act on `ctx.workspace`: the checkout at `$GITHUB_WORKSPACE`.
             local_workspace(),
             RecoverMCPToolErrors(),
-            *_anthropic_native_capabilities(),
+            *_anthropic_native_capabilities(model),
             ProcessHistory(compact_history),
             ProcessEventStream(_stream_events),
             MarkTimedOutSpans(),
             RecordRunTotals(),
-            CIReviewToolPolicy(),
+            EndRunAfterReserveNoop(),
             PrepareTools(hold_time_reserve_for_safe_output),
         ],
     )

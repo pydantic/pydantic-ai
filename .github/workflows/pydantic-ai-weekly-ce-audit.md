@@ -5,10 +5,6 @@ on:
   schedule: weekly on tuesday
   workflow_dispatch:
     inputs:
-      recovery_issue:
-        type: string
-        required: false
-        description: 'Open workflow incident to verify with this run'
       issue_number:
         type: string
         required: false
@@ -78,27 +74,25 @@ safe-outputs:
       - '**/agent_docs/**/*.md'
       - .agents/**/*.md
       - .claude/**/*.md
-      - src/pydantic_clai2/FILE_MAP.md
+      - src/pydantic_ai_pax/FILE_MAP.md
     excluded-files:
       - .github/**
       - .ce-audit/**
       - src/pydantic_ai_harness/gh-aw/**
       - pydantic_ai_slim/pydantic_ai/**
       - src/pydantic_ai_harness/pydantic_ai_harness/**
-      - src/pydantic_clai2/pydantic_clai2/**
+      - src/pydantic_ai_pax/pydantic_ai_pax/**
 timeout-minutes: 30
 env:
   PYDANTIC_AI_JOB_TIMEOUT_MINUTES: '30'
-if: ${{ needs.provider_health.outputs.ready == 'true' }}
 engine:
-  model: anthropic/${{ vars.GH_AW_MODEL }}
+  model: openai/${{ vars.GH_AW_REFUSELESS_MODEL || 'deepseek-v4.1-flash-fast' }}
 max-daily-ai-credits: -1
 imports:
   - shared/network-vendor-domains.md
   - shared/otel-logfire.md
   - shared/checkout.md
-  - shared/engine-zai.md
-  - shared/provider-health.md
+  - shared/engine-refuseless.md
   - shared/pre-agent-steps.md
 pre-agent-steps:
   - name: Inventory tracked CE and skip an existing workflow PR before inference
@@ -163,7 +157,6 @@ post-steps:
       include-hidden-files: true
       retention-days: 14
 ---
-<!-- Hoist the health job before activation: ${{ needs.provider_health.outputs.ready }} -->
 
 Audit the tracked repository context engineering (CE) in `.ce-audit/manifest.json`.
 Open one focused, worthwhile trimming PR, or emit `noop` when no change is justified.

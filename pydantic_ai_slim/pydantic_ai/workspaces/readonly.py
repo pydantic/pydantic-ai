@@ -36,6 +36,12 @@ class ReadOnlyWorkspace(WrapperWorkspace):
     async def remove(self, path: str) -> Never:
         raise WorkspaceReadOnlyError(_READ_ONLY_REASON)
 
+    async def move(self, src: str, dst: str) -> Never:
+        raise WorkspaceReadOnlyError(_READ_ONLY_REASON)
+
+    async def copy(self, src: str, dst: str) -> Never:
+        raise WorkspaceReadOnlyError(_READ_ONLY_REASON)
+
     async def run(
         self,
         command: WorkspaceCommand,
@@ -43,5 +49,6 @@ class ReadOnlyWorkspace(WrapperWorkspace):
         shell: bool = False,
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        cwd: str | None = None,
     ) -> Never:
         raise WorkspaceReadOnlyError(_READ_ONLY_REASON)

@@ -1,0 +1,76 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.mistral.ai/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "238"
+      content-type:
+      - application/json
+      host:
+      - api.mistral.ai
+    body:
+      type: json
+      content:
+        model: deepseek-v4-1-flash-1017
+        messages:
+        - content: What is 2+2? Reply with just the number.
+          role: user
+        top_p: 1.0
+        stream: false
+        stop: null
+        presence_penalty: null
+        frequency_penalty: null
+        "n": 1
+        reasoning_effort: none
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      mistral-correlation-id:
+      - 01a232ce-3810-763a-bc34-508676bb1936
+      strict-transport-security:
+      - max-age=15552000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: c6007416013740c3b1dbbbce93e14693
+        created: 1796148708
+        model: deepseek-v4-1-flash-1017
+        usage:
+          prompt_tokens: 17
+          total_tokens: 19
+          completion_tokens: 2
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 0
+        object: chat.completion
+        choices:
+        - index: 0
+          finish_reason: stop
+          message:
+            role: assistant
+            tool_calls: null
+            content: "4"
+          response_error:
+            format_error: null
+            content_validation:
+            - valid_text_chunk
+            tool_calls_validation: []
+            extra_tags: []
+  recorded_at: 2026-12-01T18:11:49.119263+00:00

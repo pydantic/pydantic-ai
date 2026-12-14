@@ -20,8 +20,17 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
 
     capability: AbstractCapability[AgentDepsT]
 
+    # The contributed toolset is the capability's code: a factory or hook in it that enqueues is held to the
+    # capability's authority, as its tools are through the `capability_id` stamped on their definitions.
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
+        return await super().for_run(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+
+    async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
+        return await super().for_run_step(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        tools = await self.wrapped.get_tools(ctx)
+        tools = await self.wrapped.get_tools(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
         capability_id = resolve_capability_id(ctx, self.capability)
         defer_loading = self.capability.defer_loading is True
         result: dict[str, ToolsetTool[AgentDepsT]] = {}
@@ -43,9 +52,11 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     async def get_instructions(
         self, ctx: RunContext[AgentDepsT]
     ) -> str | InstructionPart | Sequence[str | InstructionPart] | None:
-        if self.capability.defer_loading is True:
+        # A deferred capability's instructions are delivered when it's loaded, and those of one below operator authority
+        # are stated in history (see `LoweredInstructions`): neither enters the prefix.
+        if self.capability.defer_loading is True or self.capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
             return None
-        return await super().get_instructions(ctx)
+        return await super().get_instructions(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
 
     def apply(self, visitor: Callable[[AbstractToolset[AgentDepsT]], None]) -> None:
         visitor(self)
@@ -56,8 +67,11 @@ def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapab
     """Recover the id a capability was registered under in `ctx.capabilities` for the current run.
 
     A capability with no explicit `id` is registered under a derived id (see
-    `_build_run_capabilities`), so the resolved id only exists as a registry key.
+    `_build_run_capabilities`), so the resolved id only exists as a registry key. One with an explicit `id` is
+    registered under it, which a durable unit whose run context carries no registry can still resolve.
     """
+    if capability.id is not None:
+        return capability.id
     for capability_id, registered_capability in ctx.capabilities.items():
         if registered_capability is capability:
             return capability_id

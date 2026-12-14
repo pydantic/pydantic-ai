@@ -1,0 +1,343 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.deepseek.com/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "286"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: true
+        messages:
+        - role: user
+          content: >-
+            Search for the title of RFC 9110 on rfc-editor.org. Answer in one short
+            sentence with a citation.
+        reasoning_effort: none
+        stream_options:
+          include_usage: true
+        tools:
+        - type: deepseek_web_search
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      cache-control:
+      - no-cache
+      content-type:
+      - text/event-stream
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: text
+      content: |+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{},"server_tool_event":{"type":"step_reasoning_done","step":0},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{},"server_tool_event":{"type":"call_started","step":0,"call":{"index":0,"id":"srvtoolu_s_00_6c3d50b273f74c8ebfffeba0101da5a6","type":"deepseek_web_search","kind":"search","action":{"type":"search","queries":["RFC 9110 title","site:rfc-editor.org RFC 9110"]}}},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{},"server_tool_event":{"type":"call_completed","step":0,"call":{"index":0,"id":"srvtoolu_s_00_6c3d50b273f74c8ebfffeba0101da5a6","status":"completed","sources":[{"type":"url","url":"https://httpwg.org/specs/rfc9110.html#PUT","title":"RFC9110","snippet":"Internet Engineering Task Force (IETF) | R. Fielding, Editor \nRequest for Comments: 9110 | Adobe \nCategory: Standards Track | greenbytes \nISSN: 2070-1721 | June 2022 \n# HTTP Semantics\n## Abstract\nInformation about the current status of this document, any errata, and how to provide feedback on it may be obtained at https://www.rfc-editor.org/info/rfc9110.","site_name":"IETF HTTP Working Group","site_icon":"https://cdn.deepseek.com/site-icons/httpwg.org","published_at":"2002-06-05T16:00:00+00:00"},{"type":"url","url":"https://www.rfc-editor.org/info/rfc9110/","title":"RFC 9110: HTTP Semantics | RFC Editor","snippet":"# RFC 9110: STD 97: HTTP Semantics\nIt began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname.\nHence,\nFor example,\nThe terms \"sender\" and \"recipient\" refer to any implementation that sends or receives a given message, respectively.¶\nThe request might also contain header fields (Section 6.3) for request modifiers,","site_name":"» RFC Editor","site_icon":"https://cdn.deepseek.com/site-icons/rfc-editor.org","published_at":"2022-06-05T16:00:00+00:00"},{"type":"url","url":"https://dt-main.dev.ietf.org/doc/rfc9110/","title":"RFC 9110: HTTP Semantics","snippet":"# HTTP Semantics\nRFC 9110 also known as STD 97\nDocument | Type | RFC - Internet Standard (June 2022) Errata IPR \nRFC stream  | Internet Engineering Task Force (IETF)  \nRFC 9110\nSTD: 97                                               M. Nottingham, Ed.\nHTTP Semantics\nAbstract\nThe Hypertext Transfer Protocol (HTTP) is a stateless application-\n   level protocol for distributed, collaborative, hypertext information\n   systems.","site_name":"ietf.org","site_icon":"https://cdn.deepseek.com/site-icons/ietf.org","published_at":"2026-05-19T16:00:00+00:00"},{"type":"url","url":"https://www.rfc-editor.org/rfc/rfc9110.html","title":"RFC 9110: HTTP Semantics","snippet":"It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname. As the Web grew, HTTP was extended to enclose requests and responses within messages, transfer arbitrary data formats using MIME-like media types, and route requests through intermediaries.\n unless the recipient has determined (through experience or configuration) that the sender incorrectly implements what is implied by those semantics. For example,\nFor example,\nResources","site_name":"» RFC Editor","site_icon":"https://cdn.deepseek.com/site-icons/rfc-editor.org","published_at":"2002-06-05T16:00:00+00:00"},{"type":"url","url":"https://lists.w3.org/Archives/Public/ietf%2dhttp%2dwg/2022AprJun/0132.html#1","title":"STD 97, RFC 9110 on HTTP Semantics","snippet":"# STD 97, RFC 9110 on HTTP Semantics\nRFC 9110\nTitle:      HTTP Semantics \nAuthor:     R. Fielding, Ed.,\nM. Nottingham, Ed.,\nJ. Reschke, Ed.\nStatus:     Standards Track\nStream:     IETF\nDate:       June 2022\nURL:        https://www.rfc-editor.org/info/rfc9110\nDOI:        10.17487/RFC9110","site_name":"W3C","site_icon":"https://cdn.deepseek.com/site-icons/w3.org","published_at":"2022-06-05T16:00:00+00:00"},{"type":"url","url":"https://www.rfc-editor.org/rfc/inline-errata/rfc9110.html","title":"rfc9110","snippet":"Internet Engineering Task Force (IETF)                  R. Fielding, Ed.\nUpdates: 3864                                                 greenbytes\nCategory: Standards Track                                      June 2022\nHTTP Semantics\nAbstract\nThe Hypertext Transfer Protocol (HTTP) is a stateless application-\n   level protocol for distributed, collaborative, hypertext information\n   systems.  This document describes the overall architecture of HTTP,\n   establishes common terminology, and defines aspects of the protocol\n   that are shared by all versions.","site_name":"» RFC Editor","site_icon":"https://cdn.deepseek.com/site-icons/rfc-editor.org","published_at":null},{"type":"url","url":"https://datatracker.ietf.org/doc/rfc9110/history/#1","title":"HTTP Semantics RFC 9110 also known as STD 97","snippet":"# HTTP Semantics\nRFC 9110 also known as STD 97\nRFC 9110 (2022-06-06)\n## Document history\n2022-06-06\nReceived changes through RFC Editor sync (created alias RFC 9110, changed abstract to 'The Hypertext Transfer Protocol (HTTP) is a stateless application-level protocol for distributed, collaborative, hypertext information systems. This document describes the overall architecture of HTTP, establishes common terminology,... extensibility mechanisms,","site_name":"IETF Datatracker","site_icon":"https://cdn.deepseek.com/site-icons/ietf.org","published_at":null},{"type":"url","url":"https://www.rfc-editor.org/errata_search.php?rfc=9110&rec_status=15&presentation=records","title":"RFC Errata Report","snippet":"#### RFC 9110, \"HTTP Semantics\", June 2022\nSource of RFC: httpbis (wit)\nFor example,\n                Quality Value\r\ntext/plain;format=flowed\t\n             0.4\r\ntext/html;level=3\t\n since only \"text/*;q=0.3\" and \"*/*;q=0.5\" are possible values and as explained in the RFC \"text/*;q=0.3\" should take precedence.","site_name":"» RFC Editor","site_icon":"https://cdn.deepseek.com/site-icons/rfc-editor.org","published_at":"2022-09-22T16:00:00+00:00"},{"type":"url","url":"https://ftp.nic.ad.jp/rfc/std/std97.txt#22","title":"","snippet":"Internet Engineering Task Force (IETF)                  R. Fielding, Ed.\nRequest for Comments: 9110                                         Adobe\nSTD: 97                                               M. Nottingham, Ed.\nCategory: Standards Track                                      June 2022\nISSN: 2070-1721\nHTTP Semantics\nAbstract\nThe Hypertext Transfer Protocol (HTTP) is a stateless application-\n   level protocol for distributed, collaborative, hypertext information\n   systems.\nStatus of This Memo\nPurpose","site_name":"Japan Network Information Center","site_icon":"https://cdn.deepseek.com/site-icons/nic.ad.jp","published_at":null},{"type":"url","url":"https://www.itu.int/itu-t/workprog/wp_a5_out.aspx?isn=8353#1","title":"ITU-T work programme - Committed to connecting the world","snippet":"ITU-T A.5 justification information for referenced document IETF RFC 9110 (2022) in draft J.484\n | 1.  | Clear description of the referenced document:  \n | Name:  | IETF RFC 9110 (2022)  \nTitle:  | HTTP Semantics  \n2.  | Status of approval:  \nStandards track document - Proposed Standard approved June 2022. Also known as STD 97.  ","site_name":"ITU","site_icon":"https://cdn.deepseek.com/site-icons/itu.int","published_at":null},{"type":"url","url":"https://www.rfc-editor.org/errata/eid8138","title":"RFC Errata Report","snippet":"#### RFC 9110, \"HTTP Semantics\", June 2022\nSource of RFC: httpbis (wit)\nStatus: Rejected\nSection 15.4 says:\n5.  If the request method has been changed to GET or HEAD, remove\r\n       content-specific header fields, including (but not limited to)\nContent-Encoding, Content-Language, Content-Location,\nContent-Type, Content-Length, Digest, Last-Modified.\nIt should say:\nNotes:","site_name":"» RFC Editor","site_icon":"https://cdn.deepseek.com/site-icons/rfc-editor.org","published_at":"2024-10-11T16:00:00+00:00"}]}},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"The"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":" title"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":" of"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":" RFC"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":" "},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"911"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"0"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":" on"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":" r"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"fc"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"-ed"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"itor"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":".org"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":" is"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":" \""},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"HTTP"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":" Sem"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"antics"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"\""},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":" "},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"."},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"68d0688a-7daf-46fd-baec-d2db115e09a9","object":"chat.completion.chunk","created":1796135120,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"","annotations":[{"type":"url_citation","url_citation":{"url":"https://www.rfc-editor.org/info/rfc9110/","title":"RFC 9110: HTTP Semantics | RFC Editor","start_index":0,"end_index":59}},{"type":"url_citation","url_citation":{"url":"https://www.rfc-editor.org/rfc/rfc9110.html","title":"RFC 9110: HTTP Semantics","start_index":0,"end_index":59}},{"type":"url_citation","url_citation":{"url":"https://www.rfc-editor.org/rfc/inline-errata/rfc9110.html","title":"rfc9110","start_index":0,"end_index":59}}],"server_tool_calls":[{"index":0,"calls":[{"index":0,"id":"srvtoolu_s_00_6c3d50b273f74c8ebfffeba0101da5a6","type":"deepseek_web_search","kind":"search","action":{"type":"search","queries":["RFC 9110 title","site:rfc-editor.org RFC 9110"]},"status":"completed","sources":[{"type":"url","url":"https://httpwg.org/specs/rfc9110.html#PUT","title":"RFC9110","snippet":"Internet Engineering Task Force (IETF) | R. Fielding, Editor \nRequest for Comments: 9110 | Adobe \nCategory: Standards Track | greenbytes \nISSN: 2070-1721 | June 2022 \n# HTTP Semantics\n## Abstract\nInformation about the current status of this document, any errata, and how to provide feedback on it may be obtained at https://www.rfc-editor.org/info/rfc9110.","site_name":"IETF HTTP Working Group","site_icon":"https://cdn.deepseek.com/site-icons/httpwg.org","published_at":"2002-06-05T16:00:00+00:00"},{"type":"url","url":"https://www.rfc-editor.org/info/rfc9110/","title":"RFC 9110: HTTP Semantics | RFC Editor","snippet":"# RFC 9110: STD 97: HTTP Semantics\nIt began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname.\nHence,\nFor example,\nThe terms \"sender\" and \"recipient\" refer to any implementation that sends or receives a given message, respectively.¶\nThe request might also contain header fields (Section 6.3) for request modifiers,","site_name":"» RFC Editor","site_icon":"https://cdn.deepseek.com/site-icons/rfc-editor.org","published_at":"2022-06-05T16:00:00+00:00"},{"type":"url","url":"https://dt-main.dev.ietf.org/doc/rfc9110/","title":"RFC 9110: HTTP Semantics","snippet":"# HTTP Semantics\nRFC 9110 also known as STD 97\nDocument | Type | RFC - Internet Standard (June 2022) Errata IPR \nRFC stream  | Internet Engineering Task Force (IETF)  \nRFC 9110\nSTD: 97                                               M. Nottingham, Ed.\nHTTP Semantics\nAbstract\nThe Hypertext Transfer Protocol (HTTP) is a stateless application-\n   level protocol for distributed, collaborative, hypertext information\n   systems.","site_name":"ietf.org","site_icon":"https://cdn.deepseek.com/site-icons/ietf.org","published_at":"2026-05-19T16:00:00+00:00"},{"type":"url","url":"https://www.rfc-editor.org/rfc/rfc9110.html","title":"RFC 9110: HTTP Semantics","snippet":"It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname. As the Web grew, HTTP was extended to enclose requests and responses within messages, transfer arbitrary data formats using MIME-like media types, and route requests through intermediaries.\n unless the recipient has determined (through experience or configuration) that the sender incorrectly implements what is implied by those semantics. For example,\nFor example,\nResources","site_name":"» RFC Editor","site_icon":"https://cdn.deepseek.com/site-icons/rfc-editor.org","published_at":"2002-06-05T16:00:00+00:00"},{"type":"url","url":"https://lists.w3.org/Archives/Public/ietf%2dhttp%2dwg/2022AprJun/0132.html#1","title":"STD 97, RFC 9110 on HTTP Semantics","snippet":"# STD 97, RFC 9110 on HTTP Semantics\nRFC 9110\nTitle:      HTTP Semantics \nAuthor:     R. Fielding, Ed.,\nM. Nottingham, Ed.,\nJ. Reschke, Ed.\nStatus:     Standards Track\nStream:     IETF\nDate:       June 2022\nURL:        https://www.rfc-editor.org/info/rfc9110\nDOI:        10.17487/RFC9110","site_name":"W3C","site_icon":"https://cdn.deepseek.com/site-icons/w3.org","published_at":"2022-06-05T16:00:00+00:00"},{"type":"url","url":"https://www.rfc-editor.org/rfc/inline-errata/rfc9110.html","title":"rfc9110","snippet":"Internet Engineering Task Force (IETF)                  R. Fielding, Ed.\nUpdates: 3864                                                 greenbytes\nCategory: Standards Track                                      June 2022\nHTTP Semantics\nAbstract\nThe Hypertext Transfer Protocol (HTTP) is a stateless application-\n   level protocol for distributed, collaborative, hypertext information\n   systems.  This document describes the overall architecture of HTTP,\n   establishes common terminology, and defines aspects of the protocol\n   that are shared by all versions.","site_name":"» RFC Editor","site_icon":"https://cdn.deepseek.com/site-icons/rfc-editor.org","published_at":null},{"type":"url","url":"https://datatracker.ietf.org/doc/rfc9110/history/#1","title":"HTTP Semantics RFC 9110 also known as STD 97","snippet":"# HTTP Semantics\nRFC 9110 also known as STD 97\nRFC 9110 (2022-06-06)\n## Document history\n2022-06-06\nReceived changes through RFC Editor sync (created alias RFC 9110, changed abstract to 'The Hypertext Transfer Protocol (HTTP) is a stateless application-level protocol for distributed, collaborative, hypertext information systems. This document describes the overall architecture of HTTP, establishes common terminology,... extensibility mechanisms,","site_name":"IETF Datatracker","site_icon":"https://cdn.deepseek.com/site-icons/ietf.org","published_at":null},{"type":"url","url":"https://www.rfc-editor.org/errata_search.php?rfc=9110&rec_status=15&presentation=records","title":"RFC Errata Report","snippet":"#### RFC 9110, \"HTTP Semantics\", June 2022\nSource of RFC: httpbis (wit)\nFor example,\n                Quality Value\r\ntext/plain;format=flowed\t\n             0.4\r\ntext/html;level=3\t\n since only \"text/*;q=0.3\" and \"*/*;q=0.5\" are possible values and as explained in the RFC \"text/*;q=0.3\" should take precedence.","site_name":"» RFC Editor","site_icon":"https://cdn.deepseek.com/site-icons/rfc-editor.org","published_at":"2022-09-22T16:00:00+00:00"},{"type":"url","url":"https://ftp.nic.ad.jp/rfc/std/std97.txt#22","title":"","snippet":"Internet Engineering Task Force (IETF)                  R. Fielding, Ed.\nRequest for Comments: 9110                                         Adobe\nSTD: 97                                               M. Nottingham, Ed.\nCategory: Standards Track                                      June 2022\nISSN: 2070-1721\nHTTP Semantics\nAbstract\nThe Hypertext Transfer Protocol (HTTP) is a stateless application-\n   level protocol for distributed, collaborative, hypertext information\n   systems.\nStatus of This Memo\nPurpose","site_name":"Japan Network Information Center","site_icon":"https://cdn.deepseek.com/site-icons/nic.ad.jp","published_at":null},{"type":"url","url":"https://www.itu.int/itu-t/workprog/wp_a5_out.aspx?isn=8353#1","title":"ITU-T work programme - Committed to connecting the world","snippet":"ITU-T A.5 justification information for referenced document IETF RFC 9110 (2022) in draft J.484\n | 1.  | Clear description of the referenced document:  \n | Name:  | IETF RFC 9110 (2022)  \nTitle:  | HTTP Semantics  \n2.  | Status of approval:  \nStandards track document - Proposed Standard approved June 2022. Also known as STD 97.  ","site_name":"ITU","site_icon":"https://cdn.deepseek.com/site-icons/itu.int","published_at":null},{"type":"url","url":"https://www.rfc-editor.org/errata/eid8138","title":"RFC Errata Report","snippet":"#### RFC 9110, \"HTTP Semantics\", June 2022\nSource of RFC: httpbis (wit)\nStatus: Rejected\nSection 15.4 says:\n5.  If the request method has been changed to GET or HEAD, remove\r\n       content-specific header fields, including (but not limited to)\nContent-Encoding, Content-Language, Content-Location,\nContent-Type, Content-Length, Digest, Last-Modified.\nIt should say:\nNotes:","site_name":"» RFC Editor","site_icon":"https://cdn.deepseek.com/site-icons/rfc-editor.org","published_at":"2024-10-11T16:00:00+00:00"}]}]}]},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":6934,"completion_tokens":32,"total_tokens":6966,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":6934,"server_tool_use":{"tool_search":2,"tool_fetch":0,"tool_image_search":0}}}
+
+        data: [DONE]
+
+  recorded_at: 2026-12-01T14:25:23.006372+00:00
+- request:
+    method: POST
+    uri: https://api.deepseek.com/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "8047"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: false
+        messages:
+        - role: user
+          content: >-
+            Search for the title of RFC 9110 on rfc-editor.org. Answer in one short
+            sentence with a citation.
+        - role: assistant
+          content: The title of RFC 9110 on rfc-editor.org is "HTTP Semantics" .
+          server_tool_calls:
+          - index: 0
+            calls:
+            - index: 0
+              id: srvtoolu_s_00_6c3d50b273f74c8ebfffeba0101da5a6
+              status: completed
+              sources:
+              - type: url
+                url: "https://httpwg.org/specs/rfc9110.html#PUT"
+                title: RFC9110
+                snippet: |-
+                  Internet Engineering Task Force (IETF) | R. Fielding, Editor
+                  Request for Comments: 9110 | Adobe
+                  Category: Standards Track | greenbytes
+                  ISSN: 2070-1721 | June 2022
+                  # HTTP Semantics
+                  ## Abstract
+                  Information about the current status of this document, any errata, and how to provide feedback on it may be obtained at https://www.rfc-editor.org/info/rfc9110.
+                site_name: IETF HTTP Working Group
+                site_icon: https://cdn.deepseek.com/site-icons/httpwg.org
+                published_at: 2002-06-05T16:00:00+00:00
+              - type: url
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: "RFC 9110: HTTP Semantics | RFC Editor"
+                snippet: |-
+                  # RFC 9110: STD 97: HTTP Semantics
+                  It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname.
+                  Hence,
+                  For example,
+                  The terms "sender" and "recipient" refer to any implementation that sends or receives a given message, respectively.¶
+                  The request might also contain header fields (Section 6.3) for request modifiers,
+                site_name: » RFC Editor
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: 2022-06-05T16:00:00+00:00
+              - type: url
+                url: https://dt-main.dev.ietf.org/doc/rfc9110/
+                title: "RFC 9110: HTTP Semantics"
+                snippet: |-
+                  # HTTP Semantics
+                  RFC 9110 also known as STD 97
+                  Document | Type | RFC - Internet Standard (June 2022) Errata IPR
+                  RFC stream  | Internet Engineering Task Force (IETF)
+                  RFC 9110
+                  STD: 97                                               M. Nottingham, Ed.
+                  HTTP Semantics
+                  Abstract
+                  The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                     level protocol for distributed, collaborative, hypertext information
+                     systems.
+                site_name: ietf.org
+                site_icon: https://cdn.deepseek.com/site-icons/ietf.org
+                published_at: 2026-05-19T16:00:00+00:00
+              - type: url
+                url: https://www.rfc-editor.org/rfc/rfc9110.html
+                title: "RFC 9110: HTTP Semantics"
+                snippet: |-
+                  It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname. As the Web grew, HTTP was extended to enclose requests and responses within messages, transfer arbitrary data formats using MIME-like media types, and route requests through intermediaries.
+                   unless the recipient has determined (through experience or configuration) that the sender incorrectly implements what is implied by those semantics. For example,
+                  For example,
+                  Resources
+                site_name: » RFC Editor
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: 2002-06-05T16:00:00+00:00
+              - type: url
+                url: "https://lists.w3.org/Archives/Public/ietf%2dhttp%2dwg/2022AprJun/0132.html#1"
+                title: STD 97, RFC 9110 on HTTP Semantics
+                snippet: |-
+                  # STD 97, RFC 9110 on HTTP Semantics
+                  RFC 9110
+                  Title:      HTTP Semantics
+                  Author:     R. Fielding, Ed.,
+                  M. Nottingham, Ed.,
+                  J. Reschke, Ed.
+                  Status:     Standards Track
+                  Stream:     IETF
+                  Date:       June 2022
+                  URL:        https://www.rfc-editor.org/info/rfc9110
+                  DOI:        10.17487/RFC9110
+                site_name: W3C
+                site_icon: https://cdn.deepseek.com/site-icons/w3.org
+                published_at: 2022-06-05T16:00:00+00:00
+              - type: url
+                url: https://www.rfc-editor.org/rfc/inline-errata/rfc9110.html
+                title: rfc9110
+                snippet: |-
+                  Internet Engineering Task Force (IETF)                  R. Fielding, Ed.
+                  Updates: 3864                                                 greenbytes
+                  Category: Standards Track                                      June 2022
+                  HTTP Semantics
+                  Abstract
+                  The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                     level protocol for distributed, collaborative, hypertext information
+                     systems.  This document describes the overall architecture of HTTP,
+                     establishes common terminology, and defines aspects of the protocol
+                     that are shared by all versions.
+                site_name: » RFC Editor
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: null
+              - type: url
+                url: "https://datatracker.ietf.org/doc/rfc9110/history/#1"
+                title: HTTP Semantics RFC 9110 also known as STD 97
+                snippet: |-
+                  # HTTP Semantics
+                  RFC 9110 also known as STD 97
+                  RFC 9110 (2022-06-06)
+                  ## Document history
+                  2022-06-06
+                  Received changes through RFC Editor sync (created alias RFC 9110, changed abstract to 'The Hypertext Transfer Protocol (HTTP) is a stateless application-level protocol for distributed, collaborative, hypertext information systems. This document describes the overall architecture of HTTP, establishes common terminology,... extensibility mechanisms,
+                site_name: IETF Datatracker
+                site_icon: https://cdn.deepseek.com/site-icons/ietf.org
+                published_at: null
+              - type: url
+                url: >-
+                  https://www.rfc-editor.org/errata_search.php?rfc=9110&rec_status=15&presentation=records
+                title: RFC Errata Report
+                snippet: "#### RFC 9110, \"HTTP Semantics\", June 2022\nSource of RFC: httpbis (wit)\nFor example,\n                Quality Value\r\ntext/plain;format=flowed\t\n             0.4\r\ntext/html;level=3\t\n since only \"text/*;q=0.3\" and \"*/*;q=0.5\" are possible values and as explained in the RFC \"text/*;q=0.3\" should take precedence."
+                site_name: » RFC Editor
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: 2022-09-22T16:00:00+00:00
+              - type: url
+                url: "https://ftp.nic.ad.jp/rfc/std/std97.txt#22"
+                title: ""
+                snippet: |-
+                  Internet Engineering Task Force (IETF)                  R. Fielding, Ed.
+                  Request for Comments: 9110                                         Adobe
+                  STD: 97                                               M. Nottingham, Ed.
+                  Category: Standards Track                                      June 2022
+                  ISSN: 2070-1721
+                  HTTP Semantics
+                  Abstract
+                  The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                     level protocol for distributed, collaborative, hypertext information
+                     systems.
+                  Status of This Memo
+                  Purpose
+                site_name: Japan Network Information Center
+                site_icon: https://cdn.deepseek.com/site-icons/nic.ad.jp
+                published_at: null
+              - type: url
+                url: "https://www.itu.int/itu-t/workprog/wp_a5_out.aspx?isn=8353#1"
+                title: ITU-T work programme - Committed to connecting the world
+                snippet: |-
+                  ITU-T A.5 justification information for referenced document IETF RFC 9110 (2022) in draft J.484
+                   | 1.  | Clear description of the referenced document:
+                   | Name:  | IETF RFC 9110 (2022)
+                  Title:  | HTTP Semantics
+                  2.  | Status of approval:
+                  Standards track document - Proposed Standard approved June 2022. Also known as STD 97.
+                site_name: ITU
+                site_icon: https://cdn.deepseek.com/site-icons/itu.int
+                published_at: null
+              - type: url
+                url: https://www.rfc-editor.org/errata/eid8138
+                title: RFC Errata Report
+                snippet: "#### RFC 9110, \"HTTP Semantics\", June 2022\nSource of RFC: httpbis (wit)\nStatus: Rejected\nSection 15.4 says:\n5.  If the request method has been changed to GET or HEAD, remove\r\n       content-specific header fields, including (but not limited to)\nContent-Encoding, Content-Language, Content-Location,\nContent-Type, Content-Length, Digest, Last-Modified.\nIt should say:\nNotes:"
+                site_name: » RFC Editor
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: 2024-10-11T16:00:00+00:00
+              type: deepseek_web_search
+              kind: search
+              action:
+                type: search
+                queries:
+                - RFC 9110 title
+                - site:rfc-editor.org RFC 9110
+        - role: user
+          content: What title did you find?
+        reasoning_effort: none
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      content-type:
+      - application/json
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: json
+      content:
+        id: 677155ac-ce03-435f-aa3f-0052be921df5
+        object: chat.completion
+        created: 1796135123
+        model: deepseek-flash
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: I found the title **"HTTP Semantics"** for RFC 9110.
+          logprobs: null
+          finish_reason: stop
+        usage:
+          prompt_tokens: 59
+          completion_tokens: 17
+          total_tokens: 76
+          prompt_tokens_details:
+            cached_tokens: 0
+          prompt_cache_hit_tokens: 0
+          prompt_cache_miss_tokens: 59
+        system_fingerprint: bc19ba97cbe016479903222bb1578db6
+  recorded_at: 2026-12-01T14:25:23.971397+00:00

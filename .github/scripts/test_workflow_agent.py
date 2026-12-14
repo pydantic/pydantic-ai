@@ -1,4 +1,4 @@
-"""Exercise repository policy through the agent and CLAI's headless entry point."""
+"""Exercise repository policy through the agent and Pax's headless entry point."""
 
 import asyncio
 import json
@@ -11,13 +11,14 @@ from functools import partial
 from pathlib import Path
 
 import pytest
-from mcp.shared.exceptions import McpError
-from mcp.types import ErrorData
+from fastmcp.exceptions import McpError
+from logfire.testing import CaptureLogfire
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent, ModelRetry, PydanticAIDeprecationWarning, RunContext
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     FunctionToolResultEvent,
     ModelMessage,
@@ -29,20 +30,23 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelResolutionContext
+from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT
-from pydantic_clai2.cli.headless import run_headless
-from pydantic_clai2.config import Settings
-from pydantic_clai2.config.project_settings import ProjectSettings
-from pydantic_clai2.config.settings_store import SettingsStore
+from pydantic_ai_pax.cli.headless import run_headless
+from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import agent_provider_health as health
 import agentic_workflow_guard as guard
 from pydantic_ai_gh_aw_shim import agent as workflow, cli
 
@@ -71,12 +75,12 @@ def isolated_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep workflow identity and repository context local to each test."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('GITHUB_WORKSPACE', str(tmp_path))
-    monkeypatch.setenv('GITHUB_WORKFLOW', 'CI Review')
-    monkeypatch.setenv('PYDANTIC_AI_TASK_ID', 'CI Review:workflow_dispatch:branch:head:run')
+    monkeypatch.setenv('GITHUB_WORKFLOW', 'Pydantic AI Bug Hunter')
+    monkeypatch.setenv('PYDANTIC_AI_TASK_ID', 'Pydantic AI Bug Hunter:workflow_dispatch:branch:head:run')
     monkeypatch.setenv('PYDANTIC_AI_TRIGGER_EVENT', 'workflow_dispatch')
     monkeypatch.setenv('PYDANTIC_AI_RUN_ATTEMPT', '2')
-    sink = tmp_path / 'published-review.jsonl'
-    sink.write_text('{"type":"submit_pull_request_review"}\n')
+    sink = tmp_path / 'published-output.jsonl'
+    sink.write_text('{"type":"noop"}\n')
     monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
 
 
@@ -104,11 +108,15 @@ async def test_clai2_headless_keeps_coder_tools_and_read_only_task(
     assert tools == {'read_file', 'write_file', 'edit_file', 'list_files', 'grep', 'shell', 'Task'}
     output = capsys.readouterr()
     assert 'Review completed' in output.out
-    artifact = tmp_path / 'agent-stdio.log'
-    artifact.write_text(output.err)
-    assert health.parse_run_result(artifact) == health.RunResult(
-        'CI Review', 'CI Review:workflow_dispatch:branch:head:run', 'workflow_dispatch', 2, None
-    )
+    result_lines = [json.loads(line) for line in output.err.splitlines() if line.startswith('{')]
+    expected_health = {
+        'workflow': 'Pydantic AI Bug Hunter',
+        'task_key': 'Pydantic AI Bug Hunter:workflow_dispatch:branch:head:run',
+        'trigger_event': 'workflow_dispatch',
+        'run_attempt': 2,
+    }
+    assert result_lines == [{'type': 'result', 'provider_health': expected_health}]
+    assert workflow.result_metadata == {'provider_health': expected_health}
 
 
 WORKFLOW_SOURCES = sorted((Path(__file__).parents[1] / 'workflows').glob('pydantic-ai-*.md'))
@@ -218,64 +226,6 @@ async def test_only_safe_output_tools_remain_inside_the_time_reserve(
     assert offered[1:] == [{'safeoutputs_submit_pull_request_review'}]
 
 
-@pytest.mark.parametrize(
-    ('inside_reserve', 'withheld', 'args'),
-    [(False, 'safeoutputs_noop', {'message': 'progress note'}), (True, 'safeoutputs_probe', {})],
-)
-async def test_ci_review_withholds_noop_and_non_publishing_outputs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside_reserve: bool, withheld: str, args: dict[str, object]
-) -> None:
-    """CI Review is offered neither `noop` nor, inside the reserve, a non-publishing output; a call to one is answered."""
-    sink = tmp_path / 'safeoutputs.jsonl'
-    monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
-    seconds_left = cli.RUN_TIME_RESERVE_SECS + (-1 if inside_reserve else 60)
-    monkeypatch.setattr(cli, '_run_seconds_left', lambda: seconds_left)
-    offered: list[set[str]] = []
-    withheld_returns: list[str] = []
-
-    def noop(message: str) -> str:
-        sink.write_text(json.dumps({'type': 'noop', 'message': message}) + '\n')
-        return 'ok'
-
-    def probe() -> str:
-        return 'nothing new'
-
-    def submit_pull_request_review(body: str) -> str:
-        sink.write_text(json.dumps({'type': 'submit_pull_request_review', 'body': body}) + '\n')
-        return 'ok'
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        offered.append({tool_def.name for tool_def in info.function_tools})
-        withheld_returns.extend(
-            str(part.content)
-            for part in messages[-1].parts
-            if isinstance(part, ToolReturnPart) and part.tool_name == withheld
-        )
-        if sink.exists():
-            return ModelResponse(parts=[TextPart('done')])
-        if not withheld_returns:
-            return ModelResponse(parts=[ToolCallPart(withheld, args)])
-        return ModelResponse(
-            parts=[ToolCallPart('safeoutputs_submit_pull_request_review', {'body': 'Review complete'})]
-        )
-
-    safe_outputs = FunctionToolset([noop, probe, submit_pull_request_review]).prefixed('safeoutputs')
-    agent = workflow.build_agent()
-    with agent.override(model=streaming_model(respond)):
-        result = await agent.run('Review', toolsets=[safe_outputs], usage_limits=UsageLimits(request_limit=400))
-    assert result.output == 'done'
-    assert withheld_returns == [
-        'error: this tool is not available to CI Review now. Finish by submitting your review with '
-        '`submit_pull_request_review`, as a COMMENT review if coverage is incomplete.'
-    ]
-    assert json.loads(sink.read_text())['type'] == 'submit_pull_request_review'
-    if inside_reserve:
-        assert offered == [{'safeoutputs_submit_pull_request_review'}] * 3
-    else:
-        assert {'shell', 'Task', 'safeoutputs_probe', 'safeoutputs_submit_pull_request_review'} <= offered[0]
-        assert all('safeoutputs_noop' not in tools for tools in offered)
-
-
 async def test_safe_output_past_its_limit_is_answered_and_no_longer_offered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -291,7 +241,7 @@ async def test_safe_output_past_its_limit_is_answered_and_no_longer_offered(
 
     def noop(message: str) -> str:
         if sink.exists():
-            error = McpError(ErrorData(code=-32602, message='calling "tools/call": E002: noop limit reached'))
+            error = McpError(code=-32602, message='calling "tools/call": E002: noop limit reached')
             raise ModelRetry(str(error)) from error
         sink.write_text(json.dumps({'type': 'noop', 'message': message}) + '\n')
         return 'ok'
@@ -326,61 +276,67 @@ async def test_safe_output_past_its_limit_is_answered_and_no_longer_offered(
 
 
 @pytest.mark.parametrize(
-    ('workflow_name', 'requested', 'before_reserve', 'expected'),
+    ('noop_in_reserve', 'offered_last', 'probe_return'),
     [
-        ('CI Review', 200, 90.5, 90),
-        ('CI Review', None, 900, MAX_FOREGROUND_WAIT),
-        ('CI Review', 60, 900, 60),
-        ('CI Review', 200, 0.5, None),
-        ('Pydantic AI Bug Hunter', 200, 90.5, 200),
+        (True, set[str](), 'error: the time budget is nearly spent; finish the task from what you already have'),
+        (False, {'safeoutputs_probe'}, 'nothing new'),
     ],
 )
-async def test_ci_review_shell_returns_when_the_time_reserve_starts(
+async def test_noop_in_the_time_reserve_leaves_the_model_no_tools(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    workflow_name: str,
-    requested: float | None,
-    before_reserve: float,
-    expected: float | None,
+    noop_in_reserve: bool,
+    offered_last: set[str],
+    probe_return: str,
 ) -> None:
-    """A CI Review `timeout 900 uv run ...` started with 9 minutes left ran past the deadline with no review posted."""
-    monkeypatch.setenv('GITHUB_WORKFLOW', workflow_name)
-    monkeypatch.setattr(cli, '_run_seconds_left', lambda: cli.RUN_TIME_RESERVE_SECS + before_reserve)
-    timeouts: list[float] = []
+    """After a `noop` posted in the time reserve, no tool is offered and a call from memory is answered.
 
-    async def run_persistent_command(*args: object, timeout: float, **kwargs: object) -> str:
-        del args, kwargs
-        timeouts.append(timeout)
-        return 'installed'
+    A `noop` before the reserve leaves the reserve's safe outputs offered, also after gh-aw rejects a second
+    `noop` inside the reserve.
+    """
+    monkeypatch.setenv('GITHUB_WORKFLOW', 'Pydantic AI Streaming Resilience Sweep')
+    sink = tmp_path / 'safeoutputs.jsonl'
+    monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
+    seconds_left = cli.RUN_TIME_RESERVE_SECS + (-1 if noop_in_reserve else 60)
+    monkeypatch.setattr(cli, '_run_seconds_left', lambda: seconds_left)
+    offered: list[set[str]] = []
+    probe_returns: list[str] = []
 
-    shell_returns: list[str] = []
+    def noop(message: str) -> str:
+        if sink.exists():
+            error = McpError(code=-32602, message='calling "tools/call": E002: noop limit reached')
+            raise ModelRetry(str(error)) from error
+        sink.write_text(json.dumps({'type': 'noop', 'message': message}) + '\n')
+        return 'ok'
+
+    def probe() -> str:
+        return 'nothing new'
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del info
-        shell_returns.extend(
+        nonlocal seconds_left
+        offered.append({tool_def.name for tool_def in info.function_tools})
+        probe_returns.extend(
             str(part.content)
             for part in messages[-1].parts
-            if isinstance(part, ToolReturnPart) and part.tool_name == 'shell'
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'safeoutputs_probe'
         )
-        if shell_returns:
-            return ModelResponse(parts=[TextPart('done')])
-        args: dict[str, object] = {'command': 'make install'}
-        if requested is not None:
-            args['timeout'] = requested
-        return ModelResponse(parts=[ToolCallPart('shell', args)])
+        if len(offered) == 1:
+            return ModelResponse(parts=[ToolCallPart('safeoutputs_noop', {'message': 'nothing to report'})])
+        seconds_left = cli.RUN_TIME_RESERVE_SECS - 1
+        if len(offered) == 2:
+            return ModelResponse(parts=[ToolCallPart('safeoutputs_noop', {'message': 'still nothing'})])
+        if not probe_returns:
+            return ModelResponse(parts=[ToolCallPart('safeoutputs_probe', {})])
+        return ModelResponse(parts=[TextPart('done')])
 
+    safe_outputs = FunctionToolset([noop, probe]).prefixed('safeoutputs')
     agent = workflow.build_agent()
-    monkeypatch.setattr(
-        sys.modules['pydantic_ai_harness.shell._toolset'], 'run_persistent_command', run_persistent_command
-    )
     with agent.override(model=streaming_model(respond)):
-        result = await agent.run('Review', usage_limits=UsageLimits(request_limit=400))
+        result = await agent.run('Sweep', toolsets=[safe_outputs], usage_limits=UsageLimits(request_limit=400))
     assert result.output == 'done'
-    if expected is None:
-        assert timeouts == []
-        assert shell_returns == ['error: the time budget is nearly spent; finish the task from what you already have']
-    else:
-        assert timeouts == [expected]
-        assert shell_returns == ['installed']
+    assert probe_returns == [probe_return]
+    assert len(offered) == 4
+    assert offered[-1] == offered_last
 
 
 async def test_attention_request_limit_is_enforced_and_reported(
@@ -409,17 +365,10 @@ async def test_attention_request_limit_is_enforced_and_reported(
         )
     assert exit_code == 1
     assert requests == 50
-    artifact = tmp_path / 'agent-stdio.log'
-    artifact.write_text(capsys.readouterr().err)
-    result = health.parse_run_result(artifact)
-    assert result is not None
-    assert result.failure == health.Failure('request_limit', None, None)
-    canonical = tmp_path / 'agent-session.jsonl'
-    canonical.write_text(
-        json.dumps({'type': 'session.result', 'data': {'status': 'failure', 'metadata': workflow.result_metadata}})
-        + '\n'
-    )
-    assert health.parse_run_result(canonical) == result
+    result_lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith('{')]
+    assert len(result_lines) == 1
+    assert result_lines[0]['provider_health']['failure'] == {'kind': 'request_limit'}
+    assert workflow.result_metadata['provider_health'] == result_lines[0]['provider_health']
 
 
 async def test_request_limit_after_safe_output_preserves_success(
@@ -540,17 +489,35 @@ async def test_deadline_reports_time_limit_without_waiting(
         )
     assert result == 1
     assert stream_stopped
-    artifact = tmp_path / 'agent-stdio.log'
-    artifact.write_text(capsys.readouterr().err)
-    result = health.parse_run_result(artifact)
-    assert result is not None
-    assert result.failure == health.Failure('time_limit', None, None)
-    canonical = tmp_path / 'agent-session.jsonl'
-    canonical.write_text(
-        json.dumps({'type': 'session.result', 'data': {'status': 'failure', 'metadata': workflow.result_metadata}})
-        + '\n'
-    )
-    assert health.parse_run_result(canonical) == result
+    result_lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith('{')]
+    assert len(result_lines) == 1
+    assert result_lines[0]['provider_health']['failure'] == {'kind': 'time_limit'}
+    assert workflow.result_metadata['provider_health'] == result_lines[0]['provider_health']
+
+
+async def test_workflow_finished_names_the_provider_failure(capfire: CaptureLogfire) -> None:
+    """A provider budget limit ends the run with its failure kind, HTTP status and error code in `Workflow finished`."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        raise ModelHTTPError(
+            402,
+            'deepseek-v4.1-flash-fast',
+            # `AsyncOpenAI._make_status_error` unwraps `{"error": {...}}` before attaching `body` to `ModelHTTPError`.
+            {'code': 'key_budget_exceeded', 'message': 'Key budget exceeded', 'type': 'api_error'},
+        )
+
+    agent = workflow.build_agent()
+    with agent.override(model=streaming_model(respond)), pytest.raises(ModelHTTPError):
+        await agent.run('Review', usage_limits=UsageLimits(request_limit=400))
+    [finished] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'Workflow finished']
+    fields = ('outcome', 'failure_kind', 'http_status', 'provider_error_code')
+    assert {field: finished['attributes'][field] for field in fields} == {
+        'outcome': 'error',
+        'failure_kind': 'plan_limit',
+        'http_status': 402,
+        'provider_error_code': 'key_budget_exceeded',
+    }
 
 
 @pytest.fixture
@@ -672,7 +639,7 @@ async def test_cancelled_delegate_preserves_usage(monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.parametrize('summary_fails', [False, True])
 async def test_compaction_retains_the_exact_workflow_task(monkeypatch: pytest.MonkeyPatch, summary_fails: bool) -> None:
-    """Neither a summary nor its failure can erase CLAI's original task."""
+    """Neither a summary nor its failure can erase Pax's original task."""
     monkeypatch.setattr(cli, 'COMPACTION_TRIGGER_CHARS', 1)
     task = ModelRequest(parts=[UserPromptPart('Required verdict, target and safe-output constraints')])
     messages: list[ModelMessage] = [task, *[ModelResponse(parts=[TextPart('Evidence ' * 100)]) for _ in range(20)]]
@@ -710,3 +677,60 @@ async def test_compaction_fallback_resumes_at_the_tail_after_the_task(monkeypatc
     compacted = await cli.compact_history(ctx, messages, preserve_prompt=True)
     assert compacted == [task, *messages[-cli.COMPACTION_KEEP_RECENT :]]
     assert isinstance(compacted[1], ModelResponse)
+
+
+def test_workflow_model_resolves_openai_chat_deepseek(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`openai-chat:deepseek-*` resolves to `OpenAIChatModel` with `DeepSeekProvider` and the AWF proxy base URL."""
+    monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
+    monkeypatch.setenv('OPENAI_API_KEY', 'awf-copilot-proxy')
+    monkeypatch.setattr(workflow, '_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
+    context: ModelResolutionContext[object] = ModelResolutionContext(agent=Agent(), deps=None)
+
+    model = workflow.workflow_model(context, 'openai-chat:deepseek-v4.1-flash-fast')
+
+    assert isinstance(model, OpenAIChatModel)
+    assert isinstance(model._provider, DeepSeekProvider)  # pyright: ignore[reportPrivateUsage]
+    assert model.model_name == 'deepseek-v4.1-flash-fast'
+    assert model.base_url == 'http://host.docker.internal:10000/v1/'
+    assert model.profile.get('supports_thinking') is True
+    assert model.profile.get('thinking_enabled_by_default') is True
+    assert model.profile.get('openai_chat_thinking_field') == 'reasoning_content'
+    assert workflow.workflow_model(context, 'openai-chat:deepseek-v4.1-flash-fast') is model
+    with pytest.raises(ValueError, match='cannot change its configured model'):
+        workflow.workflow_model(context, 'openai-chat:other-model')
+    with pytest.raises(ValueError, match='cannot change its configured model'):
+        workflow.workflow_model(context, 'anthropic:deepseek-v4.1-flash-fast')
+
+
+def test_workflow_model_resolves_non_deepseek_openai_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-DeepSeek `openai-chat:` models use `OpenAICompatibleProvider`."""
+    monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    monkeypatch.setattr(workflow, '_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
+    context: ModelResolutionContext[object] = ModelResolutionContext(agent=Agent(), deps=None)
+
+    model = workflow.workflow_model(context, 'openai-chat:qwen/qwen3-coder')
+
+    assert isinstance(model, OpenAIChatModel)
+    assert isinstance(model._provider, OpenAICompatibleProvider)  # pyright: ignore[reportPrivateUsage]
+    assert model.model_name == 'qwen/qwen3-coder'
+    assert model.base_url == 'http://host.docker.internal:10000/v1/'
+
+
+def test_workflow_model_still_accepts_anthropic_and_rejects_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`anthropic:` remains supported and unrecognized providers raise `ValueError`."""
+    monkeypatch.setenv('ANTHROPIC_BASE_URL', 'http://host.docker.internal:10001')
+    monkeypatch.setattr(workflow, '_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
+    context: ModelResolutionContext[object] = ModelResolutionContext(agent=Agent(), deps=None)
+
+    model = workflow.workflow_model(context, 'anthropic:claude-sonnet-4-6')
+    assert isinstance(model, AnthropicModel)
+    assert model.model_name == 'claude-sonnet-4-6'
+
+    monkeypatch.setattr(workflow, '_model', None)
+    monkeypatch.setattr(workflow, '_model_id', None)
+    with pytest.raises(ValueError, match='expects an `openai-chat:` or `anthropic:` model ID'):
+        workflow.workflow_model(context, 'google-gla:gemini-2.5-pro')

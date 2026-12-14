@@ -5,11 +5,12 @@ from __future__ import annotations as _annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, overload
 
 from typing_extensions import override
 
-from ..messages import FinishReason
+from .._utils import is_str_dict
+from ..messages import FinishReason, ModelMessage, ModelResponse
 from ..profiles import ModelProfileSpec
 from ..profiles.zai import ZaiModelProfile
 from ..providers import Provider
@@ -17,17 +18,12 @@ from ..settings import ModelSettings
 from . import ModelRequestParameters
 
 try:
-    from openai import AsyncOpenAI, Omit, omit
+    from openai import AsyncOpenAI, AsyncStream, Omit, omit
     from openai.types import chat
     from openai.types.chat import chat_completion
 
-    from .openai import (
-        _CHAT_FINISH_REASON_MAP,  # pyright: ignore[reportPrivateUsage]
-        OpenAIChatModel,
-        OpenAIChatModelSettings,
-        OpenAIStreamedResponse,
-        _ChatCompletion,  # pyright: ignore[reportPrivateUsage]
-    )
+    from .openai import OpenAIChatModel, OpenAIChatModelSettings, OpenAIStreamedResponse
+    from .openai._chat_completions import CHAT_FINISH_REASON_MAP, LenientChatCompletion
 except ImportError as _import_error:  # pragma: no cover
     raise ImportError(
         'Please install the `openai` package to use the Z.AI model, '
@@ -53,7 +49,7 @@ See [the Z.AI docs](https://docs.z.ai/api-reference/llm/chat-completion) for Z.A
 """
 
 _ZAI_FINISH_REASON_MAP: dict[_ZaiFinishReason, FinishReason] = {
-    **_CHAT_FINISH_REASON_MAP,
+    **CHAT_FINISH_REASON_MAP,
     # Blocked by Z.AI's content moderation.
     'sensitive': 'content_filter',
     'model_context_window_exceeded': 'length',
@@ -68,7 +64,7 @@ class _ZaiChoice(chat_completion.Choice):
     finish_reason: _ZaiFinishReason  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
-class _ZaiChatCompletion(_ChatCompletion):
+class _ZaiChatCompletion(LenientChatCompletion):
     """Wraps the OpenAI chat completion with Z.AI's choice type."""
 
     choices: list[_ZaiChoice]  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -165,6 +161,45 @@ class ZaiModel(OpenAIChatModel):
         )
         return new_settings, customized_parameters
 
+    @overload
+    async def _completions_create(
+        self,
+        messages: list[ModelMessage],
+        stream: Literal[True],
+        model_settings: OpenAIChatModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> AsyncStream[chat.ChatCompletionChunk] | ModelResponse: ...
+
+    @overload
+    async def _completions_create(
+        self,
+        messages: list[ModelMessage],
+        stream: Literal[False],
+        model_settings: OpenAIChatModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> chat.ChatCompletion | ModelResponse: ...
+
+    @override
+    async def _completions_create(
+        self,
+        messages: list[ModelMessage],
+        stream: bool,
+        model_settings: OpenAIChatModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> chat.ChatCompletion | AsyncStream[chat.ChatCompletionChunk] | ModelResponse:
+        if (
+            stream
+            and model_request_parameters.declared_tool_defs
+            and self.profile.get('zai_supports_tool_stream', False)
+        ):
+            # Flagged GLM models stream tool call arguments, output tools' included, only when the request sets `tool_stream`.
+            # A `tool_stream` the user passed via `extra_body` wins.
+            configured = model_settings.get('extra_body')
+            extra_body: object = {} if configured is None else configured
+            if is_str_dict(extra_body) and 'tool_stream' not in extra_body:
+                model_settings = {**model_settings, 'extra_body': {**extra_body, 'tool_stream': True}}
+        return await super()._completions_create(messages, stream, model_settings, model_request_parameters)
+
     @override
     def _translate_thinking(
         self,
@@ -183,7 +218,7 @@ class ZaiModel(OpenAIChatModel):
         return ()
 
     @override
-    def _validate_completion(self, response: chat.ChatCompletion) -> _ZaiChatCompletion:
+    def validate_completion(self, response: chat.ChatCompletion) -> _ZaiChatCompletion:
         return _ZaiChatCompletion.model_validate(response.model_dump(warnings=False))
 
     @override
@@ -192,7 +227,7 @@ class ZaiModel(OpenAIChatModel):
 
     @property
     @override
-    def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
+    def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
         return ZaiStreamedResponse
 
 
@@ -237,7 +272,8 @@ def _zai_settings_to_openai_settings(
     Returns:
         An 'OpenAIChatModelSettings' object with equivalent settings.
     """
-    extra_body = dict(cast(dict[str, Any], model_settings.get('extra_body', {})))
+    configured = model_settings.get('extra_body')
+    extra_body: dict[str, object] = {} if configured is None else dict(cast(dict[str, object], configured))
 
     thinking_payload: dict[str, Any] = {}
     thinking_level = model_request_parameters.thinking

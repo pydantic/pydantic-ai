@@ -1,4 +1,4 @@
-"""Repository workflow policy composed with the public CLAI 2 engine's Coder."""
+"""Repository workflow policy composed with the public Pax engine's Coder."""
 
 from __future__ import annotations
 
@@ -24,8 +24,10 @@ from pydantic_ai.capabilities import (
     ResolveModelId,
     WrapRunHandler,
 )
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import Tool
 from pydantic_ai_harness import Coder, RepoContext
@@ -39,7 +41,7 @@ result_metadata: dict[str, object] = {}
 
 @dataclass
 class WorkflowPolicy(AbstractCapability[object]):
-    """Keep workflow budgets and terminal health metadata around CLAI's run."""
+    """Keep workflow budgets and terminal health metadata around Pax's run."""
 
     timed_out: bool = False
 
@@ -91,8 +93,13 @@ class WorkflowPolicy(AbstractCapability[object]):
             cli.run_deadline = None
             cli.wall_clock_caps.reset(cap)
             health = cli.provider_health()
-            if error is not None and not isinstance(error, asyncio.CancelledError):
-                health['failure'] = cli.failure_details(error)
+            failure = (
+                cli.failure_details(error)
+                if error is not None and not isinstance(error, asyncio.CancelledError)
+                else {}
+            )
+            if failure:
+                health['failure'] = failure
             result_metadata['provider_health'] = health
             # Retain the legacy launcher's DTO; protected capture authenticates the
             # same value through PAI_RESULT_METADATA in the canonical terminal record.
@@ -107,31 +114,38 @@ class WorkflowPolicy(AbstractCapability[object]):
                 output_tokens=ctx.usage.output_tokens,
                 cache_read_tokens=ctx.usage.cache_read_tokens,
                 cache_write_tokens=ctx.usage.cache_write_tokens,
+                failure_kind=failure.get('kind'),
+                http_status=failure.get('http_status'),
+                provider_error_code=cli.provider_error_code(error.body) if isinstance(error, ModelHTTPError) else None,
             )
 
 
-_model: AnthropicModel | None = None
+_model: AnthropicModel | OpenAIChatModel | None = None
+"""The configured model, whose client each run enters."""
+_model_id: str | None = None
+"""The full `provider:name` model ID resolved into `_model`."""
 
 
 def workflow_model(ctx: ModelResolutionContext[object], model_id: str) -> Model:
-    """Resolve CLAI's explicit model with the workflow's existing transport policy."""
+    """Resolve Pax's explicit model with the workflow's existing transport policy."""
     del ctx
-    global _model
+    global _model, _model_id
     provider, separator, name = model_id.partition(':')
-    if provider != 'anthropic' or not separator or not name:
-        raise ValueError(f'The Z.ai workflow expects an Anthropic model ID, got {model_id!r}')
+    if provider not in {'openai-chat', 'anthropic'} or not separator or not name:
+        raise ValueError(f'The workflow expects an `openai-chat:` or `anthropic:` model ID, got {model_id!r}')
     if _model is None:
-        model, _ = cli.build_model(cli.Args(model=name))
-        assert isinstance(model, AnthropicModel)
+        model, _ = cli.build_model(cli.Args(model=model_id))
+        assert isinstance(model, (AnthropicModel, OpenAIChatModel))
         _model = model
-    if _model.model_name != name:
+        _model_id = model_id
+    if _model_id != model_id:
         raise ValueError('A workflow cannot change its configured model during execution')
     return _model
 
 
 # Workflows that get no shell. gh-aw rejects `tools: bash: []` for this engine and passes it no tool
 # allowlist, so this set is the only place the restriction exists. Each name is the source's `name:`.
-NO_SHELL_WORKFLOWS = frozenset({cli.ATTENTION_WORKFLOW, 'Pydantic AI Community Demand', 'Pydantic AI Feature Digest'})
+NO_SHELL_WORKFLOWS = frozenset({cli.ATTENTION_WORKFLOW})
 
 
 def build_agent() -> Agent[None, str]:
@@ -155,7 +169,7 @@ def build_agent() -> Agent[None, str]:
             # Inside `WorkflowPolicy`, whose run budget it reads through `wall_clock_caps`.
             cli.MarkTimedOutSpans(),
             cli.RecordRunTotals(),
-            cli.CIReviewToolPolicy(),
+            cli.EndRunAfterReserveNoop(),
             cli.RecoverMCPToolErrors(),
             PrepareTools(cli.hold_time_reserve_for_safe_output),
             *(

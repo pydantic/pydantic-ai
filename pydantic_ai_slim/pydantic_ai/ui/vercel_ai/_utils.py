@@ -1,9 +1,9 @@
 """Utilities for handling Pydantic AI and Vercel data streams."""
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import replace
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, TypeAlias, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
@@ -14,15 +14,19 @@ from pydantic_ai.messages import (
     Citation,
     ForceDownloadMode,
     ModelMessage,
-    ModelResponse,
     ProviderDetailsDelta,
     TextPart,
     ToolReturnPart,
     WebCitationSource,
     tool_return_ta,
 )
-from pydantic_ai.ui._adapter import part_canonical_system
-from pydantic_ai.ui._utils import INTERNAL_METADATA_KEY, MCP_APPS_UI_TYPE, mcp_app_ui_payload
+from pydantic_ai.ui._utils import (
+    INTERNAL_METADATA_KEY,
+    MCP_APPS_UI_TYPE,
+    load_provider_details,
+    mcp_app_ui_payload,
+    without_internal_text_metadata,
+)
 from pydantic_ai.ui.vercel_ai.request_types import (
     DynamicToolApprovalRequestedPart,
     DynamicToolApprovalRespondedPart,
@@ -40,8 +44,10 @@ from pydantic_ai.ui.vercel_ai.request_types import (
     ToolOutputDeniedPart,
     ToolOutputErrorPart,
     UIMessage,
+    UIMessagePart,
 )
 from pydantic_ai.ui.vercel_ai.response_types import (
+    BaseChunk,
     DataChunk,
     FileChunk,
     ProviderMetadata,
@@ -63,11 +69,17 @@ MODEL_SETTINGS_DELTA_DATA_TYPE = 'data-model-settings-delta'
 COMPACTION_DATA_TYPE = 'data-compaction'
 """Data chunk type for compaction parts."""
 
+MODEL_RESPONSE_REJECTED_DATA_TYPE = 'data-model-response-rejected'
+"""Data chunk type for a streamed response that was rejected, closing the step that streamed it."""
+
 ENQUEUED_MESSAGES_DATA_TYPE = 'data-enqueued-messages'
 """Data chunk type for messages delivered into the run by `RunContext.enqueue`, encoded as `UIMessage`s."""
 
 MCP_APPS_DATA_TYPE = f'data-{MCP_APPS_UI_TYPE}'
 """Data chunk type for the MCP Apps data of a tool call, keyed by its tool call ID."""
+
+CONVERSATION_SAVED_DATA_TYPE = 'data-conversation-saved'
+"""Transient data chunk type for the entries a `conversation_store` save stored, sent after the run."""
 
 PROVIDER_METADATA_KEY = 'pydantic_ai'
 
@@ -97,9 +109,10 @@ def tool_return_output(part: BaseToolReturnPart) -> Any:
     Vercel's `output` field is `Any`, so the full return — file data included — is always dumped inline
     and rehydrated on load through the `ToolReturnContent` union (`_validate_tool_output`). No gating.
     The same function serializes both the `dump_messages` history path and the live event stream
-    (`tool-output-available`), so files survive either round-trip.
+    (`tool-output-available`), so files survive either round-trip. The reserved `__pydantic_ai__` namespace of
+    `TextContent` metadata stays server-side.
     """
-    return tool_return_ta.dump_python(part.content, mode='json')
+    return tool_return_ta.dump_python(without_internal_text_metadata(part.content), mode='json')
 
 
 def load_provider_metadata(provider_metadata: ProviderMetadata | None) -> dict[str, Any]:
@@ -206,14 +219,16 @@ def _offset_raw_citation(citation: object, offset: int) -> object:
     return citation
 
 
-def dump_text_metadata(parts: Sequence[TextPart], *, response: ModelResponse | None = None) -> dict[str, Any] | None:
+def dump_text_metadata(
+    parts: Sequence[TextPart], *, canonical_system_for: Callable[[str | None], str | None] | None = None
+) -> dict[str, Any] | None:
     """Dump provider metadata for a UI text part holding one or more consecutive text parts.
 
     The UI text part loads back as one text part, so it keeps the first part's fields, as merged text always has, with
     every part's citations: ours with their anchors moved onto the merged text, and the provider's, which replay
     sends back, joined under `provider_details['citations']`. The provider name comes from a part with citations
     when the first part has none, since replay only sends back citations from the provider that produced them.
-    With the `response` the parts are in, its `canonical_system` rides along when it applies to that provider.
+    `canonical_system_for` gives the `canonical_system` of the response the parts are in that applies to that provider.
     """
     first = parts[0]
     provider_name = first.provider_name or next((part.provider_name for part in parts if part.citations), None)
@@ -234,20 +249,18 @@ def dump_text_metadata(parts: Sequence[TextPart], *, response: ModelResponse | N
         id=first.id,
         provider_name=provider_name,
         provider_details=provider_details,
-        canonical_system=part_canonical_system(response, provider_name) if response is not None else None,
+        canonical_system=canonical_system_for(provider_name) if canonical_system_for is not None else None,
         citations=dump_citations(merged_text_citations(parts)),
     )
 
 
 def load_text_part(text: str, provider_meta: dict[str, Any]) -> TextPart:
     """Load the text part a UI text part holds, from its text and provider metadata."""
-    # The client sends the metadata, and requests read `provider_details` as a dict.
-    provider_details = provider_meta.get('provider_details')
     return TextPart(
         content=text,
         id=provider_meta.get('id'),
         provider_name=provider_meta.get('provider_name'),
-        provider_details=cast(dict[str, Any], provider_details) if isinstance(provider_details, dict) else None,
+        provider_details=load_provider_details(provider_meta.get('provider_details')),
         citations=load_citations(provider_meta.get('citations'), text),
     )
 
@@ -325,32 +338,49 @@ def apply_message_metadata(message: ModelMessage, metadata: object) -> None:
 #
 # If the Vercel AI SDK introduces new data-carrying UIMessagePart variants,
 # the corresponding chunk type should be added here.
-DATA_CHUNK_TYPES = (DataChunk, SourceUrlChunk, SourceDocumentChunk, FileChunk)
+DataCarryingChunk: TypeAlias = DataChunk | SourceUrlChunk | SourceDocumentChunk | FileChunk
+# The same types as a tuple, for `isinstance` callers outside this package such as Pydantic AI Harness.
+DATA_CHUNK_TYPES: tuple[type[BaseChunk], ...] = get_args(DataCarryingChunk)
+_data_carrying_chunk_ta: TypeAdapter[DataCarryingChunk] = TypeAdapter(DataCarryingChunk)
 
 
-def iter_metadata_chunks(
-    tool_result: ToolReturnPart,
-) -> Iterator[DataChunk | SourceUrlChunk | SourceDocumentChunk | FileChunk]:
+def iter_metadata_chunks(tool_result: ToolReturnPart) -> Iterator[DataCarryingChunk]:
     """Yield data-carrying chunks from `tool_result.metadata` (or `.content`).
 
-    Used by both the streaming and dump paths. Only `DATA_CHUNK_TYPES` are
+    Used by both the streaming and dump paths. Only `DataCarryingChunk`s are
     yielded; protocol-control chunks are filtered out. MCP Apps data that
     `MCPToolset` attached becomes a single `data-mcp-apps` chunk.
+
+    A JSON round trip (persisted message history, a durable tool result) turns a
+    metadata chunk into a dict, so a metadata dict with a `type` key is validated
+    back into a chunk. The `type` key keeps an unrelated dict like
+    `{'url': ..., 'media_type': ...}` from matching `FileChunk`, whose `type` has a
+    default. Tool content is model-facing output, so it is never rebuilt.
     """
     if (app := get_mcp_app_tool_result(tool_result.metadata)) is not None:
         yield DataChunk(type=MCP_APPS_DATA_TYPE, id=tool_result.tool_call_id, data=mcp_app_ui_payload(app))
         return
 
     possible = tool_result.metadata or tool_result.content
-    if isinstance(possible, DATA_CHUNK_TYPES):
-        yield possible
+    from_metadata = bool(tool_result.metadata)
+
+    def as_chunk(value: object) -> DataCarryingChunk | None:
+        if isinstance(value, DataCarryingChunk):
+            return value
+        if from_metadata and is_str_dict(value) and 'type' in value:
+            try:
+                return _data_carrying_chunk_ta.validate_python(value)
+            except ValidationError:
+                pass
+        return None
+
+    if chunk := as_chunk(possible):
+        yield chunk
     elif isinstance(possible, (str, bytes)):  # pragma: no branch
         # Avoid iterable check for strings and bytes.
         pass
     elif isinstance(possible, Iterable):  # pragma: no branch
-        for item in possible:  # type: ignore[reportUnknownMemberType]
-            if isinstance(item, DATA_CHUNK_TYPES):  # pragma: no branch
-                yield item
+        yield from filter(None, map(as_chunk, possible))  # pyright: ignore[reportUnknownArgumentType]
 
 
 _TOOL_PART_TYPES = (
@@ -377,6 +407,29 @@ _APPROVAL_RESPONDED_TYPES = (
 )
 
 
+TOOL_OUTPUT_PART_TYPES = (
+    ToolOutputAvailablePart,
+    ToolOutputErrorPart,
+    ToolOutputDeniedPart,
+    DynamicToolOutputAvailablePart,
+    DynamicToolOutputErrorPart,
+    DynamicToolOutputDeniedPart,
+)
+
+
+def without_superseded_approvals(parts: list[UIMessagePart]) -> list[UIMessagePart]:
+    """The parts of an assistant message, less each `approval-responded` part whose call also has an output part in it.
+
+    `useChat` replaces a tool part in place as its call moves on, so a message holds one part per call. A conversation
+    restored from a snapshot taken while an approved call ran can hold both parts for the same `toolCallId`: the output
+    part is the call's current state, and the approval it answered is spent.
+    """
+    has_output = {part.tool_call_id for part in parts if isinstance(part, TOOL_OUTPUT_PART_TYPES)}
+    return [
+        part for part in parts if not (isinstance(part, _APPROVAL_RESPONDED_TYPES) and part.tool_call_id in has_output)
+    ]
+
+
 def iter_tool_approval_responses(
     messages: list[UIMessage],
 ) -> Iterator[tuple[str, ToolApprovalResponded]]:
@@ -384,10 +437,11 @@ def iter_tool_approval_responses(
 
     Only `approval-responded` parts are matched. `output-denied` parts have
     already been materialized into the message history by `load_messages()` and
-    must not be re-processed as deferred results.
+    must not be re-processed as deferred results, and neither is an
+    `approval-responded` part beside its call's output (see `without_superseded_approvals`).
     """
     for msg in messages:
         if msg.role == 'assistant':
-            for part in msg.parts:
+            for part in without_superseded_approvals(msg.parts):
                 if isinstance(part, _APPROVAL_RESPONDED_TYPES) and isinstance(part.approval, ToolApprovalResponded):
                     yield part.tool_call_id, part.approval

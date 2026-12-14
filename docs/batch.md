@@ -259,15 +259,17 @@ class ExtractPosting(PydanticAIWorkflow):  # (1)!
 
 1. Start one workflow per posting: the requests of the workflows running on a worker share batches, and no worker slot is held while a batch is processed. See [Temporal](durable_execution/temporal.md) for running the worker and starting workflows.
 
-With [DBOS](durable_execution/dbos.md) or [Prefect](durable_execution/prefect.md), put [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability] or [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] next to `BatchModelRequests` instead, and run the agent in a DBOS workflow or a Prefect flow. Under Prefect, the waits between checks are plain sleeps in the flow, which a retried flow run sleeps again.
+With [DBOS](durable_execution/dbos.md) or [Prefect](durable_execution/prefect.md), put [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability] or [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] next to `BatchModelRequests` instead, and run the agent in a DBOS workflow or a Prefect flow. Prefect has no durable timer, so under Prefect the waits between checks are plain sleeps in the flow: the flow run's process has to stay up while the batch is processed, and a retried flow run sleeps again through the waits it already did.
 
 With [Azure Durable Task](harness/azure-durable-task.md) from Pydantic AI Harness, put `AzureDurableTaskDurability` next to `BatchModelRequests` and run the agent with `run_durable` in your orchestrator. Submitting a request and every check on its batch run as activities, and the waits between checks are durable timers, so a recovered orchestration continues with the same batch.
 
 Once the step that submitted a request has completed, replaying or recovering the workflow reuses its recorded result, so the request isn't submitted again. The one exception is a step that's retried after the provider created its batch but before the step completed, for example because the worker crashed, or because the step timed out: like any model request, the retry sends the request again, which submits it in another batch. A request waits for its batch to be submitted inside its step, so keep `max_wait` well below the step's timeout (for example, the Temporal model activity's `start_to_close_timeout`). For the same reason, `max_wait=None` doesn't suit durable execution: [`flush()`][pydantic_ai.capabilities.BatchModelRequests.flush] can't be called from workflow code. A [resubmission](#failed-requests) happens inside the step that found the failure, with the same exception.
 
+With [AWS Lambda](harness/aws-lambda.md), [Absurd](harness/absurd.md) or [pgtask](harness/pgtask.md) from Pydantic AI Harness, submitting a request and each check on its batch are durable steps, and each wait between checks suspends the execution until it's over, so no process is held while the batch is processed. The engine then runs the agent again, which replays the steps it completed and continues with the same batch, without waiting again through the waits it already did. On AWS Lambda, each wait ends the invocation, so a batch can take longer than Lambda's 15-minute invocation timeout, and waits are rounded up to whole seconds.
+
 Other engines record less:
 
-- With the other durability capabilities in [Pydantic AI Harness](harness/index.md), for AWS Lambda, Absurd, pgtask and Render Workflows, submitting a request and each check on its batch are durable steps too, but the waits between checks are plain sleeps in the process running the agent. That process has to stay up for as long as the batch takes, within its invocation, claim or task timeout. On AWS Lambda, Absurd and pgtask, a recovered run continues with the same batch, after sleeping again through the waits it already did. A retried Render Workflows entry task, or a run continued from a [Step Persistence](harness/step-persistence.md) snapshot taken while it waited, submits the request in a new batch instead.
+- [Render Workflows](harness/render-workflows.md) has no durable timer: submitting a request and each check on its batch are durable task runs, but the waits between checks are plain sleeps in the entry task, which has to stay up for as long as the batch takes, within its timeout. A retried entry task, or a run continued from a [Step Persistence](harness/step-persistence.md) snapshot taken while it waited, submits the request in a new batch.
 - Restate and Airflow record model requests through model wrappers of their own, which batched requests don't go through, so batching isn't recorded there and recovery submits the request again, in a new batch that's billed too.
 
 To wait out long batches on any of these, add [`PendingModelResponse`](#ending-a-run-while-it-waits) to the `output_type` and schedule the next run from the returned message history yourself.
@@ -283,6 +285,53 @@ A batch the provider refuses to create, for example because too many requests ar
 A check on a batch that fails the way a live request is retried on, for example with a dropped connection or a server error, says nothing about the batch, so the request keeps waiting and the batch is checked again at the next poll. After 3 failed checks in a row, the next failure raises the error.
 
 The number of resubmissions and of failed checks is recorded in the message history, so a run resumed from a history whose batch has failed submits the request again, rather than reading the same failed result every time it's resumed. A resubmitted request waits for its new batch as usual, or, with [`PendingModelResponse`](#ending-a-run-while-it-waits), ends the run with a new `PendingModelResponse`.
+
+### Retrying transports {#retrying-transports}
+
+Pydantic AI sends the request that creates a batch once, with the provider SDK's retries turned off, because a failed attempt may still have created the batch. A [retrying transport](retries.md#transport-retries) on the provider's HTTP client sits below the SDK, so it sends the request again on every failure its `validate_response` raises for, such as the 429 and 5xx responses in [A retrying client](retries.md#a-retrying-client). If the failed attempt did create a batch, the retry creates a second one with the same requests, and the first one, which Pydantic AI never learns about, still runs.
+
+To send the create once, return from `validate_response` without raising for it, so that its error reaches the SDK and is raised:
+
+```python {title="batch_retrying_client.py" gateway_toggle="skip"}
+import httpx2
+from tenacity import retry_if_exception_type, stop_after_attempt
+
+from pydantic_ai.models import create_async_httpx2_client
+from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.retries import (
+    AsyncHTTPX2TenacityTransport,
+    RetryConfig,
+    wait_retry_after,
+)
+
+BATCH_CREATE_PATHS = ('/batches', ':batchGenerateContent')  # (1)!
+
+
+def should_retry_status(response: httpx2.Response) -> None:
+    request = response.request
+    if request.method == 'POST' and request.url.path.endswith(BATCH_CREATE_PATHS):
+        return
+    if response.status_code in (429, 502, 503, 504):
+        response.raise_for_status()
+
+
+transport = AsyncHTTPX2TenacityTransport(
+    config=RetryConfig(
+        retry=retry_if_exception_type((httpx2.HTTPStatusError, httpx2.ConnectError)),
+        wait=wait_retry_after(),
+        stop=stop_after_attempt(5),
+        reraise=True,
+    ),
+    validate_response=should_retry_status,
+)
+client = create_async_httpx2_client(transport=transport)
+model = OpenAIResponsesModel('{{ openai:medium.name }}', provider=OpenAIProvider(http_client=client))
+```
+
+1. OpenAI creates a batch with `POST /v1/batches`, Anthropic with `POST /v1/messages/batches`, and Google with `POST /v1beta/models/<model>:batchGenerateContent`.
+
+The transport still retries a create that failed to connect, as it never reached the provider, and every other request, such as a check on a batch. The create's error then fails the batch's requests, as when the provider refuses to create a batch, so check the provider's batches before submitting the requests again. Uploading the input file of an OpenAI or Google batch is still retried too, which at worst leaves an unused file in place until the provider expires it.
 
 ## Direct batch requests
 
@@ -387,7 +436,7 @@ async def main():
 4. `batch_decode` raises the [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] the request failed with, if it did. Resubmitting failed requests is up to you, as is handling a request the batch ended without a result for.
 5. Or check from a scheduled job.
 
-[`batch_cancel`][pydantic_ai.models.Model.batch_cancel] asks the provider to cancel a batch. `batch_create` doesn't retry a failed submission, because the provider may have created the batch before the connection failed: check the provider's batches before submitting the requests again.
+[`batch_cancel`][pydantic_ai.models.Model.batch_cancel] asks the provider to cancel a batch. `batch_create` doesn't retry a failed submission, because the provider may have created the batch before the connection failed: check the provider's batches before submitting the requests again. A retrying transport does send it again after an error response, unless its `validate_response` [skips batch creates](#retrying-transports).
 
 ## Details
 
@@ -395,7 +444,7 @@ async def main():
 
 Each model request is batched with the model that serves it, however that model was chosen: the agent's model, one passed to the run as `model=`, one a capability's `get_model` such as [`SelectModel`](capabilities/select-model.md) selects, or one a `before_model_request` hook swaps in, whatever the order of the capabilities. A run that switches models partway through puts each request in a batch for the model serving it, and a switch to a model without a [batch API](#supported-models) raises a [`UserError`][pydantic_ai.exceptions.UserError] at that request. A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] has no batch API of its own, so batching one raises a `UserError` too.
 
-Requests go into separate batches when the provider can't take them in one: when they use different credentials or endpoints, with OpenAI and Google when they use different models, and with Anthropic when they need different beta flags. Anthropic batches can mix models and settings otherwise. A batch is also split when it would exceed the provider's size limit, [`Model.batch_max_bytes`][pydantic_ai.models.Model.batch_max_bytes], and the provider's limit on requests per batch, [`Model.batch_max_requests`][pydantic_ai.models.Model.batch_max_requests], caps `max_requests`; each provider's page lists its limits. A request too large for any batch raises a `UserError` when it's made.
+Requests go into separate batches when the provider can't take them in one: when their clients send different headers (including the headers of their HTTP client; Google leaves out `accept-encoding`, which the HTTP library sets) or use different endpoints, with OpenAI and Google when they use different models, and with Anthropic when they need different beta flags. Anthropic batches can mix models and settings otherwise. A batch is also split when it would exceed the provider's size limit, [`Model.batch_max_bytes`][pydantic_ai.models.Model.batch_max_bytes], and the provider's limit on requests per batch, [`Model.batch_max_requests`][pydantic_ai.models.Model.batch_max_requests], caps `max_requests`; each provider's page lists its limits. A request too large for any batch raises a `UserError` when it's made.
 
 Since a batch is submitted, checked and collected with one credential, batching refuses clients whose credential can vary or that it can't see: an OpenAI client with an API key callback or a workload identity, an HTTP client with an `auth` of its own, and per-request `extra_headers`. Configure the credential on the provider's client instead. Other settings that only apply to a single live request, such as a per-request `timeout`, raise a `UserError` too; configure them on the provider's client. [`max_retries`][pydantic_ai.settings.ModelSettings.max_retries] is ignored, as the provider runs a batched request itself and no SDK client retries it. See each provider's page for its other limitations.
 

@@ -21,4 +21,11 @@ TEMPORAL_ENGINE_SPEC = DurabilityEngineSpec(
     journal_discovery=True,
     sequential_tools_in_durable_context=False,
     tool_config_key='temporal',
+    # Workflow code and `@workflow.signal` handlers share Temporal's deterministic event loop, so a
+    # token created in the workflow and fired from a signal handler cancels the run at the same
+    # point on replay.
+    accepts_cancellation_token=True,
+    # Workflow code replays against the history, on a loop that rejects `call_soon_threadsafe()`.
+    replays_orchestrator_code=True,
+    thread_wakeable_loop=False,
 )

@@ -10,11 +10,14 @@ from typing import Literal, assert_never, overload
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelContextWindowExceededError,
+    ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
-    UnexpectedModelBehavior,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
 
 from .. import _model_errors, usage
+from .._file_input import file_input_feature
 from .._run_context import RunContext
 from .._utils import (
     PeekableAsyncStream as _PeekableAsyncStream,
@@ -85,6 +88,7 @@ try:
         ToolCallV2,
         ToolCallV2Function,
         ToolChatMessageV2,
+        ToolPlanDeltaV2ChatStreamResponse,
         ToolV2,
         ToolV2Function,
         Usage as CohereUsage,
@@ -165,12 +169,16 @@ _THINKING_TOKEN_BUDGETS: dict[ThinkingEffort, int] = {
 See [the Cohere docs](https://docs.cohere.com/docs/reasoning).
 """
 
+_TOOL_PLAN_VENDOR_PART_ID = 'tool_plan'
+"""Parts-manager key of the streamed plan Cohere writes before its tool calls."""
+
 _FINISH_REASON_MAP: dict[ChatFinishReason, FinishReason] = {
     'COMPLETE': 'stop',
     'STOP_SEQUENCE': 'stop',
     'MAX_TOKENS': 'length',
     'TOOL_CALL': 'tool_call',
     'ERROR': 'error',
+    'TIMEOUT': 'error',
 }
 
 
@@ -285,7 +293,7 @@ class CohereModel(Model[AsyncClientV2]):
             with _map_api_errors(self.model_name):
                 first_event = await peekable_response.peek()
             if isinstance(first_event, _Unset):
-                raise UnexpectedModelBehavior('Streamed response ended without content or tool calls')
+                raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
             yield CohereStreamedResponse(
                 model_request_parameters=model_request_parameters,
                 _model_name=self._model_name,
@@ -410,6 +418,11 @@ class CohereModel(Model[AsyncClientV2]):
     def _process_response(self, response: V2ChatResponse) -> ModelResponse:
         """Process a non-streamed response, and prepare a message to return."""
         parts: list[ModelResponsePart] = []
+        if tool_plan := response.message.tool_plan:
+            # A thinking part, not text: text streamed before a tool call would become `run_stream`'s output.
+            parts.append(
+                ThinkingPart(content=tool_plan, provider_name=self.system, provider_details={'tool_plan': True})
+            )
         if response.message.content is not None:
             for content in response.message.content:
                 if content.type == 'text':
@@ -448,7 +461,7 @@ class CohereModel(Model[AsyncClientV2]):
         for message in messages:
             match message:
                 case ModelRequest():
-                    cohere_messages.extend(self._map_user_message(message))
+                    cohere_messages.extend(self._map_user_message(message, model_name=self.model_name))
                 case ModelResponse():
                     if (message_param := self._map_model_response(message)) is not None:
                         cohere_messages.append(message_param)
@@ -466,11 +479,15 @@ class CohereModel(Model[AsyncClientV2]):
     def _map_model_response(self, message: ModelResponse) -> AssistantChatMessageV2 | None:
         texts: list[str] = []
         thinking: list[str] = []
+        tool_plans: list[str] = []
         tool_calls: list[ToolCallV2] = []
+        has_tool_calls = bool(message.tool_calls)
         for item in message.parts:
             match item:
                 case TextPart():
                     texts.append(item.content)
+                case ThinkingPart() if has_tool_calls and self._is_own_tool_plan(item):
+                    tool_plans.append(item.content)
                 case ThinkingPart():
                     thinking.append(item.content)
                 case ToolCallPart():
@@ -489,6 +506,8 @@ class CohereModel(Model[AsyncClientV2]):
             # the OpenAI and Anthropic adapters.
             return None
         message_param = AssistantChatMessageV2(role='assistant')
+        if tool_plans:
+            message_param.tool_plan = '\n\n'.join(tool_plans)
         if texts or thinking:
             contents: list[TextAssistantMessageV2ContentOneItem | ThinkingAssistantMessageV2ContentOneItem] = []
             if thinking:
@@ -499,6 +518,14 @@ class CohereModel(Model[AsyncClientV2]):
         if tool_calls:
             message_param.tool_calls = tool_calls
         return message_param
+
+    def _is_own_tool_plan(self, part: ThinkingPart) -> bool:
+        """Whether `part` is the plan this provider wrote before its tool calls, which goes back as `tool_plan`."""
+        return (
+            part.provider_name == self.system
+            and part.provider_details is not None
+            and part.provider_details.get('tool_plan') is True
+        )
 
     @staticmethod
     def _map_tool_call(t: ToolCallPart) -> ToolCallV2:
@@ -523,15 +550,19 @@ class CohereModel(Model[AsyncClientV2]):
         )
 
     @classmethod
-    def _map_user_message(cls, message: ModelRequest) -> Iterable[ChatMessageV2]:
+    def _map_user_message(cls, message: ModelRequest, *, model_name: str) -> Iterable[ChatMessageV2]:
         for part in _sendable_request_parts(message.parts):
             if isinstance(part, SystemPromptPart):
                 yield SystemChatMessageV2(role='system', content=part.content)
             elif isinstance(part, UserPromptPart):
-                yield cls._map_user_prompt(part)
+                yield cls._map_user_prompt(part, model_name=model_name)
             elif isinstance(part, ToolReturnPart):
                 if part.files:
-                    raise NotImplementedError('Files are not supported in Cohere tool returns')
+                    raise _FeatureUnsupportedNotImplementedError(
+                        model_name,
+                        file_input_feature(part.files[0]),
+                        'Files are not supported in Cohere tool returns',
+                    )
                 yield ToolChatMessageV2(
                     role='tool',
                     tool_call_id=_guard_tool_call_id(t=part),
@@ -548,7 +579,7 @@ class CohereModel(Model[AsyncClientV2]):
                 assert_never(part)
 
     @staticmethod
-    def _map_user_prompt(part: UserPromptPart) -> UserChatMessageV2:
+    def _map_user_prompt(part: UserPromptPart, *, model_name: str) -> UserChatMessageV2:
         if isinstance(part.content, str):
             return UserChatMessageV2(role='user', content=part.content)
         cohere_content: list[CohereContent] = []
@@ -558,7 +589,9 @@ class CohereModel(Model[AsyncClientV2]):
             elif isinstance(c, CachePoint):
                 continue
             else:
-                raise RuntimeError('Cohere does not yet support multi-modal inputs.')
+                raise ModelFeatureUnsupportedError(
+                    model_name, file_input_feature(c), 'Cohere does not yet support multi-modal inputs.'
+                )
         return UserChatMessageV2(role='user', content=cohere_content)
 
 
@@ -638,6 +671,14 @@ class CohereStreamedResponse(StreamedResponse):
                     self.provider_response_id = event.id
             case ContentDeltaV2ChatStreamResponse():
                 yield from self._handle_content_delta(event)
+            case ToolPlanDeltaV2ChatStreamResponse():
+                if event.delta and event.delta.message and (tool_plan := event.delta.message.tool_plan):
+                    yield from self._parts_manager.handle_thinking_delta(
+                        vendor_part_id=_TOOL_PLAN_VENDOR_PART_ID,
+                        content=tool_plan,
+                        provider_name=self._provider_name,
+                        provider_details={'tool_plan': True},
+                    )
             case ToolCallStartV2ChatStreamResponse() | ToolCallDeltaV2ChatStreamResponse():
                 yield from self._handle_tool_call(event)
             case MessageEndV2ChatStreamResponse():

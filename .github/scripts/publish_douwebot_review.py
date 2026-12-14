@@ -13,12 +13,22 @@ from pydantic import BaseModel, Field
 
 APPROVAL_BODY = 'No blocking findings.'
 DOUWEBOT_MARKER = re.compile(
-    r'\n\n<!-- douwebot:review run=([1-9][0-9]*) head=([a-f0-9]{40})(?: engine=(claude|opencode))? -->\Z'
+    r'\n\n<!-- douwebot:review run=([1-9][0-9]*) head=([a-f0-9]{40})(?: engine=(claude|opencode|opencode-zai|opencode-deepinfra|opencode-refuseless))? -->\Z'
 )
-ReviewEngine = Literal['claude', 'opencode']
+# `opencode-refuseless` is OpenCode on Refuseless; `opencode` is its fallback on the OpenCode Go subscription.
+# Nothing publishes `opencode-zai` or `opencode-deepinfra` any more; they mark reviews the GLM Coding Plan and DeepInfra
+# served as OpenCode Go's fallback.
+ReviewEngine = Literal['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra', 'opencode-refuseless']
 REVIEW_ENGINES: dict[ReviewEngine, str] = {
     'claude': 'Reviewer: Claude Code (claude-opus-5-5)',
     'opencode': 'Reviewer: OpenCode (opencode-go/deepseek-v4.1-flash)',
+    'opencode-zai': 'Reviewer: OpenCode (zai-coding-plan/glm-5.4)',
+    'opencode-deepinfra': 'Reviewer: OpenCode (deepinfra/deepseek-ai/DeepSeek-V4.1-Flash)',
+    'opencode-refuseless': 'Reviewer: OpenCode (refuseless/deepseek-v4.1-flash-fast)',
+}
+# The attributions an engine published on its earlier models. Reviews that carry one still count on their head.
+EARLIER_REVIEW_ATTRIBUTIONS: dict[ReviewEngine, tuple[str, ...]] = {
+    'opencode-zai': ('Reviewer: OpenCode (zai-coding-plan/glm-5.3-flash)',),
 }
 ReviewVerdict = Literal['APPROVE', 'REQUEST_CHANGES', 'INCOMPLETE']
 REVIEW_BODIES: dict[ReviewVerdict, str] = {
@@ -49,13 +59,20 @@ def publication(
     result: ReviewResult, head: str, run_id: int, *, inline: bool = True, engine: ReviewEngine | None
 ) -> str:
     """Bind the formal review and all findings to this run and reviewed head."""
+    # The review gates read a finding as optional only by its `Optional:` prefix, and reviewers sometimes write `Optional,`.
+    comments = [
+        comment.model_copy(update={'body': 'Optional:' + comment.body.removeprefix('Optional,')})
+        if comment.body.startswith('Optional,')
+        else comment
+        for comment in result.comments
+    ]
     body = REVIEW_BODIES[result.verdict]
     if result.verdict == 'REQUEST_CHANGES' and not inline:
         body = 'Blocking findings are recorded below.'
     if result.discussion:
         body += '\n\n' + result.discussion
     if not inline:
-        for comment in result.comments:
+        for comment in comments:
             body += f'\n\n### `{comment.path}:{comment.line}` (`{comment.side}`)\n\n{comment.body}'
     if engine is not None:
         body += f'\n\n{REVIEW_ENGINES[engine]}'
@@ -65,7 +82,7 @@ def publication(
         'commit_id': head,
         'event': 'COMMENT' if result.verdict == 'INCOMPLETE' else result.verdict,
         'body': body,
-        'comments': [comment.model_dump() for comment in result.comments] if inline else [],
+        'comments': [comment.model_dump() for comment in comments] if inline else [],
     }
     return json.dumps(payload)
 
@@ -75,7 +92,7 @@ def main() -> None:
     env = os.environ
     head = env['HEAD_SHA']
     engine = env['REVIEW_ENGINE']
-    if engine != 'claude' and engine != 'opencode':
+    if engine != 'claude' and engine != 'opencode' and engine != 'opencode-refuseless':
         raise ValueError('Unknown review engine')
     endpoint = f'repos/{env["GITHUB_REPOSITORY"]}/pulls/{int(env["PR_NUMBER"])}'
     result: ReviewResult | None = None

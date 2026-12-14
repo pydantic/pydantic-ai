@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import posixpath
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import TypeVar
+from uuid import uuid4
 
 import anyio
 
+from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
@@ -80,6 +84,19 @@ def check_provider(ref: WorkspaceRef, provider: str) -> None:
         raise ValueError(f'unsupported workspace provider {ref.provider!r}; expected {provider!r}')
 
 
+def new_create_name() -> str:
+    """The name for a sandbox a backend is about to create: `pydantic-ai-` and 32 hex digits.
+
+    Inside a durable `ensure` whose engine draws a replay-stable token, the name is derived from it, so a
+    retry of that `ensure`, in another worker included, finds the sandbox an earlier attempt created
+    instead of creating a second one. The token is hashed so the name fits the providers' name rules.
+    Anywhere else the name is random.
+    """
+    if (token := workspace_create_token()) is None:
+        return f'pydantic-ai-{uuid4().hex}'
+    return f'pydantic-ai-{hashlib.sha256(token.encode()).hexdigest()[:32]}'
+
+
 # asyncio holds only weak references to tasks, so a detached stop needs a strong one until it ends.
 _pending_stops: set[asyncio.Task[None]] = set()
 # Extra wait past the stop grace so a stop cut off at the deadline can finish its cleanup.
@@ -122,7 +139,7 @@ async def stop_shielded(stop: Callable[[], Awaitable[object]], *, grace: float =
             with anyio.CancelScope(shield=True):
                 while True:
                     try:
-                        await asyncio.sleep(0)
+                        await asyncio.sleep(0)  # noqa: TID251  (not converted to anyio yet)
                     except asyncio.CancelledError:
                         continue
                     break
@@ -139,13 +156,17 @@ async def command_deadline(
     *,
     stop: Callable[[], Awaitable[object]],
     output: Callable[[], tuple[str, str]] = lambda: ('', ''),
+    grace: float = 2.0,
 ) -> AsyncGenerator[None, None]:
-    """Bound only the command phase, after sandbox acquisition; stop on timeout or cancellation."""
+    """Bound only the command phase, after sandbox acquisition.
+
+    On timeout or cancellation, stop the command within `grace` seconds.
+    """
     with anyio.move_on_after(timeout) as scope:
         try:
             yield
         except BaseException:
-            await stop_shielded(stop)
+            await stop_shielded(stop, grace=grace)
             raise
     if scope.cancelled_caught:
         stdout, stderr = output()
@@ -211,6 +232,23 @@ def command_argv(command: WorkspaceCommand, shell: bool) -> list[str]:
     return list(command)
 
 
+# Run as `sh -c EXEC_SCRIPT sh <argv>` by providers whose exec API leaves stdin open or reports a
+# program it cannot start as an error. `sh` resolves the program on `PATH` and exits 127 when it is
+# missing and 126 when it cannot run, as the protocol asks; `exec` keeps the argv literal and
+# replaces the shell with the program, with stdin at EOF. BusyBox and bash read a program named like
+# `-c` as an option of `exec`, and dash's `exec` takes no `--`, so such a name is resolved to its
+# path first. The command's `env` is the shell's own environment, and assigning a variable the
+# environment has changes what the program inherits, so the script assigns none on the usual path
+# and only a reserved name for a program named like an option.
+EXEC_SCRIPT = """case $1 in
+-*/*) PYDANTIC_AI_HARNESS_PROGRAM=./$1 ;;
+-*) PYDANTIC_AI_HARNESS_PROGRAM=$(command -v -- "$1") || { printf 'sh: %s: not found\\n' "$1" >&2; exit 127; } ;;
+*) exec "$@" </dev/null ;;
+esac
+shift
+exec "$PYDANTIC_AI_HARNESS_PROGRAM" "$@" </dev/null"""
+
+
 def check_env_types(env: Mapping[str, str] | None) -> None:
     """Raise `TypeError` unless `env` is `None` or maps strings to strings."""
     if env is not None and any(type(key) is not str or type(value) is not str for key, value in env.items()):
@@ -233,6 +271,19 @@ def check_working_dir(value: str | None) -> None:
     """Raise `UserError` unless a provider's `working_dir` is an absolute POSIX path or `None`."""
     if value is not None and not posixpath.isabs(value):
         raise UserError(f'working_dir must be an absolute POSIX path or None, got {value!r}.')
+
+
+def check_path_authority(path_authority: Mapping[str, Authority] | None) -> None:
+    """Raise `UserError` for a `path_authority` key starting with `~`, which a sandbox or remote host doesn't expand.
+
+    `AuthorityWorkspace` refuses it too, but only when the run builds the workspace; this fails where it's written.
+    """
+    for path in path_authority or ():
+        if path.startswith('~'):
+            raise UserError(
+                f'`path_authority` paths are paths on the sandbox or host, so `~` is not expanded: got {path!r}. '
+                'Pass an absolute path, or one relative to the working directory.'
+            )
 
 
 def check_integer(name: str, value: int | None, *, minimum: int = 1, optional: bool = False) -> None:
