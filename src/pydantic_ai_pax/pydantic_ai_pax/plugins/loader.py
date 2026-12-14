@@ -19,6 +19,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 from rich.console import Console, RenderableType
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks
+from pydantic_ai.messages import BinaryContent
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
@@ -67,6 +68,8 @@ from pydantic_ai_pax.plugins import (
     Transcript,
     TranscriptBlock,
     TurnStart,
+    _no_prompt,  # pyright: ignore[reportPrivateUsage] -- same package
+    _no_shell,  # pyright: ignore[reportPrivateUsage] -- same package
     bare_screen,
     collect,
 )
@@ -664,24 +667,24 @@ class SessionPlugins(Generic[DepsT]):
         plugin: Plugin[BaseModel, DepsT] | None = None
         loaded: LoadedPlugin[DepsT] | None = None
         try:
-            module = self._process.import_module(name, entry.declaration, fresh=fresh)
-            activating = True
-            process = scope(module, declaration) == 'process'
-            if process and self._session_only is not None:
-                raise _SharedOnly(name)
-            plugin = build(module, declaration, self._host(entry, declaration, process=process))
-            built = settings_capability(plugin)
-            if built is not None:
-                self._from_settings[name] = built
-            activating = False
-            await plugin.prepare()
-            loaded = collect(plugin)
-            self._register(loaded)
-            entry.loaded = loaded
-            self._loaded[name] = loaded
-            if process:
-                self._process.register_shared(name, loaded=loaded)
             with handling(self.live_session):
+                module = self._process.import_module(name, entry.declaration, fresh=fresh)
+                activating = True
+                process = scope(module, declaration) == 'process'
+                if process and self._session_only is not None:
+                    raise _SharedOnly(name)
+                plugin = build(module, declaration, self._host(entry, declaration, process=process))
+                built = settings_capability(plugin)
+                if built is not None:
+                    self._from_settings[name] = built
+                activating = False
+                await plugin.prepare()
+                loaded = collect(plugin)
+                self._register(loaded)
+                entry.loaded = loaded
+                self._loaded[name] = loaded
+                if process:
+                    self._process.register_shared(name, loaded=loaded)
                 await loaded.dispatch(replace(self._session_start(), reason=reason))
         except asyncio.CancelledError:
             await self._failed_load(entry, plugin, loaded)
@@ -724,7 +727,16 @@ class SessionPlugins(Generic[DepsT]):
         ) -> AskUserResponse | None:
             return await here().ask_in_composer(request, approval=approval, preamble=preamble)
 
-        submit_prompt, send_input, wake, setting = self._submit_prompt, self._send_input, self._wake, self._setting
+        def submit_here(text: str) -> None:
+            if (submit := here_plugins()._submit_prompt) is None:
+                raise _no_shell(name)
+            submit(text)
+
+        def send_here(text: str, images: Sequence[BinaryContent]) -> None:
+            if (send := here_plugins()._send_input) is None:
+                raise _no_prompt(name)
+            send(text, images)
+
         host = PluginHost[DepsT](
             name=entry.name,
             console=self._console,
@@ -736,18 +748,16 @@ class SessionPlugins(Generic[DepsT]):
             status=self._status,
             save_settings=save,
             requirements=CAPABILITY_REQUIREMENTS.get(declaration.factory),
-            submit_prompt=(lambda text: here().submit_prompt(text)) if process and submit_prompt else submit_prompt,
-            send_input=(lambda text, images: here().send_input(text, images=images))
-            if process and send_input
-            else send_input,
-            wake=(lambda: here().wake()) if process and wake else wake,
-            can_wake=(lambda: here().can_wake) if process and self._can_wake else self._can_wake,
-            idle=(lambda: here().idle) if process and self._idle else self._idle,
+            submit_prompt=submit_here if process else self._submit_prompt,
+            send_input=send_here if process else self._send_input,
+            wake=(lambda: here().wake()) if process else self._wake,
+            can_wake=(lambda: here().can_wake) if process else self._can_wake,
+            idle=(lambda: here().idle) if process else self._idle,
             process_idle=(lambda: binding.session._process_idle()) if process else self._process_idle,
             interrupt=(lambda: here().interrupt()) if process else self._interrupt,
             commands=(lambda: binding.session._commands if binding.holding else None) if process else self._commands,
             sessions=self._sessions,
-            setting=(lambda key: here().setting(key)) if process and setting else setting,
+            setting=(lambda key: here().setting(key)) if process else self._setting,
             plugins=_HerePlugins(here_plugins) if process else self,
             tasks=(lambda: here().tasks) if process else self._tasks,
             workspace=(lambda: here().workspace) if process else self._workspace,

@@ -51,6 +51,7 @@ from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_permissions import COMMAND, removing_agent
 from tests.pax.test_plugin_flag import PROBE
+from tests.pax.test_tasks import task
 
 
 class Recorder(Plugin):
@@ -850,6 +851,60 @@ async def test_a_session_runs_as_the_one_being_handled(tmp_path: Path, monkeypat
             with handling(fleet.runtimes[opener.id].live_session):
                 opened = await fleet.live.new(workspace=fleet.folder('opened'))
     assert current == [opener, opened]
+
+
+async def test_a_task_prompt_runs_as_its_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resuming a task, as the browser does from another session, runs it as the session that owns it."""
+    fleet = Fleet(tmp_path, builtin=())
+    opener, owner = fleet.build(fleet.folder('opener')), fleet.build(fleet.folder('owner'))
+    fleet.live.add(opener)
+    fleet.live.add(owner)
+    current: list[LiveSession | None] = []
+
+    async def prompt_task(**_: object) -> None:
+        current.append(fleet.live.current())
+
+    monkeypatch.setattr(owner.session, 'prompt_task', prompt_task)
+    with handling(opener.live_session):
+        await owner.prompt_task(task(), 'resume')
+    assert current == [owner.live_session]
+    await opener.close('exit')
+    await owner.close('exit')
+
+
+async def test_run_web_starts_the_web_ui_as_its_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The startup `/web` runs as the launching session, as the same command typed there would."""
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', list[str]().append)
+    monkeypatch.chdir(tmp_path)
+    shells: list[SessionRuntime[None, str]] = []
+    current: list[LiveSession | None] = []
+    serve, start = web_module._serve_web, WebPlugin.start  # pyright: ignore[reportPrivateUsage]
+
+    async def recorded(shell: SessionRuntime[None, str], **kwargs: object) -> None:
+        shells.append(shell)
+        await serve(shell, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    async def starting(self: WebPlugin) -> str:
+        current.append(shells[0].process.live.current())
+        return await start(self)
+
+    monkeypatch.setattr(web_module, '_serve_web', recorded)
+    monkeypatch.setattr(WebPlugin, 'start', starting)
+    output = _Output()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_web(
+                    settings_for=lambda project: Settings(model='test'),
+                    store=SettingsStore(tmp_path / 'config.db'),
+                    project=ProjectSettings(),
+                    console=Console(file=output, force_terminal=False, width=500),
+                    port=0,
+                )
+            )
+            await output.ready.wait()
+            group.cancel_scope.cancel()
+    assert current == [shells[0].live_session]
 
 
 async def test_the_registry_counts_each_session_once(tmp_path: Path) -> None:
