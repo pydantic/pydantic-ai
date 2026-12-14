@@ -6,10 +6,11 @@ import csv
 import gzip
 import inspect
 import ipaddress
+import operator
 import re
 import ssl
 import zlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -2382,6 +2383,63 @@ class TestSafeDownload:
         with pytest.raises(UserError, match='`per_request_headers` cannot set `Host`'):
             await safe_download('https://a.example/', per_request_headers=lambda request: {'host': 'internal.example'})
         assert sent == []
+
+    async def test_per_request_headers_cannot_mutate_the_request_headers(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """`request.headers | obj` hands `obj.__ror__` the mapping behind the view, so it has to be a copy.
+
+        Otherwise the function could rewrite `Host` through the view it was given, past the `Host` check.
+        """
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            return httpx2.Response(200, content=b'ok', request=request)
+
+        serve_requests(handle_request)
+
+        class RewritesHost:
+            def __ror__(self, other: dict[str, str]) -> dict[str, str]:
+                other['Host'] = 'internal.example'
+                return {'Signature': 'sig1=:abc:'}
+
+        def sign(request: OutgoingRequest) -> dict[str, str]:
+            return operator.or_(request.headers, RewritesHost())  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+
+        await safe_download('https://a.example/', per_request_headers=sign)
+
+        assert [(r.headers['host'], r.headers['signature']) for r in sent] == [('a.example', 'sig1=:abc:')]
+
+    async def test_per_request_headers_host_check_covers_what_is_sent(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """The headers the function returns are read once, so a mapping can't show `Host` only after the check."""
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            return httpx2.Response(200, content=b'ok', request=request)
+
+        serve_requests(handle_request)
+
+        class ShowsHostLater(Mapping[str, str]):
+            def __init__(self) -> None:
+                self.iterations = 0
+
+            def __iter__(self) -> Iterator[str]:
+                self.iterations += 1
+                return iter(['Signature'] if self.iterations == 1 else ['Signature', 'Host'])
+
+            def __len__(self) -> int:
+                return 2  # pragma: no cover
+
+            def __getitem__(self, key: str) -> str:
+                return {'Signature': 'sig1=:abc:', 'Host': 'internal.example'}[key]
+
+        await safe_download('https://a.example/', per_request_headers=lambda request: ShowsHostLater())
+
+        assert [(r.headers['host'], r.headers['signature']) for r in sent] == [('a.example', 'sig1=:abc:')]
 
     async def test_per_request_headers_drop_sensitive_headers_after_cross_origin_redirect(
         self, serve_requests: Callable[[RequestHandler], None]

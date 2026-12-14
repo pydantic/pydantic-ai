@@ -827,7 +827,8 @@ async def safe_download(
                 It is called before each request, redirects included, once the request's host has
                 passed the checks above, with an `OutgoingRequest` whose URL names that host. The
                 headers it returns are added to that request only, replacing any of the same name.
-                It cannot set `Host`: returning one raises `UserError`. From the first redirect that
+                It cannot set `Host`: returning one raises `UserError`, `request.headers | {...}`
+                included, so return only the headers to add. From the first redirect that
                 crosses origins on, the `Authorization`, `Cookie` and `Proxy-Authorization` headers
                 it returns are dropped, as they are from `headers`. Other headers it returns are sent
                 to whatever host the request names. Exceptions it raises propagate.
@@ -958,8 +959,12 @@ async def _add_per_request_headers(
     """
     if per_request_headers is None:
         return headers
-    request = OutgoingRequest(method='GET', url=str(url.copy_with(fragment=None)), headers=MappingProxyType(headers))
-    added = await await_maybe(per_request_headers(request))
+    # The function gets a copy: `request.headers | obj` hands `obj.__ror__` the mapping behind the view.
+    request = OutgoingRequest(
+        method='GET', url=str(url.copy_with(fragment=None)), headers=MappingProxyType(dict(headers))
+    )
+    # Read what it returns once, so the `Host` check covers what is sent.
+    added = dict(await await_maybe(per_request_headers(request)) or {})
     if not added:
         return headers
     if any(name.lower() == 'host' for name in added):
