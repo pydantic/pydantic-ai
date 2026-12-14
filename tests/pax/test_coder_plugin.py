@@ -543,10 +543,8 @@ def test_menu_rows_cover_every_setting() -> None:
 
 async def test_reset_restores_the_shipped_defaults(tmp_path: Path) -> None:
     (shipped,) = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
-    store = SettingsStore(tmp_path / 'config.db')
-    store.save_plugin(shipped)
     loader: PluginLoader[None] = PluginLoader(
-        store=store,
+        store=SettingsStore(tmp_path / 'config.db'),
         console=Console(file=io.StringIO()),
         commands=Commands(),
         session_start=lambda: SessionStart(agent=Agent(TestModel())),
@@ -556,7 +554,10 @@ async def test_reset_restores_the_shipped_defaults(tmp_path: Path) -> None:
     await loader.load_all()
     menu = loader.settings_menu('coder')
     assert menu is not None
-    source = cast(CoderSource[None], menu.source)
+    source = menu.source
+    assert source.current(next(row for row in source.rows() if row.key == 'agent_folders')) == '["repo"]', (
+        "the repository's declaration is the one loaded"
+    )
     rows = {row.key: row for row in source.rows()}
     for key, edited in (('unrestricted_filesystem', 'false'), ('agent_folders', '[]'), ('sub_agents', 'true')):
         row = rows[key]
@@ -570,8 +571,10 @@ async def test_reset_restores_the_shipped_defaults(tmp_path: Path) -> None:
 
 def test_review_downsizes_images_like_the_other_specialists() -> None:
     plugin = CoderPlugin[object].from_host(coder_host(review_agent=True, skill_folders=[]))
-    delegation = plugin._sub_agents()  # pyright: ignore[reportPrivateUsage]
-    assert isinstance(delegation, SubAgents)
+    coder, *_ = plugin.get_capabilities()
+    assert isinstance(coder, Coder)
+    capabilities = cast(Coder[object], coder).capabilities
+    (delegation,) = [capability for capability in capabilities if isinstance(capability, SubAgents)]
     (review,) = delegation.agents
     (file_system,) = [c for c in review.agent.root_capability.capabilities if isinstance(c, FileSystem)]
     assert file_system.max_image_side == MAX_IMAGE_SIDE
