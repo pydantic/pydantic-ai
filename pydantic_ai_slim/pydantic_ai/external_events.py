@@ -118,7 +118,8 @@ async def _before_park(token: str) -> None:
     """The step a waiter takes after `ask` returned `None` and before it parks the run, unless the token is already resolved.
 
     It announces the wait to the run, so a stream consumer sees that it's pending: `HandleDeferredToolCalls` emits
-    `DeferredToolCallsWaitStartEvent`. The in-process waiter and Temporal's call it. The DBOS, Prefect, AWS Lambda,
+    `DeferredToolCallsWaitStartEvent`. The in-process waiter, Temporal's and Azure Durable Task's call it: Azure's
+    has announced since its first release, so it has no histories recorded without it. The DBOS, Prefect, AWS Lambda,
     Absurd and pgtask waiters don't yet (https://github.com/pydantic/pydantic-ai/issues/13207): announcing adds an event
     dispatch, a durable unit of its own, to the history those engines identify units by the order of, so it needs a
     way to keep histories recorded without it replaying, as Temporal's `workflow.patched` does. Waiters that don't call

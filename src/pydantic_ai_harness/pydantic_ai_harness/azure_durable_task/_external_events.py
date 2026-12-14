@@ -21,6 +21,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.external_events import (
     ExternalEventError,
     ExternalEventWaiter,
+    _before_park,  # pyright: ignore[reportPrivateUsage]
     _OperationAsk,  # pyright: ignore[reportPrivateUsage]
     _to_json,  # pyright: ignore[reportPrivateUsage]
 )
@@ -88,6 +89,10 @@ class AzureDurableTaskExternalEventWaiter(ExternalEventWaiter):
         if answer is not None:
             return answer
         event_task = context.wait_for_external_event(f'{_EVENT_PREFIX}{event_key}')
+        # An event that already arrived while `ask` ran settled the wait: there's nothing to announce. Every
+        # history recorded with this waiter announces, so replays dispatch the same units in the same order.
+        if not event_task.is_complete:
+            await _before_park(token)
         try:
             with anyio.fail_after(None if timeout is None else timeout.total_seconds()):
                 event: object = await loop.wait(event_task)

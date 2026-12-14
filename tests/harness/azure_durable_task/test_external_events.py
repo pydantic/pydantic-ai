@@ -12,17 +12,27 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
+from typing import Any
 
 import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 
 from ...conftest import try_import
@@ -85,6 +95,30 @@ def _delete_twice_then_report(messages: list[ModelMessage], info: AgentInfo) -> 
     return ModelResponse(parts=[TextPart(', '.join(f'{part.outcome}: {part.content}' for part in returns))])
 
 
+def _streamed(
+    model: Callable[[list[ModelMessage], AgentInfo], ModelResponse],
+) -> Callable[[list[ModelMessage], AgentInfo], AsyncIterator[str | DeltaToolCalls]]:
+    """`model`'s responses streamed, as an `event_stream_handler` has the model stream them."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        for index, part in enumerate(model(messages, info).parts):
+            if isinstance(part, ToolCallPart):
+                yield {index: DeltaToolCall(part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id)}
+            else:
+                assert isinstance(part, TextPart)
+                yield part.content
+
+    return stream
+
+
+def _observer(observed: list[AgentStreamEvent]) -> Callable[[RunContext[None], AsyncIterable[AgentStreamEvent]], Any]:
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            observed.append(event)
+
+    return handler
+
+
 def _agent(
     records: _Records,
     *,
@@ -93,6 +127,7 @@ def _agent(
     on_ask: Callable[[str], None] | None = None,
     answer: bool = False,
     model: Callable[[list[ModelMessage], AgentInfo], ModelResponse] = _delete_then_report,
+    observed: list[AgentStreamEvent] | None = None,
 ) -> Agent[None, str]:
     def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults | None:
         records.asked_about.append([call.tool_call_id for call in requests.approvals])
@@ -108,10 +143,13 @@ def _agent(
         return f'deleted {path}'
 
     agent = Agent(
-        FunctionModel(model),
+        FunctionModel(model, stream_function=_streamed(model)),
         name='approvals',
         deps_type=type(None),
-        capabilities=[AzureDurableTaskDurability(), HandleDeferredToolCalls[None](ask, timeout=timeout, id=id)],
+        capabilities=[
+            AzureDurableTaskDurability(event_stream_handler=None if observed is None else _observer(observed)),
+            HandleDeferredToolCalls[None](ask, timeout=timeout, id=id),
+        ],
     )
     agent.tool_plain(name='delete', requires_approval=True)(delete)
     return agent
@@ -152,6 +190,40 @@ def test_an_approval_resumes_the_orchestration_without_asking_again(
     assert records.asked_about == [['call-1']]
     assert records.deleted == ['a.txt']
     assert durable_worker.activity_calls.count('approvals__capability__approvals.ask') == 1
+
+
+@pytest.mark.parametrize('replays', [0, 2])
+def test_a_stream_consumer_sees_the_wait_start_and_end(durable_worker: InMemoryWorker, replays: int) -> None:
+    records = _Records()
+    observed: list[AgentStreamEvent] = []
+    agent = _agent(records, observed=observed)
+    with registered_agent(durable_worker, agent):
+        instance_id = _start(durable_worker, agent)
+        assert sum(isinstance(event, DeferredToolCallsWaitStartEvent) for event in observed) == 1
+        assert not any(isinstance(event, DeferredToolCallsWaitEndEvent) for event in observed)
+        # A replay while the orchestration waits doesn't announce the wait again.
+        for _ in range(replays):
+            durable_worker.raise_event(instance_id, 'unrelated')
+            durable_worker.run_until_idle()
+        asyncio.run(resolve_external_event(_worker_client(durable_worker), records.tokens[0], _APPROVED))
+        assert completed(durable_worker, instance_id) == 'success: deleted a.txt'
+    assert sum(isinstance(event, DeferredToolCallsWaitStartEvent) for event in observed) == 1
+    assert sum(isinstance(event, DeferredToolCallsWaitEndEvent) for event in observed) == 1
+
+
+def test_a_wait_resolved_while_asking_is_not_announced(durable_worker: InMemoryWorker) -> None:
+    records = _Records()
+    observed: list[AgentStreamEvent] = []
+    client = _worker_client(durable_worker)
+    agent = _agent(
+        records,
+        observed=observed,
+        on_ask=lambda token: asyncio.run(resolve_external_event(client, token, _APPROVED)),
+    )
+    with registered_agent(durable_worker, agent):
+        instance_id = _start(durable_worker, agent)
+        assert completed(durable_worker, instance_id) == 'success: deleted a.txt'
+    assert not any(isinstance(event, DeferredToolCallsWaitStartEvent) for event in observed)
 
 
 def test_a_handler_that_answers_ends_the_wait_without_an_event(durable_worker: InMemoryWorker) -> None:
