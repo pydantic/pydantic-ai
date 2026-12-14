@@ -103,6 +103,10 @@ A function tool's arguments reach its durable task as JSON. A `SecretStr`, `Secr
 
 A [`Model`][pydantic_ai.models.Model] instance can't be serialized into a task. Register the models a run may switch to with `models=` and refer to them by key; model name strings cross as written and are built on the worker.
 
+### Dynamic Toolsets
+
+A [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset]'s factory is re-resolved inside each child task that lists or calls its tools, with the run context of that task. If the tool it returns for a call has a different argument schema or [`kind`][pydantic_ai.tools.ToolDefinition.kind] than the one it listed, such as one that needs approval when the listed one didn't, the call raises a [`UserError`][pydantic_ai.exceptions.UserError] instead of running the tool. What a `prepare_tools` or other wrapper changes in the listed tool doesn't count.
+
 ### Running a Tool in the Durable Task
 
 `durable=False` on an async function tool runs it in the durable task itself instead of a child task; see [Running a tool outside the durable unit](./overview.md#running-a-tool-outside-the-durable-unit). A tool's `'hatchet'` metadata can also be `False` for the same effect.

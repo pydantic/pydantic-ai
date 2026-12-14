@@ -296,9 +296,9 @@ For offline tests and debugging of any of these, load [Testing and Debugging](./
 The full capability list, grouped by what each gives an agent, is on the
 [Pydantic AI Harness overview](https://pydantic.dev/docs/ai/harness/).
 
-## Managed subagent lifetime
+## Managed sub-agent lifetime
 
-For background subagents, use `DelegationTasks` from `pydantic_ai_harness.sub_agents`.
+For background sub-agents, use `DelegationTasks` from `pydantic_ai_harness.sub_agents`.
 Keep `async with tasks.opened()` outside parent turns and inside the lifetime of all
 shared workspace/plugin resources. Bind with `with tasks.bind()` and add
 `DelegationReports(tasks, conversation_id=...)` to parent runs. `SubAgents` then
@@ -317,4 +317,4 @@ capabilities; do not inherit shell, CodeMode, arbitrary Python, or plugin tools.
 continuation started by the host, use `priority='asap'` and `agent.run(None, ...)`
 so pending reports reach the first model request without a synthetic user message.
 The host owns idle wake-up scheduling; Harness does not start parent runs.
-See the subagents README for accounting, persistence, and lifecycle details.
+See the sub-agents README for accounting, persistence, and lifecycle details.

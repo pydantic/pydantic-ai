@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import importlib.util
+import ntpath
 import re
 from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
@@ -15,6 +16,7 @@ import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic_monty import MountDir
 
 from pydantic_ai import Agent, DeferredToolRequests, Tool
 from pydantic_ai.capabilities import (
@@ -58,6 +60,7 @@ from pydantic_ai_harness.permissions import (
     PermissionRule,
     Permissions,
     PermissionVerdict,
+    ProtectedMatch,
     RememberedApproval,
     approval_ask,
     ask_permissions,
@@ -1076,6 +1079,41 @@ class TestProtectedPaths:
         result = await agent.run('go')
         assert isinstance(result.output, DeferredToolRequests)
         assert [request.person_only for request in permission_requests(result.output)] == [True]
+
+    async def test_the_request_says_which_protected_paths_matched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('PAX_TEST_SECRET', 'secret')
+        # As on a Windows host, which expands `%X%` for a POSIX workspace too.
+        monkeypatch.setattr('os.path.expandvars', ntpath.expandvars)
+        (tmp_path / '.pax').mkdir()
+        (tmp_path / 'link').symlink_to('.pax')
+        person = await _protected_run(
+            tmp_path,
+            ('write_file', {'path': 'link/settings.json', 'content': 'x'}),
+            ('run_command', {'command': 'cp hook .git/hooks/pre-commit .pax/x'}),
+            ('run_command', {'command': 'settings set model x'}),
+            ('run_command', {'command': 'touch .*'}),
+            ('run_command', {'command': 'touch .pax/$PAX_TEST_SECRET'}),
+            ('run_command', {'command': 'touch .pax/%PAX_TEST_SECRET%'}),
+            ('run_command', {'command': 'cp hook .git/'}),
+            protected_paths=('.pax/', '.git/hooks', '*/hooks'),
+            protected_commands=['settings set'],
+        )
+        pax, hooks = tmp_path / '.pax', tmp_path / '.git/hooks'
+        assert [asked.protected_matches for asked in person.asked] == [
+            (ProtectedMatch('.pax/', str(pax / 'settings.json')),),
+            (
+                ProtectedMatch('.git/hooks', str(hooks / 'pre-commit')),
+                ProtectedMatch('*/hooks', str(hooks / 'pre-commit')),
+                ProtectedMatch('.pax/', str(pax / 'x')),
+            ),
+            (),
+            (),
+            (),
+            (),
+            (ProtectedMatch('.git/hooks', str(tmp_path / '.git')),),
+        ]
 
     def test_from_spec_takes_the_protected_fields(self) -> None:
         permissions = Permissions[None].from_spec('auto', protected_paths=['.pax/*'], protected_commands=['pax config'])
@@ -2445,3 +2483,74 @@ class TestPermissionsTelemetry:
             ('allow', 'approved'),
             ('allow', 'remembered'),
         ]
+
+
+_WRITE_THROUGH_MOUNT = """
+import pathlib
+try:
+    pathlib.Path('/work/file.txt').write_text('changed')
+    out = 'wrote'
+except PermissionError:
+    out = 'blocked'
+out
+"""
+
+
+class TestCodeExecution:
+    @pytest.mark.parametrize(
+        ('mode', 'code', 'reason'),
+        [
+            ('read-only', "open({note!r}, 'w').write('x')", 'Read-only mode asks before every IPython cell.'),
+            (
+                'auto',
+                '!git push',
+                'Auto mode asks before IPython cells that delete, push, install, or reach the network.',
+            ),
+            # The whole cell is searched, Python included: a name matching a pattern asks too.
+            (
+                'auto',
+                'dd = 1',
+                'Auto mode asks before IPython cells that delete, push, install, or reach the network.',
+            ),
+        ],
+    )
+    async def test_an_ipython_cell_asks_as_a_command_does(
+        self, tmp_path: Path, mode: PermissionMode, code: str, reason: str
+    ) -> None:
+        pytest.importorskip('jupyter_client')
+        from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode
+
+        # An absolute path: the kernel's working directory is not the workspace's.
+        code = code.format(note=str(tmp_path / 'note.txt'))
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_code', {'code': code})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), IPythonCodeMode(), Permissions(mode)],
+        )
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        [request] = permission_requests(result.output)
+        assert (request.action, request.subject, request.reason) == ('command', code, reason)
+        assert not (tmp_path / 'note.txt').exists()
+
+    @pytest.mark.parametrize(
+        ('mode', 'out', 'content'), [('read-only', 'blocked', 'keep'), ('auto', 'wrote', 'changed')]
+    )
+    async def test_read_only_makes_code_mode_read_write_mounts_read_only(
+        self, tmp_path: Path, mode: PermissionMode, out: str, content: str
+    ) -> None:
+        (tmp_path / 'file.txt').write_text('keep')
+        agent = Agent[None, str](
+            _calls(('run_code', {'code': _WRITE_THROUGH_MOUNT})),
+            deps_type=type(None),
+            capabilities=[
+                CodeMode(mount=MountDir(virtual_path='/work', host_path=str(tmp_path), mode='read-write')),
+                Permissions(mode),
+            ],
+        )
+
+        assert out in (await agent.run('go')).output
+        assert (tmp_path / 'file.txt').read_text() == content

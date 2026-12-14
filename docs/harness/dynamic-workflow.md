@@ -1,6 +1,6 @@
 ---
 title: Dynamic Workflow
-description: "Let a Pydantic AI orchestrator agent coordinate subagents by writing one sandboxed Python script: fan out in parallel, chain, vote, and retry in one tool call."
+description: "Let a Pydantic AI orchestrator agent coordinate sub-agents by writing one sandboxed Python script: fan out in parallel, chain, vote, and retry in one tool call."
 ---
 
 # Dynamic Workflow
@@ -36,7 +36,7 @@ flowchart LR
 
 `DynamicWorkflow` gives the orchestrator one tool, `run_workflow`. The model writes a Python script that runs in the [Monty](https://github.com/pydantic/monty) sandbox, with each named sub-agent available as an async function. Like [Code Mode](code-mode.md), it replaces repeated tool calls with code; unlike Code Mode, it calls whole agents rather than individual tools.
 
-## How this relates to Subagents
+## How this relates to Sub-agents
 
 Use [`SubAgents`](subagents.md) for occasional delegations or when the parent needs to judge each result before continuing. Use `DynamicWorkflow` for scripted fan-out, chaining, voting, or retries. You can switch between them without changing the underlying agents. Start with `SubAgents` if you are unsure.
 
@@ -377,7 +377,7 @@ The [Logfire](https://pydantic.dev/logfire) trace is the best way to see what a 
 ## Further reading
 
 - [Code Mode](code-mode.md): the same sandbox, calling the agent's own tools instead of sub-agents.
-- [Subagents](subagents.md): one-delegation-per-tool-call sub-agents, without the scripted choreography.
+- [Sub-agents](subagents.md): one-delegation-per-tool-call sub-agents, without the scripted choreography.
 - [Dynamic Workflows: feature that enabled the Bun rewrite](https://pydantic.dev/articles/dynamic-workflows) (Pydantic): how `DynamicWorkflow` brings the pattern to any Pydantic AI agent.
 - [Rewriting Bun in Rust](https://bun.com/blog/bun-in-rust) (Bun): the same pattern at scale, via Claude Code's dynamic workflows.
 - [Capabilities](../capabilities/overview.md) and [on-demand capabilities](../capabilities/on-demand.md).

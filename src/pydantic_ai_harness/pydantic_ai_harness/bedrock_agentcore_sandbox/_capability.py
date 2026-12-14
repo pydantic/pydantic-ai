@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
@@ -27,6 +28,9 @@ from pydantic_ai_harness.bedrock_agentcore_sandbox._backend import (
     stop_session,
 )
 
+if TYPE_CHECKING:
+    import boto3
+
 
 @dataclass(kw_only=True)
 class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
@@ -35,14 +39,22 @@ class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
     A run with no reference starts a fresh session on first use; pass a `WorkspaceRef` to attach to
     one that is still running. Ending a run does not stop the session: it runs until `destroy` stops
     it or its `session_timeout` runs out, and it cannot be resumed after that. AWS credentials and
-    the region come from boto3's usual configuration.
+    the region come from `session`, or boto3's usual configuration.
 
     This capability supplies execution only. Compose it with tools or capabilities that use the
     workspace, such as `Coder`, `Shell`, or `FileSystem`. Shell commands run under `sh -c`.
     """
 
+    session: boto3.Session | None = field(default=None, repr=False)
+    """A `boto3.Session` to start, attach and destroy with, for its credentials and region; boto3's default
+    chain when `None`. A spec cannot set it.
+
+    To use different credentials for each user, supply the workspace from a capability of your own, which
+    can build the session from the run's `deps` and pass it to `BedrockAgentCoreSandboxBackend`.
+    """
+
     region_name: str | None = None
-    """AWS region of the code interpreter; boto3's configured region when `None`.
+    """AWS region of the code interpreter; `session`'s, or boto3's configured region, when `None`.
 
     A ref does not record its region, so a run that attaches to a session must use the region it was started in.
     """
@@ -95,15 +107,49 @@ class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
         except (TypeError, ValueError) as error:
             raise UserError(f'`env`: {error}.') from None
 
+    @classmethod
+    def from_spec(
+        cls,
+        *,
+        id: str | None = None,
+        description: str | None = None,
+        defer_loading: bool = False,
+        region_name: str | None = None,
+        code_interpreter: str = DEFAULT_CODE_INTERPRETER,
+        session_timeout: int = DEFAULT_SESSION_TIMEOUT,
+        working_dir: str | None = None,
+        env: Mapping[str, str] | None = None,
+        authority: Authority = 'operator',
+        path_authority: Mapping[str, Authority] | None = None,
+    ) -> BedrockAgentCoreSandbox[Any]:
+        """Build from an agent spec, naming the fields a spec can express.
+
+        Core reads this signature to generate the spec's JSON schema. Inherited, core falls back to the
+        variadic base `from_spec`, because `session`'s `boto3.Session` hint is a `TYPE_CHECKING` import, and
+        publishes only the bare `'BedrockAgentCoreSandbox'`.
+        """
+        return cls(
+            id=id,
+            description=description,
+            defer_loading=defer_loading,
+            region_name=region_name,
+            code_interpreter=code_interpreter,
+            session_timeout=session_timeout,
+            working_dir=working_dir,
+            env=env,
+            authority=authority,
+            path_authority=path_authority,
+        )
+
     def backend(self, ref: WorkspaceRef) -> BedrockAgentCoreSandboxBackend:
         """Attach lazily to a running session."""
         return BedrockAgentCoreSandboxBackend(
-            ref=ref, region_name=self.region_name, working_dir=self.working_dir, env=self.env
+            ref=ref, session=self.session, region_name=self.region_name, working_dir=self.working_dir, env=self.env
         )
 
     async def destroy(self, ref: WorkspaceRef) -> None:
         """Stop a session by its ref. One that has already ended returns quietly."""
-        await stop_session(ref, region_name=self.region_name)
+        await stop_session(ref, session=self.session, region_name=self.region_name)
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """The backend for this run, in an `AuthorityWorkspace` when `authority` or `path_authority` asks for one."""
@@ -116,6 +162,7 @@ class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
             return None
         return BedrockAgentCoreSandboxBackend(
             ref=ref,
+            session=self.session,
             region_name=self.region_name,
             code_interpreter=self.code_interpreter,
             session_timeout=self.session_timeout,
