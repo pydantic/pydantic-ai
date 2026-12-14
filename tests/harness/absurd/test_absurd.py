@@ -70,6 +70,7 @@ from pydantic_ai_harness.absurd._operation_backend import (
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
 from .._background_job import BackgroundJobModel
+from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
 from ._task import checkpoints, reenter_running_task, running_task_context, tool_result, wake_sleeping_task
 
 
@@ -125,62 +126,6 @@ def _tool_calling_model(*calls: ToolCallPart, counter: dict[str, int] | None = N
         }
 
     return FunctionModel(fn, stream_function=stream_fn, model_name='fn')
-
-
-_FALLBACK_CODE = 'try:\n    x = await read()\nexcept ValueError:\n    x = 11\ny = await multiply(x=x)\n[x, y]'
-
-
-def _falling_back_toolset() -> tuple[FunctionToolset[object], list[int], list[int]]:
-    """`read` fails on the first attempt and returns 12 after; `multiply` records each `x` it runs with."""
-    toolset = FunctionToolset[object](id='tools')
-    multiplied: list[int] = []
-    attempts: list[int] = []
-
-    @toolset.tool_plain
-    def read() -> int:
-        if attempts[-1] == 1:
-            raise ValueError('offline')
-        return 12
-
-    @toolset.tool_plain
-    def multiply(x: int) -> int:
-        multiplied.append(x)
-        return x * 10
-
-    return toolset, multiplied, attempts
-
-
-def _run_code_model(code: str) -> FunctionModel:
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        for part in (p for m in messages for p in m.parts):
-            if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code':
-                return ModelResponse(parts=[TextPart(content=f'done: {part.content}')])
-        return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, 'tc1')])
-
-    return FunctionModel(model_fn)
-
-
-def _lookup_agents(name: str, durability: AbstractCapability[object]) -> tuple[Agent, Agent, list[str]]:
-    """Two deploys of an agent calling `lookup(key='a')`, the second giving `lookup` a defaulted parameter."""
-    calls: list[str] = []
-    before, after = FunctionToolset[object](id='tools'), FunctionToolset[object](id='tools')
-
-    @before.tool_plain(name='lookup')
-    def lookup_before(key: str) -> str:
-        calls.append(key)
-        return key.upper()
-
-    @after.tool_plain(name='lookup')
-    def lookup_after(key: str, verbose: bool = False) -> str:  # pragma: no cover
-        calls.append(key)
-        return key.upper()
-
-    model = _tool_calling_model(ToolCallPart('lookup', {'key': 'a'}, 'lookup_a'))
-    return (
-        Agent(model, name=name, toolsets=[before], capabilities=[durability]),
-        Agent(model, name=name, toolsets=[after], capabilities=[durability]),
-        calls,
-    )
 
 
 def _late_toolset(calls: dict[str, int]) -> FunctionToolset[object]:
@@ -446,7 +391,9 @@ class TestDurability:
         assert lookups['calls'] == 2
 
     async def test_replay_after_adding_a_defaulted_parameter_serves_the_checkpoint(self, absurd: AsyncAbsurd) -> None:
-        first, second, calls = _lookup_agents('defaults', AbsurdDurability())
+        first, second, calls = lookup_agents(
+            'defaults', AbsurdDurability(), _tool_calling_model(ToolCallPart('lookup', {'key': 'a'}, 'lookup_a'))
+        )
 
         async with running_task_context(absurd) as ctx:
             assert (await first.run('go')).output == 'done'
@@ -1341,9 +1288,9 @@ class TestCodeMode:
         pytest.importorskip('pydantic_monty')
         from pydantic_ai_harness import CodeMode
 
-        toolset, multiplied, attempts = _falling_back_toolset()
+        toolset, multiplied, attempts = falling_back_toolset()
         agent = Agent(
-            _run_code_model(_FALLBACK_CODE),
+            run_code_model(FALLBACK_CODE),
             name='fallback',
             toolsets=[toolset],
             capabilities=[CodeMode(), AbsurdDurability()],

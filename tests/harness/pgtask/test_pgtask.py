@@ -52,6 +52,7 @@ from tests.harness._rate_limited_model import rate_limited_once, streaming_then_
 
 from ...conftest import try_import
 from .._background_job import BackgroundJobModel
+from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
 from ._task import PGTaskDatabase, checkpoints, run_in_task, tool_result
 
 with try_import() as code_mode_available:
@@ -83,62 +84,6 @@ def _tool_calling_model(*calls: ToolCallPart, counter: dict[str, int] | None = N
         return ModelResponse(parts=list(calls))
 
     return FunctionModel(fn, model_name='fn')
-
-
-_FALLBACK_CODE = 'try:\n    x = await read()\nexcept ValueError:\n    x = 11\ny = await multiply(x=x)\n[x, y]'
-
-
-def _falling_back_toolset() -> tuple[FunctionToolset[object], list[int], list[int]]:
-    """`read` fails on the first attempt and returns 12 after; `multiply` records each `x` it runs with."""
-    toolset = FunctionToolset[object](id='tools')
-    multiplied: list[int] = []
-    attempts: list[int] = []
-
-    @toolset.tool_plain
-    def read() -> int:
-        if attempts[-1] == 1:
-            raise ValueError('offline')
-        return 12
-
-    @toolset.tool_plain
-    def multiply(x: int) -> int:
-        multiplied.append(x)
-        return x * 10
-
-    return toolset, multiplied, attempts
-
-
-def _run_code_model(code: str) -> FunctionModel:
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        for part in (p for m in messages for p in m.parts):
-            if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code':
-                return ModelResponse(parts=[TextPart(content=f'done: {part.content}')])
-        return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, 'tc1')])
-
-    return FunctionModel(model_fn)
-
-
-def _lookup_agents(name: str, durability: AbstractCapability[object]) -> tuple[Agent, Agent, list[str]]:
-    """Two deploys of an agent calling `lookup(key='a')`, the second giving `lookup` a defaulted parameter."""
-    calls: list[str] = []
-    before, after = FunctionToolset[object](id='tools'), FunctionToolset[object](id='tools')
-
-    @before.tool_plain(name='lookup')
-    def lookup_before(key: str) -> str:
-        calls.append(key)
-        return key.upper()
-
-    @after.tool_plain(name='lookup')
-    def lookup_after(key: str, verbose: bool = False) -> str:  # pragma: no cover
-        calls.append(key)
-        return key.upper()
-
-    model = _tool_calling_model(ToolCallPart('lookup', {'key': 'a'}, 'lookup_a'))
-    return (
-        Agent(model, name=name, toolsets=[before], capabilities=[durability]),
-        Agent(model, name=name, toolsets=[after], capabilities=[durability]),
-        calls,
-    )
 
 
 class _Query(BaseModel):
@@ -210,6 +155,10 @@ def _with_number_or_flag(value: int | bool = False) -> str:
     return 'ok'
 
 
+def _with_filters(filters: dict[str, str]) -> str:
+    return 'ok'
+
+
 def _with_set(tags: set[str]) -> str:
     return 'ok'
 
@@ -231,6 +180,7 @@ _REPLAYS: dict[
     'nested-value-changed': (_with_query, {'query': {'term': 'a'}}, _with_query, {'query': {'term': 'b'}}, True),
     'union-variant-default-added': (_with_pet, {'pet': {'kind': 'dog'}}, _with_pet_with_defaults, None, False),
     'default-changed': (_with_limit, {}, _with_higher_limit, None, True),
+    'mapping-key-added': (_with_filters, {'filters': {}}, _with_filters, {'filters': {'customer': 'other'}}, True),
     'zero-for-false-default': (_with_number_or_flag, {}, _with_number_or_flag, {'value': 0}, True),
     'one-model-default-added': (_with_one_model, {'term': 'a'}, _with_one_model_with_defaults, None, False),
     'dict-value-default-added': (
@@ -647,7 +597,9 @@ class TestReplay:
     async def test_replay_after_adding_a_defaulted_parameter_serves_the_checkpoint(
         self, pgtask_db: PGTaskDatabase
     ) -> None:
-        first, second, calls = _lookup_agents('defaults', PGTaskDurability())
+        first, second, calls = lookup_agents(
+            'defaults', PGTaskDurability(), _tool_calling_model(ToolCallPart('lookup', {'key': 'a'}, 'lookup_a'))
+        )
         outputs: list[str] = []
 
         async def body(attempt: int) -> None:
@@ -1223,6 +1175,34 @@ class TestParallelExecutionMode:
 
 
 class TestMcp:
+    async def test_replay_with_an_added_argument_diverges(self, pgtask_db: PGTaskDatabase) -> None:
+        """An MCP tool's arguments are what the caller sent, defaults unfilled, so a new key isn't a new optional field."""
+        server: FastMCP[None] = FastMCP(name='search')
+
+        @server.tool
+        def search(query: str, limit: int | None = None) -> str:
+            return query
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('search', {'query': 'x'}, 'c')),
+            name='mcp_args',
+            toolsets=[MCPToolset[object](server, id='search')],
+            capabilities=[
+                PGTaskDurability(
+                    models={'v2': _tool_calling_model(ToolCallPart('search', {'query': 'x', 'limit': 5}, 'c'))}
+                )
+            ],
+        )
+
+        async def body(attempt: int) -> None:
+            if attempt == 1:
+                await agent.run('go')
+                return
+            with pytest.raises(ReplayDivergenceError, match='call_tool'):
+                await agent.run('go', model='v2')
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
     async def test_step_names_and_replay_without_connecting(self, pgtask_db: PGTaskDatabase) -> None:
         server: FastMCP[None] = FastMCP(name='calc')
 
@@ -1312,9 +1292,9 @@ class TestCodeMode:
 
     async def test_diverged_call_inside_run_code_fails_the_run(self, pgtask_db: PGTaskDatabase) -> None:
         """A snippet that falls back from a failed call reaches the next call with other arguments on replay (#17749)."""
-        toolset, multiplied, attempts = _falling_back_toolset()
+        toolset, multiplied, attempts = falling_back_toolset()
         agent = Agent(
-            _run_code_model(_FALLBACK_CODE),
+            run_code_model(FALLBACK_CODE),
             name='fallback',
             toolsets=[toolset],
             capabilities=[CodeMode(), PGTaskDurability()],
