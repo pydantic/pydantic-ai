@@ -16,7 +16,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
 
 from .harness._recording_durability import RecordingDurability
-from .test_cli import _OpaqueAgent  # pyright: ignore[reportPrivateUsage]
 from .workspace_fakes import FakeWorkspace, WorkspaceCapability
 
 pytestmark = pytest.mark.anyio
@@ -86,14 +85,18 @@ async def test_an_agent_without_a_workspace_has_none() -> None:
     assert await select_workspace_outside_run(Agent(TestModel()), message_history=_history(None)) is None
 
 
-async def test_a_wrapper_agent_is_looked_through_and_other_agents_have_none() -> None:
-    capability = WorkspaceCapability()
-    wrapped = WrapperAgent(Agent(TestModel(), capabilities=[capability]))
+class _OwnRuns(WrapperAgent[None, str]):
+    """A wrapper with runs of its own, as a durable engine's agent has: what it would run in is its own business."""
 
-    workspace = await select_workspace_outside_run(wrapped)
+
+async def test_a_plain_wrapper_agent_is_looked_through_and_other_agents_have_none() -> None:
+    capability = WorkspaceCapability()
+    agent = Agent(TestModel(), capabilities=[capability])
+
+    workspace = await select_workspace_outside_run(WrapperAgent(agent))
 
     assert workspace is not None and workspace.backend is capability.backend
-    assert await select_workspace_outside_run(_OpaqueAgent()) is None
+    assert await select_workspace_outside_run(_OwnRuns(agent)) is None
 
 
 async def test_outside_a_durable_workflow_the_workspace_is_not_wrapped_and_works() -> None:

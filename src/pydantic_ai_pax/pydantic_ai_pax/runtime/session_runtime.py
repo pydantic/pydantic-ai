@@ -147,6 +147,7 @@ from pydantic_ai_pax.runtime.session import (
     runs_unwrapped,
     shell_line_workspace,
     supplies_workspace,
+    unreachable_workspace,
     wrapped_shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
@@ -2068,9 +2069,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         run_level=run_level,
                     )
                 )
-            if place is None:
+            if place is None and (supplier := unreachable_workspace(configured, session.messages)) is not None:
                 # Off this machine, such as an `SSHWorkspace`: Pax asks the agent for it, as the next run would.
-                place = await session.agent_shell_line_workspace(run_level)
+                place = await session.agent_shell_line_workspace(run_level, supplier)
         except Exception as exc:  # noqa: BLE001 -- a refused line, or a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None

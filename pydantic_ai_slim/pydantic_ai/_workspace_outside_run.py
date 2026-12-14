@@ -30,12 +30,12 @@ async def select_workspace_outside_run(
     """The workspace `agent` would run in with these arguments, chosen without a run; `None` when it has none.
 
     The run's own selection, without `for_run`, hooks or durability, raising `UserError` inside a durable
-    container. It calls the agent's capability functions, as a run does. Pass the result as `workspace=` to
-    the next run so it continues there. A wrapper agent is looked through to the `Agent` it wraps; any other
-    agent has no workspace to offer.
+    container. It calls the agent's capability functions, as a run does. A plain `WrapperAgent` is looked through
+    to the `Agent` it wraps. Any other agent, such as a durable engine's wrapper that chooses its workspace in its
+    own runs, has none to offer.
     """
     inner = agent
-    while isinstance(inner, WrapperAgent):
+    while type(inner) is WrapperAgent:
         inner = inner.wrapped
     if not isinstance(inner, Agent):
         return None

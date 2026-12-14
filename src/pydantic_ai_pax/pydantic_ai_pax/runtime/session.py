@@ -61,14 +61,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import (
-    LocalWorkspaceBackend,
-    WindowsWorkspaceBackend,
-    Workspace,
-    WorkspaceBackend,
-    WorkspaceRef,
-)
-from pydantic_ai.workspaces.workspace import workspace_layers
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -1305,8 +1298,6 @@ class Session(Generic[DepsT, OutputT]):
             else None
         )
         """Where code mode keeps each saved conversation's `run_code` REPL between prompts."""
-        self._shell_line_workspace: tuple[tuple[int, tuple[int, ...], WorkspaceRef | None], Workspace] | None = None
-        """The agent's workspace a `!` line ran in, with what it was chosen from, so the next line reuses it."""
         self.model: str | None = None
         self.model_chosen = True
         """Whether the user chose `model`. A stock agent takes Pax's default as its own model instead,
@@ -2256,41 +2247,29 @@ class Session(Generic[DepsT, OutputT]):
         return [*(agent_capabilities(self.agent) or ()), *self.plugins]
 
     async def agent_shell_line_workspace(
-        self, run_level: Sequence[AgentCapability[DepsT]]
-    ) -> ShellLineWorkspace | None:
-        """The workspace off this machine the agent's commands run in, chosen as the next run would, for a `!` line.
+        self, run_level: Sequence[AgentCapability[DepsT]], supplier: AbstractCapability[DepsT]
+    ) -> ShellLineWorkspace:
+        """The workspace `supplier`, which Pax can't open itself, gives the agent's next run, for a `!` line.
 
-        `None` when the run's workspace is on this machine, or it has none, so the line runs here as before. That's
-        decided by the workspace a run would choose, from the history, the agent's capabilities and `run_level`,
-        calling capability functions too, not by what kind of capability supplies it. The choice is reused while the
-        agent, `run_level` and the history's workspace stay the same, and the next run continues in it when only a
-        `!` line made it. Raises `UserError` when a capability that supplies no run's workspace is the first that
-        could, such as one loaded only on request.
+        It's chosen as that run would choose it, from the history, the agent's capabilities and `run_level`, calling
+        capability functions but none of a run's hooks, on the session's model. Raises `UserError` when there's
+        none, such as for an agent that chooses its workspace in its own runs, or when it doesn't exist yet: a line
+        must not create an environment that no run records, such as a sandbox before the first prompt.
         """
-        configured = [*(agent_capabilities(self.agent) or ()), *run_level]
-        if not supplies_workspace(configured, messages=self.messages):
-            return None  # Nothing to ask, so no capability function is called for it.
-        key = (id(self.agent), tuple(id(capability) for capability in run_level), latest_workspace_ref(self.messages))
-        held = self._shell_line_workspace
-        if held is None or held[0] != key:
-            with self.shell_line_scope():
-                workspace = await select_workspace_outside_run(
-                    self.agent, deps=self.deps, message_history=self.messages, capabilities=run_level, model=self.model
-                )
-            if workspace is None:
-                if (supplier := unreachable_workspace(configured, self.messages)) is not None:
-                    raise UserError(
-                        f"This conversation's commands run in {type(supplier).__name__}, "
-                        'which `!` lines cannot reach. Nothing ran.'
-                    )
-                return None
-            held = self._shell_line_workspace = (key, workspace)
-        backend = workspace_layers(held[1])[-1]
-        if issubclass(backend, LocalWorkspaceBackend | WindowsWorkspaceBackend):
-            return None
-        # Named after its first public class, so `SSHWorkspaceBackend` reads as the `SSHWorkspace` you registered.
-        public = next(cls for cls in backend.__mro__ if not cls.__name__.startswith('_'))
-        return ShellLineWorkspace(workspace=held[1], name=public.__name__.removesuffix('Backend'))
+        name = type(supplier).__name__
+        models = await self._models()
+        model = await self._session_model(models[0]) if models else None
+        with self.shell_line_scope():
+            workspace = await select_workspace_outside_run(
+                self.agent, deps=self.deps, message_history=self.messages, capabilities=run_level, model=model
+            )
+        if workspace is None:
+            raise UserError(f"This conversation's commands run in {name}, which `!` lines cannot reach. Nothing ran.")
+        if workspace.ref is None:
+            raise UserError(
+                f"This conversation's commands run in {name}, which your first prompt sets up. Nothing ran."
+            )
+        return ShellLineWorkspace(workspace=workspace, name=name)
 
     @contextmanager
     def shell_line_scope(self) -> Generator[None]:
@@ -2382,7 +2361,7 @@ class Session(Generic[DepsT, OutputT]):
         *,
         model: str | None = None,
         override_active: bool = False,
-    ) -> tuple[str | None, Sequence[str], list[AgentCapability[DepsT]], Workspace | Literal['new'] | None]:
+    ) -> tuple[str | None, Sequence[str], list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
@@ -2406,7 +2385,7 @@ class Session(Generic[DepsT, OutputT]):
                     priority='asap' if text is None else 'when_idle',
                 )
             )
-        workspace: Workspace | Literal['new'] | None = None
+        workspace: Literal['new'] | None = None
         roots: set[str] | None = None
         if await self._add_local_workspace(capabilities):
             roots = {self.workspace}
@@ -2415,13 +2394,6 @@ class Session(Generic[DepsT, OutputT]):
         if roots is not None and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
-        elif (
-            (held := self._shell_line_workspace) is not None
-            and held[0][0] == id(self.agent)
-            and held[1].ref not in (None, latest_workspace_ref(previous))
-        ):
-            # A `!` line made the environment, which no response records yet: the run continues in it.
-            workspace = held[1]
         if self.usage_limits is not None and not _would_flatten_group(capabilities):
             capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace
@@ -2576,7 +2548,7 @@ class Session(Generic[DepsT, OutputT]):
         model_settings: AgentModelSettings[DepsT] | None,
         run_id: str,
         capabilities: list[AgentCapability[DepsT]],
-        workspace: Workspace | Literal['new'] | None,
+        workspace: Literal['new'] | None,
     ) -> AgentRunResult[OutputT]:
         """Run one turn, suppressing the bound session fallback while an override runs."""
         suppressed: frozenset[object] = frozenset()
