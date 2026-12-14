@@ -931,20 +931,24 @@ async def test_unknown_tool_names_are_charged_when_a_capability_is_unloaded_and_
 
 
 async def test_the_free_refusal_of_unknown_tool_names_is_spent_once_per_run() -> None:
+    names = ['bogus_a', 'bogus_a', 'bogus_b', 'bogus_b']
     calls = 0
 
-    def fresh_name_each_turn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    def two_fresh_names_twice_each(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal calls
         calls += 1
-        if calls > 3:
+        if calls > len(names):
             return make_text_response('done')
-        return ModelResponse(parts=[ToolCallPart(tool_name=f'bogus_{calls}', args={}, tool_call_id=f'b{calls}')])
+        return ModelResponse(parts=[ToolCallPart(tool_name=names[calls - 1], args={}, tool_call_id=f'b{calls}')])
 
     guarded = Capability[Any](
         id='guarded', description='Guarded tools.', toolsets=[FunctionToolset([secret_op])], defer_loading=True
     )
-    agent = Agent(FunctionModel(fresh_name_each_turn), capabilities=[guarded])
+    agent = Agent(FunctionModel(two_fresh_names_twice_each), capabilities=[guarded])
 
-    assert (await agent.run('hello')).output == 'done'
-    # The first name is refused free; the later ones charge their own (default budget of 1) and are refused too.
+    # `bogus_a` is refused free, then charged its one retry (default budget of 1). The free refusal is spent, so
+    # `bogus_b` is charged from its first refusal, and its second exceeds the budget. With one free refusal per name,
+    # `bogus_b`'s first would be free too, and the run would finish.
+    with pytest.raises(UnexpectedModelBehavior, match="Tool 'bogus_b' exceeded max retries count of 1"):
+        await agent.run('hello')
     assert calls == 4
