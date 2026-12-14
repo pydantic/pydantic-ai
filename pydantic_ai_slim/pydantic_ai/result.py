@@ -535,6 +535,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 # Text parts that are interrupted by a built-in tool call should not be joined together directly
                 yield '\n\n', event.index
                 last_text_index = None
+            elif isinstance(event, _messages.ModelResponseRejectedEvent):
+                # The next attempt's response is another one: its tool call doesn't interrupt the rejected response's text.
+                last_text_index = None
 
     def __aiter__(self) -> AsyncIterator[AgentStreamEvent]:
         """Stream [`AgentStreamEvent`][pydantic_ai.messages.AgentStreamEvent]s, interleaving events emitted into the run's event buffer."""

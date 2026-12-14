@@ -26,6 +26,7 @@ from pydantic_ai import (
     ModelResponse,
     ModelResponseRejectedEvent,
     ModelRetry,
+    NativeToolCallPart,
     PartEndEvent,
     PartStartEvent,
     PendingModelResponse,
@@ -1308,3 +1309,26 @@ async def test_cancel_after_a_rejection_stops_the_next_attempts_stream(source: s
 
     assert summarize(seen) == [('text', ANNOUNCEMENT), ('rejected', ANNOUNCEMENT, 1, 1)]
     assert cancelled == [True, True]
+
+
+async def test_stream_text_deltas_do_not_carry_the_rejected_texts_state_into_the_next_attempt():
+    """A native tool call that starts the next attempt doesn't interrupt the rejected attempt's text.
+
+    `stream_text(delta=True)` adds a separator where a native tool call interrupts text, but the rejected response's
+    text is another response's.
+    """
+    second = ModelResponse(
+        parts=[NativeToolCallPart(tool_name='web_search', args={}, tool_call_id='search'), TextPart(ANSWER)],
+        model_name='native',
+    )
+    agent = Agent(announcing_model(), capabilities=[ReattemptAnnouncements(CompletedStreamModel(second))])
+    deltas: list[str] = []
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with agent.iter('When does the store open?') as run:
+            async for node in run:
+                if Agent.is_model_request_node(node):
+                    async with node.stream(run.ctx) as stream:
+                        deltas = [text async for text in stream.stream_text(delta=True, debounce_by=None)]
+
+    assert deltas == [ANNOUNCEMENT, ANSWER]
