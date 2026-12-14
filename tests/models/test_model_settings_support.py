@@ -757,6 +757,14 @@ def _snowflake(client: httpx2.AsyncClient) -> Model:
     )
 
 
+def _snowflake_without_tools(client: httpx2.AsyncClient) -> Model:
+    """A Cortex model family whose profile turns `supports_tools` off, which `SnowflakeProvider.model_profile` does for
+    every id that isn't an OpenAI or Claude one."""
+    return SnowflakeModel(
+        'llama3.1-70b', provider=SnowflakeProvider(account='probe', token=PROBE_KEY, http_client=client)
+    )
+
+
 def _zai(client: httpx2.AsyncClient) -> Model:
     return ZaiModel('glm-4.6', provider=ZaiProvider(api_key=PROBE_KEY, http_client=client))
 
@@ -1015,6 +1023,17 @@ CASES = [
         takes_documents=False,
     ),
 ]
+
+SNOWFLAKE_WITHOUT_TOOLS = Case(
+    'SnowflakeModel (no tools)',
+    ('Snowflake',),
+    http_probe(_snowflake_without_tools),
+    _needs(openai_available, 'openai'),
+    cites_unasked=True,
+)
+"""A second `SnowflakeModel` for `test_request_feature_support.py`, whose profile turns `supports_tools` and the JSON
+schema output flag off: every other case has them on, so nothing else shows what a model does with tools when they're
+off. It isn't in `CASES`, so the settings checks keep one case per class."""
 
 
 SUPPORTED_BY_LISTS = parse_supported_by_lists()

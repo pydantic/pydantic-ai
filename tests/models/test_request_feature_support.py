@@ -49,7 +49,7 @@ from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.profiles import DEFAULT_PROFILE
 from pydantic_ai.tools import ToolDefinition
 
-from .test_model_settings_support import CASES, PROBE_TOOL, Case, RequestShape
+from .test_model_settings_support import CASES, PROBE_TOOL, SNOWFLAKE_WITHOUT_TOOLS, Case, RequestShape
 
 Outcome = Literal['sent', 'dropped', 'raises']
 
@@ -175,6 +175,7 @@ FEATURES = [
 FEATURE_IDS = {feature.id for feature in FEATURES}
 
 MODEL_FEATURES: dict[str, ModelFeature] = {
+    'function_tools': 'function_tools',
     'output_tools': 'tool_output',
     'native_output': 'native_output',
     'allow_image_output': 'image_output',
@@ -196,7 +197,7 @@ DECISION_MODELS = frozenset(
 )
 """Decision models judge a conversation through one output tool rather than answer it, so these features don't apply."""
 
-FEATURE_CASES = [case for case in CASES if case.id not in DECISION_MODELS]
+FEATURE_CASES = [*(case for case in CASES if case.id not in DECISION_MODELS), SNOWFLAKE_WITHOUT_TOOLS]
 
 PROMPT_FILE_SENT_AS_IS = (
     "documented: a file in a user prompt is sent as it is, whatever the model's flag says (`supports_audio_file_input`)"
@@ -243,6 +244,7 @@ CACHE_POINT_FILTERED = frozenset(
         'GoogleModel',
         'MCPSamplingModel',
         'XaiModel',
+        'SnowflakeModel (no tools)',
     }
 )
 """The cases whose probed model filters out a `CachePoint` instead of sending it."""
