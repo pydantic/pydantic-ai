@@ -117,7 +117,7 @@ Twelve `async` methods fire outside the agent run, in the shell:
 | `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, or a background task woke the session | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
-| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused` | no |
+| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `workspace` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
 | `on_plugin_load_failed` | startup loading finished, once per reported plugin failure | `plugin`, `error` | no |
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
@@ -143,13 +143,14 @@ picked from the `--resume` browser arrives as this event. The event fires once p
 never for a background `/fork`, and a name from background naming waits until no turn or
 command is running.
 
-`on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id` and
-`reason`: `'deleted'` after a saved conversation is deleted in `/resume` (once the browser closes)
-or through `host.sessions.delete`, and `'reused'` when `--session-id`, `Session.clear(id)`, or a
-fork with an explicit ID claims an unused ID (after startup plugins load when `--session-id` ran
-before them), so a plugin that keeps state per conversation can drop any rows left under that ID
-while plugins tracking real deletions can check `event.reason == 'deleted'`. A failure is printed
-and Pax goes on.
+`on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id`,
+`reason`, and `workspace`. The workspace is the deleted conversation's `Path` for `'deleted'`,
+the claiming session's for `'reused'`, or `None` if unknown. Pax sends `'deleted'`
+after a saved conversation is deleted in `/resume` (once the browser closes) or through
+`host.sessions.delete`, and `'reused'` when `--session-id`, `Session.clear(id)`, or a fork with an
+explicit ID claims an unused ID (after startup plugins load when `--session-id` ran before them),
+so a plugin that keeps state per conversation can drop any rows left under that ID while plugins
+tracking real deletions can check `event.reason == 'deleted'`. A failure is printed and Pax goes on.
 
 `on_command_end` receives a `CommandEnd` event once a `/command` has run, typed at the prompt,
 opened mid-turn, or entered with `host.send_input`: `text` is the command as entered, `output`
@@ -315,6 +316,9 @@ class Greet(Plugin):
 ```
 
 The handler gets the arguments as a list of strings and returns the text to show.
+Pax displays results and errors as plain text. It escapes control characters except for
+newlines (`\n`) and tabs (`\t`), so ANSI colours appear as literal escape sequences.
+This only affects display: `CommandEnd.output` and `CommandEnd.error` keep the original values.
 Return `''` when there is nothing to report, such as a menu closed without
 changes: the shell prints nothing rather than blank lines. A one-line result
 ending in ` unchanged.` (for example `GitHub settings unchanged.`) is treated
@@ -370,7 +374,7 @@ editor, and goes through `on_turn_start` like typed input, without being echoed.
 Cancelling the command, with Ctrl+C or Esc, discards the prompt. Call it only from a command handler, and not from a `during_turn` command opened
 over a running turn: anywhere else it raises `RuntimeError`.
 It is always a prompt, even when it starts with `/` or `!`. The built-in skill
-commands use it to send a skill's instructions:
+commands use it to send the command line, which the skill then replaces or follows. For example:
 
 ```python
 from collections.abc import Sequence
@@ -735,7 +739,7 @@ Markdown after the `Thinking` heading on the same row. Plugins do not need their
 above the editor in execution order (`Follow-up:` for messages, `Command:` for
 slash commands), and disappear when consumed. The preview is read-only; clipping
 and flattening multiline text for display do not change the submitted text.
-Control bytes are escaped in completion labels, queued previews, and prompt echoes
+Control bytes are escaped in command results and errors, completion labels, queued previews, and prompt echoes
 rather than being executed as terminal commands.
 Esc in the live editor cancels active work, including turn lifecycle hooks,
 without clearing the draft or requesting exit. While a plugin owns the screen,
@@ -1205,10 +1209,17 @@ When the conversation or its title changed, every loaded plugin, the caller incl
 receives `on_conversation_changed`; when the ID changed, the status row starts afresh.
 Resuming the conversation already held only shows its history again. An in-memory
 `Transcript` has nothing saved, so its `resume` raises `LookupError`.
-`!command` executions, on this machine or in the conversation's `/workspace` sandbox, append a user
-message with the command, stdout, stderr, and completion status. A command that gets the terminal (a full-screen program such as `!vim`, or
-`!!command`) appends only the command and its completion status. They do not start an agent turn or fire turn hooks;
-the context reaches the model on the next prompt.
+
+A captured `!command` runs locally or in the conversation's `/workspace` sandbox. It appends a
+`ModelRequest` with two parts: a `UserPromptPart` with the header and `$ command`, and a
+`ShellOutputPart` (`pax.shell_output`) with the completion status, stdout and stderr. Match
+`ShellOutputPart` from `pydantic_ai_pax.runtime.shell_parts` to read the output from `host.conversation`. Its `command` and `exit_code`
+fields identify the run, and its source is `ToolResultSource(tool_name='user_shell')`.
+On the next prompt the model receives the output as framed, untrusted data, not user text.
+
+Commands that take over the terminal (`!!command` or a full-screen program such as `!vim`)
+save only the command and completion status in a single `UserPromptPart`. Neither kind of shell
+line starts an agent turn or fires turn hooks.
 
 `host.session_id` is the current saved conversation ID, following `/clear` and
 `/resume`. During a run it identifies that run's conversation, including a
@@ -1421,7 +1432,7 @@ the model; the run fails with that message.
 
 The prefix starts with a lowercase letter, followed by lowercase letters, digits,
 and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
-(`anthropic`, `openai-chat`, `azure`, `openai-codex`, `vllm`, `deepinfra`,
+(`anthropic`, `openai-chat`, `azure`, `openai-codex`, `openai-compatible`, `vllm`, `deepinfra`,
 `orcarouter`, `refuseless`, `synthetic`, ...): that raises
 `ValueError` during activation. Only a name with a colon is looked up, so a bare
 `my-service` is never routed to the plugin. When two plugins register one prefix, the later one

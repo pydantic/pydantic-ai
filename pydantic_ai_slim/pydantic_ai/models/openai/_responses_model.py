@@ -73,9 +73,11 @@ from ...durable_exec._operation_backend import in_durable_unit
 from ...exceptions import (
     ModelConnectionError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     SuspendedResponseExpired,
     UnsupportedSettingWarning,
     UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
     _TokenCountingUnavailableError,  # pyright: ignore[reportPrivateUsage]
 )
 from ...messages import (
@@ -3881,13 +3883,19 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 self._map_user_prompt_cache_point(content)
             elif is_multi_modal_content(item):
                 self._check_audio_input(item)
-                content.append(await OpenAIResponsesModel._map_file_to_response_content(item, 'user prompts'))  # pyright: ignore[reportArgumentType]
+                content.append(
+                    await OpenAIResponsesModel._map_file_to_response_content(
+                        item,  # pyright: ignore[reportArgumentType]
+                        'user prompts',
+                        model_name=self.model_name,
+                    )
+                )
             else:
                 raise RuntimeError(f'Unsupported content type: {type(item)}')  # pragma: no cover
         return responses.EasyInputMessageParam(role='user', content=content)
 
     def _check_audio_input(self, item: MultiModalContent | UploadedFile) -> None:
-        """Raise `UserError` for audio this model can't take as `input_audio`, before it's downloaded."""
+        """Refuse audio this model can't take as `input_audio`, before it's downloaded."""
         profile = self.profile
         if isinstance(item, UploadedFile):
             if not item.media_type.startswith('audio/'):
@@ -3904,7 +3912,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         else:
             return
         if unsupported:
-            raise UserError(f'OpenAI Responses model {self.model_name!r} cannot read {unsupported}.')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'audio_input', f'OpenAI Responses model {self.model_name!r} cannot read {unsupported}.'
+            )
 
     def _map_user_prompt_cache_point(self, content: list[responses.ResponseInputContentParam]) -> None:
         if self.profile.get('openai_supports_prompt_cache_breakpoints', False):
@@ -3932,10 +3942,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     async def _map_file_to_response_content(
         item: BinaryContent | ImageUrl | DocumentUrl | AudioUrl | VideoUrl,
         context: str,
+        *,
+        model_name: str,
     ) -> ResponseInputMediaParam:
         """Map a multimodal file item to its OpenAI Responses API content param."""
         if isinstance(item, BinaryContent):
-            return binary_content_to_response_content(item, context)
+            return binary_content_to_response_content(item, context, model_name=model_name)
         elif isinstance(item, ImageUrl):
             detail: Literal['auto', 'low', 'high'] = 'auto'
             image_url = item.url
@@ -3970,7 +3982,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 file_url=item.url,
             )
         else:
-            raise NotImplementedError(f'VideoUrl is not supported in OpenAI Responses {context}')
+            raise _FeatureUnsupportedNotImplementedError(
+                model_name, 'video_input', f'VideoUrl is not supported in OpenAI Responses {context}'
+            )
 
     async def _map_tool_return_output(
         self,
@@ -3991,7 +4005,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 output.append(self._map_uploaded_file_to_response_content(item))
             elif is_multi_modal_content(item):
                 self._check_audio_input(item)
-                output.append(await OpenAIResponsesModel._map_file_to_response_content(item, 'tool returns'))  # pyright: ignore[reportArgumentType]
+                output.append(
+                    await OpenAIResponsesModel._map_file_to_response_content(
+                        item,  # pyright: ignore[reportArgumentType]
+                        'tool returns',
+                        model_name=self.model_name,
+                    )
+                )
             elif isinstance(item, str):  # pragma: no branch
                 output.append(ResponseInputTextContentParam(type='input_text', text=item))
         return output
@@ -4164,7 +4184,9 @@ def uploaded_file_to_response_content(
     return ResponseInputFileContentParam(type='input_file', file_id=item.file_id)
 
 
-def binary_content_to_response_content(item: BinaryContent, context: str) -> ResponseInputMediaParam:
+def binary_content_to_response_content(
+    item: BinaryContent, context: str, *, model_name: str
+) -> ResponseInputMediaParam:
     """Map a `BinaryContent` to its OpenAI Responses API content param."""
     if item.is_image:
         detail: Literal['auto', 'low', 'high'] = 'auto'
@@ -4184,6 +4206,8 @@ def binary_content_to_response_content(item: BinaryContent, context: str) -> Res
     elif item.is_audio:
         return ResponseInputAudioParam(type='input_audio', audio_url=item.data_uri)
     elif item.is_video:
-        raise NotImplementedError(f'BinaryContent with video is not supported in OpenAI Responses {context}')
+        raise _FeatureUnsupportedNotImplementedError(
+            model_name, 'video_input', f'BinaryContent with video is not supported in OpenAI Responses {context}'
+        )
     else:  # pragma: no cover
         raise RuntimeError(f'Unsupported binary content type: {item.media_type}')

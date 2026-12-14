@@ -253,7 +253,7 @@ and OTEL_SERVICE_VERSION do not change it.
 
 Other options are service_name (default pydantic-ai-pax), send_to_logfire
 (default "if-token-present", or false), token (the name of a /keys entry
-holding a Logfire write token, as {"name": "CLAI2_LOGFIRE_TOKEN"}, whose project
+holding a Logfire write token, as {"name": "PAX_LOGFIRE_TOKEN"}, whose project
 then receives the telemetry), variables_key (the name of a /keys entry holding a
 Logfire API key with the project:read_variables scope, used instead of
 LOGFIRE_API_KEY when a capability reads managed variables through this plugin's
@@ -349,7 +349,7 @@ The Pax moments are async methods returning None:
 | on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
 | on_conversation_changed | ConversationChanged(conversation_id, title) | Follow /new, /clear, /resume, and retitles |
-| on_conversation_deleted | ConversationDeleted(conversation_id, reason) | Drop state (`deleted` or `reused`) |
+| on_conversation_deleted | ConversationDeleted(conversation_id, reason, workspace) | Drop state (`deleted`/`reused`) |
 | on_command_end | CommandEnd(text, output, error) | Show a /command's result somewhere else |
 | on_task_progress | TaskProgress(task, event) | Follow a delegated task's run, as /tasks does |
 

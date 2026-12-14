@@ -2323,10 +2323,12 @@ async def _tool_result_media(item: MultiModalContent, *, provider_name: str) -> 
         _utils.validate_uploaded_file_provider(item, system=provider_name, model_type_name='OpenAILiveModel')
         return cast(_LiveMediaPart, uploaded_file_to_response_content(item))
     else:
-        # Audio was refused above.
+        # Audio and video were refused above; `provider_name` is only what the signature asks for.
         return cast(
             _LiveMediaPart,
-            await OpenAIResponsesModel._map_file_to_response_content(item, 'tool returns'),  # pyright: ignore[reportPrivateUsage]
+            await OpenAIResponsesModel._map_file_to_response_content(  # pyright: ignore[reportPrivateUsage]
+                item, 'tool returns', model_name=provider_name
+            ),
         )
     raise UserError(
         f'OpenAI GPT-Live cannot send {kind} in a tool result to its delegated backend, which takes only text, '

@@ -131,7 +131,24 @@ def markdown_style() -> RenderStyle:
 
 MAX_LINK = 2048
 """The longest URL Pax makes a terminal hyperlink, since the escape repeats it: per streamed chunk, or per folded row."""
-_URL_RE = re.compile(r'<(https?://[^\s<>]+)>|(?<![\w/])https?://[^\s<>`]+')
+_BARE_URL = r'(?<![\w/])https?://[^\s<>`]+'
+_BARE_URL_RE = re.compile(_BARE_URL)
+_URL_RE = re.compile(rf'<(https?://[^\s<>]+)>|{_BARE_URL}')
+
+
+def linkify_text(text: str) -> Text:
+    """Plain `text` whose bare URLs are terminal hyperlinks, left unlinked if not printable or over `MAX_LINK`."""
+    result = Text()
+    pos = 0
+    for match in _BARE_URL_RE.finditer(text):
+        url = trim_url(match[0])
+        result.append(text[pos : match.start()])
+        result.append(url, style=Style(link=url) if url.isprintable() and len(url) <= MAX_LINK else None)
+        pos = match.start() + len(url)
+    result.append(text[pos:])
+    return result
+
+
 _URL_START, _URL_END = '\ufdd0', '\ufdd1'
 """Marks around a URL while Termflow formats the line.
 

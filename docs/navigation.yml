@@ -434,7 +434,7 @@ navigation:
           - page: "Plan Mode"
             path: "harness/plan-mode.md"
             slug: "harness/plan-mode"
-          - page: "Subagents"
+          - page: "Sub-agents"
             path: "harness/subagents.md"
             slug: "harness/subagents"
           - page: "Peers"
@@ -745,6 +745,9 @@ navigation:
       - page: "Examples"
         path: "harness/examples.md"
         slug: "harness/examples"
+      - page: "Glossary"
+        path: "harness/glossary.md"
+        slug: "harness/glossary"
   - section: "Pax TUI"
     slug: ""
     contents:
