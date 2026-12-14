@@ -367,4 +367,4 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[IPythonCodeMode()])
 - https://pydantic.dev/docs/ai/harness/code-mode/
 - https://pydantic.dev/docs/ai/harness/ipython-code-mode/
 - https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution
-- https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/
+- https://pydantic.dev/docs/ai/harness/temporal/

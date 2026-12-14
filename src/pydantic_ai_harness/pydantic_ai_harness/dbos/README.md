@@ -50,7 +50,7 @@ async def answer(question: str) -> str:
     return result.output
 ```
 
-The [DBOS docs](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/) cover tools with
+The [DBOS docs](https://pydantic.dev/docs/ai/harness/dbos/) cover tools with
 side effects, step configuration, child workflows, streaming, and the rest of the integration.
 
 ## Telemetry

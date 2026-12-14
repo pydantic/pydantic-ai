@@ -587,7 +587,7 @@ agent = Agent(
 )
 ```
 
-Follow the [Pydantic AI Temporal guide](../durable_execution/temporal.md) to call the plain agent from a workflow and register its activities with `PydanticAIPlugin` and either `__pydantic_ai_agents__` or `AgentPlugin`.
+Follow the [Pydantic AI Temporal guide](temporal.md) to call the plain agent from a workflow and register its activities with `PydanticAIPlugin` and either `__pydantic_ai_agents__` or `AgentPlugin`.
 
 `run_code` executes in workflow code and runs again on replay, which rebuilds the REPL from the recorded snippets and activity results. Model requests and, by default, nested tool calls are activities, and `asyncio.gather` can schedule nested tool activities concurrently. This works with local workers and `monty_sandbox`; a remote worker whose snippets run in workflow code must be reachable whenever the workflow replays.
 
@@ -852,7 +852,7 @@ Calls into a module behave like this:
 - **Values** cross as Monty converts them, so tuples, sets, `bytes` and dates arrive unchanged. A value it can't convert fails the snippet with a `TypeError`. Return plain data.
 - **Not tool calls**: module calls don't count toward `max_tool_calls` (each one counts toward `max_suspensions`, as every sandbox pause does), and they don't appear in the message history or in the `run_code` metadata. They emit no spans of their own; instrument your functions if you want them traced.
 
-Under durable execution, module functions run in workflow code, as `os_access` does, so they run again when a [Temporal](#temporal-durability) workflow or an [Azure Durable Task](#azure-durable-task-durability) orchestration replays, or a DBOS or Prefect workflow recovers. Keep them to cheap reads that return the same result each time: under Azure Durable Task they run on the orchestrator thread, outside the snippet's time limit. Put side effects in a tool the engine records as an activity, step or task (under DBOS, one decorated with `@DBOS.step`; see [Tools with side effects](../durable_execution/dbos.md#tools-with-side-effects)), and make it idempotent, since a recorded call can still run again if it fails before its result is saved.
+Under durable execution, module functions run in workflow code, as `os_access` does, so they run again when a [Temporal](#temporal-durability) workflow or an [Azure Durable Task](#azure-durable-task-durability) orchestration replays, or a DBOS or Prefect workflow recovers. Keep them to cheap reads that return the same result each time: under Azure Durable Task they run on the orchestrator thread, outside the snippet's time limit. Put side effects in a tool the engine records as an activity, step or task (under DBOS, one decorated with `@DBOS.step`; see [Tools with side effects](dbos.md#tools-with-side-effects)), and make it idempotent, since a recorded call can still run again if it fails before its result is saved.
 
 ## Sandbox restrictions
 

@@ -11212,7 +11212,7 @@ async def test_delta_event_handler_activity_breaks_replay_of_earlier_histories(
     """A delta event takes a handler activity of its own, so a history recorded without it fails replay with `TMPRL1100`.
 
     Pins the activity sequence these events produce today: changing it breaks replay of in-flight workflows the
-    same way again, which `docs/durable_execution/temporal.md` documents for the upgrades that introduced them.
+    same way again, which `docs/harness/temporal.md` documents for the upgrades that introduced them.
 
     The earlier history is recorded with the event left out of handler dispatch, which is the activity sequence
     the releases before it recorded, since they didn't emit it. Unsandboxed, so the patched dispatch is the one the

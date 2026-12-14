@@ -1095,7 +1095,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         Raises:
             UserError: If the run's event loop can't be reached from the calling thread or loop, as
                 with a run inside a Temporal workflow cancelled from outside it (see
-                [Temporal cancellation](../durable_execution/temporal.md#cancellation)). The run is
+                [Temporal cancellation](../harness/temporal.md#cancellation)). The run is
                 left untouched.
         """
         self.ctx.deps.cancellation.cancel()

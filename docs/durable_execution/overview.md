@@ -11,13 +11,13 @@ Use durable execution in production when a run in flight has to survive its proc
 !!! note "Durability is not storage"
     A durable engine keeps one run alive when it crashes partway through a step, with retries and journaled model and tool calls. Saving a run, resuming it later and forking it from an earlier step need no engine: [`StepPersistence`](../harness/step-persistence.md) from Pydantic AI Harness snapshots every settled step to a store you choose, the way a checkpointer does, and [Persistence](../persistence.md) lays out the options.
 
-Pydantic AI supports ten durable execution engines, plus a [builder](./backends.md) for any other engine. Each page below has a complete example:
+Pydantic AI agents run on ten durable execution engines, plus a [builder](./backends.md) for any other engine. Each page below has a complete example:
 
 | Engine | Install | Make an agent durable with |
 |---|---|---|
-| [Temporal](./temporal.md) | `pydantic-ai-slim[temporal]` | `TemporalDurability` from `pydantic_ai.durable_exec.temporal` |
-| [DBOS](./dbos.md) | `pydantic-ai-slim[dbos]` | `DBOSDurability` from `pydantic_ai.durable_exec.dbos` |
-| [Prefect](./prefect.md) | `pydantic-ai-slim[prefect]` | `PrefectDurability` from `pydantic_ai.durable_exec.prefect` |
+| [Temporal](../harness/temporal.md) | `pydantic-ai-harness[temporal]` | `TemporalDurability` from `pydantic_ai_harness.temporal` |
+| [DBOS](../harness/dbos.md) | `pydantic-ai-harness[dbos]` | `DBOSDurability` from `pydantic_ai_harness.dbos` |
+| [Prefect](../harness/prefect.md) | `pydantic-ai-harness[prefect]` | `PrefectDurability` from `pydantic_ai_harness.prefect` |
 | [Restate](./restate.md) | `restate_sdk[serde]` | `RestateAgent` from `restate.ext.pydantic` |
 | [Hatchet](./hatchet.md) | `pydantic-ai-slim[hatchet]` | `HatchetDurability` from `pydantic_ai.durable_exec.hatchet` |
 | [AWS Lambda](../harness/aws-lambda.md) | `pydantic-ai-harness[aws-lambda]` | `AWSLambdaDurability` from `pydantic_ai_harness.aws_lambda` |
@@ -28,7 +28,7 @@ Pydantic AI supports ten durable execution engines, plus a [builder](./backends.
 
 [Compatibility](./compatibility.md) shows which capabilities and run features each engine supports, limits or refuses, as each engine's tests check them.
 
-Temporal, DBOS, Prefect, Restate, and AWS Lambda are co-maintained by the Pydantic and vendor teams. AWS Lambda, Absurd, pgtask, and Azure Durable Task ship in [Pydantic AI Harness](../harness/index.md); Restate and Airflow ship in the engine's own package.
+Temporal, DBOS, Prefect, Restate, and AWS Lambda are co-maintained by the Pydantic and vendor teams. Temporal, DBOS, Prefect, AWS Lambda, Absurd, pgtask, and Azure Durable Task ship in [Pydantic AI Harness](../harness/index.md), and Hatchet in Pydantic AI; Restate and Airflow ship in the engine's own package. The Temporal, DBOS and Prefect code lives in `pydantic_ai.durable_exec` until Pydantic AI v3, so imports from `pydantic_ai.durable_exec.temporal`, `.dbos` and `.prefect` keep working until then.
 
 !!! warning "One durable execution engine per agent"
     Each engine journals the model requests and the tool calls it wraps as its own durable units, so attaching a second one, whether to the agent, for a single run, or through an agent spec, raises a [`UserError`][pydantic_ai.exceptions.UserError] before either is bound.
@@ -55,7 +55,7 @@ Harness workspace capabilities such as `Coder`, `Shell`, and `FileSystem` also r
 
 ## Enqueueing and emitting from a durable unit
 
-When an engine runs a tool call or a capability's [durable operation](../capabilities/custom.md#durable-capability-operations) in a durable unit, the unit's recorded result carries what it enqueued with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] and emitted with [`ctx.emit()`][pydantic_ai.tools.RunContext.emit]. Code in the workflow queues those messages when the unit completes, on the first run and again on every replay, so a replayed run sees the same messages as the run that recorded them. Events work the same way, except on a first run where the engine runs the unit in the run's own process (DBOS, Prefect, and the in-process [harness](../harness/index.md) engines): there, an event is still delivered live while the unit runs, as outside durable execution, and isn't emitted again when the unit completes. A replay, a cache hit, or a unit that runs on another worker, such as a Temporal activity, emits the recorded events when the unit completes. A message a tool enqueues still goes next to that tool's result. A tool that runs in workflow code doesn't need this: for example, a DBOS function tool, or a tool with `durable=False` (see below). Its calls reach the run directly.
+When an engine runs a tool call or a capability's [durable operation](../capabilities/custom.md#durable-capability-operations) in a durable unit, the unit's recorded result carries what it enqueued with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] and emitted with [`ctx.emit()`][pydantic_ai.tools.RunContext.emit]. Code in the workflow queues those messages when the unit completes, on the first run and again on every replay, so a replayed run sees the same messages as the run that recorded them. Events work the same way, except on a first run where the engine runs the unit in the run's own process (DBOS, Prefect, and the other in-process [harness](../harness/index.md) engines): there, an event is still delivered live while the unit runs, as outside durable execution, and isn't emitted again when the unit completes. A replay, a cache hit, or a unit that runs on another worker, such as a Temporal activity, emits the recorded events when the unit completes. A message a tool enqueues still goes next to that tool's result. A tool that runs in workflow code doesn't need this: for example, a DBOS function tool, or a tool with `durable=False` (see below). Its calls reach the run directly.
 
 This has four consequences:
 
@@ -73,9 +73,10 @@ Other durable units don't carry messages. These include an `event_stream_handler
 An engine runs each function tool call in a durable unit (an activity, step or task) so a restarted run reuses its recorded result. To run a tool in the workflow code itself instead, set [`durable=False`][pydantic_ai.tools.ToolDefinition.durable] on it, as you would `sequential` or `timeout`: on `@agent.tool`, `Tool(...)`, `@toolset.tool` or a `FunctionToolset` for all its tools. The tool then runs again on every replay, so keep it deterministic: no I/O, clock or randomness of its own. What it does through a [workspace](../workspace.md#durable-execution) call or a durable agent's run is still recorded, unit by unit. Use it for a tool that has to see live run state, or that starts work which should be recorded step by step rather than as one unit:
 
 ```python {title="durable_opt_out.py"}
+from pydantic_ai_harness.temporal import TemporalDurability
+
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai.durable_exec.temporal import TemporalDurability
 from pydantic_ai.toolsets import FunctionToolset
 
 toolset = FunctionToolset(id='files')
@@ -105,9 +106,10 @@ To set it on function tools you don't define yourself, such as a capability's, c
 ```python {title="durable_prepare_tools.py"}
 from dataclasses import replace
 
+from pydantic_ai_harness.temporal import TemporalDurability
+
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import PrepareTools
-from pydantic_ai.durable_exec.temporal import TemporalDurability
 from pydantic_ai.tools import ToolDefinition
 
 
@@ -126,9 +128,9 @@ An engine's own metadata key wins when a tool sets it, so a tool with `durable=F
 
 | Engine | Where `durable=False` runs the tool | Engine's own metadata key |
 |---|---|---|
-| [Temporal](./temporal.md#per-tool-activity-config) | workflow code | `'temporal'` |
-| [DBOS](./dbos.md) | workflow code, where DBOS already runs function tools, so it doesn't check the field on them | none; `{'dbos': {'child_workflow': ...}}` selects a [child workflow](./dbos.md#child-workflows) |
-| [Prefect](./prefect.md) | flow code | `'prefect'` |
+| [Temporal](../harness/temporal.md#per-tool-activity-config) | workflow code | `'temporal'` |
+| [DBOS](../harness/dbos.md) | workflow code, where DBOS already runs function tools, so it doesn't check the field on them | none; `{'dbos': {'child_workflow': ...}}` selects a [child workflow](../harness/dbos.md#child-workflows) |
+| [Prefect](../harness/prefect.md) | flow code | `'prefect'` |
 | [Hatchet](./hatchet.md#running-a-tool-in-the-durable-task) | durable task code | `'hatchet'` |
 | [AWS Lambda](../harness/aws-lambda.md) | handler code, outside any step | `'aws_lambda'` |
 | [Azure Durable Task](../harness/azure-durable-task.md) | orchestrator code | `'azure_durable_task'` |
@@ -144,9 +146,9 @@ A run can wait for an approval or an answer without ending, through a [`HandleDe
 
 | Engine | Wait for an approval or answer | Work keeps running across a wait |
 |---|---|---|
-| [Temporal](./temporal.md) | Yes, until a signal resolves it | Yes |
-| [DBOS](./dbos.md) | Yes, until a DBOS message resolves it | Yes, though `ctx.in_flight` isn't available yet ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)) |
-| [Prefect](./prefect.md#waiting-for-approvals-and-answers) | Yes, until a flow run input resolves it, while the flow's process polls for it | Yes |
+| [Temporal](../harness/temporal.md) | Yes, until a signal resolves it | Yes |
+| [DBOS](../harness/dbos.md) | Yes, until a DBOS message resolves it | Yes, though `ctx.in_flight` isn't available yet ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)) |
+| [Prefect](../harness/prefect.md#waiting-for-approvals-and-answers) | Yes, until a flow run input resolves it, while the flow's process polls for it | Yes |
 | [Hatchet](./hatchet.md) | No: refused with a `UserError` ([#12975](https://github.com/pydantic/pydantic-ai/issues/12975)) | Yes, though `ctx.in_flight` isn't available yet ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)) |
 | [AWS Lambda](../harness/aws-lambda.md) | Yes, until a callback resolves it | No: waiting ends the invocation |
 | [Absurd](../harness/absurd.md#waiting-for-approvals-and-answers) | Yes, until an Absurd event resolves it | No: waiting ends the run |
@@ -162,6 +164,6 @@ While a run waits, a stream consumer sees a [`DeferredToolCallsWaitStartEvent`][
 
 ## Secrets in tool arguments
 
-Temporal, Azure Durable Task, Render Workflows and Hatchet run a function tool in another process and send its arguments there as JSON, which writes a `SecretStr`, `SecretBytes` or `Secret[T]` as `'**********'`. So each one is sent with its value instead, and the tool gets the secret, as it would outside a durable engine. The engine stores the value in its history in plaintext, as it already stores the model response that requested the call. A secret that isn't in that response, because a [hook](../hooks.md) added it to the arguments or a validator built it, say from a reference the model passed, newly lands in history. Encrypt that history where the engine supports it, as Temporal does with a [payload codec](./temporal.md#tool-argument-validation), and give a tool secrets your application owns, such as API keys, through [`deps`](../dependencies.md) or the worker's environment rather than tool arguments, so the model never sees or chooses them. The other engines that ship in Pydantic AI and Pydantic AI Harness run a function tool in the process that validated its arguments, and pass them on unchanged. Each engine's page says how it stores the value.
+Temporal, Azure Durable Task, Render Workflows and Hatchet run a function tool in another process and send its arguments there as JSON, which writes a `SecretStr`, `SecretBytes` or `Secret[T]` as `'**********'`. So each one is sent with its value instead, and the tool gets the secret, as it would outside a durable engine. The engine stores the value in its history in plaintext, as it already stores the model response that requested the call. A secret that isn't in that response, because a [hook](../hooks.md) added it to the arguments or a validator built it, say from a reference the model passed, newly lands in history. Encrypt that history where the engine supports it, as Temporal does with a [payload codec](../harness/temporal.md#tool-argument-validation), and give a tool secrets your application owns, such as API keys, through [`deps`](../dependencies.md) or the worker's environment rather than tool arguments, so the model never sees or chooses them. The other engines that ship in Pydantic AI and Pydantic AI Harness run a function tool in the process that validated its arguments, and pass them on unchanged. Each engine's page says how it stores the value.
 
 A secret's value is sent only where the secret's place in the argument's JSON form can be matched to its place in the Python form. Where it can't, the tool gets `'**********'`, and a `UserWarning` names the tool and the argument, once per tool and process. That's the case, for example, for a secret in a `Json` value, which is a JSON string by the time it is sent, one in a set, which has no order to match its JSON list by, one in a list or tuple in an argument with a serializer function of your own over a secret, such as a `field_serializer`, which could reorder it in JSON mode only, and one in an argument whose JSON form has other keys than its Python form, such as a model whose `model_serializer` renames its fields in JSON mode. Take such a secret as a parameter of its own. What can't be detected is a serializer of your own that swaps the values of two keys both forms have, in JSON mode only: each field may then get the other's secret, though never one from outside the call's own arguments. A secret that a computed field returns isn't an argument, as the tool computes it again, so it's sent as `'**********'`, without a warning.

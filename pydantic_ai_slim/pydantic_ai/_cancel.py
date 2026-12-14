@@ -54,7 +54,7 @@ class CancellationToken:
     succeeds. The same token may be passed to multiple concurrent runs, in which case all of them
     are cancelled. If a run's event loop can't be reached from where the token is fired, as with a run
     inside a Temporal workflow cancelled from outside it, `cancel()` raises a [`UserError`][pydantic_ai.exceptions.UserError] and the
-    token stays uncancelled (see [Temporal cancellation](../durable_execution/temporal.md#cancellation)).
+    token stays uncancelled (see [Temporal cancellation](../harness/temporal.md#cancellation)).
     """
 
     def __init__(self) -> None:
@@ -77,7 +77,7 @@ class CancellationToken:
         Raises:
             UserError: If a run's event loop can't be reached from the calling thread or loop, as with
                 a run inside a Temporal workflow fired from outside it (see
-                [Temporal cancellation](../durable_execution/temporal.md#cancellation)). The other
+                [Temporal cancellation](../harness/temporal.md#cancellation)). The other
                 registered runs are still cancelled, but the token stays uncancelled and that run
                 untouched, so firing the token again from the run's own loop still cancels it.
         """

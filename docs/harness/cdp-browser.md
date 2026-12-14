@@ -326,7 +326,7 @@ Chrome, unless they share a `user_data_dir` (see [Keeping a profile](#keeping-a-
 If Chrome's DevTools connection is lost, Chrome is killed at once in either scope, since its paused requests would
 otherwise resume without the egress guard.
 
-An agent with a durability capability (such as [Temporal](../durable_execution/temporal.md)'s `TemporalDurability`) is
+An agent with a durability capability (such as [Temporal](temporal.md)'s `TemporalDurability`) is
 rejected at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live
 browser cannot survive activity replay or a worker restart.
 

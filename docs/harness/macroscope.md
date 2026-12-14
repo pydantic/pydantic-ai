@@ -144,7 +144,7 @@ review runs in its own activity, which gets `timeout` plus 30 seconds. The
 workspace therefore stops a slow review first, and the model still gets the
 findings that arrived. To set a different activity limit, use
 [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata] as in
-[Temporal command timeouts](../durable_execution/temporal.md#harness-command-timeouts).
+[Temporal command timeouts](temporal.md#harness-command-timeouts).
 
 The activities are named after the capability's `id`, which defaults to
 `macroscope`, so durable execution needs no configuration. Changing `id`

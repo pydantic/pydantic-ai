@@ -6779,7 +6779,7 @@ async def test_dbos_delta_events_take_an_event_stream_handler_step(
 
     Pins the step sequence these events produce today. DBOS recovery matches recorded steps by position and name, so
     a workflow recorded before the event existed has a model-request step where recovery now starts a handler step,
-    and changing this sequence again breaks recovery the same way; `docs/durable_execution/dbos.md` documents it for
+    and changing this sequence again breaks recovery the same way; `docs/harness/dbos.md` documents it for
     the upgrades that introduced them.
     """
     _delta_handler_events.clear()

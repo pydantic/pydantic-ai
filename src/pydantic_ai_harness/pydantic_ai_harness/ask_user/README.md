@@ -118,7 +118,7 @@ is the question's call. Treat the history as read-only.
 The context reaches only the answerer; it is not part of the request, its events or deferred
 calls. With `answerer=None`, no answerer is called: deferred hosts supply context from their own
 state. Durable execution can restrict access to context fields; see
-[Temporal's run-context rules](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#agent-run-context-and-dependencies).
+[Temporal's run-context rules](https://pydantic.dev/docs/ai/harness/temporal/#agent-run-context-and-dependencies).
 
 ## Adding notes to an answer
 
@@ -193,7 +193,7 @@ makes the wait durable on an engine that supports it:
 - On [AWS Lambda durable functions](https://pydantic.dev/docs/ai/harness/aws-lambda/#approvals), the answerer runs in a step that records its response, so
   a replay doesn't ask again. Since it runs in a step, it must return quickly: a person who may take a
   while should answer through a resume token, below.
-- On [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#waiting-for-approvals-and-answers), the answerer runs in an
+- On [Temporal](https://pydantic.dev/docs/ai/harness/temporal/#waiting-for-approvals-and-answers), the answerer runs in an
   activity of the capability, `agent__<name>__capability__ask_user__ask`, on the worker's own agent, and its
   response is recorded, so a replay doesn't ask again, and the workflow waits for an answer sent through a
   resume token without holding a worker. The same rule applies: return quickly. The answerer gets the
@@ -201,11 +201,11 @@ makes the wait durable on an engine that supports it:
   on it. Keep the capability's `id` stable, since the history records it. The tool runs in an activity, whose
   result can carry events back to the workflow but not one dispatched immediately, like `AskUserRequestedEvent`,
   so that isn't emitted; `AskUserAnsweredEvent` is.
-- On [DBOS](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a
+- On [DBOS](https://pydantic.dev/docs/ai/harness/dbos/#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a
   recovered workflow doesn't ask again, and the workflow waits for an answer sent through a resume
   token. The same rule applies: return quickly.
 - On [Absurd](https://pydantic.dev/docs/ai/harness/absurd/#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a replay doesn't ask again, and the task is suspended on an Absurd event while it waits for an answer sent through a resume token. The same rule applies: return quickly.
-- On [Prefect](https://pydantic.dev/docs/ai/capabilities/durable_execution/prefect/#waiting-for-approvals-and-answers), the answerer runs in a
+- On [Prefect](https://pydantic.dev/docs/ai/harness/prefect/#waiting-for-approvals-and-answers), the answerer runs in a
   cached task, so a retried flow run doesn't ask again, and the flow polls the Prefect API, in its own
   process, for an answer sent through a resume token. The same rule applies: return quickly. The tool runs
   in a task, which can't carry an event dispatched immediately, so `AskUserRequestedEvent` isn't emitted;

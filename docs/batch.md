@@ -257,9 +257,9 @@ class ExtractPosting(PydanticAIWorkflow):  # (1)!
         return result.output
 ```
 
-1. Start one workflow per posting: the requests of the workflows running on a worker share batches, and no worker slot is held while a batch is processed. See [Temporal](durable_execution/temporal.md) for running the worker and starting workflows.
+1. Start one workflow per posting: the requests of the workflows running on a worker share batches, and no worker slot is held while a batch is processed. See [Temporal](harness/temporal.md) for running the worker and starting workflows.
 
-With [DBOS](durable_execution/dbos.md) or [Prefect](durable_execution/prefect.md), put [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability] or [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] next to `BatchModelRequests` instead, and run the agent in a DBOS workflow or a Prefect flow. Prefect has no durable timer, so under Prefect the waits between checks are plain sleeps in the flow: the flow run's process has to stay up while the batch is processed, and a retried flow run sleeps again through the waits it already did.
+With [DBOS](harness/dbos.md) or [Prefect](harness/prefect.md), put [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability] or [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] next to `BatchModelRequests` instead, and run the agent in a DBOS workflow or a Prefect flow. Prefect has no durable timer, so under Prefect the waits between checks are plain sleeps in the flow: the flow run's process has to stay up while the batch is processed, and a retried flow run sleeps again through the waits it already did.
 
 With [Azure Durable Task](harness/azure-durable-task.md) from Pydantic AI Harness, put `AzureDurableTaskDurability` next to `BatchModelRequests` and run the agent with `run_durable` in your orchestrator. Submitting a request and every check on its batch run as activities, and the waits between checks are durable timers, so a recovered orchestration continues with the same batch.
 

@@ -258,9 +258,9 @@ Import them from `pydantic_ai_harness.temporal`, `pydantic_ai_harness.dbos` and 
 where the code lives until Pydantic AI v3. Both paths give the same objects and the same recorded workflow,
 activity, step and task names, so existing `pydantic_ai.durable_exec.*` imports keep working until v3. The
 deprecated `TemporalAgent`, `DBOSAgent`, `PrefectAgent`, `PrefectFunctionToolset` and `PrefectMCPToolset` are
-only on the core path. See the [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/),
-[DBOS](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/) and
-[Prefect](https://pydantic.dev/docs/ai/capabilities/durable_execution/prefect/) docs.
+only on the core path. See the [Temporal](https://pydantic.dev/docs/ai/harness/temporal/),
+[DBOS](https://pydantic.dev/docs/ai/harness/dbos/) and
+[Prefect](https://pydantic.dev/docs/ai/harness/prefect/) docs.
 
 ## Harness capabilities under core durable execution
 

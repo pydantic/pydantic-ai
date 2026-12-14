@@ -231,7 +231,7 @@ agent = Agent('{{ anthropic:large }}', deps_type=User, capabilities=[UsersAgentC
 
 - boto3 falls back to its default chain, your own account, when a session gets no credentials, so check for them first, as above, or a user without them runs on that account.
 - Stop a user's session with that user's credentials: `await BedrockAgentCoreSandbox(session=session).destroy(ref)`. With another account's credentials, the session isn't found and `destroy` returns without an error, so the session keeps billing until `session_timeout` runs out.
-- Under [Temporal](../durable_execution/temporal.md), `deps` are stored in the workflow's history. Put a user ID there instead, and look the credentials up on the worker.
+- Under [Temporal](temporal.md), `deps` are stored in the workflow's history. Put a user ID there instead, and look the credentials up on the worker.
 
 ## Configuration
 

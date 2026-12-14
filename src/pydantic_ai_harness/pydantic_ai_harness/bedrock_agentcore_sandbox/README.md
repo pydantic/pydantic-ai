@@ -234,7 +234,7 @@ agent = Agent('anthropic:claude-opus-5-5', deps_type=User, capabilities=[UsersAg
 
 - boto3 falls back to its default chain, your own account, when a session gets no credentials, so check for them first, as above, or a user without them runs on that account.
 - Stop a user's session with that user's credentials: `await BedrockAgentCoreSandbox(session=session).destroy(ref)`. With another account's credentials, the session isn't found and `destroy` returns without an error, so the session keeps billing until `session_timeout` runs out.
-- Under [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/), `deps` are stored in the workflow's history. Put a user ID there instead, and look the credentials up on the worker.
+- Under [Temporal](https://pydantic.dev/docs/ai/harness/temporal/), `deps` are stored in the workflow's history. Put a user ID there instead, and look the credentials up on the worker.
 
 ## Configuration
 

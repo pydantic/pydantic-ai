@@ -15,7 +15,7 @@ of each engine that runs it on each change. A third-party engine can run the sam
 - **Supported**: recovering a run repeats no model request or tool call whose result the engine recorded, records
   the same units, and observes the same events and messages. A call that crashed before its result was recorded
   runs again, so give a tool with external side effects an idempotency key, as in
-  [DBOS: Tools with Side Effects](dbos.md#tools-with-side-effects).
+  [DBOS: Tools with Side Effects](../harness/dbos.md#tools-with-side-effects).
 - **Limited**: the same, with a limit the cell names.
 - **Refused**: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] before the refused operation
   records a result, leaving what the run recorded before it intact. The engine may still record the operation's

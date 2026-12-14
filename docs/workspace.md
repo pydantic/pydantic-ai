@@ -434,8 +434,8 @@ does `LocalWorkspace`'s work, without the capability around it.
 
 <span id="harness-workspace-capabilities"></span>
 
-Under [Temporal](durable_execution/temporal.md), [DBOS](durable_execution/dbos.md) or
-[Prefect](durable_execution/prefect.md), attach the workspace capability next to the durability capability:
+Under [Temporal](harness/temporal.md), [DBOS](harness/dbos.md) or
+[Prefect](harness/prefect.md), attach the workspace capability next to the durability capability:
 
 ```python {title="durable_workspace.py"}
 from pydantic_ai import Agent
@@ -456,7 +456,7 @@ Tools use `ctx.workspace` as in a plain run:
 
 - Harness tools such as `Coder`, `Shell` and `FileSystem` work on all three engines, including background
   jobs, sticky `cd` and [`FileChangeRequestedEvent`](harness/filesystem.md#events) approval.
-- On Temporal, live events and delegation have [limits](durable_execution/temporal.md#harness-workspace-capabilities).
+- On Temporal, live events and delegation have [limits](harness/temporal.md#harness-workspace-capabilities).
 - `FileSystem` and the `shell` tool also work under [Azure Durable Task](harness/azure-durable-task.md) and
   [Render Workflows](harness/render-workflows.md).
 
@@ -490,7 +490,7 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 - Timeouts, output-limit failures, read-only refusals and a lost environment are not retried.
 - Other errors, such as `FileNotFoundError`, follow the engine's retry policy. On Temporal that retries
   without limit by default. Raise `ModelRetry` from them, or set `maximum_attempts` on the
-  [retry policy](durable_execution/temporal.md#activity-configuration).
+  [retry policy](harness/temporal.md#activity-configuration).
 - On Temporal, a command must finish within its activity's `start_to_close_timeout`, 60 seconds by
   default, whatever its own `timeout`. Raise it for a tool with
   `metadata={'temporal': ActivityConfig(start_to_close_timeout=...)}`.

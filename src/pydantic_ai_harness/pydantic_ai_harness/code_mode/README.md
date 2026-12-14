@@ -766,7 +766,7 @@ agent = Agent(
 ```
 
 Follow the [Pydantic AI Temporal
-guide](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/) to call the plain
+guide](https://pydantic.dev/docs/ai/harness/temporal/) to call the plain
 agent from a workflow and register its activities with `PydanticAIPlugin` and either
 `__pydantic_ai_agents__` or `AgentPlugin`.
 

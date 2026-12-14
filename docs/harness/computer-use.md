@@ -161,7 +161,7 @@ before it was recorded can run again. On Temporal, set these on `TemporalDurabil
   default retries without limit).
 - `model_activity_config=ActivityConfig(retry_policy=RetryPolicy())`, and `toolset_activity_config` for other tools:
   this gives them back the retries the line above takes away.
-- [External storage](../durable_execution/temporal.md#large-payloads): after a few steps, the screenshots pass
+- [External storage](temporal.md#large-payloads): after a few steps, the screenshots pass
   Temporal's 2 MB payload limit.
 
 ## Your own display

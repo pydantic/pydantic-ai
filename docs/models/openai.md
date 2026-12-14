@@ -717,7 +717,7 @@ In WebSocket mode, these requests use HTTP instead. The warning column refers to
 | When a request uses HTTP | Warns? |
 | --- | --- |
 | No agent run, `async with agent:` or `async with model:` keeps a socket open, as with a direct [`model.request()`][pydantic_ai.models.Model.request]. | No |
-| A [durable execution](../durable_execution/overview.md) activity, step or task has no explicit model or agent context that outlives the unit on its event loop. See [worker-owned Temporal connections](../durable_execution/temporal.md#responses-websocket-connections). | No |
+| A [durable execution](../durable_execution/overview.md) activity, step or task has no explicit model or agent context that outlives the unit on its event loop. See [worker-owned Temporal connections](../harness/temporal.md#responses-websocket-connections). | No |
 | The request uses [background mode](#background-mode) or resumes a suspended response. | No |
 | No lane is free, or 16 responses are already running on the socket. | No |
 | The model settings' [`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers] or SDK client's default headers differ from the socket's handshake headers. | No |
