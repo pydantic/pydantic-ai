@@ -103,7 +103,7 @@ Recursive file walks visit each real directory once, so aliases to a directory d
 ### Tool selection and the ripgrep tools
 
 `tools` names the tools to register, from `FILE_SYSTEM_TOOL_NAMES`. The default,
-`DEFAULT_TOOL_NAMES`, is the eight tools that need only the workspace's
+`DEFAULT_TOOL_NAMES` (`FILE_SYSTEM_DEFAULT_TOOL_NAMES` at the root), is the eight tools that need only the workspace's
 filesystem. `list_files` and `grep` run the `rg` executable inside the
 workspace when it is on its `PATH`, so they are opt-in by name. The
 `coder` extra installs `rg` for a local workspace. Without `rg`, both use an in-workspace POSIX command. The fallback lacks ripgrep `file_type` support and some ignore-file rules. On a read-only or filesystem-only workspace, both walk the files instead, without ignore files or `file_type`.
@@ -505,7 +505,7 @@ reject them.
 ## Configuration
 
 ```python {names="defined"}
-from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
+from pydantic_ai_harness import FILE_SYSTEM_DEFAULT_TOOL_NAMES, FileSystem
 
 FileSystem(
     root_dir=None,                 # str | Path: containment boundary (None = the working directory; '/' = no checks)
@@ -522,7 +522,7 @@ FileSystem(
     max_find_results=1000,         # cap for find_files and list_files
     read_only=False,               # keep only READ_ONLY_TOOL_NAMES
     content_hashes=True,           # report hashes and accept expected_hash
-    tools=DEFAULT_TOOL_NAMES,      # which tools to register (add 'list_files', 'grep')
+    tools=FILE_SYSTEM_DEFAULT_TOOL_NAMES,  # which tools to register (add 'list_files', 'grep')
     max_retries=None,              # consecutive retries per tool before the run fails (None = the agent's budget)
 )
 ```

@@ -573,6 +573,7 @@ class TemporalParameterTransports(ParameterTransports):
 
     # `PydanticAIPayloadConverter` dumps with `to_json`, which dumps by alias by default.
     _function_args_by_alias = True
+    _function_args_round_trip = True
 
     def __init__(self, durability: TemporalDurability[Any]) -> None:
         self._durability = durability
