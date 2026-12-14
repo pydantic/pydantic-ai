@@ -15,10 +15,11 @@ from rich.color import ColorSystem
 from rich.console import Console
 from rich.style import Style
 from rich.text import Text
-from termflow.ansi.utils import ANSI_ESCAPE_RE, visible_length
+from termflow.ansi.utils import ANSI_ESCAPE_RE
 
 from pydantic_ai.messages import TextPart
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.cells import cell_breaks
 from pydantic_ai_pax.ui.rendering.recolor import recolor
 from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
 
@@ -105,16 +106,8 @@ def _encode(text: Text) -> str:
 def wrap(line: Text, *, width: int) -> tuple[str, ...]:
     """Split a styled line into rows of at most `width` cells, counting wide characters as two."""
     text = _clean(line)
-    offsets: list[int] = []
-    cells = 0
-    for index, char in enumerate(text.plain):
-        size = visible_length(char)
-        if cells and cells + size > width:
-            offsets.append(index)
-            cells = 0
-        cells += size
     rows: list[str] = []
-    for piece in text.divide(offsets):
+    for piece in text.divide(cell_breaks(text.plain, width)):
         piece.truncate(width, overflow='crop')
         rows.append(_encode(piece))
     return tuple(rows)
