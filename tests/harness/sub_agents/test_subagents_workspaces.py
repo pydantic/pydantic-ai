@@ -385,9 +385,10 @@ async def test_rejected_resume_directory_does_not_consume_call_budget(tmp_path: 
         agents=[SubAgent(Agent(TestModel(custom_output_text='finished'), name='worker'), max_calls=2)],
         workspace_resolver=resolve,
     )
-    toolset = capability.get_toolset()
+    returned = capability.get_toolset()
     # `SubAgents` counts the calls that reach its toolset, in the wrapper it returns around the delegate tool.
-    assert isinstance(toolset, CountedDelegations)
+    assert isinstance(returned, CountedDelegations)
+    toolset: CountedDelegations[object] = returned
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), conversation_id='parent', run_id='one-run')
     tool = (await toolset.get_tools(ctx))['delegate_task']
 
