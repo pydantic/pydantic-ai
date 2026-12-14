@@ -150,7 +150,7 @@ The coding tools are themselves the built-in plugin named coder, shown by
 second Coder under another name. To change its options, declare coder again
 with the same name and different JSON; that replaces the built-in. Keep
 "repo_context": false in that JSON: the second built-in, repo_context
-(pydantic_ai_pax.builtin_plugins.repo_context), already reads AGENTS.md or CLAUDE.md from the
+(pydantic_ai_pax.builtin_plugins.repo_context), already reads the instruction files from the
 launch directory, and Coder's bundled RepoContext would load it again. Pax
 enables task delegation in the stock Coder plugin. When the active plugin
 capabilities change, Pax rebuilds its stock agent before the next prompt with
@@ -349,7 +349,7 @@ The Pax moments are async methods returning None:
 | on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
 | on_conversation_changed | ConversationChanged(conversation_id, title) | Follow /new, /clear, /resume, and retitles |
-| on_conversation_deleted | ConversationDeleted(conversation_id, reason, workspace) | Drop state (`deleted`/`reused`) |
+| on_conversation_deleted | ConversationDeleted(conversation_id, reason, workspace, repository) | Drop state (`deleted`/`reused`) |
 | on_command_end | CommandEnd(text, output, error) | Show a /command's result somewhere else |
 | on_task_progress | TaskProgress(task, event) | Follow a delegated task's run, as /tasks does |
 

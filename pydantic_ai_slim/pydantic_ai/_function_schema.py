@@ -262,6 +262,36 @@ class FunctionSchema:
 
         return args, args_dict
 
+    def adapt_args_validator(self, args_validator: Callable[..., Any] | None) -> Callable[..., Any] | None:
+        """The function a toolset calls as `func(ctx, **args_dict)` to run the tool's `args_validator`.
+
+        A validator is called with keyword arguments whenever it accepts them. Only one that can't bind them, as when it
+        mirrors the tool function's positional-only or `*args` parameters, gets them the way the tool function does.
+        """
+        if args_validator is None or not (self.positional_fields or self.var_positional_field):
+            return args_validator
+        try:
+            # The call binds to the outermost callable, so a `functools.wraps` wrapper isn't looked through.
+            sig = signature(args_validator, follow_wrapped=False)
+        except (TypeError, ValueError):
+            return args_validator
+
+        # `ctx` is positional-only so that a tool parameter named `ctx` stays a keyword argument.
+        def call_args_validator(ctx: RunContext[Any], /, **args_dict: Any) -> Any:
+            try:
+                sig.bind(ctx, **args_dict)
+            except TypeError:
+                pass
+            else:
+                return args_validator(ctx, **args_dict)
+            # Outside the handler, so the validator's own exceptions don't chain onto the `bind` error.
+            args, kwargs = self._call_args(args_dict, ctx)
+            if not self.takes_ctx:
+                args.insert(0, ctx)
+            return args_validator(*args, **kwargs)
+
+        return call_args_validator
+
 
 def function_schema(
     function: Callable[..., Any],

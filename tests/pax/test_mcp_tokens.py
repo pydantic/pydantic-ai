@@ -25,7 +25,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_pax.config.credential_store import credential_lock, load_codex_credentials
+from pydantic_ai_pax.config.credential_store import credential_lock, load_credentials
 from pydantic_ai_pax.mcp import (
     HTTPServer,
     MCPCommand,
@@ -75,7 +75,7 @@ async def test_tokens_survive_a_restart_in_the_keyring(vault: Vault) -> None:
     client = OAuthClientInformationFull(client_id='cid', redirect_uris=[AnyUrl('http://127.0.0.1/cb')])
     await first.set_client_info(client)
     assert stored_accounts() == {'mcp-logfire'}
-    assert 'refresh' in (load_codex_credentials(account='mcp-logfire') or '')
+    assert 'refresh' in (load_credentials(account='mcp-logfire') or '')
 
     restarted = TokenStorageAdapter(TokenStore('logfire'), server_url=URL)
     assert await restarted.get_tokens() == token()
