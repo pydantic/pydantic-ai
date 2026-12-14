@@ -64,6 +64,7 @@ from .. import (
     usage as _usage,
 )
 from .._agent_graph import (
+    _DELEGATING_GET_WRAPPER_TOOLSET,  # pyright: ignore[reportPrivateUsage]
     CallToolsNode,
     CapturedConversation,
     EndStrategy,
@@ -85,7 +86,7 @@ from .._cancel import (
     take_run_binding,
 )
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
-from .._deferred_capabilities import is_deferred, registered_loaded_capability_ids
+from .._deferred_capabilities import is_deferred, registered_loaded_capability_ids, requires_load_approval
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -6320,6 +6321,28 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
             )
 
 
+def _reject_approval_over_wrapper_toolset(capability: AbstractCapability[Any]) -> None:
+    """Reject `defer_loading='require_approval'` on a capability that wraps the agent's toolset.
+
+    A wrapper toolset is installed when the run starts, before any load, so the tools it adds, such as Code Mode's
+    `run_code`, would be offered without the approval.
+    """
+    if not requires_load_approval(capability):
+        return
+
+    def visit(leaf: AbstractCapability[Any]) -> None:
+        if type(leaf).get_wrapper_toolset not in _DELEGATING_GET_WRAPPER_TOOLSET:
+            raise exceptions.UserError(
+                f"`defer_loading='require_approval'` on {capability.id!r} can't gate `{type(leaf).__name__}`: it "
+                "wraps the agent's toolset from the start of the run, before any load, so the approval would not "
+                'cover the tools it adds. Leave it out of the approval-gated capability.'
+            )
+        if isinstance(leaf, WrapperCapability):
+            leaf.wrapped.apply(visit)
+
+    capability.apply(visit)
+
+
 def _validate_defer_loading(cap: AbstractCapability[Any]) -> None:
     """Reject a `defer_loading` that isn't a bool or `'require_approval'`: a typo would leave the capability always on."""
     if not isinstance(cap.defer_loading, bool) and cap.defer_loading != 'require_approval':
@@ -6359,6 +6382,7 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
             )
         if is_deferred(cap):
             _reject_nested_deferral(cap)
+            _reject_approval_over_wrapper_toolset(cap)
         if cap.id is None:
             continue
         _instructions.validate_instruction_id_segment(cap.id, kind='Capability id')

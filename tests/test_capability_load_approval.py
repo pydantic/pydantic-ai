@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import pytest
 
 from pydantic_ai import (
@@ -33,6 +35,7 @@ from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.messages import InstructionDeltaPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 
 from .conftest import iter_message_parts
@@ -322,6 +325,37 @@ def test_require_approval_validation_matches_true() -> None:
                 FunctionModel(_model_requests_load),
                 capabilities=[DynamicCapability[object](lambda ctx: None, defer_loading=value)],
             )
+
+
+@dataclass
+class _RunCode(AbstractCapability[object]):
+    """Adds a `run_code` tool by wrapping the agent's toolset, as Code Mode does."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+        def run_code(code: str) -> str:
+            return code  # pragma: no cover
+
+        return CombinedToolset([toolset, FunctionToolset([run_code])])  # pragma: no cover
+
+
+@pytest.mark.parametrize('shape', ['alone', 'group', 'wrapped'])
+def test_require_approval_is_rejected_on_a_wrapper_toolset(shape: str) -> None:
+    """A wrapper toolset applies from the run's start, before any load, so the approval couldn't cover its tools.
+
+    Not a VCR test: the error is raised at construction, before any model request.
+    """
+    capability: AbstractCapability[object] = {
+        'alone': lambda: _RunCode(id='code', defer_loading='require_approval'),
+        'group': lambda: CombinedCapability[object]([_RunCode()], id='code', defer_loading='require_approval'),
+        'wrapped': lambda: PrefixTools[object](
+            wrapped=_RunCode(), prefix='x', id='code', defer_loading='require_approval'
+        ),
+    }[shape]()
+
+    with pytest.raises(
+        UserError, match=r"`defer_loading='require_approval'` on 'code' can't gate `_RunCode`: it wraps the agent's"
+    ):
+        Agent(FunctionModel(_model_requests_load), capabilities=[capability])
 
 
 def test_misspelled_require_approval_is_rejected() -> None:

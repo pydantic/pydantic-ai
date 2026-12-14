@@ -2449,6 +2449,14 @@ class TestCodeMode:
         with pytest.raises(UserError, match='`native_capabilities` takes capability classes such as `FileSystem`'):
             CodeMode[object](native_capabilities=[Toolset(FunctionToolset[object]())])  # pyright: ignore[reportArgumentType]
 
+    def test_require_approval_is_rejected(self) -> None:
+        """`run_code` comes from the wrapper toolset, which applies before any load, so the approval couldn't gate it.
+
+        Not a VCR test: the error is raised at construction, before any model request.
+        """
+        with pytest.raises(UserError, match=r"`defer_loading='require_approval'` on 'code_mode' can't gate `CodeMode`"):
+            Agent('test', capabilities=[CodeMode(defer_loading='require_approval')])
+
     async def test_unless_native_tool_not_sandboxed(self) -> None:
         """Tools annotated with `unless_native` stay native so `Model.prepare_request` can filter them."""
         td_fallback = ToolDefinition(

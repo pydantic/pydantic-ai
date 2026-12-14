@@ -605,6 +605,17 @@ def book(*, trip: Trip, travellers: int) -> str:
         with pytest.raises(UserError, match='`native_capabilities` takes capability classes'):
             IPythonCodeMode[None](native_capabilities=[Toolset(FunctionToolset[None]())])  # pyright: ignore[reportArgumentType]
 
+    def test_require_approval_is_rejected(self) -> None:
+        """`run_code` comes from the wrapper toolset, which applies before any load, so the approval couldn't gate it.
+
+        Not a VCR test: the error is raised at construction, before any model request.
+        """
+        capability = IPythonCodeMode[None](id='python', defer_loading='require_approval')
+        with pytest.raises(
+            UserError, match=r"`defer_loading='require_approval'` on 'python' can't gate `IPythonCodeMode`"
+        ):
+            Agent(_scripted(seen=[]), capabilities=[capability])
+
     async def test_model_facing_tools_stay_native(self, kernel: IPythonKernel) -> None:
         def inside() -> str:
             return 'inside'  # pragma: no cover
