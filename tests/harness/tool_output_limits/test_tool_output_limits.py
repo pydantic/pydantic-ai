@@ -123,7 +123,7 @@ def _make_ctx(
         # The hook reads the step the run is on, so a fake context needs one; nothing here may read
         # the history, which the integration tests cover by compacting it away mid-run.
         run_step: int = 0
-        instrumentation: Any = dataclasses.field(default_factory=lambda: _UntracedInstrumentation())
+        instrumentation: _UntracedInstrumentation = dataclasses.field(default_factory=_UntracedInstrumentation)
 
         def tool_name_for_kind(self, kind: object) -> str | None:
             return None
