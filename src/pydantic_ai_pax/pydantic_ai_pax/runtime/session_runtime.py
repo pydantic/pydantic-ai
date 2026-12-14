@@ -1212,8 +1212,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     async def close(self, reason: SessionEndReason) -> None:
         """Name the input this drops, end this session's plugins, and leave the process's live sessions.
 
-        A new selection is refused until `join` brings the session back, and a plugin's selection handler still running is cancelled and
-        awaited first: a handler that swallows its cancellation holds `close` up.
+        A new selection is refused until `join` brings the session back, and a plugin's selection handler still running
+        is cancelled and awaited first: a handler that swallows its cancellation holds `close` up.
         """
         self._closing = True
         dropped = [
