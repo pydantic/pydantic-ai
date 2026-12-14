@@ -203,7 +203,7 @@ These are on from the start:
   (`search_conversation_history`). A turn that reaches `run.request_limit` in the
   main run ends with a final answer instead of an error (reaching the limit inside a `delegate_task`
   child still raises). Separately enable a read-only `Review`
-  specialist to review another directory; see [delegate models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#delegate-models-and-review-directory).
+  specialist to review another directory; see [sub-agent models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sub-agent-models-and-review-directory).
 - `ask_user`: questions from the model
 - `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
 - `compaction`: summarises older messages, `/compact`, and `/auto-compact`

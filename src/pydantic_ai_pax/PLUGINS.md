@@ -1488,8 +1488,7 @@ coder` to keep a plain `delegate_task`. `open_stock_agent` turns it off; pass
 tagged `coder-task-control`, so a Pax build without it ignores a saved value
 instead of failing to load `coder`.
 
-`sub_agent_models` (saved as `delegate_models`, as `conversation_search` is as `session_recall`, so older builds
-sharing the settings database still read them) is an optional mapping from tool-facing keys to objects with `model`, optional
+`sub_agent_models` (saved as `delegate_models`, which older builds read) is an optional mapping from tool-facing keys to objects with `model`, optional
 `description`, and optional `settings` (the fields of `ModelSettingsForm`, except `base_url` and `api_key`, which are
 set in `/model settings`). For example,
 `{"custom": {"model": "chain:my-chain"}}` offers a user-defined `custom` menu option.
@@ -1505,7 +1504,7 @@ wrapped in `ReadOnlyWorkspace`). Sandbox and custom policy wrappers are rejected
 file tools and repository context use the selected directory. It inherits no plugin tools or
 parent history. Review is off by default and does not select a model. The settings are independently
 tagged `coder-delegate-models` and `coder-review-agent`, so older builds ignore them without
-deleting them. The [reference](docs/reference.md#delegate-models-and-review-directory) covers directory
+deleting them. The [reference](docs/reference.md#sub-agent-models-and-review-directory) covers directory
 selection and saved model chains.
 
 `require_verification=true` adds harness `RequireVerification` beside `Coder`, so a turn that

@@ -1519,7 +1519,7 @@ machine, set `accounts.list` and `models.chains`, with `/set` or in [project set
   Change or delete it in the setting, not the picker. Its models name accounts as any model does, so
   `openai-codex@work:gpt-6-astra` and `openai-codex@*:gpt-6-astra` pick one account or the pool.
 - A sub-agent picks its account the same way: a **Sub-agent models** entry names a model on an account, a
-  pool, or a chain from either place ([Delegate models](#delegate-models-and-review-directory)).
+  pool, or a chain from either place ([Sub-agent models](#sub-agent-models-and-review-directory)).
 
 ### Long subscription retry waits
 
@@ -3315,7 +3315,7 @@ you cancel waits for your next prompt.
 Task rows use the selected `/theme`: foreground and background modes, running
 activity, and failures each have their own role colour.
 
-#### Delegate models and review directory
+#### Sub-agent models and review directory
 
 With **Sub-agents** on and a saved model besides the active one, `delegate_task` takes an optional `model` argument,
 and the model can pick any model `/model` lists, by its `/model` name (`anthropic:claude-haiku-5-5`,
@@ -4684,7 +4684,7 @@ in PowerShell; Pax does not provide repository context or skills there yet.
 scoped to the current conversation and earlier unarchived saved sessions in the same repository
 (including verified linked and removed worktrees) or directory outside Git, so the model can recall
 turns compaction dropped or prior decisions without reaching other repositories. While **Conversation
-search** (`conversation_search`, on by default) is unsaved, earlier sessions are restricted to those held
+search** (`conversation_search`, saved as `session_recall`; on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
 `/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
 Pax sends every tool, MCP tool, and output tool that leaves `strict` unset with strict mode off,
