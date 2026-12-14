@@ -119,9 +119,10 @@ SearchScope = Literal['all', 'conversation']
 """How much of the store one search may reach.
 
 `conversation` restricts the corpus to runs whose `conversation_id` matches the calling
-run's. `all` searches everything the source holds and must only be used when the store
-is already isolated to one principal; otherwise, a run can retrieve verbatim excerpts
-from other conversations in the store.
+run's. `all` searches everything the source holds and must only be used when the source is
+limited to one principal: a step store holding one principal's history, or a
+`ConversationStoreHistorySource` built with that principal's `conversation_scope`.
+Otherwise, a run can retrieve verbatim excerpts from other principals' conversations.
 """
 
 SearchWhen = Literal['when_needed', 'always']

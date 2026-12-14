@@ -254,7 +254,7 @@ async def ask(question: str, user_id: str, chat_id: str) -> str:
     return result.output
 ```
 
-Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a custom source must populate `conversation_id` on them. A [searchable source](#indexed-search) filters its own search and sets `HistoryMatch.conversation_id`. `scope='all'` searches everything the source holds and returns verbatim excerpts from any of them; use it only when the store holds a single principal's history.
+Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a custom source must populate `conversation_id` on them. A [searchable source](#indexed-search) filters its own search and sets `HistoryMatch.conversation_id`. `scope='all'` searches everything the source holds and returns verbatim excerpts from any of them; use it only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`.
 
 ### Migrating from the `scope='all'` default
 
@@ -273,7 +273,7 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, a [`ConversationStoreHistorySource`](#conversation-store), or another [searchable source](#indexed-search). |
-| `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only for a store isolated to one principal. Any other value raises `ValueError`. |
+| `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`. Any other value raises `ValueError`. |
 | `max_matches` | `10` | Maximum matching excerpts the search tool returns. |
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |

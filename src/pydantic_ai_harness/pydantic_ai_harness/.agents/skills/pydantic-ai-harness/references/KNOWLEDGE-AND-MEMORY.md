@@ -269,6 +269,8 @@ Gotchas:
   tenant filter: to search one tenant's earlier conversations, give each tenant its own step store and pass
   both capabilities per run with `scope='all'`:
   `agent.run(q, capabilities=[StepPersistence(store=s), ConversationSearch(SnapshotHistorySource(s), scope='all')])`.
+- `scope='all'` is safe only when the source is limited to one principal: a step store holding one principal's
+  history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`.
 - `'conversation'` matches runs by `conversation_id`. Pass an authenticated, tenant-scoped
   `agent.run(..., conversation_id=...)`; follow-up runs that thread `message_history` inherit it,
   a run with neither gets a fresh id and searches only itself.
