@@ -47,6 +47,7 @@ from pydantic_ai_pax.commands import expand_bare_command, is_command_input
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as PERMISSIONS, PermissionMode
 from pydantic_ai_pax.plugins import CommandEnd, ForkEnd, LiveSession, TurnOutcome
 from pydantic_ai_pax.runtime.rewind import rewind_points
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 
@@ -95,7 +96,7 @@ class SessionChannel:
         """The queued input browsers were last sent, so only a change sends it again."""
         self._steered = 0
         self._prompt_images: list[BinaryContent] = []
-        """The last prompt's images, which its run may not have added to the conversation yet."""
+        """The running turn's prompt and steering images, held until its run adds them to the conversation."""
         self._image_ids = ImageIds()
 
     @property
@@ -121,8 +122,8 @@ class SessionChannel:
 
     def snapshot(self) -> Snapshot:
         conversation = self.session.conversation
-        items = history_entries(conversation.messages, image_ids=self._image_ids)
-        self._image_ids.keep([*self._prompt_images, *history_images(conversation.messages)])
+        write_diffs = conversation.write_diff_entries() if isinstance(conversation, Session) else None
+        items = history_entries(conversation.messages, image_ids=self._image_ids, write_diffs=write_diffs)
         if self.running:
             items += self._turn.items.values()
         service = self.service
@@ -146,8 +147,10 @@ class SessionChannel:
         )
 
     def image(self, image_id: str) -> BinaryContent | None:
-        """The image the transcript lists as `image_id`: the last prompt's, or one of the conversation's prompts."""
-        return self._image_ids.find(image_id)
+        """The image the transcript lists as `image_id`: the running turn's, or one of the conversation's prompts'."""
+        conversation = self.session.conversation.messages
+        held = [*self._prompt_images, *history_images(conversation), *history_images(self.messages)]
+        return next((image for image in held if self._image_ids(image) == image_id), None)
 
     def status(self) -> StatusInfo:
         status = self.session.status
@@ -225,7 +228,7 @@ class SessionChannel:
     def _show_steering(self, event: EnqueuedMessagesEvent) -> None:
         for part in delivered_steering(event):
             self._steered += 1
-            # The run's history may not hold these images yet; a snapshot keeps them, as the prompt's.
+            # The run's history may not hold these images yet.
             self._prompt_images += user_images(part)
             self._show(ItemAdded(item=user_item(part, id=f'steer{self._steered}', image_ids=self._image_ids)))
 
@@ -253,7 +256,9 @@ class SessionChannel:
         self.running = False
         self._usage = None
         self._run_messages = None
+        self._prompt_images = []
         self._turn.clear()
+        self._translator.reset()
         self.publish(
             TurnEnded(
                 outcome=outcome,
@@ -274,6 +279,7 @@ class SessionChannel:
         hub.rename(replaced, self.id)
         self.shown = self.id
         self.workers.reset()
+        self._translator.reset()
         self._prompt_images = []
         # To the browsers following it; one that watched the new conversation before gets it from `follow`.
         snapshot = replace(self.snapshot(), replaces=replaced)

@@ -173,6 +173,12 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
 - Inside a task, passing function, MCP, or dynamic toolsets to a single run with
   `run(toolsets=...)` raises a `UserError`. Add them to the agent instead. `ExternalToolset` is
   fine, and so is a `FunctionToolset` whose tools are all async and set `durable=False`.
+- Inside a task, a capability passed to `run(capabilities=[...])` or added by
+  `override(capabilities=...)` whose
+  [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind
+  raises a `UserError`. Attach it to the agent instead; a replacement that keeps the `id` of one of
+  the agent's own capabilities and its implementation of each operation dispatches through that
+  capability's operations. See the [wrapper rules](../capabilities/custom.md#durable-capability-operations).
 - Streaming inside a task isn't live: the whole model response is received and saved first, and
   then its events are sent to you.
 - The waits between checks of a background response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are
@@ -187,6 +193,10 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   left after the current one; after that, the model error fails the attempt and pgtask's own retry
   applies. The suspension leaves `agent.run` as pgtask's own signal, so an `on_model_request_error`
   hook that handles every exception has to re-raise it.
+- A model request that streams again after pgtask retries the task, or after a `retry_after` wait, reports a higher
+  [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
+  [`origin`](../agent.md#replaced-responses) of its events, so an `event_stream_handler` can drop the earlier run's
+  events. It adds the task's attempt to the waits the request already made, so it can skip numbers.
 
 ## Waiting for approvals and answers
 
@@ -222,6 +232,13 @@ The event key is in the task's steps and isn't a secret: anyone who can write to
 database can send the signal and resolve the wait without going through your approval endpoint, so
 protect the database as you would the tasks themselves, and authorize the approver in your endpoint.
 
+No work keeps running alongside the run across a wait, as the suspension ends the run:
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a `UserError` in a task
+([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)), so a wait can't be combined with
+background work, and [`BackgroundTools`](background-tools.md) runs its tools in the foreground, or
+refuses `parallel_execution_mode='parallel_ordered_events'`. See
+[Waiting inside a run](../durable_execution/overview.md#waiting-inside-a-run).
+
 The suspension leaves `agent.run` as pgtask's own signal, as a durable sleep does; let it
 propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
 step names, so let in-flight tasks finish on the previous version before deploying it.
@@ -251,7 +268,7 @@ suspension ends the run, which would cancel background tasks and lose their resu
 With [Code Mode](code-mode.md), each tool call made from `run_code` is saved as its own step. After a
 crash the code in `run_code` runs again, but its tool calls return their saved results.
 
-## Tracing
+## Telemetry
 
 `PGTaskDurability` adds no spans of its own: the usual agent run, model request, and tool spans
 cover the work. pgtask carries the OpenTelemetry trace from the code that added the task to the

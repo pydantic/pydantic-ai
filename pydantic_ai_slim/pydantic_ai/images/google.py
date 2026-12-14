@@ -20,6 +20,7 @@ from pydantic_ai.models._decode_errors import map_decode_errors
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.providers import Provider, infer_provider
 
+from ..models._google_common import caller_api_version
 from ._google_geometry import resolve_google_geometry
 from ._media_type import image_media_type_from_bytes, output_format_from_media_type
 from ._validation import warn_image_generation_settings
@@ -60,6 +61,8 @@ LatestGoogleImageGenerationModelNames = Literal[
     'gemini-3-pro-image',
     'gemini-3.1-flash-image',
     'gemini-3.1-flash-lite-image',
+    'gemini-nano-banana-2.1',
+    'gemini-nano-banana-3',
 ]
 """Latest Gemini image generation models, served identically by the Gemini API and Google Cloud (Vertex AI).
 
@@ -103,7 +106,10 @@ class GoogleImageGenerationSettings(ImageGenerationSettings, total=False):
     # ALL FIELDS MUST BE `google_` PREFIXED SO YOU CAN MERGE THEM WITH OTHER MODELS.
 
     google_image_config: ImageConfigDict
-    """Google image generation configuration, including aspect ratio and image size."""
+    """Google image generation configuration, including aspect ratio and image size.
+
+    `image_size='8K'` raises [`UserError`][pydantic_ai.exceptions.UserError] on a model known not to serve that size.
+    """
 
 
 # `eq=False`: a model bound to a live provider client compares by identity. `_settings` lives on the
@@ -221,6 +227,7 @@ class GoogleImageGenerationModel(ImageGenerationModel):
             google_settings,
             model_name=self.model_name,
             client_headers=self._client._api_client._http_options.headers or {},  # pyright: ignore[reportPrivateUsage]
+            api_version=caller_api_version(self._client),
         )
         warn_image_generation_settings(self.system, ignored=resolved.ignored, conflicts=resolved.conflicts)
         contents = await self._map_contents(prompt, images)
@@ -392,7 +399,11 @@ class _GoogleResolvedSettings:
 
 
 def _resolve_google_settings(
-    settings: GoogleImageGenerationSettings, *, model_name: str, client_headers: Mapping[str, str]
+    settings: GoogleImageGenerationSettings,
+    *,
+    model_name: str,
+    client_headers: Mapping[str, str],
+    api_version: str | None,
 ) -> _GoogleResolvedSettings:
     image_config = ImageConfigDict(**(settings.get('google_image_config') or {}))
 
@@ -410,6 +421,8 @@ def _resolve_google_settings(
 
     ignored: list[str] = []
     http_options: HttpOptionsDict = {}
+    if api_version is not None:
+        http_options['api_version'] = api_version
     if extra_headers := settings.get('extra_headers'):
         headers = dict(extra_headers)
         _move_caller_user_agent(headers, client_headers)

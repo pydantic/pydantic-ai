@@ -3,7 +3,7 @@
 The built-in `posthog` plugin: PostHog's hosted MCP server through harness `PostHog`.
 
 The personal API key is never kept in plugin settings, which are plaintext SQLite. It lives in `/keys`, and the
-plugin saves only the key's name, in the credential store beside the `vllm` and `openrouter` connections, so `/keys`
+plugin saves only the key's name, in the credential store beside the `openai-compatible` and `openrouter` connections, so `/keys`
 refuses to rename a key PostHog uses. The name is resolved on every request, so replacing the key in `/keys` reaches
 the next turn, and a deleted key fails the run instead of connecting without it.
 
@@ -201,6 +201,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
                 },
                 default='status',
                 usage='Usage: /posthog [login | logout | status]; change settings with /plugins configure posthog',
+                during_turn=True,
             ),
         )
 

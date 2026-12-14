@@ -18,7 +18,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
-from pydantic_ai.exceptions import ModelRetry, RetryModelRequest
+from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
@@ -47,6 +47,8 @@ from .abstract import (
     _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
+    _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
+    leaf_capabilities,
 )
 from .wrapper import WrapperCapability
 
@@ -303,6 +305,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             for capability in self._dispatch
         )
 
+    def _handles_compaction_for(self, ctx: RunContext[AgentDepsT], scope: Sequence[AbstractCapability[Any]]) -> bool:
+        return any(
+            capability._has_compact_history
+            and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_compaction_for(cap_ctx, scope)
+            for capability in self._dispatch
+        )
+
     def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         return any(
             (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
@@ -316,9 +326,27 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 return False
         return True
 
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        for capability in self._dispatch:
+            if not await capability._refuses_output_while_pending(ctx):
+                return False
+        return True
+
     @property
     def _can_supply_model(self) -> bool:
         return any(c.defer_loading is not True and c._can_supply_model for c in self._dispatch)
+
+    @property
+    def _can_wrap_model(self) -> bool:
+        return type(self).get_wrapper_model is not CombinedCapability.get_wrapper_model or any(
+            c.defer_loading is not True and c._can_wrap_model for c in self._dispatch
+        )
+
+    @property
+    def _can_wrap_toolset(self) -> bool:
+        return type(self).get_wrapper_toolset is not CombinedCapability.get_wrapper_toolset or any(
+            c.defer_loading is not True and c._can_wrap_toolset for c in self._dispatch
+        )
 
     @property
     def has_wrap_run_event_stream(self) -> bool:
@@ -355,7 +383,20 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return self._rebound(new_caps)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        return await self._resolve_children(ctx)
+
+    async def _resolve_children(
+        self, ctx: RunContext[AgentDepsT], retained: set[int] | None = None
+    ) -> AbstractCapability[AgentDepsT]:
         new_caps = await gather(*(c._for_run_keeping_authority(ctx) for c in self.capabilities))
+        # Track retained override children before rebinding flattens and sorts their replacements.
+        if retained is not None:
+            retained.update(
+                id(leaf)
+                for old, new in zip(self.capabilities, new_caps)
+                if id(old) in retained
+                for leaf in leaf_capabilities(new)
+            )
         if all(new is old for new, old in zip(new_caps, self.capabilities)):
             return self
         return self._rebound(new_caps)
@@ -436,8 +477,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             for source in capability._lowered_instruction_sources()
         ]
         if type(self).get_instructions is CombinedCapability.get_instructions:
-            return children
-        return [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+            sources = children
+        else:
+            sources = [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+        if self.defer_loading is True:
+            # A deferred group's members stay classified as lowered, so loading the group never promotes their text to
+            # the group's authority, but each states its block only once the group is loaded.
+            return [replace(source, gate=self) for source in sources]
+        return sources
 
     def get_model_settings(self) -> ModelSettings | Callable[[RunContext[AgentDepsT]], ModelSettings] | None:
         # Collect settings in order, preserving each capability's position in the merge chain.
@@ -600,9 +647,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         tool_defs: list[ToolDefinition],
     ) -> list[ToolDefinition]:
+        # A group that wasn't loaded forwards its inactive context here: its members stay inactive too.
+        enclosing_inactive = ctx.capability_active is False
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                if enclosing_inactive:
+                    cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
                 tool_defs = await capability.prepare_tools(cap_ctx, tool_defs)
+            else:
+                tool_defs = await _prepare_unloaded_capability_tools(capability, ctx, tool_defs)
         return tool_defs
 
     async def prepare_output_tools(
@@ -913,6 +966,31 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 result := await capability.compact_history(cap_ctx, request)
             ) is not None:
                 return result
+        return None
+
+    async def _compact_history_for(
+        self, ctx: RunContext[AgentDepsT], request: CompactionRequest
+    ) -> CompactionResult | None:
+        """`compact_history`, for a request that may be scoped to [`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities].
+
+        Core calls it on the agent's root capability. A child that is, wraps or is part of one of those capabilities
+        compacts whole, and the others only on a fallback, after them.
+        """
+        if (scope := request.capabilities) is None:
+            return await self.compact_history(ctx, request)
+        # The scoped capabilities first, in dispatch order, then, on a fallback, the others, in dispatch order too.
+        others: list[tuple[AbstractCapability[AgentDepsT], RunContext[AgentDepsT]]] = []
+        for capability in self._dispatch:
+            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                continue
+            if not _serves_compaction_for(capability, scope):
+                others.append((capability, cap_ctx))
+            elif (result := await capability._compact_history_for(cap_ctx, request)) is not None:
+                return result
+        if request.fallback:
+            for capability, cap_ctx in others:
+                if (result := await capability.compact_history(cap_ctx, request)) is not None:
+                    return result
         return None
 
     # --- Tool validate lifecycle hooks ---
@@ -1419,6 +1497,33 @@ def _ctx_for_active_cap(
     if capability.defer_loading is True and not capability_active:
         return None
     return _replace_capability_context(ctx, capability=capability, capability_active=capability_active)
+
+
+async def _prepare_unloaded_capability_tools(
+    capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
+) -> list[ToolDefinition]:
+    """Run an unloaded deferred capability's `prepare_tools` over its own tools.
+
+    They're already offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once loaded: a
+    tool it hides isn't offered, a description it rewrites is the one sent, and the definitions don't move the cache
+    prefix when it loads. It sees only its own tools, inactive: it governs the others only once it's loaded.
+    """
+    own_position = next((i for i, d in enumerate(tool_defs) if d.capability_id == capability.id), None)
+    if own_position is None:
+        return tool_defs
+    others = [d for d in tool_defs if d.capability_id != capability.id]
+    cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
+    own = [d for d in tool_defs if d.capability_id == capability.id]
+    prepared = await capability.prepare_tools(cap_ctx, own)
+    # It sees only its own tools, so it can't bring back one a permission filter removed ahead of it.
+    if unknown := {d.name for d in prepared} - {d.name for d in own}:
+        raise UserError(
+            f'Capability {capability.id!r} returned tools it was not given from `prepare_tools` before it was loaded: '
+            f'{sorted(unknown)}. Before the load it can only hide or rewrite its own tools.'
+        )
+    # Whatever it returns stays gated by the capability until it's loaded, and out of the provider's search corpus.
+    prepared = [replace(d, capability_id=capability.id, defer_loading=True, with_native=None) for d in prepared]
+    return [*others[:own_position], *prepared, *others[own_position:]]
 
 
 def _replace_capability_context(

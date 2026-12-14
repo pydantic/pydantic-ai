@@ -43,7 +43,7 @@ _TYPE_PREVIEW_CHARS = 40
 COMPUTER_USE = 'clai2_computer_use'
 """`ModelResponse.metadata` key of a sandbox with a desktop: `True` while `/computer-use` is on, `False` once off.
 
-Pax's own, never sent to a model. `/sandbox` and `/computer-use` save it on the response they record, and every
+Pax's own, never sent to a model. `/workspace` and `/computer-use` save it on the response they record, and every
 later response in the sandbox carries it on, so a recent response says both, even after compaction. A turn cut off
 mid-stream keeps a response without it, as core records that one without `after_model_request`.
 """
