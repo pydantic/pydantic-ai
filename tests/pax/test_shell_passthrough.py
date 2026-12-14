@@ -20,6 +20,7 @@ from rich.console import Console
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    InstructionBaselinePart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -836,9 +837,13 @@ async def test_shell_output_saved_as_untrusted_data_not_user_prompt(
     saved = await conversations.get(conversation_id=summary.id)
     shell_request = saved.messages[0]
     assert isinstance(shell_request, ModelRequest)
-    assert len(shell_request.parts) == 3
-    prompt, output_part = _split_parts(list(shell_request.parts[:2]))
-    assert isinstance(shell_request.parts[2], UserPromptPart) and shell_request.parts[2].content == 'first'
+    # The shell-job notification hint is recorded as an instruction baseline beside the prompt parts.
+    parts: list[ModelRequestPart] = [
+        part for part in shell_request.parts if not isinstance(part, InstructionBaselinePart)
+    ]
+    assert len(parts) == 3
+    prompt, output_part = _split_parts(parts[:2])
+    assert isinstance(parts[2], UserPromptPart) and parts[2].content == 'first'
     assert prompt == (
         "The user ran a local shell command (not an agent tool call):\n$ printf 'repo''-stdout'; printf 'repo''-stderr' >&2"
     )
