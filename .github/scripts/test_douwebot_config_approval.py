@@ -721,12 +721,13 @@ def test_prior_findings_skip_only_heads_that_already_have_douwebot_findings(
 def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
     """Every install gets the OpenCode build that `package-lock.json` pins, and a lockfile change misses the cache."""
     steps = {step['name']: step for step in yaml.safe_load((SETUP_TOOLS / 'action.yml').read_text())['runs']['steps']}
-    install = steps['Install fallback tools on cache miss']['run']
+    install = steps['Install fallback tools']['run']
     assert not any(line.lstrip().startswith('npm install') for line in install.splitlines())
     assert 'cp "$GITHUB_ACTION_PATH/package.json" "$GITHUB_ACTION_PATH/package-lock.json" "$tools/opencode/"' in install
     assert 'npm ci --prefix "$tools/opencode" --ignore-scripts' in install
     assert 'ln -f "$opencode/cli-linux-x64/bin/opencode" "$opencode/cli/bin/opencode.exe"' in install
-    assert "'.github/actions/setup-douwebot-tools/package-lock.json'" in steps['Restore fallback tools']['with']['key']
+    for caller in ('ci.yml', 'community-demand.yml', 'feature-digest.yml', 'shared/engine-refuseless.md'):
+        assert "actions/setup-douwebot-tools/package-lock.json'" in (WORKFLOW.parent / caller).read_text(encoding='utf-8')
 
     manifest = json.loads((SETUP_TOOLS / 'package.json').read_text())
     lock = json.loads((SETUP_TOOLS / 'package-lock.json').read_text())

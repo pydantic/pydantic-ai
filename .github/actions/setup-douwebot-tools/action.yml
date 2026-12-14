@@ -1,39 +1,17 @@
 name: Set up douwebot fallback tools
-description: Restore or install the pinned OpenCode CLI, ripgrep, and Python dependencies, and on request Vibe.
+description: Install the pinned OpenCode CLI, ripgrep, and Python dependencies, and on request Vibe. Caches nothing; a caller that caches restores `$RUNNER_TEMP/douwebot-tools` first and passes `cache-hit`.
 inputs:
-  save-cache:
-    description: Save a cache on a push event after installing tools.
+  cache-hit:
+    description: Skip the install because the caller restored `$RUNNER_TEMP/douwebot-tools`.
     default: 'false'
   vibe:
     description: Also install Mistral's Vibe CLI, which runs a Mistral link, and put `vibe` on the tools' `bin`.
     default: 'false'
-outputs:
-  cache-hit:
-    description: Whether the exact tool cache was restored.
-    value: ${{ steps.restore.outputs.cache-hit }}
 runs:
   using: composite
   steps:
-    - name: Select tool cache key
-      id: key
-      shell: bash
-      run: |
-        echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
-        echo "python=$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')" >> "$GITHUB_OUTPUT"
-
-    # A pull request run searches its own `refs/pull/<number>/merge` cache scope first, and the PR's
-    # own `CI` run can write there. These tools run beside provider keys, so restore only on `main`,
-    # whose scope only `main` runs write.
-    - name: Restore fallback tools
-      id: restore
-      if: github.ref == 'refs/heads/main'
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ runner.temp }}/douwebot-tools
-        key: douwebot-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.image }}-${{ steps.key.outputs.python }}-${{ hashFiles('.github/actions/setup-douwebot-tools/action.yml', '.github/actions/setup-douwebot-tools/package-lock.json', '.github/scripts/requirements.txt') }}
-
-    - name: Install fallback tools on cache miss
-      if: steps.restore.outputs.cache-hit != 'true'
+    - name: Install fallback tools
+      if: inputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -58,15 +36,7 @@ runs:
         python3 -m pip install --quiet --require-hashes --no-deps --target "$tools/python" \
           -r "$GITHUB_ACTION_PATH/../../scripts/requirements.txt"
 
-    # Save only on push, before a reviewer processes any PR content.
-    - name: Save fallback tools
-      if: inputs.save-cache == 'true' && github.event_name == 'push' && steps.restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ runner.temp }}/douwebot-tools
-        key: ${{ steps.restore.outputs.cache-primary-key }}
-
-    # After the cache is saved, and outside the cached tools, so no cache holds it. Only `vibe` goes on `bin`:
+    # Outside the cached tools, so no cache holds it. Only `vibe` goes on `bin`:
     # the virtual environment's own `python3` must not shadow the runner's.
     - name: Install Vibe
       if: inputs.vibe == 'true'
