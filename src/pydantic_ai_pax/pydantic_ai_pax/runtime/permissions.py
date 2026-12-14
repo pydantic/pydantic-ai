@@ -138,7 +138,7 @@ ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
 
 
 def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
-    """Globs for Pax's own settings and consent records, which the agent may not change without asking outside `full`.
+    """Globs for Pax's own settings and the web orchestrator's state, which the agent may not change without asking outside `full`.
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
@@ -154,7 +154,7 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
         directories.append(store.plugins_dir)
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
     directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
-    # Under both names, as for the config folder: a state folder kept under the old name is a link to the new one.
+    # Under both names, as for the config folder: the old name is a link to the new folder, or the user's own link.
     state = state_dir()
     for name in (DIRECTORY_NAME, LEGACY_DIRECTORY_NAME):
         directories += [state.with_name(name) / 'orchestrator.json', state.with_name(name) / 'workspaces' / 'registry']
