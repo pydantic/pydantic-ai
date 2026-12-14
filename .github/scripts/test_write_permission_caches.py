@@ -14,12 +14,13 @@ from pydantic import TypeAdapter
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from workflow_caches import GITHUB, Job, Step, Workflow, load, possible_caches as _caches
+from workflow_caches import GITHUB, CompositeAction, Job, Step, Workflow, load, possible_caches as _caches
 
 # `actions/stale` keeps its progress between runs in a cache, and no input turns that off.
 EXEMPT = {('stale.yml', 'stale')}
 
 # A secret other than `GITHUB_TOKEN`, however a job reaches it.
+DOT_SLASH_ACTION = re.compile(r'\./(?:\.gh-aw-detector/)?\.github/actions/([\w-]+)')
 SECRET = re.compile(r"secrets\.(?!GITHUB_TOKEN\b)|secrets\[|toJSON\(secrets|'secrets': 'inherit'")
 
 
@@ -63,6 +64,16 @@ def test_privileged_jobs_run_no_local_action_with_a_dollar_slash_reference():
         job_id: [step.uses for step in job.steps if step.uses.startswith('$/')] for job_id, job in _privileged_jobs()
     }
     assert {job_id: uses for job_id, uses in calls.items() if uses} == {}
+
+
+def test_local_actions_called_with_dot_slash_run_only_shell_steps():
+    """The lockfile tool follows `$/` into a local action but not `./`, so a `./` action holds no remote `uses:`."""
+    sources = [*(GITHUB / 'workflows').glob('*.yml'), *(GITHUB / 'workflows' / 'shared').glob('*.md')]
+    called = {name for path in sources for name in DOT_SLASH_ACTION.findall(path.read_text(encoding='utf-8'))}
+    assert {'setup-douwebot-tools', 'fetch-dynamic-prompt', 'install-subprocess-isolation-deps'} <= called
+    for name in sorted(called):
+        action = CompositeAction.model_validate(load(GITHUB / 'actions' / name / 'action.yml'))
+        assert [step.uses for step in action.runs.steps if step.uses] == [], name
 
 
 def test_jobs_with_write_permissions_call_only_local_workflows():
