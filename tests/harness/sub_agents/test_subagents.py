@@ -170,7 +170,8 @@ async def test_standalone_controlled_toolset_counts_max_calls_itself() -> None:
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), run_id='run')
     async with DelegationTasks().opened() as owner:
         with owner.bind():
-            assert await toolset.delegate_task(ctx, 'worker', 'hello') != ''
+            first = await toolset.delegate_task(ctx, 'worker', 'hello')
+            assert first != '' and 'Delegate budget for' not in first
             assert 'Delegate budget for' in await toolset.delegate_task(ctx, 'worker', 'hello')
 
 
