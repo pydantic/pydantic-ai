@@ -525,7 +525,9 @@ class AoePlugin(Plugin[AoeSettings]):
             self.reporter.update()
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
-        await run_sync(Mappings(state_directory()).forget, event.conversation_id)
+        # A reused ID is in use again, so a mapping to it is current.
+        if event.reason == 'deleted':
+            await run_sync(Mappings(state_directory()).forget, event.conversation_id)
 
     async def on_session_end(self, event: SessionEnd) -> None:
         # Failed loads also call this, so it must tolerate a session that never started.

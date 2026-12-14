@@ -913,5 +913,7 @@ async def test_deleting_a_conversation_forgets_its_mapping(env: Fixture, tmp_pat
     env.state.mkdir(parents=True)
     (env.state / INSTANCE).write_text('deleted\n')
     (env.state / 'other').write_text('kept\n')
+    await loaded.dispatch(ConversationDeleted(conversation_id='deleted', reason='reused'))
+    assert (env.state / INSTANCE).exists(), 'a reused ID is in use again'
     await loaded.dispatch(ConversationDeleted(conversation_id='deleted', reason='deleted'))
     assert [path.name for path in env.state.iterdir()] == ['other'], 'other instances keep theirs'
