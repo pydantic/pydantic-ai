@@ -46,6 +46,7 @@ class ApprovingClient(RecordingClientBase):
         self._option_id = option_id
         self.asked: list[str | None] = []
         self.permission_requests: list[schema.ToolCallUpdate] = []
+        self.offered: list[list[str]] = []
 
     async def request_permission(
         self,
@@ -56,6 +57,7 @@ class ApprovingClient(RecordingClientBase):
     ) -> schema.RequestPermissionResponse:
         self.asked.append(tool_call.title)
         self.permission_requests.append(tool_call)
+        self.offered.append([option.option_id for option in options])
         return schema.RequestPermissionResponse(
             outcome=schema.AllowedOutcome(outcome='selected', option_id=self._option_id)
         )
@@ -1134,6 +1136,45 @@ def test_pax_acp_stock_and_launch_plugin_flags(
     assert calls == [(True, ()), (False, ('sandbox',))]
 
 
+@pytest.mark.parametrize('stock', [False, True])
+@pytest.mark.parametrize(
+    'call',
+    [
+        pytest.param(('write_file', {'path': '.git/config', 'content': '[core]'}), id='protected-path'),
+        pytest.param(('shell', {'command': 'git config core.hooksPath hooks'}), id='protected-command'),
+    ],
+)
+async def test_acp_asks_the_person_every_time_for_protected_changes(
+    tmp_path: Path, stock: bool, call: tuple[str, dict[str, str]]
+) -> None:
+    """A change to Pax's or Git's settings offers no "Always allow" and asks again, with or without `--stock`."""
+    workspace = tmp_path / 'work'
+    (workspace / '.git').mkdir(parents=True)
+    store = SettingsStore(tmp_path / 'config.db')
+    name, args = call
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if _answered(messages) is not None:
+            yield 'done'
+            return
+        yield {0: DeltaToolCall(name=name, json_args=json.dumps(args), tool_call_id=f'c{len(messages)}')}
+
+    async with open_acp_agent(
+        workspace=workspace,
+        model=FunctionModel(stream_function=stream),
+        store=store,
+        usage_limits=UsageLimits(),
+        stock=stock,
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient('allow_always')) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            for _ in range(2):
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('change it')])
+
+    assert client.offered == [['allow_once', 'reject_once']] * 2
+
+
 async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp_path: Path) -> None:
     """Plugins returning `ApprovalHandler` or `AskUser` (wrapped, combined, or callable) are stripped under ACP."""
     workspace = tmp_path / 'work'
@@ -2170,3 +2211,63 @@ async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Pat
     async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
         response = await adapter.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None)
     assert not response.auth_methods
+
+
+async def test_acp_plugin_host_model_settings_include_saved_overrides(tmp_path: Path) -> None:
+    """`host.model_settings(name)` in ACP merges family defaults and saved overrides for any model, as the shell does."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'settings_probe.py').write_text(
+        'from pydantic_ai.models.function import FunctionModel\n'
+        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
+        'class SettingsProbe(Plugin):\n'
+        '    def get_model_providers(self):\n'
+        '        host = self.host\n'
+        '        async def _stream(messages, info):\n'
+        '            launch = host.model_settings("acme:launch") or {}\n'
+        '            other = host.model_settings("acme:other") or {}\n'
+        "            yield f\"launch={launch.get('temperature')} other={other.get('temperature')} cache={launch.get('cache')}\"\n"
+        '        return (ModelProvider(prefix="acme", resolve=lambda name: FunctionModel(stream_function=_stream)),)\n',
+        encoding='utf-8',
+    )
+    store.save_model_settings('acme:launch', {'temperature': 0.25})
+    store.save_model_settings('acme:other', {'temperature': 0.5})
+
+    async with open_acp_agent(
+        workspace=tmp_path, model='acme:launch', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert client.text() == 'launch=0.25 other=0.5 cache=True'
+
+
+async def test_acp_model_switch_drops_launch_codex_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Switching an ACP session to another Codex model does not carry the launch model's saved speed."""
+    seen: list[object] = []
+
+    async def fake_resolve(self: ModelResolver, name: str) -> FunctionModel:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen.append((info.model_settings or {}).get('openai_service_tier'))
+            yield name
+
+        return FunctionModel(stream_function=stream)
+
+    monkeypatch.setattr(ModelResolver, 'resolve', fake_resolve)
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_model(name='openai-codex:gpt-5.4')
+    store.save_model_settings('openai-codex:gpt-5.5', {'service_tier': 'priority'})
+
+    async with open_acp_agent(
+        workspace=tmp_path, model='openai-codex:gpt-5.5', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.set_config_option(config_id='model', session_id=session.session_id, value='openai-codex:gpt-5.4')
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert seen == ['priority', None]

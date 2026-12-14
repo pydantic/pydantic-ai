@@ -245,10 +245,11 @@ class CommandContext:
 
     def model_settings(self, model: str) -> ModelSettings | None:
         """Family defaults, account settings, then saved overrides: what Pax applies to a run with `model`."""
-        from pydantic_ai_pax.models.model_settings import model_settings_from_json
+        from pydantic_ai_pax.models.model_settings import full_model_settings
 
-        saved = {**self.account_settings(model), **self.store.model_settings(model)}
-        return model_settings_from_json(saved, model=self.settings_model(model)).to_model_settings()
+        return full_model_settings(
+            self.store, model, account=self.account_settings(model), settings_as=self.settings_model(model)
+        )
 
     def model_overrides(self, model: str) -> ModelSettings | None:
         """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""

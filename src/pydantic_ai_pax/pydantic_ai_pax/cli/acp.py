@@ -54,14 +54,20 @@ from pydantic_ai_pax.config.hooks import PROJECT_HOOKS
 from pydantic_ai_pax.config.managed import LoadedManaged, load_managed_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.accounts import account_settings
-from pydantic_ai_pax.models.chains import chain_name
+from pydantic_ai_pax.models.chains import chain_name, chains, settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
-from pydantic_ai_pax.models.model_settings import family_model_defaults, live_model_overrides
+from pydantic_ai_pax.models.model_settings import family_model_defaults, full_model_settings, live_model_overrides
 from pydantic_ai_pax.models.resolver import CodexProviderHold, ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins, handling
-from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked, managed_layer, without_interactive_handlers
+from pydantic_ai_pax.runtime.permissions import (
+    PROTECTED_COMMANDS,
+    KeepDelegatesChecked,
+    managed_layer,
+    protected_paths,
+    without_interactive_handlers,
+)
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SavedContextWindows,
@@ -105,6 +111,19 @@ _ACP_PERMISSION_RULES: tuple[PermissionRule[None], ...] = (
     ),
 )
 """Extra `Permissions` rules for `pax acp`: hold unsandboxed `IPythonCodeMode` execution for client approval."""
+
+
+def _read_only_permissions(
+    store: SettingsStore, managed: LoadedManaged | None, *rules: PermissionRule[None]
+) -> Permissions[None]:
+    """`Permissions('read-only')` with the managed layer, asking every time before a change to Pax's or Git's settings."""
+    return Permissions[None](
+        'read-only',
+        rules=rules,
+        protected_paths=protected_paths(store, managed),
+        protected_commands=PROTECTED_COMMANDS,
+        **managed_layer(managed),
+    )
 
 
 class _SessionAgent(WrapperAgent[None, str]):
@@ -399,10 +418,8 @@ async def _open_session_agent(
         codex_providers=codex.providers,
         hold_codex_provider=codex.hold,
     )
+    accounts = partial(account_settings, effective.accounts)
     loader: SessionPlugins[None]
-    model_defaults = ModelDefaults[None](
-        family_model_defaults(store, model_name, account_settings=partial(account_settings, effective.accounts))
-    )
     loader = SessionPlugins[None](
         process=process,
         console=console,
@@ -413,11 +430,16 @@ async def _open_session_agent(
         ],
         workspace=lambda: folder,
         resolve_model=models.resolve,
-        model_settings=model_defaults.defaults,
+        model_settings=lambda name: full_model_settings(
+            store,
+            name,
+            account=accounts(name),
+            settings_as=loader.settings_model(settings_model(chains(store, effective), name)),
+        ),
         settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
     )
     models.plugins = loader.model_providers
-    permissions = Permissions[None]('read-only', rules=_ACP_PERMISSION_RULES, **managed_layer(managed))
+    permissions = _read_only_permissions(store, managed, *_ACP_PERMISSION_RULES)
     resources = _SessionResources(loader, AsyncExitStack(), codex)
     try:
         await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
@@ -426,6 +448,12 @@ async def _open_session_agent(
         plugin_capabilities = without_interactive_handlers(loader.run_capabilities())
         expanded = await models.expand(model_name) if model_name is not None else []
         selected_model = expanded[0] if expanded else model_name
+        launched = {model_name, *expanded}
+        model_defaults = ModelDefaults[None](
+            lambda name: family_model_defaults(
+                store, model_name if name in launched else name, account_settings=accounts
+            )(name)
+        )
         bound: list[AgentCapability[None]] = [
             *plugin_capabilities,
             permissions,
@@ -524,7 +552,7 @@ async def _open_stock_acp_agent(
     async with open_configured_stock_agent(
         workspace=workspace,
         model=model,
-        capabilities=[Permissions[None]('read-only', **managed_layer(managed))],
+        capabilities=[_read_only_permissions(store, managed)],
         plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
         setting=acp_settings.__getitem__,
     ) as agent:

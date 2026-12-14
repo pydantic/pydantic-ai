@@ -27,6 +27,7 @@ from acp.interfaces import Client
 
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, ToolDenied, UsageLimitExceeded, capture_run_messages
 from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FinishReason,
@@ -45,13 +46,15 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserContent,
+    repair_messages,
 )
-from pydantic_ai.models import KnownModelName, Model, known_model_names
+from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, known_model_names
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness.compaction import DEFAULT_CONTEXT_WINDOW, estimate_context_tokens, resolve_context_window
 from pydantic_ai_harness.experimental.acp._content import PromptContentBlock, prompt_blocks_to_user_content
 from pydantic_ai_harness.experimental.acp._permission import (
     PermissionPolicy,
@@ -281,6 +284,19 @@ def _session_not_found(session_id: str, *, reason: str | None = None) -> acp.Req
 
 class _TurnCancelled(Exception):
     """Raised internally to unwind a turn the client cancelled mid-flight (e.g. via a permission dialog)."""
+
+
+@dataclass
+class _RequestModelTracker(Generic[AgentDepsT]):
+    """Record the model of the last request, after `SelectModel`, overrides and `model=` applied."""
+
+    model: Model | None = None
+
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.model = request_context.model
+        return request_context
 
 
 @dataclass(kw_only=True)
@@ -680,8 +696,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
 
         Turns for a session are serialized. The turn runs in a cancellable task so a concurrent
         `session/cancel` (or a cancelled permission dialog) stops it promptly with a `cancelled`
-        stop reason; a cancelled turn's prompt and partial output are not committed to the
-        session history.
+        stop reason; the cancelled turn is committed as far as it got, with its last message marked
+        interrupted.
         """
         if self._conn is None:  # pragma: no cover - on_connect always runs first in practice
             raise RuntimeError('prompt() called before on_connect()')
@@ -796,7 +812,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         stop_reason: schema.StopReason = 'end_turn'
         deferred_results: DeferredToolResults | None = None
         run_input: list[UserContent] | None = user_content
-        output_type = [self._agent.output_type, DeferredToolRequests]
+        model_tracker = _RequestModelTracker[AgentDepsT]()
+        model_hooks = Hooks[AgentDepsT](before_model_request=model_tracker.before_model_request)
         approval_names, known_non_approval_names = self._scan_approval_names(config)
         turn = _TurnState(
             conn=conn,
@@ -807,34 +824,17 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         )
         # Recorded for replay only, never sent live: the client renders its own prompt during
         # the turn, but `session/load` must rebuild the user side of the conversation too.
-        # Going through `turn.updates` keeps the cancel semantics: a rolled-back turn does not
+        # Going through `turn.updates` keeps the error semantics: a rolled-back turn does not
         # persist its user message either.
         turn.updates.extend(acp.update_user_message(block) for block in prompt)
 
-        # The messages of the pass in flight, kept when a usage limit ends it (see below).
+        # The messages of the pass in flight, kept when a usage limit or cancellation ends it.
         captured: list[ModelMessage] = []
         try:
             while True:
-                with capture_run_messages() as captured:
-                    async with self._agent.run_stream_events(
-                        run_input,
-                        message_history=history,
-                        deferred_tool_results=deferred_results,
-                        output_type=output_type,
-                        deps=config.deps,
-                        capabilities=config.capabilities,
-                        toolsets=config.toolsets,
-                        workspace=config.workspace,
-                        # Per-run override for the client's model config choice; `None` uses the
-                        # agent's own model, never mutating the shared agent. A `model_resolver` (if
-                        # given) maps the advertised id to a pre-built `Model` for ids `infer_model`
-                        # can't parse.
-                        model=self._resolve_run_model(state.model),
-                        usage_limits=self._usage_limits,
-                    ) as stream:
-                        result = await self._forward_events(turn, stream)
-
-                assert result is not None, 'run_stream_events always yields a final result event'
+                result = await self._run_model_pass(
+                    state, turn, model_hooks, run_input, history, deferred_results, captured
+                )
                 history = result.all_messages()
                 usage += result.usage
                 output = result.output
@@ -849,10 +849,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         except (asyncio.CancelledError, _TurnCancelled):
             # The turn is ending without finishing its tool calls; close out any still shown as
             # pending/in_progress so the client stops rendering them as running. Shielded because an
-            # asyncio cancellation would otherwise abort the sends, and live-only: a cancelled turn
-            # never commits its transcript.
+            # asyncio cancellation would otherwise abort the sends.
             with anyio.CancelScope(shield=True):
-                await self._fail_outstanding_tool_calls(turn)
+                await self._fail_outstanding_tool_calls(turn, record=True)
+            await self._commit_cancelled_turn(state, turn, repair_messages(captured or history))
             raise
         except UsageLimitExceeded as exc:
             # ACP models a turn ending at a limit as a normal stop reason, not a request error.
@@ -872,8 +872,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             raise
 
         state.history = history
-        # Commit and persist this turn's updates alongside the history; a cancelled turn never
-        # reaches here, so only committed turns are persisted.
+        # Commit and persist this turn's updates alongside the history (a cancelled turn commits
+        # in its own handler above).
         if self._session_store is not None:
             state.transcript.extend(turn.updates)
             try:
@@ -887,7 +887,93 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                     'persisting ACP session %s was cancelled; durable state is now behind', state.session_id
                 )
                 stop_reason = 'cancelled'
+
+        stop_reason = await self._send_usage_update(turn, history, model_tracker.model, stop_reason)
+
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
+
+    async def _send_usage_update(
+        self,
+        turn: _TurnState,
+        history: list[ModelMessage],
+        run_model: Model | None,
+        stop_reason: schema.StopReason,
+    ) -> schema.StopReason:
+        """Send the committed history's context size with the serving model's context window.
+
+        Best-effort: the turn is already committed, so a client error does not fail it, and a cancel
+        landing here, as during the save, turns `stop_reason` into `cancelled`.
+        """
+        if run_model is None:
+            return stop_reason
+        window = resolve_context_window(run_model)
+        update = schema.UsageUpdate(
+            session_update='usage_update',
+            used=estimate_context_tokens(history),
+            size=window if window is not None else DEFAULT_CONTEXT_WINDOW,
+        )
+        try:
+            await turn.conn.session_update(session_id=turn.session_id, update=update)
+        except asyncio.CancelledError:
+            return 'cancelled'
+        except Exception:
+            pass
+        return stop_reason
+
+    async def _run_model_pass(
+        self,
+        state: SessionState[AgentDepsT],
+        turn: _TurnState,
+        model_hooks: Hooks[AgentDepsT],
+        run_input: list[UserContent] | None,
+        history: list[ModelMessage],
+        deferred_results: DeferredToolResults | None,
+        captured: list[ModelMessage],
+    ) -> AgentRunResult[object]:
+        config = state.config
+        with capture_run_messages() as pass_captured:
+            try:
+                async with self._agent.run_stream_events(
+                    run_input,
+                    message_history=history,
+                    deferred_tool_results=deferred_results,
+                    output_type=[self._agent.output_type, DeferredToolRequests],
+                    deps=config.deps,
+                    capabilities=[*(config.capabilities or ()), model_hooks],
+                    toolsets=config.toolsets,
+                    workspace=config.workspace,
+                    # Per-run override for the client's model config choice; `None` uses the
+                    # agent's own model, never mutating the shared agent. A `model_resolver` (if
+                    # given) maps the advertised id to a pre-built `Model` for ids `infer_model`
+                    # can't parse.
+                    model=self._resolve_run_model(state.model),
+                    usage_limits=self._usage_limits,
+                ) as stream:
+                    result = await self._forward_events(turn, stream)
+            finally:
+                captured[:] = pass_captured
+
+        assert result is not None, 'run_stream_events always yields a final result event'
+        return result
+
+    async def _commit_cancelled_turn(
+        self, state: SessionState[AgentDepsT], turn: _TurnState, history: list[ModelMessage]
+    ) -> None:
+        """Commit a cancelled turn's `history` and persist it, as a usage limit does.
+
+        The turn's tools may already have edited files. `history` is repaired, so calls that never
+        finished (including ones awaiting approval) are closed rather than replayed. A session closed
+        or reloaded meanwhile is discarded: committing would persist its orphaned history over the
+        live one. So is a turn cancelled before its prompt reached the run: the transcript would replay a
+        prompt the model never saw.
+        """
+        if self._sessions.get(state.session_id) is not state or history == state.history:
+            return
+        state.history = history
+        if self._session_store is not None:
+            state.transcript.extend(turn.updates)
+            with anyio.CancelScope(shield=True):
+                await self._persist(state)
 
     async def _forward_events(
         self, turn: _TurnState, stream: AsyncIterable[AgentStreamEvent | AgentRunResultEvent[object]]
@@ -915,7 +1001,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         Called when a turn ends early, so a client does not keep rendering a `pending`/`in_progress`
         tool call as running. Sent best-effort: the connection may already be going away. Recorded
         for the transcript only when `record` is set, for a turn that is still committed (one ended
-        by a usage limit); a cancelled or failed turn's transcript is never persisted.
+        by a usage limit or cancellation); a failed turn's transcript is never persisted.
         """
         for tool_call_id in turn.started - turn.resulted:
             field_meta: dict[str, object] | None = (

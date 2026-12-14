@@ -1007,7 +1007,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # Temporal runs a restored context in workflow code, and DBOS a restored context at all, only in a child workflow.
         if not (isinstance(ctx, DurableRunContext) and ctx.in_durable_context and ctx.agent is not None):
             return
-        if not _runs_child_workflows(ctx.agent):
+        if not runs_child_workflows(ctx.agent):
             return
         if (
             self._include_self
@@ -2166,7 +2166,7 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
     )
 
 
-def _runs_child_workflows(agent: AbstractAgent[Any, Any]) -> bool:
+def runs_child_workflows(agent: AbstractAgent[Any, Any]) -> bool:
     """Whether `agent` is bound to an engine that runs a `SubAgents` delegation as a child workflow."""
     durability = BaseDurabilityCapability.from_agent(agent)
     return durability is not None and durability.engine_spec.engine_name in ('Temporal', 'DBOS')

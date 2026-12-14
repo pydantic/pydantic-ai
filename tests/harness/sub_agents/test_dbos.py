@@ -464,19 +464,13 @@ async def test_a_durable_delegate_with_the_same_managed_layer_runs(
         assert await workflow() == 'parent done'
 
 
-async def test_a_managed_permissions_added_per_run_is_refused_in_the_workflow(dbos: DBOS) -> None:
-    """So the agent's own capabilities, which a child-workflow delegation reads, hold every managed `Permissions`."""
-    agent = Agent(
-        FunctionModel(_delegator),
-        name='dbos_per_run_managed',
-        deps_type=type(None),
-        capabilities=[DBOSDurability[None]()],
-    )
+async def test_a_managed_permissions_added_per_run_refuses_a_child_workflow_delegation(dbos: DBOS) -> None:
+    """A child workflow reads its agent's own capabilities, so a managed layer added per run can't reach it."""
 
     @DBOS.workflow(name='subagents_per_run_managed')
     async def workflow() -> str:
         managed = Permissions[None](managed_rules=[PermissionRule('deny', command='rm')])
-        return (await agent.run('Delegate it', capabilities=[managed])).output
+        return (await dbos_delegator.run('Delegate it', capabilities=[managed])).output
 
-    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(UserError, match='added per-run inside a DBOS workflow'):
+    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(UserError, match='child workflow'):
         await workflow()
