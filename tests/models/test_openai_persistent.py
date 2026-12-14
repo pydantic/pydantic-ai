@@ -7,10 +7,11 @@ and the paths a recording can't reach, such as expiry, background retrieval and 
 
 from __future__ import annotations as _annotations
 
+import asyncio
 from typing import Any, cast
 
 import pytest
-from cassetter import Cassette
+from cassetter import Cassette, RecordMode
 
 from pydantic_ai import (
     Agent,
@@ -231,6 +232,25 @@ async def test_persistent_reasoning_live(allow_model_requests: None, openai_api_
     assert all(body['store'] is False for body in bodies)
     replayed = [item for item in bodies[-1]['input'] if item.get('type') in TIMING_TYPES]
     assert replayed == first_run
+
+
+@pytest.mark.vcr
+async def test_persistent_reasoning_background_live(allow_model_requests: None, openai_api_key: str, vcr: Cassette):
+    """A background persistent turn keeps its timing items through suspension and retrieval."""
+    model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(api_key=openai_api_key))
+    agent = Agent(model)
+
+    async def sleep(delay: float) -> None:
+        if vcr.record_mode != RecordMode.NONE:  # pragma: no cover
+            await asyncio.sleep(delay)
+
+    with Agent.using_sleep(sleep):
+        result = await agent.run(
+            'Check the clock, then reply with only the current UTC hour as two digits.',
+            model_settings=DEADLINE | {'openai_background': True},
+        )
+    timing = {item['type'] for item in _timing_items(result.all_messages())}
+    assert timing >= {'reasoning_deadline', 'clock_call', 'clock_call_output'}
 
 
 def _timing_items(messages: list[ModelMessage]) -> list[dict[str, Any]]:
