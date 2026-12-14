@@ -1470,6 +1470,34 @@ def test_references_to_a_def_that_took_too_many_resolutions_do_not_resolve_it_ag
     assert len(resolutions) == 101 + (references - 1)
 
 
+def test_each_distinct_ref_that_takes_too_many_resolutions_is_counted_on_its_own(monkeypatch: pytest.MonkeyPatch):
+    """The limit is per outermost `$ref`, so wrapper defs in front of one over-budget chain each pay up to the limit."""
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
+    resolutions: list[object] = []
+    add = function_signature._InlineResolutions.add  # pyright: ignore[reportPrivateUsage]
+
+    def counting_add(self: Any, ref: Any) -> None:
+        resolutions.append(ref)
+        add(self, ref)
+
+    monkeypatch.setattr('pydantic_ai.function_signature._InlineResolutions.add', counting_add)
+    wrappers = 5
+    defs = _doubling_defs('B', 10, lambda ref: ref)
+    defs.update({f'W{k}': {'anyOf': [_ref('B0'), {'type': 'null'}]} for k in range(wrappers)})
+    sig = FunctionSignature.from_schema(
+        name='wrappers',
+        parameters_schema={
+            'type': 'object',
+            'properties': {f'p{k}': _ref(f'W{k}') for k in range(wrappers)},
+            'required': [f'p{k}' for k in range(wrappers)],
+            '$defs': defs,
+        },
+    )
+    assert {str(param.type) for param in sig.params.values()} == {'Any'}
+    # Each wrapper is its own outermost `$ref` and takes 101 resolutions to pass the limit.
+    assert len(resolutions) == wrappers * 101
+
+
 def test_recursive_non_object_type_ref_renders_any():
     """A self-referential non-object def has no TypedDict to name, so the cycle renders as `Any`."""
     sig = FunctionSignature.from_schema(

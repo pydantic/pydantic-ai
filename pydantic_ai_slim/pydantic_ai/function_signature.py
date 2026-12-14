@@ -653,7 +653,7 @@ class _InlineResolutions:
 # once it takes more than `_MAX_INLINE_RESOLUTIONS`: the count follows the resolution itself, so a `$ref` the
 # resolution skips or cuts short counts nothing, and the values in a def that the resolution does not render count
 # nothing either.
-_inlined_values: ContextVar[_InlineResolutions | None] = ContextVar('_inlined_values', default=None)
+_inline_resolutions: ContextVar[_InlineResolutions | None] = ContextVar('_inline_resolutions', default=None)
 
 
 @dataclass
@@ -924,11 +924,11 @@ def _ref_to_expr(
                 # A self-referential non-object def has no finite inline expression and no
                 # TypedDict to name, so `Any` keeps the rendered signature self-contained.
                 return _ANY
-            outer = _inlined_values.get()
+            outer = _inline_resolutions.get()
             registered = len(referenced_types)
             token = _resolving_refs.set(resolving | {ref_name})
             resolutions = outer or _InlineResolutions()
-            values_token = _inlined_values.set(resolutions)
+            resolutions_token = _inline_resolutions.set(resolutions)
             inline_ref = (id(referenced_types), ref_name, resolving)
             try:
                 resolutions.add(inline_ref)
@@ -936,7 +936,7 @@ def _ref_to_expr(
             except _InlineResolutionsExceeded:
                 return _over_budget_ref_to_expr(outer, referenced_types, registered, inline_ref)
             finally:
-                _inlined_values.reset(values_token)
+                _inline_resolutions.reset(resolutions_token)
                 _resolving_refs.reset(token)
     # Return the TypeSignature object if available, otherwise the name
     if ref_name in referenced_types:
@@ -1104,7 +1104,7 @@ def _build_and_register_type(
     placeholder = TypeSignature(name=name)
     referenced_types[name] = placeholder
     # A type built once under its own name adds nothing to the `$ref` it is first reached from, unless `counted`.
-    token = _inlined_values.set(_inlined_values.get() if counted else None)
+    token = _inline_resolutions.set(_inline_resolutions.get() if counted else None)
     try:
         built = _build_type_signature(name, schema, defs, referenced_types, tool_name, path)
     except _InlineResolutionsExceeded:
@@ -1113,7 +1113,7 @@ def _build_and_register_type(
         _abandoned_types.get().unfinished.append(referenced_types.pop(name))
         raise
     finally:
-        _inlined_values.reset(token)
+        _inline_resolutions.reset(token)
     placeholder.fields = built.fields
     placeholder.description = built.description
     return placeholder
