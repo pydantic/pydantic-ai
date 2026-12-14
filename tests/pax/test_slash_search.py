@@ -1,4 +1,7 @@
-"""Slash-to-search over termflow menus."""
+"""Slash-to-search over termflow menus.
+
+Unit tests, not VCR tests: they drive a local termflow menu with scripted keys and make no model or provider request.
+"""
 
 from io import StringIO
 
