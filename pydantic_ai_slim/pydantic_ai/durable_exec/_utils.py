@@ -280,7 +280,7 @@ class DurableModel(WrapperModel):
         compact_messages_segment: Callable[[ModelRequestContext, str | None], Awaitable[ModelResponse]],
         cancel_suspended_response_segment: Callable[[ModelResponse], Awaitable[None]],
         count_tokens_segment: SegmentExecutor[RequestUsage],
-        durable_model_id: str | None = None,
+        durable_model_id: str | None,
     ):
         super().__init__(wrapped)
         self._request_segment = request_segment

@@ -1127,8 +1127,10 @@ composite, resolved in workflow code, so it works under Temporal too.
 > nested summarizer's model call: under Temporal it failed in the workflow sandbox, and on DBOS,
 > Prefect and the Harness engines it ran in workflow code. A durable run whose `TieredCompaction` or
 > `FallbackCompaction` has no `id` and holds such a strategy raises `UserError` until you pass one.
-> Let in-flight workflows that compacted through a nested summarizer finish on the earlier version
-> before upgrading workers.
+> A workflow recorded on an earlier release replays its nested strategies inline as it recorded
+> them on Temporal, DBOS and Absurd. Prefect, AWS Lambda, Azure Durable Task, Hatchet and pgtask
+> can't tell such a workflow apart yet, so let in-flight workflows there that compacted through a
+> nested durable strategy finish on the earlier version before upgrading workers.
 
 ## Cache tradeoff (read before using `ClearToolResults`)
 

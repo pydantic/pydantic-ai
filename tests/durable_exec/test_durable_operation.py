@@ -1828,6 +1828,7 @@ async def test_temporal_compaction_payload_round_trips_live_durable_model() -> N
         compact_messages_segment=compact_segment,
         cancel_suspended_response_segment=cancel_segment,
         count_tokens_segment=count_segment,
+        durable_model_id=None,
     )
     agent = Agent(TestModel(), name='compact-converter', capabilities=[TemporalDurability()])
     durability = TemporalDurability.from_agent(agent)
@@ -2030,6 +2031,7 @@ async def test_durable_model_compact_messages_dispatches_operation(
         compact_messages_segment=compact_messages_segment,
         cancel_suspended_response_segment=unused_cancel,
         count_tokens_segment=unused_count,
+        durable_model_id=None,
     )
     request_context = ModelRequestContext(
         model=model,
@@ -2075,6 +2077,7 @@ async def test_durable_model_replays_streamed_segment_results() -> None:
         compact_messages_segment=unused_compact,
         cancel_suspended_response_segment=unused_cancel,
         count_tokens_segment=unused_count,
+        durable_model_id=None,
     )
 
     replays: list[tuple[list[ModelResponseStreamEvent], ModelResponse]] = []
@@ -2149,6 +2152,7 @@ async def test_durable_model_replays_a_resolved_output_mode_as_the_answering_mod
         compact_messages_segment=unused_compact,
         cancel_suspended_response_segment=unused_cancel,
         count_tokens_segment=unused_count,
+        durable_model_id=None,
     )
     parameters = ModelRequestParameters(
         output_mode='auto', output_tools=[ToolDefinition(name='final_result', kind='output')], allow_text_output=True

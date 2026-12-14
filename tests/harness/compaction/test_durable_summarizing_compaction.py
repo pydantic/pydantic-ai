@@ -42,6 +42,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
     CompactionReceiptPart,
@@ -1068,3 +1069,60 @@ async def test_nested_summarizer_uses_hook_routed_registered_model(dbos: DBOS) -
         ('hook_backup', 'summary', {'x-endpoint': 'hook-backup'}),
         ('hook_backup', 'conversation', {'x-endpoint': 'hook-backup'}),
     ]
+
+
+def _spending_summarizer(label: str, input_tokens: int) -> SummarizingCompaction[None]:
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        _nested_summary_calls.append(label)
+        return ModelResponse(parts=[TextPart(f'{label} summary')], usage=RequestUsage(input_tokens=input_tokens))
+
+    return SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1)
+
+
+_spending_tiers_agent = _nested_agent(
+    'nested_spending_tiers',
+    TieredCompaction(
+        tiers=[_spending_summarizer('costly', 1_000), _spending_summarizer('next', 10)], target_tokens=1, id='tiers'
+    ),
+)
+
+
+@DBOS.workflow(name='nested_spending_tiers')
+async def _spending_tiers() -> str:
+    limits = UsageLimits(input_tokens_limit=1_500)
+    return (await _spending_tiers_agent.run('continue', message_history=_nested_history(), usage_limits=limits)).output
+
+
+async def test_a_later_tier_counts_an_earlier_tiers_spend_once(dbos: DBOS) -> None:
+    """DBOS runs the step in the workflow's task, so the earlier tiers' spend reaches it both as an argument and in context."""
+    _nested_summary_calls.clear()
+    with SetWorkflowID(str(uuid.uuid4())):
+        await _spending_tiers()
+    assert _nested_summary_calls == ['costly', 'next']
+
+
+async def test_a_workflow_recorded_before_nested_operations_replays_them_inline(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow recorded while nested strategies ran inline keeps that path, so its steps still line up.
+
+    Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it.
+    """
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    _nested_summary_calls.clear()
+    workflow_id = str(uuid.uuid4())
+    with monkeypatch.context() as patch:
+        patch.setattr(DBOS, 'patch_async', before_the_patch)
+        with SetWorkflowID(workflow_id):
+            summaries = await _tiered()
+    recorded = await dbos.list_workflow_steps_async(workflow_id)
+    steps = [step['function_name'] for step in recorded]
+    assert not [step for step in steps if '__capability__' in step]
+
+    handle = await DBOS.fork_workflow_async(workflow_id, recorded[-1]['function_id'] + 1)
+    assert await handle.get_result() == summaries
+    forked = [step['function_name'] for step in await dbos.list_workflow_steps_async(handle.workflow_id)]
+    assert forked == steps

@@ -1330,8 +1330,8 @@ async def run_summary_chunks(
             written = await run_prompt(prompt, sum_usage(prior) if prior else None)
             summary = written.text
             created_at = written.created_at
-            if written.usage is not None:  # pragma: no branch
-                chunk_usages.append(written.usage)
+            assert written.usage is not None, 'a summary written in this release carries its usage'
+            chunk_usages.append(written.usage)
             calls += written.summary_calls
             if start == len(messages):
                 break

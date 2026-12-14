@@ -87,6 +87,20 @@ def spent_earlier(usages: Sequence[RequestUsage]) -> Generator[None]:
 
 
 @contextmanager
+def spent_earlier_only(usage: RequestUsage | None) -> Generator[None]:
+    """Count exactly *usage* as spent earlier within it, as in a durable operation given what workflow code counted.
+
+    An engine that runs the operation in the workflow's own task carries `spent_earlier` in, so adding to it would
+    count the earlier steps twice.
+    """
+    token = _spent_earlier.set(usage)
+    try:
+        yield
+    finally:
+        _spent_earlier.reset(token)
+
+
+@contextmanager
 def untraced() -> Generator[None]:
     """Run handlers without their own `compact_messages` spans, for a compaction that's recorded when it's applied."""
     token = _traced.set(True)

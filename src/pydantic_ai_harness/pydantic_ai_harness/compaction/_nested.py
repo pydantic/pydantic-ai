@@ -9,6 +9,7 @@ operations runs via `compact_strategy`. Every other strategy, receipts and all, 
 
 from __future__ import annotations
 
+from abc import abstractmethod
 from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -25,6 +26,7 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch, get_durable_operation_marker
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
     AgentRunError,
     UserError,
@@ -39,7 +41,7 @@ from pydantic_ai_harness.compaction._handler import (
     current_spent_earlier,
     is_manual,
     latest_compaction,
-    spent_earlier,
+    spent_earlier_only,
     sum_usage,
     untraced,
 )
@@ -58,6 +60,8 @@ _route: ContextVar[tuple[ComposingCompaction[Any], tuple[int, ...]] | None] = Co
 )
 """The outermost composite and the path to the composite running now, while a nested composite runs."""
 
+
+_NESTED_OPERATIONS_PATCH = 'pydantic_ai_harness.compaction.nested_operations'
 
 _RECORDED_ATTRIBUTES = ('status_code', 'model_name')
 """The only exception attributes a failure keeps: provider bodies and messages stay out of workflow history."""
@@ -163,6 +167,11 @@ def _is_summarizer(strategy: AbstractCapability[AgentDepsT]) -> TypeIs[Summarizi
     return isinstance(strategy, SummarizingCompaction)
 
 
+def _runs_as_summarizer(strategy: AbstractCapability[AgentDepsT]) -> TypeIs[SummarizingCompaction[AgentDepsT]]:
+    """A `SummarizingCompaction` whose `compact_history` isn't overridden, so its prompts can run one by one."""
+    return _is_summarizer(strategy) and type(strategy).compact_history is SummarizingCompaction.compact_history
+
+
 def _is_model(model: object) -> TypeIs[Model[Any]]:
     return isinstance(model, Model)
 
@@ -170,12 +179,12 @@ def _is_model(model: object) -> TypeIs[Model[Any]]:
 def _restore_result(result: CompactionResult, given: Sequence[ModelMessage]) -> CompactionResult:
     """Re-attach live kept messages from *given* and point `result.part` at its object in `result.messages`."""
     messages = list(result.messages)
-    if result.kept_from is not None:  # pragma: no branch
+    if result.kept_from is not None:
         kept = len(messages) - result.kept_from
-        if 0 < kept <= len(given):  # pragma: no branch
+        if 0 < kept <= len(given):
             messages[result.kept_from :] = given[-kept:]
     latest = latest_compaction(messages)
-    part = latest[1] if latest is not None and latest[1] == result.part else result.part  # pragma: no branch
+    part = latest[1] if latest is not None and latest[1] == result.part else result.part
     return replace(result, messages=messages, part=part)
 
 
@@ -186,12 +195,12 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
     # holds a strategy whose operations need recording.
     _durable_operations_need_id: ClassVar[bool] = False
 
-    def _nested_strategies(self) -> Sequence[AbstractCapability[AgentDepsT]]:
-        raise NotImplementedError  # pragma: no cover
+    @abstractmethod
+    def _nested_strategies(self) -> Sequence[AbstractCapability[AgentDepsT]]: ...
 
+    @abstractmethod
     def _handled_errors(self) -> tuple[type[Exception], ...]:
         """The exceptions this composite handles when a nested strategy raises them."""
-        raise NotImplementedError  # pragma: no cover
 
     def _holds_durable_strategy(self) -> bool:
         return any(
@@ -235,10 +244,13 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
                 return await strategy.compact_history(ctx, request)
             finally:
                 _route.reset(token)
-        if _is_summarizer(strategy) and durable_operation_dispatch(ctx, root, 'summarize_strategy') is not None:
-            return await root._compact_nested_summarizer(ctx, strategy, path, request)
-        if not _has_durable_operations(strategy) or durable_operation_dispatch(ctx, root, 'compact_strategy') is None:
+        operation = 'summarize_strategy' if _runs_as_summarizer(strategy) else 'compact_strategy'
+        recorded = _has_durable_operations(strategy) and durable_operation_dispatch(ctx, root, operation) is not None
+        # A run recorded before these operations existed ran the strategy inline, and replays that way.
+        if not recorded or not await replay_patched(ctx, _NESTED_OPERATIONS_PATCH):
             return await strategy.compact_history(ctx, request)
+        if _runs_as_summarizer(strategy):
+            return await root._compact_nested_summarizer(ctx, strategy, path, request)
         conversation = request.conversation_request
         result = await root._compact_strategy(
             context_for_compaction(ctx, request),
@@ -321,13 +333,14 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         assert _is_summarizer(strategy), '`summarize_strategy` only runs a `SummarizingCompaction`'
         handled = self._summary_handled_errors(path, reason)
         try:
-            return await run_summary_prompt(
-                strategy,
-                ctx,
-                prompt,
-                inherited_settings=inherited_settings,
-                uncounted_usage=spent,
-            )
+            with spent_earlier_only(None):
+                return await run_summary_prompt(
+                    strategy,
+                    ctx,
+                    prompt,
+                    inherited_settings=inherited_settings,
+                    uncounted_usage=spent,
+                )
         except handled as error:
             return StrategyFailure.record(error)
 
@@ -367,7 +380,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         )
         handled = self._handled_errors_along(path)
         try:
-            with untraced(), spent_earlier([spent] if spent is not None else ()), receipts_resolved(receipts):
+            with untraced(), spent_earlier_only(spent), receipts_resolved(receipts):
                 return await strategy.compact_history(ctx, request)
         except handled as error:
             return StrategyFailure.record(error)
