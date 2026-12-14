@@ -337,6 +337,18 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return any(c.defer_loading is not True and c._can_supply_model for c in self._dispatch)
 
     @property
+    def _can_wrap_model(self) -> bool:
+        return type(self).get_wrapper_model is not CombinedCapability.get_wrapper_model or any(
+            c.defer_loading is not True and c._can_wrap_model for c in self._dispatch
+        )
+
+    @property
+    def _can_wrap_toolset(self) -> bool:
+        return type(self).get_wrapper_toolset is not CombinedCapability.get_wrapper_toolset or any(
+            c.defer_loading is not True and c._can_wrap_toolset for c in self._dispatch
+        )
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         return any(c.has_wrap_run_event_stream for c in self._dispatch)
 
@@ -465,8 +477,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             for source in capability._lowered_instruction_sources()
         ]
         if type(self).get_instructions is CombinedCapability.get_instructions:
-            return children
-        return [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+            sources = children
+        else:
+            sources = [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+        if self.defer_loading is True:
+            # A deferred group's members stay classified as lowered, so loading the group never promotes their text to
+            # the group's authority, but each states its block only once the group is loaded.
+            return [replace(source, gate=self) for source in sources]
+        return sources
 
     def get_model_settings(self) -> ModelSettings | Callable[[RunContext[AgentDepsT]], ModelSettings] | None:
         # Collect settings in order, preserving each capability's position in the merge chain.
