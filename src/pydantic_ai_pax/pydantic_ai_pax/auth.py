@@ -285,11 +285,12 @@ class CodexAuth:
         login_timeout: float = 300,
         providers: dict[str, OpenAICodexProvider] | None = None,
         hold: Callable[[OpenAICodexProvider], Awaitable[OpenAICodexProvider]] | None = None,
+        release: Callable[[OpenAICodexProvider], Awaitable[None]] | None = None,
     ) -> None:
         """Defer all credential access until login or a Codex request; `read_line` defaults to one under `console`.
 
         `providers` is the cache the process's sessions share, so each account refreshes its tokens once;
-        `hold` keeps one entry on each provider until the process closes.
+        `hold` keeps one entry on each provider until the process closes, and `release` closes one `forget` drops.
         """
         self.console = console
         self.read_line = read_line or partial(line_input.read_line, console=console, hidden=True)
@@ -297,6 +298,7 @@ class CodexAuth:
         self.source = CodexCredentials()
         self._providers: dict[str, OpenAICodexProvider] = {} if providers is None else providers
         self._hold = hold
+        self._release = release
 
     @property
     def provider(self) -> OpenAICodexProvider | None:
@@ -326,7 +328,7 @@ class CodexAuth:
             if credentials is None:
                 return SignInCancelled(f'{who} sign-in cancelled.')
             await source.save_login(credentials)
-            self.forget(name)
+            await self.forget(name)
             return await anyio.to_thread.run_sync(self._connected, name, profile)
         self.console.print(
             f'Sign in to {who} in your browser. Waiting up to five minutes.', style=theme.color(theme.INFO)
@@ -347,7 +349,7 @@ class CodexAuth:
             with fail_after(self.login_timeout):
                 credentials = await self._receive(flow)
             await source.save_login(credentials)
-            self.forget(name)
+            await self.forget(name)
         except TimeoutError:
             raise UserError(f'Codex login timed out. Run /login {name} to try again.') from None
         finally:
@@ -428,10 +430,12 @@ class CodexAuth:
             if text := text.strip():
                 return await flow.exchange_code(code_from_paste(text=text, state=flow.state))
 
-    def forget(self, account: str) -> None:
-        """Drop an account's cached providers after it signs in or out, so the next request reads its sign-in."""
+    async def forget(self, account: str) -> None:
+        """Drop and release an account's cached providers after it signs in or out, so the next request reads its sign-in."""
         for key in [key for key in self._providers if key.partition(' ')[0] == account]:
-            del self._providers[key]
+            provider = self._providers.pop(key)
+            if self._release is not None:
+                await self._release(provider)
 
     async def hold_provider(self, provider: OpenAICodexProvider) -> OpenAICodexProvider:
         """Hold one entry on `provider` for the owning process's lifetime, when a hold hook is wired."""

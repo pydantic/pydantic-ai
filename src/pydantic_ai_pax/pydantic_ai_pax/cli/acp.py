@@ -396,6 +396,7 @@ async def _open_session_agent(
         settings=lambda: effective,
         codex_providers=codex.providers,
         hold_codex_provider=codex.hold,
+        release_codex_provider=codex.release,
     )
     loader: SessionPlugins[None]
     model_defaults = ModelDefaults[None](

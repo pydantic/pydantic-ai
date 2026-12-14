@@ -2,9 +2,10 @@
 
 import io
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
+import httpx2
 import keyring
 import pytest
 from pydantic import ValidationError
@@ -36,7 +37,7 @@ from pydantic_ai_pax.models.accounts import (
     remember,
     sign_out,
 )
-from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.models.resolver import CodexProviderHold, ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginLogin
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -58,6 +59,15 @@ from tests.pax.menu_script import Script, make_context, pick, typed
 from tests.pax.test_plugin_menu import FakeMenu, unstyled
 
 CODEX = json.dumps({'access_token': 'a', 'refresh_token': 'r', 'account_id': 'x'})
+
+
+def recorder(seen: list[str]) -> Callable[[str], Awaitable[None]]:
+    """An async callback that appends each value it is called with to `seen`."""
+
+    async def record(value: str) -> None:
+        seen.append(value)
+
+    return record
 
 
 def store_at(tmp_path: Path) -> SettingsStore:
@@ -486,7 +496,9 @@ async def test_open_accounts_menu_adds_signs_in_renames_and_signs_out(tmp_path: 
         texts=['account-2', 'broken', 'Personal'],
     )
     assert await rename_account(store, default, ScriptedDialogs([Back()])) == ''
-    result = await open_accounts_menu(store, login=login, plugins=dict, forget=forgotten.append, runners=script.runners)
+    result = await open_accounts_menu(
+        store, login=login, plugins=dict, forget=recorder(forgotten), runners=script.runners
+    )
     assert logins == [['openai-codex@account-2'], ['openai-codex'], ['openai-codex@broken']]
     assert result.splitlines() == [
         'Signed in as openai-codex@account-2.',
@@ -509,7 +521,7 @@ async def test_open_accounts_menu_reports_an_account_it_cannot_add(tmp_path: Pat
     script = menu_script([pick('add'), MenuResult(cancelled=True)], choices=[pick('solo')])
     plugins = {'solo': plugin_login(name='solo', profiles=False, models=())}
     assert await open_accounts_menu(
-        store, login=login, plugins=lambda: plugins, forget=print, runners=script.runners
+        store, login=login, plugins=lambda: plugins, forget=recorder([]), runners=script.runners
     ) == ('No changes.')
 
 
@@ -618,9 +630,24 @@ async def test_accounts_command_opens_the_menu(tmp_path: Path, monkeypatch: pyte
 async def test_signing_out_drops_the_cached_codex_provider() -> None:
     auth = CodexAuth(Console(file=io.StringIO()))
     work = (await auth.model('openai-codex@work:gpt-6')).provider
-    auth.forget('openai-codex@work')
-    auth.forget('openai-codex@never')
+    await auth.forget('openai-codex@work')
+    await auth.forget('openai-codex@never')
     assert (await auth.model('openai-codex@work:gpt-6')).provider is not work
+
+
+async def test_signing_out_closes_the_dropped_codex_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Bypass `track_httpx_clients`' per-test client cache so each provider gets its own distinct HTTP client.
+    monkeypatch.setattr('pydantic_ai.providers._oauth_provider.create_async_httpx2_client', httpx2.AsyncClient)
+    async with CodexProviderHold({}) as codex:
+        auth = CodexAuth(Console(file=io.StringIO()), providers=codex.providers, hold=codex.hold, release=codex.release)
+        held = (await auth.hold_provider(auth.account_provider('openai-codex@work'))).client
+        unheld = auth.account_provider('openai-codex@work', 'https://codex.example').client
+        kept = (await auth.hold_provider(auth.account_provider('openai-codex'))).client
+        await auth.forget('openai-codex@work')
+        assert held.is_closed()
+        assert unheld.is_closed()
+        assert not kept.is_closed()
+    assert kept.is_closed()
 
 
 async def test_a_chain_can_pool_accounts_before_another_provider(tmp_path: Path) -> None:
@@ -885,7 +912,7 @@ async def test_a_listed_account_is_never_offered_a_move(tmp_path: Path) -> None:
     async def sign_in(target: str, dialogs: Dialogs) -> str:
         raise AssertionError(target)  # pragma: no cover
 
-    menu = accounts_settings_menu(store, sign_in=sign_in, plugins=dict, forget=print, listed=LISTED.accounts)
+    menu = accounts_settings_menu(store, sign_in=sign_in, plugins=dict, forget=recorder([]), listed=LISTED.accounts)
     offered: dict[str, list[str]] = {}
     for key in ('openai-codex@work', 'openai-codex@home'):
         dialogs = ScriptedDialogs([Back()])

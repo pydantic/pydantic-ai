@@ -33,7 +33,7 @@ from pydantic_ai_pax.ui.menus import account_usage, accounts_menu
 from pydantic_ai_pax.ui.menus.account_usage import UsageBoard
 from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, open_accounts_menu
 from tests.pax.menu_script import pick
-from tests.pax.test_accounts import CODEX, menu_script, plugin_login, signed, store_at
+from tests.pax.test_accounts import CODEX, menu_script, plugin_login, recorder, signed, store_at
 
 NOW = datetime(2026, 10, 5, 12, tzinfo=UTC)
 RESPONSE = Callable[[httpx2.Request], httpx2.Response]
@@ -311,7 +311,7 @@ async def test_open_accounts_menu_loads_usage_and_stops_when_it_closes(tmp_path:
     script = menu_script([MenuResult(item=MenuItem('default', value=default)), MenuResult(cancelled=True)])
     with anyio.fail_after(5):
         message = await open_accounts_menu(
-            store, login=login, plugins=lambda: {}, forget=lambda _: None, usage=usage, runners=script.runners
+            store, login=login, plugins=lambda: {}, forget=recorder([]), usage=usage, runners=script.runners
         )
     assert message == 'Signed in as openai-codex.'
     # Each account loads once; signing in again fetches that account afresh.
@@ -395,7 +395,7 @@ async def test_signing_out_stops_that_accounts_fetch_before_deleting_its_login(t
             store,
             login=login,
             plugins=lambda: {},
-            forget=lambda _: None,
+            forget=recorder([]),
             usage=lambda item: holds,
             runners=script.runners,
         )
