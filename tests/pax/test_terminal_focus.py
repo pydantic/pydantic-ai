@@ -15,6 +15,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from pydantic import JsonValue
 from rich.console import Console
+from termflow.tui.completion import Completion
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent
@@ -1561,15 +1562,27 @@ async def test_showing_another_session_leaves_none_of_the_hidden_sessions_editor
         (entry,) = editor.queued_prompts()
         editor.edit_queue_entry(entry)
         editor.buffer.replace('edited')
+        editor.search('ctrl-r')
         editor.submit(KeyboardInterrupt())
         editor.wake()
         editor.feed('ctrl-x')
         editor.queue_panel.open, editor.delivery.active, editor.notice = True, True, 'notice'
+        editor._recall_queue, editor._recall_target = [entry], entry  # pyright: ignore[reportPrivateUsage]
+        editor._completions, editor._last_escape = [Completion('x')], 0.0  # pyright: ignore[reportPrivateUsage]
         editor.calibration.start()
         terminal.attach(other)
-        assert editor.drafts == ('',)
+        assert editor.drafts == ('',) and editor.buffer.search is None
         assert not (editor.queue_panel.open or editor.delivery.active or editor.calibration.test or editor.notice)
-        assert not (editor._chord_prefix or editor._submissions)  # pyright: ignore[reportPrivateUsage]
+        assert not (
+            editor._chord_prefix  # pyright: ignore[reportPrivateUsage]
+            or editor._submissions  # pyright: ignore[reportPrivateUsage]
+            or editor._wake_pending  # pyright: ignore[reportPrivateUsage]
+            or editor._last_escape is not None  # pyright: ignore[reportPrivateUsage]
+            or editor._completions  # pyright: ignore[reportPrivateUsage]
+            or editor._recall_queue  # pyright: ignore[reportPrivateUsage]
+            or editor._recall_target  # pyright: ignore[reportPrivateUsage]
+            or editor._search_target  # pyright: ignore[reportPrivateUsage]
+        )
         assert home.queued == 1 and home._inbox.take_wake()  # pyright: ignore[reportPrivateUsage]
         editor.accept()
         assert editor.buffer.text == '', 'no hidden draft comes back'
