@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import inspect
 import json
@@ -13,17 +14,26 @@ import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
-from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
-from unittest.mock import Mock
 
+import anyio
 import pydantic_core
 import pytest
 from griffe import Docstring
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    WithJsonSchema,
+)
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
-from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema
+from pydantic_core import PydanticSerializationError, core_schema
 from pytest import LogCaptureFixture
 from typing_extensions import TypedDict
 
@@ -31,7 +41,8 @@ from pydantic_ai import (
     Agent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
-    CombinedToolset,
+    ConcurrencyLimit,
+    ConcurrencyLimiter,
     EndStrategy,
     ExternalToolset,
     FunctionToolset,
@@ -53,10 +64,11 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls, Hooks, IncludeToolReturnSchemas, PrepareTools
+from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls, IncludeToolReturnSchemas, PrepareTools
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    ConcurrencyLimitExceeded,
     EnumDocstringsUnavailableWarning,
     ModelRetry,
     PydanticAIDeprecationWarning,
@@ -68,10 +80,13 @@ from pydantic_ai.messages import (
     DeferredToolResultsEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelMessagesTypeAdapter,
+    ModelRequestPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import (
     DeferredToolCallResult,
     DeferredToolRequests,
@@ -82,12 +97,215 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
-from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
+from ._timeouts import READINESS_WAIT_TIMEOUT
+from .capability_models import build_run_context
 from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
+
+
+@pytest.mark.parametrize(
+    ('execution_mode', 'max_concurrent', 'expected_peak'),
+    [
+        ('parallel', None, 6),
+        ('parallel', 2, 2),
+        ('parallel_ordered_events', 2, 2),
+        ('sequential', 2, 1),
+    ],
+)
+async def test_max_tool_concurrency(
+    execution_mode: Literal['parallel', 'sequential', 'parallel_ordered_events'],
+    max_concurrent: int | None,
+    expected_peak: int,
+) -> None:
+    """The numeric bound caps actual concurrent tool bodies and composes with execution modes.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work', {'value': value}) for value in range(6)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), max_tool_concurrency=max_concurrent)
+
+    @agent.tool_plain
+    async def work(value: int) -> int:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return value
+
+    with agent.parallel_tool_call_execution_mode(execution_mode):
+        await agent.run('run tools')
+
+    assert peak == expected_peak
+
+
+@pytest.mark.parametrize('shared', [False, True])
+async def test_max_tool_concurrency_across_runs(shared: bool) -> None:
+    """Config values are per-run while explicit limiter instances are shared.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+    attempts = 0
+    changed = asyncio.Condition()
+    release = asyncio.Event()
+
+    class CountingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            nonlocal attempts
+            async with changed:
+                attempts += 1
+                changed.notify_all()
+            await super().acquire(source)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work') for _ in range(3)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    shared_limiter = CountingLimiter(2)
+    agent = Agent(FunctionModel(model), max_tool_concurrency=shared_limiter if shared else 2)
+
+    @agent.tool_plain
+    async def work() -> None:
+        nonlocal active, peak
+        async with changed:
+            active += 1
+            peak = max(peak, active)
+            changed.notify_all()
+        await release.wait()
+        active -= 1
+
+    runs = asyncio.gather(agent.run('first'), agent.run('second'))
+    # Hold every started call until the limits are saturated: with per-run limits both runs run two calls each; with
+    # the shared limiter all six calls have asked it for a slot and two got one, so none can start before release.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with changed:
+            if shared:
+                await changed.wait_for(lambda: attempts == 6 and active == 2)
+            else:
+                await changed.wait_for(lambda: active == 4)
+    release.set()
+    await runs
+
+    assert peak == (2 if shared else 4)
+
+
+@pytest.mark.parametrize(('max_concurrent', 'expected_peak'), [(None, 2), (1, 1)])
+async def test_max_tool_concurrency_counts_output_tools(max_concurrent: int | None, expected_peak: int) -> None:
+    """With `end_strategy='exhaustive'`, an output tool runs alongside function tools and takes a slot like them.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    async def occupy_slot() -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+
+    async def finish(value: int) -> int:
+        await occupy_slot()
+        return value
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work'), ToolCallPart('finish', {'value': 1})])
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(finish, name='finish'),
+        end_strategy='exhaustive',
+        max_tool_concurrency=max_concurrent,
+    )
+
+    @agent.tool_plain
+    async def work() -> None:
+        await occupy_slot()
+
+    result = await agent.run('run tools')
+
+    assert result.output == 1
+    assert peak == expected_peak
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful'])
+async def test_max_tool_concurrency_slot_sources(end_strategy: EndStrategy) -> None:
+    """Output tools take a slot under every end strategy, and a made-up tool name reaches the limiter as `tool:unknown`.
+
+    Not a VCR test: it records what a limiter is asked for, which a recording doesn't exercise.
+    """
+    sources: list[str] = []
+
+    class RecordingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            sources.append(source)
+            await super().acquire(source)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('made_up_tool')])
+        return ModelResponse(parts=[ToolCallPart('finish', {'value': 1})])
+
+    async def finish(value: int) -> int:
+        return value
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(finish, name='finish'),
+        end_strategy=end_strategy,
+        max_tool_concurrency=RecordingLimiter(1),
+    )
+
+    result = await agent.run('run tools')
+
+    assert result.output == 1
+    assert sources == ['tool:unknown', 'tool:finish']
+
+
+async def test_max_tool_concurrency_queue_limit_fails_the_run() -> None:
+    """A `ConcurrencyLimit` whose queue is full fails the run with `ConcurrencyLimitExceeded` from the tool call.
+
+    Not a VCR test: the queue fills only while running calls hold their slots, which a recording can't arrange.
+    """
+    hold = asyncio.Event()
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work') for _ in range(6)])
+
+    agent = Agent(FunctionModel(model), max_tool_concurrency=ConcurrencyLimit(2, max_queued=1))
+    started = 0
+
+    @agent.tool_plain
+    async def work() -> None:
+        nonlocal started
+        started += 1
+        await hold.wait()
+
+    with pytest.raises(ConcurrencyLimitExceeded):
+        await agent.run('run tools')
+    # The two running calls hold their slots and the third waits in the queue, so the fourth finds the queue full and
+    # fails the run before any slot frees up.
+    assert started == 2
+
+
+def test_max_tool_concurrency_requires_positive_limit() -> None:
+    """A zero limit is rejected when the agent is built. Not a VCR test: no request is made."""
+    with pytest.raises(UserError, match='max_running must be >= 1'):
+        Agent(TestModel(), max_tool_concurrency=0)
 
 
 def test_tool_no_ctx():
@@ -5239,593 +5457,6 @@ def test_args_validator_single_base_model_arg():
     assert isinstance(validator_calls[0], MyArgs)
 
 
-@pytest.mark.parametrize('is_async', [False, True])
-@pytest.mark.parametrize('nums_input', [[], [1, 2, 3]])
-def test_args_validator_var_positional_tool_signature_matches(is_async: bool, nums_input: list[int]):
-    received_args: list[tuple[int, ...]] = []
-    after_hook_args: list[dict[str, Any]] = []
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('sum_numbers', {'nums': nums_input})])
-        return ModelResponse(parts=[TextPart('done')])
-
-    def sync_validate(ctx: RunContext[object], *nums: int) -> None:
-        received_args.append(nums)
-
-    async def async_validate(ctx: RunContext[object], *nums: int) -> None:
-        received_args.append(nums)
-
-    hooks = Hooks()
-
-    @hooks.on.after_tool_execute
-    async def check_args(
-        ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
-    ) -> Any:
-        after_hook_args.append(args)
-        return result
-
-    agent = Agent(FunctionModel(call_model), capabilities=[hooks])
-
-    @agent.tool(args_validator=async_validate if is_async else sync_validate)
-    def sum_numbers(ctx: RunContext[object], *nums: int) -> int:
-        return sum(nums)
-
-    result = agent.run_sync('sum the numbers')
-    assert result.output == 'done'
-    assert received_args == [tuple(nums_input)]
-    assert after_hook_args == [{'nums': nums_input}]
-
-
-@pytest.mark.parametrize(
-    ('tool_args', 'expected_validator', 'expected_total'),
-    [
-        ({'a': 10, 'nums': []}, (10, 5, ()), 15),
-        ({'a': 10, 'b': 20, 'nums': []}, (10, 20, ()), 30),
-        ({'a': 10, 'nums': [3, 4]}, (10, 5, (3, 4)), 22),
-        ({'a': 10, 'b': 20, 'nums': [3, 4]}, (10, 20, (3, 4)), 37),
-    ],
-)
-def test_args_validator_pos_or_kw_with_var_positional(
-    tool_args: dict[str, Any], expected_validator: tuple[int, int, tuple[int, ...]], expected_total: int
-):
-    received_args: list[tuple[int, int, tuple[int, ...]]] = []
-    tool_results: list[int] = []
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('combine', tool_args)])
-        return ModelResponse(parts=[TextPart('done')])
-
-    def validate(ctx: RunContext[object], a: int, b: int = 5, *nums: int) -> None:
-        received_args.append((a, b, nums))
-
-    agent = Agent(FunctionModel(call_model))
-
-    @agent.tool(args_validator=validate)
-    def combine(ctx: RunContext[object], a: int, b: int = 5, *nums: int) -> int:
-        total = a + b + sum(nums)
-        tool_results.append(total)
-        return total
-
-    agent.run_sync('combine')
-    assert received_args == [expected_validator]
-    assert tool_results == [expected_total]
-
-
-@pytest.mark.parametrize('is_async', [False, True])
-@pytest.mark.parametrize('takes_ctx', [True, False])
-def test_args_validator_positional_only_tool_signature_matches(is_async: bool, takes_ctx: bool):
-    received_args: list[tuple[int, int]] = []
-    after_hook_args: list[dict[str, Any]] = []
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('divide', {'a': 6, 'b': 3})])
-        return ModelResponse(parts=[TextPart('done')])
-
-    def sync_validate(ctx: RunContext[object], a: int, b: int, /) -> None:
-        received_args.append((a, b))
-
-    async def async_validate(ctx: RunContext[object], a: int, b: int, /) -> None:
-        received_args.append((a, b))
-
-    hooks = Hooks()
-
-    @hooks.on.after_tool_execute
-    async def check_args(
-        ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
-    ) -> Any:
-        after_hook_args.append(args)
-        return result
-
-    agent = Agent(FunctionModel(call_model), capabilities=[hooks])
-    validator = async_validate if is_async else sync_validate
-    if takes_ctx:
-
-        @agent.tool(name='divide', args_validator=validator)
-        def divide_ctx(ctx: RunContext[object], a: int, b: int, /) -> float:
-            return a / b
-
-    else:
-
-        @agent.tool_plain(name='divide', args_validator=validator)
-        def divide_plain(a: int, b: int, /) -> float:
-            return a / b
-
-    result = agent.run_sync('divide six by three')
-    assert result.output == 'done'
-    assert received_args == [(6, 3)]
-    assert after_hook_args == [{'a': 6, 'b': 3}]
-
-
-@pytest.mark.parametrize('tool_args,expected', [({'a': 6}, (6, 2)), ({'a': 6, 'b': 3}, (6, 3))])
-def test_args_validator_positional_only_optional_default(tool_args: dict[str, Any], expected: tuple[int, int]):
-    received_args: list[tuple[int, int]] = []
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('divide', tool_args)])
-        return ModelResponse(parts=[TextPart('done')])
-
-    def validate(ctx: RunContext[object], a: int, b: int = 2, /) -> None:
-        received_args.append((a, b))
-
-    agent = Agent(FunctionModel(call_model))
-
-    @agent.tool(args_validator=validate)
-    def divide(ctx: RunContext[object], a: int, b: int = 2, /) -> float:
-        return a / b
-
-    agent.run_sync('divide')
-    assert received_args == [expected]
-
-
-@pytest.mark.parametrize('nums_input', [[], [4, 5]])
-def test_args_validator_mixed_signature(nums_input: list[int]):
-    received: list[tuple[int, int, tuple[int, ...], int]] = []
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('mixed', {'a': 1, 'b': 2, 'nums': nums_input, 'c': 20})])
-        return ModelResponse(parts=[TextPart('done')])
-
-    def validate(ctx: RunContext[object], a: int, /, b: int, *nums: int, c: int = 10) -> None:
-        received.append((a, b, nums, c))
-
-    agent = Agent(FunctionModel(call_model))
-
-    @agent.tool(args_validator=validate)
-    def mixed(ctx: RunContext[object], a: int, /, b: int, *nums: int, c: int = 10) -> int:
-        return a + b + sum(nums) + c
-
-    agent.run_sync('mixed')
-    assert received == [(1, 2, tuple(nums_input), 20)]
-
-
-def test_args_validator_single_base_model_positional_only_and_var_positional():
-    class Item(BaseModel):
-        value: int
-
-    pos_only_calls: list[Item] = []
-    var_pos_calls: list[tuple[Item, ...]] = []
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart('take_one', {'value': 7}),
-                    ToolCallPart('take_many', {'items': [{'value': 1}, {'value': 2}]}),
-                ]
-            )
-        return ModelResponse(parts=[TextPart('done')])
-
-    def validate_one(ctx: RunContext[object], item: Item, /) -> None:
-        pos_only_calls.append(item)
-
-    def validate_many(ctx: RunContext[object], *items: Item) -> None:
-        var_pos_calls.append(items)
-
-    agent = Agent(FunctionModel(call_model))
-
-    @agent.tool(args_validator=validate_one)
-    def take_one(ctx: RunContext[object], item: Item, /) -> int:
-        return item.value
-
-    @agent.tool(args_validator=validate_many)
-    def take_many(ctx: RunContext[object], *items: Item) -> int:
-        return sum(i.value for i in items)
-
-    result = agent.run_sync('run')
-    assert result.output == 'done'
-    assert pos_only_calls == [Item(value=7)]
-    assert var_pos_calls == [(Item(value=1), Item(value=2))]
-
-
-def test_args_validator_var_positional_failure_still_model_retry():
-    validator_args: list[tuple[int, ...]] = []
-    tool_args: list[tuple[int, ...]] = []
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('sum_numbers', {'nums': [3, 4]})])
-        if len(messages) == 3:
-            return ModelResponse(parts=[ToolCallPart('sum_numbers', {'nums': [1, 2]})])
-        return ModelResponse(parts=[TextPart('done')])
-
-    def validate(ctx: RunContext[object], *nums: int) -> None:
-        validator_args.append(nums)
-        if sum(nums) > 5:
-            raise ModelRetry('sum is too large')
-
-    agent = Agent(FunctionModel(call_model))
-
-    @agent.tool(args_validator=validate, retries=1)
-    def sum_numbers(ctx: RunContext[object], *nums: int) -> int:
-        tool_args.append(nums)
-        return sum(nums)
-
-    result = agent.run_sync('sum the numbers')
-    assert result.output == 'done'
-    assert validator_args == [(3, 4), (1, 2)]
-    assert tool_args == [(1, 2)]
-
-
-def test_args_validator_var_positional_tool_failed():
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('sum_numbers', {'nums': [3, 4]})])
-        return ModelResponse(parts=[TextPart('adapted')])
-
-    def validate(ctx: RunContext[object], *nums: int) -> None:
-        if sum(nums) > 5:
-            raise ToolFailed('sum exceeds limit')
-
-    agent = Agent(FunctionModel(call_model))
-
-    @agent.tool(args_validator=validate, retries=0)
-    def sum_numbers(ctx: RunContext[object], *nums: int) -> int:  # pragma: no cover
-        return sum(nums)
-
-    result = agent.run_sync('sum')
-    assert result.output == 'adapted'
-    tool_returns = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
-    assert len(tool_returns) == 1
-    assert tool_returns[0].outcome == 'failed'
-    assert tool_returns[0].content == 'sum exceeds limit'
-
-
-def test_args_validator_var_positional_approval_required_keeps_validated_args():
-    requests: list[DeferredToolRequests] = []
-    executed: list[tuple[int, ...]] = []
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('sum_numbers', {'nums': [1, 2, 3]}, tool_call_id='call-1')])
-        return ModelResponse(parts=[TextPart('done')])
-
-    def handle_deferred(ctx: RunContext[object], reqs: DeferredToolRequests) -> DeferredToolResults:
-        requests.append(reqs)
-        return reqs.build_results(approve_all=True)
-
-    def validate(ctx: RunContext[object], *nums: int) -> None:
-        if not ctx.tool_call_approved:
-            raise ApprovalRequired()
-
-    agent = Agent(FunctionModel(call_model), capabilities=[HandleDeferredToolCalls(handler=handle_deferred)])
-
-    @agent.tool(args_validator=validate)
-    def sum_numbers(ctx: RunContext[object], *nums: int) -> int:
-        executed.append(nums)
-        return sum(nums)
-
-    result = agent.run_sync('sum')
-    assert result.output == 'done'
-    assert executed == [(1, 2, 3)]
-    assert len(requests) == 1
-    assert requests[0].validated_args == {'call-1': {'nums': [1, 2, 3]}}
-
-
-@pytest.mark.parametrize(
-    ('param_kind', 'expected_kwargs'),
-    [
-        ('value_int', {'value': 1}),
-        ('args_str', {'args': 'abc'}),
-        ('args_int', {'args': 42}),
-        ('args_list', {'args': ['-l', '-a']}),
-    ],
-)
-def test_args_validator_generic_varargs_on_named_arg_tool(param_kind: str, expected_kwargs: dict[str, Any]):
-    """A generic `def v(ctx, *args, **kwargs)` validator works on named-arg tools, even when a param is named `args`."""
-    received: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('my_tool', expected_kwargs)])
-        return ModelResponse(parts=[TextPart('done')])
-
-    def validate(ctx: RunContext[object], *args: Any, **kwargs: Any) -> None:
-        received.append((args, kwargs))
-
-    agent = Agent(FunctionModel(call_model))
-    if param_kind == 'args_str':
-
-        @agent.tool(name='my_tool', args_validator=validate)
-        def my_tool_str(ctx: RunContext[object], args: str) -> str:
-            return args
-
-    elif param_kind == 'args_int':
-
-        @agent.tool(name='my_tool', args_validator=validate)
-        def my_tool_int(ctx: RunContext[object], args: int) -> int:
-            return args
-
-    elif param_kind == 'args_list':
-
-        @agent.tool(name='my_tool', args_validator=validate)
-        def my_tool_list(ctx: RunContext[object], args: list[str]) -> list[str]:
-            return args
-
-    else:
-
-        @agent.tool(name='my_tool', args_validator=validate)
-        def my_tool_value(ctx: RunContext[object], value: int) -> int:
-            return value
-
-    result = agent.run_sync('call my_tool')
-    assert result.output == 'done'
-    assert received == [((), expected_kwargs)]
-
-
-def test_args_validator_combined_and_custom_toolset():
-    """`CombinedToolset` preserves `var_positional_field` and custom `AbstractToolset` falls back to sequence check."""
-    received: list[Any] = []
-
-    def validate_cmd(ctx: RunContext[object], *args: Any, **kwargs: Any) -> None:
-        received.append(('cmd', args, kwargs))
-
-    def validate_nums(ctx: RunContext[object], *nums: int) -> None:
-        received.append(('nums', nums))
-
-    fn_toolset = FunctionToolset[object]()
-
-    @fn_toolset.tool(args_validator=validate_cmd)
-    def run_cmd(ctx: RunContext[object], args: list[str]) -> list[str]:
-        return args
-
-    @fn_toolset.tool(args_validator=validate_nums)
-    def sum_nums(ctx: RunContext[object], *nums: int) -> int:
-        return sum(nums)
-
-    class CustomToolset(AbstractToolset[object]):
-        @property
-        def id(self) -> str | None:
-            return None
-
-        async def get_tools(self, ctx: RunContext[object]) -> dict[str, ToolsetTool[object]]:
-            return {
-                'custom_nums': ToolsetTool(
-                    toolset=self,
-                    tool_def=ToolDefinition(
-                        name='custom_nums',
-                        parameters_json_schema={
-                            'type': 'object',
-                            'properties': {'nums': {'type': 'array', 'items': {'type': 'integer'}}},
-                            'required': ['nums'],
-                        },
-                    ),
-                    max_retries=0,
-                    args_validator=SchemaValidator(core_schema.any_schema()),
-                    args_validator_func=validate_nums,
-                )
-            }
-
-        async def call_tool(
-            self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
-        ) -> Any:
-            return sum(tool_args['nums'])
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart('run_cmd', {'args': ['-l']}),
-                    ToolCallPart('sum_nums', {'nums': [1, 2]}),
-                    ToolCallPart('custom_nums', {'nums': [3, 4]}),
-                ]
-            )
-        return ModelResponse(parts=[TextPart('done')])
-
-    agent = Agent(FunctionModel(call_model), toolsets=[CombinedToolset([fn_toolset, CustomToolset()])])
-    result = agent.run_sync('run all')
-    assert result.output == 'done'
-    assert received == [
-        ('cmd', (), {'args': ['-l']}),
-        ('nums', (1, 2)),
-        ('nums', (3, 4)),
-    ]
-
-
-def test_args_validator_workaround_signatures_keep_working():
-    """Existing workaround validators (`nums: list[int]`, `a, b`, `**kwargs`) stay backward-compatible."""
-    calls: list[Any] = []
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart('sum_list_val', {'nums': [1, 2]}),
-                    ToolCallPart('sum_kwargs_val', {'nums': [3, 4]}),
-                    ToolCallPart('div_kw_val', {'a': 6, 'b': 3}),
-                    ToolCallPart('div_kwargs_val', {'a': 8, 'b': 2}),
-                ]
-            )
-        return ModelResponse(parts=[TextPart('done')])
-
-    def v_list(ctx: RunContext[object], nums: list[int]) -> None:
-        calls.append(('list', nums))
-
-    def v_kw(ctx: RunContext[object], a: int, b: int) -> None:
-        calls.append(('kw', a, b))
-
-    def v_kwargs(ctx: RunContext[object], **kwargs: Any) -> None:
-        calls.append(('kwargs', kwargs))
-
-    agent = Agent(FunctionModel(call_model))
-
-    @agent.tool(args_validator=v_list)  # pyright: ignore[reportArgumentType]  # Intentional workaround-signature mismatch.
-    def sum_list_val(ctx: RunContext[object], *nums: int) -> int:
-        return sum(nums)
-
-    @agent.tool(args_validator=v_kwargs)  # pyright: ignore[reportArgumentType]  # Intentional workaround-signature mismatch.
-    def sum_kwargs_val(ctx: RunContext[object], *nums: int) -> int:
-        return sum(nums)
-
-    @agent.tool(args_validator=v_kw)  # pyright: ignore[reportArgumentType]  # Intentional workaround-signature mismatch.
-    def div_kw_val(ctx: RunContext[object], a: int, b: int, /) -> float:
-        return a / b
-
-    @agent.tool(args_validator=v_kwargs)  # pyright: ignore[reportArgumentType]  # Intentional workaround-signature mismatch.
-    def div_kwargs_val(ctx: RunContext[object], a: int, b: int, /) -> float:
-        return a / b
-
-    agent.run_sync('run all')
-    assert calls == [
-        ('list', [1, 2]),
-        ('kwargs', {'nums': [3, 4]}),
-        ('kw', 6, 3),
-        ('kwargs', {'a': 8, 'b': 2}),
-    ]
-
-
-@pytest.mark.parametrize(
-    ('sent_args', 'expected'),
-    [
-        ({'b': 5}, (1, 5)),
-        ({'a': 10}, (10, 2)),
-        ({}, (1, 2)),
-    ],
-)
-def test_args_validator_from_schema_omitted_positional_only_defaults(
-    sent_args: dict[str, Any], expected: tuple[int, int]
-):
-    received: list[tuple[int, int]] = []
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('my_tool', sent_args)])
-        return ModelResponse(parts=[TextPart('done')])
-
-    def validate(ctx: RunContext[object], a: int = 1, b: int = 2, /) -> None:
-        received.append((a, b))
-
-    def my_tool(ctx: RunContext[object], **kwargs: Any) -> int:
-        return len(kwargs)
-
-    tool = Tool.from_schema(
-        my_tool,
-        name='my_tool',
-        description='Test',
-        json_schema={'type': 'object', 'properties': {'a': {'type': 'integer'}, 'b': {'type': 'integer'}}},
-        takes_ctx=True,
-        args_validator=validate,
-    )
-    agent = Agent(FunctionModel(call_model), tools=[tool])
-    agent.run_sync('run')
-    assert received == [expected]
-
-
-def test_args_validator_from_schema_missing_required_positional_only_raises_type_error():
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        return ModelResponse(parts=[ToolCallPart('my_tool', {'b': 5})])
-
-    def validate(ctx: RunContext[object], a: int, b: int = 2, /) -> None:  # pragma: no cover
-        pass
-
-    def my_tool(ctx: RunContext[object], **kwargs: Any) -> int:  # pragma: no cover
-        return 0
-
-    tool = Tool.from_schema(
-        my_tool,
-        name='my_tool',
-        description='Test',
-        json_schema={'type': 'object', 'properties': {'a': {'type': 'integer'}, 'b': {'type': 'integer'}}},
-        takes_ctx=True,
-        args_validator=validate,
-    )
-    agent = Agent(FunctionModel(call_model), tools=[tool])
-    with pytest.raises(TypeError):
-        agent.run_sync('run')
-
-
-def test_args_validator_callable_kinds():
-    """Bound methods, callable instances, `functools.partial`, `Mock()`, and `Mock(spec=...)` all work."""
-    calls: list[Any] = []
-
-    class ValidatorClass:
-        def validate_method(self, ctx: RunContext[object], a: int, /, *nums: int) -> None:
-            calls.append(('method', a, nums))
-
-        def __call__(self, ctx: RunContext[object], a: int, /, *nums: int) -> None:
-            calls.append(('callable_obj', a, nums))
-
-    def partial_target(tag: str, ctx: RunContext[object], a: int, /, *nums: int) -> None:
-        calls.append(('partial', tag, a, nums))
-
-    def spec_fn(ctx: RunContext[object], x: int) -> None:  # pragma: no cover
-        pass
-
-    validator_obj = ValidatorClass()
-    mock_plain = Mock(return_value=None)
-    mock_spec = Mock(spec=spec_fn, return_value=None)
-
-    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart('t_method', {'a': 1, 'nums': [2, 3]}),
-                    ToolCallPart('t_callable', {'a': 4, 'nums': [5]}),
-                    ToolCallPart('t_partial', {'a': 6, 'nums': [7]}),
-                    ToolCallPart('t_mock', {'x': 8}),
-                    ToolCallPart('t_mock_spec', {'x': 9}),
-                ]
-            )
-        return ModelResponse(parts=[TextPart('done')])
-
-    agent = Agent(FunctionModel(call_model))
-
-    @agent.tool(args_validator=validator_obj.validate_method)
-    def t_method(ctx: RunContext[object], a: int, /, *nums: int) -> int:
-        return a + sum(nums)
-
-    @agent.tool(args_validator=validator_obj)
-    def t_callable(ctx: RunContext[object], a: int, /, *nums: int) -> int:
-        return a + sum(nums)
-
-    @agent.tool(args_validator=partial(partial_target, 'prefix'))
-    def t_partial(ctx: RunContext[object], a: int, /, *nums: int) -> int:
-        return a + sum(nums)
-
-    @agent.tool(args_validator=mock_plain)
-    def t_mock(ctx: RunContext[object], x: int) -> int:
-        return x
-
-    @agent.tool(args_validator=mock_spec)
-    def t_mock_spec(ctx: RunContext[object], x: int) -> int:
-        return x
-
-    agent.run_sync('run all')
-    assert calls == [
-        ('method', 1, (2, 3)),
-        ('callable_obj', 4, (5,)),
-        ('partial', 'prefix', 6, (7,)),
-    ]
-    assert mock_plain.call_count == 1
-    assert mock_plain.call_args.kwargs == {'x': 8}
-    assert mock_spec.call_count == 1
-    assert mock_spec.call_args.kwargs == {'x': 9}
-
-
 def test_single_base_model_arg_validator_accepts_wrapped_input():
     """The single-BaseModel-arg validator also accepts already-wrapped `{name: value}` input.
 
@@ -6496,7 +6127,14 @@ def test_tool_annotations_serialization_round_trip():
     )
     dumped = ta.dump_python(annotated)
     assert dumped['annotations'] == snapshot(
-        {'read_only': True, 'destructive': None, 'idempotent': None, 'open_world': False, 'long_running': True}
+        {
+            'read_only': True,
+            'destructive': None,
+            'idempotent': None,
+            'open_world': False,
+            'long_running': True,
+            'model_facing': None,
+        }
     )
     assert ta.validate_python(dumped) == annotated
 
@@ -7609,6 +7247,186 @@ async def test_answered_calls_leave_the_kinds_and_answerers_reach_the_results_ev
     assert results_event.results.answered_by == {'question': 'alice'}
 
 
+async def test_an_approved_call_that_then_asks_is_attributed_only_by_its_answer() -> None:
+    """An approval's answerer doesn't carry over to a later inline answer of the same call that names nobody."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id='call-1')])
+
+    def answer_inline(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults | None:
+        # Declines the first run's approval request, so the run pauses; answers the question the approved call asks.
+        if not any(call.tool_call_id == 'call-1' for call in requests.calls):
+            return None
+        return requests.build_results(calls={'call-1': 'deleted after asking'})
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[HandleDeferredToolCalls(answer_inline)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        raise CallDeferred(kind='question')
+
+    paused = await agent.run('go')
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    result = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': True}, answered_by={'call-1': 'alice'}),
+    )
+
+    [part] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'call-1'
+    ]
+    assert part.content == 'deleted after asking'
+    assert part.answered_by is None
+
+
+def answered_by_agent(**kwargs: Any) -> Agent[None, str | DeferredToolRequests]:
+    """An agent whose first response calls an approval tool and an external tool; it answers once they return."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('delete', {}, tool_call_id='approval'),
+                ToolCallPart('look_up', {}, tool_call_id='external'),
+            ]
+        )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        response = model(messages, info)
+        for index, part in enumerate(response.parts):
+            if isinstance(part, ToolCallPart):
+                yield {index: DeltaToolCall(name=part.tool_name, json_args='{}', tool_call_id=part.tool_call_id)}
+            else:
+                yield 'done'
+
+    agent = Agent(FunctionModel(model, stream_function=stream), output_type=[str, DeferredToolRequests], **kwargs)
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        return 'deleted'
+
+    @agent.tool_plain
+    def look_up() -> str:
+        raise CallDeferred
+
+    return agent
+
+
+def answered_by_of(messages: list[ModelMessage]) -> dict[str, tuple[str, str | None]]:
+    """Each tool return's `(outcome, answered_by)`, keyed by `tool_call_id`."""
+    return {
+        part.tool_call_id: (part.outcome, part.answered_by)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+
+
+async def test_a_resumed_run_records_who_answered_each_call() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+    assert isinstance(first.output, DeferredToolRequests)
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True},
+            calls={'external': 'rows'},
+            answered_by={'approval': 'alice', 'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('success', 'alice'), 'external': ('success', 'bob')}
+    )
+
+    streamed: list[ModelRequestPart] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        streamed.extend([event.part async for event in stream if isinstance(event, FunctionToolResultEvent)])
+
+    await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True}, calls={'external': 'rows'}, answered_by={'approval': 'alice'}
+        ),
+        event_stream_handler=record,
+    )
+    assert answered_by_of([ModelRequest(parts=streamed)]).get('approval') == ('success', 'alice')
+    restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+    assert answered_by_of(restored) == answered_by_of(result.all_messages())
+
+
+async def test_a_resumed_run_records_who_denied_or_failed_a_call() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': ToolDenied('No.')},
+            calls={'external': ToolFailed('Gone.')},
+            answered_by={'approval': 'alice', 'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('denied', 'alice'), 'external': ('failed', 'bob')}
+    )
+
+
+async def test_a_resumed_run_records_who_asked_for_a_retry() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True},
+            calls={'external': ModelRetry('Again.')},
+            answered_by={'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('success', None), 'external': ('retried', 'bob')}
+    )
+
+
+async def test_an_in_run_handler_records_who_answered_each_call() -> None:
+    def answer(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(
+            approvals={'approval': False}, calls={'external': 'rows'}, answered_by={'approval': 'alice'}
+        )
+
+    agent = answered_by_agent(capabilities=[HandleDeferredToolCalls(answer)])
+    events: list[AgentStreamEvent] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    result = await agent.run('go', event_stream_handler=record)
+
+    assert result.output == 'done'
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('denied', 'alice'), 'external': ('success', None)}
+    )
+    assert answered_by_of([ModelRequest(parts=[e.part for e in events if isinstance(e, FunctionToolResultEvent)])]) == (
+        answered_by_of(result.all_messages())
+    )
+
+
 def test_answerers_for_calls_that_are_not_pending_are_dropped() -> None:
     requests = DeferredToolRequests(calls=[ToolCallPart('look_up', {}, tool_call_id='a')])
     results = DeferredToolResults(calls={'a': 1}, answered_by={'a': 'alice', 'b': 'bob'})
@@ -7675,3 +7493,73 @@ async def test_an_approved_call_that_asks_a_question_stays_pending_as_one() -> N
     assert isinstance(result.output, DeferredToolRequests)
     assert [call.tool_call_id for call in result.output.calls] == ['external', 'approval']
     assert result.output.kind('approval') == 'question'
+
+
+_RESOURCE = object()
+
+
+async def test_tool_receives_the_object_a_validator_returns():
+    """A value other than a dict, list or tuple reaches the tool as the validator returned it.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+    seen: list[Any] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {'r': 'name'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool_plain
+    def my_tool(r: Annotated[Any, AfterValidator(lambda _: _RESOURCE)]) -> str:
+        seen.append(r)
+        return 'ok'
+
+    await agent.run('hi')
+
+    assert seen == [_RESOURCE]
+
+
+async def test_tool_call_with_deeply_nested_args():
+    """Deeply nested dict and list arguments are copied without a `RecursionError`.
+
+    Not a VCR test: `FunctionModel` can't serialize arguments this deep.
+    """
+    nested: Any = 1
+    for _ in range(2000):
+        nested = {'a': [nested]}
+
+    def my_tool(o: Any) -> str:
+        return 'ok'
+
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(FunctionToolset([my_tool])).for_run_step(ctx)
+
+    assert await tool_manager.handle_call(ToolCallPart('my_tool', {'o': nested})) == 'ok'
+
+
+def _append_item(value: list[str]) -> list[str]:
+    value.append('validated')
+    return value
+
+
+async def test_validation_works_on_own_copy_without_capabilities():
+    """Validation works on its own copy of the arguments, including on a `ToolManager` with no root capability.
+
+    Not a VCR test: argument copying is in-memory framework behavior.
+    """
+    seen: list[list[str]] = []
+
+    def my_tool(items: Annotated[list[str], BeforeValidator(_append_item)]) -> str:
+        seen.append(items)
+        return 'ok'
+
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(FunctionToolset([my_tool])).for_run_step(ctx)
+    call = ToolCallPart('my_tool', {'items': ['a']})
+
+    assert await tool_manager.handle_call(call) == 'ok'
+    assert seen == [['a', 'validated']]
+    assert call.args == {'items': ['a']}

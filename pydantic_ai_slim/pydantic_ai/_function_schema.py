@@ -25,19 +25,16 @@ from typing_extensions import ParamSpec, TypeIs, TypeVar, get_type_hints
 from ._griffe import doc_descriptions
 from ._run_context import RunContext
 from ._utils import (
-    UNSET,
-    Unset,
     await_maybe,
     check_object_json_schema,
     is_async_callable,
     is_list,
     is_model_like,
-    is_set,
     is_str_dict,
     run_in_executor,
     takes_run_context,
 )
-from .messages import ToolReturn
+from .messages import ToolReturn, _keeps_set_file_fields  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     from .tools import DocstringFormat, ObjectJsonSchema
@@ -104,6 +101,10 @@ class FunctionSchema:
     """
     secret_moving_kwargs: bool = False
     """Whether the schema of the arguments `**kwargs` takes has a serializer function of its own over a secret."""
+    computed_parameter_serializers: dict[str, SchemaSerializer] = field(default_factory=dict[str, SchemaSerializer])
+    """A serializer for each parameter whose schema has computed fields, for a `round_trip` `dump_json_parameters`."""
+    computed_kwargs_serializer: SchemaSerializer | None = None
+    """A serializer for the arguments `**kwargs` takes, when its schema has computed fields."""
     warned_of_masked_secret: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether `dump_json_parameters` warned about a secret it sent masked, so it warns once per tool."""
 
@@ -154,14 +155,21 @@ class FunctionSchema:
     def dump_json_parameters(
         self, args_dict: dict[str, Any], *, by_alias: bool | None, round_trip: bool
     ) -> dict[str, Any]:
-        """Dump each validated argument whose parameter takes a `Json` value or a secret, so `revalidate` reads it back.
+        """Dump each argument whose parameter takes a `Json` value, a secret or computed fields, for `revalidate`.
 
-        Arguments that cross a boundary as JSON go through this first.
+        Arguments that cross a boundary as JSON go through this first. `round_trip` is the caller's choice of whether
+        computed fields are left out, not a copy of how the boundary dumps the arguments afterwards.
 
         A validated `Json` value is the parsed value, which `validator` rejects, as it reads a JSON string. Only
         `round_trip=True` dumps a `Json` value as a JSON string again, but it also leaves computed fields out, which
-        carry fields like `ImageUrl.media_type`. So unless `round_trip` is set, as the boundary's own dump does, the
-        computed fields are added back from the plain dump.
+        carry fields like `ImageUrl.media_type`. So unless `round_trip` is set, the computed fields are added back from
+        the plain dump.
+
+        With `round_trip`, each argument whose parameter has computed fields is dumped too, so they're left out, as
+        `validator` may reject them, like a model with `extra='forbid'` does. A `FileUrl`, `BinaryContent` or
+        `UploadedFile` keeps the `media_type` and `identifier` its caller set, which `round_trip` would leave out with
+        its computed fields. Without `round_trip`, an argument whose parameter only has computed fields is returned as
+        it is.
 
         A `SecretStr`, `SecretBytes` or `Secret[T]` dumps as `'**********'` in JSON mode, which `validator` would take
         as the secret. So the argument is also dumped in Python mode, which keeps the secrets, and each one is
@@ -173,13 +181,18 @@ class FunctionSchema:
             or self.json_kwargs_serializer
             or self.secret_parameter_serializers
             or self.secret_kwargs_serializer
+            or (round_trip and (self.computed_parameter_serializers or self.computed_kwargs_serializer))
         ):
             return args_dict
         masked: list[str] = []
-        dumped = {
-            name: self._dump_json_argument(name, value, masked, by_alias=by_alias, round_trip=round_trip)
-            for name, value in args_dict.items()
-        }
+        token = _keeps_set_file_fields.set(round_trip)
+        try:
+            dumped = {
+                name: self._dump_json_argument(name, value, masked, by_alias=by_alias, round_trip=round_trip)
+                for name, value in args_dict.items()
+            }
+        finally:
+            _keeps_set_file_fields.reset(token)
         if masked and not self.warned_of_masked_secret:
             self.warned_of_masked_secret = True
             warnings.warn(
@@ -199,11 +212,13 @@ class FunctionSchema:
         if name in self.parameter_fields or name == self.single_arg_name:
             json_serializer = self.json_parameter_serializers.get(name)
             secret_serializer = self.secret_parameter_serializers.get(name)
+            computed_serializer = self.computed_parameter_serializers.get(name)
             moves_secrets = name in self.secret_moving_parameters
         else:
             json_serializer, secret_serializer = self.json_kwargs_serializer, self.secret_kwargs_serializer
+            computed_serializer = self.computed_kwargs_serializer
             moves_secrets = self.secret_moving_kwargs
-        serializer = json_serializer or secret_serializer
+        serializer = json_serializer or secret_serializer or (computed_serializer if round_trip else None)
         if serializer is None:
             return value
         dump_round_trip = round_trip or json_serializer is not None
@@ -246,88 +261,6 @@ class FunctionSchema:
             args.extend(args_dict.pop(self.var_positional_field))
 
         return args, args_dict
-
-
-async def call_args_validator(
-    func: Callable[..., Any],
-    ctx: RunContext[Any],
-    args_dict: dict[str, Any],
-    *,
-    var_positional_field: str | None | Unset = UNSET,
-) -> None:
-    """Invoke a tool's `args_validator` using its Python call signature."""
-    args, kwargs = _args_validator_call_args(func, ctx, args_dict, var_positional_field=var_positional_field)
-    await await_maybe(func(*args, **kwargs))
-
-
-def _partition_validator_params(sig: Signature) -> tuple[list[Parameter], list[Parameter], Parameter | None]:
-    """Extract positional-only, preceding positional-or-keyword, and `*args` params after `ctx`."""
-    params = iter(sig.parameters.values())
-    next(params, None)  # Drop param 0 (`ctx`).
-    pos_only: list[Parameter] = []
-    pos_or_kw: list[Parameter] = []
-    for p in params:
-        if p.kind is Parameter.POSITIONAL_ONLY:
-            pos_only.append(p)
-        elif p.kind is Parameter.POSITIONAL_OR_KEYWORD:
-            pos_or_kw.append(p)
-        elif p.kind is Parameter.VAR_POSITIONAL:
-            return pos_only, pos_or_kw, p
-        else:
-            break
-    return pos_only, pos_or_kw, None
-
-
-def _var_pos_name(
-    var_pos: Parameter | None,
-    args_dict: dict[str, Any],
-    var_positional_field: str | None | Unset,
-) -> str | None:
-    """Return `var_pos.name` only when `args_dict` holds a sequence for the tool's `*args` parameter."""
-    if var_pos is None or not isinstance(args_dict.get(var_pos.name), (list, tuple)):
-        return None
-    if is_set(var_positional_field) and var_pos.name != var_positional_field:
-        return None
-    return var_pos.name
-
-
-def _args_validator_call_args(
-    func: Callable[..., Any],
-    ctx: RunContext[Any],
-    args_dict: dict[str, Any],
-    *,
-    var_positional_field: str | None | Unset = UNSET,
-) -> tuple[list[Any], dict[str, Any]]:
-    """Split validated arguments using the validator's Python call signature."""
-    try:
-        sig = signature(func)
-    except (ValueError, TypeError):
-        return [ctx], args_dict
-
-    pos_only, pos_or_kw, var_pos = _partition_validator_params(sig)
-    var_pos_name = _var_pos_name(var_pos, args_dict, var_positional_field)
-    if not pos_only and var_pos_name is None:
-        return [ctx], args_dict
-
-    # Copy before popping so `args_dict` stays intact for downstream hooks and deferrals.
-    kwargs = dict(args_dict)
-    var_pos_values: Sequence[Any] = kwargs.pop(var_pos_name) if var_pos_name is not None else ()
-
-    if var_pos_values:
-        positional_params = [*pos_only, *pos_or_kw]
-    else:
-        last_needed = max((i + 1 for i, p in enumerate(pos_only) if p.name in kwargs), default=0)
-        positional_params = pos_only[:last_needed]
-
-    pos_args: list[Any] = [ctx]
-    for p in positional_params:
-        value = kwargs.pop(p.name, p.default)
-        if value is Parameter.empty:
-            return pos_args, kwargs
-        pos_args.append(value)
-
-    pos_args.extend(var_pos_values)
-    return pos_args, kwargs
 
 
 def function_schema(
@@ -416,6 +349,9 @@ def function_schema(
         arguments, core_config, _is_secret_schema
     )
     secret_moving_parameters, secret_moving_kwargs = _secret_moving_arguments(arguments)
+    computed_parameter_serializers, computed_kwargs_serializer = _argument_serializers(
+        arguments, core_config, lambda node: bool(node.get('computed_fields'))
+    )
 
     if single_arg_keys is not None:
         # For a single model-like arg the tool's JSON schema *is* the model's, so its property names
@@ -475,6 +411,8 @@ def function_schema(
         secret_kwargs_serializer=secret_kwargs_serializer,
         secret_moving_parameters=secret_moving_parameters,
         secret_moving_kwargs=secret_moving_kwargs,
+        computed_parameter_serializers=computed_parameter_serializers,
+        computed_kwargs_serializer=computed_kwargs_serializer,
     )
 
 

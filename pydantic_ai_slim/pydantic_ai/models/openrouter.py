@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from decimal import Decimal
 from itertools import chain
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
@@ -42,11 +43,11 @@ from ..tools import ToolDefinition
 from . import (
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_suffix_start,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _without_model_settings_deltas,  # pyright: ignore[reportPrivateUsage]
-    download_item,
 )
 from ._prompt_cache import (
     excess_cache_points,
@@ -427,14 +428,16 @@ class OpenRouterModelSettings(ModelSettings, total=False):
     openrouter_cache_instructions: OpenRouterCacheTTL
     """Whether to add `cache_control` to stable system instructions.
 
-    When enabled, supported downstream providers (Anthropic, Gemini) can cache stable
+    When enabled, supported downstream providers (Anthropic, Gemini, OpenAI GPT-5.6 and GPT-6) can cache stable
     system instructions and reduce costs. If dynamic instructions are present, the cache
     point is placed before them, matching Anthropic's static-prefix caching behavior.
     For Gemini models, this setting is ignored when dynamic instructions are present because
     OpenRouter normalizes system/developer messages into a single immutable `systemInstruction`.
+    For OpenAI GPT-5.6 and GPT-6 it is ignored in the same case, since only Anthropic routes split the
+    static prefix from the dynamic tail.
     Ignored for other downstream providers.
     If `True`, uses TTL='5m'. You can also specify '5m' or '1h' directly.
-    TTL is only included for Anthropic models; Gemini does not support explicit TTL.
+    TTL is only included for Anthropic models; Gemini and OpenAI do not support explicit TTL.
 
     See https://openrouter.ai/docs/guides/best-practices/prompt-caching for more information.
     """
@@ -442,13 +445,13 @@ class OpenRouterModelSettings(ModelSettings, total=False):
     openrouter_cache_messages: OpenRouterCacheTTL
     """Convenience setting to enable caching for the last message in the conversation.
 
-    On Anthropic routes, this adds `cache_control` to the last content block
+    On Anthropic and OpenAI GPT-5.6 and GPT-6 routes, this adds `cache_control` to the last content block
     in the final message (regardless of role), which is useful for Anthropic's prefix-based
     caching in multi-turn conversations. In tool-use flows, this may target a tool result
     message rather than a user message, which is correct for prefix caching.
     Ignored for downstream providers that do not support explicit cache control.
     If `True`, uses TTL='5m'. You can also specify '5m' or '1h' directly.
-    TTL is only included for Anthropic models; Gemini does not support explicit TTL.
+    TTL is only included for Anthropic models; Gemini and OpenAI do not support explicit TTL.
 
     On Gemini routes, OpenRouter uses only the last breakpoint across normal message
     content, and it goes on the closest user or assistant message
@@ -772,18 +775,28 @@ def _map_openrouter_usage(
         request_usage.cache_write_tokens = cache_write_tokens
 
     # OpenRouter's reported cost takes precedence over the `genai-prices` estimate, as the Pydantic AI Gateway's does.
-    # `cost` is what OpenRouter charged. With a BYOK key the upstream provider bills the inference to that key
-    # instead: that's `cost_details.upstream_inference_cost`, and `cost` only holds OpenRouter's BYOK fee.
-    if (cost := parse_cost(response_usage.cost)) is not None:
-        if (
-            response_usage.is_byok
-            and response_usage.cost_details
-            and (upstream_cost := parse_cost(response_usage.cost_details.upstream_inference_cost)) is not None
-        ):
-            cost += upstream_cost
+    cost_details = response_usage.cost_details
+    if (
+        cost := _reported_cost(
+            response_usage.cost, response_usage.is_byok, cost_details.upstream_inference_cost if cost_details else None
+        )
+    ) is not None:
         request_usage.cost = cost
 
     return request_usage
+
+
+def _reported_cost(cost: object, is_byok: bool | None, upstream_inference_cost: object) -> Decimal | None:
+    """What a request cost, from the `usage` OpenRouter reports on it, or `None` if it reports no cost.
+
+    `cost` is what OpenRouter charged. With a BYOK key the upstream provider bills the inference to that key
+    instead: that's `cost_details.upstream_inference_cost`, and `cost` only holds OpenRouter's BYOK fee.
+    """
+    if (total := parse_cost(cost)) is None:
+        return None
+    if is_byok and (upstream_cost := parse_cost(upstream_inference_cost)) is not None:
+        total += upstream_cost
+    return total
 
 
 def _openrouter_settings_to_openai_settings(
@@ -1068,7 +1081,7 @@ class OpenRouterModel(OpenAIChatModel):
         """Add `cache_control` to the last content part.
 
         Mirrors the Anthropic model's `_add_cache_control_to_last_param` behavior for
-        OpenRouter's Anthropic and Gemini providers. A `CachePoint` that opens a user message has
+        OpenRouter's Anthropic, Gemini and OpenAI GPT-5.6 and GPT-6 routes. A `CachePoint` that opens a user message has
         nothing in that message to attach to, so it goes on an empty placeholder part that
         `_move_leading_cache_controls` moves onto the previous user message once the whole
         request is mapped.
@@ -1623,7 +1636,7 @@ class OpenRouterModel(OpenAIChatModel):
         """Map a VideoUrl to a chat completion content part for OpenRouter."""
         video_url: _VideoURL = {'url': item.url}
         if item.force_download:
-            video_content = await download_item(item, data_format='base64_uri', type_format='extension')
+            video_content = await _download_item(item, data_format='base64_uri', type_format='extension')
             video_url['url'] = video_content['data']
         # OpenRouter extends OpenAI's API to support video_url, but it's not in the OpenAI client types.
         # At runtime, the OpenAI client accepts dicts that match the expected structure.

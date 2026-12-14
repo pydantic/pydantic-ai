@@ -193,7 +193,7 @@ class FallbackModel(Model):
 
     @property
     def provider(self) -> None:
-        return None  # pragma: no cover
+        return None
 
     @property
     def model_name(self) -> str:
@@ -585,6 +585,15 @@ class FallbackModel(Model):
         merged = merge_model_settings(self.settings, model_settings)
         efforts: set[ThinkingEffort | None] = {model._unified_effort(merged) for model in self.models}
         return efforts.pop() if len(efforts) == 1 else None
+
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        # Any candidate may serve the request, so the history is only trimmed as every one of them would trim it: one
+        # from another provider can't send the compaction part, and needs the history before it. (Approach from #14012.)
+        merged = merge_model_settings(self.settings, model_settings)
+        first, *rest = (model._durable_unit_messages(messages, merged) for model in self.models)
+        return first if all(trimmed == first for trimmed in rest) else messages
 
     def prepare_messages(
         self,

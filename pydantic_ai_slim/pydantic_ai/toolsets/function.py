@@ -37,7 +37,6 @@ from ..tools import (
     ToolPrepareFunc,
 )
 from .abstract import AbstractToolset, ToolsetTool
-from .combined import _CombinedToolsetTool  # pyright: ignore[reportPrivateUsage]
 
 
 @dataclass(kw_only=True)
@@ -56,8 +55,6 @@ class FunctionToolsetTool(ToolsetTool[AgentDepsT]):
 
     `None` if it's unknown, in which case `tool_def.name` is the toolset's name for the tool as well.
     """
-    var_positional_field: str | None = None
-    """Name of the tool function's `*args` parameter from its `FunctionSchema`, or `None` if it has none."""
 
 
 class FunctionToolset(AbstractToolset[AgentDepsT]):
@@ -336,8 +333,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. They are not sent to the model.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -531,8 +528,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. They are not sent to the model.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -756,8 +753,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             ui_visibility: What a [UI adapter](../ui/overview.md#tool-visibility) sends a client for this tool's calls
                 and returns: `'public'`, `'redacted'` or `'private'`.
                 If `None`, the default value is determined by the toolset.
-            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
-                what the tool does to the world. They are not sent to the model.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
         """
         if docstring_format is None:
             docstring_format = self.docstring_format
@@ -946,7 +943,6 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             is_async=tool.function_schema.is_async,
             timeout=tool_def.timeout,
             original_name=original_name,
-            var_positional_field=tool.function_schema.var_positional_field,
         )
 
     async def call_tool(
@@ -965,17 +961,6 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 raise ModelRetry(f'Timed out after {timeout} seconds.') from None
         else:
             return await tool.call_func(tool_args, ctx)
-
-
-def _tool_var_positional_field(  # pyright: ignore[reportUnusedFunction]  # Imported by tool_manager and durable_exec._toolset.
-    tool: ToolsetTool[Any],
-) -> str | None | _utils.Unset:
-    """Return the tool's `*args` parameter name when known from its `FunctionSchema`, else `UNSET`."""
-    while isinstance(tool, _CombinedToolsetTool):
-        tool = tool.source_tool
-    if isinstance(tool, FunctionToolsetTool):
-        return tool.var_positional_field
-    return _utils.UNSET
 
 
 def _exposed_tool_name(original_name: str, tool_name_path: ToolNamePath) -> str:

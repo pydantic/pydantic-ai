@@ -10,7 +10,7 @@ import pytest
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import load_codex_credentials
-from pydantic_ai_pax.models import openrouter, vllm
+from pydantic_ai_pax.models import compatible, openrouter
 
 
 @pytest.mark.parametrize('action', ['save', 'rename', 'delete'])
@@ -66,7 +66,7 @@ def test_lock_error_is_safe(monkeypatch: pytest.MonkeyPatch) -> None:
     assert 'backend details' not in str(error.value)
 
 
-@pytest.mark.parametrize('provider', ['vllm', 'openrouter'])
+@pytest.mark.parametrize('provider', ['openai-compatible', 'openrouter'])
 def test_connection_save_and_rename_share_lock(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
     api_keys.save_key(name='KEY', value='secret')
     reference = api_keys.KeyReference(name='KEY')
@@ -79,8 +79,8 @@ def test_connection_save_and_rename_share_lock(monkeypatch: pytest.MonkeyPatch, 
         return connection
 
     def save() -> None:
-        if provider == 'vllm':
-            vllm.save_connection(vllm.Connection(url='http://localhost:8000', token=reference))
+        if provider == 'openai-compatible':
+            compatible.save_connection(compatible.Connection(url='http://localhost:8000', token=reference))
         else:
             openrouter.save_connection(openrouter.Connection(token=reference))
 

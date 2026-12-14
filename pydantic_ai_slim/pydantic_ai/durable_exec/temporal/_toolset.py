@@ -17,12 +17,12 @@ from temporalio.workflow import ActivityConfig, ChildWorkflowConfig
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.durable_exec._engine_support import revalidate_function_args
 from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable as _shared_is_non_retryable
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableToolsetBase,
     resolve_tool_durable_config,
-    revalidate_function_args,
     unwrap_tool_call_result,
     wrap_tool_call_result,
 )
@@ -30,7 +30,7 @@ from pydantic_ai.exceptions import FallbackExceptionGroup, UserError
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 
-from ._model_errors import retry_policy_type
+from ._model_errors import retry_policy_type, shortest_next_retry_delay
 from ._run_context import TemporalRunContext
 
 if TYPE_CHECKING:
@@ -52,6 +52,23 @@ class CallToolParams:
     tool_def: ToolDefinition | None
     original_name: str | None = None
     """The name the toolset holds the tool under, when a `prepare` function renamed it in `tool_def.name`."""
+
+
+@dataclass(kw_only=True)
+@with_config(ConfigDict(arbitrary_types_allowed=True))
+class DynamicCallToolParams(CallToolParams):
+    """A dynamic toolset's tool call, which also carries the fingerprint of the definition the run discovered.
+
+    A class of its own, so the activity inputs of function and MCP tool calls stay byte-identical to what they were
+    before it existed. An activity worker running an earlier version decodes a dynamic call into `CallToolParams`,
+    which ignores the extra key, so on that worker the call runs unchecked, as it did before.
+    """
+
+    discovered_fingerprint: str | None = None
+    """A fingerprint of the definition the dynamic toolset returned at discovery.
+
+    It decodes as `None` from a payload recorded before it existed, which skips the check.
+    """
 
 
 @asynccontextmanager
@@ -213,8 +230,10 @@ def non_retryable_subclasses_as_application_errors(
     itself is raised unchanged, as the policy already names it.
 
     A `FallbackExceptionGroup` is raised as a non-retryable `ApplicationError` when every error in it is
-    non-retryable, counting `non_retryable_model_errors` and the activity's retry policy, and unchanged, so the retry
-    policy retries it, otherwise.
+    non-retryable, counting `non_retryable_model_errors` and the activity's retry policy. Otherwise the retry policy
+    retries it: when every retryable error in it is a model error whose provider asked for a wait with `retry_after`,
+    as a retryable `ApplicationError` whose `next_retry_delay` is the shortest of those waits, the earliest some model
+    in the chain should accept a request, and unchanged otherwise.
     """
     try:
         yield
@@ -224,9 +243,17 @@ def non_retryable_subclasses_as_application_errors(
         raise ApplicationError(str(error), type=type(error).__name__, non_retryable=True) from error
     except FallbackExceptionGroup as error:
         retry_policy = activity.info().retry_policy if activity.in_activity() else None
-        if not is_non_retryable(error, non_retryable_model_errors, retry_policy):
+        if is_non_retryable(error, non_retryable_model_errors, retry_policy):
+            raise ApplicationError(str(error), type=type(error).__name__, non_retryable=True) from error
+        retryable = [
+            member
+            for member in error.exceptions
+            if not is_non_retryable(member, non_retryable_model_errors, retry_policy)
+        ]
+        next_retry_delay = shortest_next_retry_delay(retryable)
+        if next_retry_delay is None:
             raise
-        raise ApplicationError(str(error), type=type(error).__name__, non_retryable=True) from error
+        raise ApplicationError(str(error), type=type(error).__name__, next_retry_delay=next_retry_delay) from error
 
 
 @contextmanager
