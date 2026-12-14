@@ -18,6 +18,7 @@ from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    BinaryContent,
     ImageUrl,
     ModelMessage,
     ModelRequest,
@@ -26,6 +27,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolKind,
     ToolReturnPart,
+    UploadedFile,
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -303,9 +305,8 @@ def json_argument_model(messages: list[ModelMessage], info: AgentInfo) -> ModelR
 async def test_json_function_arguments_cross_the_json_boundary_as_json_strings() -> None:
     """A validated `Json` value is the parsed list, which the tool's schema rejects with `json_type` after the boundary.
 
-    So it crosses as a JSON string again: at the top level, nested in a model and taken by `**kwargs`. The rest of
-    the argument crosses as before, so the `ImageUrl` media types, computed fields that `round_trip=True` would
-    leave out, still reach the tool.
+    So it crosses as a JSON string again: at the top level, nested in a model and taken by `**kwargs`. The `ImageUrl`
+    media types the model set, which `round_trip=True` leaves out with the computed fields, still reach the tool.
 
     Not a VCR test: the claim is about the arguments crossing into the chained task run, and no provider request
     is involved.
@@ -336,7 +337,7 @@ async def test_json_function_arguments_cross_the_json_boundary_as_json_strings()
 
     @agent.tool_plain
     async def tally(lines: list[Line], label: str) -> int:
-        seen['tally'] = [(line.image.media_type, line.nums) for line in lines], label
+        seen['tally'] = [(line.image.media_type, line.nums, line.count) for line in lines], label
         return len(lines)
 
     async def run_agent_impl(ctx: TaskContext) -> str:
@@ -352,7 +353,89 @@ async def test_json_function_arguments_cross_the_json_boundary_as_json_strings()
         'sum_nums': [1, 2],
         'sum_batch': [3, 4],
         'sum_named': {'a': [5], 'b': [6]},
-        'tally': ([('image/png', [7]), ('image/gif', None)], 'images'),
+        'tally': ([('image/png', [7], 1), ('image/gif', None, 0)], 'images'),
+    }
+
+
+class StrictOrder(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    qty: int
+
+    @computed_field
+    @property
+    def doubled(self) -> int:
+        return self.qty * 2
+
+
+def computed_argument_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    del info
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(
+        parts=[
+            ToolCallPart('place', {'order': {'qty': 2}}, tool_call_id='place'),
+            ToolCallPart(
+                'show',
+                {
+                    'image': {'url': 'https://example.com/a', 'media_type': 'image/png'},
+                    'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
+                    'derived': {'data': 'aGk=', 'media_type': 'text/plain'},
+                    'upload': {
+                        'file_id': 'file-abc',
+                        'provider_name': 'openai',
+                        'media_type': 'image/png',
+                        'identifier': 'upload-1',
+                    },
+                },
+                tool_call_id='show',
+            ),
+        ]
+    )
+
+
+async def test_computed_field_function_arguments_cross_the_json_boundary() -> None:
+    """Arguments with computed fields run in the chained task run with the values the agent validated.
+
+    The computed field of a model with `extra='forbid'` is left out, which validation after the boundary would
+    reject with `extra_forbidden`, and computed again there. The `ImageUrl` media type, `BinaryContent` identifier and
+    `UploadedFile` media type and identifier the model set are kept, so the URL with no extension has a media type and
+    the identifiers aren't derived from the data or file ID instead.
+
+    Not a VCR test: the claim is about the arguments crossing into the chained task run, and no provider request
+    is involved.
+    """
+    seen: dict[str, object] = {}
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(computed_argument_model),
+        name='computed-arguments',
+        deps_type=type(None),
+        capabilities=[runtime],
+    )
+
+    @agent.tool_plain
+    async def place(order: StrictOrder) -> str:
+        seen['place'] = order, order.doubled
+        return 'placed'
+
+    @agent.tool_plain
+    async def show(image: ImageUrl, note: BinaryContent, derived: BinaryContent, upload: UploadedFile) -> str:
+        seen['show'] = (image.media_type, note.identifier, derived.identifier, upload.media_type, upload.identifier)
+        return 'shown'
+
+    async def run_agent_impl(ctx: TaskContext) -> str:
+        del ctx
+        return (await agent.run('place the order')).output
+
+    run_agent = runtime.task(run_agent_impl)
+    pending = run_agent.func(RecordingTaskContext())
+    assert inspect.isawaitable(pending)
+
+    assert await pending == 'done'
+    assert seen == {
+        'place': (StrictOrder(qty=2), 4),
+        'show': ('image/png', 'note-1', 'c22b5f', 'image/png', 'upload-1'),
     }
 
 
