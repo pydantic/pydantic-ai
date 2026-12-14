@@ -882,10 +882,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Coder'],
         durable_steps=DurableSteps(
             streams=True,
-            dbos=_workspace_steps(35),
+            dbos=_workspace_steps(37),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
-                *('capability__workspace__call',) * 28,
+                *('capability__workspace__call',) * 30,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 4,
             ),

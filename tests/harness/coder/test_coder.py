@@ -46,6 +46,7 @@ from pydantic_ai.workspaces import (
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
     Workspace,
+    WorkspaceBackend,
     WorkspaceRef,
 )
 from pydantic_ai_harness import ArtifactScanner, coder
@@ -61,6 +62,7 @@ from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, wrapped_up_by
 from tests.harness._authority import untrusted
 from tests.harness._strict_requests import PROVIDERS, capturing_model, strict_tools
+from tests.workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend
 
 
 def test_coder_agent_is_model_less_and_composed() -> None:
@@ -160,7 +162,7 @@ def _write_skill(library: Path, name: str, description: str) -> None:
 
 
 async def _first_request(
-    workspace: Workspace | LocalWorkspaceBackend, *capabilities: AbstractCapability[None]
+    workspace: Workspace | WorkspaceBackend, *capabilities: AbstractCapability[None]
 ) -> tuple[str, list[str]]:
     seen: list[tuple[str, list[str]]] = []
 
@@ -389,6 +391,17 @@ async def test_coder_bundled_skills_skip_symlinks_outside_the_workspace(tmp_path
     assert 'secret-lib' not in instructions
     assert 'secret-skill' not in instructions
     assert 'secret-file' not in instructions
+
+
+async def test_coder_bundled_skills_skip_a_workspace_that_cannot_resolve_symlinks() -> None:
+    backend = FilesystemOnlyWorkspaceBackend(
+        FakeWorkspace('files', {'/workspace/.agents/skills/review/SKILL.md': b'---\ndescription: Review.\n---\n'})
+    )
+
+    with pytest.warns(UserWarning, match='cannot resolve symlinks'):
+        instructions, _ = await _first_request(backend)
+
+    assert 'review' not in instructions
 
 
 async def test_coder_bundled_skills_allow_intra_workspace_symlinks(tmp_path: Path) -> None:
