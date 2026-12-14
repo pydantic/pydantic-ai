@@ -1376,6 +1376,7 @@ settings using the former import paths are redirected to the new modules.
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
+| `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
 | `label_cross_model_history` | `pydantic_ai_pax.builtin_plugins.label_cross_model_history` | `{}` | harness [`LabelCrossModelHistory`](../../docs/harness/label-cross-model-history.md): once the conversation has answers from another model, as after `/model` or importing a Claude Code or Codex session, tells the model they are not its own; the same model on another account counts as the same |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A decision model](docs/reference.md#a-decision-model) |
@@ -3427,6 +3428,10 @@ Explicit native thinking settings take precedence over generic `thinking`.
 GPT-6 and GPT-5.6 families, including provider-qualified and namespaced names,
 default to `thinking=true`, `service_tier=default`, reasoning effort `medium`,
 context `all_turns`, mode `standard`, summary `detailed`, and verbosity `low`.
+Claude models that support adaptive thinking default to `thinking=true` on the Anthropic API,
+the Pydantic AI Gateway, and Claude Code, under any profile. Pydantic AI sends that as adaptive
+thinking at Anthropic's default effort; **Extended Thinking** or **Effort** set for the model take
+precedence over it.
 Explicit per-model values win; reset restores the family default without saving
 it as an override. Other models keep their existing defaults. Family defaults
 follow the model each request uses and sit beneath the settings of
