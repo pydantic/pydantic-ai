@@ -886,7 +886,8 @@ async def first_attempt_output_tool(messages: list[ModelMessage], info: AgentInf
 
 
 def not_from_the_second_attempt(response: ModelResponse) -> bool:
-    return response.model_name != 'second'
+    # `run_stream()` accepts the response without consulting the handlers, so the test never reaches this.
+    return response.model_name != 'second'  # pragma: no cover
 
 
 @pytest.mark.parametrize('first', ['final text', 'output tool call'])

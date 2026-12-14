@@ -1369,18 +1369,31 @@ async def test_a_streamed_refusal_is_accepted():
     """A streamed refusal doesn't fall back, though `ContentFilterError` is in the default `fallback_on`.
 
     Only the response handlers judge a streamed response, so falling back on a streamed refusal stays a separate
-    decision (#13175).
+    decision (#13175). It reads the stream with `run_stream_events()`, which takes another attempt after a rejected
+    response, so the refusal is accepted because `ContentFilterError` isn't consulted, not because the stream couldn't
+    be re-attempted.
     """
+    asked: list[str] = []
+
+    async def fallback_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        asked.append('fallback')  # pragma: no cover
+        yield 'hello'  # pragma: no cover
+
     refusal = ModelResponse(
         parts=[TextPart('I cannot help with that.')], finish_reason='content_filter', model_name='refusing'
     )
     agent = Agent(
-        CompletedStreamModel(refusal), capabilities=[ModelFallback(FunctionModel(stream_function=success_stream))]
+        CompletedStreamModel(refusal),
+        capabilities=[ModelFallback(FunctionModel(stream_function=fallback_stream, model_name='fallback'))],
     )
-    async with agent.run_stream('x') as stream:
-        assert await stream.get_output() == 'I cannot help with that.'
-    assert stream.response.finish_reason == 'content_filter'
-    assert stream.response.failed_attempts is None
+    async with agent.run_stream_events('x') as stream:
+        events = [event async for event in stream]
+    result = events[-1]
+    assert isinstance(result, AgentRunResultEvent)
+    assert result.result.output == 'I cannot help with that.'
+    assert result.result.response.finish_reason == 'content_filter'
+    assert result.result.response.failed_attempts is None
+    assert asked == []
 
 
 @pytest.mark.vcr
