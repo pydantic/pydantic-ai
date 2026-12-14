@@ -30,7 +30,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestParameters, infer_model
-from pydantic_ai.models.cloudflare import CloudflareChatModel
 from pydantic_ai.models.cloudflare_clairic import (
     ClairicDateEstimate,
     ClairicField,
@@ -782,13 +781,6 @@ async def test_inference_selects_clairic_by_prefix(model_name: str, monkeypatch:
     with pytest.raises(NotImplementedError, match='Streamed requests not supported'):
         async with model.request_stream([], None, ModelRequestParameters()):
             pass
-
-
-async def test_chat_prefix_never_selects_clairic(monkeypatch: pytest.MonkeyPatch):
-    """`cloudflare:` is the chat adapter for every ID, so a Clairic ID there is not routed to the Clairic adapter."""
-    monkeypatch.setenv('CLOUDFLARE_API_TOKEN', 'token')
-    monkeypatch.setenv('CLOUDFLARE_ACCOUNT_ID', 'account')
-    assert isinstance(infer_model('cloudflare:@cf/cloudflare/clairic'), CloudflareChatModel)
 
 
 @pytest.mark.parametrize(

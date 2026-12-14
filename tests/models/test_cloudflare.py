@@ -368,3 +368,10 @@ async def test_json_mode(cloudflare_provider: CloudflareProvider, request_captur
     )
     assert result.output is True
     assert result.response.parts == snapshot([TextPart(content='{ "response": true }')])
+
+
+async def test_chat_prefix_never_selects_clairic(monkeypatch: pytest.MonkeyPatch):
+    """`cloudflare:` is the chat adapter for every ID, so a Clairic ID there is not routed to the Clairic adapter."""
+    monkeypatch.setenv('CLOUDFLARE_API_TOKEN', 'token')
+    monkeypatch.setenv('CLOUDFLARE_ACCOUNT_ID', 'account')
+    assert isinstance(infer_model('cloudflare:@cf/cloudflare/clairic'), CloudflareChatModel)
