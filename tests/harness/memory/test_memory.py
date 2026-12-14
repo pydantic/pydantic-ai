@@ -1599,11 +1599,13 @@ class TestInjection:
 
         await Agent(
             FunctionModel(model),
-            capabilities=[Memory(store=store, guidance='', max_tokens=5, max_memory_size=20)],
+            capabilities=[Memory(store=store, guidance='', max_tokens=30, max_memory_size=20)],
         ).run('go')
-        assert len(captured[0]) <= 20
+        assert captured[0].startswith('<pyai:data kind="memory.snapshot">')
+        # 30 tokens are 120 characters, 48 of them the frame's.
+        assert len(captured[0]) <= 120
         assert 'x' * 21 not in captured[0]
-        assert store.listing_limits == [5]
+        assert store.listing_limits == [22]
 
     async def test_nested_scope_does_not_fill_the_file_listing(self) -> None:
         store = InMemoryMemoryStore()
@@ -1747,9 +1749,10 @@ class TestInjection:
         await _seed(store, 'main/MEMORY.md', 'z' * 1_000)
         await Agent(
             FunctionModel(model),
-            capabilities=[Memory(store=store, guidance='', max_lines=1, max_tokens=5)],
+            capabilities=[Memory(store=store, guidance='', max_lines=1, max_tokens=17)],
         ).run('go')
-        assert len(captured[0]) <= 20
+        assert captured[0].startswith('<pyai:data kind="memory.snapshot">')
+        assert len(captured[0]) <= 68
         assert 'z' not in captured[0]
 
     async def test_inject_false_is_static_and_reads_nothing(self) -> None:
