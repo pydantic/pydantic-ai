@@ -27,6 +27,7 @@ from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ToolCallPart, ToolReturn
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_pax.config.hooks import (
+    HOOKS_FACTORY,
     PLACEHOLDER,
     PROJECT_HOOKS,
     HookCommand,
@@ -257,7 +258,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
     def _changed(self, command: HookCommand, root: Path) -> Path | None:
         """The first project file `command` runs that lacks the contents `/plugins enable` approved."""
         for path in command_files(command.command, root, self.host.workspace):
-            if self.store is None or self.store.approved_sha256(path) != file_sha256(path):
+            if self.store is None or self.store.approved_sha256(path, HOOKS_FACTORY) != file_sha256(path):
                 return path
         return None
 

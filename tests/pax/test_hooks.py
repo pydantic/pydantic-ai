@@ -758,6 +758,7 @@ async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_
     write_program(script, 'first')
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
+    assert store.approved_sha256(script) is None, "a hook's approval never approves a plugin's own file"
     output = io.StringIO()
     plugin = hooks_plugin(repo, settings, output, store.path)
     await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))

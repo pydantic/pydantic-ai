@@ -649,7 +649,8 @@ class ProcessPlugins(Generic[DepsT]):
     def contents_approved(self, name: str, declaration: PluginSettings) -> bool:
         """Whether each of the declaration's `project_files` still has the contents `/plugins enable` approved."""
         files = self.project_files(name, declaration)
-        return all(self.store.approved_sha256(path) == file_sha256(path) for path in files)
+        scope = _scope(declaration)
+        return all(self.store.approved_sha256(path, scope) == file_sha256(path) for path in files)
 
     def approve(self, name: str, declaration: PluginSettings, workspace: Path | None = None) -> None:
         """Approve the contents the declaration's `project_files` have now; none, if one of them cannot be read."""
@@ -657,7 +658,7 @@ class ProcessPlugins(Generic[DepsT]):
         if unreadable := [str(path) for path, digest in digests.items() if not digest]:
             raise ValueError(f'Cannot approve {name}: {", ".join(unreadable)} is missing or not a file Pax can read.')
         if digests:
-            self.store.approve_files(digests)
+            self.store.approve_files(digests, _scope(declaration))
 
     def import_module(self, name: str, declaration: PluginSettings, *, fresh: bool) -> ModuleType:
         """The declaration's module: a drop-in file afresh, else the installed module, reloaded when `fresh`.
@@ -829,3 +830,8 @@ class ProcessPlugins(Generic[DepsT]):
                 session.detach(name, loaded)
             if not origin.retire(name, loaded, reason=reason):
                 await origin.end(name, loaded, reason=reason)
+
+
+def _scope(declaration: PluginSettings) -> str | None:
+    """The `approved_files` scope of the declaration's `project_files`: a `hooks` table's files are its own."""
+    return HOOKS_FACTORY if declaration.factory == HOOKS_FACTORY else None

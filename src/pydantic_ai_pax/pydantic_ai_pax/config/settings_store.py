@@ -125,6 +125,10 @@ def read_regular_file(path: Path) -> bytes:
         return file.read()
 
 
+def _approved_key(path: Path, scope: str | None) -> str:
+    return str(path) if scope is None else f'{scope}\0{path}'
+
+
 def file_sha256(path: Path) -> str:
     """The SHA-256 of a file's bytes, as `approve_files` records it; `''` when it is not a regular file Pax can read."""
     try:
@@ -540,18 +544,23 @@ class SettingsStore:
             connection.execute('DELETE FROM plugins WHERE id IN (?, ?)', (current_id, stored_id))
             connection.execute('DELETE FROM plugin_requirements WHERE id IN (?, ?)', (current_id, stored_id))
 
-    def approved_sha256(self, path: Path) -> str | None:
-        """The SHA-256 of the file at `path` as `/plugins enable` last approved it, or `None` if it never did."""
+    def approved_sha256(self, path: Path, scope: str | None = None) -> str | None:
+        """The SHA-256 of the file at `path` as `/plugins enable` last approved it for `scope`, or `None` if it never did."""
         with self._connect() as connection:
-            row = connection.execute('SELECT sha256 FROM approved_files WHERE path = ?', (str(path),)).fetchone()
+            row = connection.execute(
+                'SELECT sha256 FROM approved_files WHERE path = ?', (_approved_key(path, scope),)
+            ).fetchone()
         return row[0] if row else None
 
-    def approve_files(self, digests: Mapping[Path, str]) -> None:
-        """Remember each file's SHA-256 as approved now, by its absolute path."""
+    def approve_files(self, digests: Mapping[Path, str], scope: str | None = None) -> None:
+        """Remember each file's SHA-256 as approved now, by its absolute path and `scope`.
+
+        A `scope`, such as the hooks plugin's, keeps its approvals apart: they never approve a plugin's own file.
+        """
         with self._connect() as connection:
             connection.executemany(
                 'INSERT INTO approved_files VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256',
-                [(str(path), digest) for path, digest in digests.items()],
+                [(_approved_key(path, scope), digest) for path, digest in digests.items()],
             )
 
     def approved_project_settings(self, root: Path) -> dict[str, str]:
