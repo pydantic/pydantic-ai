@@ -674,6 +674,9 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
             shell.send_input('start finish then stop')
             await job2_started.wait()
             await _open_gate(gate2)
+            # The watcher has recorded the finish (a pending notice) before `stop_command` collects the job.
+            while not shell.shell_jobs.waiting(shell.session.summary.id):
+                await anyio.lowlevel.checkpoint()
             proceed_stop2.set()
             await turn2_done.wait()
             await _wait_until_idle(shell)

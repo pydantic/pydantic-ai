@@ -1050,14 +1050,14 @@ class TestShellJobWatcherAndReports:
             )
 
             # Supervisor exited and published status right before `is_alive()` returned `False`: re-read recovers exit_code.
-            reread_calls = 0
+            liveness_checked = False
 
             async def status_reread() -> tuple[bool, int | None]:
-                nonlocal reread_calls
-                reread_calls += 1
-                return (True, None) if reread_calls <= 2 else (False, 5)
+                return (False, 5) if liveness_checked else (True, None)
 
             async def not_alive() -> bool:
+                nonlocal liveness_checked
+                liveness_checked = True
                 return False
 
             watcher.on_job_started(
@@ -1065,8 +1065,12 @@ class TestShellJobWatcherAndReports:
             )
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
-            watcher.on_job_collected('8' * 32, conversation_id='conv-a')
-            assert not watcher.waiting('conv-a')
+
+            def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                return ModelResponse(parts=[TextPart('ok')])
+
+            reread = await Agent(streamed(reply), capabilities=[watcher.reports()]).run('hi', conversation_id='conv-a')
+            assert [notice.exit_code for notice in _job_notices(reread.all_messages())] == [5]
 
             # `(False, None)` from `status()` drops the watch without queuing.
             async def status_vanished() -> tuple[bool, int | None]:
