@@ -1308,6 +1308,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._redrawn = Event()
         self._redrawn.set()
         self._question_status = QuestionStatus(self.live_session)
+        if self.session.write_diffs is None:
+            self.session.track_write_diffs()
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
         self.tasks = Tasks(
@@ -1438,6 +1440,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.instructions = self.session.instructions
         child.trust = self.session.trust
         child.folder_trust = self.session.folder_trust
+        child.track_write_diffs(self.session.write_diff_entries())
         child.agent_folder = self.session.agent_folder
         child.untrusted_paths = self.session.untrusted_paths
         child.global_instruction_files = self.session.global_instruction_files
