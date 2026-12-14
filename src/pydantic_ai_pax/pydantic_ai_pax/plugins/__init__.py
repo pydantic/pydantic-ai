@@ -1246,6 +1246,14 @@ class ComposerAnswerer(Protocol):
     ) -> AskUserResponse | None: ...
 
 
+def _no_shell(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no shell to run a prompt in.')
+
+
+def _no_prompt(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no prompt to enter input at.')
+
+
 class PluginHost(Generic[DepsT]):
     """What Pax gives a plugin to talk to: the terminal, the conversation, and its saved settings.
 
@@ -1408,7 +1416,7 @@ class PluginHost(Generic[DepsT]):
         with no shell to run it, such as in a test, unless the host was built with `submit_prompt=`.
         """
         if self._submit_prompt is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no shell to run a prompt in.')
+            raise _no_shell(self.name)
         self._submit_prompt(text)
 
     def transcript_blocks(self) -> Sequence[TranscriptBlock]:
@@ -1445,7 +1453,7 @@ class PluginHost(Generic[DepsT]):
         which take no images, or when the images would exceed the 32 MiB that may wait to be sent.
         """
         if self._send_input is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no prompt to enter input at.')
+            raise _no_prompt(self.name)
         self._send_input(text, images)
 
     @property

@@ -1574,7 +1574,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """
         if not self.turning:
             self.session.plugins = self.run_plugins()
-        await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
+        with handling(self.loader.live_session):
+            await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
 
     def append_to_draft(self, text: str) -> bool:
         """Append `text` to the editor's draft; `False` without an editor or when the draft is a command line."""

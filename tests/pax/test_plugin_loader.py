@@ -1830,6 +1830,117 @@ async def test_a_process_plugin_follows_the_session_being_handled(
     await b.close('exit')
 
 
+def _routing_session(
+    process: ProcessPlugins[None],
+    tmp_path: Path,
+    name: str,
+    *,
+    interactive: bool,
+    wake: bool = False,
+    calls: list[str] | None = None,
+) -> PluginLoader[None]:
+    """A session of `process`; `interactive` gives it every optional callback, recording input in `calls`, `wake` only `wake`."""
+    calls = [] if calls is None else calls
+    return PluginLoader(
+        process=process,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        submit_prompt=calls.append if interactive else None,
+        send_input=(lambda text, images: calls.append(text)) if interactive else None,
+        wake=(lambda: True) if interactive or wake else None,
+        can_wake=(lambda: True) if interactive else None,
+        idle=(lambda: False) if interactive else None,
+        setting=(lambda key: f'{name}-{key}') if interactive else None,
+        workspace=lambda: tmp_path / name,
+        live_id=name,
+    )
+
+
+def _routing_plugin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, seen: list[str]) -> ProcessPlugins[None]:
+    """A process with a process-scoped plugin that records the workspace it sees as it is built, prepared and collected."""
+    module = ModuleType('routes_sessions')
+
+    class Routes(Plugin):
+        scope = 'process'
+
+        @classmethod
+        def from_host(cls, host: PluginHost[None]) -> 'Routes':
+            seen.append(f'build {host.workspace.name}')
+            return super().from_host(host)
+
+        async def prepare(self) -> None:
+            seen.append(f'prepare {self.host.workspace.name}')
+
+        def get_commands(self) -> list[Command]:
+            seen.append(f'collect {self.host.workspace.name}')
+            return []
+
+    Routes.__module__ = module.__name__
+    module.__dict__['Routes'] = Routes
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return ProcessPlugins[None](
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin=(PluginSettings(id='routes', factory=module.__name__),),
+    )
+
+
+async def test_a_process_plugin_host_routes_every_optional_callback_to_the_session_being_handled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A headless session loading it first does not freeze `wake` and friends off for an interactive one.
+
+    Not a VCR test: it pins in-process plugin-host routing; no model request is made.
+    """
+    process = _routing_plugin(monkeypatch, tmp_path, [])
+    headless = _routing_session(process, tmp_path, 'a', interactive=False)
+    calls: list[str] = []
+    interactive = _routing_session(process, tmp_path, 'b', interactive=True, calls=calls)
+    await headless.load_all()
+    await interactive.load_all()
+    loaded = interactive.entries()[0].loaded
+    assert loaded is not None
+    host = loaded.plugin.host
+    with handling(interactive.live_session):
+        assert (host.can_wake, host.wake(), host.idle, host.setting('theme')) == (True, True, False, 'b-theme')
+        host.submit_prompt('submitted')
+        host.send_input('typed')
+    assert calls == ['submitted', 'typed']
+    with handling(headless.live_session):
+        assert (host.can_wake, host.wake(), host.idle) == (False, False, True)
+        with pytest.raises(RuntimeError, match="Plugin 'routes' has no shell"):
+            host.submit_prompt('submitted')
+        with pytest.raises(RuntimeError, match="Plugin 'routes' has no prompt"):
+            host.send_input('typed')
+        with pytest.raises(KeyError):
+            host.setting('theme')
+    await headless.close('exit')
+    await interactive.close('exit')
+
+
+async def test_a_process_plugin_loads_with_the_loading_session_handled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Loading it while another session is handled builds, prepares and collects it against the loading one.
+
+    Not a VCR test: it pins which session the loader handles; no model request is made.
+    """
+    seen: list[str] = []
+    process = _routing_plugin(monkeypatch, tmp_path, seen)
+    other = _routing_session(process, tmp_path, 'a', interactive=False)
+    loading = _routing_session(process, tmp_path, 'b', interactive=False, wake=True)
+    process.join(other)
+    with handling(other.live_session):
+        await loading.load_all()
+    assert seen == ['build b', 'prepare b', 'collect b']
+    loaded = loading.entries()[0].loaded
+    assert loaded is not None
+    with handling(other.live_session):
+        assert loaded.plugin.host.can_wake is False, 'the handled session has no `wake`'
+    await other.close('exit')
+    await loading.close('exit')
+
+
 async def test_a_process_plugin_keeps_what_it_includes_off_in_every_session(tmp_path: Path) -> None:
     """`web` includes `ask_user`: while it runs, no live session loads `ask_user`."""
     builtin = (
