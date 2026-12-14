@@ -22,7 +22,7 @@ from pydantic_ai.providers import Provider, infer_provider_class
 from pydantic_ai.providers.github_copilot import GitHubCopilotCredentials
 from pydantic_ai_pax.config.credential_store import save_codex_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import github_copilot, key_profiles, openrouter, vllm
+from pydantic_ai_pax.models import compatible, github_copilot, key_profiles, openrouter
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider
@@ -233,7 +233,7 @@ async def test_every_account_of_a_model_uses_its_base_url(tmp_path: Path, enviro
     save_codex_credentials(account='openai-codex@work', value=codex)
     save_codex_credentials(account='openai@work', value=json.dumps({'token': 'sk-work'}))
     openrouter.save_connection(openrouter.Connection(token=SecretStr('or-key')))
-    vllm.save_connection(vllm.Connection(url='http://localhost:8000', token=SecretStr('lab-key')))
+    compatible.save_connection(compatible.Connection(url='http://localhost:8000', token=SecretStr('lab-key')))
     store = SettingsStore(tmp_path / 'config.db')
     models = resolver(store, {'single': ModelProvider(prefix='single', resolve=lambda name: TestModel())})
     for name in (
@@ -243,7 +243,7 @@ async def test_every_account_of_a_model_uses_its_base_url(tmp_path: Path, enviro
         'openai@default:gpt-5',
         'openai@*:gpt-5',
         'openrouter:openai/gpt-5',
-        'vllm:my/model',
+        'openai-compatible:my/model',
     ):
         store.save_model_settings(name, {'base_url': URL})
         assert host(await models.resolve(name)) == 'gateway.example'
