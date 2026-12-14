@@ -236,6 +236,7 @@ MENU_INTERNAL = r'` is a `/plugins` menu internal and will be removed in 1\.0'
 
 
 def test_host_workspace_is_a_deprecated_alias_of_directory(tmp_path: Path) -> None:
+    """A local `PluginHost` property check; no model request, so no VCR."""
     plugin_host = PluginHost(name='test', console=Console(file=io.StringIO()), settings={}, directory=lambda: tmp_path)
     assert plugin_host.directory == tmp_path
     with pytest.warns(
