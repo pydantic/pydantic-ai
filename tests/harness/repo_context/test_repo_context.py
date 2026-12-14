@@ -826,7 +826,10 @@ class TestToolset:
 
         agent = Agent(
             FunctionModel(stream_function=respond),
-            capabilities=[RepoContext[object](expose_inventory_tool=True), FileSystem(id='files', defer_loading=True)],
+            capabilities=[
+                RepoContext[object](tools=('inventory_agent_context',)),
+                FileSystem(id='files', defer_loading=True),
+            ],
         )
         await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         assert offered == [{'load_capability'}]
