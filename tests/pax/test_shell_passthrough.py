@@ -617,6 +617,20 @@ def test_decodes_split_and_invalid_utf8() -> None:
     assert console_output.getvalue() == 'start€��'
 
 
+@pytest.mark.parametrize('fd', [1, 2])
+def test_piped_output_shows_no_terminal_controls(fd: int) -> None:
+    """Piped stderr, and stdout without a pseudo-terminal (Windows), cannot drive the terminal."""
+    console_output = io.StringIO()
+    output = _ShellOutput(console=Console(file=console_output))
+    output.pipe_data_received(fd, b'a\x1b]52;c;aGk=\x07b\x1b]0;ti')
+    output.pipe_data_received(fd, b'tle\x1b\\\x1bPtmux;x\x1b\\c\x07\r')
+    output.pipe_data_received(fd, b'\n\x1b[31mred\x1b[0m\rdone\n')
+    output.pipe_connection_lost(fd, None)
+    assert console_output.getvalue() == 'abc\\x07\nreddone\n'
+    captured = output.stdout if fd == 1 else output.stderr
+    assert captured.getvalue() == 'abc\x07\nred\rdone\n'
+
+
 def _interactive_context(command: str, status: str) -> str:
     return (
         'The user ran an interactive local shell command in the terminal (not an agent tool call); '

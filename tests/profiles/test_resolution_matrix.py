@@ -3810,8 +3810,7 @@ def test_fireworks_gemma():
 def test_gemma_4_thinking_across_routes():
     """Gemma 4's thinking flags on the Gemini API, the hosts issue #12067 names, Together and Fireworks.
 
-    The routes that map the Google family take its flags; Cerebras, Vercel and SambaNova don't map it and stay
-    unchanged.
+    The routes that map the Google family take its flags; Cerebras and SambaNova don't map it and stay unchanged.
     """
     profiles = {
         'google': GoogleProvider.model_profile('gemma-4-31b-it'),
@@ -3903,7 +3902,13 @@ def test_gemma_4_thinking_across_routes():
                 'google_supports_strict_tool_definition': False,
             },
             'cerebras': {'supports_thinking': False, 'thinking_always_enabled': False},
-            'vercel': {},
+            'vercel': {
+                'supports_thinking': True,
+                'thinking_always_enabled': False,
+                'google_supports_thinking_level': True,
+                'google_thinking_levels': frozenset({'HIGH', 'MINIMAL'}),
+                'google_supports_strict_tool_definition': False,
+            },
             'sambanova': {},
         }
     )
