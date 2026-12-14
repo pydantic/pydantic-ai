@@ -928,14 +928,6 @@ def create_shell(
     return shell
 
 
-def _clear_screen(console: Console) -> None:
-    """Clear the screen; Rich's clear controls never reach the terminal through the live panel."""
-    if isinstance(console.file, PromptSurface):
-        console.file.clear()
-    else:
-        console.clear()
-
-
 def _follow_imports(
     shell: 'SessionRuntime[DepsT, OutputT]',
     *,
@@ -996,6 +988,14 @@ def _refresh_status_cost(status: Status, messages: Sequence[ModelMessage], sessi
 
 _DROPPED_SHOWN = 20
 _PREVIEW_CHARS = 200
+
+
+def _clear_screen(console: Console) -> None:
+    """Clear the screen; Rich's clear controls never reach the terminal through the live panel."""
+    if isinstance(console.file, PromptSurface):
+        console.file.clear()
+    else:
+        console.clear()
 
 
 def _preview(text: str) -> str:
