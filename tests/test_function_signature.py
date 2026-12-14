@@ -942,6 +942,54 @@ def test_ref_chain_of_non_object_defs_stops_expanding_at_the_budget(monkeypatch:
     over_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(10))
     assert 'Any' in str(over_budget.params['x'].type)
 
+    # The budget belongs to one `from_schema` call, so the next schema still resolves in full.
+    after = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(3))
+    assert str(after.params['x'].type) == str(within_budget.params['x'].type)
+
+
+def test_shared_non_object_def_is_not_charged_per_reference(monkeypatch: pytest.MonkeyPatch):
+    """A def many properties refer to costs its own size once, so the budget does not turn the last ones into `Any`."""
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 100)
+    status = {'enum': [f'v{i}' for i in range(30)]}
+    sig = FunctionSignature.from_schema(
+        name='shared',
+        parameters_schema={
+            'type': 'object',
+            'properties': {f'p{i}': {'$ref': '#/$defs/Status'} for i in range(10)},
+            'required': [f'p{i}' for i in range(10)],
+            '$defs': {'Status': status},
+        },
+        return_schema={'$ref': '#/$defs/Status', '$defs': {'Status': status}},
+    )
+    types = {str(param.type) for param in sig.params.values()} | {str(sig.return_type)}
+    assert len(types) == 1
+    assert 'Literal' in types.pop()
+
+
+def test_mutually_recursive_non_object_defs_render_in_any_order():
+    """A def cut short by the one still being resolved is resolved again where it is next referred to."""
+
+    def render(order: list[str]) -> dict[str, str]:
+        sig = FunctionSignature.from_schema(
+            name='mutual',
+            parameters_schema={
+                'type': 'object',
+                'properties': {name.lower(): {'$ref': f'#/$defs/{name}'} for name in order},
+                'required': [name.lower() for name in order],
+                '$defs': {
+                    'A': {'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#/$defs/B'}}]},
+                    'B': {'anyOf': [{'type': 'integer'}, {'type': 'array', 'items': {'$ref': '#/$defs/A'}}]},
+                },
+            },
+        )
+        return {name: str(param.type) for name, param in sig.params.items()}
+
+    assert (
+        render(['A', 'B'])
+        == render(['B', 'A'])
+        == snapshot({'a': 'str | list[int | list[Any]]', 'b': 'int | list[str | list[Any]]'})
+    )
+
 
 def test_recursive_non_object_type_ref_renders_any():
     """A self-referential non-object def has no TypedDict to name, so the cycle renders as `Any`."""
