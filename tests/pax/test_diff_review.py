@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import os
 import stat
 import subprocess
@@ -12,7 +14,17 @@ from pathlib import Path
 import pytest
 from anyio import to_thread
 from inline_snapshot import snapshot
+from rich.console import Console
 
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, GitCheckout, SqliteSessionStore
+from pydantic_ai_harness.work_log import FileWorkLogStore
+from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS
+from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime import diff_review as module, git_diff
 from pydantic_ai_pax.runtime.diff_review import (
     DiffEntry,
@@ -33,6 +45,7 @@ from pydantic_ai_pax.runtime.diff_review import (
 )
 from pydantic_ai_pax.runtime.git_command import GitError
 from pydantic_ai_pax.runtime.git_diff import run_git_bounded, split_patches
+from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests.pax.test_web_changes import git
 
 
@@ -1581,3 +1594,44 @@ async def test_oversized_replacement_is_not_read(repo: Path, monkeypatch: pytest
     monkeypatch.setattr(Path, 'open', guard)
     bundle = await load_review_bundle(repo, conversation_id='large-replacement', persistent=True)
     assert bundle.uncommitted.files[0].note == 'Comparison limit reached; content change unknown.'
+
+
+async def test_deleting_a_conversation_drops_its_ref_and_work_logs_without_diffs_or_compaction(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Core deletion drops the review ref and work logs, even in a removed worktree with those plugins unloaded."""
+    worktree = tmp_path / 'wt'
+    git(repo, 'worktree', 'add', '-q', '-b', 'wt', str(worktree))
+    git(worktree, 'update-ref', checkpoint_ref('gone'), git(worktree, 'write-tree').strip())
+    settings_database = tmp_path / 'config' / 'config.db'
+    work_logs = settings_database.with_name(WORK_LOGS)
+    log = Path(FileWorkLogStore(work_logs).locate('gone'))
+    tasks = work_logs / hashlib.sha256(b'gone').hexdigest()
+    tasks.mkdir(parents=True)
+    log.touch()
+    checkout = GitCheckout(repository=str(repo / '.git'), name='repo', root=str(worktree))
+    await SqliteSessionStore(database=settings_database.with_name('sessions.db')).save(
+        summary=ConversationSummary(id='gone', workspace=str(worktree), checkout=checkout),
+        messages=[ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('hello')])],
+    )
+    git(repo, 'worktree', 'remove', str(worktree))
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None, session_namer=False),
+        store=SettingsStore(settings_database),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        headless=True,
+    )
+    await shell.loader.load_all()
+    try:
+        await shell.sessions.delete('gone')
+    finally:
+        await shell.close('exit')
+    assert git(repo, 'for-each-ref', checkpoint_ref('gone')) == ''
+    assert not log.exists() and not tasks.exists()

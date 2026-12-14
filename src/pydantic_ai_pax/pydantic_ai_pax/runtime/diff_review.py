@@ -934,15 +934,14 @@ async def write_checkpoint_ref(workspace: Path, *, conversation_id: str, tree_oi
     await git_diff.try_git(root, 'update-ref', '--no-deref', checkpoint_ref(conversation_id), tree_oid, isolated=True)
 
 
-async def delete_checkpoint(workspace: Path, conversation_id: str) -> None:
-    """Delete `conversation_id`'s saved review checkpoint ref, skipping Git when no ref exists."""
+async def delete_checkpoint(folder: Path, conversation_id: str) -> None:
+    """Delete `conversation_id`'s review checkpoint ref from `folder`'s repository, skipping Git when no ref exists.
+
+    `folder` is a checkout or its repository's `.git` directory.
+    """
     ref_name = checkpoint_ref(conversation_id)
-    if not await to_thread.run_sync(_may_have_checkpoint_ref, workspace, ref_name):
-        return
-    root = await _try_repo_root(workspace)
-    if root is None:
-        return
-    await git_diff.try_git(root, 'update-ref', '--no-deref', '-d', ref_name, isolated=True)
+    if await to_thread.run_sync(_may_have_checkpoint_ref, folder, ref_name):
+        await git_diff.try_git(folder, 'update-ref', '--no-deref', '-d', ref_name, isolated=True)
 
 
 def _may_have_checkpoint_ref(workspace: Path, ref_name: str) -> bool:
