@@ -4,42 +4,35 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from opentelemetry.trace import NoOpTracer
 
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import AbstractModel, KnownModelName, Model
+from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestParameters
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness.compaction._background import BackgroundCompaction
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
-from pydantic_ai_harness.compaction._pinning import reinject_pinned
+from pydantic_ai_harness.compaction._handler import kept_tail_start, traced_compaction, trigger_fields_removed
 from pydantic_ai_harness.compaction._shared import (
     BackgroundOutcome,
-    CompactionStrategy,
-    SupportsFocus,
-    compact_if_smaller,
     compact_with_span,
     context_for_request,
     estimate_context_tokens,
     estimate_message_tokens,
-    estimate_token_count,
-    record_compaction_reclaim,
+    record_span_attributes,
     resolve_token_trigger,
-    strategy_id,
     validate_token_trigger,
 )
-from pydantic_ai_harness.compaction._summarizing_compaction import SummarizingCompaction
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Tracer
 
-    from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+    from pydantic_ai.capabilities import WrapRunHandler
+    from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.run import AgentRunResult
 
 MAX_BACKGROUND_COMPACTIONS = 8
@@ -52,32 +45,38 @@ long-lived agent serving one-shot runs, then holds a bounded number of history c
 
 @dataclass
 class FallbackCompaction(AbstractCapability[AgentDepsT]):
-    """Try compaction strategies in order, falling back when one raises.
+    """Try compaction strategies in order: the first one that compacts wins, and one that raises falls back.
 
-    Each attempt receives a fresh list containing the original message objects.
-    `fallback_on` defaults to model API errors, including an exhausted `FallbackModel`, and
-    `UnexpectedModelBehavior`, such as a summary that failed its retries, so programming errors
-    and usage limits pass through. The last matching exception is re-raised if every strategy
-    fails. Entries must derive from `Exception`, so cancellation and other `BaseException`
-    subclasses are never caught.
+    When compaction is requested, each strategy's `compact_history` is asked in turn. One that returns
+    `None` leaves the request to the next. `fallback_on` defaults to model API errors, including an
+    exhausted `FallbackModel`, and `UnexpectedModelBehavior`, such as a summary that failed its retries,
+    which a strategy raises on a `'manual'` compaction; programming errors and usage limits pass through.
+    The last matching exception is re-raised if every strategy fails. Entries must derive from
+    `Exception`, so cancellation and other `BaseException` subclasses are never caught. It decides how
+    to compact, not when: add `CompactionThreshold` to compact as the conversation grows.
     """
 
     strategy_id = 'fallback'
 
-    fallback_chain: Sequence[CompactionStrategy[AgentDepsT]]
+    fallback_chain: Sequence[AbstractCapability[AgentDepsT]]
     fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior)
 
     max_tokens: int | None = field(default=None, kw_only=True)
-    """Trigger when estimated context tokens exceed this value. `None` disables."""
+    """With `background_start`, the trigger it's a fraction of, in tokens. It doesn't trigger compaction itself.
+
+    Without `background_start`, setting it raises `TypeError`: add `CompactionThreshold` to compact past a size.
+    """
 
     max_fraction: float | None = field(default=None, kw_only=True)
-    """Trigger above this fraction of the request model's window, exclusive with `max_tokens`."""
+    """With `background_start`, the trigger it's a fraction of, as a fraction of the model's window.
+
+    Like `max_tokens`, it only sizes the background compaction, and needs `background_start`."""
 
     context_window: int | None = field(default=None, kw_only=True)
-    """Window override in tokens, consulted only alongside `max_fraction`."""
+    """Window override in tokens, consulted only alongside `max_fraction`, with `background_start`."""
 
     fallback_context_window: int = field(default=DEFAULT_CONTEXT_WINDOW, kw_only=True)
-    """Window assumed when the request model cannot be resolved, alongside `max_fraction`."""
+    """Window assumed when the request model cannot be resolved, alongside `max_fraction`, with `background_start`."""
 
     tokenizer: Callable[[str], int] | None = field(default=None, kw_only=True)
     """Optional token counter; defaults to the built-in text estimate."""
@@ -101,7 +100,22 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     )
     """The background compaction of each conversation, by `RunContext.conversation_id`."""
 
+    _requested_with: dict[str | None, CompactionModelRequest] = field(
+        default_factory=dict[str | None, CompactionModelRequest],
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    """The model and settings of each running run's latest request, by `RunContext.run_id`, which an earlier hook may
+    have changed.
+
+    `after_run` starts a background compaction with them, as the run's requests would have; a run that made no
+    request starts none. By run, not conversation: concurrent runs on one conversation can be routed to different
+    models, and each run's history goes to its own. `wrap_run` drops the run's entry however the run ends.
+    """
+
     def __post_init__(self) -> None:
+        self._reject_trigger_fields()
         validate_token_trigger(self.max_tokens, self.max_fraction, self.fallback_context_window, self.context_window)
         if self.background_start is not None:
             if not 0 < self.background_start < 1:
@@ -115,15 +129,23 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         if not all(_is_exception_type(exception) for exception in self.fallback_on):
             raise ValueError('fallback_on must contain only Exception subclasses.')
 
-    def with_focus(self, focus: str) -> FallbackCompaction[AgentDepsT]:
-        """Return a copy that forwards focus to strategies that support it."""
-        return replace(
-            self,
-            fallback_chain=[
-                strategy.with_focus(focus) if isinstance(strategy, SupportsFocus) else strategy
-                for strategy in self.fallback_chain
-            ],
-        )
+    def _reject_trigger_fields(self) -> None:
+        """Without `background_start`, the trigger fields have nothing to size, and `CompactionThreshold` triggers."""
+        if self.background_start is not None:
+            return
+        given = [
+            name
+            for name, value in (
+                ('max_tokens', self.max_tokens),
+                ('max_fraction', self.max_fraction),
+                ('context_window', self.context_window),
+            )
+            if value is not None
+        ]
+        if self.fallback_context_window != DEFAULT_CONTEXT_WINDOW:
+            given.append('fallback_context_window')
+        if given:
+            raise trigger_fields_removed('FallbackCompaction', given)
 
     @property
     def background_conversations(self) -> frozenset[str | None]:
@@ -142,15 +164,16 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
 
         Waits for a compaction still running. Returns `None` when there is none, or when it no longer
         applies to *messages* and *model*, in which case it is dropped; the caller then compacts as it
-        would have. Like `compact_now`, a compaction that applies emits a `compact_messages` span on
+        would have. A compaction that applies emits a `compact_messages` span on
         *tracer*. The conversation holds no background compaction afterwards.
         """
         from pydantic_ai.models import infer_model
 
         resolved = infer_model(model) if isinstance(model, str) else model
-        held, outcome = await self._take_background(messages, resolved, conversation_id)
-        if held is None:
+        taken, outcome = await self._take_background(messages, resolved, conversation_id)
+        if taken is None:
             return None
+        held, result = taken
         ctx = RunContext[None](
             deps=None,
             model=resolved,
@@ -160,6 +183,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         )
 
         async def applied() -> list[ModelMessage]:
+            record_span_attributes({'compaction.handler': result.handler})
             return held
 
         return await compact_with_span(
@@ -169,8 +193,6 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
             compact=applied,
             tokenizer=self.tokenizer,
             background=outcome,
-            # Outside a run, like `compact_now`: there is no event stream to dispatch on.
-            reason=None,
         )
 
     async def discard_background_compaction(self, conversation_id: str | None) -> None:
@@ -186,111 +208,115 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         for job in jobs:
             await job.cancel()
 
-    async def compact(
-        self,
-        messages: list[ModelMessage],
-        ctx: RunContext[AgentDepsT],
-    ) -> list[ModelMessage]:
-        """Return the first successful compaction result."""
-        return await self._compact(messages, ctx)
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        """The first strategy's compaction that doesn't decline or raise `fallback_on`; a `focus` reaches each one.
 
-    async def _compact(
-        self, messages: list[ModelMessage], ctx: RunContext[AgentDepsT], *, smaller_only: bool = False
-    ) -> list[ModelMessage]:
-        """The first successful compaction result; with *smaller_only*, a summary that isn't smaller falls through.
-
-        When no strategy succeeds and one of them was such a summary, *messages* is returned unchanged:
-        that strategy completed, it just didn't help, so an error from another one isn't the outcome.
+        With `background_start`, a held background compaction that still applies is used instead.
         """
+        return await traced_compaction(
+            ctx,
+            strategy=self.strategy_id,
+            request=request,
+            compact=lambda: self._compact(ctx, request),
+            tokenizer=self.tokenizer,
+        )
+
+    async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        if self.background_start is not None:
+            taken, outcome = await self._take_background(
+                request.messages,
+                request.conversation_request.model,
+                ctx.conversation_id,
+                request.conversation_request.parameters,
+            )
+            if outcome is not None:
+                record_span_attributes({'compaction.background': outcome})
+            if taken is not None:
+                held, result = taken
+                return CompactionResult(
+                    messages=held,
+                    part=result.part,
+                    handler=result.handler,
+                    kept_from=kept_tail_start(held, request.messages, result.part),
+                    usage=result.usage,
+                    metadata=result.metadata,
+                )
         last_error: Exception | None = None
-        rejected = False
         for strategy in self.fallback_chain:
             try:
-                if not (smaller_only and isinstance(strategy, SummarizingCompaction)):
-                    return await strategy.compact(list(messages), ctx)
-                compacted = await compact_if_smaller(
-                    ctx,
-                    strategy=strategy_id(strategy),
-                    messages=messages,
-                    compact=partial(strategy.compact, list(messages), ctx),
-                    tokenizer=self.tokenizer,
-                )
-                if compacted is not None:
-                    return compacted
-                rejected = True
+                result = await strategy.compact_history(ctx, request)
             except self.fallback_on as error:
                 last_error = error
-        if rejected:
-            return messages
-        assert last_error is not None
-        raise last_error
+                continue
+            if result is not None:
+                return result
+        if last_error is not None:
+            raise last_error
+        return None
 
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        """Run the chain above its threshold; without one, leave automatic requests alone."""
-        request_ctx = context_for_request(ctx, request_context)
-        trigger = resolve_token_trigger(
-            self.max_tokens, self.max_fraction, request_ctx.model, self.fallback_context_window, self.context_window
-        )
-        messages: list[ModelMessage] = list(ctx.messages)
-        if trigger is None:
+        """With `background_start`, start a background compaction once the context passes it."""
+        if self.background_start is None:
             return request_context
+        trigger = resolve_token_trigger(
+            self.max_tokens, self.max_fraction, request_context.model, self.fallback_context_window, self.context_window
+        )
+        assert trigger is not None, 'a background compaction needs a trigger'
+        messages: list[ModelMessage] = list(ctx.messages)
         parameters = request_context.model_request_parameters
         tokens = estimate_context_tokens(messages, self.tokenizer, model_request_parameters=parameters)
+        # The request's model and settings, which an earlier hook may have changed: a background summary is written
+        # with them, as a blocking one would be.
+        request_ctx = context_for_request(ctx, request_context)
+        conversation = CompactionModelRequest(
+            model=request_context.model, settings=request_context.model_settings, parameters=ModelRequestParameters()
+        )
+        self._requested_with[ctx.run_id] = conversation
         if tokens <= trigger:
-            await self._check_background(messages, tokens, trigger, request_ctx)
-            return request_context
-        held, outcome = await self._take_background(
-            messages, request_ctx.model, request_ctx.conversation_id, parameters
-        )
-        compacted = await compact_with_span(
-            request_ctx,
-            strategy=self.strategy_id,
-            messages=messages,
-            compact=lambda: self._compact_pinned(messages, request_ctx, held),
-            tokenizer=self.tokenizer,
-            background=outcome,
-        )
-        ctx.messages[:] = compacted
-        record_compaction_reclaim(
-            ctx,
-            estimate_token_count(messages, self.tokenizer),
-            estimate_token_count(compacted, self.tokenizer),
-        )
-        return replace(request_context, messages=compacted)
+            await self._check_background(messages, tokens, trigger, request_ctx, conversation)
+        return request_context
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Reject background compaction inside a durable workflow or flow, before any request."""
-        if self.background_start is not None and in_durable_context(ctx):
+        if self.background_start is not None and ctx.durability.active:
             raise UserError(
                 '`FallbackCompaction(background_start=...)` cannot be used inside a durable workflow or flow: '
                 'the background compaction outlives the step that starts it, so it is not recorded and would '
                 'repeat on replay. Leave `background_start` unset under durable execution.'
             )
 
+    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        """Drop the run's latest request route when the run ends, including on an error or cancellation."""
+        try:
+            return await handler()
+        finally:
+            self._requested_with.pop(ctx.run_id, None)
+
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         """Start a background compaction for the finished history, so it can finish before the next run."""
-        if self.background_start is not None:
+        conversation = self._requested_with.get(ctx.run_id)
+        if self.background_start is not None and conversation is not None:
+            ctx = replace(ctx, model=conversation.model, model_settings=conversation.settings)
             trigger = resolve_token_trigger(
                 self.max_tokens, self.max_fraction, ctx.model, self.fallback_context_window, self.context_window
             )
             messages = result.all_messages()
             tokens = estimate_context_tokens(messages, self.tokenizer)
             if trigger is not None and tokens <= trigger:
-                await self._check_background(messages, tokens, trigger, ctx)
+                await self._check_background(messages, tokens, trigger, ctx, conversation)
         return result
 
-    async def _compact_pinned(
-        self, messages: list[ModelMessage], ctx: RunContext[AgentDepsT], held: list[ModelMessage] | None
-    ) -> list[ModelMessage]:
-        compacted = held if held is not None else await self._compact(messages, ctx, smaller_only=True)
-        return reinject_pinned(messages, compacted)
-
     async def _check_background(
-        self, messages: list[ModelMessage], tokens: int, trigger: int, ctx: RunContext[AgentDepsT]
+        self,
+        messages: list[ModelMessage],
+        tokens: int,
+        trigger: int,
+        ctx: RunContext[AgentDepsT],
+        conversation: CompactionModelRequest,
     ) -> None:
         """Below the trigger: start a background compaction above `background_start`, and drop a stale one.
 
@@ -299,8 +325,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         its owner: a side run, such as one started with an empty `message_history`, can share the
         conversation ID. Above `background_start` any mismatch is replaced by a fresh start.
         """
-        if self.background_start is None:
-            return
+        assert self.background_start is not None, 'only called with `background_start`'
         job = self._background.get(ctx.conversation_id)
         if job is not None and job.matches(messages, ctx.model):
             return
@@ -314,7 +339,9 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         # Replace and register without awaiting in between, so a concurrent run on the same conversation
         # replaces this one in turn instead of being overwritten untracked.
         replaced = self._background.pop(ctx.conversation_id, None)
-        self._background[ctx.conversation_id] = BackgroundCompaction.start(self.fallback_chain[0], messages, ctx)
+        self._background[ctx.conversation_id] = BackgroundCompaction.start(
+            self.fallback_chain[0], messages, ctx, conversation
+        )
         if replaced is not None:
             await replaced.cancel()
 
@@ -324,8 +351,11 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         model: AbstractModel,
         conversation_id: str | None,
         parameters: ModelRequestParameters | None = None,
-    ) -> tuple[list[ModelMessage] | None, BackgroundOutcome | None]:
+    ) -> tuple[tuple[list[ModelMessage], CompactionResult] | None, BackgroundOutcome | None]:
         """Take the conversation's background compaction, waiting for it, and apply it when it still holds.
+
+        Returns the history with it applied, and the strategy's result it was made from. What writing it cost
+        already counts in the run that started it, so the result carries no usage, used or not.
 
         It holds when the history only grew since it started, on the same model, and the compacted
         history, the messages added since included, fits under the trigger.
@@ -342,7 +372,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
             del self._background[conversation_id]
         if compacted is None:
             return None, 'failed'
-        held = job.applied_to(compacted, messages)
+        held = job.applied_to(compacted.messages, messages)
         trigger = resolve_token_trigger(
             self.max_tokens, self.max_fraction, model, self.fallback_context_window, self.context_window
         )
@@ -351,7 +381,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         tokens = estimate_context_tokens(messages, self.tokenizer, model_request_parameters=parameters) - reclaimed
         if reclaimed <= 0 or tokens > trigger:
             return None, 'stale'
-        return held, 'used'
+        return (held, compacted), 'used'
 
 
 def _reclaimed_tokens(

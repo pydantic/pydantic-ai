@@ -40,8 +40,16 @@ from ._task import checkpoints
 GOLDEN: dict[str, dict[str, JsonValue]] = json.loads(
     (Path(__file__).parent / 'fixtures' / 'recorded_checkpoints.json').read_text()
 )
-# Fixture key -> whether the first `report_finding` call raises `ModelRetry`.
+# Fixture key -> whether the first `report_finding` call raises `ModelRetry`, for the runs the current code records.
 CASES = {'plain': False, 'with_retry': True}
+# Fixture key -> whether the first `report_finding` call raises `ModelRetry`, and the tool calls a resumed run makes
+# again. `with_retry_before_control_flow_checkpoints` was recorded before a `ModelRetry` was checkpointed, so a task in
+# flight across that upgrade runs the retried call again, and only that call.
+RESUMED: dict[str, tuple[bool, list[str]]] = {
+    'plain': (False, []),
+    'with_retry': (True, []),
+    'with_retry_before_control_flow_checkpoints': (True, ['report_finding:retry']),
+}
 
 
 class Report(BaseModel):
@@ -143,13 +151,14 @@ def _register(absurd: AsyncAbsurd, agent: Agent[object, Report]) -> None:
         return result.output.model_dump(mode='json')
 
 
-@pytest.mark.parametrize('case', CASES)
 class TestRecordedCheckpoints:
+    @pytest.mark.parametrize('case', RESUMED)
     async def test_resumes_a_recorded_run(
         self, case: str, absurd: AsyncAbsurd, async_conn: AsyncConnection[TupleRow], queue_name: str
     ) -> None:
+        retry_first, run_again = RESUMED[case]
         executions: list[str] = []
-        _register(absurd, _agent(CASES[case], executions))
+        _register(absurd, _agent(retry_first, executions))
         spawned = await absurd.spawn(
             'analyse', None, max_attempts=2, retry_strategy={'kind': 'fixed', 'base_seconds': 0}
         )
@@ -168,9 +177,9 @@ class TestRecordedCheckpoints:
         result = await absurd.fetch_task_result(spawned['task_id'])
         assert result is not None and result.state == 'completed'
         assert result.result == EXPECTED_OUTPUT
-        # Only the `ModelRetry` call re-runs: it is never checkpointed.
-        assert executions == (['report_finding:retry'] if CASES[case] else [])
+        assert executions == run_again
 
+    @pytest.mark.parametrize('case', CASES)
     async def test_fresh_run_writes_the_same_checkpoints(self, case: str, absurd: AsyncAbsurd) -> None:
         _register(absurd, _agent(CASES[case], []))
         spawned = await absurd.spawn('analyse', None)

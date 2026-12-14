@@ -299,11 +299,32 @@ async def test_app_tool_input_is_empty_when_a_response_repeats_the_call_id(weath
 
 
 @pytest.mark.skipif(not temporal_imports_successful(), reason='temporalio not installed')
-async def test_app_tool_input_is_empty_without_history_in_a_temporal_activity(weather: MCPToolset[Any]):
+async def test_app_tool_input_is_empty_for_a_unit_context_with_no_carried_arguments_or_history(
+    weather: MCPToolset[Any],
+):
     run_context = TemporalRunContext(
         deps=None, tool_call_id='forecast-1', tool_name='get_forecast', run_step=1, retry=0, max_retries=1
     )
     assert await app_tool_input(weather, run_context) == {}
+
+
+async def test_app_tool_input_is_empty_for_a_call_that_is_not_in_history(weather: MCPToolset[Any]):
+    """A call a tool makes itself, as a code sandbox does, isn't the model's call."""
+    tool_inputs: list[Any] = []
+    agent = Agent(TestModel(call_tools=['relay']), deps_type=type(None), toolsets=[weather])
+
+    @agent.tool
+    async def relay(ctx: RunContext[None]) -> str:
+        assert ctx.tool_manager is not None
+        call = ToolCallPart('get_forecast', {'city': 'a'}, tool_call_id='nested-1')
+        returned = await ctx.tool_manager.handle_call(call)
+        assert isinstance(returned, ToolReturn)
+        tool_inputs.append(returned.metadata['mcp_app']['tool_input'])
+        return 'done'
+
+    await agent.run('Weather?')
+
+    assert tool_inputs == [{}]
 
 
 HookKind = Literal[

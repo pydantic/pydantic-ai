@@ -100,6 +100,8 @@ class RenderWorkflows(BaseDurabilityCapability[AgentDepsT]):
         sequential_tools_in_durable_context=False,
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         tool_config_key='render_workflows',
+        # A retried run starts over with no recorded progress, so the workflow's code is never replayed.
+        replays_orchestrator_code=False,
     )
 
     def __init__(

@@ -16,7 +16,7 @@ from genai_prices.data_snapshot import get_snapshot
 from pydantic_ai.models import known_model_names
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai_pax.cli.install import install_hint
-from pydantic_ai_pax.models import github_copilot
+from pydantic_ai_pax.models import github_copilot, hosted
 from pydantic_ai_pax.models.profiles import provider_of
 
 CODEX_MODELS = tuple(
@@ -35,8 +35,8 @@ CODEX_MODELS = tuple(
 )
 """Subscription models offered in the catalog and setting completions."""
 
-EXTRA_PROVIDERS = frozenset({'github-copilot', 'openai-codex'})
-"""Provider prefixes core can run but does not list in `known_model_names()`."""
+EXTRA_PROVIDERS = frozenset({'github-copilot', 'openai-codex', *hosted.ENDPOINTS})
+"""Provider prefixes Pax or core can run that core does not list in `known_model_names()`."""
 
 _SLIM_EXTRA = re.compile(r'pydantic-ai-slim\[([\w-]+)\]')
 """The extra core's missing-SDK `ImportError` names."""
@@ -54,7 +54,7 @@ class CatalogModel:
 
 
 def runnable_providers() -> frozenset[str]:
-    """Provider prefixes that `infer_model` accepts."""
+    """Provider prefixes Pax can run: core's, plus the ones only its resolver accepts."""
     return frozenset(name.partition(':')[0] for name in known_model_names()) | EXTRA_PROVIDERS
 
 
@@ -65,7 +65,7 @@ def check_installed(name: str) -> None:
     """
     provider = provider_of(name)
     try:
-        infer_provider_class(provider)
+        infer_provider_class('openai-chat' if provider in hosted.ENDPOINTS else provider)
         if provider == 'cloudflare':
             # Core imports the chat model's OpenAI SDK only when it builds the model; `cloudflare-decisions:` needs none.
             import_module('pydantic_ai.models.cloudflare')
@@ -137,6 +137,7 @@ def catalog(*, include: Iterable[str] = (), discovered: Iterable[CatalogModel] =
     for name in (
         *known_model_names(),
         *CODEX_MODELS,
+        *hosted.MODELS,
         *include,
     ):
         if name and name not in models:

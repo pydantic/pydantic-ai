@@ -7,8 +7,17 @@ import warnings
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, NotRequired
+
+from pydantic import GetCoreSchemaHandler
+from pydantic_core import CoreSchema, core_schema
+from typing_extensions import TypedDict
 
 from . import messages as _messages
+from .exceptions import UserError
+
+if TYPE_CHECKING:
+    from .capabilities.abstract import AbstractCapability
 
 __all__ = ('CompactionRequests', 'RequestedCompaction', 'claim_compaction_only_run', 'compaction_only_run')
 
@@ -19,6 +28,42 @@ class RequestedCompaction:
 
     reason: _messages.CompactionReason
     focus: str | None = None
+    capabilities: tuple[AbstractCapability[Any], ...] | None = None
+    """The capabilities that may serve it, in the order they were requested, or `None` for any of them."""
+    fallback: bool = False
+    """Whether the other capabilities may serve it once `capabilities` declined."""
+
+    @classmethod
+    def scoped(
+        cls,
+        *,
+        reason: _messages.CompactionReason,
+        focus: str | None,
+        capability: AbstractCapability[Any] | None,
+        fallback: bool,
+    ) -> RequestedCompaction:
+        """The request a `request_compaction(capability=..., fallback=...)` call makes, checking the two go together."""
+        if capability is None:
+            if fallback:
+                raise UserError(
+                    '`fallback=True` only applies to a compaction request scoped to a `capability`: '
+                    'without one, every capability can serve it already.'
+                )
+            return cls(reason=reason, focus=focus)
+        return cls(reason=reason, focus=focus, capabilities=(capability,), fallback=fallback)
+
+
+class _StoredRequest(TypedDict):
+    reason: _messages.CompactionReason
+    focus: NotRequired[str | None]
+
+
+class _StoredRequests(TypedDict, total=False):
+    """How `CompactionRequests` is stored with the run's state."""
+
+    requested: _StoredRequest | None
+    warned_unserved: bool
+    warned_unserved_capabilities: bool
 
 
 _COMPACTION_REASON_PRIORITY: tuple[str, ...] = (
@@ -46,12 +91,61 @@ class CompactionRequests:
     requested: RequestedCompaction | None = None
     warned_unserved: bool = False
     """Whether the run already warned that a request was dropped because no capability compacts."""
+    warned_unserved_capabilities: bool = False
+    """Whether the run already warned that a request for capabilities was dropped because none of them is the run's.
+
+    A flag of its own, so that warning doesn't silence the one above, about a run where nothing can compact.
+    """
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: type[Any], handler: GetCoreSchemaHandler) -> CoreSchema:
+        # Stored with the run's state in the shape it always had: the reason and focus of a request for any capability.
+        stored = handler.generate_schema(_StoredRequests)
+        return core_schema.union_schema(
+            [
+                core_schema.is_instance_schema(cls),
+                core_schema.no_info_after_validator_function(cls._from_stored, stored),
+            ],
+            serialization=core_schema.plain_serializer_function_ser_schema(cls._to_stored, return_schema=stored),
+        )
+
+    @classmethod
+    def _from_stored(cls, stored: _StoredRequests) -> CompactionRequests:
+        requested = stored.get('requested')
+        return cls(
+            requested=None
+            if requested is None
+            else RequestedCompaction(reason=requested['reason'], focus=requested.get('focus')),
+            warned_unserved=stored.get('warned_unserved', False),
+            warned_unserved_capabilities=stored.get('warned_unserved_capabilities', False),
+        )
+
+    def _to_stored(self) -> _StoredRequests:
+        """The state to store, without a pending request scoped to capabilities.
+
+        A scoped request is left out: its capabilities are live objects, and stored for any capability, a
+        capability it was kept from could serve it. The trigger that made it, like a threshold, asks again before
+        the restored run's next model request.
+        """
+        requested = self.requested
+        stored_request = (
+            None
+            if requested is None or requested.capabilities is not None
+            else _StoredRequest(reason=requested.reason, focus=requested.focus)
+        )
+        return _StoredRequests(
+            requested=stored_request,
+            warned_unserved=self.warned_unserved,
+            warned_unserved_capabilities=self.warned_unserved_capabilities,
+        )
 
     def request(self, requested: RequestedCompaction) -> None:
         """Make `requested` pending, merged into the request already pending, if any.
 
         The merged request has the more important reason, by `_COMPACTION_REASON_PRIORITY`, and the earlier one's on
         a tie. It keeps every focus: both, the earlier one first and separated by a blank line, when they differ.
+        Any capability may serve it when either may be served by any; otherwise the capabilities of both may, and the
+        other capabilities after them when either allowed a fallback.
         """
         pending = self.requested
         if pending is None:
@@ -60,7 +154,15 @@ class CompactionRequests:
         reason = requested.reason if _reason_rank(requested.reason) < _reason_rank(pending.reason) else pending.reason
         focuses = [focus for focus in (pending.focus, requested.focus) if focus]
         focus = '\n\n'.join(dict.fromkeys(focuses)) or None
-        self.requested = RequestedCompaction(reason=reason, focus=focus)
+        if pending.capabilities is None or requested.capabilities is None:
+            self.requested = RequestedCompaction(reason=reason, focus=focus)
+            return
+        capabilities = (
+            *pending.capabilities,
+            *(new for new in requested.capabilities if not any(new is old for old in pending.capabilities)),
+        )
+        fallback = pending.fallback or requested.fallback
+        self.requested = RequestedCompaction(reason=reason, focus=focus, capabilities=capabilities, fallback=fallback)
 
     def settle(self, requested: RequestedCompaction) -> None:
         """Drop `requested` once it's been acted on, unless a later request was merged into it in the meantime."""
@@ -70,6 +172,19 @@ class CompactionRequests:
     def drop_unserved(self, requested: RequestedCompaction) -> None:
         """Drop `requested`, which no capability of the run can serve, warning the first time in the run."""
         self.settle(requested)
+        if requested.capabilities is not None:
+            if self.warned_unserved_capabilities:
+                return
+            self.warned_unserved_capabilities = True
+            names = ', '.join(dict.fromkeys(type(capability).__name__ for capability in requested.capabilities))
+            warnings.warn(
+                f'Compaction was requested (reason {requested.reason!r}) for {names} only, but no capability of '
+                "this run is or holds it right now: it isn't one of the run's capabilities, or isn't loaded yet. "
+                'The request was dropped and the history is unchanged. Pass the capability object the agent was '
+                'given as `capability`, or `fallback=True` to let the other capabilities compact.',
+                UserWarning,
+            )
+            return
         if self.warned_unserved:
             return
         self.warned_unserved = True
