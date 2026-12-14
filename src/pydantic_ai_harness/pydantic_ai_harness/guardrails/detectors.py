@@ -130,7 +130,7 @@ DEFAULT_SECRET_PATTERNS: Mapping[str, str] = {
         rf'|{_NEWLINE}{_PEM_BODY})'
     ),
 }
-"""Credential shapes worth redacting, in the order they are applied.
+"""Credential shapes worth redacting, in tie-break order for overlapping matches that start together.
 
 Prefixed and left-anchored on a word boundary, so false positives are rare: a
 prefix is also a substring of ordinary text, and `sk-` without the boundary
@@ -144,8 +144,8 @@ than shipped as a default.
 """
 
 DEFAULT_PII_PATTERNS: Mapping[str, str] = {
-    # Before `credit_card`, whose digit groups would otherwise claim the middle
-    # of a spaced IBAN and label it as a card number. The country code is drawn
+    # A spaced IBAN starts with its country code, before any digit group
+    # `credit_card` could claim, so the merged span is labelled an IBAN. The country code is drawn
     # from the IBAN registry rather than any two letters: the set is closed, and
     # anchoring on it is what keeps a build id or a patent number from reading
     # as an account. Case-insensitive, since the printed form is uppercase but
@@ -192,7 +192,7 @@ DEFAULT_PII_PATTERNS: Mapping[str, str] = {
         r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}\b'
     ),
 }
-"""Personal data shapes, in the order they are applied.
+"""Personal data shapes, in tie-break order for overlapping matches that start together.
 
 Narrower than the secret set, because these overlap ordinary text. `email`
 matches anything shaped like an address, which includes `git@github.com` in a
@@ -258,10 +258,9 @@ def _compile(
 
 def _select_only(patterns: Mapping[str, str], only: Iterable[str]) -> dict[str, str]:
     """The `patterns` named in `only`, in the order of `patterns`; raises on a name it does not have."""
-    # `only` filters, it does not reorder. Both mappings document an application order
-    # that other patterns depend on -- `iban` before `credit_card` is what stops a spaced
-    # account number being labelled a card -- and building the dict by iterating `only`
-    # handed that order to the caller's argument order instead.
+    # `only` filters, it does not reorder: list order names the placeholder when two
+    # matches start together, and building the dict by iterating `only` would hand that
+    # choice to the caller's argument order instead.
     requested = set(only)
     for name in requested:
         if name not in patterns:
@@ -288,15 +287,15 @@ def _require_text(value: object) -> str:
 
 def _spans(
     text: str,
-    fold: tuple[str, Sequence[int], Sequence[int]],
+    folding: tuple[str, Sequence[int], Sequence[int]],
     pattern: re.Pattern[str],
     valid: Callable[[str], bool] | None,
 ) -> list[tuple[int, int]]:
-    """The spans of `text` that `pattern` validly matches, on `text` itself or on its `fold`.
+    """The spans of `text` that `pattern` validly matches, on `text` itself or on its `folding`.
 
     Both are searched: folding can remove a boundary a pattern needs, as a zero-width space before a key does.
     """
-    folded, starts, ends = fold
+    folded, starts, ends = folding
 
     def found(source: str) -> list[re.Match[str]]:
         return [m for m in pattern.finditer(source) if m.end() > m.start() and (valid is None or valid(m.group()))]
@@ -318,11 +317,11 @@ def _redactor(
 
     def detect(text: object) -> GuardrailResult:
         text = _require_text(text)
-        fold = fold_spans(text)
+        folding = fold_spans(text)
         matches = sorted(
             (start, rank, end, name)
             for rank, (name, pattern, valid) in enumerate(compiled)
-            for start, end in _spans(text, fold, pattern, valid)
+            for start, end in _spans(text, folding, pattern, valid)
         )
         parts: list[str] = []
         kept = 0
