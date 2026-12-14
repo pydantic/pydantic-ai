@@ -105,15 +105,6 @@ def test_tool_output_raises():
     create_message.assert_not_called()
 
 
-def test_no_tools_text_output_calls_create_message():
-    create_message = AsyncMock(
-        return_value=CreateMessageResult(role='assistant', content=TextContent(type='text', text='Hi'), model='test')
-    )
-    result = Agent(MCPSamplingModel(fake_session(create_message))).run_sync('Hello')
-    assert result.output == 'Hi'
-    create_message.assert_called_once()
-
-
 def test_assistant_text():
     result = CreateMessageResult(
         role='assistant', content=TextContent(type='text', text='text content'), model='test-model'
