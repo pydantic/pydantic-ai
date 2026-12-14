@@ -461,6 +461,7 @@ class LivePrompt:
             self.images.paste_failed(exc, clock=self.clock)
         finally:
             keys, self._pasted_keys = self._pasted_keys or [], None
+        self.refresh_completions()
         for key, data in keys:
             self.feed(key, data)
         self.paint()

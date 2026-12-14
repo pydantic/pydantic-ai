@@ -423,15 +423,18 @@ async def test_clipboard_images_are_read_off_the_event_loop(monkeypatch: pytest.
     """A clipboard command can take seconds, as WSL's PowerShell does: keys keep arriving meanwhile."""
     async with editor() as (live, _, _):
         image = BinaryContent(data=b'png', media_type='image/png')
-        release = ThreadEvent()
+        reading, release = ThreadEvent(), ThreadEvent()
 
         def slow() -> list[BinaryContent]:
+            reading.set()
             assert release.wait(READINESS_WAIT_TIMEOUT), 'the event loop waited for the clipboard'
             return [image]
 
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', slow)
         live.feed('ctrl-v')
         live.feed('x', 'x')
+        # Released from the event loop only once the read has started, so a read on the loop never ends.
+        await in_worker(reading.wait)
         release.set()
         await _pasted(live)
         assert live.images.resolve(live.buffer.text) == ('x', [image])

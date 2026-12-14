@@ -25,6 +25,7 @@ FULL_SCREEN = re.compile(rb'\x1b\[\?(?:1049|1047|47)h')
 """Switching to the alternate screen, the moment a program starts drawing a full screen."""
 _SCREEN = re.compile(rb'\x1b\[\?(?:1049|1047|47)([hl])')
 """Entering or leaving the alternate screen."""
+_SWITCH_LENGTH = len(b'\x1b[?1049h')
 
 _ESCAPE = re.compile(
     rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -/]*[0-OQ-WYZ\\`-~])'
@@ -130,6 +131,8 @@ class PtyRun:
         self.interrupt = interrupt
         self.handed_over = False
         self._alternate = False
+        self._switch = b''
+        """The start of a screen switch split across reads."""
         self.leader, self.follower = os.openpty()
         # Keys the command is not reading are dropped rather than blocking Pax.
         os.set_blocking(self.leader, False)
@@ -218,8 +221,11 @@ class PtyRun:
 
     def _relay(self, data: bytes) -> None:
         """Pass `data` through, noting whether the command is left on the alternate screen."""
-        if switches := _SCREEN.findall(data):
+        scanned = self._switch + data
+        if switches := _SCREEN.findall(scanned):
             self._alternate = switches[-1] == b'h'
+        escape = scanned.rfind(b'\x1b')
+        self._switch = scanned[escape:] if escape >= 0 and len(scanned) - escape < _SWITCH_LENGTH else b''
         self.pass_through(data)
 
     def _key(self) -> None:

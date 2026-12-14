@@ -240,6 +240,22 @@ async def test_a_killed_full_screen_program_does_not_leave_the_terminal_on_its_s
     assert screen.partition(b'FULL')[2] == (MODES_OFF + LEAVE).encode()
 
 
+async def test_a_screen_switch_split_across_reads_is_seen(user: int) -> None:
+    """A program that left the alternate screen in two writes gets no reset of its own."""
+    await run_shell_command(
+        "printf '\\033[?1049h\\033[?10'; sleep 0.1; printf '49lDONE'; kill -9 $$",
+        console=Console(file=io.StringIO()),
+        interrupts=Interrupts(),
+        cwd=Path.cwd(),
+    )
+    screen = bytearray()
+    await _screen_shows(user, b'DONE', screen)
+    with suppress(BlockingIOError):
+        while data := os.read(user, 65536):
+            screen.extend(data)  # pragma: lax no cover
+    assert screen.endswith(b'\x1b[?1049lDONE')
+
+
 async def test_resizing_reaches_the_command(user: int, tmp_path: Path) -> None:
     """The command runs in the session's directory and sees the terminal's size change."""
     command = "trap 'stty size > resized; exit 0' WINCH; stty size > started; : > ready; while :; do sleep 0.05; done"
