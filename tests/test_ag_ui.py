@@ -4014,9 +4014,18 @@ async def _request_to(target: str, history: list[ModelMessage], mocker: MockerFi
             'us.amazon.nova-micro-v1:0',
             provider=BedrockProvider(region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test'),
         )
-        _, sent = await bedrock._map_messages(  # pyright: ignore[reportPrivateUsage]
-            [*history, ModelRequest(parts=[UserPromptPart(content='Again')])], ModelRequestParameters(), {}
+        converse = mocker.patch.object(
+            bedrock.client,
+            'converse',
+            return_value={
+                'output': {'message': {'role': 'assistant', 'content': [{'text': 'Done.'}]}},
+                'stopReason': 'end_turn',
+                'usage': {'inputTokens': 1, 'outputTokens': 1},
+                'ResponseMetadata': {'HTTPStatusCode': 200},
+            },
         )
+        await Agent(bedrock).run('Again', message_history=history)
+        sent = converse.call_args.kwargs['messages']
     return TypeAdapter(JsonValue).validate_python(to_jsonable_python(sent))
 
 
@@ -4135,6 +4144,15 @@ def test_reload_leaves_a_computer_call_without_its_replay_data(provider: str) ->
             block, 'anthropic'
         )
     history = _issued_history([call], provider=provider)
+    (dumped_call,) = [
+        tool_call
+        for message in AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11')
+        if isinstance(message, AssistantMessage)
+        for tool_call in message.tool_calls or []
+    ]
+    assert not {'provider_name', 'provider_details', 'canonical_system'} & set(
+        json.loads(dumped_call.encrypted_value or '{}').get('pydantic_ai', {})
+    )
 
     def reloaded_call(ag_ui_version: str) -> ToolCallPart:
         with warnings.catch_warnings():
@@ -4196,7 +4214,7 @@ async def test_reload_sends_native_parts_to_the_other_google_transport_as_the_se
 
         @agent.tool_plain
         def lookup(q: int) -> str:
-            return 'found'  # pragma: no cover
+            return 'found'
 
         result = await agent.run('Again' if history else 'Go', message_history=history)
         sent.append(as_json(generate.call_args.kwargs['contents']))
