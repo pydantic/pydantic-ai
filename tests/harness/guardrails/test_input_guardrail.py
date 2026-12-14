@@ -2355,6 +2355,32 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
         assert sent == snapshot([['hello'], ['hello', '[Withheld by input guardrail.]', 'follow up please']])
         assert 'FORBIDDEN' not in ModelMessagesTypeAdapter.dump_json(result.all_messages()).decode()
 
+    async def test_a_blocked_multimodal_queued_message_ends_the_run_with_the_refusal_and_is_withheld_in_history(
+        self,
+    ) -> None:
+        _, guard = self._guard()
+        sent: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(repr(messages))
+            return ModelResponse(parts=[ToolCallPart('queue', '{}', tool_call_id='c1')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
+
+        @agent.tool
+        def queue(ctx: RunContext[object]) -> str:
+            ctx.enqueue('FORBIDDEN text', ImageUrl('https://example.com/a.png'))
+            return 'ok'
+
+        result = await agent.run('hello')
+
+        assert len(sent) == 1, 'the second model request, which would carry the queued message, was not sent'
+        assert result.output == 'no'
+        history = ModelMessagesTypeAdapter.dump_json(result.all_messages()).decode()
+        assert 'FORBIDDEN' not in history
+        assert 'example.com/a.png' not in history
+        assert '[Withheld by input guardrail.]' in history
+
     async def test_the_first_queued_request_is_screened_when_a_synthetic_reply_follows_it(self) -> None:
         seen, guard = self._guard()
         sent: list[list[str]] = []

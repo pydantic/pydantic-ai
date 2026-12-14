@@ -386,6 +386,18 @@ def _rewrite_part(part: _Screened, replacement: str) -> None:
         part.content = OperatorText(replacement)
 
 
+def _withhold_part(part: _Screened) -> None:
+    """Replace the text of a blocked `part` with the placeholder.
+
+    Unlike a redaction, withholding drops what a multimodal prompt attached: that is the point of blocking it. A
+    background result keeps its metadata, as for a redaction.
+    """
+    if isinstance(part, UserPromptPart) and get_background_completion(part.content) is None:
+        part.content = _WITHHELD_INPUT
+    else:
+        _rewrite_part(part, _WITHHELD_INPUT)
+
+
 def _keep_only_transcript(part: _Screened) -> None:
     """Drop the recording and word timings of speech the guard screened, so the model is sent the transcript it read.
 
@@ -478,8 +490,9 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     history. It also screens, once each when it first enters a model request,
     every other part at the user's authority: a message queued for the run, and
     a client's system prompt that `sanitize_messages(max_authority='user')`
-    lowered to it. Parts entering one request with the same text share one
-    verdict. Operator and system text and data below the user's authority,
+    lowered to it. A blocked part's text is replaced by a placeholder in the
+    request and in the history, unlike the run's own blocked prompt. Parts
+    entering one request with the same text share one verdict. Operator and system text and data below the user's authority,
     such as tool results, are not screened. Model-backed compaction, such as
     `SummarizingCompaction`, runs before this guard and can read those parts
     unscreened. Other requests in the same run
@@ -705,7 +718,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             verdict, position = await self._screen(ctx, text)
         except SkipModelRequest:
             for screened in targets.values():
-                _rewrite_part(screened, _WITHHELD_INPUT)
+                _withhold_part(screened)
                 self._screened.add(_screening_key(screened))
             raise
         if verdict.action != 'replace':
