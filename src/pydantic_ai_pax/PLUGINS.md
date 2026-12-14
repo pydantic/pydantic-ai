@@ -238,7 +238,14 @@ contents: any change to a file unloads its servers until you accept again, and
 a repository cannot trust itself. A stdio server whose `command` is a relative
 path (such as `./scripts/mcp-server`) resolves against the folder holding
 `.mcp.json`, `.pax`, or `.clai`, while its `cwd` stays relative to the session's
-folder; trust covers the project MCP file's bytes, not the programs it invokes.
+folder. Trust also covers the contents of the repository files a stdio server
+runs: its `command` when that is a path inside the project, and each argument
+that names a file there, such as the script in `python scripts/server.py` or
+`uv run server.py`. A change to one unloads the servers the same way. That
+includes a file the server writes, such as `./data.db` in
+`--db-path ./data.db`: keep such a file outside the repository, or pass it in
+one word, as in `--db-path=./data.db`, which names no file and is not checked. In the `/mcp` menu, trust
+covers the bytes you reviewed, not the file as it is when you accept.
 A symlinked project file or `.pax`/`.clai` folder is never trusted, so a
 repository cannot point at a file you trusted elsewhere. `/mcp stop` on a
 project server lasts for the session; edit the project file to change it
@@ -746,20 +753,24 @@ Warnings and spans show the first 1,000 characters of a command.
 A project's table is code from the repository, so it gets the same approval as a
 project's plugins. It is listed in `/plugins` as `project_hooks` (project), off,
 and runs only after `/plugins enable project_hooks`. The approval covers the
-table exactly as it is, and the contents of each program inside the project that
-a list command runs, such as `["./scripts/guard-paths.sh"]`: once the file's
-`hooks` or one of those programs change, they stay off until you enable
-`project_hooks` again, and removing them stops them too. Pax checks such a
-program every time it starts it. One that changed does not start: it is reported
-as a failed command, or for `before_tool` as a blocked one, which stops the call
-instead of letting it through. The check runs just before the start, so a change
-landing between the two is not caught. A string command is approved as written:
-the programs it runs are not checked. Nor does the approval cover a program
-outside the project, such as `sh` or `/usr/bin/python3`, a file such a program
-reads, or a script passed to another program, as in `["python",
-"scripts/check.py"]`; make the script a list command's program to have the
-approval cover it. A table cannot be approved while one of its programs is
-missing or unreadable. Pax remembers one approved project table at a time, and
+table exactly as it is, and the contents of each file inside the project that a
+command runs: a list command's program, such as `["./scripts/guard-paths.sh"]`,
+and each word of a command naming a file there, such as the script in
+`["python", "scripts/check.py"]` or `"sh scripts/check.sh"`. Once the file's
+`hooks` or one of those files change, they stay off until you enable
+`project_hooks` again, and removing them stops them too. Pax checks those files
+every time it starts the command, taking a word from the session's folder; a
+word a tool call's argument filled in is the call's, so it is not checked. A
+file passed as a plain argument, such as `["ruff", "check", "src/app.py"]`, needs
+approving again after every edit too: pass a file the agent edits through a
+`{name}` placeholder or name its folder instead. One that changed, or a file
+that appeared since, does not start: it is reported as a failed command, or for
+`before_tool` as a blocked one, which stops the call instead of letting it
+through. The check runs just before the start, so a change landing between the
+two is not caught. Nor does the approval cover a program outside the project,
+such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
+it, such as a module it imports, or a path a shell string builds at run time. A
+table cannot be approved while one of its programs is missing or unreadable. Pax remembers one approved project table at a time, and
 it runs only in sessions whose project file declares that very table. Headless
 runs use the same approval, so they only run a project table you already
 approved. A project cannot list the hooks plugin's module in its `plugins`,
