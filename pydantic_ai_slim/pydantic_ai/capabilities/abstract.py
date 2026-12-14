@@ -1069,8 +1069,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         A model request a capability makes with an agent run of its own, such as a summary or a review, is asked
         about too, after the capabilities of the runs it was started in, so check `model` before adding a credential
         that only one provider should see. `model` is the model the request is handed to: a
-        [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings go to
-        whichever of its models serves the request.
+        [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent
+        to each of its models it tries, in order, until one serves the request.
         """
         return None
 
