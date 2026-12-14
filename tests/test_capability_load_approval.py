@@ -1,4 +1,8 @@
-"""`defer_loading='require_approval'`: the model's load of a deferred capability needs the user's approval."""
+"""`defer_loading='require_approval'`: the model's load of a deferred capability needs the user's approval.
+
+Not VCR tests: what's tested is the framework's approval gate, so the model is scripted with `FunctionModel` to make the
+`load_capability` calls and follow-up turns the gate has to handle, which a provider wouldn't reliably reproduce.
+"""
 
 from __future__ import annotations
 
