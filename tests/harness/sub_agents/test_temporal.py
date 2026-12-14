@@ -26,10 +26,11 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, Tool
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, TaskControl
 from tests.harness.sub_agents._background import (
     WORKER_CALLS,
@@ -501,6 +502,62 @@ async def test_durable_delegate_runs_as_a_child_workflow(client: Client) -> None
         workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+def _remove_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(returns[0].model_response_str())])
+    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
+
+
+def run_command(command: str) -> str:
+    raise AssertionError('the denied command must not run')  # pragma: no cover
+
+
+managed_worker = Agent(
+    FunctionModel(_remove_once),
+    name='managed_worker',
+    tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+    capabilities=[TemporalDurability(activity_config=ACTIVITY_CONFIG)],
+)
+managed_agent = Agent(
+    _delegator({'agent_name': 'managed_worker', 'task': 'Clean up'}),
+    name='managed_child_workflow_agent',
+    deps_type=type(None),
+    capabilities=[
+        Permissions[None](managed_rules=[PermissionRule('deny', command='rm')]),
+        SubAgents[None](agents=[SubAgent(managed_worker)]),
+        SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}}),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class ManagedChildWorkflowWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await managed_agent.run(prompt)).output
+
+
+async def test_the_managed_layer_reaches_a_child_workflow_delegate(client: Client) -> None:
+    """The delegate tool's arguments carry the layer into the child workflow, which holds the delegate to it."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ManagedChildWorkflowWorkflow],
+        plugins=[AgentPlugin(managed_agent), AgentPlugin(managed_worker)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            ManagedChildWorkflowWorkflow.run,
+            'Delegate it',
+            id='test_subagents_temporal_managed_child_workflow',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert 'A managed permission rule denied this command' in output
 
 
 budgeted_agent = Agent(

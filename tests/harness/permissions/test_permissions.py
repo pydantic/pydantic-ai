@@ -76,7 +76,7 @@ from pydantic_ai_harness.permissions import (
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents, SubAgentToolset
 from tests.harness._deferred_tools import call_then_echo
-from tests.harness._recording_durability import RecordingDurability
+from tests.harness._recording_durability import RecordingDurability, SerializedContextDurability
 
 UNRECORDED = (
     "Only a person may approve this call, and its approval doesn't record that a person gave it, so it did not run."
@@ -3041,24 +3041,24 @@ class TestInheritedBySubAgents:
         permissions = Permissions[None]('full', max_mode=max_mode)
         assert await self._delegate(tmp_path, permissions) == (True, True)
 
-    @pytest.mark.parametrize('held', [False, True], ids=['inherited', 'held'])
-    async def test_a_delegate_bound_to_any_durable_engine_that_delegates_needs_the_layer_itself(
-        self, held: bool
+    @pytest.mark.parametrize('predicate', [False, True], ids=['named', 'predicate'])
+    async def test_a_durable_delegation_carries_the_layer_unless_a_rule_selects_tools_by_predicate(
+        self, predicate: bool
     ) -> None:
-        """Any engine may run its delegations in a durable unit where a layer it only inherited can't be read."""
-        rules = [PermissionRule[object]('deny', command='rm')]
+        """A delegation's durable units take the layer as data, which a `tools` predicate can't be."""
+
+        def shells(ctx: RunContext[object], tool_def: ToolDefinition) -> bool:
+            return tool_def.name == 'run_command'
+
+        rules = [PermissionRule[object]('deny', tools=shells if predicate else ['run_command'])]
         grandchild = Agent[object, str](
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])), deps_type=object
         )
         child = Agent[object, str](
-            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('child done')])),
+            call_then_echo('delegate_task', {'agent_name': 'grandchild', 'task': 'go'}, 'g1', 'child done'),
             name='recording_child',
             deps_type=object,
-            capabilities=[
-                *([Permissions[object](managed_rules=rules)] if held else []),
-                SubAgents[object](agents=[SubAgent(grandchild, name='grandchild')]),
-                RecordingDurability(),
-            ],
+            capabilities=[SubAgents[object](agents=[SubAgent(grandchild, name='grandchild')]), RecordingDurability()],
         )
         parent = Agent[object, str](
             call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
@@ -3068,11 +3068,64 @@ class TestInheritedBySubAgents:
                 SubAgents[object](agents=[SubAgent(child, name='child')]),
             ],
         )
-        if held:
-            assert (await parent.run('go')).output == 'parent done'
-        else:
-            with pytest.raises(UserError, match=r"Sub-agent 'child' is bound to a durable execution engine .*14944"):
+        if predicate:
+            with pytest.raises(UserError, match='whose `tools` is a predicate, or a metadata match'):
                 await parent.run('go')
+        else:
+            assert (await parent.run('go')).output == 'parent done'
+
+    @staticmethod
+    async def _durable_delegation(
+        *capabilities: AbstractCapability[object], tool_metadata: dict[str, object] | None = None
+    ) -> tuple[str, list[str]]:
+        """Delegate through a durable unit that rebuilds its context from JSON, as Temporal does; the child calls `check`."""
+        observed: list[str] = []
+
+        def check() -> str:
+            return 'ran'
+
+        child = Agent[object, str](
+            call_then_echo('check', {}, 'c1', 'child done', observed),
+            name='checking_child',
+            deps_type=object,
+            tools=[Tool(check, metadata=tool_metadata)],
+        )
+        args: dict[str, object] = {'agent_name': 'child', 'task': 'go'}
+        parent = Agent[object, str](
+            call_then_echo('delegate_task', args, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                # `include_self` keeps the delegate tool in workflow code, so the delegation runs in its own unit.
+                SubAgents[object](agents=[SubAgent(child, name='child')], include_self=True, agent_folders=None),
+                SerializedContextDurability(name='delegating_parent', isolated=True),
+                *capabilities,
+            ],
+        )
+        return (await parent.run('go')).output, observed
+
+    async def test_a_single_tool_name_is_carried_as_a_list(self) -> None:
+        managed = Permissions[object](managed_rules=[PermissionRule('deny', tools='check')])
+        output, observed = await self._durable_delegation(managed)
+        assert output == 'parent done' and observed == [
+            'A managed permission rule denied this tool call, so it did not run. Do not retry it.'
+        ]
+
+    async def test_a_metadata_match_json_would_change_is_refused(self) -> None:
+        managed = Permissions[object](managed_rules=[PermissionRule('deny', tools={'tags': ('abc',)})])
+        with pytest.raises(UserError, match='metadata match JSON would change'):
+            await self._durable_delegation(managed, tool_metadata={'tags': ('abc',)})
+
+    async def test_the_carried_layer_is_used_without_reading_max_mode_again_in_the_unit(self) -> None:
+        """The unit's context has no `messages`, which this `max_mode` reads: the parent read it once."""
+
+        def from_messages(ctx: RunContext[object]) -> PermissionMode:
+            return 'full' if ctx.messages else 'read-only'
+
+        managed = Permissions[object](max_mode=from_messages, managed_rules=[PermissionRule('deny', tools=['check'])])
+        output, observed = await self._durable_delegation(managed)
+        assert output == 'parent done' and observed == [
+            'A managed permission rule denied this tool call, so it did not run. Do not retry it.'
+        ]
 
     async def test_every_permissions_managed_layer_reaches_a_delegate(self, tmp_path: Path) -> None:
         """One `Permissions` denies `touch` and another `rm`, so the delegate runs neither."""

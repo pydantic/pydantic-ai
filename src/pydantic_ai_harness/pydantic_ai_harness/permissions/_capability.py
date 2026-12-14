@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Awaitable, Callable, Iterable, Iterator, MutableSet, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, MutableSet, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Any, ClassVar, Literal, NamedTuple, cast
 
 from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
+from typing_extensions import TypedDict
 
-from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
@@ -28,6 +31,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
+from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness._warn import warn_deferred_control
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
@@ -231,7 +235,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
     `IPythonCodeMode`'s `run_code` cells, recognized by their tool kind. In `'read-only'`, `CodeMode`'s `'read-write'`
     mounts are read-only, as `PlanMode` makes them, since their writes can't be asked about. Sub-agents' runs this
     capability does not reach are not checked by `mode` and `rules`: pass it in `SubAgents(shared_capabilities=[...])`.
-    Its `max_mode` and `managed_rules` reach every `SubAgents` delegate that runs in this process on their own, and a
+    Its `max_mode` and `managed_rules` reach every `SubAgents` delegate on their own, durable ones included, and a
     remote delegate is refused while they apply.
 
     `mode` can be a function of the run context. It is read on every call, so a mode changed during a run
@@ -410,7 +414,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         decision = self._settle(ctx, call.tool_name, decision)
         _trace(ctx, mode, decision)
         if decision.verdict == 'allow':
-            return args
+            return with_carried_layer(ctx, tool_def, args)
         raise _refusal(decision)
 
     def _settle(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
@@ -850,6 +854,82 @@ class _InheritedPermissions(Permissions[AgentDepsT]):
         return None
 
 
+CARRIES_MANAGED_LAYER = 'carries_managed_layer'
+"""Tool metadata key for a tool that takes the run's managed layer as `managed_layer`, such as a delegation tool.
+
+Its durable units can't see the run's capabilities, so `Permissions` passes the layer in the arguments.
+"""
+
+
+class CarriedLayer(TypedDict):
+    """The managed layer of one `Permissions`, as data a durable unit's arguments carry."""
+
+    max_mode: PermissionMode
+    managed_rules: list[PermissionRuleSpec]
+    ask_commands: list[str]
+
+
+_carried: ContextVar[Sequence[CarriedLayer] | None] = ContextVar('_carried_managed_layer', default=None)
+
+
+def managed_layer_specs(ctx: RunContext[Any]) -> list[CarriedLayer]:
+    """The managed layer of each `Permissions` on `ctx`'s run, as data to carry into a durable unit.
+
+    Raises:
+        UserError: a rule's `tools` is a predicate, or a metadata match that JSON doesn't keep, such as a tuple.
+    """
+    layers = inherited_managed_permissions(ctx)
+    return [
+        CarriedLayer(
+            max_mode=cast(PermissionMode, layer.max_mode),
+            managed_rules=[_rule_spec(rule) for rule in layer.managed_rules],
+            ask_commands=list(layer.ask_commands),
+        )
+        for layer in layers
+    ]
+
+
+@contextmanager
+def carrying_managed_layer(layers: Sequence[CarriedLayer] | None) -> Generator[None]:
+    """Read `layers` as the delegating run's managed layer inside the durable units started meanwhile."""
+    token = _carried.set(layers)
+    try:
+        yield
+    finally:
+        _carried.reset(token)
+
+
+def with_carried_layer(ctx: RunContext[Any], tool_def: ToolDefinition, args: dict[str, Any]) -> dict[str, Any]:
+    """`args` with the run's managed layer, replacing any the model gave, for a tool that takes it under durability.
+
+    `Permissions` and `SubAgents` both call it, so a layer the model wrote is replaced whenever either is on the run.
+    """
+    if not (ctx.durability.active and (tool_def.metadata or {}).get(CARRIES_MANAGED_LAYER)):
+        return args
+    return {**args, 'managed_layer': managed_layer_specs(ctx)}
+
+
+def _rule_spec(rule: PermissionRule[Any]) -> PermissionRuleSpec:
+    """`rule` as data that matches the same tools after a durable engine's JSON round trip."""
+    tools = rule.tools
+    if isinstance(tools, str):
+        tools = tools if tools == 'all' else [tools]
+    elif isinstance(tools, Sequence):
+        tools = list(cast(Sequence[str], tools))
+    elif callable(tools) or json.loads(json.dumps(tools, default=repr)) != tools:
+        raise UserError(
+            'A `managed_rules` rule whose `tools` is a predicate, or a metadata match JSON would change, such as one '
+            'holding a tuple, cannot be carried into a durable unit, such as a `SubAgents` delegation: name the tools, '
+            'or match metadata with JSON values.'
+        )
+    spec = PermissionRuleSpec(verdict=rule.verdict, tools=cast(SerializableToolSelector, tools), args=dict(rule.args))
+    if rule.command is not None:
+        spec['command'] = rule.command
+    if rule.reason is not None:
+        spec['reason'] = rule.reason
+    return spec
+
+
 def inherited_managed_permissions(ctx: RunContext[AgentDepsT]) -> list[Permissions[AgentDepsT]]:
     """The managed layer of each `Permissions` on `ctx`'s run, for a `SubAgents` delegate to inherit.
 
@@ -858,34 +938,17 @@ def inherited_managed_permissions(ctx: RunContext[AgentDepsT]) -> list[Permissio
     through `shared_capabilities`. A `PermissionRule.tools` predicate in `managed_rules` is called with the
     delegate's run context.
 
-    Inside a durable unit, whose context carries the agent but not the run's capabilities, the agent's own
-    capabilities are read, so `SubAgents` refuses a child-workflow delegation while a layer added per run applies.
+    Inside a durable unit, whose context carries the agent but not the run's capabilities, the layer the delegating
+    call carried in its arguments is read: the delegating run read it, the agent's own `Permissions` included.
+    Without one, the agent's own capabilities are.
     """
+    capabilities, in_unit = _run_capabilities(ctx)
+    carried = _carried.get() if in_unit else None
+    if carried is not None:
+        return [_InheritedPermissions[AgentDepsT].from_spec(**layer) for layer in carried]
     return [
-        layer
-        for permissions in _permissions(_run_capabilities(ctx))
-        if (layer := _managed_layer(permissions, ctx)) is not None
+        layer for permissions in _permissions(capabilities) if (layer := _managed_layer(permissions, ctx)) is not None
     ]
-
-
-def managed_layer_not_held_by(ctx: RunContext[AgentDepsT], agent: AbstractAgent[Any, Any]) -> bool:
-    """Whether a `Permissions` on `ctx`'s run has a managed layer that `agent`'s own capabilities don't also hold.
-
-    A `Permissions` of `agent` with the same `max_mode`, `managed_rules` and `ask_commands` holds it. A `max_mode`
-    function counts only when `agent` is `ctx`'s own agent: another agent's child workflow would call it with that
-    agent's context, which can return a weaker mode. A `max_mode` function is read only for a `Permissions` that
-    `agent` doesn't hold.
-    """
-    same_agent = agent is ctx.agent
-    held = [
-        _layer_key(permissions)
-        for permissions in _permissions(leaf_capabilities(agent.root_capability))
-        if same_agent or not callable(permissions.max_mode)
-    ]
-    return any(
-        _layer_key(permissions) not in held and _managed_layer(permissions, ctx) is not None
-        for permissions in _permissions(_run_capabilities(ctx))
-    )
 
 
 def _permissions(capabilities: Iterable[AbstractCapability[AgentDepsT]]) -> Iterator[Permissions[AgentDepsT]]:
@@ -896,23 +959,14 @@ def _permissions(capabilities: Iterable[AbstractCapability[AgentDepsT]]) -> Iter
                 yield candidate
 
 
-def _layer_key(permissions: Permissions[Any]) -> tuple[object, ...]:
-    """What makes up the managed layer of `permissions`, before its `max_mode` is read.
-
-    `ask_commands` count only under a `max_mode` other than `'full'`, the only one that never asks about a command.
-    """
-    ask_commands = None if permissions.max_mode == 'full' else list(permissions.ask_commands)
-    return (permissions.max_mode, list(permissions.managed_rules), ask_commands)
-
-
-def _run_capabilities(ctx: RunContext[AgentDepsT]) -> Iterable[AbstractCapability[AgentDepsT]]:
-    """The run's capabilities, or inside a durable unit that doesn't carry them, the agent's own."""
+def _run_capabilities(ctx: RunContext[AgentDepsT]) -> tuple[Iterable[AbstractCapability[AgentDepsT]], bool]:
+    """The run's capabilities, or inside a durable unit that doesn't carry them, the agent's own; and which."""
     try:
-        return ctx.capabilities.values()
+        return ctx.capabilities.values(), False
     except UserError:
         # Every durable engine's unit carries the live context or one rebuilt with its agent, except the deprecated
         # `TemporalAgent` with a custom six-argument `temporalize_toolset_func`: there, nothing can be carried.
-        return () if ctx.agent is None else leaf_capabilities(ctx.agent.root_capability)
+        return (() if ctx.agent is None else leaf_capabilities(ctx.agent.root_capability)), True
 
 
 def _managed_layer(
