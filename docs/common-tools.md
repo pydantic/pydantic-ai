@@ -156,7 +156,8 @@ import time
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from pydantic_ai import Agent
-from pydantic_ai.common_tools.web_fetch import OutgoingRequest, web_fetch_tool
+from pydantic_ai.common_tools.web_fetch import web_fetch_tool
+from pydantic_ai.models import OutgoingRequest
 
 key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(os.environ['WEB_BOT_AUTH_PRIVATE_KEY']))
 KEY_ID = os.environ['WEB_BOT_AUTH_KEY_ID']  # the public key's JWK thumbprint
