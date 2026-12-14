@@ -3,15 +3,28 @@
 import keyring
 import pytest
 from keyring.errors import KeyringError, NoKeyringError
-from termflow.tui.menu import MenuResult
+from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import save_codex_credentials
 from pydantic_ai_pax.ui.menus import key_menu
-from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, is_save_and_close, save_and_close_item
-from pydantic_ai_pax.ui.menus.key_menu import KeyAction, KeysSource, build_keys_menu, keys_command, run_keys_flow
+from pydantic_ai_pax.ui.menus.field_menu import (
+    SAVE_AND_CLOSE_DETAILS,
+    FieldMenu,
+    Runners,
+    is_save_and_close,
+    save_and_close_item,
+)
+from pydantic_ai_pax.ui.menus.key_menu import (
+    KeyAction,
+    KeysSource,
+    build_keys_menu,
+    keys_command,
+    run_keys_flow,
+    storage,
+)
 from tests.pax.menu_script import Script, pick, typed
 
 
@@ -182,3 +195,23 @@ def test_disabled_row_has_no_key_actions(monkeypatch: pytest.MonkeyPatch) -> Non
     pressed = iter(['/', 'z', 'enter', 'r', 'd', 'escape', 'escape'])
     monkeypatch.setattr(key_menu, 'menu_key', lambda: next(pressed))
     assert build_keys_menu(names=['KEY'], message='zzz status').run().cancelled
+
+
+async def test_status_rows_are_single_lines_and_save_and_close_previews_its_details() -> None:
+    menus: list[Menu] = []
+
+    def run_list(menu: Menu) -> MenuResult:
+        menus.append(menu)
+        return next(results)
+
+    results = iter([pick(KeyAction(action='add')), MenuResult(cancelled=True)])
+    script = Script(lists=[], choices=[], texts=[typed('KEY'), typed('secret')])
+    await run_keys_flow(runners=Runners(run_list=run_list, run_choice=script.run_choice, run_text=script.run_text))
+    for menu in menus:
+        items = menu._items  # pyright: ignore[reportPrivateUsage]
+        assert all('\n' not in item.label and item.label for item in items)
+        preview = menu._preview  # pyright: ignore[reportPrivateUsage]
+        assert preview is not None and preview(items[-1]) == SAVE_AND_CLOSE_DETAILS
+    [first, second] = [[i.label for i in m._items if i.disabled] for m in menus]  # pyright: ignore[reportPrivateUsage]
+    assert first == ['No saved API keys', storage()]
+    assert second == ['Saved KEY in the OS keyring.', storage()]
