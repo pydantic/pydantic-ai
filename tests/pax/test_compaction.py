@@ -76,7 +76,7 @@ from pydantic_ai_pax.builtin_plugins.compaction import (
     build_chain,
     build_threshold,
 )
-from pydantic_ai_pax.builtin_plugins.work_logs import SessionWorkLogStore
+from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, SessionWorkLogStore, delete_work_logs
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -462,7 +462,7 @@ def test_reset_strategy_runs_reset_compaction_alone() -> None:
 
 STRATEGY_TAGS = {
     'summarization': None,
-    'sliding_window': frozenset({'compaction-sliding-window'}),
+    'sliding_window': None,
     'reset': frozenset({'compaction-reset'}),
 }
 
@@ -471,7 +471,7 @@ STRATEGY_TAGS = {
     ('strategy', 'switched'), [('summarization', 'reset'), ('sliding_window', 'reset'), ('reset', 'summarization')]
 )
 def test_strategies_older_builds_lack_are_tagged(strategy: str, switched: str) -> None:
-    """A build without `reset` or `sliding_window` drops it and summarizes, while it keeps the strategies it knows."""
+    """A build without `reset` drops it and summarizes; `sliding_window` is saved as `truncation`, which every build reads."""
     host = PluginHost[None](name='compaction', console=Console(file=io.StringIO()), settings={'strategy': strategy})
     CompactionPlugin.from_host(host)
     assert host.requirements.get('strategy') == STRATEGY_TAGS[strategy]
@@ -484,8 +484,13 @@ def test_strategies_older_builds_lack_are_tagged(strategy: str, switched: str) -
 
 
 def test_truncation_loads_as_sliding_window() -> None:
-    """`truncation`, the strategy's name before #16764, still loads, as `sliding_window`."""
-    assert CompactionSettings.model_validate({'strategy': 'truncation'}).strategy == 'sliding_window'
+    """`truncation`, the strategy's name before #16764, loads as `sliding_window` and saves back as `truncation`.
+
+    Local settings validation: no model request, so no VCR.
+    """
+    settings = CompactionSettings.model_validate({'strategy': 'truncation'})
+    assert settings.strategy == 'sliding_window'
+    assert settings.model_dump()['strategy'] == 'truncation', 'saved under the name older builds read'
 
 
 def work_log_record(key: str) -> WorkLogRecord:
@@ -506,6 +511,13 @@ def work_log_record(key: str) -> WorkLogRecord:
     )
 
 
+async def deleted(loaded: LoadedPlugin[None], event: ConversationDeleted) -> None:
+    """Dispatch `event`, then delete the conversation's work logs, as the session does."""
+    await loaded.dispatch(event)
+    if (database := loaded.plugin.host.settings_database) is not None:
+        await delete_work_logs(database.with_name(WORK_LOGS), event.conversation_id)
+
+
 async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
     """A conversation shown again rereads its log, which another session may have written; deleting it deletes it."""
     database = tmp_path / 'config.db'
@@ -523,12 +535,12 @@ async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
     assert await mine.append('c', work_log_record('3')) == 3
 
     # Deleted with its conversation, whatever the strategy, and nothing left to delete is not an error.
-    await make_plugin(None, database).dispatch(ConversationDeleted(conversation_id='c'))
+    await deleted(make_plugin(None, database), ConversationDeleted(conversation_id='c'))
     assert not Path(mine.locate('c')).exists()
-    await here.dispatch(ConversationDeleted(conversation_id='c'))
+    await deleted(here, ConversationDeleted(conversation_id='c'))
     assert await mine.append('c', work_log_record('4')) == 1
     # A host that saves no conversations has no file to delete.
-    await make_plugin(strategy='reset').dispatch(ConversationDeleted(conversation_id='c'))
+    await deleted(make_plugin(strategy='reset'), ConversationDeleted(conversation_id='c'))
 
 
 def reads_then_recalls(reads: list[str], *, tools: list[list[str]] | None = None) -> FunctionModel:
@@ -648,7 +660,7 @@ async def test_a_fork_reads_the_work_log_of_the_conversation_it_was_forked_from(
     loaded = make_plugin(fork, database, strategy='reset', threshold_tokens=100_000)
     logs = session_work_logs(loaded)
     await loaded.dispatch(ConversationChanged(conversation_id=fork.conversation_id, title=None))
-    await loaded.dispatch(ConversationDeleted(conversation_id=source.conversation_id))
+    await deleted(loaded, ConversationDeleted(conversation_id=source.conversation_id))
     assert await tool_calls_logged(logs, source.conversation_id) == []
     fork.plugins = loaded.capabilities
     await fork.prompt('recall')
@@ -729,7 +741,7 @@ async def test_a_delegated_task_keeps_its_work_log_with_its_conversation(tmp_pat
     [recalled] = reads
     assert result in recalled
 
-    await restarted.dispatch(ConversationDeleted(conversation_id=session.conversation_id))
+    await deleted(restarted, ConversationDeleted(conversation_id=session.conversation_id))
     assert [str(path) for path in work_logs.iterdir()] == [logs.locate('background')]
 
 
@@ -770,12 +782,12 @@ async def test_a_task_outliving_its_conversation_brings_no_deleted_log_back(tmp_
     assert tasks.is_dir()
 
     transcript.conversation_id = 'shown'
-    await loaded.dispatch(ConversationDeleted(conversation_id='started'))
+    await deleted(loaded, ConversationDeleted(conversation_id='started'))
     await logs.append('task-1', work_log_record('2'))
     assert not tasks.exists()
     assert [entry['key'] for entry in await logs.read('task-1')] == ['2']
 
-    await loaded.dispatch(ConversationDeleted(conversation_id='started', reason='reused'))
+    await deleted(loaded, ConversationDeleted(conversation_id='started', reason='reused'))
     await logs.append('task-1', work_log_record('3'))
     assert tasks.is_dir()
 
@@ -1356,7 +1368,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         'protected_tokens': 0,
         'context_window': 200_000,
         'summarization_model': 'openai:gpt-5-mini',
-        'strategy': 'sliding_window',
+        'strategy': 'truncation',
         'background_compaction': True,
         'background_start': 0.9,
         'search_history': True,

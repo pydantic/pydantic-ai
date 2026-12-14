@@ -25,8 +25,9 @@ from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.builtin_plugins.day_ai import DayAISource
 from pydantic_ai_pax.builtin_plugins.logfire import LogfireAccount, LogfireSettings, LogfireSource
 from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPSettings
-from pydantic_ai_pax.builtin_plugins.notion import NotionSource
+from pydantic_ai_pax.builtin_plugins.notion import NotionSettings, NotionSource
 from pydantic_ai_pax.builtin_plugins.ordinal import OrdinalSource
+from pydantic_ai_pax.builtin_plugins.pylon import PylonSettings
 from pydantic_ai_pax.builtin_plugins.workspaces import WorkspacesSettings, WorkspacesSource
 from pydantic_ai_pax.cli.cli import _settings_for  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -1492,7 +1493,7 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
 
 @pytest.mark.parametrize(
     ('chosen', 'feature'),
-    [('reset', 'compaction-reset'), ('sliding_window', 'compaction-sliding-window'), ('summarization', None)],
+    [('reset', 'compaction-reset'), ('sliding_window', None), ('summarization', None)],
 )
 async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chosen: str, feature: str | None
@@ -1533,16 +1534,16 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
     )
     await this_build.close('exit')
     saved = store.plugins()
+    [stored] = [plugin for plugin in saved if plugin.id == 'compaction']
+    assert stored.settings['strategy'] == ('truncation' if chosen == 'sliding_window' else chosen)
 
-    monkeypatch.setattr(
-        features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-reset', 'compaction-sliding-window'}
-    )
+    monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-reset'})
     older_build = build()
     await older_build.load_all()
 
     [entry] = [entry for entry in older_build.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    assert entry.loaded.plugin.settings.strategy == 'summarization'
+    assert entry.loaded.plugin.settings.strategy == ('summarization' if feature else chosen)
     assert entry.ignored == (
         f'compaction: ignored saved strategy (needs {feature}); using defaults.' if feature else None
     )
@@ -2826,3 +2827,23 @@ def test_settings_store_uses_sqlite_creation_without_chmod_on_windows(
         store = SettingsStore(path)
     assert existed_before_connect == [False]
     assert store.load() == Settings()
+
+
+@pytest.mark.parametrize('name', ['notion', 'pylon'])
+@pytest.mark.parametrize(('saved', 'read_only'), [({'read_only': False}, False), ({}, True)])
+def test_saved_read_only_choice_survives_the_read_only_default(
+    tmp_path: Path, name: str, saved: dict[str, JsonValue], read_only: bool
+) -> None:
+    """Declarations saved before tools defaulted to read-only keep an explicit `read_only: false`.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(
+        PluginSettings(id=name, factory=f'pydantic_ai_pax.builtin_plugins.{name}', enabled=True, settings=saved)
+    )
+    [stored] = store.plugins()
+    settings = PluginHost[None](name=name, console=Console(), settings=stored.settings).settings(
+        NotionSettings if name == 'notion' else PylonSettings
+    )
+    assert settings.read_only is read_only

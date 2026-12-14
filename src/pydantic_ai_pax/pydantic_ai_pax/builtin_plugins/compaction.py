@@ -13,9 +13,7 @@ runs it through the conversation first: on a model that compacts on demand, the 
 or with a focus, it declines to the chain.
 """
 
-import hashlib
 import re
-import shutil
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
@@ -32,6 +30,7 @@ from pydantic import (
     Field,
     JsonValue,
     SerializerFunctionWrapHandler,
+    field_serializer,
     field_validator,
     model_serializer,
 )
@@ -73,7 +72,7 @@ from pydantic_ai_harness.compaction import (
 from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource, SnapshotStore
 from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkLog
-from pydantic_ai_pax.builtin_plugins.work_logs import SessionWorkLogStore
+from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, SessionWorkLogStore, tasks_folder
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import (
@@ -112,6 +111,11 @@ class CompactionSettings(BaseModel):
     def renamed_strategy(cls, value: object) -> object:
         """Read `truncation`, the name before #16764, as `sliding_window`."""
         return 'sliding_window' if value == 'truncation' else value
+
+    @field_serializer('strategy')
+    def saved_strategy(self, value: str) -> str:
+        """Save `sliding_window` as `truncation`, which every build sharing the settings database reads."""
+        return 'truncation' if value == 'sliding_window' else value
 
     threshold: float = Field(
         default=0.85,
@@ -191,12 +195,6 @@ NATIVE_COMPACTION_FEATURE = 'compaction-native'
 RESET_STRATEGY_FEATURE = 'compaction-reset'
 """Builds without it would reject a saved `strategy` of `reset`, so they drop it and summarize."""
 
-SLIDING_WINDOW_STRATEGY_FEATURE = 'compaction-sliding-window'
-"""Builds that only know `truncation` would reject a saved `strategy` of `sliding_window`, so they drop it and summarize."""
-
-WORK_LOGS = 'work-logs'
-"""The `reset` strategy's work logs' folder, beside the settings database and `sessions.db`: one file per conversation."""
-
 
 def _was_reset(messages: Sequence[ModelMessage]) -> bool:
     """Whether a `reset` cleared this history: its notice stays in it, naming the work log's tools."""
@@ -204,13 +202,10 @@ def _was_reset(messages: Sequence[ModelMessage]) -> bool:
 
 
 def requirements(settings: CompactionSettings) -> Mapping[str, Sequence[str]]:
-    """`CompactionPlugin.requires`, with `strategy` tagged while it is `reset` or `sliding_window`, which older builds lack."""
-    feature = {'reset': RESET_STRATEGY_FEATURE, 'sliding_window': SLIDING_WINDOW_STRATEGY_FEATURE}.get(
-        settings.strategy
-    )
-    if feature is None:
+    """`CompactionPlugin.requires`, with `strategy` tagged only while it is `reset`, so builds without it keep the others."""
+    if settings.strategy != 'reset':
         return CompactionPlugin.requires
-    return {**CompactionPlugin.requires, 'strategy': [feature]}
+    return {**CompactionPlugin.requires, 'strategy': [RESET_STRATEGY_FEATURE]}
 
 
 class CompactionSource(ModelFieldSource[CompactionSettings]):
@@ -734,7 +729,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
     def _tasks_folder(self, conversation_id: str) -> Path | None:
         """The folder of the work logs of the tasks a conversation started, beside its own log."""
         folder = self._work_logs_folder
-        return None if folder is None else folder / hashlib.sha256(conversation_id.encode()).hexdigest()
+        return None if folder is None else tasks_folder(folder, conversation_id)
 
     async def _inherit_work_log(self) -> None:
         """Start a fork's work log as soon as the session shows it, while its source is still saved."""
@@ -743,17 +738,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             await self._logs.inherit(conversation.conversation_id, conversation.messages)
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
-        """Delete the conversation's work log, and its tasks', with it: a log holds the full results of its tool calls."""
-        # First, so a task still running writes no file while its log is deleted.
+        """Stop writing the conversation's work logs, which the session deletes once plugins have heard."""
         self._logs.discard(event.conversation_id, deleted=event.reason == 'deleted')
         if self._work_logs is not None:
-            log = Path(self._work_logs.locate(event.conversation_id))
-            await anyio.to_thread.run_sync(lambda: log.unlink(missing_ok=True))
             self._work_logs.forget(event.conversation_id)
-        if (tasks := self._tasks_folder(event.conversation_id)) is not None and await anyio.to_thread.run_sync(
-            tasks.is_dir
-        ):
-            await anyio.to_thread.run_sync(shutil.rmtree, tasks)
 
     async def on_task_progress(self, event: TaskProgress) -> None:
         """Keep a task's work log with the conversation that started it, decided as the task starts."""

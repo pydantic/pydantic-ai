@@ -6,6 +6,7 @@ import threading
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
 
+import anyio
 from anyio import to_thread
 from termflow.ansi import make_link
 from termflow.tui import MenuBuilder, MenuItem, PagerBuilder, TextInputBuilder, terminal_size
@@ -185,7 +186,8 @@ class TerminalDialogs:
         finally:
             running.cancel()
             waiting.cancel()
-            await asyncio.gather(running, waiting, return_exceptions=True)
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(running, waiting, return_exceptions=True)
         # A screen that failed, rather than one the user closed, says why instead of reading as a cancel.
         if not waiting.cancelled() and (failure := waiting.exception()) is not None:
             raise failure
