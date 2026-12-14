@@ -14525,7 +14525,11 @@ async def test_client_held_history_drops_provider_part_state():
             pass
 
     assert provider_part_state_view(requests[-1]) == snapshot(
-        [('ThinkingPart', None, {'type': 'reasoning.text'}), ('ToolCallPart', None, None), ('TextPart', None, None)]
+        [
+            ('ThinkingPart', None, {'type': 'reasoning.text'}),
+            ('ToolCallPart', None, None),
+            ('TextPart', None, {'phase': 'final_answer'}),
+        ]
     )
     assert conversation_view(requests[-1]) == snapshot(
         [
