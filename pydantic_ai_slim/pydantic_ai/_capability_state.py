@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from .capabilities.abstract import AbstractCapability
     from .tools import RunContext
 
-__all__ = ('CapabilityState', 'CapabilityStateDurability', 'CapabilityStateScope', 'CapabilityStateValues')
+__all__ = ('CapabilityState', 'CapabilityStateScope', 'CapabilityStateToolAccess', 'CapabilityStateValues')
 
 StateT = TypeVar('StateT')
 
@@ -32,10 +32,12 @@ CapabilityStateScope: TypeAlias = Literal['run', 'activation']
   from a fresh value.
 
 A `'conversation'` scope, carried through message history so the value lasts the whole conversation, is planned as an
-addition to this type: see https://github.com/pydantic/pydantic-ai/issues/17858.
+addition to this type: see https://github.com/pydantic/pydantic-ai/issues/17858. It will keep values in the message
+history, so an application that trims or rewrites history itself will need to keep the latest state record of each
+capability.
 """
 
-CapabilityStateDurability: TypeAlias = Literal['refuse', 'snapshot']
+CapabilityStateToolAccess: TypeAlias = Literal['refuse', 'copy']
 """What a tool call, and code inside a durable unit, gets of a capability's
 [`CapabilityState`][pydantic_ai.capabilities.CapabilityState].
 
@@ -47,7 +49,7 @@ mode. The mode decides what code inside a durable unit, such as a tool, gets:
 - `'refuse'`: reading the state inside a durable unit raises a [`UserError`][pydantic_ai.exceptions.UserError],
   because a change made there would be lost when the engine replays the unit's recorded result. Outside durable
   execution, a tool reads and changes the run's value.
-- `'snapshot'`: each tool call, durable or not, works on its own copy of the value, taken when the call starts.
+- `'copy'`: each tool call, durable or not, works on its own copy of the value, taken when the call starts.
   What it changes is written back when the call returns or raises an outcome the run goes on from:
   [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], [`ToolFailed`][pydantic_ai.exceptions.ToolFailed],
   [`CallDeferred`][pydantic_ai.exceptions.CallDeferred], [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired],
@@ -85,13 +87,13 @@ class CapabilityState(Generic[StateT]):
 
     State that only capability hooks read and change works under every durable execution engine as it is, because
     the hooks run in the durable container, which the engine replays. For state a tool reads or changes, pass
-    `durable='snapshot'`: each tool call then works on its own copy, which under durable execution crosses into the
-    durable unit and comes back in its recorded result. With the default, `durable='refuse'`, reading the state
+    `tool_access='copy'`: each tool call then works on its own copy, which under durable execution crosses into the
+    durable unit and comes back in its recorded result. With the default, `tool_access='refuse'`, reading the state
     inside a durable unit raises instead. Either way, a durable unit that isn't a tool call or a capability durable
     operation, such as a model request's, where an `event_stream_handler` runs, can't read the state: its result
     doesn't carry changes back.
 
-    With `durable='snapshot'`, a change conflicts when a tool call or durable unit changes a state that something
+    With `tool_access='copy'`, a change conflicts when a tool call or durable unit changes a state that something
     else changed after the call started: another call running at the same time, or a hook. The call started from
     the value before that other change, so writing its value back would lose the other change, and with parallel
     calls which change was kept would depend on which call finished last. So the call raises a
@@ -109,10 +111,10 @@ class CapabilityState(Generic[StateT]):
     scope: CapabilityStateScope
     """How long the value lasts. See [`CapabilityStateScope`][pydantic_ai.capabilities.CapabilityStateScope]."""
 
-    durable: CapabilityStateDurability
+    tool_access: CapabilityStateToolAccess
     """What a tool call and code inside a durable unit get.
 
-    See [`CapabilityStateDurability`][pydantic_ai.capabilities.CapabilityStateDurability].
+    See [`CapabilityStateToolAccess`][pydantic_ai.capabilities.CapabilityStateToolAccess].
     """
 
     def __init__(
@@ -121,26 +123,26 @@ class CapabilityState(Generic[StateT]):
         /,
         *,
         scope: CapabilityStateScope = 'run',
-        durable: CapabilityStateDurability = 'refuse',
+        tool_access: CapabilityStateToolAccess = 'refuse',
     ) -> None:
         """Declare state created by `factory`, a function or class called with no arguments.
 
         Args:
             factory: Creates the value. Setup that needs the run context or I/O goes in
                 [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] instead. With
-                `durable='snapshot'`, it must be a class (such as a dataclass or `list[str]`) or a function with a
+                `tool_access='copy'`, it must be a class (such as a dataclass or `list[str]`) or a function with a
                 return annotation, of a type Pydantic can serialize, and it should return equal values each time it's
                 called.
             scope: How long the value lasts: `'run'` (the default) or `'activation'`. Keep limits and anything else
                 that must not reset when the model unloads and reloads the capability at `'run'`.
-            durable: `'refuse'` (the default) or `'snapshot'`, which a tool that reads or changes the state needs.
-                See [`CapabilityStateDurability`][pydantic_ai.capabilities.CapabilityStateDurability].
+            tool_access: `'refuse'` (the default) or `'copy'`, which a tool that reads or changes the state needs.
+                See [`CapabilityStateToolAccess`][pydantic_ai.capabilities.CapabilityStateToolAccess].
         """
         self.factory = factory
         self.scope = scope
-        self.durable = durable
+        self.tool_access = tool_access
         self._label = 'CapabilityState'
-        self._adapter: TypeAdapter[StateT] | None = _snapshot_adapter(factory) if durable == 'snapshot' else None
+        self._adapter: TypeAdapter[StateT] | None = _copy_adapter(factory) if tool_access == 'copy' else None
 
     def __set_name__(self, owner: type[Any], name: str) -> None:
         annotation = own_annotations(owner).get(name)
@@ -178,19 +180,19 @@ class CapabilityState(Generic[StateT]):
 
     def _dump(self, value: StateT) -> Any:
         """`value` as JSON-compatible Python, to compare, copy and carry across a durable boundary."""
-        assert self._adapter is not None, "only `durable='snapshot'` state is serialized"
+        assert self._adapter is not None, "only `tool_access='copy'` state is serialized"
         return self._adapter.dump_python(value, mode='json')
 
     def _load(self, data: Any) -> StateT:
         """A new value from what `_dump` returned."""
-        assert self._adapter is not None, "only `durable='snapshot'` state is serialized"
+        assert self._adapter is not None, "only `tool_access='copy'` state is serialized"
         return self._adapter.validate_python(data)
 
     def __repr__(self) -> str:
-        return f'CapabilityState({self._label}, scope={self.scope!r}, durable={self.durable!r})'
+        return f'CapabilityState({self._label}, scope={self.scope!r}, tool_access={self.tool_access!r})'
 
 
-def _snapshot_adapter(factory: Callable[[], Any]) -> TypeAdapter[Any]:
+def _copy_adapter(factory: Callable[[], Any]) -> TypeAdapter[Any]:
     """The adapter that serializes the values `factory` creates, or `UserError` if Pydantic can't."""
     if isinstance(factory, type) or get_origin(factory) is not None:
         # A class, or a parameterized generic such as `list[str]`, which is called to create the value.
@@ -202,31 +204,31 @@ def _snapshot_adapter(factory: Callable[[], Any]) -> TypeAdapter[Any]:
             value_type = None
         if value_type is None:
             raise UserError(
-                "`CapabilityState(..., durable='snapshot')` needs a factory that's a class, or a function with a "
+                "`CapabilityState(..., tool_access='copy')` needs a factory that's a class, or a function with a "
                 'return annotation Python can resolve, so the value can be serialized.'
             )
     try:
         return TypeAdapter(value_type)
     except (PydanticSchemaGenerationError, PydanticUndefinedAnnotation) as error:
         raise UserError(
-            f"`CapabilityState(..., durable='snapshot')` needs a value Pydantic can serialize, and {value_type!r} "
+            f"`CapabilityState(..., tool_access='copy')` needs a value Pydantic can serialize, and {value_type!r} "
             f"isn't one: {error}"
         ) from error
 
 
 def state_key(capability: AbstractCapability[Any], state: CapabilityState[Any]) -> str:
-    """The name a `durable='snapshot'` value has across a durable boundary: the capability's `id` and the state."""
+    """The name a `tool_access='copy'` value has across a durable boundary: the capability's `id` and the state."""
     label = state._label  # pyright: ignore[reportPrivateUsage]
     return label if capability.id is None else f'{capability.id}:{label}'
 
 
 @cache
-def _snapshot_states(capability_type: type[Any]) -> tuple[CapabilityState[Any], ...]:
-    """The `durable='snapshot'` states a capability class declares, including inherited ones."""
+def _copy_states(capability_type: type[Any]) -> tuple[CapabilityState[Any], ...]:
+    """The `tool_access='copy'` states a capability class declares, including inherited ones."""
     states: dict[int, CapabilityState[Any]] = {}
     for klass in capability_type.__mro__:
         for value in vars(klass).values():
-            if isinstance(value, CapabilityState) and value.durable == 'snapshot':
+            if isinstance(value, CapabilityState) and value.tool_access == 'copy':
                 states.setdefault(id(value), value)  # pyright: ignore[reportUnknownArgumentType]
     return tuple(states.values())
 
@@ -243,7 +245,7 @@ def _conflict_error(state: CapabilityState[Any]) -> UserError:
 def _ambiguous_error(capability: AbstractCapability[Any], state: CapabilityState[Any]) -> UserError:
     name = type(capability).__name__
     return UserError(
-        f"More than one `{name}` in this run holds `{state._label}` with `durable='snapshot'`, which a tool call or "  # pyright: ignore[reportPrivateUsage]
+        f"More than one `{name}` in this run holds `{state._label}` with `tool_access='copy'`, which a tool call or "  # pyright: ignore[reportPrivateUsage]
         f"durable unit finds by the capability's `id`: construct each with a distinct `id`, such as "
         f"`{name}(id='...')`."
     )
@@ -251,7 +253,7 @@ def _ambiguous_error(capability: AbstractCapability[Any], state: CapabilityState
 
 @dataclass
 class CapabilityStateWrite:
-    """A change a durable unit made to `durable='snapshot'` state, carried in the unit's recorded result."""
+    """A change a durable unit made to `tool_access='copy'` state, carried in the unit's recorded result."""
 
     base: Any
     """The serialized value the unit started from: the run takes the change only if its value still serializes so."""
@@ -269,7 +271,7 @@ class _Copy:
 
 
 class StateCopies:
-    """The copies of `durable='snapshot'` state that one tool call or durable unit body works on.
+    """The copies of `tool_access='copy'` state that one tool call or durable unit body works on.
 
     Each is made the first time it's read, from `snapshot`: the serialized values when the call or unit started, by
     `state_key`. A state the snapshot doesn't hold starts from its factory.
@@ -345,7 +347,7 @@ class CapabilityStateValues:
 
     Shared by reference with every `RunContext` of the run. A capability's `for_run` copy and the instance it was made
     from share one set of values, so a toolset built on the instance the agent was constructed with reads the state
-    of the run's copy. Inside `tool_call_scope`, `durable='snapshot'` state reads and writes the call's own copies.
+    of the run's copy. Inside `tool_call_scope`, `tool_access='copy'` state reads and writes the call's own copies.
     """
 
     def __init__(self) -> None:
@@ -371,7 +373,7 @@ class CapabilityStateValues:
             self._set(self._handle(capability), state, value)
 
     def snapshot(self) -> dict[str, Any]:
-        """The serialized `durable='snapshot'` values by `state_key`, for a durable unit to start from."""
+        """The serialized `tool_access='copy'` values by `state_key`, for a durable unit to start from."""
         if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
             return scope.copies.view()
         return self._snapshot()
@@ -386,7 +388,7 @@ class CapabilityStateValues:
 
     @contextmanager
     def tool_call_scope(self) -> Generator[None]:
-        """Give the tool call that runs inside this scope its own copies of `durable='snapshot'` state.
+        """Give the tool call that runs inside this scope its own copies of `tool_access='copy'` state.
 
         What the call changed is written back when it returns or raises one of `TOOL_CALL_OUTCOMES`, such as
         `ModelRetry`, or `UserError` is raised if another call changed the same state since this one started. A call
@@ -446,7 +448,7 @@ class CapabilityStateValues:
         owners: dict[str, AbstractCapability[Any]] = {}
         for capability, values in self._values.values():
             for state, value in values.items():
-                if state.durable != 'snapshot':
+                if state.tool_access != 'copy':
                     continue
                 key = state_key(capability, state)
                 if (owner := owners.setdefault(key, capability)) is not capability:
@@ -476,7 +478,7 @@ class CapabilityStateValues:
             capabilities.extend(self._handle(capability) for capability in leaf_capabilities(root_capability))
         matches: dict[tuple[int, int], tuple[AbstractCapability[Any], CapabilityState[Any]]] = {}
         for capability in capabilities:
-            for state in _snapshot_states(type(capability)):
+            for state in _copy_states(type(capability)):
                 if state_key(capability, state) == key:
                     matches[id(capability), id(state)] = (capability, state)
         if len(matches) > 1:
@@ -489,7 +491,7 @@ class CapabilityStateValues:
         return next(iter(matches.values()))
 
     def _scope_copies(self, state: CapabilityState[Any]) -> StateCopies | None:
-        if state.durable == 'snapshot' and (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
+        if state.tool_access == 'copy' and (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
             return scope.copies
         return None
 

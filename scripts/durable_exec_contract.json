@@ -138,7 +138,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::UnitCapabilityState._copies"
       ]
     },
-    "CapabilityState.durable": {
+    "CapabilityState.tool_access": {
       "engines": [
         "durable_exec"
       ],

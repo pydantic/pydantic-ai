@@ -325,7 +325,7 @@ def test_state_is_not_configuration() -> None:
     assert 'counts' not in inspect.signature(CallCounter).parameters
     assert (
         repr(Tally.activation_counts)
-        == "CapabilityState(Tally.activation_counts, scope='activation', durable='refuse')"
+        == "CapabilityState(Tally.activation_counts, scope='activation', tool_access='refuse')"
     )
 
 
@@ -339,8 +339,8 @@ class Notebook(AbstractCapability[Any]):
     class Lines:
         lines: list[str] = field(default_factory=list[str])
 
-    pages: ClassVar[CapabilityState[Lines]] = CapabilityState(Lines, durable='snapshot')
-    margins: ClassVar[CapabilityState[Lines]] = CapabilityState(Lines, durable='snapshot')
+    pages: ClassVar[CapabilityState[Lines]] = CapabilityState(Lines, tool_access='copy')
+    margins: ClassVar[CapabilityState[Lines]] = CapabilityState(Lines, tool_access='copy')
     shared: ClassVar[CapabilityState[Lines]] = CapabilityState(Lines)
 
     async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
@@ -374,7 +374,7 @@ class _AllStarted:
             await self._released.wait()
 
 
-async def test_a_tool_call_changes_snapshot_state_on_its_own_copy() -> None:
+async def test_a_tool_call_changes_copy_state_on_its_own_copy() -> None:
     notebook = Notebook()
     seen_by_hook: list[list[str]] = []
     agent = Agent(FunctionModel(_calls('write', 2)), capabilities=[notebook])
@@ -394,7 +394,7 @@ async def test_a_tool_call_changes_snapshot_state_on_its_own_copy() -> None:
     assert notebook.reports == [(['line 0', 'line 1'], [], 0)]
 
 
-async def test_parallel_tool_calls_changing_the_same_snapshot_state_raise() -> None:
+async def test_parallel_tool_calls_changing_the_same_copy_state_raise() -> None:
     notebook = Notebook()
     agent = Agent(FunctionModel(_in_parallel('first', 'second')), capabilities=[notebook])
     all_started = _AllStarted(2)
@@ -443,7 +443,7 @@ async def test_parallel_tool_calls_changing_different_states_or_only_reading_don
 
     @agent.tool
     async def tally(ctx: RunContext[Any]) -> str:
-        # `durable='refuse'` state isn't copied: parallel calls change the run's value, as before.
+        # `tool_access='refuse'` state isn't copied: parallel calls change the run's value, as before.
         notebook.shared(ctx).lines.append('tally')
         await all_started.wait()
         return 'tally'
@@ -455,28 +455,28 @@ async def test_parallel_tool_calls_changing_different_states_or_only_reading_don
     assert notebook.reports == [(['page'], ['margin'], 2)]
 
 
-def test_snapshot_state_needs_a_value_pydantic_can_serialize() -> None:
+def test_copy_state_needs_a_value_pydantic_can_serialize() -> None:
     class Opaque:
         pass
 
     def annotated() -> list[int]:
         return []
 
-    assert CapabilityState(annotated, durable='snapshot').durable == 'snapshot'
+    assert CapabilityState(annotated, tool_access='copy').tool_access == 'copy'
     with pytest.raises(UserError) as exc_info:
-        CapabilityState(lambda: 0, durable='snapshot')
+        CapabilityState(lambda: 0, tool_access='copy')
     assert str(exc_info.value) == snapshot(
-        "`CapabilityState(..., durable='snapshot')` needs a factory that's a class, or a function with a return annotation Python can resolve, so the value can be serialized."
+        "`CapabilityState(..., tool_access='copy')` needs a factory that's a class, or a function with a return annotation Python can resolve, so the value can be serialized."
     )
     with pytest.raises(
-        UserError, match=r"^`CapabilityState\(\.\.\., durable='snapshot'\)` needs a value Pydantic can serialize"
+        UserError, match=r"^`CapabilityState\(\.\.\., tool_access='copy'\)` needs a value Pydantic can serialize"
     ):
-        CapabilityState(Opaque, durable='snapshot')
-    # `durable='refuse'` state is never serialized, so it can hold anything.
-    assert CapabilityState(Opaque).durable == 'refuse'
+        CapabilityState(Opaque, tool_access='copy')
+    # `tool_access='refuse'` state is never serialized, so it can hold anything.
+    assert CapabilityState(Opaque).tool_access == 'refuse'
 
 
-async def test_snapshot_state_of_two_capabilities_of_one_class_needs_distinct_ids() -> None:
+async def test_copy_state_of_two_capabilities_of_one_class_needs_distinct_ids() -> None:
     def build(*notebooks: Notebook) -> Agent[None, str]:
         agent = Agent(FunctionModel(_calls('write', 1)), capabilities=list(notebooks))
 
@@ -492,7 +492,7 @@ async def test_snapshot_state_of_two_capabilities_of_one_class_needs_distinct_id
     with pytest.raises(UserError) as exc_info:
         await build(Notebook(), Notebook()).run('write')
     assert str(exc_info.value) == snapshot(
-        "More than one `Notebook` in this run holds `Notebook.pages` with `durable='snapshot'`, which a tool call or durable unit finds by the capability's `id`: construct each with a distinct `id`, such as `Notebook(id='...')`."
+        "More than one `Notebook` in this run holds `Notebook.pages` with `tool_access='copy'`, which a tool call or durable unit finds by the capability's `id`: construct each with a distinct `id`, such as `Notebook(id='...')`."
     )
 
     first, second = Notebook(id='first'), Notebook(id='second')

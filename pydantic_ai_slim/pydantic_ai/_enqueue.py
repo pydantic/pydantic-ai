@@ -633,7 +633,7 @@ class UnitSideEffects:
     capability_state: Annotated[dict[str, CapabilityStateWrite], Field(exclude_if=lambda writes: not writes)] = field(
         default_factory=dict[str, CapabilityStateWrite]
     )
-    """What the unit changed of `durable='snapshot'` [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], by
+    """What the unit changed of `tool_access='copy'` [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], by
     state key. The container writes each change back unless the run's value changed since the unit started."""
 
     events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True
@@ -680,7 +680,7 @@ def recording_unit_side_effects() -> Generator[UnitSideEffects]:
     this scope, but what it enqueues or emits later can't reach a result that's already recorded, so it's
     refused as in a unit that doesn't carry side effects rather than silently dropped.
 
-    When the body returns, what it changed of `durable='snapshot'` capability state is recorded too. Each execution
+    When the body returns, what it changed of `tool_access='copy'` capability state is recorded too. Each execution
     of the body, such as an engine's retry, starts from the snapshot the unit was dispatched with.
     """
     recording = _UnitRecording(UnitSideEffects())

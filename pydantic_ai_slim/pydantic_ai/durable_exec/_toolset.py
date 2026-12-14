@@ -759,7 +759,7 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     authority. Parallel tool calls' units complete in an order a replay doesn't reproduce, so a tool call's
     messages are queued in the order of the calls in the model response, not the order the units complete.
 
-    What the unit changed of `durable='snapshot'` capability state is written back first, so a conflicting change
+    What the unit changed of `tool_access='copy'` capability state is written back first, so a conflicting change
     raises before anything else is applied.
 
     `run_here` holds the executions of unit bodies that ran in this process during the call (see
@@ -920,8 +920,8 @@ class UnitCapabilityState(CapabilityStateValues):
 
     The run's values live in the durable container's memory: an out-of-process unit (a Temporal activity) can't reach
     them, and a change an in-process unit (a DBOS step, a Prefect task) made to them would be lost when its recorded
-    result is replayed. So `durable='refuse'` state is refused, with the same explanation on every engine, worded with
-    its own nouns. `durable='snapshot'` state is read from `snapshot`, the serialized values when the unit was
+    result is replayed. So `tool_access='refuse'` state is refused, with the same explanation on every engine, worded with
+    its own nouns. `tool_access='copy'` state is read from `snapshot`, the serialized values when the unit was
     dispatched: each execution of the unit's body works on its own copies, and what it changes is recorded in the
     unit's result, which the container writes back. A unit whose result doesn't carry side effects refuses it too.
     """
@@ -944,17 +944,17 @@ class UnitCapabilityState(CapabilityStateValues):
 
     def _copies(self, state: CapabilityState[Any]) -> StateCopies:
         label = state._label  # pyright: ignore[reportPrivateUsage]
-        if state.durable == 'refuse':
+        if state.tool_access == 'refuse':
             raise UserError(
                 f'`{label}` is not available inside a durable {self._unit_noun}: capability state lives in the '
                 f'{self._container_noun}, and a change made here would be lost when the {self._unit_noun} is replayed. '
-                f"Declare it with `CapabilityState(..., durable='snapshot')` to give tools a copy whose changes are "
+                f"Declare it with `CapabilityState(..., tool_access='copy')` to give tools a copy whose changes are "
                 f'recorded with the {self._unit_noun}, or read it in a capability hook, which runs in '
                 f'{self._container_noun}-level code, and pass what the operation needs as an argument.'
             )
         if (copies := unit_state_copies(lambda: self._unit_snapshot)) is None:
             raise UserError(
-                f"`{label}` is declared with `durable='snapshot'`, but it's not available inside this durable "
+                f"`{label}` is declared with `tool_access='copy'`, but it's not available inside this durable "
                 f"{self._unit_noun}, such as a model request's, where an `event_stream_handler` runs: only a tool call's "
                 f"or a capability durable operation's {self._unit_noun} carries changes to capability state back to the "
                 f'{self._container_noun}, in its result. Read it in a capability hook, which runs in '
@@ -976,7 +976,7 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
     """Return a copy of `ctx` for user code in a durable unit, whose `request_compaction()` and `cancel()` raise.
 
     Reading [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] raises too, unless it's declared with
-    `durable='snapshot'` and the unit carries its side effects: then the unit works on a copy (see
+    `tool_access='copy'` and the unit carries its side effects: then the unit works on a copy (see
     `UnitCapabilityState`).
 
     Its `enqueue()` is recorded in the unit's result when the unit carries its side effects (see

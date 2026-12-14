@@ -127,13 +127,13 @@ class _Counted(AbstractCapability[Any]):
         calls: int = 0
 
     counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts)
-    snapshot_counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, durable='snapshot')
+    copy_counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, tool_access='copy')
 
 
 _STATE_REFUSAL = (
     '`_Counted.counts` is not available inside a durable {unit}: capability state lives in the {container}, and a '
     'change made here would be lost when the {unit} is replayed. Declare it with `CapabilityState(..., '
-    "durable='snapshot')` to give tools a copy whose changes are recorded with the {unit}, or read it in a "
+    "tool_access='copy')` to give tools a copy whose changes are recorded with the {unit}, or read it in a "
     'capability hook, which runs in {container}-level code, and pass what the operation needs as an argument.'
 )
 
@@ -180,38 +180,38 @@ async def test_guarded_run_context_refuses_capability_state():
     assert str(exc_info.value) == _STATE_REFUSAL.format(unit='step', container='workflow')
 
 
-async def test_restore_carries_snapshot_state_into_the_unit_and_records_its_change():
-    """A unit outside the run's process works on a copy of the `durable='snapshot'` state serialized at dispatch."""
+async def test_restore_carries_copy_state_into_the_unit_and_records_its_change():
+    """A unit outside the run's process works on a copy of the `tool_access='copy'` state serialized at dispatch."""
     payloads: list[dict[str, Any]] = []
     counted = _Counted()
     agent = Agent(TestModel(), name='example', capabilities=[counted])
 
     @agent.tool
     def capture(ctx: RunContext[Any]) -> str:
-        counted.snapshot_counts(ctx).calls += 1
+        counted.copy_counts(ctx).calls += 1
         payloads.append(_round_trip(ctx))
         return 'ok'
 
     await agent.run('hello')
     # The tool's own call scope holds its change, which the payload carries.
-    assert payloads[0]['_capability_state'] == {'_Counted.snapshot_counts': {'calls': 1}}
+    assert payloads[0]['_capability_state'] == {'_Counted.copy_counts': {'calls': 1}}
 
     ctx = DurableRunContext.restore(payloads[0], deps=None, agent=agent, engine_spec=SPEC)
     for _ in range(2):
         # Each execution of the unit's body, such as a retry, starts from the dispatched value.
         with recording_unit_side_effects() as effects:
-            counted.snapshot_counts(ctx).calls += 1
+            counted.copy_counts(ctx).calls += 1
             # A copy made inside the unit, such as a tool's `prepare` context, works on the same copy.
-            assert counted.snapshot_counts(replace(ctx, retry=1)).calls == 2
+            assert counted.copy_counts(replace(ctx, retry=1)).calls == 2
         assert effects.capability_state == {
-            '_Counted.snapshot_counts': CapabilityStateWrite(base={'calls': 1}, value={'calls': 2})
+            '_Counted.copy_counts': CapabilityStateWrite(base={'calls': 1}, value={'calls': 2})
         }
 
     # Outside a unit whose result carries its side effects, the change would be lost.
     with pytest.raises(UserError) as exc_info:
-        counted.snapshot_counts(ctx)
+        counted.copy_counts(ctx)
     assert str(exc_info.value) == snapshot(
-        "`_Counted.snapshot_counts` is declared with `durable='snapshot'`, but it's not available inside this durable job, such as a model request's, where an `event_stream_handler` runs: only a tool call's or a capability durable operation's job carries changes to capability state back to the pipeline, in its result. Read it in a capability hook, which runs in pipeline-level code, instead."
+        "`_Counted.copy_counts` is declared with `tool_access='copy'`, but it's not available inside this durable job, such as a model request's, where an `event_stream_handler` runs: only a tool call's or a capability durable operation's job carries changes to capability state back to the pipeline, in its result. Read it in a capability hook, which runs in pipeline-level code, instead."
     )
 
 
