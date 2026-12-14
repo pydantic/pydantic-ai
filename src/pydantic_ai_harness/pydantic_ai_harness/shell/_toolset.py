@@ -24,7 +24,7 @@ from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
-from pydantic_ai_harness._output import truncate_tail
+from pydantic_ai_harness._output import TRUNCATED_METADATA_KEY, TRUNCATION_MARKER_START, truncate_tail
 from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
@@ -214,6 +214,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 metadata: dict[str, Any] = (
                     command_metadata.copy() if name in ('run_command', 'start_command', PERSISTENT_TOOL_NAME) else {}
                 )
+                if name == 'start_command':
+                    metadata['starts_background_command'] = True
                 if name in ('run_command', PERSISTENT_TOOL_NAME):
                     metadata['temporal'] = {'start_to_close_timeout': timedelta(seconds=MAX_FOREGROUND_WAIT + 30)}
                 self.add_function(registrations[name], name=name, metadata=metadata or None)
@@ -301,8 +303,17 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return result
         if self._secret_values:
             text = self._redact_tail(text)
-        text = truncate_tail(text, self._max_output_chars)
-        return replace(result, return_value=text) if is_tool_return(result) else text
+        capped = truncate_tail(text, self._max_output_chars)
+        # A cap too small for the marker leaves a bare tail, which reads as a command's own output.
+        bare_tail = capped != text and not capped.startswith(TRUNCATION_MARKER_START)
+        if is_tool_return(result):
+            if bare_tail:
+                kept: dict[str, object] = {**(result.metadata or {}), TRUNCATED_METADATA_KEY: True}
+                return replace(result, return_value=capped, metadata=kept)
+            return replace(result, return_value=capped)
+        if bare_tail:
+            return ToolReturn(capped, metadata={TRUNCATED_METADATA_KEY: True})
+        return capped
 
     def _redact_tail(self, text: str) -> str:
         """`text` masked, or as much of its end as the output cap needs, so masking a large output costs little.

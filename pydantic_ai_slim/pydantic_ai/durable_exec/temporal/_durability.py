@@ -14,6 +14,7 @@ from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowHandle
 from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalActivityConfig
 
+from pydantic_ai import _run_user
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
 from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context
@@ -113,6 +114,9 @@ _MAX_DELIVERY_ROUNDS = 100
 
 _RECORD_WRAPPER_TOOLSET_LEAVES_PATCH = 'pydantic_ai:record_wrapper_toolset_leaves'
 """`workflow.patched()` ID marking histories in which a capability's `get_wrapper_toolset` leaves ran in activities."""
+
+_DISPATCH_WRAPPED_CAPABILITY_OPERATIONS_PATCH = 'pydantic_ai:dispatch_wrapped_capability_operations'
+"""`workflow.patched()` ID marking histories in which a capability behind a `WrapperCapability` ran its durable operations in activities."""
 
 _REPLAY_STABLE_WORKSPACE_TOKEN_PATCH = 'pydantic_ai:replay_stable_workspace_token'
 """`workflow.patched()` ID marking histories in which an `ensure` that may create an environment drew its create token."""
@@ -538,6 +542,8 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         # Restored with `set` rather than `reset`: a tool call that runs workflow-side (a child workflow) is
         # closed in a different `Context` when Temporal evicts the workflow, where `reset` raises `ValueError`.
         previous = swap_current_run_context(ctx)
+        # So an agent a tool runs here inherits the run's `user_id`, swapped back the same way.
+        previous_user_id = _run_user.swap_user_id(ctx.user_id)
         try:
             with ExitStack() as stack:
                 if ctx.deadline is not None:
@@ -546,6 +552,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
                     stack.enter_context(provide_run_deadline(ctx.deadline))
                 yield ctx
         finally:
+            _run_user.swap_user_id(previous_user_id)
             swap_current_run_context(previous)
 
     def _resolve_temporal_tool_config(
@@ -675,6 +682,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
             return None
         return workflow.uuid4().hex
 
+    async def _patched(self, patch_id: str) -> bool:
+        return workflow.patched(patch_id)
+
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)
 
@@ -689,6 +699,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def _record_wrapper_toolset_leaves_in_run(self) -> bool:
         return workflow.patched(_RECORD_WRAPPER_TOOLSET_LEAVES_PATCH)
+
+    def _dispatches_wrapped_capability_operations_in_run(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return not self.in_durable_context or workflow.patched(_DISPATCH_WRAPPED_CAPABILITY_OPERATIONS_PATCH)
 
     def _returns_cancelled_stream_output(self) -> bool:
         # Only for a workflow that waits for the result (see `_keep_partial`), and for a cancellation it requested: a

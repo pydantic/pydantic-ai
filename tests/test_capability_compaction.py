@@ -71,6 +71,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
+    CapabilitySource,
     InstructionDeltaPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -2242,7 +2243,9 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
         async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
             messages, part = summary_window(request, 'summary')
             withdrawal = InstructionDeltaPart(
-                id=InstructionId(CapabilityInstructionSource('weather')), content=None, authority='user'
+                id=InstructionId(CapabilityInstructionSource('weather')),
+                content=None,
+                source=CapabilitySource(capability_id='weather', authority='user'),
             )
             return CompactionResult(
                 messages=[ModelRequest(parts=[part, withdrawal]), *messages[1:]], part=part, handler='h'
@@ -2346,7 +2349,7 @@ class KeepLastLoadWithdrawing(AbstractCapability[None]):
         withdrawn = replace(
             load_return,
             parts=[
-                InstructionDeltaPart(id=part.id, content=None, authority=part.authority)
+                InstructionDeltaPart(id=part.id, content=None, source=part.source)
                 if isinstance(part, InstructionDeltaPart)
                 else part
                 for part in load_return.parts

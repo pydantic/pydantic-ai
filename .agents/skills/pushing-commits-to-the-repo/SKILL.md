@@ -56,8 +56,8 @@ After addressing comments, obtain a clean approval on the resulting head.
 Resolve every review thread.
 
 Douwebot posts as `github-actions[bot]` through the trusted [PR Bots publisher](../../../.github/workflows/bots.yml).
-Verify its successful run and `<!-- douwebot:review run=<id> head=<sha> engine=<claude|opencode|opencode-zai> -->` receipt.
-Legacy receipts omit `engine` or carry `engine=opencode-deepinfra`.
+Verify its successful run and `<!-- douwebot:review run=<id> head=<sha> engine=<claude|opencode|opencode-refuseless> -->` receipt.
+Legacy receipts omit `engine` or carry `engine=opencode-zai` or `engine=opencode-deepinfra`.
 Retired gh-aw review workflows (`CI Review`, `UI security review`) used the same bot account with separate gh-aw receipts; they cannot satisfy this bar.
 Associate inline comments with the `head=` in their parent review's receipt, or with the comment's `original_commit_id` when the parent has none, because GitHub can move both a review's and a comment's `commit_id` after a push.
 A clean, maintainer-authorized `douwebot:review-agent-config` approval satisfies the same requirement for protected paths.
@@ -166,11 +166,12 @@ Put every closing issue reference at the start of the body, immediately after an
 attribution line. These references are the first non-attribution content; use one `Closes #<issue>`
 line per issue the PR will close. Put related but non-closing issues in the explanation instead.
 
-A delta that states or implies a security rule gets a human's eye before it ships: list each such
-sentence in the body under a `Security claims` heading, and ask the author to confirm them. A
-non-interactive run has nobody to ask, so it lists them under that heading and says in its handback
-that they are unconfirmed, rather than skipping the list or stalling on a question. This holds for
-every PR, the prose-only documentation path included, which is where such sentences are usually
+A delta that states or implies a security rule is confirmed before it ships: list each such
+sentence in the body under a `Security claims` heading, and ask the author to confirm them or to
+have a verifier they choose, other than the run that wrote them, confirm them. A non-interactive
+run has nobody to ask, so it lists them under that heading and says in its handback that they are
+unconfirmed, rather than skipping the list or stalling on a question. This holds for every PR, the
+prose-only documentation path included, which is where such sentences are usually
 written. The heading and its list do not count toward the body limit below.
 
 Keep visible body content within 40 lines. Exclude template lines and collapsed `<details>`

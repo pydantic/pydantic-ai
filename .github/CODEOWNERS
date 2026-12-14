@@ -13,6 +13,17 @@ uv.lock                   @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
 
 # GitHub config: workflows, actions, scripts and everything else under `.github/`
 /.github/                 @dsfaccini
+# except the API compatibility waivers, which have no owner
+/.github/api-compatibility-waivers/
+
+# Agent instructions and config, after the scopes above because the last matching pattern wins
+CLAUDE.md                 @dsfaccini
+AGENTS.md                 @dsfaccini
+agent_docs/               @dsfaccini
+/.agents/                 @dsfaccini
+/.claude/                 @dsfaccini
+/.gemini/                 @dsfaccini
+/.macroscope/             @dsfaccini
 
 # Compliance-locked files: `.github/scripts/compliance_lock.py` lists them, and `.github/workflows/AGENTS.md` says why.
 /tests/models/test_claude_agent_compliance.py  @DouweM @adtyavrdhn @dsfaccini @mpfaffenberger

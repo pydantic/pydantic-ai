@@ -46,6 +46,7 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import PromptWakeup
 from tests.conftest import no_leaked_tasks
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
 from tests.pax.menu_script import Script, pick
+from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_live_prompt import editor, highlighted, popup_shows
 from tests.pax.test_permissions import request as permission_request
 from tests.pax.test_session_runtime import runtime_over
@@ -132,6 +133,16 @@ async def test_remapped_composer_and_hints_use_effective_bindings() -> None:
         assert live.queued_messages == ()
 
 
+@pytest.mark.parametrize('sequence', ['\x1bm', '\x1b[109;3u'])
+async def test_alt_m_follows_remapped_steer_without_changing_enter(sequence: str) -> None:
+    async with editor() as (live, pipe, _):
+        live.bindings = lambda: InputBindings(steer='alt-s')
+        live.steer = steered = Steered()
+        pipe.send_text(f'steer{sequence}send\r')
+        assert await live.read() == 'send'
+        assert steered == ['steer']
+
+
 @pytest.mark.parametrize('key', ['ctrl-enter', 'ctrl-j'])
 async def test_windows_ctrl_enter_follows_a_remapped_steer_binding(key: str) -> None:
     """Where Ctrl+Enter steers, it and the Ctrl+J older terminals send for it steer with the steer binding."""
@@ -163,6 +174,7 @@ async def test_explicit_key_capture_never_executes_and_hides_draft() -> None:
         live.feed('enter')
         assert live.calibration.test is not None
         assert 'cannot be recovered' in live.calibration.test.report
+        assert 'or Alt+M' in live.calibration.test.report
         assert 'Ctrl+J' in live.calibration.test.report
         pipe.send_text('\x1b[200~typeahead\nnot submitted\x1b[201~\r\r')
         live.keys.read()
@@ -174,6 +186,32 @@ async def test_explicit_key_capture_never_executes_and_hides_draft() -> None:
         await anyio.lowlevel.checkpoint()
         assert live.calibration.test is None
         assert 'private draft' in Text.from_ansi('\n'.join(live.frame())).plain
+
+
+async def test_calibration_reports_page_keys_without_scrolling_or_changing_draft(tmp_path: Path) -> None:
+    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    runtime, _ = runtime_over(process, tmp_path / 'project')
+    terminal = SurfaceTerminal(width=80, height=24)
+    async with editor(output=terminal) as (live, _, _):
+        runtime.editor = live
+        live.output.write('\n'.join(f'Transcript row {index}' for index in range(100)) + '\n')
+        live.buffer.replace('private draft')
+        live.paint()
+        live.feed('pageup')
+        await anyio.lowlevel.checkpoint()
+        await runtime.commands.execute_async('/input test')
+        anchor = live.output.view.anchor
+        assert anchor is not None
+        last_row = [row.split()[:3] for row in terminal.lines() if row.startswith('Transcript row')][-1]
+        cursor = live.buffer.cursor
+        for key, action in (('pageup', 'page up'), ('pagedown', 'page down')):
+            live.feed(key)
+            assert f'Decoded: {key}; action: {action}.' in ''.join(live.frame())
+            assert live.output.view.anchor == anchor
+            assert [row.split()[:3] for row in terminal.lines() if row.startswith('Transcript row')][-1] == last_row
+            assert live.buffer.text == 'private draft'
+            assert live.buffer.cursor == cursor
+            assert live.queued_messages == ()
 
 
 async def test_setup_actions_save_reset_and_cancel(tmp_path: Path) -> None:
@@ -801,10 +839,12 @@ async def test_physical_enter_labels_follow_effective_bindings(
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(live.questions.ask, question_request())
             await anyio.wait_all_tasks_blocked()
-            assert f'{alt}+Shift+{enter}' in live.questions.hint(
-                send_label=live.key_label('send'),
-                newline_label=live.key_label('newline'),
-                question_label=live.key_label('question'),
+            assert f'{alt}+Shift+{enter}' in ' - '.join(
+                live.questions.hints(
+                    send_label=live.key_label('send'),
+                    newline_label=live.key_label('newline'),
+                    question_label=live.key_label('question'),
+                )
             )
             tasks.cancel_scope.cancel()
 

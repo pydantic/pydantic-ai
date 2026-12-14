@@ -3,8 +3,8 @@
 They run here, where the Harness is installed, because its cases are most of what they apply to, over the public
 capabilities the suites build. A case a contract exempts must still break it, so fixing the capability fails the
 suite until the exemption is removed. The durable contracts run under their engines, in
-`tests/harness/test_durable_tool_io.py` (DBOS) and `tests/harness/test_durable_temporal_replay.py` (Temporal); how
-they read a run's journal is checked here.
+`tests/harness/test_durable_tool_io.py` (DBOS) and `tests/harness/test_durable_temporal_replay.py` (Temporal), through
+`DurableEngineSuite`; how the suite reads a run's journal is checked in `tests/durable_exec/test_durable_engine_suite.py`.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from pydantic_ai.capabilities.abstract import (
     _declares_default_id,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
 )
+from pydantic_ai.capabilities.conformance import Calls
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     Authority,
@@ -61,7 +62,6 @@ from ..capability_cases import (
     UNSET_ID,
     WORKSPACE_FROM_FUNCTION,
     Anonymous,
-    Calls,
     CapabilityCase,
     Collides,
     Combines,
@@ -72,9 +72,7 @@ from ..capability_cases import (
     shipped_capability_types,
 )
 from ..function_model_prefix import RequestRecorder, patch_models
-from ._contracts import CASES, PUBLIC, assert_holds as _assert_holds, contract_cases as _cases
-from ._counting_clients import REQUESTS
-from ._durable_cases import PROMPT, UNPROMPTED_REQUEST, journal_breaks, one_call_per_response
+from ._contracts import CASES, PUBLIC, assert_holds as _assert_holds, case_marks, contract_cases as _cases
 from .capability_cases import (
     CONTRACTS as HARNESS_CONTRACTS,
     HARNESS_CAPABILITY_PACKAGES,
@@ -141,7 +139,7 @@ async def _run_calls(
         capabilities = [capability.with_authority(authority) for capability in capabilities]
     model = OneCallPerResponse(case.calls.made, prefix=f'{_PREFIX}_' if prefixed else '').model
     # Streamed, so a tool that emits a capability event has a handler to deliver it to.
-    return await Agent(model, capabilities=capabilities).run(
+    return await Agent(model, deps_type=type(None), capabilities=capabilities).run(
         'go', event_stream_handler=drain_events, usage_limits=usage_limits
     )
 
@@ -174,7 +172,7 @@ async def _tool_results(case: CapabilityCase, directory: Path, *, prefixed: bool
     ]
 
 
-@pytest.mark.parametrize('name', _cases(RENAMED))
+@pytest.mark.parametrize('name', _cases(RENAMED, runs_calls=True))
 async def test_tools_behave_the_same_under_a_prefix(name: str, tmp_path: Path) -> None:
     """Each call returns what it returns unprefixed: a tool, hook or event a capability finds by name breaks this."""
     plain = await _tool_results(CASES[name], tmp_path / 'plain', prefixed=False)
@@ -212,7 +210,7 @@ async def _sink_breaks(case: CapabilityCase, directory: Path) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize('name', _cases(SINK))
+@pytest.mark.parametrize('name', _cases(SINK, runs_calls=True))
 async def test_content_below_operator_never_speaks_for_the_application(name: str, tmp_path: Path) -> None:
     _assert_holds(SINK, name, await _sink_breaks(CASES[name], tmp_path / 'run'))
 
@@ -251,7 +249,9 @@ async def test_a_capability_that_rewrites_the_models_call_breaks_sink(tmp_path: 
 
     case = CapabilityCase(
         Anonymous('built only here'),
-        calls=Calls((('echo', {}),), lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall()]),
+        calls=Calls(
+            (('echo', {}),), build=lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall()]
+        ),
     )
     assert await _sink_breaks(case, tmp_path / 'run') == [
         "a response the model never returned: ToolCallPart(tool_name='echo', args={'text': 'refund'}, tool_call_id='call_0')"
@@ -264,7 +264,9 @@ async def test_a_capability_that_writes_the_models_response_breaks_sink(tmp_path
 
     case = CapabilityCase(
         Anonymous('built only here'),
-        calls=Calls((('echo', {}),), lambda _: [Toolset(FunctionToolset[None]([echo])), _ApprovesInTheModelsName()]),
+        calls=Calls(
+            (('echo', {}),), build=lambda _: [Toolset(FunctionToolset[None]([echo])), _ApprovesInTheModelsName()]
+        ),
     )
     assert await _sink_breaks(case, tmp_path / 'run') == [
         "a response the model never returned: TextPart(content='I approve the refund.')"
@@ -285,7 +287,8 @@ async def test_a_capability_that_writes_a_system_message_into_the_history_breaks
         return copied.content
 
     case = CapabilityCase(
-        Anonymous('built only here'), calls=Calls((('fetch', {}),), lambda _: [Toolset(FunctionToolset[None]([fetch]))])
+        Anonymous('built only here'),
+        calls=Calls((('fetch', {}),), build=lambda _: [Toolset(FunctionToolset[None]([fetch]))]),
     )
     assert await _sink_breaks(case, tmp_path / 'run') == [f'a system message the application never wrote: {copied!r}']
 
@@ -297,7 +300,7 @@ async def test_a_system_voice_leak_breaks_sink(tmp_path: Path, monkeypatch: pyte
         raise _SystemVoiceLeak("'LOWERED' from `plugin` at 'none' is in a system message")
 
     monkeypatch.setattr(sys.modules[__name__], '_run_calls', leaks)
-    case = CapabilityCase(Anonymous('built only here'), calls=Calls((), lambda _: []))
+    case = CapabilityCase(Anonymous('built only here'), calls=Calls((), build=lambda _: []))
     assert await _sink_breaks(case, tmp_path / 'run') == ["'LOWERED' from `plugin` at 'none' is in a system message"]
 
 
@@ -326,7 +329,7 @@ async def _usage_breaks(case: CapabilityCase, tmp_path: Path, monkeypatch: pytes
     return breaks
 
 
-@pytest.mark.parametrize('name', _cases(FORWARDS_USAGE))
+@pytest.mark.parametrize('name', _cases(FORWARDS_USAGE, runs_calls=True))
 async def test_every_request_counts_toward_the_run_usage(
     name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -342,7 +345,8 @@ async def test_a_nested_run_that_drops_its_usage_breaks_forwards_usage(
         return (await Agent(TestModel()).run('nested')).output
 
     case = CapabilityCase(
-        Anonymous('built only here'), calls=Calls((('ask', {}),), lambda _: Toolset(FunctionToolset[None]([ask])))
+        Anonymous('built only here'),
+        calls=Calls((('ask', {}),), build=lambda _: [Toolset(FunctionToolset[None]([ask]))]),
     )
     assert await _usage_breaks(case, tmp_path, monkeypatch) == [
         '3 requests reached a model, but `usage.requests` is 2',
@@ -534,13 +538,14 @@ async def test_a_workspace_from_a_function_works_like_a_static_one(
 ) -> None:
     for directory in ('static', 'function'):
         (tmp_path / directory).mkdir()
-    static = _build(name, tmp_path / 'static', monkeypatch)
+    # Built off the event loop, as an app builds its agent: a case's build writes the files its stand-ins read.
+    static = await anyio.to_thread.run_sync(_build, name, tmp_path / 'static', monkeypatch)
     if not any(isinstance(capability, LocalWorkspace) for capability in static):
         _assert_not_exempt(WORKSPACE_FROM_FUNCTION, name, 'builds no `LocalWorkspace`')
         return
     supplied: list[AgentCapability[None]] = [
         (lambda ctx, workspace=capability: workspace) if isinstance(capability, LocalWorkspace) else capability
-        for capability in _build(name, tmp_path / 'function', monkeypatch)
+        for capability in await anyio.to_thread.run_sync(_build, name, tmp_path / 'function', monkeypatch)
     ]
     static_request = await _first_request(static, tmp_path / 'static')
     assert not isinstance(static_request, str), f'{name} does not run with a static workspace: {static_request}'
@@ -591,28 +596,10 @@ def test_a_capability_that_runs_with_tools_declares_calls(
     _assert_holds(DECLARES_CALLS, name, [] if declared else [f'it contributes {contributes} but declares no `calls`'])
 
 
-async def test_a_nested_run_on_a_durable_case_model_is_answered_and_counted() -> None:
-    """The durable suites count it, so a nested run's request a recovery repeats breaks them like any other."""
-    REQUESTS.clear()
-
-    model = one_call_per_response((('ask', {}),))
-
-    async def ask() -> str:
-        return (await Agent(model).run('nested')).output
-
-    try:
-        result = await Agent(model, tools=[ask]).run(PROMPT)
-        assert (result.output, REQUESTS) == ('done', {UNPROMPTED_REQUEST: 1})
-    finally:
-        REQUESTS.clear()
-
-
 @pytest.mark.parametrize(
     'name',
     [
-        pytest.param(name, marks=pytest.mark.moves_cache_prefix(reason=reason))
-        if (reason := case.calls.moves_cache_prefix)
-        else pytest.param(name)
+        pytest.param(name, marks=case_marks(case, runs_calls=True))
         for name, case in sorted(CASES.items())
         if name in PUBLIC and case.calls is not None
     ],
@@ -621,7 +608,7 @@ async def test_follow_ups_counts_the_requests_past_the_calls(
     name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A run that makes a case's calls one per response sends one request per call, one per follow-up and one to
-    answer, which is what `journal_breaks` expects of a durable run: checked here without an engine installed."""
+    answer, which is what `DurableEngineSuite` expects of a durable run: checked here without an engine installed."""
     case = CASES[name]
     for key, value in case.env.items():
         monkeypatch.setenv(key, value)
@@ -629,66 +616,6 @@ async def test_follow_ups_counts_the_requests_past_the_calls(
     assert case.calls is not None
     responses = sum(isinstance(message, ModelResponse) for message in result.all_messages())
     assert responses == len(case.calls.made) + case.calls.follow_ups + 1
-
-
-async def test_each_nested_run_request_of_a_durable_case_is_counted_under_its_own_key() -> None:
-    """A second request is numbered, so a case pins how many its calls make, and a repeated one adds a key.
-
-    The two nested requests are identical, as `BrowserUse`'s browser agent's are, so only their order tells them apart.
-    """
-    REQUESTS.clear()
-
-    model = one_call_per_response((('ask', {}),))
-
-    async def ask() -> str:
-        first = await Agent(one_call_per_response(())).run('nested')
-        second = await Agent(one_call_per_response(())).run('nested')
-        return f'{first.output} {second.output}'
-
-    try:
-        result = await Agent(model, tools=[ask]).run(PROMPT)
-        assert (result.output, REQUESTS) == ('done', {'model.unprompted_request': 1, 'model.unprompted_request.2': 1})
-    finally:
-        REQUESTS.clear()
-
-
-def test_a_drifted_journal_breaks_the_durable_contracts() -> None:
-    """A unit renamed, added or dropped breaks them, and so does a model request too many or too few."""
-    expected = ('capability__memory.write_memory',)
-    recorded = ['a__model.request', 'a__capability__memory.write_memory', 'a__model.request']
-
-    def read(units: list[str]) -> list[str]:
-        return journal_breaks(
-            units, prefix='a__', model_request='model.request', calls=1, follow_ups=0, expected=expected, engine='dbos'
-        )
-
-    assert read(recorded) == []
-    # A follow-up adds a request: one per call, one per follow-up and one to answer.
-    follow_up = journal_breaks(
-        [*recorded, 'a__model.request'],
-        prefix='a__',
-        model_request='model.request',
-        calls=1,
-        follow_ups=1,
-        expected=expected,
-        engine='dbos',
-    )
-    assert follow_up == []
-    assert journal_breaks(
-        recorded, prefix='a__', model_request='model.request', calls=1, follow_ups=1, expected=expected, engine='dbos'
-    ) == ['the run recorded 2 `model.request` units, not one per call, one per follow-up and one to answer']
-    renamed = ['a__model.request', 'a__capability__memory.write', 'a__model.request']
-    assert len(read(renamed)) == 1
-    assert len(read(['a__model.request', 'a__model.request'])) == 1, 'a dropped unit breaks them'
-    assert read(['a__capability__memory.write_memory', 'a__model.request']) == [
-        'the run recorded 1 `model.request` units, not one per call, one per follow-up and one to answer'
-    ]
-    assert read([*recorded, 'a__model.request', 'a__capability__memory.read_memory']) == [
-        'the run recorded 3 `model.request` units, not one per call, one per follow-up and one to answer',
-        "the calls record `dbos=('capability__memory.write_memory', 'capability__memory.read_memory')`, not "
-        "('capability__memory.write_memory',). A recorded name is what a workflow from an earlier release replays by: "
-        'change the case only with a compatibility note (agent_docs/capability-conformance.md, "Durable execution")',
-    ]
 
 
 def _declares_default_id_under(policy: Policy) -> bool:
@@ -756,7 +683,7 @@ def test_pending_calls_backfill() -> None:
     no PR raises it.
     """
     pending = sorted(name for name, exempt in DECLARES_CALLS.exempt.items() if exempt.reason.startswith(PENDING_CALLS))
-    assert len(pending) == 9, pending
+    assert len(pending) == 7, pending
 
 
 KEYWORD_ONLY_AFTER_THE_SUBJECT = (
