@@ -2087,6 +2087,31 @@ async def test_a_server_beyond_loopback_warns(tmp_path: Path, monkeypatch: pytes
     await shell.loader.close('exit')
 
 
+async def test_a_launcher_on_loopback_does_not_warn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: the command and its warning make no model request."""
+
+    class Served:
+        port = 4321
+
+        @classmethod
+        def serve(cls, app: Callable[[int], ASGIApp], *, host: str, port: int) -> 'Served':
+            return cls()
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(web, 'WebServer', Served)
+    shell = web_shell(tmp_path, {'host': '[fd00::5]', 'open_browser': False, 'ask_user': False})
+    await shell.loader.load_all()
+    [plugin] = [e.loaded.plugin for e in shell.loader.entries() if e.name == 'web' and e.loaded]
+    assert isinstance(plugin, WebPlugin)
+    plugin.listen = '127.0.0.1'
+    assert (
+        await shell.commands.execute_async('/web') == 'Web UI running at http://127.0.0.1:4321/?token=' + plugin.token
+    )
+    await shell.loader.close('exit')
+
+
 @pytest.mark.parametrize('host', ['0.0.0.0', '::', '[::]', '::0', '0:0:0:0:0:0:0:0', ' '])
 def test_every_interface_is_refused(host: str) -> None:
     with pytest.raises(ValidationError, match='listen on one address'):
