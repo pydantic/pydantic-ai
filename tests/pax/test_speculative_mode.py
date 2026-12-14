@@ -1447,3 +1447,9 @@ async def test_run_code_multiline_shell_command_keyword_raw_string_runs(tmp_path
         for message in messages
         for part in message.parts
     )
+
+
+def test_guidance_example_reads_a_real_file() -> None:
+    """The speculative example's `read_file` path exists in the repository; no model is called, so not a VCR test."""
+    [path] = re.findall(r'read_file\(path="([^"]+)"\)', guidance('read-only'))
+    assert (Path(__file__).parents[2] / path).is_file()
