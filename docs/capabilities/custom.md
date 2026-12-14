@@ -452,7 +452,14 @@ A data kind takes text, [structured content][pydantic_ai.messages.StructuredCont
 
 ### Where the content came from
 
-Every part has a [`source`][pydantic_ai.messages.CapabilityPart.source], which says who wrote its content and so how much [authority][pydantic_ai.messages.Authority] it carries:
+A piece of text gets the [authority][pydantic_ai.messages.Authority] of whoever wrote it, lowered by anything it was built from, and authority only ever goes down:
+
+- Fixed text in your code and your own configuration is `'operator'`.
+- The user's own words are `'user'`.
+- A file read from a workspace gets that [workspace's authority][pydantic_ai.workspaces.Workspace.authority]: `'operator'` unless lowered, because the workspace is your configuration.
+- Text a model wrote, such as a judge, a reminder model, a sub-agent or a summarizer, and other external content, such as tool output and server content, is `'none'`.
+
+Model-written text is `'none'` even when you configured the model: it read the conversation, tool results included, so anything it read can reach the agent through it. Every part has a [`source`][pydantic_ai.messages.CapabilityPart.source], which says who wrote its content, and so which of these it gets:
 
 | Source | Authority |
 |---|---|
@@ -1565,6 +1572,8 @@ agent = Agent(TestModel(), capabilities=[Summaries()])
 ```
 
 Mark each operation method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names and must remain stable, while the Python method can be freely renamed. When a durability capability is bound, calling the method during a run dispatches it through that engine. Without durability, the same call awaits the original method directly. Only the capabilities the run holds dispatch: one that another capability keeps in a field, like a compaction strategy, runs its operations directly, even when it shares its `id` with a capability the run holds. A [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] that keeps the `id` of the capability it wraps, as it does by default, stands in for it: the wrapped capability's operations dispatch as the wrapper, with the wrapper's authority, so a wrapper lowered with `with_authority('none')` stays lowered inside the durable unit. A wrapper given an `id` of its own, or one that declares durable operations of its own, runs the wrapped capability's operations directly; dispatching them in the second case is tracked in [#17048](https://github.com/pydantic/pydantic-ai/issues/17048).
+
+Inside a durable container, a capability added by `run(capabilities=...)` or `override(capabilities=...)` with unbound operations raises a `UserError`. Attach it when constructing the agent. On [Prefect](../durable_execution/prefect.md), [AWS Lambda](../harness/aws-lambda.md), [Absurd](../harness/absurd.md) and [pgtask](../harness/pgtask.md), a replacement can reuse the agent's bound operations if it keeps the same `id` and operation implementations. The wrapper rules above still apply. Engines that register units up front reject per-run capabilities with durable operations even under the same `id`.
 
 A [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] override may return a fresh instance — the operation dispatches on whichever instance the run is using, from `before_run` and from per-request hooks alike. The replacement has to keep the capability's `id`, since that is what dispatch and worker-side recovery resolve it by; Pydantic AI raises a `UserError` at the start of the run if a bound capability's ID is no longer present. Dispatch is established once `for_run()` has returned, so an operation called from inside `for_run()` itself runs directly rather than durably.
 

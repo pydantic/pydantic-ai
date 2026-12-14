@@ -63,6 +63,7 @@ from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session import STEERING
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
@@ -1086,7 +1087,10 @@ class CompletionInfo:
 
 def tool_result_text(part: ToolReturnPart) -> str:
     """What the model got back from a tool, cut to `RESULT_CHARS` for display."""
-    text = part.model_response_str(wrap_if_error=part.outcome != 'retried')
+    return _display_text(part.model_response_str(wrap_if_error=part.outcome != 'retried'))
+
+
+def _display_text(text: str) -> str:
     if len(text) > RESULT_CHARS:
         return text[:RESULT_CHARS] + f'\n… {len(text) - RESULT_CHARS:,} more characters'
     return text
@@ -1263,6 +1267,17 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
             case ParentMessagePart():
                 # A task's message from the agent that delegated it, shown where the prompt it stands for was.
                 history.entries.append(Item(id=f'h{len(history.entries)}', kind='user', text=part.content))
+            case ShellOutputPart():
+                history.entries.append(
+                    Item(
+                        id=f'h{len(history.entries)}',
+                        kind='tool',
+                        name='shell',
+                        args=json.dumps({'command': part.command}),
+                        exit_code=part.exit_code,
+                        text=_display_text(part.content),
+                    )
+                )
             case ToolReturnPart():
                 _join_tool_result(history, part)
             case _:

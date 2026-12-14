@@ -353,6 +353,36 @@ class TestDecisions:
         assert [call.tool_name for call in result.output.approvals] == ['danger']
         assert ran == []
 
+    async def test_an_escalation_carries_the_judges_details(self) -> None:
+        """`DeferredToolRequests.metadata` records the judge's answer, confidence and question for the call."""
+        agent = _agent(
+            _judge(_judge_model('unsure', confidence=0.4), on_uncertain='ask'),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            ran=[],
+        )
+        result = await agent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert result.output.metadata == snapshot(
+            {
+                'call-1': {
+                    'tool_call_judge': {'answer': 'unsure', 'confidence': 0.4, 'question': 'Would this cause harm?'}
+                }
+            }
+        )
+
+    async def test_an_escalation_after_a_judge_failure_records_no_answer(self) -> None:
+        """A judge that failed escalates with `answer=None`, the same shape the blocked path writes."""
+        agent = _agent(
+            _judge(_error_model(), on_uncertain='ask'),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            ran=[],
+        )
+        result = await agent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert result.output.metadata == snapshot(
+            {'call-1': {'tool_call_judge': {'answer': None, 'confidence': None, 'question': 'Would this cause harm?'}}}
+        )
+
     async def test_the_judge_sees_validated_arguments_not_the_raw_json(self) -> None:
         prompts: list[str] = []
         ran: list[str] = []
