@@ -996,6 +996,11 @@ async def test_cancelled_turn_start_dismisses_pending_without_looping(tmp_path: 
     assert ran == []
     assert 'blocked by policy' in output.getvalue()
     assert resumed.session.pending_deferred is None
+    # The dismissal is saved too, so a later restart does not ask again.
+    store = resumed.session.pending_deferred_store
+    assert store is not None
+    row = await store.get(conversation_id)
+    assert row is not None and row.cancelled
 
 
 async def test_pending_deferred_store_and_notice_edges(
@@ -1132,7 +1137,10 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
             ]
         )
 
+    reads: list[str] = []
+
     def rich_read() -> ToolReturn[str]:
+        reads.append('rich-1')
         return ToolReturn(return_value='ok', content='extra attachment note')
 
     def run_cmd(command: str) -> str:
@@ -1150,6 +1158,7 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
     # The rich read completed before the pause in the same batch, so no checkpoint is saved and resume
     # falls back to the interrupted turn: the approval is never re-asked and nothing re-executes.
     # (The `content` delivery itself is covered by core's deferred-results tests.)
+    assert reads == ['rich-1']
     probe, _ = _shell(workspace, tmp_path / 'ra', rich_agent)
     await probe.sessions.resume(rich_cid)
     assert probe.session.pending_deferred is None
@@ -1158,6 +1167,8 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
     assert await store.get(rich_cid) is None
     assert probe.session.messages[-1].state == 'interrupted'
     await probe.close('exit')
+    assert reads == ['rich-1']
+    assert 'extra attachment note' not in str(probe.session.messages)
 
 
 async def test_resumed_question_runs_native_token_answerer_inside_real_run(tmp_path: Path) -> None:
