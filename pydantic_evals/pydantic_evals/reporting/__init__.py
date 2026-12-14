@@ -1451,7 +1451,8 @@ class ReportCaseRenderer:
             return EMPTY_CELL_STR
 
         arrow = _arrow(self.ascii_only)
-        if list(assertions) == list(new_assertions):
+        # With one side empty there are no marks to misalign, so the compact marks stay unambiguous.
+        if list(assertions) == list(new_assertions) or not assertions or not new_assertions:
             old = ''.join([self._render_assertion_mark(a) for a in assertions.values()])
             new = ''.join([self._render_assertion_mark(a) for a in new_assertions.values()])
             return old if old == new else f'{old} {arrow} {new}'
