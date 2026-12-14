@@ -46,6 +46,7 @@ def _agent(capability: _AsksReplayPatch) -> Agent[None, str]:
     return Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='fn'),
         name='patched',
+        deps_type=type(None),
         capabilities=[capability, AWSLambdaDurability()],
     )
 
@@ -148,9 +149,9 @@ def test_a_failed_marker_fails_later_asks_in_the_invocation() -> None:
         def step(
             self, func: Callable[..., object], name: str | None = None, config: StepConfig | None = None
         ) -> object:
-            if name == MARKER:
-                raise ValueError('checkpoint failed')
-            return super().step(func, name=name, config=config)
+            # The marker is the only step these runs reach: the first fails at it, the second before it.
+            assert name == MARKER
+            raise ValueError('checkpoint failed')
 
     capability = _AsksReplayPatch()
     agent = _agent(capability)
