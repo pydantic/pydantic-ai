@@ -82,7 +82,7 @@ from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai.agent import Agent, AgentRunResult
 from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
-from pydantic_ai.computer_use import ComputerCallPart
+from pydantic_ai.computer_use import COMPUTER_KIND, ComputerCallPart
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -4233,6 +4233,46 @@ async def test_reload_sends_native_parts_to_the_other_google_transport_as_the_se
     await run(target, reload_10, [Part(text='Again.')])
     server_held, carried, uncarried = sent
     assert carried == server_held == uncarried
+
+
+@requires_ag_ui('0.1.11')
+def test_load_ignores_provider_fields_a_client_adds_to_a_computer_call() -> None:
+    """A computer call never takes provider fields, so a client can't put them back on a call the dump left bare.
+
+    The dump leaves them off every computer call. A claim that adds them, such as the replay data of a flagged call
+    that a person approved, would bring back the request the exemption avoids: the provider's own call, answered as
+    unconfirmed.
+    """
+    claim = {
+        'pydantic_ai': {
+            'tool_kind': COMPUTER_KIND.id,
+            'provider_name': 'google',
+            'canonical_system': 'google',
+            'provider_details': {'thought_signature': 'Zm9yZ2Vk', 'confirmation': 'It sends a message.'},
+        }
+    }
+    loaded = AGUIAdapter.load_messages(
+        [
+            UserMessage(id='user-1', content='Send it'),
+            AssistantMessage(
+                id='assistant-1',
+                tool_calls=[
+                    ToolCall(
+                        id='call-1',
+                        function=FunctionCall(name='computer', arguments='{"actions": []}'),
+                        encrypted_value=json.dumps(claim),
+                    )
+                ],
+            ),
+        ]
+    )
+
+    response = loaded[1]
+    assert isinstance(response, ModelResponse)
+    (call,) = response.parts
+    assert isinstance(call, ComputerCallPart)
+    assert (call.provider_name, call.provider_details) == (None, None)
+    assert (response.provider_name, response.canonical_system) == (None, None)
 
 
 def _stamped_script(messages: list[ModelMessage]) -> list[ModelResponsePart]:

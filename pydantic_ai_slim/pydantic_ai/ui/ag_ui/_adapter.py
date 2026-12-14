@@ -1067,8 +1067,12 @@ def _load_tool_call(tool_call: ToolCall, context: _LoadMessagesContext) -> None:
             )
         )
     else:
-        provider = parse_encrypted_tool_call_provider_metadata(
-            tool_call.encrypted_value if context.use_encrypted_value else None
+        # A computer call never takes provider fields, as `_dump_tool_call_part` leaves them off, so a client that
+        # adds them can't bring back the request that exemption avoids.
+        provider: PartProviderMetadata = (
+            parse_encrypted_tool_call_provider_metadata(tool_call.encrypted_value)
+            if context.use_encrypted_value and tool_kind != COMPUTER_KIND.id
+            else {}
         )
         context.builder.add(
             ToolCallPart(
