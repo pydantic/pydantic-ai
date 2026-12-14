@@ -642,8 +642,8 @@ class ModelProfile(TypedDict, total=False):
     made of those characters, and leaves the other IDs unchanged. The calls and their results keep pairing up, the
     same history is sent as the same bytes on every request, and stored message history keeps the original IDs, as
     with [`tool_call_id_length`][pydantic_ai.profiles.ModelProfile.tool_call_id_length], which takes precedence when
-    both are set. Set by [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] for the `AsyncAnthropic`
-    client. See [Tool call IDs](../models/anthropic.md#tool-call-ids).
+    both are set. Set by [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] for the plain
+    `AsyncAnthropic` client. See [Tool call IDs](../models/anthropic.md#tool-call-ids).
     """
 
     tool_call_ids_are_response_scoped: bool

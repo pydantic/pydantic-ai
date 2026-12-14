@@ -4,7 +4,7 @@ The Claude API requires `tool_use.id`, and so `tool_result.tool_use_id`, to matc
 providers' IDs needn't: Gemini's, as an OpenAI-compatible gateway returns them, carry a base64 thought signature
 with `+`, `/` and `=`. A history holding one failed every later request with `messages.1.content.0.tool_use.id:
 String should match pattern '^[a-zA-Z0-9_-]+$'` (https://github.com/pydantic/pydantic-ai/issues/14062).
-`AnthropicModel` turns on `restricts_tool_call_id_characters` for the client that was verified to reject them.
+`AnthropicModel` turns on `restricts_tool_call_id_characters` for the plain `AsyncAnthropic` client, where they were verified to be rejected.
 """
 
 from __future__ import annotations as _annotations
@@ -128,7 +128,7 @@ _GATEWAY_BASE_URL = 'https://gateway.example.com/proxy'
                     anthropic_client=AsyncAnthropicAWS(api_key='x', aws_region='us-east-1', workspace_id='w')
                 ),
             ),
-            True,
+            False,
             id='claude-platform-on-aws',
         ),
         pytest.param(
@@ -190,9 +190,9 @@ _GATEWAY_BASE_URL = 'https://gateway.example.com/proxy'
 def test_restricts_tool_call_id_characters_by_client(build: Callable[[], AnthropicModel], restricts: bool) -> None:
     """`restricts_tool_call_id_characters` is on only for the clients where such an ID fails the request.
 
-    The Claude API's own client, which also serves Claude Platform on AWS and the Pydantic AI Gateway, rejected the
-    history of https://github.com/pydantic/pydantic-ai/issues/14062. The platform clients, unverified, keep the IDs as
-    stored unless the user's `profile=` opts in. Checked on the resolved profile:
+    The Claude API's own client, which also serves the Pydantic AI Gateway, rejected the history of
+    https://github.com/pydantic/pydantic-ai/issues/14062. Every other client, subclasses included, is unverified and
+    keeps the IDs as stored unless the user's `profile=` opts in. Checked on the resolved profile:
     `test_foreign_tool_call_ids_are_rewritten` pins what the flag sends, and
     `test_prepare_messages_fits_tool_call_ids_to_restricted_characters` in `tests/models/test_model.py` which IDs it
     rewrites.
@@ -258,7 +258,12 @@ async def _sent_tool_ids(history: list[ModelMessage], stream: bool) -> list[str]
         mock_client = MockAnthropic.create_mock(
             completion_message([BetaTextBlock(text=_REPLY, type='text')], BetaUsage(input_tokens=5, output_tokens=5))
         )
-    model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+    # `MockAnthropic` isn't a plain `AsyncAnthropic`, so the profile is set as a user of another client would.
+    model = AnthropicModel(
+        'claude-haiku-5-5',
+        provider=AnthropicProvider(anthropic_client=mock_client),
+        profile={'restricts_tool_call_id_characters': True},
+    )
     agent = Agent(model)
 
     @agent.tool_plain
