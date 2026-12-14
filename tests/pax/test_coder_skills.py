@@ -1338,7 +1338,7 @@ Review src/app.py "quoted" carefully.\
 
         # What `/plugins reload coder` does, without re-importing the module for the rest of the test process.
         await loader.unload('coder')
-        await loader.load('coder')
+        await loader.load('coder', reason='reloaded')
 
         assert 'review' in commands
         await loader.close('exit')

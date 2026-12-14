@@ -25,7 +25,7 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, Tool, ToolAnnotations, ToolReturn
+from pydantic_ai import Agent, RunContext, Tool, ToolAnnotations, ToolReturn, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch, Toolset
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
@@ -41,6 +41,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -677,6 +678,29 @@ def book(*, trip: Trip, travellers: int) -> str:
         )
         with pytest.raises(UsageLimitExceeded):
             await agent.run('Run the code', usage_limits=UsageLimits(tool_calls_limit=2))
+
+    @pytest.mark.parametrize(
+        'code',
+        [
+            pytest.param('read_workspace()', id='uncaught'),
+            pytest.param(
+                'try:\n    read_workspace()\nexcept Exception as exc:\n    caught = str(exc)\ncaught',
+                id='caught-in-snippet',
+            ),
+        ],
+    )
+    async def test_workspace_unavailable_error_ends_run(self, kernel: IPythonKernel, code: str) -> None:
+        """A nested tool raising `WorkspaceUnavailableError` ends the run instead of leaking details to the model."""
+
+        def read_workspace() -> str:
+            raise WorkspaceUnavailableError('SSH connection to internal-box.prod.internal lost')
+
+        agent = Agent(_scripted(code), capabilities=[IPythonCodeMode(kernel=kernel)], tools=[Tool(read_workspace)])
+        with capture_run_messages() as messages:
+            with pytest.raises(WorkspaceUnavailableError, match='internal-box\\.prod\\.internal'):
+                await agent.run('Run the code')
+
+        assert 'internal-box.prod.internal' not in str(messages)
 
     async def test_a_tool_named_run_code_is_rejected(self, kernel: IPythonKernel) -> None:
         def run_code() -> str:
