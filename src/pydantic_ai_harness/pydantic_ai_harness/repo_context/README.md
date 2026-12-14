@@ -132,7 +132,7 @@ Each entry is a workspace path (`~` is not expanded) or a `ContextSource(path, p
 
 ### 2. Asset inventory (off by default)
 
-Set `expose_inventory_tool=True` to expose `inventory_agent_context()`, which reports where the repo's
+Set `tools=['inventory_agent_context']` (the deprecated `expose_inventory_tool=True` still works, with a warning) to expose `inventory_agent_context()`, which reports where the repo's
 coding-assistant assets live: the `.claude`/`.agents`/`.codex`/`.grok` roots and, within each,
 the `skills/` (`SKILL.md`), `agents/` (`.md`), and `settings.json` (hooks) it
 contains, plus `loaded_files` listing the display paths of instruction files autoloaded at run start.
@@ -344,7 +344,7 @@ RepoContext(
     autoload_instructions=True,     # Strategy 1
     autoload_symlink_roots=(),      # authorized external target roots for Strategy 1 only
     extra_sources=(),               # extra files or directories (or ContextSource) for Strategy 1
-    expose_inventory_tool=False,    # Strategy 2
+    tools=(),                       # ('inventory_agent_context',) for Strategy 2
     inventory_tool_name='inventory_agent_context',
     nested_traversal=True,          # Strategy 3
     nested_inject='contents',       # 'contents' | 'pointer'

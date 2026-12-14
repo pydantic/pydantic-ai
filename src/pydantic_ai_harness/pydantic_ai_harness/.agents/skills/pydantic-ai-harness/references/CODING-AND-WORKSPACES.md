@@ -129,6 +129,8 @@ is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and b
 are passed on the `SubAgents` instance instead when supplying one), `caching=True`,
 `strict=False`, `max_image_side=1024`, `detect_loops=True`, `wrap_up_at_limits=True`.
 
+- **From a spec:** `Agent.from_file(..., custom_capability_types=[Coder])` sets the same options, lists a workspace capability next to `Coder`, and only turns `repo_context`, `sub_agents`, `detect_loops` and `wrap_up_at_limits` on or off. A configured part or a `task_control` needs Python.
+
 - **Bind `Coder` on the `Agent`**: passing it to `run(capabilities=...)` raises `UserError` unless
   `sub_agents=False`. Delegates re-run the bound agent (same model, workspace, and neighbouring
   capabilities such as approval gates), up to 3 levels deep.
@@ -724,7 +726,7 @@ every activity reattaches to that environment.
 
 Loads one instruction file per directory (the first of `filenames`, `AGENTS.md` then `CLAUDE.md`) into
 instructions at run start (stable within a run; a change between runs of a conversation is appended
-rather than rewritten). With `expose_inventory_tool=True` it exposes `inventory_agent_context()`
+rather than rewritten). With `tools=['inventory_agent_context']` it exposes `inventory_agent_context()`
 (locates `.claude`/`.agents`/`.codex`/`.grok` skills, agents, hooks), which is left out when
 `FileSystem` is on the agent and its asset roots are inside the working directory (the defaults are;
 `unless_tool_kind=READ_FILE_KIND`).
@@ -829,7 +831,7 @@ and write host files (`file://`, `s3 cp`), but gets its own empty AWS config and
 - https://pydantic.dev/docs/ai/harness/shell/
 - https://pydantic.dev/docs/ai/harness/modal-sandbox/
 - https://pydantic.dev/docs/ai/harness/e2b-sandbox/
-- https://pydantic.dev/docs/ai/harness/render-sandbox/
+- https://pydantic.dev/docs/ai/harness/render-sandboxes/
 - https://pydantic.dev/docs/ai/harness/sprites-sandbox/
 - https://pydantic.dev/docs/ai/harness/daytona-sandbox/
 - https://pydantic.dev/docs/ai/harness/boxd-sandbox/
