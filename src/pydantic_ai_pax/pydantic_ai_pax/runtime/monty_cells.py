@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.tools import AgentDepsT
 
 MONTY_CELL = 'clai2_monty_cell'
 """Run metadata marking a user's Monty cell, so observers can tell it from a turn."""
@@ -59,13 +60,13 @@ class MontyCellPart(
 
 
 @dataclass
-class MontyCellNotes(AbstractCapability[Any]):
+class MontyCellNotes(AbstractCapability[AgentDepsT]):
     """Sends the cells `take` returns before a run's prompt; a turn that fails before its first request keeps them."""
 
     take: Callable[[], list[MontyCellPart]]
 
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         if cells := self.take():
             ctx.enqueue(*cells, placement='before_prompt')
