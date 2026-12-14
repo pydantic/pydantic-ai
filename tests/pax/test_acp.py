@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import acp
+import httpx2
 import pytest
 from acp import schema
 from anyio import to_thread
@@ -1211,6 +1212,8 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
 
 async def test_acp_session_holds_codex_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Not a VCR test: entering and exiting the session's model sends no requests."""
+    # Bypass `track_httpx_clients`' per-test client cache so each provider gets its own distinct HTTP client.
+    monkeypatch.setattr('pydantic_ai.providers._oauth_provider.create_async_httpx2_client', httpx2.AsyncClient)
     store = SettingsStore(tmp_path / 'config.db')
     store.set_workspace_trust(tmp_path, trusted=True)
     store.plugins_dir.mkdir(parents=True)
@@ -1239,6 +1242,12 @@ async def test_acp_session_holds_codex_provider(tmp_path: Path, monkeypatch: pyt
             client = resolver.codex_providers['openai-codex'].client
             async with model:
                 pass
+            assert not client.is_closed()
+            work = await resolver.resolve('openai-codex@work:gpt-5')
+            assert isinstance(work, OpenAICodexModel)
+            work_client = resolver.codex_providers['openai-codex@work'].client
+            await resolver.codex_auth().forget('openai-codex@work')
+            assert work_client.is_closed()
             assert not client.is_closed()
             await conn.close_session(session_id=session.session_id)
             assert client.is_closed()

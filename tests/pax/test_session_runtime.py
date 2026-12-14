@@ -22,6 +22,7 @@ from rich.style import Style
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ToolCallPart
+from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
@@ -41,11 +42,11 @@ from pydantic_ai_harness.sub_agents import (
     DelegationTask,
     DelegationTaskEvent,
 )
-from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import CommandEnd, Plugin, SessionEnd, SessionEndReason, TaskProgress, git as plugin_git
 from pydantic_ai_pax.runtime import memory as runtime_memory
 from pydantic_ai_pax.runtime.process import ClaiProcess
@@ -246,6 +247,14 @@ async def test_process_closes_multiple_forgotten_and_unentered_codex_providers(
     store = SettingsStore(tmp_path / 'config.db')
     proxy_url = 'https://proxy.example/v1'
     store.save_model_settings('openai-codex@work:gpt-6', {'base_url': proxy_url})
+    resolvers: list[ModelResolver] = []
+    resolve = ModelResolver.resolve
+
+    async def capture(resolver: ModelResolver, name: str) -> Model | str:
+        resolvers.append(resolver)
+        return await resolve(resolver, name)
+
+    monkeypatch.setattr(ModelResolver, 'resolve', capture)
     process = ClaiProcess.open(store)
     runtime, _ = runtime_over(process, tmp_path / 'a')
 
@@ -257,9 +266,8 @@ async def test_process_closes_multiple_forgotten_and_unentered_codex_providers(
     work_provider = process.codex_providers['openai-codex@work']
     proxy_provider = process.codex_providers[f'openai-codex@work {proxy_url}']
     # Build one provider synchronously without entering it; process exit still closes it.
-    auth = CodexAuth(
-        Console(file=io.StringIO()), providers=process.codex_providers, release=process.release_codex_provider
-    )
+    # The session's own sign-in, so signing out goes through the process's release hook.
+    auth = resolvers[-1].codex_auth()
     sync_provider = auth.account_provider('openai-codex@sync')
 
     async with default_model, work_model, proxy_model:
