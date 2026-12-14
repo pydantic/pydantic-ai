@@ -964,9 +964,10 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
         assert CLAIM not in str(history)
         request, refusal = history[0], history[1]
         assert isinstance(request, ModelRequest) and isinstance(refusal, ModelResponse)
-        assert [(type(part), part.content) for part in request.parts] == snapshot(
-            [(ParentMessagePart, 'An earlier task I sent you was blocked by a guardrail, so it is left out.')]
-        )
+        assert [type(part) for part in request.parts] == [ParentMessagePart]
+        note = request.parts[0]
+        assert isinstance(note, ParentMessagePart)
+        assert note.content == snapshot('An earlier task I sent you was blocked by a guardrail, so it is left out.')
         assert refusal.text == 'Refused.'
 
     async def test_a_blocked_user_authority_task_is_left_out_too(self) -> None:
