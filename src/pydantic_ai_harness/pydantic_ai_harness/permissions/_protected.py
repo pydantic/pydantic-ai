@@ -790,8 +790,9 @@ def _windows_scripts(words: list[str], raw: list[str]) -> list[str]:
     """The scripts `eval`, `Invoke-Expression`, a shell, `cmd` or PowerShell runs among `words`, read from `raw`.
 
     `raw` holds the same words with their quotes. Windows PowerShell runs its first positional word as its
-    `-Command`, so a PowerShell with no `-Command` counts the words that are no switch, up to a `-File`. A single
-    pass: a program with no switch among the words after it is not searched again, as no later one has it either.
+    `-Command`, so a PowerShell counts the words that are no switch, up to a `-File`, besides those after a
+    `-Command`. A single pass: a program with no switch among the words after it is not searched again, as no later
+    one has it either.
     """
     unswitched: set[str] = set()
     for i, word in enumerate(words):
@@ -811,7 +812,7 @@ def _windows_scripts(words: list[str], raw: list[str]) -> list[str]:
 
 
 def _after_script_switch(program: str, words: list[str], raw: list[str], start: int) -> list[str] | None:
-    """The scripts after the first script switch following index `start`, for the shell `program`; `None` if none.
+    """The scripts of the shell `program` at index `start`, from its first script switch; `None` if it has none.
 
     A PowerShell's words that are no switch count too, as Windows PowerShell runs a positional word before the switch
     as part of its command.
