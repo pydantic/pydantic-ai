@@ -2627,7 +2627,7 @@ class TestPermissionsReview:
         )
 
         assert 'hi' in str((await agent.run('go')).output)
-        assert reviewed == [{'command': 'echo hi', 'timeout_seconds': None}]
+        assert reviewed == [{'command': 'echo hi', 'timeout': None}]
 
     async def test_a_command_the_review_does_not_clear_goes_to_the_person(self, tmp_path: Path) -> None:
         async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:

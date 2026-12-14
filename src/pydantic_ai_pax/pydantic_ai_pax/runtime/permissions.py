@@ -303,7 +303,7 @@ def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart
 
     An eager cell's code is the part the model has written so far.
     """
-    if (cell := running_cell()) is not None:
+    if (cell := running_cell(ctx)) is not None:
         made = ToolCallPart(RUN_CODE_TOOL_NAME, {'code': cell.code}, tool_call_id=cell.tool_call_id)
         return made if _written_in(ctx, call, cell.code) else None
     # While its calls run, the step's response is the last message.
@@ -331,7 +331,7 @@ def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
     command = _command(ctx, call.tool_name, call.args_as_dict())
     return command is not None and any(
         name == call.tool_name and _command(ctx, name, earlier) == command
-        for name, earlier in _denied_calls(ctx.messages) + _denied_in_running_cell()
+        for name, earlier in _denied_calls(ctx.messages) + _denied_in_running_cell(ctx)
     )
 
 
@@ -367,9 +367,9 @@ def _denied_by(part: ToolReturnPart, calls: dict[str, ToolCallPart]) -> list[Too
     return own + [nested[id] for id, ret in cell.tool_returns.items() if ret.outcome == 'denied' and id in nested]
 
 
-def _denied_in_running_cell() -> list[tuple[str, dict[str, Any]]]:
+def _denied_in_running_cell(ctx: RunContext[AgentDepsT]) -> list[tuple[str, dict[str, Any]]]:
     """The tool and arguments of each call the running `run_code` cell made that was denied, before the cell returns."""
-    if (cell := running_cell()) is None:
+    if (cell := running_cell(ctx)) is None:
         return []
     calls = cell.tool_calls
     return [

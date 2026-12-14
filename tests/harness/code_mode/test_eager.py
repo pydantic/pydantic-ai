@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    TextPart,
     ToolCallPart,
     ToolCallPartDelta,
     ToolReturnPart,
@@ -221,7 +222,7 @@ class TestEagerCodeMode:
                 tool_def: ToolDefinition,
                 args: ValidatedToolArgs,
             ) -> ValidatedToolArgs:
-                seen.append(running_cell())
+                seen.append(running_cell(ctx))
                 return args
 
         async def search(query: str) -> str:
@@ -262,7 +263,50 @@ class TestEagerCodeMode:
         assert second.code.startswith('a = await search(query="alpha")\nb = await search(query="beta")')
         assert [part.args_as_dict() for part in second.tool_calls.values()] == [{'query': 'alpha'}, {'query': 'beta'}]
         assert [part.content for part in second.tool_returns.values()] == ['alpha']
-        assert running_cell() is None
+
+    async def test_another_agent_run_a_cells_call_starts_sees_no_cell(self):
+        seen: dict[str, RunningCell | None] = {}
+
+        class RecordCells(AbstractCapability[None]):
+            async def before_tool_execute(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+            ) -> ValidatedToolArgs:
+                seen[tool_def.name] = running_cell(ctx)
+                return args
+
+        def inner_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if isinstance(messages[-1].parts[-1], ToolReturnPart):
+                return ModelResponse(parts=[TextPart('inner done')])
+            return ModelResponse(parts=[ToolCallPart('probe', {})])
+
+        inner: Agent[None, str] = Agent(FunctionModel(inner_model), deps_type=type(None), capabilities=[RecordCells()])
+
+        @inner.tool_plain
+        def probe() -> str:
+            return 'probed'
+
+        def outer_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if isinstance(messages[-1].parts[-1], ToolReturnPart):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await delegate()'}, tool_call_id='cell')])
+
+        outer: Agent[None, str] = Agent(
+            FunctionModel(outer_model), deps_type=type(None), capabilities=[CodeMode(), RecordCells()]
+        )
+
+        @outer.tool_plain
+        async def delegate() -> str:
+            return (await inner.run('go')).output
+
+        await outer.run('go')
+
+        assert seen['delegate'] is not None and seen['delegate'].tool_call_id == 'cell'
+        assert seen['probe'] is None
 
     async def test_failure_preserves_state_and_reports_prior_output(self):
         bad = 'saved = 7\nprint("diagnostic")\nboom = 1 // 0\n"unused"'

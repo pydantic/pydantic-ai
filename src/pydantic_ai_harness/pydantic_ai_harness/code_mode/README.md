@@ -959,7 +959,7 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(), RecordSni
 
 `run_code` calls recorded before `CodeMode` declared this kind load as plain `ToolCallPart`s; `ToolCallPart.narrow_type(part, tool_kind='code_mode.run_code')` promotes one.
 
-A hook on a tool the code calls can read the cell it runs inside with `running_cell()` (from `pydantic_ai_harness.code_mode`): the `run_code` call's `tool_call_id`, the `code` run so far (with `eager=True`, only the statements the model has written yet), and the cell's `tool_calls` and `tool_returns` so far. It returns `None` outside a cell.
+A hook on a tool the code calls can read the cell it runs inside with `running_cell(ctx)` (from `pydantic_ai_harness.code_mode`): the `run_code` call's `tool_call_id`, the `code` run so far (with `eager=True`, only the statements the model has written yet), and the cell's `tool_calls` and `tool_returns` so far. It returns `None` outside a cell, including for the calls of another agent run that a cell's call started, such as a delegate's.
 
 ## Filesystem and OS access
 

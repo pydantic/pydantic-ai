@@ -334,8 +334,8 @@ async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
 `run_code` parts recorded before the kind existed load as plain `ToolCallPart`s;
 `ToolCallPart.narrow_type(part, tool_kind='code_mode.run_code')` promotes one.
 
-A hook on a tool the code calls reads its cell with `running_cell()`: `tool_call_id`, the `code` run so far
-(eager: only what the model has written yet), and the cell's `tool_calls`/`tool_returns` so far; `None` outside a cell.
+A hook on a tool the code calls reads its cell with `running_cell(ctx)`: `tool_call_id`, the `code` run so far
+(eager: only what the model has written yet), and the cell's `tool_calls`/`tool_returns` so far; `None` outside a cell, and for a delegate's calls.
 
 ## IPython Code Mode (local agents only)
 

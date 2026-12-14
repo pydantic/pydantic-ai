@@ -987,13 +987,14 @@ class RunningCell:
     """What those calls returned so far, by id."""
 
 
-def running_cell() -> RunningCell | None:
-    """The `run_code` cell the current tool call runs inside, for its hooks such as `before_tool_execute`.
+def running_cell(ctx: RunContext[Any]) -> RunningCell | None:
+    """The `run_code` cell the tool call `ctx` is for runs inside, for its hooks such as `before_tool_execute`.
 
-    `None` outside a cell, including for the `run_code` call itself.
+    `None` outside a cell: for the `run_code` call itself, and for the calls of another agent run a cell's call
+    started, such as a delegate's.
     """
     execution = _RUNNING_CELL.get()
-    if execution is None:
+    if execution is None or ctx.tool_call_id not in execution.nested_calls:
         return None
     return RunningCell(
         execution.parent_tool_call_id,
