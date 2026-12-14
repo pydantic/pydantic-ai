@@ -182,3 +182,17 @@ def test_store_round_trip_writes_only_changes(tmp_path: Path) -> None:
     assert store.load() == {'w3': ('c.py', '-c', False)}
     store.delete()
     assert store.load() == {}
+
+
+def test_a_store_bound_without_load_keeps_its_earlier_rows(tmp_path: Path) -> None:
+    """A recorder rebound to a saved conversation without loading it, as after `/reload`, adds its writes to the saved rows."""
+    store = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id='c')
+    store.replace({'w1': ('a.py', '-a', False)})
+    recorder = WriteDiffs()
+    recorder.bind_store(store)
+    recorder.sync_store()
+    assert store.load() == {'w1': ('a.py', '-a', False)}
+    recorder.seed_committed({'w2': ('b.py', '-b', False)})
+    recorder.sync_store()
+    assert store.load() == {'w1': ('a.py', '-a', False), 'w2': ('b.py', '-b', False)}
+    assert recorder.committed_entries() == store.load()

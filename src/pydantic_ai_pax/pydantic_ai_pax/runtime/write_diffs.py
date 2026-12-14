@@ -82,13 +82,15 @@ class WriteDiffs:
 
     `FileSystem` announces a write's bounded diff in `FileChangeRequestedEvent` and then discards the old
     content; `record` keeps it until `commit` settles it against the saved messages. With a bound store,
-    `sync_store` writes the committed entries when they changed.
+    `sync_store` writes the committed entries when they changed, first adding any rows a store bound without
+    `load` already held, so a conversation rebound under its own ID keeps its earlier writes.
     """
 
     def __init__(self) -> None:
         self._writes: dict[str, FileChangeRequestedEvent] = {}
         self._committed: dict[str, WriteDiff] = {}
         self._store: SqliteWriteDiffs | None = None
+        self._loaded = True
         self._dirty = False
 
     def record(self, event: AgentStreamEvent) -> None:
@@ -131,12 +133,17 @@ class WriteDiffs:
     def bind_store(self, store: SqliteWriteDiffs | None, *, load: bool = False) -> None:
         """Mirror the committed entries into `store`; `load` replaces them with its rows. Blocking."""
         self._store = store
+        self._loaded = load
         if load:
             self._committed = store.load() if store is not None else {}
             self._dirty = False
 
     def sync_store(self) -> None:
         """Write the committed entries to the bound store if they changed since. Blocking."""
-        if self._store is not None and self._dirty:
-            self._store.replace(self._committed)
-            self._dirty = False
+        if self._store is None or not self._dirty:
+            return
+        if not self._loaded:
+            self._committed = {**self._store.load(), **self._committed}
+            self._loaded = True
+        self._store.replace(self._committed)
+        self._dirty = False

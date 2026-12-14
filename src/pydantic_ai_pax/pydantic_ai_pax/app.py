@@ -553,8 +553,9 @@ def _reload_shell(
         # A caller's own cap stays unless the reload changes the limit.
         if settings.request_limit != last.context.settings.request_limit:
             usage_limits = replace(usage_limits or UsageLimits(), request_limit=settings.request_limit)
-    return reload_clai(
-        lambda shell=last: create_shell(
+
+    def rebuild(shell: SessionRuntime[DepsT, OutputT] = last) -> SessionRuntime[DepsT, OutputT]:
+        rebuilt = create_shell(
             rebuild_stock(()) if rebuild_stock is not None else agent,
             deps=deps,
             plugins=plugins,
@@ -580,7 +581,11 @@ def _reload_shell(
             # A reload keeps the decision, also one held for the session only, as in your home folder.
             trust=shell.session.trust,
         )
-    )
+        # The same saved conversation: keep the diffs its earlier writes recorded.
+        rebuilt.session.track_write_diffs(shell.session.write_diff_entries())
+        return rebuilt
+
+    return reload_clai(rebuild)
 
 
 def _continued_conversation(
