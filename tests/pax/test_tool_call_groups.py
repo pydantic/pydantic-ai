@@ -315,7 +315,7 @@ def test_live_prompt_group_follows_a_switch_to_another_session() -> None:
 
 
 def _source(*, source: str, width: int) -> str:
-    return source
+    return source  # pragma: no cover - only the stream's own line is shown
 
 
 def test_live_prompt_redraws_keep_only_the_latest_unfinished_line() -> None:
