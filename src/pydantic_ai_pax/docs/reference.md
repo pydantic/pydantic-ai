@@ -713,6 +713,21 @@ and the problem; a key Pax does not know is reported once at startup and
 ignored, so a newer file still works with an older Pax. Precedence, lowest
 first: defaults, your user settings, the project file, `PAX_MODEL`, CLI flags.
 
+A field name is usually the last part of its `/set` key (`display.thinking` is `thinking`,
+`models.chains` is `chains`) or the key with `_` for `.` (`repo_context.walk_up_roots` is
+`repo_context_walk_up_roots`). These differ:
+
+| `/set` key | Field name |
+| --- | --- |
+| `accounts.pool` | `pool_accounts` |
+| `accounts.list` | `accounts` |
+| `sessions.naming` | `session_namer` |
+| `sessions.naming_model` | `session_namer_model` |
+| `sessions.import_external` | `session_import_external` |
+| `updates.channel` | `update_channel` |
+| `worktrees.remove_commands` | `worktree_remove_commands` |
+| `input.questions` | `question_placement` |
+
 Display settings (the `display.*` keys: `thinking`, `task_models`, `theme`, `spinner`, `diff_blocks`,
 `footer_fields`, `splash`, `full_screen`, `transcript`, `tool_calls`, `tool_output`, `shell_lines`, `grep_lines`, `tool_arg_chars`,
 `smooth_seconds`) apply as soon as Pax finds the file. Every other key asks you
@@ -1625,7 +1640,8 @@ alter an already running request or revoke credentials at the provider.
 `/usage` prints a table of the current conversation: one row per turn with the
 request count, input tokens, cache read and write tokens when a turn used them,
 output tokens, and cost, followed by rows for recorded auxiliary sources (such as
-`compaction` summaries and relevance judgements, and background `naming`) and a totals row. `/cost` prints
+`compaction` summaries and relevance judgements, background `naming`, and the `commit_message` and
+`pull_request` drafts of `/commit` and `/pr`) and a totals row. `/cost` prints
 the combined total on one line, naming each auxiliary source with its request
 count and cost. Turns are derived from retained messages and auxiliary usage is
 stored per conversation beside the saved history (so the model's history stays

@@ -77,7 +77,7 @@ separately.
  URL: https://mcp.example.com   |
  OAuth sign-in: on              |
  On demand: on                  |
- Description: (from the server) |
+ Description: (server name)     |
  JSON Configuration (valid)     | {"type": "http", "url": "https://...", "auth": "oauth", "timeout": 330}
  Load example for http          |
  Save & Install                 | Configuration is valid
@@ -188,11 +188,11 @@ conversation, also after `/resume`, until it is compacted; after that the agent 
 when it needs it. The server connects only once the
 agent loads it, so an unused server costs one catalog line and no process.
 
-Without a `description`, the catalog shows the first line of the server's own
-instructions, or its title, once it has connected in this session (after
-`/mcp start`, `/mcp tools`, or a load), and `Tools from the NAME MCP server.`
-before that. A `description` you write is the better choice: the agent decides
-whether to load the server from it. `/mcp tools NAME` lists the tools either way.
+Without a `description`, the catalog line is `Tools from the NAME MCP server.`, and
+it stays the same when the server connects or fails: the catalog is part of the
+agent's instructions, so it never carries the server's own instructions or title.
+Write a `description`: the agent decides whether to load the server from it.
+`/mcp tools NAME` lists the tools either way.
 
 Set `"defer_loading": false` (or switch off **On demand** in the form) to keep a
 server eager when most prompts use it: loading it costs the agent an extra step.
@@ -2308,9 +2308,9 @@ orchestrator's conversation picked the option `Destroy ID` for that workspace; t
 ask that way. Its questions show only in the orchestrator chat and only you answer them there,
 never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
-session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
-it and the model asks you to type it yourself. A settings dialog you open in the page never
-shows to the orchestrator.
+session with no one there to confirm it (`/workspaces destroy` there, for one), and a `!` shell line
+runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
+to run it yourself. A settings dialog you open in the page never shows to the orchestrator.
 
 **Approving is yours.** An approval a workspace's session asks for waits for you in that
 session's page or the terminal: a tool call `/permissions` holds, a `requires_approval=True` tool's

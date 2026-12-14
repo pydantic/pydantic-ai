@@ -146,7 +146,7 @@ def has_credentials(*, account: str) -> bool:
     if '@' in account or account in _NO_OLDER_ENTRY:
         return False
     try:
-        found = load_codex_credentials(account=account) is not None
+        found = load_credentials(account=account) is not None
     except (KeyringError, UserError):
         return False  # A locked keyring or a lost key: look again next time.
     if not found:
@@ -255,7 +255,7 @@ def _decrypt(path: Path) -> str:
     )
 
 
-def load_codex_credentials(*, account: str = _ACCOUNT, fallback: Path | None = None) -> str | None:
+def load_credentials(*, account: str = _ACCOUNT, fallback: Path | None = None) -> str | None:
     """Read the encrypted file, a login saved per keyring entry by an older Pax, or the plaintext fallback."""
     encrypted, plaintext = _files(account=account, fallback=fallback)
     reason: Exception | None = None
@@ -280,7 +280,7 @@ def load_codex_credentials(*, account: str = _ACCOUNT, fallback: Path | None = N
     return plaintext.read_text(encoding='utf-8')
 
 
-def save_codex_credentials(*, value: str, account: str = _ACCOUNT, fallback: Path | None = None) -> None:
+def save_credentials(*, value: str, account: str = _ACCOUNT, fallback: Path | None = None) -> None:
     """Encrypt to a file and drop any other copy; write the plaintext file only when no usable keyring exists."""
     encrypted, plaintext = _files(account=account, fallback=fallback)
     try:
@@ -306,7 +306,7 @@ def replace_credentials(*, value: str, account: str) -> bool:
         encrypted, plaintext = _files(account=account, fallback=None)
         if not (encrypted.is_file() or plaintext.is_file()):
             return False
-        save_codex_credentials(value=value, account=account)
+        save_credentials(value=value, account=account)
         return True
 
 

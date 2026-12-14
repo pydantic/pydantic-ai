@@ -48,7 +48,7 @@ from pydantic_ai_pax.plugins import (
     SessionEndReason,
     TaskCatalog,
 )
-from pydantic_ai_pax.plugins.factories import import_file
+from pydantic_ai_pax.plugins.factories import forget_file, import_file
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.user_waits import UserWaits
 from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES
@@ -401,7 +401,7 @@ def handling(session: LiveRuntime) -> Generator[None]:
 class JoinedSessions:
     """`LiveSessions` over a list of sessions, by default those joined to one `ProcessPlugins`.
 
-    It opens and closes none: a `ClaiProcess` replaces it with its `LiveRuntimes`, which do.
+    It opens and closes none: a `PaxProcess` replaces it with its `LiveRuntimes`, which do.
     """
 
     def __init__(self, sessions: Callable[[], list[LiveRuntime]]) -> None:
@@ -503,8 +503,10 @@ class ProcessPlugins(Generic[DepsT]):
         # A process-scoped plugin unloaded while turns run ends after the last of them: its name, the plugin, its
         # host binding, and its pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
         self._ending: dict[int, tuple[str, LoadedPlugin[DepsT], HostBinding[DepsT], int]] = {}
+        # Each loaded plugin's module, by the plugin's `id`: a drop-in's leaves `sys.modules` once the plugin ends.
+        self._modules: dict[int, tuple[LoadedPlugin[DepsT], ModuleType]] = {}
         self.live: JoinedSessions = JoinedSessions(lambda: [session.live_session for session in self._sessions])
-        """The live sessions, as process-scoped plugins see them through `host.live`; `ClaiProcess` sets its own."""
+        """The live sessions, as process-scoped plugins see them through `host.live`; `PaxProcess` sets its own."""
 
     @property
     def plugins_dir(self) -> Path:
@@ -694,6 +696,14 @@ class ProcessPlugins(Generic[DepsT]):
             return import_file(name, path, source)
         module = importlib.import_module(declaration.factory.partition(':')[0])
         return importlib.reload(module) if fresh else module
+
+    def built_from(self, loaded: LoadedPlugin[DepsT], module: ModuleType) -> None:
+        """Note the `module` that `loaded` was built from, which `release` forgets once it ends if a drop-in."""
+        self._modules[id(loaded)] = (loaded, module)
+
+    def release(self, loaded: LoadedPlugin[DepsT]) -> None:
+        """Take the drop-in module an ended plugin was built from out of `sys.modules`."""
+        forget_file(self._modules.pop(id(loaded), (loaded, None))[1])
 
     @property
     def sessions(self) -> tuple['SessionPlugins[DepsT]', ...]:
