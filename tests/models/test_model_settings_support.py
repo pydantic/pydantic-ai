@@ -478,14 +478,14 @@ def http_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
     return probe
 
 
-async def claude_agent_probe(settings: ModelSettings) -> ProbeResult:
+async def claude_agent_probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
     """Probe `ClaudeAgentModel` by what reaches Claude Code: the options its session starts with and the frames it's
     sent. Its Messages API request never leaves the process, and the transport keeps only what Claude Code takes, so
     a diff of the HTTP body would credit it with settings it drops."""
     fake = FakeClaudeCode([FakeResponse(error='invalid_request')])
     provider = ClaudeAgentProvider()
     provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
-    observed = await run_probe_request(ClaudeAgentModel('claude-sonnet-4-5', provider=provider), settings)
+    observed = await run_probe_request(ClaudeAgentModel('claude-sonnet-4-5', provider=provider), settings, prompt)
     recorder = Recorder()
     for session in fake.sessions:
         options = session.options
