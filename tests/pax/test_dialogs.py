@@ -339,7 +339,7 @@ async def test_cancelling_a_wait_joins_its_screen_before_returning() -> None:
         async with anyio.create_task_group() as outer:
             async with anyio.create_task_group() as group:
                 group.start_soon(wait)
-                await to_thread.run_sync(opened.wait)
+                assert await to_thread.run_sync(opened.wait, READINESS_WAIT_TIMEOUT), 'the screen never opened'
                 group.cancel_scope.cancel()
                 outer.start_soon(release_once_blocked)
             joined = closed == [True]
