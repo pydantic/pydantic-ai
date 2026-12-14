@@ -1005,12 +1005,3 @@ def test_colon_sgr_keeps_the_streaming_line_visible() -> None:
     buffer = TranscriptBuffer()
     buffer.write('\x1b[4:3mcurly \x1b[38:2::255:0:0mred')
     assert plain(buffer) == ['curly red']
-
-
-def test_wrap_never_splits_a_grapheme_cluster() -> None:
-    family = '\U0001f468\u200d\U0001f469\u200d\U0001f467'
-    buffer = TranscriptBuffer()
-    buffer.write(f'a{family}b\n')
-    rows = plain(buffer, width=6)[:-1]
-    assert rows == ['a', family, 'b']
-    assert all(sum(map(visible_length, row)) <= 6 for row in rows)

@@ -30,7 +30,6 @@ Model text cannot forge them: `terminal_text` escapes these noncharacters.
 _MARKS = re.compile(f'([{PREVIEW}{DROP}])')
 _ESCAPE = re.compile(r'\x1b(?:\[[0-9:;?]*[a-zA-Z]|\][0-9]*;[^\x1b]*(?:\x1b\\|\x07)|[()][AB0-9])')
 """termflow's `ANSI_ESCAPE_RE`, also matching colon-separated SGR such as `\x1b[4:3m`."""
-_ZWJ = '\u200d'
 _CONSOLE = Console(file=io.StringIO(), force_terminal=True, color_system='truecolor')
 """Only decodes recorded styling into segments; it never writes to a terminal."""
 
@@ -90,7 +89,7 @@ def render_ansi(*, text: str, style: Style) -> str:
 def _clean(line: Text) -> Text:
     """A copy safe to replay: control characters shown as `?`, tabs expanded."""
     text = line.copy()
-    text.plain = ''.join(char if char.isprintable() or char in ('\t', _ZWJ) else '?' for char in text.plain)
+    text.plain = ''.join(char if char.isprintable() or char == '\t' else '?' for char in text.plain)
     text.expand_tabs(8)
     return text
 
@@ -104,24 +103,15 @@ def _encode(text: Text) -> str:
 
 
 def wrap(line: Text, *, width: int) -> tuple[str, ...]:
-    """Split a styled line into rows of at most `width` cells, counting wide characters as two.
-
-    Rows break only between grapheme clusters, never after a zero-width joiner or before a zero-width character:
-    a cluster that does not fit moves to the next row whole. Cells count per code point, as termflow paints them.
-    """
+    """Split a styled line into rows of at most `width` cells, counting wide characters as two."""
     text = _clean(line)
-    plain = text.plain
     offsets: list[int] = []
-    cells = cluster = start = 0
-    for index, char in enumerate(plain):
+    cells = 0
+    for index, char in enumerate(text.plain):
         size = visible_length(char)
-        if index and (not size or plain[index - 1] == _ZWJ):
-            cluster += size
-        else:
-            start, cluster = index, size
-        if cells + size > width and cells > cluster - size:
-            offsets.append(start)
-            cells = cluster - size
+        if cells and cells + size > width:
+            offsets.append(index)
+            cells = 0
         cells += size
     rows: list[str] = []
     for piece in text.divide(offsets):
