@@ -231,11 +231,16 @@ def test_commands_do_not_inherit_variables_loaded_from_dotenv(tmp_path: Path, mo
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('SHELL_EXPORTED', 'from shell')
     monkeypatch.setenv('OPENAI_API_KEY', 'sk-shell')
-    monkeypatch.setattr(Splash, 'start', lambda splash: None)
     seen: list[dict[str, str]] = []
-    monkeypatch.setattr(
-        pydantic_ai_pax.cli.cli, 'run', lambda *, splash=None, launcher_env=None: seen.append(dict(os.environ))
-    )
+
+    def no_splash(splash: Splash) -> None:
+        pass
+
+    def record_environ(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+        seen.append(dict(os.environ))
+
+    monkeypatch.setattr(Splash, 'start', no_splash)
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', record_environ)
     main()
 
     assert seen[0]['MISTRAL_API_KEY'] == 'm'
