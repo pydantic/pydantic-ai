@@ -6389,7 +6389,14 @@ class ModelResponse:
     """The name of the LLM provider that generated the response."""
 
     provider_url: str | None = None
-    """The base URL of the LLM provider that generated the response."""
+    """The base URL of the LLM provider that generated the response.
+
+    Any user info is removed. Each query key is kept, and its value is replaced with `REDACTED-` and a short digest,
+    which lets someone holding the history confirm a guess at a low-entropy value. Put a password in a header or the
+    `http_client`'s auth rather than the path or query. A value already in the `REDACTED-<8 hex>` form is recorded
+    as is. The path and a fragment are kept. A URL too malformed to split is recorded as just `REDACTED` if it may
+    contain user info or a query.
+    """
 
     pricing_provider: str | None = None
     """The [`genai-prices`](https://github.com/pydantic/genai-prices) provider to price this response as, when it isn't `provider_name`.
@@ -6513,6 +6520,8 @@ class ModelResponse:
         # This runs for every message, so parts that need no check are passed over in one C-level pass.
         if not _CHECKED_PART_TYPES.isdisjoint(map(type, self.parts)):
             self.parts = _check_parts(self.parts, 'assistant')
+        if self.provider_url is not None:
+            self.provider_url = _utils.redact_url(self.provider_url)
 
     @property
     def text(self) -> str | None:
