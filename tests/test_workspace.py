@@ -1422,6 +1422,32 @@ async def test_the_result_carries_the_workspace_the_run_used() -> None:
     assert capability.backend.create_calls == 1
 
 
+async def test_a_run_has_its_workspace_before_the_first_request() -> None:
+    """`agent_run.workspace` is the run's workspace from the start: the one tools then see and the result carries."""
+    capability = WorkspaceCapability()
+    observed: list[Workspace] = []
+    agent = Agent(_tool_call_model(), capabilities=[capability])
+
+    @agent.tool
+    async def probe(ctx: RunContext[Any]) -> str:
+        observed.append(ctx.workspace)
+        return (await ctx.workspace.run(['true'])).stdout
+
+    async with agent.iter('go') as agent_run:
+        workspace = agent_run.workspace
+        # Chosen, but nothing created yet: the first operation creates the environment.
+        assert workspace.ref is None
+        assert capability.backend.create_calls == 0
+        async for _ in agent_run:
+            pass
+
+    assert observed == [workspace]
+    assert observed[0] is workspace
+    assert agent_run.result is not None
+    assert agent_run.result.workspace is workspace
+    assert workspace.ref == WorkspaceRef(provider='fake', id='fake-capability')
+
+
 async def test_workspace_ref_is_persisted_and_reused_from_agent_history() -> None:
     seen_refs: list[WorkspaceRef | None] = []
     backends: list[FakeWorkspace] = []

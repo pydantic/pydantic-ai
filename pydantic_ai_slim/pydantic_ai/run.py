@@ -359,6 +359,15 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         result.__dict__['_workspace'] = self._graph_run.deps.workspace
         return result
 
+    @property
+    def workspace(self) -> Workspace:
+        """The [`Workspace`][pydantic_ai.workspaces.Workspace] this run works in, chosen before its first request.
+
+        The same object tools see as `ctx.workspace`, and that [`result`][pydantic_ai.agent.AgentRun.result]
+        carries once the run ends. A run without a workspace has a placeholder.
+        """
+        return self._graph_run.deps.workspace
+
     def all_messages(self) -> list[_messages.ModelMessage]:
         """Return all messages for the run so far.
 
