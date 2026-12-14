@@ -1391,6 +1391,12 @@ class EventTranslator:
         self._streamed: set[str] = set()
         """`run_code` cells already shown from their streamed part, so their call event only completes them."""
 
+    def reset(self) -> None:
+        """Forget the ended turn's parts, pending writes and streamed cells; item IDs stay unique."""
+        self._parts.clear()
+        self._writes.clear()
+        self._streamed.clear()
+
     def translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
         """The item messages `event` makes; none for an event the browser does not show."""
         messages = self._translate(event)
@@ -1423,6 +1429,7 @@ class EventTranslator:
         if isinstance(event, FunctionToolCallEvent):
             part = event.part
             if part.tool_call_id in self._streamed:
+                self._streamed.remove(part.tool_call_id)
                 return [ToolArgs(id=part.tool_call_id, args=part.args_as_json_str())]
             item = Item(id=part.tool_call_id, kind='tool', name=part.tool_name, args=part.args_as_json_str())
             return [ItemAdded(item=replace(item, state='running'))]
@@ -1437,15 +1444,14 @@ class EventTranslator:
 
     def _start(self, event: PartStartEvent) -> list[ItemMessage]:
         part = event.part
-        if isinstance(part, ToolCallPart):
-            if part.tool_name != MONTY_TOOL:
-                return []
+        if isinstance(part, ToolCallPart) and part.tool_name == MONTY_TOOL:
             self._parts[event.index] = part.tool_call_id
             self._streamed.add(part.tool_call_id)
             args = part.args if isinstance(part.args, str) else part.args_as_json_str() if part.args else ''
             item = Item(id=part.tool_call_id, kind='tool', name=MONTY_TOOL, args=args, state='running')
             return [ItemAdded(item=item)]
         if not isinstance(part, TextPart | ThinkingPart):
+            self._parts.pop(event.index, None)
             return []
         self._count += 1
         item_id = f'live{self._count}'
