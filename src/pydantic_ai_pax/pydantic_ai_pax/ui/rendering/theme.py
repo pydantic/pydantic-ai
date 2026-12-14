@@ -70,6 +70,14 @@ def reported_background() -> str | None:
     return _REPORTED_BACKGROUND.get()
 
 
+RenderKey = tuple[str, str | None, bool]
+
+
+def render_key() -> RenderKey:
+    """What a render depends on besides width: the theme, a light background, and `display.diff_blocks`."""
+    return name(), light_background(), _DIFF_BLOCKS.get()()
+
+
 def color(role: str) -> str:
     """Resolve a brand colour against the selected palette, or the light terminal background, at render time."""
     palette = current()
@@ -354,6 +362,7 @@ _ON_LIGHT = {
     AI_CYAN: ('#005F5F', 23),
     AI_YELLOW: ('#875F00', 94),
     SUGAR: ('#1C1C1C', 234),  # Near-white body text, such as `/plugins` descriptions, becomes near-black.
+    LIGHT_PURPLE: ('#5F0087', 54),
 }
 _BASIC = {
     LITHIUM: 95,
@@ -362,7 +371,9 @@ _BASIC = {
     AQUA: 96,
     SUGAR: 97,
     LIGHT_PURPLE: 97,
+    DARK_PURPLE: 30,
     GREY: 90,
+    ELEMENT_PURPLE: 90,
     AI_CYAN: 96,
     AI_YELLOW: 93,
 }

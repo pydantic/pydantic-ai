@@ -43,7 +43,7 @@ from pydantic_ai_pax.runtime.diff_review import (
     sort_notes,
     write_checkpoint_ref,
 )
-from pydantic_ai_pax.ui.menus.menu_worker import require_terminal, run_worker
+from pydantic_ai_pax.ui.menus.menu_worker import require_terminal, run_worker, worker_stopping
 from pydantic_ai_pax.ui.menus.text_editor import external_editor, launch_editor
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey, question_input
 from pydantic_ai_pax.ui.rendering import theme
@@ -1410,7 +1410,7 @@ class DiffBrowser:
         return None
 
     def launch_editor(self, request: OpenInEditor) -> None:
-        """Run the requested external editor outside the alternate screen and refresh diffs on exit."""
+        """Run the requested external editor outside the alternate screen and refresh diffs on exit, unless stopping."""
         args = editor_args(request.command, request.path, line=request.line)
         if args is None:
             self.notice = (
@@ -1422,7 +1422,8 @@ class DiffBrowser:
         except OSError as exc:
             self.notice = f'Could not start editor: {_safe(str(exc))}'
             return
-        self._refresh_action()
+        if not worker_stopping():
+            self._refresh_action()
 
     def loop(self) -> BrowserAction:
         """Scriptable event loop; repaints only on input or terminal resize."""

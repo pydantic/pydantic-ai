@@ -175,6 +175,11 @@ class SessionNamer:
         self._wake.set()
         return True
 
+    def forget(self, client: NamingClient) -> None:
+        """Drop the sessions `client` queued and the worker has not reached, as when its session closes."""
+        for conversation_id in [key for key, queued in self._pending.items() if queued is client]:
+            del self._pending[conversation_id]
+
     def backfill(self, entries: list[ConversationSummary], *, client: NamingClient) -> None:
         """Queue only a bounded newest-first batch when a browser opens."""
         for entry in entries[:10]:
