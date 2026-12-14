@@ -496,6 +496,22 @@ async def test_enable_disable_reload_persist_and_refresh_module(tmp_path: Path) 
     assert harness.loader.entries()[0].state == 'disabled'
 
 
+async def test_session_start_says_why_the_plugin_loaded(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    (harness.store.plugins_dir / 'why.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin, SessionStart\n'
+        'class Why(Plugin):\n'
+        '    async def on_session_start(self, event: SessionStart) -> None:\n'
+        "        self.host.console.print('why ' + event.reason)\n"
+    )
+    await harness.loader.load_all()
+    await harness.loader.disable('why')
+    await harness.loader.enable('why')
+    await harness.loader.reload('why')
+    await harness.loader.reload_here('why')
+    assert re.findall(r'why (\w+)', harness.text) == ['startup', 'enabled', 'reloaded', 'requested']
+
+
 async def test_plugins_unloaded_during_a_turn_end_after_it(tmp_path: Path) -> None:
     """The running agent still holds what they declared, so `session_end` waits for the turn."""
     harness = Harness(tmp_path)

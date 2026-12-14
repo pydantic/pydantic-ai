@@ -112,7 +112,7 @@ Twelve `async` methods fire outside the agent run, in the shell:
 
 | Method | When | Event fields | Can change things? |
 |---|---|---|---|
-| `on_session_start` | Pax has started, before the first prompt, or the plugin loaded mid-session; for a session-scoped plugin, also when a live session opens (`host.live.open` or `new`, as the web UI does) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `agent`, `conversation_chosen` | no |
+| `on_session_start` | Pax has started, before the first prompt, or the plugin loaded mid-session; for a session-scoped plugin, also when a live session opens (`host.live.open` or `new`, as the web UI does) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)); it fires on every load | `agent`, `conversation_chosen`, `reason`: `startup`, `enabled`, `reloaded`, or `requested` | no |
 | `on_session_end` | Pax is quitting, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
 | `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, or a background task woke the session | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
@@ -124,6 +124,16 @@ Twelve `async` methods fire outside the agent run, in the shell:
 | `on_fork_end` | a background `/fork` finished, failed, or was cancelled | `fork`, `output`, `error` | no |
 | `on_install_progress` | `/update now` started installing a newer Pax, uv printed a line, or the install ended | `stage`, `target`, `text` | no |
 | `on_transcript_selection` | the user selected assistant text with the mouse; a handler still running when the session closes is cancelled | `block`, `start`, `end`, `text` | no |
+
+`SessionStart.reason` says why the plugin loaded: `startup` with the session, `enabled` by
+`/plugins enable` or `add`, `reloaded` by `/plugins reload` or after its settings changed, or
+`requested` when the model loaded it. Work that must happen once, such as a greeting or
+restoring a conversation, checks `event.reason == 'startup'`.
+
+Use these hooks for Pax's side: the terminal, settings, and conversations. Anything that
+affects the model or the run, such as instructions, tools, `before_run` or
+`before_model_request`, belongs on the plugin's capability, so it carries over when that
+capability runs outside Pax.
 
 `on_plugin_load_failed` receives a `PluginLoadFailed` event with the failed plugin's
 name and original exception. Every successfully loaded plugin receives it, regardless

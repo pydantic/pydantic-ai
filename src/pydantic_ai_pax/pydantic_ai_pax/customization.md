@@ -344,7 +344,7 @@ The Pax moments are async methods returning None:
 
 | Method | Event | Use |
 | --- | --- | --- |
-| on_session_start | SessionStart(agent, conversation_chosen) | Initialize session resources |
+| on_session_start | SessionStart(agent, conversation_chosen, reason) | Initialize session resources; fires on every load |
 | on_session_end | SessionEnd(reason) | Clean up; reason is exit, eof, or error |
 | on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |

@@ -127,6 +127,7 @@ __all__ = (
     'SessionEnd',
     'SessionEndReason',
     'SessionStart',
+    'SessionStartReason',
     'SettingsMenu',
     'SettingsProvider',
     'SettingsT',
@@ -172,6 +173,7 @@ ResultT = TypeVar('ResultT')
 _SAVED_SETTINGS = TypeAdapter(dict[str, JsonValue])
 
 SessionEndReason = Literal['exit', 'eof', 'error']
+SessionStartReason = Literal['startup', 'enabled', 'reloaded', 'requested']
 TurnOutcome = Literal['completed', 'failed', 'cancelled']
 ConversationDeletedReason = Literal['deleted', 'reused']
 
@@ -833,9 +835,14 @@ class Transcript:
 
 @dataclass(kw_only=True)
 class SessionStart:
-    """Pax is ready for prompts. Each plugin receives this once, when it loads."""
+    """Pax is ready for prompts. Each plugin receives this every time it loads; `reason` says why."""
 
     agent: AbstractAgent[Never, object]
+    reason: SessionStartReason = 'startup'
+    """Why the plugin loaded: with the session, `/plugins enable` or `add`, a reload, or a load the model asked for.
+
+    A reload includes the one after its saved settings change. One-time work checks `reason == 'startup'`.
+    """
     conversation_chosen: bool = False
     """Whether launch options (`--resume`, `--continue`, `--session-id`, `--fork-session`) picked `host.conversation`.
 
@@ -1796,7 +1803,7 @@ class Plugin(Generic[SettingsT, DepsT]):
         return '\n'.join(messages) or f'{menu.source.title}: nothing changed.'
 
     async def on_session_start(self, event: SessionStart) -> None:
-        """Pax is ready for prompts; called once, when the plugin loads."""
+        """Pax is ready for prompts; called every time the plugin loads, with `event.reason` saying why."""
 
     async def on_session_end(self, event: SessionEnd) -> None:
         """Pax is quitting, the plugin is unloading, or it failed to load after it was built."""

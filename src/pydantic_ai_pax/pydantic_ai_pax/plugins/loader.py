@@ -8,7 +8,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Generic, Literal, cast
 from uuid import uuid4
@@ -60,6 +60,7 @@ from pydantic_ai_pax.plugins import (
     SessionEnd,
     SessionEndReason,
     SessionStart,
+    SessionStartReason,
     SidePanel,
     TaskCatalog,
     TaskRenderer,
@@ -615,7 +616,7 @@ class SessionPlugins(Generic[DepsT]):
                 self._console.print(agent_skip_notice(entry.name), style=theme.color(theme.WARNING), markup=False)
             return
         try:
-            await self.load(entry.name, fresh=fresh)
+            await self.load(entry.name, fresh=fresh, reason='startup')
         except PluginError as exc:
             if not _module_absent(entry, exc.error):
                 failures.append(PluginLoadFailed(plugin=entry.name, error=exc.error))
@@ -626,8 +627,8 @@ class SessionPlugins(Generic[DepsT]):
         if ignored is not None:
             _LOGGER.debug('%s', ignored)
 
-    async def load(self, name: str, *, fresh: bool = False) -> None:
-        """Import, build the plugin, collect its contributions, and fire `session_start`.
+    async def load(self, name: str, *, fresh: bool = False, reason: SessionStartReason = 'enabled') -> None:
+        """Import, build the plugin, collect its contributions, and fire `session_start` with `reason`.
 
         A failure leaves nothing registered. Loading a plugin unloads the plugins it includes. A
         process-scoped plugin is built once: it joins every live session, and loading it where it
@@ -636,9 +637,9 @@ class SessionPlugins(Generic[DepsT]):
         self._process.join(self)
         # One load of a name at a time across sessions, so a process-scoped plugin is built once.
         async with self._process.loading(name):
-            await self._load_one(name, fresh=fresh)
+            await self._load_one(name, fresh=fresh, reason=reason)
 
-    async def _load_one(self, name: str, *, fresh: bool) -> None:
+    async def _load_one(self, name: str, *, fresh: bool, reason: SessionStartReason) -> None:
         entry = self._entry(name)
         if (here := self._session_only) is not None and here[0] == name and here[1] not in (None, entry.path):
             raise ValueError(f'The file of {name} changed after it was approved.')
@@ -672,7 +673,7 @@ class SessionPlugins(Generic[DepsT]):
             if process:
                 self._process.register_shared(name, loaded=loaded)
             with handling(self.live_session):
-                await loaded.dispatch(self._session_start())
+                await loaded.dispatch(replace(self._session_start(), reason=reason))
         except asyncio.CancelledError:
             await self._failed_load(entry, plugin, loaded)
             raise
@@ -1018,7 +1019,7 @@ class SessionPlugins(Generic[DepsT]):
                 await self.unload(name)
             now = next((entry for entry in self.entries() if entry.name == name), None)
             if now is not None and self.wanted(now) and now.loaded is None and now.included_in is None:
-                await self.load(name)
+                await self.load(name, reason='reloaded' if again else 'enabled')
         except PluginError as exc:
             self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
         await self._load_released(entry)
@@ -1103,7 +1104,7 @@ class SessionPlugins(Generic[DepsT]):
         shipped = self._project.get(name) or self._process.builtin.get(name)
         # Read the restored entry, not `shipped`: a `--minimal` launch shows it disabled until `/plugins enable`.
         if shipped is not None and (restored := self._entry(name)).declaration.enabled and restored.included_in is None:
-            await self.load(name)
+            await self.load(name, reason='reloaded')
         else:
             await self._load_released(entry)
         if shipped is None:
@@ -1153,7 +1154,7 @@ class SessionPlugins(Generic[DepsT]):
                 raise _SharedOnly(name)
             self._session_only = (name, path)
             try:
-                await self._reload(name)
+                await self._reload(name, reason='requested')
             except PluginError as exc:
                 if isinstance(exc.__cause__, _SharedOnly):
                     raise exc.__cause__ from None
@@ -1161,17 +1162,17 @@ class SessionPlugins(Generic[DepsT]):
             finally:
                 self._session_only = None
 
-    async def _reload(self, name: str) -> None:
+    async def _reload(self, name: str, *, reason: SessionStartReason = 'reloaded') -> None:
         if not self.wanted(self._entry(name)):
             raise ValueError(f'Plugin {name} is disabled; enable it before reloading.')
         _requested('reload', name)
-        await self._load_again(name, fresh=True)
+        await self._load_again(name, fresh=True, reason=reason)
 
-    async def _load_again(self, name: str, *, fresh: bool = False) -> None:
+    async def _load_again(self, name: str, *, fresh: bool = False, reason: SessionStartReason = 'reloaded') -> None:
         """Unload and load again, then load what it no longer includes, also when loading fails."""
         await self.unload(name)
         try:
-            await self.load(name, fresh=fresh)
+            await self.load(name, fresh=fresh, reason=reason)
         finally:
             # New settings may change what it includes, such as `coder` with `sub_agents` off.
             await self._load_released(self._entry(name))
@@ -1284,7 +1285,7 @@ class SessionPlugins(Generic[DepsT]):
         except PluginSettingsError:
             del staged[name]
             if loaded:
-                await self.load(name)
+                await self.load(name, reason='reloaded')
             raise
         except BaseException:
             requires = self._requirements(self._entry(name))
