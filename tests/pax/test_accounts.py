@@ -882,7 +882,7 @@ def test_the_accounts_menu_follows_accounts_added_while_it_is_open(tmp_path: Pat
         raise AssertionError(target)  # pragma: no cover
 
     menu = accounts_settings_menu(store_at(tmp_path), sign_in=sign_in, plugins=dict, forget=print)
-    save_codex_credentials(account='openai-codex@late', value=CODEX)
+    save_credentials(account='openai-codex@late', value=CODEX)
     assert 'openai-codex@late' in menu.actions
     assert set(menu.actions) == {row.key for row in menu.source.rows()}
 
