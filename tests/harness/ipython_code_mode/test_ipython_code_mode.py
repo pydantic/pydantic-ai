@@ -25,7 +25,7 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, Tool, ToolAnnotations, ToolReturn
+from pydantic_ai import Agent, RunContext, Tool, ToolAnnotations, ToolReturn, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
@@ -652,14 +652,16 @@ def book(*, trip: Trip, travellers: int) -> str:
     )
     async def test_workspace_unavailable_error_ends_run(self, kernel: IPythonKernel, code: str) -> None:
         """A nested tool raising `WorkspaceUnavailableError` ends the run instead of leaking details to the model."""
+
         def read_workspace() -> str:
             raise WorkspaceUnavailableError('SSH connection to internal-box.prod.internal lost')
 
-        agent = Agent(
-            _scripted(code), capabilities=[IPythonCodeMode(kernel=kernel)], tools=[Tool(read_workspace)]
-        )
-        with pytest.raises(WorkspaceUnavailableError, match='internal-box\\.prod\\.internal'):
-            await agent.run('Run the code')
+        agent = Agent(_scripted(code), capabilities=[IPythonCodeMode(kernel=kernel)], tools=[Tool(read_workspace)])
+        with capture_run_messages() as messages:
+            with pytest.raises(WorkspaceUnavailableError, match='internal-box\\.prod\\.internal'):
+                await agent.run('Run the code')
+
+        assert 'internal-box.prod.internal' not in str(messages)
 
     async def test_a_tool_named_run_code_is_rejected(self, kernel: IPythonKernel) -> None:
         def run_code() -> str:
