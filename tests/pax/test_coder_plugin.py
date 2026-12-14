@@ -90,14 +90,14 @@ def test_settings_source_validates_saves_and_resets() -> None:
         folders,
         _skill_folders,
         skills,
-        _delegate_models,
+        _sub_agent_models,
         _review_agent,
         _verify,
-        session_recall,
+        conversation_search,
         _cache,
         stale,
     ) = source.rows()
-    assert source.current(session_recall) == 'true'
+    assert source.current(conversation_search) == 'true'
     assert (source.current(skills), skills.display(source.current(skills))) == ('[]', 'All on')
     assert source.current(unrestricted) == 'false'
     assert source.apply(unrestricted, 'true') == 'Saved Unrestricted filesystem.'

@@ -1988,8 +1988,8 @@ def test_search_history_needs_a_store_it_can_read_snapshots_from() -> None:
 
 
 @pytest.mark.moves_cache_prefix(reason='disabling coder between turns changes the active toolset')
-async def test_search_history_yields_to_coder_session_recall(tmp_path: Path) -> None:
-    """With `coder`'s `session_recall` on, `compaction` yields its `ConversationSearch` so turns don't fail."""
+async def test_search_history_yields_to_coder_conversation_search(tmp_path: Path) -> None:
+    """With `coder`'s `conversation_search` on, `compaction` yields its `ConversationSearch` so turns don't fail."""
     conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
     requests: list[tuple[list[str], str | None]] = []
     session = Session(Agent(tools_and_instructions(requests)), deps=None, conversations=conversations)
