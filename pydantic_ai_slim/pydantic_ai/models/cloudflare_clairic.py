@@ -210,9 +210,11 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
     """
 
     # The request carries only `timeout`, `extra_headers` and `extra_body` of the generic settings. Clairic takes no
-    # tools, so `parallel_tool_calls` holds without being sent and is not listed.
+    # tools, so `parallel_tool_calls` holds without being sent and is not listed. It never cites, so `citations` is
+    # listed.
     unsupported_settings = frozenset(
         {
+            'citations',
             'frequency_penalty',
             'logit_bias',
             'max_retries',

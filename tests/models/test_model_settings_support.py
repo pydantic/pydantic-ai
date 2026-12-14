@@ -962,6 +962,7 @@ CASES = [
         http_probe(_cloudflare_clairic),
         (),
         frozenset({'parallel_tool_calls'}),
+        takes_documents=False,
     ),
     Case(
         'CloudflareDecisionsModel',
