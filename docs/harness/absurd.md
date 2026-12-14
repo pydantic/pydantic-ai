@@ -191,8 +191,8 @@ with a different step sequence: let them finish on the previous version before u
   either once deployed: in-flight tasks re-run the steps whose names changed.
 - A tool call that a replay reaches with different arguments than the call its saved step recorded, for
   example after a code change or when a Code Mode snippet takes another branch, fails the run with
-  `ReplayDivergenceError` instead of returning the other call's saved result. A parameter left at its default
-  isn't compared, so adding an optional parameter or changing a default doesn't fail in-flight tasks.
+  `ReplayDivergenceError` instead of returning the other call's saved result. A parameter or model field left at
+  its default isn't compared, so adding an optional one doesn't fail in-flight tasks.
 - A checkpointed tool's return value is stored as JSON, so it must be JSON-serializable.
 - A step is checkpointed after it runs, so a crash between a tool's side effect and its checkpoint
   re-runs the tool. Keep side effects in tools and in an `event_stream_handler` idempotent.

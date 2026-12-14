@@ -34,23 +34,42 @@ class ReplayDivergenceError(RuntimeError):
 def tool_args_fingerprint(operation_id: DurableOperationId, cache_key: tuple[object, ...]) -> str | None:
     """A stable hash of a tool call's arguments, or `None` for another operation.
 
-    The arguments are the cache key's second item, validated, so they hold each defaulted parameter. One whose value is
-    its schema default (from the key's fourth item, the tool) is left out, so a deploy that adds or changes a
-    parameter's default doesn't make a replay of a call that didn't pass it diverge.
+    The arguments are the tool call cache key's `tool_args`, validated, so they hold each defaulted field. The tool's
+    parameter schema (the key's tool or tool definition) normalizes them: a field, at any depth, whose value is its
+    default is left out, so a deploy that adds a defaulted field doesn't make a replay diverge, and a set's items are
+    sorted, as their order varies between processes.
     """
     if not isinstance(operation_id, ToolsetCallToolId):
         return None
-    args: dict[str, Any] = to_jsonable_python(cache_key[1], serialize_unknown=True)
-    tool = cache_key[3]
+    _, tool_args, _, tool = cache_key
+    assert isinstance(tool_args, dict), 'a tool call cache key is `(name, tool_args, ctx, tool)`'
     tool_def = tool.tool_def if isinstance(tool, ToolsetTool) else tool
     schema = tool_def.parameters_json_schema if isinstance(tool_def, ToolDefinition) else {}
-    properties: dict[str, dict[str, Any]] = schema.get('properties', {})
-    args = {
-        key: value
-        for key, value in args.items()
-        if 'default' not in (schema := properties.get(key, {})) or _canonical(schema['default']) != _canonical(value)
-    }
+    args = _normalized(to_jsonable_python(tool_args, serialize_unknown=True), schema, schema.get('$defs', {}))
     return hashlib.sha256(_canonical(args).encode()).hexdigest()
+
+
+def _normalized(value: Any, schema: dict[str, Any], defs: dict[str, Any]) -> Any:
+    """`value` without the fields at their default, and with the items of a set sorted, by its JSON `schema`."""
+    kind = 'properties' if isinstance(value, dict) else 'items'
+    # An optional or union type's value is normalized by the first variant shaped like it.
+    variants = [_resolved(s, defs) for s in [schema, *schema.get('anyOf', [])]]
+    schema = next((s for s in variants if kind in s), variants[0])
+    if isinstance(value, dict):
+        fields: dict[str, dict[str, Any]] = schema.get('properties', {})
+        return {
+            key: _normalized(item, fields.get(key, {}), defs)
+            for key, item in cast(dict[str, Any], value).items()
+            if 'default' not in fields.get(key, {}) or _canonical(fields[key]['default']) != _canonical(item)
+        }
+    if isinstance(value, list):
+        items = [_normalized(item, schema.get('items', {}), defs) for item in cast(list[Any], value)]
+        return sorted(items, key=_canonical) if schema.get('uniqueItems') else items
+    return value
+
+
+def _resolved(schema: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any]:
+    return defs.get(schema['$ref'].rpartition('/')[2], {}) if '$ref' in schema else schema
 
 
 def _canonical(value: object) -> str:
