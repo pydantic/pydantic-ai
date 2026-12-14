@@ -7,12 +7,13 @@ from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal
 
 from pydantic_ai import Agent
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ToolCallPart, ToolReturn
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector, matches_tool_selector
+from pydantic_ai_harness._warn import warn_deferred_control
 
 from .._judge import (
     TRANSCRIPT_FORMAT_NOTE,
@@ -163,6 +164,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         """Validate the configuration and construct the typed internal judge agent."""
+        warn_deferred_control('ToolCallJudge', self.defer_loading)
         if not self.question.strip():
             raise UserError('ToolCallJudge.question must not be empty.')
         if not self.denial_message:
