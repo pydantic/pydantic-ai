@@ -8,11 +8,13 @@ shapes. The final test asserts the live repository is clean.
 
 from __future__ import annotations
 
-import re
+import json
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
+from pydantic import TypeAdapter
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -20,27 +22,42 @@ import agentic_workflow_guard
 from agentic_workflow_guard import (
     Violation,
     changed_files,
+    check_agent_setup_checkout,
     check_ai_credits_accounting,
     check_assigned_alert_metadata_gate,
+    check_at_claude_maintainer_threads,
+    check_at_claude_setup_checkout,
     check_awf_binary_version,
     check_compiled_runner_contract,
     check_compiler_version_compatibility,
     check_compiler_versions,
+    check_daily_aic_guardrail,
     check_dangling_needs,
+    check_engine_runtime_lock,
+    check_engine_sys_path_order,
     check_job_timeout_env,
     check_lock_regenerated,
+    check_logfire_wiring,
     check_prompt_paths,
     check_provider_engine_config,
-    check_provider_health_identity,
-    check_provider_health_monitor,
-    check_provider_health_wiring,
     check_safe_output_job_max,
     check_timeout_declared,
+    compiled_awf_configs,
     run_checks,
 )
 
 REPO_ROOT = Path(__file__).parent.parent.parent
 WORKFLOWS_DIR = REPO_ROOT / '.github' / 'workflows'
+
+_AGENT_SETUP_STEPS = [
+    'Setup Python',
+    'Setup uv',
+    'Setup Node.js',
+    'Install AWF binary',
+    'Preinstall Pydantic AI coder agent',
+    'Install repository workflow policy',
+    'Install tools for AWF sandbox (ripgrep)',
+]
 
 
 def _write(path: Path, text: str) -> Path:
@@ -326,15 +343,18 @@ prompt
 # --- prompt paths (the review-context defect, #6766 F3) ----------------------
 
 
-def test_prompt_paths_catches_the_review_context_defect(tmp_path: Path):
+@pytest.mark.parametrize(
+    'path', ['/tmp/gh-aw/.review-context/', '/tmp/gh-aw/agent/open-issues.tsv', '/tmp/gh-aw/agent/issues/1.json']
+)
+def test_prompt_paths_catches_the_review_context_defect(tmp_path: Path, path: str):
     """The prompt told the agent to read a path its file tools cannot open."""
     source = _write(
         tmp_path / 'shared.md',
-        """---
+        f"""---
 name: x
 ---
 
-A pre-agent step wrote everything you need to `/tmp/gh-aw/.review-context/`.
+A pre-agent step wrote everything you need to `{path}`.
 **Read these files instead of calling the GitHub API.**
 """,
     )
@@ -342,7 +362,7 @@ A pre-agent step wrote everything you need to `/tmp/gh-aw/.review-context/`.
     violations = check_prompt_paths(source)
 
     assert [v.check for v in violations] == ['prompt-path-outside-workspace']
-    assert '/tmp/gh-aw/.review-context/' in violations[0].message
+    assert path in violations[0].message
 
 
 def test_prompt_paths_accepts_a_workspace_relative_path(tmp_path: Path):
@@ -428,9 +448,8 @@ A pre-agent step wrote everything you need to `/tmp/gh-aw/.review-context/`.
     [
         # Truncating the match at `:` would leave `/tmp/gh-aw/bin`, which is allowlisted.
         '/tmp/gh-aw/bin:secret/context.json',
-        # A sibling of an allowlisted *file*, the counterpart of `bindings/` vs `bin/`.
-        '/tmp/gh-aw/agent/open-issues.tsv.bak',
-        '/tmp/gh-aw/agent/issues-private/1.json',
+        '/tmp/gh-aw/agent/github-context.bak/1.json',
+        '/tmp/gh-aw/agent/github-context-private/1.json',
     ],
 )
 def test_prompt_paths_flags_a_near_miss_of_an_allowlist_entry(tmp_path: Path, path: str):
@@ -448,8 +467,6 @@ def test_prompt_paths_flags_a_near_miss_of_an_allowlist_entry(tmp_path: Path, pa
         '/tmp/gh-aw/bin',
         '/tmp/gh-aw/bin/pydantic-ai-runner-launch',
         '/tmp/gh-aw/agent/github-context/x.json',
-        '/tmp/gh-aw/agent/open-issues.tsv',
-        '/tmp/gh-aw/agent/issues/1.json',
     ],
 )
 def test_prompt_paths_allows_every_documented_corpus_path(tmp_path: Path, path: str):
@@ -657,43 +674,548 @@ def test_compiler_versions_accepts_a_uniform_set(tmp_path: Path):
     assert check_compiler_versions([a, b]) == []
 
 
-def test_compiled_runner_contract_rejects_drift_from_the_gh_aw_shim(tmp_path: Path):
-    """The generated agent command is the seam between gh-aw and our custom runner."""
+def test_compiled_runner_contract_rejects_the_legacy_runner(tmp_path: Path):
+    """A legacy runner must not silently bypass Pax and canonical capture."""
     lock = _write(
         tmp_path / 'w.lock.yml',
-        """
+        'jobs: {agent: {steps: [{id: agentic_execution, run: pydantic-ai-runner-launch}]}}',
+    )
+    violations = check_compiled_runner_contract(lock)
+    assert [violation.check for violation in violations] == ['compiled-runner-contract']
+    assert 'public Pax harness' in violations[0].message
+
+
+_PUBLIC_ENGINE_EXECUTION = """
 jobs:
   agent:
+    env:
+      GH_AW_ENGINE_VERSION: '0.76.0'
     steps:
-      - name: Run agent
+      - id: agentic_execution
+        run: >-
+          awf --exclude-env OPENAI_API_KEY
+          --openai-api-base-path /v1
+          --capture-command-output '${RUNNER_TEMP}/gh-aw-protected-capture-${GH_AW_PROTECTED_CAPTURE_ID}'
+          -- /bin/bash -c 'exec node /tmp/gh-aw/actions/pydantic-ai_harness.cjs pax'
+        env:
+          PAI_AGENT: pydantic_ai_gh_aw_shim.agent:agent
+          PAI_RESULT_METADATA: pydantic_ai_gh_aw_shim.agent:result_metadata
+          PAI_OTEL_EXPORT_PATH: /tmp/gh-aw/pydantic-ai-private-otel.jsonl
+          PAI_MODEL: openai/${{ vars.GH_AW_REFUSELESS_MODEL || 'deepseek-v4.1-flash-fast' }}
+          OPENAI_BASE_URL: https://api.refuseless.com/v1
+          OPENAI_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
+          XDG_CONFIG_HOME: /tmp/gh-aw/clai2-config
+          PYTHONPATH: /tmp/gh-aw/workflow-python
+          PYDANTIC_AI_TASK_ID: stable-task
+          GH_AW_PROTECTED_SESSION_CAPTURE: 1
+          GH_AW_PROTECTED_CAPTURE_ID: run-attempt-job
+"""
+# The engine definition's preinstall step, reduced to its lock branch and its install by name.
+_ENGINE_INSTALL_STEP = """
+      - name: Preinstall Pydantic AI coder agent
         run: |
-          awf -- /bin/bash -c '/tmp/gh-aw/bin/pydantic-ai-runner-launch --allowed-tools "Read,mcp__safeoutputs_fake"' --output-format stream-json --mcp-config ignored
-""",
+          lock_version=0.76.0
+          lock_blob=0123456789abcdef0123456789abcdef01234567
+          lock_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          if [ "${GH_AW_ENGINE_VERSION}" = "$lock_version" ]; then
+            lock="${RUNNER_TEMP}/pydantic-ai-engine-requirements.txt"
+            python3 -P - "$lock" "$lock_blob" "$lock_sha256" <<'PYTHON'
+          import sys
+          PYTHON
+            python3 -P -m pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r "$lock"
+          else
+            python3 -P -m pip install --quiet --user "pydantic-ai-harness[coder]==${GH_AW_ENGINE_VERSION}"
+          fi
+          "$HOME/.local/bin/pax" --help
+"""
+_PUBLIC_ENGINE_LOCK = _PUBLIC_ENGINE_EXECUTION + _ENGINE_INSTALL_STEP
+
+
+def test_compiled_runner_contract_accepts_the_public_engine(tmp_path: Path):
+    """The public engine retains policy, model and proxy credential exclusion."""
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK)
+    assert check_compiled_runner_contract(lock) == []
+    assert check_engine_runtime_lock(lock) == []
+
+
+@pytest.mark.parametrize(
+    ('old', 'new'),
+    [
+        pytest.param(_ENGINE_INSTALL_STEP, '', id='no-locked-install'),
+        pytest.param('lock_version=0.76.0', 'lock_version=0.77.0', id='by-name-branch'),
+        pytest.param('--require-hashes ', '', id='no-hashes'),
+        pytest.param(' --only-binary :all:', '', id='sdists'),
+        pytest.param('-r "$lock"', '-r requirements.txt', id='other-lock'),
+        pytest.param('          lock_sha256=', '          unchecked_sha256=', id='no-sha256'),
+        pytest.param('lock_blob=0123', 'lock_blob=main', id='no-blob-id'),
+        pytest.param('python3 -P - "$lock"', 'true "$lock"', id='no-fetch'),
+        pytest.param(
+            '"$HOME/.local/bin/pax" --help', 'lock_blob=0123456789abcdef0123456789abcdef01234567', id='two-blobs'
+        ),
+    ],
+)
+def test_engine_runtime_lock_requires_the_locked_install_first(tmp_path: Path, old: str, new: str):
+    """The definition's preinstall must install its hash-locked runtime before any other package install."""
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
+    violations = check_engine_runtime_lock(lock)
+    assert [violation.check for violation in violations] == ['engine-runtime-lock']
+    assert 'must first install the hash-locked runtime of the engine definition' in violations[0].message
+
+
+@pytest.mark.parametrize(
+    ('old', 'new'),
+    [
+        pytest.param(
+            _ENGINE_INSTALL_STEP, "\n      - run: echo 'unterminated\n" + _ENGINE_INSTALL_STEP, id='earlier-step'
+        ),
+        pytest.param('"$HOME/.local/bin/pax" --help', "echo 'unterminated", id='install-step'),
+    ],
+)
+def test_engine_runtime_lock_fails_a_step_it_cannot_tokenize(tmp_path: Path, old: str, new: str):
+    """`shell_commands` reads an untokenizable script as no commands."""
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
+    assert [violation.check for violation in check_engine_runtime_lock(lock)] == ['engine-runtime-lock']
+
+
+@pytest.mark.parametrize(
+    ('command', 'installs'),
+    [
+        pytest.param('pip install requests', True, id='pip'),
+        pytest.param('pip3 install requests', True, id='pip3'),
+        pytest.param('pip3.12 install requests', True, id='pip3.12'),
+        pytest.param('"$HOME/venv/bin/pip" install requests', True, id='pip-path'),
+        pytest.param('pip -q --cache-dir /tmp/cache install requests', True, id='pip-flags'),
+        pytest.param('python -m pip install requests', True, id='python-m-pip'),
+        pytest.param('python3.12 -P -m pip --quiet install requests', True, id='python-m-pip-flags'),
+        pytest.param('python3 -mpip install requests', True, id='python-mpip'),
+        pytest.param('uv pip install requests', True, id='uv-pip'),
+        pytest.param('uv --quiet pip --no-progress install requests', True, id='uv-pip-flags'),
+        pytest.param('uv tool install ruff', True, id='uv-tool'),
+        pytest.param('uv --quiet tool --no-progress install ruff', True, id='uv-tool-flags'),
+        pytest.param('pipx install ruff', True, id='pipx'),
+        pytest.param('pipx --quiet install ruff', True, id='pipx-flags'),
+        pytest.param('python3 -m pip --version', False, id='pip-version'),
+        pytest.param('uv tool list', False, id='uv-tool-list'),
+        pytest.param('bash tools.sh install', False, id='other-install'),
+    ],
+)
+def test_engine_runtime_lock_counts_each_installer(tmp_path: Path, command: str, installs: bool):
+    """A pip, `uv pip`, `uv tool` or pipx install before the locked install fails the check."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        _PUBLIC_ENGINE_LOCK.replace(
+            _ENGINE_INSTALL_STEP, f'\n      - run: |\n          {command}\n{_ENGINE_INSTALL_STEP}'
+        ),
+    )
+    assert bool(check_engine_runtime_lock(lock)) == installs
+
+
+@pytest.mark.parametrize(
+    ('job', 'step', 'accepted'),
+    [
+        pytest.param('0.76.0', '0.77.0', False, id='step-differs'),
+        pytest.param('0.76.0', "''", False, id='step-empty'),
+        pytest.param('0.77.0', '0.76.0', True, id='step-matches'),
+    ],
+)
+def test_engine_runtime_lock_reads_the_step_environment(tmp_path: Path, job: str, step: str, accepted: bool):
+    """The preinstall step's own `GH_AW_ENGINE_VERSION` takes precedence over the job's."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        _PUBLIC_ENGINE_LOCK.replace("GH_AW_ENGINE_VERSION: '0.76.0'", f"GH_AW_ENGINE_VERSION: '{job}'").replace(
+            '      - name: Preinstall Pydantic AI coder agent\n',
+            f'      - name: Preinstall Pydantic AI coder agent\n        env:\n          GH_AW_ENGINE_VERSION: {step}\n',
+        ),
+    )
+    assert (check_engine_runtime_lock(lock) == []) == accepted
+
+
+# The step gh-aw compiles when `checkout.pull-request` is not `false`.
+_CHECKOUT_PR_BRANCH_STEP: dict[str, object] = {
+    'name': 'Checkout PR branch',
+    'id': 'checkout-pr',
+    'uses': 'actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3',
+    'with': {'script': "const { main } = require(path.join(actionsDir, 'checkout_pr_branch.cjs'));\nawait main();\n"},
+}
+_STEPS = TypeAdapter(list[dict[str, object]])
+
+
+def _agent_steps(lock_name: str) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Return a compiled lock's events and its agent job's steps."""
+    lock = yaml.safe_load((WORKFLOWS_DIR / lock_name).read_text(encoding='utf-8'))
+    # YAML 1.1 parses a bare `on:` key as `True`.
+    return lock['on'] if 'on' in lock else lock[True], _STEPS.validate_python(lock['jobs']['agent']['steps'])
+
+
+def _step_index(steps: list[dict[str, object]], name: str) -> int:
+    return [step.get('name') for step in steps].index(name)
+
+
+def _setup_checkout_message(tmp_path: Path, events: object, steps: list[dict[str, object]]) -> str | None:
+    """Return the check's message for an agent job with these steps, or `None` when it accepts them."""
+    workflow: dict[str, object] = {'on': events, 'jobs': {'agent': {'steps': steps}}}
+    violations = check_agent_setup_checkout(_write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow, sort_keys=False)))
+    if not violations:
+        return None
+    (violation,) = violations
+    assert violation.check == 'agent-setup-checkout'
+    return violation.message
+
+
+def test_agent_setup_checkout_rejects_node_setup_after_the_pr_branch(tmp_path: Path):
+    """`Setup Node.js` runs before any pull request checkout."""
+    events, steps = _agent_steps('pydantic-ai-bug-hunter.lock.yml')
+    assert _setup_checkout_message(tmp_path, events, steps) is None
+
+    steps.insert(_step_index(steps, 'Setup Node.js'), _CHECKOUT_PR_BRANCH_STEP)
+    message = _setup_checkout_message(tmp_path, events, steps)
+    assert message is not None
+    assert message.startswith('The agent job runs setup steps after `Checkout PR branch` puts pull request content')
+    assert '`Setup Node.js`, `Install AWF binary`, ' in message
+    assert '`Setup uv`' not in message
+
+
+def test_agent_setup_checkout_rejects_uv_setup_on_the_event_commit(tmp_path: Path):
+    """`Setup uv` and `Setup Python` run on the default branch, not on the commit a pull request event runs on."""
+    _, steps = _agent_steps('pydantic-ai-bug-hunter.lock.yml')
+    checkout = steps[_step_index(steps, 'Checkout repository (gh-aw default)')]
+    checkout['with'] = {'persist-credentials': False, 'fetch-depth': 0}
+    message = _setup_checkout_message(tmp_path, ['pull_request'], steps)
+    assert message is not None
+    assert 'after `Checkout repository (gh-aw default)` puts pull request content' in message
+    assert '`Setup Python`, `Setup uv`, ' in message
+    assert '`Setup Node.js`' in message
+
+
+@pytest.mark.parametrize('lock_name', sorted(path.name for path in WORKFLOWS_DIR.glob('*.lock.yml')))
+def test_agent_setup_checkout_rejects_the_pr_branch_in_every_workflow(tmp_path: Path, lock_name: str):
+    events, steps = _agent_steps(lock_name)
+    assert _setup_checkout_message(tmp_path, events, steps) is None
+
+    steps.insert(_step_index(steps, 'Setup Node.js'), _CHECKOUT_PR_BRANCH_STEP)
+    message = _setup_checkout_message(tmp_path, events, steps)
+    assert message is not None
+    assert '`Setup Node.js`' in message
+
+
+@pytest.mark.parametrize('name', _AGENT_SETUP_STEPS)
+def test_agent_setup_checkout_rejects_each_setup_step_after_the_pr_head(tmp_path: Path, name: str):
+    events, steps = _agent_steps('pydantic-ai-bug-hunter.lock.yml')
+    moved = steps.pop(_step_index(steps, name))
+    execution = next(index for index, step in enumerate(steps) if step.get('id') == 'agentic_execution')
+    steps[execution:execution] = [{'name': 'Check out the PR head', 'run': 'git checkout --detach "$HEAD_SHA"'}, moved]
+    message = _setup_checkout_message(tmp_path, events, steps)
+    assert message is not None
+    assert f'in the workspace: `{name}`. Check out' in message
+
+
+@pytest.mark.parametrize(
+    'step',
+    [
+        {'uses': 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'},
+        {'uses': 'astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2'},
+        {'uses': './.github/actions/setup-douwebot-tools'},
+        {'run': 'npm ci'},
+        {'run': 'cd docs && pnpm install'},
+        {'run': '"$HOME/.local/bin/uv" sync'},
+        {'run': 'PY="$(uv python list)"'},
+        {'run': 'python3 -m venv .venv'},
+        {'run': 'python -c "import sys"'},
+        {'run': 'python3 -P -m pip install x'},
+        {'run': 'python3 -I scripts/a.py'},
+        {'run': 'pyenv which python3.12'},
+        {'run': 'import sys', 'shell': 'python'},
+        {'run': 'bash -c "corepack enable"'},
+        {'run': "bash <<'EOF'\nyarn install\nEOF\n"},
+        {'run': 'bash .github/scripts/stage-gh-aw-agent.sh'},
+        {'run': 'bash "${GITHUB_WORKSPACE}/scripts/a.sh"'},
+        {'run': 'source scripts/a.sh'},
+        {'run': './scripts/a.sh'},
+        {'run': 'cd tools && ./setup.sh'},
+        {'uses': 'actions/github-script@v9', 'with': {'script': "await exec.exec('npm', ['ci']);"}},
+    ],
+    ids=json.dumps,
+)
+def test_agent_setup_checkout_rejects_setup_after_the_pr_head(tmp_path: Path, step: dict[str, object]):
+    checkout: dict[str, object] = {'name': 'Head', 'run': 'git checkout --detach "$HEAD_SHA"'}
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], [step, checkout]) is None
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], [checkout, {'name': 'Late', **step}]) is not None
+
+
+def test_agent_setup_checkout_reads_the_rest_of_the_checkout_step(tmp_path: Path):
+    """A step may set up a tool before the checkout it makes, and not after it."""
+    checkout = 'git fetch origin "$HEAD_SHA"\ngit checkout --detach "$HEAD_SHA"\n'
+    before: list[dict[str, object]] = [{'name': 'Head', 'run': 'npm ci\n' + checkout}]
+    after: list[dict[str, object]] = [{'name': 'Head', 'run': checkout + 'npm ci\n'}]
+    chained: list[dict[str, object]] = [{'run': 'git checkout --detach "$HEAD_SHA" && ./scripts/setup.sh'}]
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], before) is None
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], after) is not None
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], chained) is not None
+
+
+@pytest.mark.parametrize(
+    'step',
+    [
+        {'run': 'python3 -I "$RUNNER_TEMP/a.py"'},
+        {'run': 'python3 -I -c "import sys"'},
+        {'run': 'python3 -P -m json.tool /tmp/a.json'},
+        {'run': 'python3 -P /tmp/a.py'},
+        {'run': 'bash "${RUNNER_TEMP}/gh-aw/actions/start_cli_proxy.sh"'},
+        {'run': 'gh api "repos/${REPO}/contents/.github/workflows/a.md"'},
+        {'run': '# npm ci\necho done'},
+        {'run': 'cat <<\'EOF\' > "$RUNNER_TEMP/a.sh"\nnpm ci\nEOF\n'},
+        {'uses': 'actions/github-script@v9', 'with': {'script': 'core.info("done");'}},
+        {'uses': 'actions/upload-artifact@v7', 'with': {'path': 'a'}},
+        {'id': 'agentic_execution', 'run': 'uv run pax'},
+    ],
+    ids=json.dumps,
+)
+def test_agent_setup_checkout_accepts_other_steps_after_the_pr_head(tmp_path: Path, step: dict[str, object]):
+    checkout: dict[str, object] = {'run': 'git checkout --detach "$HEAD_SHA"'}
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], [checkout, step]) is None
+
+
+_SETUP_NODE_STEP: dict[str, object] = {'uses': 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'}
+
+
+@pytest.mark.parametrize(
+    ('events', 'checkout', 'accepted'),
+    [
+        ('workflow_dispatch', {}, True),
+        ({'schedule': [{'cron': '0 9 * * 1'}], 'workflow_dispatch': None}, {'ref': '${{ job.workflow_sha }}'}, True),
+        (['pull_request'], {'ref': '${{ github.event.repository.default_branch }}'}, True),
+        ('pull_request', {}, False),
+        (['push', 'merge_group'], {}, False),
+        ({'pull_request_review': {'types': ['submitted']}}, {'ref': '${{ github.sha }}'}, False),
+        ('workflow_dispatch', {'ref': '${{ github.event.pull_request.head.sha }}'}, False),
+        ('workflow_run', {'ref': '${{ needs.eligibility.outputs.head_sha }}', 'path': 'pr-head'}, False),
+    ],
+)
+def test_agent_setup_checkout_reads_the_checkout_ref(
+    tmp_path: Path, events: object, checkout: dict[str, object], accepted: bool
+):
+    steps: list[dict[str, object]] = [{'uses': 'actions/checkout@v7', 'with': checkout}, _SETUP_NODE_STEP]
+    message = _setup_checkout_message(tmp_path, events, steps)
+    assert (message is None) is accepted
+
+
+@pytest.mark.parametrize(
+    ('run', 'accepted'),
+    [
+        ('git fetch --no-tags origin "$HEAD_SHA"', True),
+        ('git merge-base origin/main HEAD', True),
+        ('git config checkout.workers 4', True),
+        ('git -C "$GITHUB_WORKSPACE" checkout "$HEAD_SHA"', False),
+        ('git -c advice.detachedHead=false switch --detach "$HEAD_SHA"', False),
+        ('git fetch origin "$HEAD_SHA" && git \\\n  reset --hard FETCH_HEAD', False),
+        ('gh pr checkout "$PR"', False),
+        ('git' + ' -C --=!' * 2_000 + ' status', True),
+        ('git' + ' -C --=!' * 2_000 + ' checkout "$HEAD_SHA"', False),
+    ],
+    ids=lambda value: value[:40] if isinstance(value, str) else None,
+)
+def test_agent_setup_checkout_reads_git_commands(tmp_path: Path, run: str, accepted: bool):
+    message = _setup_checkout_message(tmp_path, 'workflow_dispatch', [{'run': run}, _SETUP_NODE_STEP])
+    assert (message is None) is accepted
+
+
+def test_compiled_runner_contract_rejects_the_clai2_command(tmp_path: Path):
+    """The engine at the pinned revision runs `pax`; a lock compiled from an earlier revision runs `clai2`."""
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace('harness.cjs pax', 'harness.cjs clai2'))
+    violations = check_compiled_runner_contract(lock)
+    assert [violation.check for violation in violations] == ['compiled-runner-contract']
+    assert 'public Pax harness' in violations[0].message
+
+
+def test_compiled_runner_contract_rejects_the_variable_of_older_locks(tmp_path: Path):
+    """A new lock must read `GH_AW_REFUSELESS_MODEL` with the DeepSeek V4.1 Flash default, not older variables."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        _PUBLIC_ENGINE_LOCK.replace(
+            "openai/${{ vars.GH_AW_REFUSELESS_MODEL || 'deepseek-v4.1-flash-fast' }}",
+            'anthropic/${{ vars.GH_AW_ZAI_MODEL }}',
+        ),
+    )
+    violations = check_compiled_runner_contract(lock)
+    assert [violation.check for violation in violations] == ['compiled-runner-contract']
+    assert (
+        "the Refuseless model from `vars.GH_AW_REFUSELESS_MODEL` (default `'deepseek-v4.1-flash-fast'`), selected through OpenAI"
+        in violations[0].message
     )
 
+
+@pytest.mark.parametrize('version', ['0.72.0', '0.73.0', '0.76.1', 'invalid'])
+def test_compiled_runner_contract_allows_compatible_runtime_upgrades(tmp_path: Path, version: str):
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace('0.76.0', version))
+    violations = check_compiled_runner_contract(lock)
+    assert bool(violations) == (version in {'0.72.0', 'invalid'})
+
+
+@pytest.mark.parametrize(
+    'credential',
+    [
+        pytest.param('${{ secrets.ZAI_API_KEY }}', id='retired-zai-key'),
+        pytest.param('${{ secrets.OPENCODE_API_KEY }}', id='another-secret'),
+    ],
+)
+def test_compiled_runner_contract_requires_the_refuseless_key(tmp_path: Path, credential: str):
+    """The proxy gets the Refuseless key, never a retired key or another secret."""
+    workflow = yaml.safe_load(_PUBLIC_ENGINE_LOCK)
+    workflow['jobs']['agent']['steps'][0]['env']['OPENAI_API_KEY'] = credential
+    lock = _write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow))
+    violations = check_compiled_runner_contract(lock)
+    assert [violation.check for violation in violations] == ['compiled-runner-contract']
+    assert 'injection of the Refuseless key at the provider proxy' in violations[0].message
+
+
+@pytest.mark.parametrize(
+    'credential',
+    [
+        pytest.param('${{ secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY }}', id='codex-fallback'),
+        pytest.param('${{ secrets.OPENAI_API_KEY }}', id='openai-key'),
+    ],
+)
+def test_compiled_runner_contract_rejects_leaked_codex_or_openai_secrets(tmp_path: Path, credential: str):
+    """`universal-llm-consumer` must not pass `CODEX_API_KEY` or `OPENAI_API_KEY` secrets to Refuseless."""
+    workflow = yaml.safe_load(_PUBLIC_ENGINE_LOCK)
+    workflow['jobs']['agent']['steps'][0]['env']['CODEX_API_KEY'] = credential
+    lock = _write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow))
+    violations = check_compiled_runner_contract(lock)
+    assert [violation.check for violation in violations] == ['compiled-runner-contract']
+    assert 'isolation from repository `CODEX_API_KEY` and `OPENAI_API_KEY` secrets' in violations[0].message
+
+
+@pytest.mark.parametrize(
+    ('old', 'new', 'expected_text'),
+    [
+        pytest.param(
+            'https://api.refuseless.com/v1',
+            'https://api.openai.com/v1',
+            'the compile-time Refuseless `OPENAI_BASE_URL`',
+            id='wrong-base-url',
+        ),
+        pytest.param('--openai-api-base-path /v1', '', 'the `/v1` api-proxy base path', id='missing-base-path'),
+    ],
+)
+def test_compiled_runner_contract_requires_the_refuseless_base_url_and_path(
+    tmp_path: Path, old: str, new: str, expected_text: str
+):
+    """The proxy must target `https://api.refuseless.com/v1` with `--openai-api-base-path /v1`."""
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
+    violations = check_compiled_runner_contract(lock)
+    assert [violation.check for violation in violations] == ['compiled-runner-contract']
+    assert expected_text in violations[0].message
+
+
+@pytest.mark.parametrize('variable', ['GH_AW_PROTECTED_SESSION_CAPTURE', 'GH_AW_PROTECTED_CAPTURE_ID'])
+def test_compiled_runner_contract_requires_protected_capture(tmp_path: Path, variable: str):
+    workflow = yaml.safe_load(_PUBLIC_ENGINE_LOCK)
+    del workflow['jobs']['agent']['steps'][0]['env'][variable]
+    lock = _write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow))
+    violations = check_compiled_runner_contract(lock)
+    assert [violation.check for violation in violations] == ['compiled-runner-contract']
+    assert 'native protected session capture' in violations[0].message
+
+
+@pytest.mark.parametrize('variable', ['PAI_RESULT_METADATA', 'PAI_OTEL_EXPORT_PATH'])
+def test_compiled_runner_contract_requires_policy_observability(tmp_path: Path, variable: str):
+    """Compiling must retain the policy's authenticated outcome and private span path."""
+    workflow = yaml.safe_load(_PUBLIC_ENGINE_LOCK)
+    del workflow['jobs']['agent']['steps'][0]['env'][variable]
+    lock = _write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow))
+    violations = check_compiled_runner_contract(lock)
+    assert [violation.check for violation in violations] == ['compiled-runner-contract']
+
+
+@pytest.mark.parametrize('pythonpath', [None, '/tmp/other-policy'])
+def test_compiled_runner_contract_rejects_an_unavailable_policy(tmp_path: Path, pythonpath: str | None):
+    workflow = yaml.safe_load(_PUBLIC_ENGINE_LOCK)
+    env = workflow['jobs']['agent']['steps'][0]['env']
+    if pythonpath is None:
+        del env['PYTHONPATH']
+    else:
+        env['PYTHONPATH'] = pythonpath
+    lock = _write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow))
     violations = check_compiled_runner_contract(lock)
 
-    assert [v.check for v in violations] == ['compiled-runner-contract']
-    assert '`mcp__safeoutputs`' in violations[0].message
+    assert [violation.check for violation in violations] == ['compiled-runner-contract']
+    assert 'staged workflow-policy import path' in violations[0].message
 
 
-def test_compiled_runner_contract_accepts_the_supported_interface(tmp_path: Path):
-    lock = _write(
-        tmp_path / 'w.lock.yml',
-        """
-jobs:
-  agent:
-    steps:
-      - name: Run agent
-        run: >-
-          awf -- /bin/bash -c '/tmp/gh-aw/bin/pydantic-ai-runner-launch
-          --allowed-tools "Read,mcp__safeoutputs"
-          --output-format stream-json
-          --mcp-config mcp-servers.json'
-""",
+@pytest.mark.parametrize(
+    'command',
+    [
+        "echo 'pydantic-ai_harness.cjs pax --exclude-env OPENAI_API_KEY'\nawf -- /tmp/legacy-launcher",
+        'awf -- /bin/bash -c \'echo "--exclude-env OPENAI_API_KEY"; node /tmp/gh-aw/actions/pydantic-ai_harness.cjs pax\'',
+        'awf --exclude-env OPENAI_API_KEY -- /bin/bash -c \'echo "pydantic-ai_harness.cjs pax"; /tmp/legacy-launcher\'',
+        '# pydantic-ai_harness.cjs pax --exclude-env OPENAI_API_KEY\nawf -- /tmp/legacy-launcher',
+        "awf -- /bin/bash -c 'node /tmp/gh-aw/actions/pydantic-ai_harness.cjs pax' --exclude-env OPENAI_API_KEY",
+    ],
+)
+def test_compiled_runner_contract_rejects_decoy_command_text(tmp_path: Path, command: str):
+    """Only executed commands and outer AWF arguments establish the contract."""
+    workflow = yaml.safe_load(_PUBLIC_ENGINE_LOCK)
+    workflow['jobs']['agent']['steps'][0]['run'] = command
+    lock = _write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow))
+    assert [v.check for v in check_compiled_runner_contract(lock)] == ['compiled-runner-contract']
+
+
+@pytest.mark.parametrize('lock', sorted((Path(__file__).parent.parent / 'workflows').glob('pydantic-ai-*.lock.yml')))
+def test_each_workflow_exports_primary_and_detector_telemetry(lock: Path):
+    """Every GLM producer receives compiled telemetry and verified accounting."""
+    workflow = yaml.safe_load(lock.read_text(encoding='utf-8'))
+    assert workflow['env']['OTEL_EXPORTER_OTLP_ENDPOINT']
+    assert workflow['env']['OTEL_EXPORTER_OTLP_HEADERS']
+    detector_tools = next(step for step in workflow['jobs']['detection']['steps'] if step.get('id') == 'detector_tools')
+    assert detector_tools['with']['vibe'] == "${{ contains(vars.PR_REVIEW_MODEL_CHAIN, '\"mistral/') }}"
+    detector = next(
+        step for step in workflow['jobs']['detection']['steps'] if step.get('id') == 'detection_agentic_execution'
     )
-
-    assert check_compiled_runner_contract(lock) == []
+    assert 'gh_aw_opencode_detect.py' in detector['run']
+    assert detector['env']['OPENCODE_API_KEY'] == '${{ secrets.OPENCODE_API_KEY }}'
+    assert detector['env']['OPENCODE_API_KEY_2'] == '${{ secrets.OPENCODE_API_KEY_2 }}'
+    assert detector['env']['REFUSELESS_API_KEY'] == '${{ secrets.REFUSELESS_API_KEY }}'
+    assert 'ZAI_API_KEY' not in detector['env']
+    assert detector['env']['MISTRAL_API_KEY'] == '${{ secrets.MISTRAL_API_KEY }}'
+    assert detector['env']['MISTRAL_API_KEY_2'] == '${{ secrets.MISTRAL_API_KEY_2 }}'
+    assert detector['env']['PR_REVIEW_MODEL_CHAIN'] == '${{ vars.PR_REVIEW_MODEL_CHAIN }}'
+    assert detector['env']['LOGFIRE_TOKEN'] == '${{ secrets.LOGFIRE_TOKEN }}'
+    assert detector['env']['LOGFIRE_URL'] == '${{ vars.LOGFIRE_URL }}'
+    assert 'DEEPINFRA_API_KEY' not in detector['env']
+    assert detector['continue-on-error'] is True
+    reporter = next(
+        step
+        for step in workflow['jobs']['detection']['steps']
+        if step.get('name') == 'Report detector usage and outcome'
+    )
+    assert reporter['if'] == "always() && steps.detection_guard.outputs.run_detection == 'true'"
+    assert reporter['env']['DETECTOR_OUTCOME'] == '${{ steps.detection_agentic_execution.outcome }}'
+    assert reporter['env']['DETECTOR_JOB_STATUS'] == '${{ job.status }}'
+    assert reporter['env']['OTEL_SERVICE_NAME'] == 'gh-aw.threat-detection'
+    assert reporter['continue-on-error'] is True
+    assert 'gh-aw.detector.result' in reporter['with']['script']
+    configs = compiled_awf_configs(lock)
+    assert len(configs) == 1
+    for config in configs:
+        proxy = config['apiProxy']
+        assert isinstance(proxy, dict)
+        assert proxy['providers']
+        assert proxy['defaultAiCreditsPricing']
+        network: dict[str, object] = TypeAdapter(dict[str, object]).validate_python(config['network'])
+        domains = network['allowDomains']
+        assert isinstance(domains, list)
+        assert all(
+            host in domains
+            for host in (
+                'logfire-api.pydantic.dev',
+                'logfire-eu.pydantic.dev',
+                'logfire-us.pydantic.dev',
+                'logfire-api.pydantic.info',
+                'logfire-eu.pydantic.info',
+                'logfire-us.pydantic.info',
+            )
+        )
+    assert check_ai_credits_accounting(lock) == []
 
 
 # --- AWF binary pin (the #8041 skew) ------------------------------------------
@@ -806,7 +1328,59 @@ jobs:
     assert 'GH_AW_INFO_AWF_VERSION' in violations[0].message
 
 
+@pytest.mark.parametrize('schema_version', ['v0.28.31', 'v0.28.44'])
+def test_awf_binary_version_compares_the_schema_when_info_is_empty(tmp_path: Path, schema_version: str):
+    """Custom engines emit an empty info version; their actual config supplies the reference."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        f"""
+jobs:
+  agent:
+    steps:
+      - name: Setup Scripts
+        env:
+          GH_AW_INFO_AWF_VERSION: ""
+      - name: Install AWF binary
+        run: bash "${{RUNNER_TEMP}}/gh-aw/actions/install_awf_binary.sh" v0.28.31
+      - name: Write firewall config
+        run: >-
+          printf '%s' '{{"$schema":"https://github.com/github/gh-aw-firewall/releases/download/{schema_version}/config.schema.json"}}'
+""",
+    )
+
+    violations = check_awf_binary_version(lock)
+
+    if schema_version == 'v0.28.31':
+        assert violations == []
+    else:
+        assert [v.check for v in violations] == ['awf-binary-version']
+        assert 'v0.28.31' in violations[0].message
+        assert 'v0.28.44' in violations[0].message
+        assert 'Recompile with a gh-aw release' in violations[0].message
+
+
 # --- AI-credits accounting (the overlay that 403'd every agent job) -----------
+
+
+@pytest.mark.parametrize('per_million', [False, True])
+@pytest.mark.parametrize('stale_fallback', [False, True])
+def test_ai_credits_accounting_checks_refuseless_overlay_units(tmp_path: Path, per_million: bool, stale_fallback: bool):
+    """The same published rates use different units in the two pricing settings."""
+    unit = 1 if per_million else 1_000_000
+    models: dict[str, object] = {
+        'deepseek-v4.1-flash-fast': {'cost': {'input': 0.01 / unit, 'cache_read': 0.002 / unit, 'output': 0.08 / unit}}
+    }
+    config: dict[str, object] = {
+        'apiProxy': {
+            'defaultAiCreditsPricing': {'input': 1.4, 'cachedInput': 0.26, 'output': 4.4}
+            if stale_fallback
+            else {'input': 0.01, 'cachedInput': 0.002, 'output': 0.08},
+            'providers': {'openai': {'models': models}},
+        }
+    }
+    workflow: dict[str, object] = {'jobs': {'agent': {'steps': [{'run': f"printf '%s' '{json.dumps(config)}'"}]}}}
+    lock = _write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow))
+    assert bool(check_ai_credits_accounting(lock)) is (per_million or stale_fallback)
 
 
 def test_ai_credits_accounting_rejects_a_priced_model_in_the_awf_config(tmp_path: Path):
@@ -862,6 +1436,177 @@ jobs:
     )
 
     assert check_ai_credits_accounting(lock) == []
+
+
+# --- daily AI-credits guardrail (the artifact scan that drained `GITHUB_TOKEN`) -
+
+
+def test_daily_aic_guardrail_rejects_the_compiled_default(tmp_path: Path):
+    """The shape every lock carried before `max-daily-ai-credits: -1`, as gh-aw v0.86 compiles it."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        """
+jobs:
+  activation:
+    env:
+      GH_AW_MAX_DAILY_AI_CREDITS: ${{ vars.GH_AW_DEFAULT_MAX_DAILY_AI_CREDITS || '5000' }}
+    steps:
+      - name: Check daily workflow token guardrail
+        id: daily-effective-workflow-guardrail
+        if: ${{ env.GH_AW_MAX_DAILY_AI_CREDITS != '' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { main } = require('${{ runner.temp }}/gh-aw/actions/check_daily_aic_workflow_guardrail.cjs');
+            await main();
+""",
+    )
+
+    violations = check_daily_aic_guardrail(lock)
+
+    assert [v.check for v in violations] == ['daily-aic-guardrail']
+    assert '`max-daily-ai-credits: -1`' in violations[0].message
+
+
+def test_daily_aic_guardrail_rejects_the_renamed_step_after_a_compiler_upgrade(tmp_path: Path):
+    """gh-aw v0.92.6 compiles the step under a new id; it still runs the same guardrail script."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        """
+jobs:
+  activation:
+    steps:
+      - name: Check daily workflow token guardrail
+        id: daily-ai-credits-workflow-guardrail
+        if: ${{ env.GH_AW_MAX_DAILY_AI_CREDITS != '' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const path = require('path');
+            const actionsDir = path.join(process.env.RUNNER_TEMP, 'gh-aw', 'actions');
+            const { main } = require(path.join(actionsDir, 'check_daily_aic_workflow_guardrail.cjs'));
+            await main();
+""",
+    )
+
+    assert [v.check for v in check_daily_aic_guardrail(lock)] == ['daily-aic-guardrail']
+
+
+def test_daily_aic_guardrail_rejects_a_disable_set_only_in_an_import(tmp_path: Path):
+    """An imported `-1` drops the threshold env but still compiles the step."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        """
+jobs:
+  activation:
+    steps:
+      - name: Check daily workflow token guardrail
+        id: daily-effective-workflow-guardrail
+        if: ${{ env.GH_AW_MAX_DAILY_AI_CREDITS != '' }}
+        with:
+          script: |
+            const { main } = require('${{ runner.temp }}/gh-aw/actions/check_daily_aic_workflow_guardrail.cjs');
+""",
+    )
+
+    assert [v.check for v in check_daily_aic_guardrail(lock)] == ['daily-aic-guardrail']
+
+
+def test_daily_aic_guardrail_accepts_a_lock_without_the_step(tmp_path: Path):
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        """
+jobs:
+  activation:
+    steps:
+      - name: Check workflow lock file
+        id: check-lock-file
+        with:
+          script: |
+            const { main } = require('${{ runner.temp }}/gh-aw/actions/check_workflow_timestamp_api.cjs');
+""",
+    )
+
+    assert check_daily_aic_guardrail(lock) == []
+
+
+# --- engine wrapper `sys.path` order (the pre-#12818 engine pin, #12815) --------
+
+
+def _harness_lock(resolve_agent: str) -> str:
+    """The harness step every lock compiles, around the wrapper's `PAI_AGENT` import branch."""
+    return f"""
+jobs:
+  agent:
+    steps:
+      - name: Write Pydantic AI harness script
+        run: |
+          cat <<'GHAW_HARNESS_SCRIPT_3c7b9f1a_EOF' > "${{RUNNER_TEMP}}/gh-aw/actions/pydantic-ai_harness.cjs"
+          const AGENT_MODULE = `import importlib
+          import os
+          import sys
+
+          _configured_agent = os.environ.get('PAI_AGENT', '').strip()
+          if _configured_agent:
+{resolve_agent}
+              agent = getattr(importlib.import_module(_module_name), _attribute)
+          `;
+          const DEFAULT_AGENT = "gh_aw_agent:agent";
+          GHAW_HARNESS_SCRIPT_3c7b9f1a_EOF
+"""
+
+
+def test_engine_sys_path_order_rejects_the_pre_12818_wrapper(tmp_path: Path):
+    """The wrapper every lock compiled from engine revision `764a75c329`."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        _harness_lock(
+            """\
+              sys.path.insert(0, os.getcwd())
+              _module_name, _separator, _attribute = _configured_agent.rpartition(':')"""
+        ),
+    )
+
+    violations = check_engine_sys_path_order(lock)
+
+    assert [v.check for v in violations] == ['engine-sys-path-order']
+    assert '#12818' in violations[0].message
+
+
+def test_engine_sys_path_order_rejects_the_pre_12818_wrapper_in_a_double_quoted_run(tmp_path: Path):
+    """A double-quoted `run` escapes the wrapper's line breaks, so only the parsed step has statement lines."""
+    run = (
+        'cat <<\'GHAW_HARNESS_SCRIPT_EOF\' > "${RUNNER_TEMP}/gh-aw/actions/pydantic-ai_harness.cjs"\n'
+        'const AGENT_MODULE = `import os\nimport sys\n\nsys.path.insert(0, os.getcwd())\n`;\n'
+        'GHAW_HARNESS_SCRIPT_EOF\n'
+    )
+    lock = _write(tmp_path / 'w.lock.yml', f'jobs:\n  agent:\n    steps:\n      - run: {json.dumps(run)}\n')
+
+    assert [v.check for v in check_engine_sys_path_order(lock)] == ['engine-sys-path-order']
+
+
+def test_engine_sys_path_order_accepts_the_12818_wrapper(tmp_path: Path):
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        _harness_lock(
+            """\
+              _module_name, _separator, _attribute = _configured_agent.rpartition(':')
+              # The checkout joins sys.path, after installed packages, only when nothing installed has the target's
+              # top-level name. sys.path.insert(0, ...) would put it first.
+              _top_level = _module_name.partition('.')[0]
+              if _top_level not in sys.modules and find_spec(_top_level) is None:
+                  sys.path.append(os.getcwd())"""
+        ),
+    )
+
+    assert check_engine_sys_path_order(lock) == []
+
+
+def test_engine_sys_path_order_rejects_a_lock_without_the_wrapper(tmp_path: Path):
+    """A renamed wrapper must fail the check rather than leave it passing on nothing."""
+    lock = _write(tmp_path / 'w.lock.yml', _harness_lock('').replace('const AGENT_MODULE', 'const WRAPPER'))
+
+    assert [v.check for v in check_engine_sys_path_order(lock)] == ['engine-sys-path-order']
 
 
 def test_compiler_version_compatibility_rejects_a_blocked_version(tmp_path: Path):
@@ -1087,6 +1832,49 @@ def test_main_exits_nonzero_and_prints_each_violation(
     assert '1 agentic-workflow policy violation(s).' in err
 
 
+def test_refuseless_workflow_requires_logfire_import(tmp_path: Path):
+    workflows = tmp_path / '.github' / 'workflows'
+    source = _write(
+        workflows / 'pydantic-ai-bug-hunter.md',
+        '---\nimports:\n  - shared/engine-refuseless.md\n---\nPrompt\n',
+    )
+    lock = _write(source.with_suffix('.lock.yml'), 'env: {}\n')
+
+    assert {violation.check for violation in check_logfire_wiring(workflows)} == {
+        'logfire-import',
+        'logfire-compiled',
+        'logfire-network',
+    }
+
+    _write(
+        source,
+        source.read_text(encoding='utf-8').replace(
+            '  - shared/engine-refuseless.md', '  - shared/engine-refuseless.md\n  - shared/otel-logfire.md'
+        ),
+    )
+    compiled_lock = """env:
+  OTEL_EXPORTER_OTLP_ENDPOINT: https://logfire-api.pydantic.dev
+  OTEL_EXPORTER_OTLP_HEADERS: Authorization=${{ secrets.LOGFIRE_TOKEN }}
+  GH_AW_OTLP_ENDPOINTS: '[{"url":"https://logfire-api.pydantic.dev"}]'
+jobs:
+  agent:
+    steps:
+      - env:
+          GH_AW_ALLOWED_DOMAINS: logfire-api.pydantic.dev,logfire-eu.pydantic.dev,logfire-us.pydantic.dev,logfire-api.pydantic.info,logfire-eu.pydantic.info,logfire-us.pydantic.info
+"""
+    _write(lock, compiled_lock)
+    assert check_logfire_wiring(workflows) == []
+
+    _write(lock, compiled_lock.replace(',logfire-us.pydantic.info', ''))
+    assert [violation.check for violation in check_logfire_wiring(workflows)] == ['logfire-network']
+
+    _write(lock, 'env:\n  OTEL_EXPORTER_OTLP_ENDPOINT: https://logfire-api.pydantic.dev\n')
+    assert {violation.check for violation in check_logfire_wiring(workflows)} == {
+        'logfire-compiled',
+        'logfire-network',
+    }
+
+
 # --- the live repository ------------------------------------------------------
 
 
@@ -1136,41 +1924,40 @@ def test_provider_engine_config_rejects_drift_from_shared_values(tmp_path: Path)
     workflows = tmp_path / '.github' / 'workflows'
     shared = workflows / 'shared'
     engine = _write(
-        shared / 'engine-zai.md',
+        shared / 'engine-refuseless.md',
         """---
 engine:
   env:
-    ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic
-    ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
+    OPENAI_BASE_URL: https://api.refuseless.com/v1
+    OPENAI_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
 safe-outputs:
   threat-detection:
     engine:
       env:
-        ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic
-        ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
+        OPENAI_BASE_URL: https://api.refuseless.com/v1
+        OPENAI_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
 ---
 """,
     )
-    _write(shared / 'provider-health.md', '---\n# provider health\n---\n')
     local = _write(
         workflows / 'pydantic-ai-local.md',
-        '---\nengine:\n  env:\n    ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic\n'
-        '    ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}\n---\nPrompt\n',
+        '---\nengine:\n  env:\n    OPENAI_BASE_URL: https://api.refuseless.com/v1\n'
+        '    OPENAI_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}\n---\nPrompt\n',
     )
 
-    alternate_endpoint = 'https://provider.example/api/anthropic'
+    alternate_endpoint = 'https://provider.example/v1'
     alternate_credential = '${{ secrets.CURRENT_PROVIDER_API_KEY }}'
     _write(
         engine,
         engine.read_text(encoding='utf-8')
-        .replace('https://api.z.ai/api/anthropic', alternate_endpoint)
-        .replace('${{ secrets.ZAI_API_KEY }}', alternate_credential),
+        .replace('https://api.refuseless.com/v1', alternate_endpoint)
+        .replace('${{ secrets.REFUSELESS_API_KEY }}', alternate_credential),
     )
     _write(
         local,
         local.read_text(encoding='utf-8')
-        .replace('https://api.z.ai/api/anthropic', alternate_endpoint)
-        .replace('${{ secrets.ZAI_API_KEY }}', alternate_credential),
+        .replace('https://api.refuseless.com/v1', alternate_endpoint)
+        .replace('${{ secrets.REFUSELESS_API_KEY }}', alternate_credential),
     )
 
     assert check_provider_engine_config(workflows) == []
@@ -1178,9 +1965,9 @@ safe-outputs:
     _write(
         engine,
         engine.read_text(encoding='utf-8').replace(
-            'safe-outputs:\n  threat-detection:\n    engine:\n      env:\n        ANTHROPIC_BASE_URL: '
+            'safe-outputs:\n  threat-detection:\n    engine:\n      env:\n        OPENAI_BASE_URL: '
             + alternate_endpoint,
-            'safe-outputs:\n  threat-detection:\n    engine:\n      env:\n        ANTHROPIC_BASE_URL: https://provider.example/anthropic',
+            'safe-outputs:\n  threat-detection:\n    engine:\n      env:\n        OPENAI_BASE_URL: https://provider.example/v2',
             1,
         ),
     )
@@ -1189,8 +1976,8 @@ safe-outputs:
     _write(
         engine,
         engine.read_text(encoding='utf-8').replace(
-            'safe-outputs:\n  threat-detection:\n    engine:\n      env:\n        ANTHROPIC_BASE_URL: https://provider.example/anthropic',
-            'safe-outputs:\n  threat-detection:\n    engine:\n      env:\n        ANTHROPIC_BASE_URL: '
+            'safe-outputs:\n  threat-detection:\n    engine:\n      env:\n        OPENAI_BASE_URL: https://provider.example/v2',
+            'safe-outputs:\n  threat-detection:\n    engine:\n      env:\n        OPENAI_BASE_URL: '
             + alternate_endpoint,
             1,
         ),
@@ -1201,15 +1988,15 @@ safe-outputs:
     _write(local, local.read_text(encoding='utf-8').replace('${{ secrets.OTHER_API_KEY }}', alternate_credential))
     _write(
         local,
-        local.read_text(encoding='utf-8').replace(alternate_endpoint, 'https://provider.example/anthropic'),
+        local.read_text(encoding='utf-8').replace(alternate_endpoint, 'https://provider.example/v2'),
     )
     assert 'provider-engine-config' in {violation.check for violation in check_provider_engine_config(workflows)}
 
     _write(
         engine,
         engine.read_text(encoding='utf-8').replace(
-            'ANTHROPIC_API_KEY: ' + alternate_credential,
-            'ANTHROPIC_API_KEY: ""',
+            'OPENAI_API_KEY: ' + alternate_credential,
+            'OPENAI_API_KEY: ""',
             1,
         ),
     )
@@ -1217,9 +2004,7 @@ safe-outputs:
 
     _write(
         engine,
-        engine.read_text(encoding='utf-8').replace(
-            'ANTHROPIC_BASE_URL: ' + alternate_endpoint, 'ANTHROPIC_BASE_URL: ""', 1
-        ),
+        engine.read_text(encoding='utf-8').replace('OPENAI_BASE_URL: ' + alternate_endpoint, 'OPENAI_BASE_URL: ""', 1),
     )
     assert 'provider-engine-config' in {violation.check for violation in check_provider_engine_config(workflows)}
 
@@ -1228,18 +2013,18 @@ def test_provider_engine_config_checks_workflow_local_threat_detection(tmp_path:
     workflows = tmp_path / '.github' / 'workflows'
     shared = workflows / 'shared'
     _write(
-        shared / 'engine-zai.md',
+        shared / 'engine-refuseless.md',
         """---
 engine:
   env:
-    ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic
-    ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
+    OPENAI_BASE_URL: https://api.refuseless.com/v1
+    OPENAI_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
 safe-outputs:
   threat-detection:
     engine:
       env:
-        ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic
-        ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
+        OPENAI_BASE_URL: https://api.refuseless.com/v1
+        OPENAI_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
 ---
 """,
     )
@@ -1250,8 +2035,8 @@ safe-outputs:
   threat-detection:
     engine:
       env:
-        ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic
-        ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
+        OPENAI_BASE_URL: https://api.refuseless.com/v1
+        OPENAI_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
 ---
 Prompt
 """,
@@ -1263,378 +2048,34 @@ Prompt
     matching_config = local.read_text(encoding='utf-8')
     _write(
         local,
-        matching_config.replace('https://api.z.ai/api/anthropic', 'https://provider.example/api/anthropic'),
+        matching_config.replace('https://api.refuseless.com/v1', 'https://provider.example/v1'),
     )
     assert 'provider-engine-config' in {violation.check for violation in check_provider_engine_config(workflows)}
 
-    _write(local, matching_config.replace('secrets.ZAI_API_KEY', 'secrets.OTHER_API_KEY'))
+    _write(local, matching_config.replace('secrets.REFUSELESS_API_KEY', 'secrets.OTHER_API_KEY'))
     assert 'provider-engine-config' in {violation.check for violation in check_provider_engine_config(workflows)}
 
 
-def test_provider_health_wiring_requires_the_shared_gate_and_compiled_activation_dependency(tmp_path: Path):
+def test_provider_engine_config_accepts_a_disabled_shared_detection_engine(tmp_path: Path):
+    """The shared OpenCode detector replaces gh-aw's detection engine, so it has no provider endpoint."""
     workflows = tmp_path / '.github' / 'workflows'
-    source = _write(
-        workflows / 'pydantic-ai-mini.md',
-        '---\nname: Z.AI\nimports:\n  - shared/engine-zai.md\nif: true\n---\nPrompt\n',
-    )
-    lock = _write(
-        source.with_suffix('.lock.yml'),
-        """
-jobs:
-  activation:
-    needs: [pre_activation]
-  provider_health:
-    needs: [activation]
-""",
-    )
-
-    violations = check_provider_health_wiring(workflows)
-
-    assert {violation.check for violation in violations} == {
-        'provider-health-import',
-        'provider-health-prompt',
-        'provider-health-gate',
-        'provider-health-reporting',
-        'provider-health-activation-needs',
-        'provider-health-activation-if',
-        'provider-health-job-order',
-    }
-    assert all(violation.path in (str(source), str(lock)) for violation in violations)
-
-
-def test_provider_health_readiness_must_be_required_in_every_or_branch(tmp_path: Path):
-    workflows = tmp_path / '.github' / 'workflows'
-    source = _write(
-        workflows / 'pydantic-ai-mini.md',
-        """---
-name: Z.AI
-imports:
-  - shared/engine-zai.md
-  - shared/provider-health.md
-if: ${{ needs.provider_health.outputs.ready == 'true' }}
-safe-outputs:
-  report-failure-as-issue: false
-  noop:
-    report-as-issue: false
----
-Readiness: ${{ needs.provider_health.outputs.ready }}
-""",
-    )
-    lock = _write(
-        source.with_suffix('.lock.yml'),
-        """jobs:
-  activation:
-    needs: [provider_health]
-    if: needs.provider_health.outputs.ready == 'true'
-  provider_health:
-    needs: [pre_activation]
-""",
-    )
-
-    assert check_provider_health_wiring(workflows) == []
-
-    source.write_text(
-        source.read_text(encoding='utf-8').replace(
-            "if: ${{ needs.provider_health.outputs.ready == 'true' }}",
-            "if: ${{ needs.provider_health.outputs.ready == 'true' || true }}",
-            1,
-        ),
-        encoding='utf-8',
-    )
-    assert [violation.check for violation in check_provider_health_wiring(workflows)] == ['provider-health-gate']
-
-    source.write_text(
-        source.read_text(encoding='utf-8').replace(
-            "needs.provider_health.outputs.ready == 'true' || true",
-            "needs.provider_health.outputs.ready == 'true'",
-            1,
-        ),
-        encoding='utf-8',
-    )
-    lock.write_text(
-        lock.read_text(encoding='utf-8').replace(
-            "needs.provider_health.outputs.ready == 'true'",
-            "needs.provider_health.outputs.ready == 'true' || true",
-            1,
-        ),
-        encoding='utf-8',
-    )
-    assert [violation.check for violation in check_provider_health_wiring(workflows)] == [
-        'provider-health-activation-if'
-    ]
-
-
-def test_provider_health_identity_is_shared_and_stable_for_workflow_run_retries(tmp_path: Path):
-    workflows = tmp_path / '.github' / 'workflows'
-    shared = workflows / 'shared'
-    task_key = (
-        '${{ github.workflow }}:${{ github.event_name }}:${{ github.event.workflow_run.head_branch }}:'
-        "${{ github.event.workflow_run.head_sha }}:${{ (github.event_name == 'workflow_dispatch' && github.run_id) || '' }}"
-    )
     engine = _write(
-        shared / 'engine-zai.md',
-        f'engine:\n  env:\n    GITHUB_WORKFLOW: ${{{{ github.workflow }}}}\n'
-        f'    PYDANTIC_AI_TRIGGER_EVENT: ${{{{ github.event_name }}}}\n'
-        f'    PYDANTIC_AI_RUN_ATTEMPT: ${{{{ github.run_attempt }}}}\n    PYDANTIC_AI_TASK_KEY: {task_key}\n',
-    )
-    health = _write(
-        shared / 'provider-health.md',
-        f'job:\n  env:\n    PYDANTIC_AI_RUN_ATTEMPT: ${{{{ github.run_attempt }}}}\n'
-        f'    PYDANTIC_AI_TASK_KEY: {task_key}\n',
-    )
-
-    assert check_provider_health_identity(workflows) == []
-    expression = re.search(r'^\s*PYDANTIC_AI_TASK_KEY: (.*)$', engine.read_text(), re.MULTILINE)
-    assert expression is not None
-    assert expression.group(1).count('github.run_id') == 1
-    assert "github.event_name == 'workflow_dispatch' && github.run_id" in expression.group(1)
-    assert 'github.run_attempt' not in expression.group(1)
-
-    health_text = health.read_text(encoding='utf-8')
-    _write(health, health_text.replace('    PYDANTIC_AI_RUN_ATTEMPT: ${{ github.run_attempt }}\n', '', 1))
-    assert [violation.check for violation in check_provider_health_identity(workflows)] == ['provider-health-identity']
-    _write(
-        health,
-        health_text.replace(
-            '    PYDANTIC_AI_RUN_ATTEMPT: ${{ github.run_attempt }}',
-            '    PYDANTIC_AI_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}',
-            1,
-        ),
-    )
-    assert [violation.check for violation in check_provider_health_identity(workflows)] == ['provider-health-identity']
-    unstable_task_key = f'{task_key}:${{{{ github.run_attempt }}}}'
-    _write(engine, engine.read_text().replace(task_key, unstable_task_key, 1))
-    _write(health, health_text.replace(task_key, unstable_task_key, 1))
-    assert [violation.check for violation in check_provider_health_identity(workflows)] == [
-        'provider-health-task-stability'
-    ]
-
-
-def test_provider_health_identity_rejects_gate_shim_drift(tmp_path: Path):
-    workflows = tmp_path / '.github' / 'workflows'
-    shared = workflows / 'shared'
-    _write(
-        shared / 'engine-zai.md',
-        'engine:\n  env:\n    GITHUB_WORKFLOW: ${{ github.workflow }}\n'
-        '    PYDANTIC_AI_TRIGGER_EVENT: ${{ github.event_name }}\n'
-        '    PYDANTIC_AI_TASK_KEY: ${{ github.workflow }}: ${{ github.run_id }}\n',
-    )
-    _write(shared / 'provider-health.md', 'job:\n  env:\n    PYDANTIC_AI_TASK_KEY: ${{ github.workflow }}\n')
-
-    assert [violation.check for violation in check_provider_health_identity(workflows)] == ['provider-health-identity']
-
-
-def test_provider_health_identity_requires_run_attempt_for_local_engine_config(tmp_path: Path):
-    workflows = tmp_path / '.github' / 'workflows'
-    shared = workflows / 'shared'
-    task_key = (
-        '${{ github.workflow }}:${{ github.event_name }}:${{ github.event.workflow_run.head_branch }}:'
-        "${{ github.event.workflow_run.head_sha }}:${{ (github.event_name == 'workflow_dispatch' && github.run_id) || '' }}"
-    )
-    _write(
-        shared / 'engine-zai.md',
-        f'engine:\n  env:\n    GITHUB_WORKFLOW: ${{{{ github.workflow }}}}\n'
-        f'    PYDANTIC_AI_TRIGGER_EVENT: ${{{{ github.event_name }}}}\n'
-        f'    PYDANTIC_AI_RUN_ATTEMPT: ${{{{ github.run_attempt }}}}\n    PYDANTIC_AI_TASK_KEY: {task_key}\n',
-    )
-    _write(
-        shared / 'provider-health.md',
-        f'job:\n  env:\n    PYDANTIC_AI_RUN_ATTEMPT: ${{{{ github.run_attempt }}}}\n'
-        f'    PYDANTIC_AI_TASK_KEY: {task_key}\n',
-    )
-    local = _write(
-        workflows / 'pydantic-ai-local.md',
-        f'---\nengine:\n  env:\n    ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic\n'
-        f'    GITHUB_WORKFLOW: ${{{{ github.workflow }}}}\n'
-        f'    PYDANTIC_AI_TRIGGER_EVENT: ${{{{ github.event_name }}}}\n'
-        f'    PYDANTIC_AI_TASK_KEY: {task_key}\n---\nPrompt\n',
-    )
-
-    assert [violation.path for violation in check_provider_health_identity(workflows)] == [str(local)]
-    local.write_text(
-        local.read_text(encoding='utf-8').replace(
-            '    PYDANTIC_AI_TASK_KEY:',
-            '    PYDANTIC_AI_RUN_ATTEMPT: ${{ github.run_attempt }}\n    PYDANTIC_AI_TASK_KEY:',
-            1,
-        ),
-        encoding='utf-8',
-    )
-    assert check_provider_health_identity(workflows) == []
-
-
-def test_provider_health_monitor_is_explicitly_scoped_and_cannot_recurse(tmp_path: Path):
-    workflows = tmp_path / '.github' / 'workflows'
-    _write(
-        workflows / 'pydantic-ai-a.md',
-        '---\nname: Agent A\nimports:\n  - shared/engine-zai.md\n---\nPrompt\n',
-    )
-    _write(
-        workflows / 'pydantic-ai-b.md',
-        '---\nname: Agent B\nimports:\n  - shared/engine-zai.md\n---\nPrompt\n',
-    )
-    monitor = _write(
-        workflows / 'agent-provider-health.yml',
-        """
-name: Agent Provider Health
-on:
-  workflow_run:
-    workflows: [Agent A, Agent B, Agent Provider Health]
-    types: [completed]
-  schedule: [{cron: '0 */6 * * *'}]
-  workflow_dispatch: {}
-concurrency:
-  group: provider-health
-  cancel-in-progress: false
-jobs:
-  monitor:
-    if: >-
-      github.repository == 'pydantic/pydantic-ai' &&
-      (github.event_name != 'workflow_run' ||
-       github.event.workflow_run.event != 'pull_request' ||
-       github.event.workflow_run.head_repository.full_name == github.repository)
-    env:
-      PYDANTIC_AI_RUN_ATTEMPT: ${{ github.run_attempt }}
-    permissions:
-      actions: read
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@sha
-        with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-          sparse-checkout: .github/scripts/agent_provider_health.py
-      - if: github.event_name == 'workflow_run'
-        uses: actions/download-artifact@sha
-        with:
-          name: agent
-      - if: github.event_name == 'workflow_run' && steps.agent-artifact.outcome != 'success'
-        run: |
-          mkdir -p agent
-          : > agent/agent-stdio.log
-      - if: github.event_name == 'workflow_run'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-        run: >-
-          python3 .github/scripts/agent_provider_health.py monitor
-          --run-attempt "$RUN_ATTEMPT"
-          --agent-artifact agent/agent-stdio.log
-      - if: github.event_name == 'schedule'
-        env:
-          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-        run: python3 .github/scripts/agent_provider_health.py monitor
-      - if: github.event_name == 'workflow_dispatch'
-        env:
-          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-        run: python3 .github/scripts/agent_provider_health.py monitor --recover-issue 1
+        workflows / 'shared' / 'engine-refuseless.md',
+        """---
+engine:
+  env:
+    OPENAI_BASE_URL: https://api.refuseless.com/v1
+    OPENAI_API_KEY: ${{ secrets.REFUSELESS_API_KEY }}
+safe-outputs:
+  threat-detection:
+    engine: false
+---
 """,
     )
+    assert check_provider_engine_config(workflows) == []
 
-    violations = check_provider_health_monitor(workflows)
-
-    assert [violation.check for violation in violations] == [
-        'provider-health-monitor-workflows',
-        'provider-health-monitor-recursion',
-        'provider-health-monitor-queue',
-    ]
-    assert all(violation.path == str(monitor) for violation in violations)
-
-    trusted_config = monitor.read_text(encoding='utf-8')
-    _write(
-        monitor,
-        trusted_config.replace(
-            'ref: ${{ github.event.repository.default_branch }}',
-            'ref: ${{ github.event.workflow_run.head_sha }}',
-            1,
-        ),
-    )
-    assert 'provider-health-monitor-trusted-checkout' in {
-        violation.check for violation in check_provider_health_monitor(workflows)
-    }
-    _write(
-        monitor,
-        trusted_config.replace(
-            'python3 .github/scripts/agent_provider_health.py monitor',
-            'python3 agent/agent-stdio.log',
-            1,
-        ),
-    )
-    assert 'provider-health-monitor-artifact-execution' in {
-        violation.check for violation in check_provider_health_monitor(workflows)
-    }
-    _write(
-        monitor,
-        trusted_config.replace(
-            "- if: github.event_name == 'schedule'\n        env:",
-            "- if: github.event_name == 'workflow_run'\n        env:",
-            1,
-        ),
-    )
-    assert 'provider-health-monitor-provider-event-scope' in {
-        violation.check for violation in check_provider_health_monitor(workflows)
-    }
-    _write(
-        monitor,
-        trusted_config.replace(
-            'python3 .github/scripts/agent_provider_health.py monitor\n'
-            '          --run-attempt "$RUN_ATTEMPT"\n'
-            '          --agent-artifact agent/agent-stdio.log',
-            'bash ./agent/payload',
-            1,
-        ),
-    )
-    assert 'provider-health-monitor-artifact-execution' in {
-        violation.check for violation in check_provider_health_monitor(workflows)
-    }
-    _write(
-        monitor,
-        trusted_config.replace(
-            '    env:\n      PYDANTIC_AI_RUN_ATTEMPT: ${{ github.run_attempt }}\n',
-            '',
-            1,
-        ),
-    )
-    assert 'provider-health-monitor-run-attempt' in {
-        violation.check for violation in check_provider_health_monitor(workflows)
-    }
-    _write(
-        monitor,
-        trusted_config.replace(
-            'RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}',
-            'RUN_ATTEMPT: ${{ github.run_attempt }}',
-            1,
-        ),
-    )
-    assert 'provider-health-monitor-source-run-attempt' in {
-        violation.check for violation in check_provider_health_monitor(workflows)
-    }
-
-
-def test_provider_health_monitor_rejects_credentialless_fork_runs(tmp_path: Path):
-    """The ungated monitor that opened #9753 must not pass CI policy checks."""
-    workflows = tmp_path / '.github' / 'workflows'
-    for source in WORKFLOWS_DIR.glob('pydantic-ai-*.md'):
-        _write(workflows / source.name, source.read_text(encoding='utf-8'))
-    trusted_config = (WORKFLOWS_DIR / 'agent-provider-health.yml').read_text(encoding='utf-8')
-    monitor = _write(workflows / 'agent-provider-health.yml', trusted_config)
-    assert check_provider_health_monitor(workflows) == []
-
-    _write(
-        monitor,
-        trusted_config.replace(
-            "if: >-\n      github.repository == 'pydantic/pydantic-ai' &&\n"
-            "      (github.event_name != 'workflow_run' ||\n"
-            "       github.event.workflow_run.event != 'pull_request' ||\n"
-            '       github.event.workflow_run.head_repository.full_name == github.repository)',
-            "if: github.repository == 'pydantic/pydantic-ai'",
-            1,
-        ),
-    )
-    assert [violation.check for violation in check_provider_health_monitor(workflows)] == [
-        'provider-health-monitor-fork-gate'
-    ]
+    _write(engine, engine.read_text(encoding='utf-8').replace('engine: false', 'engine:\n      id: claude'))
+    assert 'provider-engine-config' in {violation.check for violation in check_provider_engine_config(workflows)}
 
 
 def test_assigned_alert_metadata_gate_excludes_operational_incidents(tmp_path: Path):
@@ -1673,3 +2114,202 @@ jobs:
     violations = check_assigned_alert_metadata_gate(workflows)
 
     assert [violation.check for violation in violations] == ['assigned-alert-metadata-gate']
+
+
+def test_at_claude_maintainer_threads_requires_author_gate_and_comment_filter(tmp_path: Path):
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(
+        workflows / 'at-claude.yml',
+        """name: '@claude'
+on: issue_comment
+jobs:
+  get-pr-info:
+    outputs:
+      is_fork: ${{ steps.pr-info.outputs.is_fork }}
+  at-claude:
+    needs: get-pr-info
+    if: needs.get-pr-info.outputs.is_fork != 'true'
+    steps:
+      - uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+""",
+    )
+
+    violations = check_at_claude_maintainer_threads(workflows)
+
+    assert [violation.message for violation in violations] == [
+        '`at-claude` must require `write` or `admin` permission from the thread author.',
+        '`at-claude` must pass `include_comments_by_actor` from `get-pr-info` and skip when it is empty; '
+        'an empty value includes every commenter.',
+    ]
+
+
+_AT_CLAUDE_GATE = """needs.get-pr-info.outputs.is_fork != 'true' &&
+      contains(fromJSON('["write","admin"]'), needs.get-pr-info.outputs.thread_author_permission) &&
+      needs.get-pr-info.outputs.included_comment_authors != ''"""
+
+
+@pytest.mark.parametrize(
+    ('gate', 'expected'),
+    [
+        pytest.param(_AT_CLAUDE_GATE, [], id='compliant'),
+        pytest.param(
+            _AT_CLAUDE_GATE.replace("'true' &&", "'true' ||"),
+            [
+                '`at-claude` must require `write` or `admin` permission from the thread author.',
+                '`at-claude` must pass `include_comments_by_actor` from `get-pr-info` and skip when it is empty; '
+                'an empty value includes every commenter.',
+            ],
+            id='author-gate-ored-with-fork-check',
+        ),
+        pytest.param(
+            _AT_CLAUDE_GATE.replace(" &&\n      needs.get-pr-info.outputs.included_comment_authors != ''", ''),
+            [
+                '`at-claude` must pass `include_comments_by_actor` from `get-pr-info` and skip when it is empty; '
+                'an empty value includes every commenter.'
+            ],
+            id='empty-author-list-not-skipped',
+        ),
+    ],
+)
+def test_at_claude_maintainer_threads_checks_each_gate_conjunct(tmp_path: Path, gate: str, expected: list[str]):
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(
+        workflows / 'at-claude.yml',
+        f"""name: '@claude'
+on: issue_comment
+jobs:
+  get-pr-info:
+    outputs:
+      is_fork: ${{{{ steps.pr-info.outputs.is_fork }}}}
+      thread_author_permission: ${{{{ steps.thread.outputs.author_permission }}}}
+      included_comment_authors: ${{{{ steps.thread.outputs.included_comment_authors }}}}
+  at-claude:
+    needs: get-pr-info
+    if: |
+      {gate}
+    steps:
+      - uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
+        with:
+          include_comments_by_actor: ${{{{ needs.get-pr-info.outputs.included_comment_authors }}}}
+""",
+    )
+
+    violations = check_at_claude_maintainer_threads(workflows)
+
+    assert [violation.message for violation in violations] == expected
+
+
+@pytest.mark.parametrize(
+    ('ref', 'count', 'jobs'),
+    [
+        pytest.param(None, 1, '`at-claude`', id='no-ref'),
+        pytest.param('${{ github.sha }}', 1, '`at-claude`', id='event-sha'),
+        pytest.param('${{ github.event.pull_request.head.sha }}', 1, '`at-claude`', id='pr-head'),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          repository: other/repo',
+            1,
+            '`at-claude`',
+            id='other-repository',
+        ),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          Repository: other/repo',
+            1,
+            '`at-claude`',
+            id='other-repository-case',
+        ),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          github-server-url: https://example.com',
+            1,
+            '`at-claude`',
+            id='other-server',
+        ),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          GITHUB-SERVER-URL: https://example.com',
+            1,
+            '`at-claude`',
+            id='other-server-case',
+        ),
+    ],
+)
+def test_at_claude_setup_checkout_requires_the_default_branch(tmp_path: Path, ref: str | None, count: int, jobs: str):
+    """Every checkout in `at-claude.yml` sets the default branch as its `ref:`."""
+    source = (WORKFLOWS_DIR / 'at-claude.yml').read_text(encoding='utf-8')
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(workflows / 'at-claude.yml', source)
+    assert check_at_claude_setup_checkout(workflows) == []
+
+    line = '\n          ref: {}'
+    replacement = '' if ref is None else line.format(ref)
+    _write(
+        workflows / 'at-claude.yml',
+        source.replace(line.format('${{ github.event.repository.default_branch }}'), replacement, count),
+    )
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.check == 'at-claude-setup-checkout'
+    assert violation.message.endswith(f'Jobs: {jobs}.')
+
+
+@pytest.mark.parametrize(
+    'action',
+    [
+        pytest.param('Actions/Checkout', id='case'),
+        pytest.param('actions/checkout/', id='trailing-slash'),
+        pytest.param('actions//checkout', id='double-slash'),
+        pytest.param('/actions/checkout', id='leading-slash'),
+        pytest.param('actions\\checkout', id='backslash'),
+    ],
+)
+def test_at_claude_setup_checkout_matches_every_spelling_of_the_action(tmp_path: Path, action: str):
+    """A checkout is checked however its action path is spelled."""
+    source = (WORKFLOWS_DIR / 'at-claude.yml').read_text(encoding='utf-8')
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(
+        workflows / 'at-claude.yml',
+        source.replace('actions/checkout@', f'{action}@', 1).replace(
+            'ref: ${{ github.event.repository.default_branch }}', 'ref: ${{ github.sha }}', 1
+        ),
+    )
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.message.endswith('Jobs: `at-claude`.')
+
+
+@pytest.mark.parametrize('depth', [pytest.param(1, id='one-level'), pytest.param(2, id='two-levels')])
+def test_at_claude_setup_checkout_reads_parallel_groups(tmp_path: Path, depth: int):
+    """A checkout inside `parallel:` groups is checked at any depth."""
+    step: dict[str, object] = {'uses': 'actions/checkout@v7', 'with': {'ref': '${{ github.sha }}'}}
+    for _ in range(depth):
+        step = {'parallel': [step]}
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(workflows / 'at-claude.yml', yaml.safe_dump({'jobs': {'at-claude': {'steps': [step]}}}))
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.message.endswith('Jobs: `at-claude`.')
+
+
+@pytest.mark.parametrize(
+    ('ref', 'flagged'),
+    [
+        pytest.param('${{ github.event.repository.default_branch }}', False, id='pinned'),
+        pytest.param('${{ github.sha }}', True, id='unpinned'),
+    ],
+)
+def test_at_claude_setup_checkout_stops_on_a_self_referencing_group(tmp_path: Path, ref: str, flagged: bool):
+    """A `parallel:` group that contains itself is read once, and its checkouts are still checked."""
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(
+        workflows / 'at-claude.yml',
+        f"""
+jobs:
+  at-claude:
+    steps:
+      - &group
+        parallel:
+          - *group
+          - uses: actions/checkout@v7
+            with:
+              ref: {ref}
+""",
+    )
+    violations = check_at_claude_setup_checkout(workflows)
+    assert [violation.check for violation in violations] == ['at-claude-setup-checkout'] * flagged

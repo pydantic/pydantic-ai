@@ -1,21 +1,58 @@
 # Conversation Search
 
-Give the model a `search_conversation_history` tool that BM25-ranks the history a `StepPersistence` capability already persists -- earlier turns that compaction dropped from the live context, and past runs in the same conversation by default.
+Give the model a `search_conversation_history` tool that BM25-ranks the conversations saved in a [`ConversationStore`](#conversation-store), such as `SqliteConversationStore`. If you already record runs with `StepPersistence`, [`SnapshotHistorySource`](#step-persistence) searches those instead, including earlier turns that compaction dropped from the live context. [An index](#indexed-search) searches without loading every history.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/conversation_search/)
 
-## The problem
+> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
-Compaction capabilities (`SlidingWindowCompaction`, `SummarizingCompaction`, ...) narrow the live history so it fits the context window. `SummarizingCompaction` persists its edits: once a prefix is replaced by a summary, the originals are gone from the run's `message_history` on the next turn. The model can no longer recall an exact file path, a decision, or a value stated earlier -- only the summary's paraphrase of it. And nothing at all from previous runs is reachable, however well persisted.
+```mermaid
+flowchart TB
+    accTitle: Conversation Search: search saved conversations
+    accDescr: The model sends a query to search_conversation_history, the tool of the ConversationSearch capability, and gets BM25-ranked excerpts. ConversationStoreHistorySource loads the conversations saved in a ConversationStore with the owner's conversation_scope and ranks them. Conversations saved with another scope are not searched.
+    model(["model"])
+    search["ConversationSearch(source)<br/>search_conversation_history"]:::capability
+    store[("ConversationStore<br/>conversations saved<br/>with conversation_scope")]:::external
+    other["other owners'<br/>conversations"]:::blocked
+    model <-->|"query,<br/>BM25-ranked excerpts"| search
+    search -->|"loads the saved<br/>histories"| store
+    search -.-x|"not searched"| other
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
 
-## The solution
+## Usage
 
-`ConversationSearch` persists nothing itself. It reads whatever a persistence capability already stores, through a `HistorySource`, and exposes one tool, `search_conversation_history`, that BM25-ranks that history so the model can pull exact details back into context on demand.
+Save each conversation in a [`ConversationStore`](../conversation_store/) and pass `ConversationStoreHistorySource` with the owner's `conversation_scope`; see [Conversation store](#conversation-store) for what it searches.
 
-The shipped source, `SnapshotHistorySource`, reads the snapshots `StepPersistence` writes: pair the two capabilities on a shared store instance and recall works with no extra write path, no ordering constraints, and no hook coordination. Search is conversation-scoped by default, so pass the same `conversation_id` on every run that should share a corpus:
+```python
+from pydantic_ai import Agent, Conversation
+from pydantic_ai_harness import ConversationSearch
+from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource
+from pydantic_ai_harness.conversation_store import SqliteConversationStore
+
+store = SqliteConversationStore(database='chats.db')
+agent = Agent('openai:gpt-5')
+
+
+async def ask(question: str, user_id: str, chat_id: str) -> str:
+    conversation = await store.load(chat_id, scope=user_id) or Conversation(conversation_id=chat_id)
+    source = ConversationStoreHistorySource(store, conversation_scope=user_id)
+    result = await agent.run(
+        question, conversation=conversation, capabilities=[ConversationSearch(source, scope='all')]
+    )
+    await store.save(result, scope=user_id)
+    return result.output
+```
+
+### Step persistence
+
+To search runs recorded with `StepPersistence`, give both capabilities the same store instance:
 
 ```python
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai_harness import ConversationSearch, SlidingWindowCompaction, StepPersistence
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import SqliteStepStore
@@ -26,7 +63,8 @@ agent = Agent(
     capabilities=[
         StepPersistence(store=store),
         ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
-        SlidingWindowCompaction(max_messages=40),
+        CompactionThreshold(fraction=0.8),
+        SlidingWindowCompaction(keep_messages=40),
     ],
 )
 
@@ -36,58 +74,191 @@ async def ask(question: str, conversation_id: str) -> str:
     return result.output
 ```
 
-- Ranking is BM25 (the algorithm behind Lucene/Elasticsearch), implemented in pure Python -- no new dependencies. Rare terms and exact matches score higher; multi-word queries score each word independently.
-- Reaching a past run requires both runs to share a `conversation_id`. pydantic-ai resolves one per run: an explicit `conversation_id=` wins, otherwise the most recent `conversation_id` on `message_history` is inherited, otherwise a fresh one is generated. Threading `message_history` through follow-up runs therefore keeps them in one conversation; runs sharing neither an explicit id nor a history chain are separate.
-- Results carry provenance (`run: ... | conversation: ...`), and the tool's optional `run_id` argument scopes a search to one run -- so a run referenced elsewhere (for example by a compaction receipt's transcript handle) is directly resolvable.
-- The search reads the store lazily at call time, so it always sees everything persisted so far, including earlier steps of the current run.
+## Why
+
+Compaction keeps the live history inside the context window, so an exact detail (a file path, a value, a decision) can end up only in a summary's paraphrase, and nothing from earlier runs is in context at all. `ConversationSearch` writes nothing itself. It reads saved history, from a `ConversationStore` or from what `StepPersistence` stored, and lets the model pull exact excerpts back on demand. Over `StepPersistence`, give both capabilities the same store instance; they can be listed in any order.
+
+- Over a `HistorySource`, ranking is BM25, implemented in pure Python with no extra dependencies. Rare terms score higher, and each word of a multi-word query is scored independently.
+- A query over 1,000 characters or 32 unique terms goes back to the model to retry, and the result repeats at most 200 characters of the query.
+- Over a `HistorySource`, ranking runs on the event loop, so only the newest `max_scanned_messages` in-scope messages (2,000 by default) are scored. When older messages fall outside that window the result says so (`in the newest 2000 of 5000 persisted messages; older messages were not searched`). The toolset also raises one `UserWarning`, once per `ConversationSearch`, naming `max_scanned_messages` and the in-scope message count, so a long session does not silently stop finding its own older turns. For a long session, use `SqliteIndexedHistorySource`, which has no scan limit (see [Indexed search](#indexed-search)). A `run_id` search scores the newest messages of that one run, so it still reaches an older run.
+- Over a `HistorySource`, each result names its run (`run: ... | conversation: ...`). The tool's optional `run_id` argument searches one run's full record, so a run a compaction receipt references is directly resolvable.
+- Over a `HistorySource`, the tool reads the store when called, so it sees everything persisted so far, including earlier steps of the current run.
+- Over a `HistorySource`, history a run inherits through `message_history` is indexed under the run that first persisted it, so threaded runs do not return the same message once per run, even after a compaction (with the exceptions under [Limitations](#limitations)).
+- Over a `HistorySource`, instruction changes recorded in history (`on_change='append'`) are searchable as system text; the initial instructions are not indexed.
+- Over a `HistorySource`, what a capability added to the conversation, such as a sub-agent's report or a background tool's result, is searchable, labeled with the part's `kind` rather than as user text. A part scoped to a single request (`scope='request'`) is not indexed.
+- Long messages are clipped to 500 characters for display (200 for system text and tool-call arguments). When the matched term lies past the cutoff, the excerpt shows the text around it instead of the start. Over a `HistorySource`, the index always holds the full text.
+
+## Conversation Search or Work Log
+
+[Work Log](../work_log/) answers a nearby question. `ConversationSearch` searches the saved history, so it finds what the conversation held: user turns, replies, and tool results as the model saw them, after any `ToolOutputLimits` reduction. `WorkLog` keeps a log of its own: each tool call with its full result, including the calls a Code Mode script makes inside `run_code`, which never enter the history, and the model's replies, but no user prompts. Use `ConversationSearch` to recall what was said, and `WorkLog` to recall what tools returned; [`ResetCompaction`](../compaction/README.md#resetcompaction-clear-the-context-keep-the-work-log) points the model at the work log when it clears the history. The two can run on one agent.
 
 ## How recovery works
 
-`StepPersistence` saves a full-history snapshot at every step boundary. A compaction strategy that persists its edits (like `SummarizingCompaction`) carries those edits into *later* snapshots -- but the earlier snapshots of the same run were taken while the originals were still live. `SnapshotHistorySource` unions each run's snapshots in write order, skips derived summary artifacts, and removes the overlap between the accumulated history's suffix and each snapshot's prefix. This recovers the originals plus everything compaction never touched while preserving repeated messages at distinct sequence positions -- as far back as the store still retains those pre-compaction snapshots (see Limitations). Only `complete` snapshots contribute: `interrupted` captures (unsettled tool work, synthesized tool returns) are excluded by the stores' default read gate.
+This applies to a search over `StepPersistence` snapshots. `StepPersistence` saves the full history at every step. A compaction that persists its edits (like `SummarizingCompaction`) changes later snapshots only, so the earlier snapshots of the same run still hold the originals.
 
-Overlap matching keys off a content hash of each serialized message, not object identity: consecutive snapshots re-serialize the same growing history, and durable executors (Temporal, DBOS) re-instantiate messages between steps.
+`SnapshotHistorySource` replays a run's `complete` snapshots in order and adds only what each snapshot holds beyond what it has collected so far. A message that compaction keeps, such as the first request, is in the record once. Messages are matched on a content hash, because durable executors (Temporal, DBOS) re-instantiate messages between steps, and part by part where a compaction merges or edits them. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
 
-`HistorySource` is deliberately substrate-neutral ("enumerate runs, yield each run's durable message record"): a persistence substrate that keeps an append-only entry log can implement it directly by replay, replacing the snapshot-union adapter without touching the search layer.
+These stay out of the record:
 
-## Scope
+- `interrupted` snapshots (unsettled tool work, synthesized tool returns).
+- A `SummarizingCompaction` summary. Other summaries, such as one from `InContextCompaction` or your own strategy, stay searchable.
+- A compaction's note of what it left out (`kind='truncation'`), including your own strategy's.
+- A compaction receipt.
+- A `ResetCompaction` notice and current state.
 
-`scope='conversation'` restricts the corpus to runs whose `conversation_id` matches the calling run. Pass an authenticated, tenant-scoped value as `conversation_id` when running the agent:
+`SnapshotHistorySource` is one implementation of `HistorySource`. A store that keeps an append-only message log can implement `HistorySource` by replaying that log instead; the search works unchanged.
+
+## Conversation store
+
+`ConversationStoreHistorySource` searches the conversations saved in a [`ConversationStore`](../conversation_store/): the in-memory, SQLite, PostgreSQL and MongoDB stores, or your own. It reads through the store's methods, writes nothing and needs no schema. [Usage](#usage) shows it in use.
+
+- **Owner.** `conversation_scope` is required. The source passes it as `scope=` to the store's reads, under `scope='all'` and `scope='conversation'` alike, and the store treats a conversation saved with another scope as one it does not have. Your application chooses the value. Build the source per request to serve several owners. `None` searches every owner's conversations: use it only for a store that holds one principal's history, since conversation-scoped search then trusts the run's `conversation_id`.
+- **Current history only.** The search covers the history `store.load` returns, not the [branches](../conversation_store/) a conversation has left. That includes a history your app rewrote and saved, by compacting it for instance: the messages it replaced stay stored on a left branch that the search does not reach.
+- **Forks.** A message that a fork shares with its source is returned once, under the most recently saved in-scope conversation that holds it. The surrounding messages stay within what that conversation contributes: a fork listed after its source shows only what it added.
+- **Cost.** Each search loads the full history of every conversation in scope, then ranks the newest `max_scanned_messages` (2,000 by default) with the same BM25 as the search over a `HistorySource`, taking conversations from the most recently saved. Set it on the source, not on `ConversationSearch`. When older messages were left out, the tool result says so. Deleted conversations are not searched.
+- **Run ids.** A match names the run that added its message, and `run_id` searches only that run's messages.
+
+## Indexed search
+
+A search over a `HistorySource` loads every in-scope run and scores only the newest `max_scanned_messages`. To search the whole history without loading and ranking all of it, pass a `SearchableHistorySource` instead: a source with a `search` method that finds and ranks matches in its own index, such as SQLite FTS5, PostgreSQL full-text search or a vector store. Pydantic AI Harness ships one for a `SqliteStepStore`; for other storage, [write your own](#your-own-searchable-source).
+
+### SQLite step store
+
+`SqliteIndexedHistorySource(store)` keeps an [FTS5](https://www.sqlite.org/fts5.html) index in the store's database file:
 
 ```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import ConversationSearch, StepPersistence
+from pydantic_ai_harness.conversation_search import SqliteIndexedHistorySource
+from pydantic_ai_harness.step_persistence import SqliteStepStore
+
+store = SqliteStepStore(database='sessions.db')
 agent = Agent(
     'openai:gpt-5',
     capabilities=[
         StepPersistence(store=store),
-        ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
+        ConversationSearch(SqliteIndexedHistorySource(store), scope='conversation'),
     ],
 )
+```
+
+- **Setup.** Construction raises a `UserError` unless the store is a `SqliteStepStore` itself (not a subclass) created with `database=` and the default `media_store` or `None`, and Python's SQLite has FTS5.
+- **Ranking.** BM25 with `k1=1.5` and `b=0.75` over every in-scope message, using the statistics of those messages alone, so other conversations cannot change the order. FTS5 query operators are not interpreted. The scope, `run_id` and inherited-history rules are the scan's.
+- **Index.** The first search indexes the in-scope runs; later searches re-index runs whose registration, `complete` snapshot state, or index format version (which includes the Pydantic AI and Harness versions) changed. Processes on different package versions that share a database re-index each other's runs on every search. The index is the tables and triggers named `conversation_search_*`, one trigger being on `runs`; the tables hold the words of each message but no binary content. A search reloads the runs that have a match, and drops a match whose run changed in the meantime. Deleting a run's row removes its messages. To remove the index, drop the `conversation_search_runs_delete` trigger, then the `conversation_search_*` tables.
+- **Cost.** A search reads every in-scope row that holds one of its terms, so a common term in a large history reads many rows, and the first search indexes every stale run.
+- **Errors.** A SQLite error, such as `database is locked` after the 30-second busy timeout, propagates like any other tool error. So does a `ValueError` for an in-scope run id holding a NUL character.
+- **Deleting runs.** Once the index exists, deleting a run needs FTS5, so a process whose SQLite lacks it cannot delete runs from that database. FTS5 can keep words of a deleted message in its own tables until it merges them away.
+
+### Your own searchable source
+
+```python
+from collections.abc import Sequence
+from typing import Protocol
+
+from pydantic_ai import Agent
+from pydantic_ai_harness import ConversationSearch
+from pydantic_ai_harness.conversation_search import HistoryMatch
 
 
-async def ask(question: str, user_id: str) -> str:
-    result = await agent.run(question, conversation_id=user_id)
+class ChatIndex(Protocol):
+    async def find(
+        self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+    ) -> list[HistoryMatch]: ...
+
+
+class IndexedChatSource:
+    def __init__(self, index: ChatIndex) -> None:
+        self.index = index
+
+    async def search(
+        self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+    ) -> Sequence[HistoryMatch]:
+        return await self.index.find(
+            query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
+        )
+
+
+def build_agent(index: ChatIndex) -> Agent:
+    return Agent('openai:gpt-5', capabilities=[ConversationSearch(IndexedChatSource(index), scope='conversation')])
+```
+
+What the source is responsible for:
+
+- **Scope.** Return only matches from `conversation_id` (`None` only under `scope='all'`) and, when given, `run_id`, and scope the lookup of the surrounding messages the same way. Under `scope='conversation'` the search drops a match whose `conversation_id` is not the calling run's, an unlabeled one included, and when a `run_id` is given it drops a match labeled with a different run. This catches a mistake but cannot check what the messages contain.
+- **Results.** Up to `limit` matches, best first, each with `context_lines` messages either side and no message repeated across matches. Ranking statistics an index computes across conversations, such as SQLite FTS5's `bm25()`, let other conversations change the order, so keep them inside the boundary that matters to you.
+- **Corpus.** The original messages, not compaction summaries. Index the text the model may recall rather than serialized messages, which also carry application-only fields such as `metadata`. The model sees text from the `messages` you return, not from your index, so anything you redact there must be redacted in the returned messages too, including the surrounding ones.
+- **Deletion.** The search does not check your primary store, so remove a message from the index when you delete or expire it.
+- **Queries.** `query` and `run_id` come from the model: pass them to your backend as bound parameters, and use its literal-text search unless you mean to support query operators.
+- **Failures.** An exception from `search` propagates like any other tool error.
+- **Event loop.** `search` is awaited on the event loop, so run blocking index queries in a thread, for example with `asyncio.to_thread`.
+
+The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one to a non-default value with a searchable source raises a `UserError`. A source that bounds its own search can return `HistoryMatches(matches, searched_messages=..., total_messages=...)`, and the tool result then says that older messages were not searched.
+
+A source counts as searchable when it has a `search` method, even if it also implements `HistorySource`.
+
+## When the model searches
+
+The instruction `ConversationSearch` adds follows `search_when`:
+
+- `'when_needed'` (default): search when the task depends on earlier work. Even when a task looks fully specified, check first if it names someone or something there's history with. This can start a search on a task that looks fully specified.
+- `'always'`: search before acting. It costs more per task. `domain` names what the past runs are about, as in `domain='customer support'`.
+
+For models your evals show under-search, such as `gpt-*` or small models, ask only those models to search before acting; [#17043](https://github.com/pydantic/pydantic-ai/issues/17043) measured the trade-off. Turn off `ConversationSearch`'s own instruction and send both of its lines through [ModelInstructions](https://pydantic.dev/docs/ai/capabilities/model-instructions/), where the first matching pattern wins and `'*'` covers the other models:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import ModelInstructions
+from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
+from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
+
+store = InMemoryStepStore()
+when_needed = (
+    'The `search_conversation_history` tool searches earlier turns and past runs of this conversation, '
+    'including what compaction dropped from your context. Search them when the task depends on earlier work. '
+    "Even when a task looks fully specified, check first if it names someone or something there's history with."
+)
+always = (
+    'Before acting, use `search_conversation_history` to search earlier turns and past runs of this conversation, '
+    'including what compaction dropped from your context, for what earlier work taught you.'
+)
+
+agent = Agent(
+    'test',
+    capabilities=[
+        StepPersistence(store=store),
+        ConversationSearch(
+            SnapshotHistorySource(store), scope='conversation', add_instructions=False, search_when='always'
+        ),
+        ModelInstructions({'gpt-*': always, '*haiku*': always, '*': when_needed}),
+    ],
+)
+```
+
+`search_when='always'` here gives every model a tool description that fits either line.
+
+## Scope
+
+`scope='conversation'` restricts the corpus to runs whose `conversation_id` matches the calling run's. The tool description tells the model so, and the `run_id` argument cannot reach past it: over a `HistorySource`, an out-of-scope run gets the same "no persisted history" answer as one that does not exist.
+
+A run's `conversation_id` is the explicit `conversation_id=` argument, else the most recent one on `message_history`, else a fresh UUID7 (`conversation_id='new'` forces a fresh one). Threading `message_history` therefore keeps runs in one corpus, and a run with neither reaches only itself. A run whose `RunContext` has no `conversation_id` searches nothing and the tool says why, rather than pooling every unlabelled run in the store.
+
+The value is trusted as given. UI adapters set it from client input (AG-UI's thread ID, Vercel AI's chat ID), so in a multi-tenant app derive it on the server from the authenticated user; see the [threat model](https://github.com/pydantic/pydantic-ai/blob/main/THREAT_MODEL.md#persistent-state-and-tenant-identity):
+
+```python
+import json
+
+
+async def ask(question: str, user_id: str, chat_id: str) -> str:
+    # Bind the conversation to the authenticated user, not a raw client-supplied id.
+    result = await agent.run(question, conversation_id=json.dumps([user_id, chat_id]))
     return result.output
 ```
 
-The corpus is then restricted to runs whose `conversation_id` matches the calling run's, the tool's own description tells the model the restriction applies, and the tool's `run_id` argument cannot reach past it -- an out-of-scope run reports the same "no persisted history" answer as a run that does not exist.
-
-pydantic-ai resolves the calling run's `conversation_id` in a fixed order: the explicit `conversation_id=` argument to `Agent.run(...)`, then the most recent `conversation_id` carried on `message_history`, then a fresh UUID7. Passing `conversation_id='new'` forces a fresh one, forking a conversation off the supplied history.
-
-That order has two consequences for this scope. A follow-up run that threads `message_history` inherits the previous run's id, so it can search the runs behind it without passing the argument. A run that passes neither an explicit id nor a history chain gets an id of its own and reaches only itself -- an omitted argument is not an error here, just a narrower corpus. Neither behavior is an isolation boundary to rely on for multi-tenant separation: pass an authenticated, tenant-scoped `conversation_id=` explicitly (it is the value `StepPersistence` records on the run).
-
-A `RunContext` whose `conversation_id` is unset searches nothing under this scope and the tool says why. Matching on "conversation id is unset" would pool every unlabelled run in the store into one corpus, which is the exposure the scope exists to prevent, so it fails closed instead.
-
-Scoping is applied to the `RunRecord`s a `HistorySource` returns, so a custom source must populate `conversation_id` on them for the default scope to match anything. Set `scope='all'` only when the store is already isolated to one principal. This opt-in mode searches every run the source enumerates and can return verbatim excerpts from any of them.
+Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a custom source must populate `conversation_id` on them. A [searchable source](#indexed-search) filters its own search and sets `HistoryMatch.conversation_id`. `scope='all'` searches everything the source holds and returns verbatim excerpts from any of them; use it only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`.
 
 ### Migrating from the `scope='all'` default
 
-This default changed. Earlier releases defaulted to `scope='all'`, so one search ranked every run in the store; it now defaults to `conversation`. Nothing raises on upgrade -- a caller who relied on the old default keeps working and simply stops seeing other conversations -- so leaving `scope` unset emits a `HarnessDeprecationWarning` once per capability instance naming the change. This transitional warning will be removed in the next breaking release; the conversation-scoped default will remain.
-
-Set the option explicitly to resolve it. Both values are supported and neither is deprecated:
-
-- `scope='all'` restores the previous store-wide behavior. Correct when the store holds a single principal's history.
-- `scope='conversation'` keeps the new behavior and silences the warning.
-
-Silence every harness deprecation at once, if you would rather migrate later:
+`scope` used to default to `'all'` and now defaults to `'conversation'`. Leaving it unset emits one `HarnessDeprecationWarning` per instance; the warning will be removed in the next breaking release. Pass `scope='all'` to keep store-wide search or `scope='conversation'` to accept the new default. To silence every harness deprecation at once:
 
 ```python
 import warnings
@@ -101,26 +272,46 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `source` | (required) | Where the corpus comes from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to. |
-| `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only for a store isolated to one principal. Leaving it unset warns once; see Scope. |
+| `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, a [`ConversationStoreHistorySource`](#conversation-store), or another [searchable source](#indexed-search). |
+| `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`. Any other value raises `ValueError`. |
 | `max_matches` | `10` | Maximum matching excerpts the search tool returns. |
-| `context_lines` | `5` | Lines shown around each match (within the match's run). |
-| `bm25_k1` | `1.5` | BM25 term-frequency saturation. This capability's default; Lucene's `BM25Similarity` uses `1.2`. |
-| `bm25_b` | `0.75` | BM25 length normalization (Lucene default). |
-| `add_instructions` | `True` | Emit a short note telling the model the recall tool exists. |
+| `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
+| `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |
+| `bm25_b` | `0.75` | `HistorySource` only. BM25 length normalization (Lucene default). |
+| `add_instructions` | `True` | Emit a short instruction telling the model [when to search](#when-the-model-searches) past runs. |
+| `search_when` | `'when_needed'` | How readily the model is told to search: `'when_needed'` or `'always'`. |
+| `domain` | `None` | What the past runs are about, named in the `'always'` instruction. Raises `UserError` with `'when_needed'`, or when blank. |
+| `max_scanned_messages` | `2000` | `HistorySource` only. How many of the newest in-scope messages one search scores. Raise it to search further back; each search then holds the event loop longer. |
 | `tool_id` | `conversation-search` | Toolset id for the search tool. |
 
-Persisted instruction replacements and withdrawals are searchable as system text. Their displayed excerpts are limited to 200 characters; the search index retains the full text.
+## Telemetry
+
+`ConversationSearch` emits no spans of its own. Each search is a tool call, so core's tool-execution span already records its duration, the query, and the result (content behind the usual instrumentation settings).
+
+## Multiple instances
+
+`ConversationSearch` has the default `id` `'conversation_search'`, which keys its instructions and lets
+`defer_loading=True` work without setting one. The `id` is separate from `tool_id`, which names the toolset.
+
+Two `ConversationSearch` capabilities with the same `id` must match: identical ones become one, and differing ones
+raise a `UserError` when the agent is built, since merging them could widen the corpus one of them was given. To
+use two, give each its own `id` and wrap them in [PrefixTools](https://pydantic.dev/docs/ai/capabilities/prefix-tools/), since both register `search_conversation_history`.
 
 ## Limitations
 
-- Search only reaches what was persisted: history inherited from runs that never ran with `StepPersistence` (for example a long `message_history` passed in from an unpersisted session) cannot be recovered if compaction drops it before the first snapshot.
-- Recovery of compaction-dropped originals depends on the pre-compaction snapshots still being retained. A store with bounded snapshot retention (for example a per-run snapshot cap) can prune the early snapshots that held those originals; a search then returns only what the surviving snapshots still carry, degrading to a partial result rather than erroring. Retain full snapshot history for the run if complete recovery matters.
-- The corpus is rebuilt on each tool call by reading every in-scope run's snapshots. Snapshot storage is cumulative (each snapshot re-serializes the growing history), so a large in-scope history makes each search proportionally more expensive. A persistent index (SQLite FTS5, tracked in [#124](https://github.com/pydantic/pydantic-ai-harness/issues/124)) is the scaling path.
-- Reading snapshots restores externalized media (large binary payloads) even though the text index never uses it; stores with remote media backends pay that fetch cost per search.
+- With `SnapshotHistorySource`, search only reaches what was persisted: history inherited from runs that never ran with `StepPersistence` (for example a long `message_history` from an unpersisted session) is lost if compaction drops it before the first snapshot.
+- With `SnapshotHistorySource`, recovering compaction-dropped originals needs the pre-compaction snapshots. A store with bounded snapshot retention (a per-run snapshot cap) can prune them; the search then returns what the surviving snapshots carry.
+- With `SnapshotHistorySource`, if a snapshot that dropped messages also repeats an earlier reply word for word, and the provider returned no response ID, the two can be indexed as one.
+- With `SnapshotHistorySource`, when compaction edits a message in place, what it wrote is indexed next to the original. `ClearToolResults` does this when it clears a tool result, and when it adds its note to a summary an application wrote: that summary is indexed again after each pass.
+- Over a `HistorySource`, the first inherited message that a run changes is indexed again with the change, along with the inherited messages after it. A run changes a message by adding an instruction change to it, by editing it in place in a compaction, or, for an agent with a dynamic system prompt, by generating that prompt again with different text.
+- Over a `HistorySource`, the tokenizer splits on word characters, so scripts written without spaces (Chinese, Japanese, Thai) match only a whole unbroken run, not a word inside it.
+- Over a `HistorySource`, the corpus is rebuilt on each call from every in-scope run's snapshots, and every run record in the store is listed to apply the scope. A large store or history makes each search proportionally slower, even though only the newest `max_scanned_messages` are scored. A [searchable source](#indexed-search) avoids both.
+- With `SnapshotHistorySource`, reading snapshots restores externalized media even though the index only names files; stores with remote media backends pay that fetch per search.
 
 ## Further reading
 
 - [Pydantic AI capabilities](https://pydantic.dev/docs/ai/capabilities/overview/)
-- [Step Persistence](../step_persistence/) -- the substrate this capability reads
-- [Compaction](../compaction/) -- the capabilities whose drops this one recovers from
+- [Conversation Store](../conversation_store/): stores the conversations `ConversationStoreHistorySource` searches
+- [Step Persistence](../step_persistence/): stores the history `SnapshotHistorySource` searches
+- [Compaction](../compaction/): the capabilities whose dropped messages this one recovers
+- [Work Log](../work_log/): a log of tool calls with their full results

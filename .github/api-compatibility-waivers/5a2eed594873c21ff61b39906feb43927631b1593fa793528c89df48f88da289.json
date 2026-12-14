@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "`Researcher(instructions=...)` now appends to `DEFAULT_RESEARCHER_INSTRUCTIONS`, as `Coder(instructions=...)` does, so its default is `''` (#12986). Ruled by Douwe in #12986; the release note and docs say how to drop the defaults.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16796"
+}

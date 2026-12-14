@@ -1,9 +1,12 @@
-"""Carry a tool's `ModelRetry` out of a capability's durable operation as data.
+"""Durable-execution helpers: carry a tool's `ModelRetry` out of a durable operation as data.
+
+To adapt to how a durable engine runs a capability's code, read `ctx.durability` instead.
 
 A capability routes a tool's I/O through a `durable_operation` so that durable execution records
 the result instead of repeating the I/O on recovery. What a durable operation records is what it
 returns, and a `ModelRetry` is raised, so an operation that can ask the model to retry returns a
 `RetryRequest` instead, and the tool raises it again with `raise_retry`.
+To carry more control-flow exceptions than `ModelRetry`, see `guardrails._shared.record_verdict`.
 """
 
 from __future__ import annotations

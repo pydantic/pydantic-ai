@@ -42,6 +42,7 @@ from ..cassette_utils import load_cassette_yaml
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    import grpc
     import xai_sdk.chat as chat_types
     import yaml
     from google.protobuf.json_format import MessageToDict
@@ -63,6 +64,33 @@ class SampleInteraction:
     response_raw: bytes
     request_json: dict[str, Any] | None = None
     response_json: dict[str, Any] | None = None
+    error: dict[str, str] | None = None
+    """The gRPC status `code` name and `details` of a request the API refused, in place of a response."""
+
+
+def _sample_error(
+    request_raw: bytes, request_json: dict[str, Any] | None, e: grpc.aio.AioRpcError
+) -> SampleInteraction:
+    return SampleInteraction(
+        request_raw=request_raw,
+        response_raw=b'',
+        request_json=request_json,
+        error={'code': e.code().name, 'details': e.details() or ''},
+    )
+
+
+def _replayed_response(interaction: SampleInteraction) -> chat_types.Response:
+    """The recorded response, or the recorded refusal raised again."""
+    if interaction.error is not None:
+        raise grpc.aio.AioRpcError(
+            grpc.StatusCode[interaction.error['code']],
+            grpc.aio.Metadata(),
+            grpc.aio.Metadata(),
+            details=interaction.error['details'],
+        )
+    proto = chat_pb2.GetChatCompletionResponse()
+    proto.ParseFromString(interaction.response_raw)
+    return chat_types.Response(proto, index=None)
 
 
 @dataclass
@@ -215,9 +243,10 @@ class XaiProtoCassette:
                 interactions.append(
                     SampleInteraction(
                         request_raw=req['raw'],
-                        response_raw=resp['raw'],
+                        response_raw=resp.get('raw', b''),
                         request_json=req.get('json'),
                         response_json=resp.get('json'),
+                        error=resp.get('error'),
                     )
                 )
             elif 'request_stream' in item:
@@ -269,9 +298,12 @@ class XaiProtoCassette:
 
                 # Build response_sample: json first (if present), then raw
                 resp: dict[str, Any] = {}
-                if interaction.response_json:
-                    resp['json'] = interaction.response_json
-                resp['raw'] = interaction.response_raw
+                if interaction.error is not None:
+                    resp['error'] = interaction.error
+                else:
+                    if interaction.response_json:
+                        resp['json'] = interaction.response_json
+                    resp['raw'] = interaction.response_raw
 
                 interactions_data.append(
                     {
@@ -352,10 +384,7 @@ class _CassetteChatInstance:
         interaction = self._client.next_interaction()
         if not isinstance(interaction, SampleInteraction):  # pragma: no cover
             raise RuntimeError(f'Expected SampleInteraction, got {type(interaction).__name__}')
-
-        proto = chat_pb2.GetChatCompletionResponse()
-        proto.ParseFromString(interaction.response_raw)
-        return chat_types.Response(proto, index=None)
+        return _replayed_response(interaction)
 
     def stream(self) -> Any:
         if self._expected_type != 'stream':
@@ -387,6 +416,8 @@ class XaiProtoCassetteClient:
     cassette: XaiProtoCassette
     # Index into the ordered interactions list.
     interaction_idx: int = 0
+    # The `messages` each `chat.create()` was called with, as the code built them; see `get_sent_request_messages`.
+    sent_messages: list[list[chat_pb2.Message]] = field(default_factory=list[list['chat_pb2.Message']])
 
     @classmethod
     def from_path(cls, path: Path) -> XaiProtoCassetteClient:
@@ -438,7 +469,8 @@ class XaiProtoCassetteClient:
     def collections(self) -> Any:
         return _CassetteCollectionsStub(self)
 
-    def _chat_create(self, *_args: Any, **_kwargs: Any) -> _CassetteChatInstance:
+    def _chat_create(self, *_args: Any, **kwargs: Any) -> _CassetteChatInstance:
+        self.sent_messages.append(list(kwargs.get('messages', [])))
         expected_type = self.peek_interaction_type()
         return _CassetteChatInstance(self, expected_type)
 
@@ -530,6 +562,7 @@ class XaiProtoCassetteHybridClient:
     include_debug_json: bool = False
     interaction_idx: int = 0
     dirty: bool = False
+    sent_messages: list[list[chat_pb2.Message]] = field(default_factory=list[list['chat_pb2.Message']])
 
     def _can_replay(self) -> bool:
         """Check if there are more recorded interactions to replay."""
@@ -580,6 +613,7 @@ class XaiProtoCassetteHybridClient:
         )
 
     def _chat_create(self, *args: Any, **kwargs: Any) -> Any:
+        self.sent_messages.append(list(kwargs.get('messages', [])))
         inner_chat = self._inner.chat.create(*args, **kwargs)
         include_debug_json = self.include_debug_json
         client = self
@@ -591,9 +625,7 @@ class XaiProtoCassetteHybridClient:
                 if isinstance(peeked, SampleInteraction):
                     interaction = client._consume_interaction()
                     assert isinstance(interaction, SampleInteraction)
-                    proto = chat_pb2.GetChatCompletionResponse()
-                    proto.ParseFromString(interaction.response_raw)
-                    return chat_types.Response(proto, index=None)
+                    return _replayed_response(interaction)
 
                 # Otherwise record a new episode.
                 request_raw = inner_chat.proto.SerializeToString()
@@ -601,7 +633,13 @@ class XaiProtoCassetteHybridClient:
                 if include_debug_json:
                     request_json = MessageToDict(inner_chat.proto, preserving_proto_field_name=True)
 
-                response = await inner_chat.sample()
+                try:
+                    response = await inner_chat.sample()
+                except grpc.aio.AioRpcError as e:
+                    client.cassette.interactions.append(_sample_error(request_raw, request_json, e))
+                    client.interaction_idx += 1
+                    client.dirty = True
+                    raise
                 response_raw = response.proto.SerializeToString()
 
                 response_json: dict[str, Any] | None = None
@@ -737,6 +775,7 @@ class XaiProtoRecorder:
     _inner: AsyncClient
     cassette: XaiProtoCassette = field(default_factory=XaiProtoCassette)
     include_debug_json: bool = False
+    sent_messages: list[list[chat_pb2.Message]] = field(default_factory=list[list['chat_pb2.Message']])
 
     @property
     def client(self) -> Any:
@@ -766,6 +805,7 @@ class XaiProtoRecorder:
         self.cassette.dump(path)
 
     def _chat_create(self, *args: Any, **kwargs: Any) -> Any:
+        self.sent_messages.append(list(kwargs.get('messages', [])))
         inner_chat = self._inner.chat.create(*args, **kwargs)
         recorder = self
         include_debug_json = recorder.include_debug_json
@@ -777,7 +817,11 @@ class XaiProtoRecorder:
                 request_json: dict[str, Any] | None = None
                 if include_debug_json:
                     request_json = MessageToDict(inner_chat.proto, preserving_proto_field_name=True)
-                response = await inner_chat.sample()
+                try:
+                    response = await inner_chat.sample()
+                except grpc.aio.AioRpcError as e:
+                    recorder.cassette.interactions.append(_sample_error(request_raw, request_json, e))
+                    raise
                 response_raw = response.proto.SerializeToString()
 
                 response_json: dict[str, Any] | None = None
@@ -1139,6 +1183,20 @@ def get_recorded_request_messages(async_client: AsyncClient) -> list[list[dict[s
             proto.ParseFromString(interaction.request_raw)
             requests.append([MessageToDict(m, preserving_proto_field_name=True) for m in proto.messages])
     return requests
+
+
+def get_sent_request_messages(async_client: AsyncClient) -> list[list[dict[str, Any]]]:
+    """Return the `messages` of each chat request the code built, as dicts, in replay and record mode alike.
+
+    Unlike `get_recorded_request_messages`, which reads the requests frozen in the cassette, this reads what
+    `XaiModel` passed to `chat.create()` in this run, so a test fails if the code stops sending what it asserts.
+    """
+    if not isinstance(async_client, (XaiProtoCassetteClient, XaiProtoRecorder, XaiProtoCassetteHybridClient)):
+        raise RuntimeError('Not a cassette-backed xAI client')  # pragma: no cover
+    return [
+        [MessageToDict(m, preserving_proto_field_name=True) for m in messages]
+        for messages in async_client.sent_messages
+    ]
 
 
 def xai_sdk_available() -> bool:

@@ -9,7 +9,14 @@ Tool approval types (`ToolApprovalRequested`, `ToolApprovalResponded`) require A
 from abc import ABC
 from typing import Annotated, Any, Literal
 
-from pydantic import Discriminator, Field, StrictBool
+from pydantic import (
+    Discriminator,
+    Field,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    StrictBool,
+    model_serializer,
+)
 
 from ._models import CamelBaseModel
 
@@ -21,6 +28,18 @@ ProviderMetadata = dict[str, dict[str, JSONValue]]
 
 class BaseUIPart(CamelBaseModel, ABC):
     """Abstract base class for all UI parts."""
+
+    # The AI SDK types optional part fields as `field?: T`, so `validateUIMessages` rejects `null` for them.
+    # `input`, `output` and `data` are typed `unknown`, so `null` is a real value there. `rawInput` is too,
+    # but Pydantic AI never sets it and AI SDK 7 deprecates it, warning on any value that is present.
+    # Only JSON output goes to the AI SDK, so Python-mode dumps keep their `None` fields.
+    # No return annotation: one would replace the part's serialization JSON schema with a bare `object`.
+    @model_serializer(mode='wrap')
+    def _omit_unset_optional_fields(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
+        data = handler(self)
+        if not info.mode_is_json():
+            return data
+        return {key: value for key, value in data.items() if value is not None or key in ('input', 'output', 'data')}
 
 
 class TextUIPart(BaseUIPart):
@@ -145,6 +164,15 @@ class ToolApprovalResponded(CamelBaseModel):
     reason: str | None = None
     """Optional reason for the approval or denial."""
 
+    # The AI SDK types `reason` as optional, so JSON output omits it rather than sending `null`.
+    # No return annotation: one would replace the serialization JSON schema with a bare `object`.
+    @model_serializer(mode='wrap')
+    def _omit_unset_reason(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
+        data = handler(self)
+        if info.mode_is_json() and self.reason is None:
+            data.pop('reason', None)
+        return data
+
 
 ToolApproval = ToolApprovalRequested | ToolApprovalResponded
 """Union of tool approval states."""
@@ -159,6 +187,14 @@ class ToolInputStreamingPart(BaseUIPart):
     title: str | None = None
     state: Literal['input-streaming'] = 'input-streaming'
     input: Any | None = None
+    raw_input: str | None = None
+    """The AI SDK's `rawInput` (added in `ai` 6.0.297): the argument text received so far.
+
+    Not loaded: `input` already holds the partial arguments, and `dump_messages` never writes an
+    `input-streaming` part.
+    """
+    input_encoding: Literal['json', 'text'] | None = None
+    """The AI SDK's `inputEncoding` (added in `ai` 6.0.308): whether `raw_input` is JSON or plain text."""
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
     approval: ToolApproval | None = None
@@ -188,6 +224,11 @@ class ToolOutputAvailablePart(BaseUIPart):
     output: Any | None = None
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
+    result_provider_metadata: ProviderMetadata | None = None
+    """The AI SDK's `resultProviderMetadata` (added in `ai` 6.0.120).
+
+    The `providerMetadata` of the chunk that gave the part its output.
+    """
     preliminary: bool | None = None
     approval: ToolApproval | None = None
 
@@ -204,6 +245,11 @@ class ToolOutputErrorPart(BaseUIPart):
     error_text: str
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
+    result_provider_metadata: ProviderMetadata | None = None
+    """The AI SDK's `resultProviderMetadata` (added in `ai` 6.0.120).
+
+    The `providerMetadata` of the chunk that gave the part its error, such as a `tool-input-error` closeout.
+    """
     approval: ToolApproval | None = None
 
 
@@ -268,6 +314,14 @@ class DynamicToolInputStreamingPart(BaseUIPart):
     title: str | None = None
     state: Literal['input-streaming'] = 'input-streaming'
     input: Any | None = None
+    raw_input: str | None = None
+    """The AI SDK's `rawInput` (added in `ai` 6.0.297): the argument text received so far.
+
+    Not loaded: `input` already holds the partial arguments, and `dump_messages` never writes an
+    `input-streaming` part.
+    """
+    input_encoding: Literal['json', 'text'] | None = None
+    """The AI SDK's `inputEncoding` (added in `ai` 6.0.308): whether `raw_input` is JSON or plain text."""
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
     approval: ToolApproval | None = None
@@ -299,6 +353,11 @@ class DynamicToolOutputAvailablePart(BaseUIPart):
     output: Any
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
+    result_provider_metadata: ProviderMetadata | None = None
+    """The AI SDK's `resultProviderMetadata` (added in `ai` 6.0.120).
+
+    The `providerMetadata` of the chunk that gave the part its output.
+    """
     preliminary: bool | None = None
     approval: ToolApproval | None = None
 
@@ -315,6 +374,11 @@ class DynamicToolOutputErrorPart(BaseUIPart):
     error_text: str
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
+    result_provider_metadata: ProviderMetadata | None = None
+    """The AI SDK's `resultProviderMetadata` (added in `ai` 6.0.120).
+
+    The `providerMetadata` of the chunk that gave the part its error, such as a `tool-input-error` closeout.
+    """
     approval: ToolApproval | None = None
 
 
@@ -406,6 +470,16 @@ class UIMessage(CamelBaseModel):
     User messages can have text parts and file parts.
     Assistant messages can have text, reasoning, tool invocation, and file parts.
     """
+
+    # The AI SDK types `metadata` as optional, so JSON output omits unset metadata rather than sending `null`.
+    # An explicit `null` is kept: an app's `metadataSchema` may be nullable rather than optional.
+    # No return annotation: one would replace the message's serialization JSON schema with a bare `object`.
+    @model_serializer(mode='wrap')
+    def _omit_unset_metadata(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
+        data = handler(self)
+        if info.mode_is_json() and self.metadata is None and 'metadata' not in self.model_fields_set:
+            data.pop('metadata', None)
+        return data
 
 
 class SubmitMessage(CamelBaseModel, extra='allow'):

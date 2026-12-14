@@ -3,28 +3,28 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
-from dataclasses import KW_ONLY, dataclass
-from typing import TYPE_CHECKING, Annotated, Literal, NotRequired, Union, cast
+from dataclasses import KW_ONLY, dataclass, field
+from typing import TYPE_CHECKING, Annotated, Literal, NotRequired
 
 import pydantic
 from typing_extensions import TypedDict
 
-from ._utils import copy_dataclass_fields
-
 # Imported late by `messages.py`; avoid imports that would re-enter it.
 from .messages import (
-    _TOOL_CALL_NARROWERS,  # pyright: ignore[reportPrivateUsage]
-    _TOOL_RETURN_NARROWERS,  # pyright: ignore[reportPrivateUsage]
     _TYPED_PART_TAGS,  # pyright: ignore[reportPrivateUsage]
     _TYPED_PART_TAGS_BY_TYPE,  # pyright: ignore[reportPrivateUsage]
+    CapabilityLoadDeltaPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolKind,
     ToolReturnPart,
 )
 
 if TYPE_CHECKING:
-    from .messages import ModelMessage
+    from .messages import ModelMessage, ModelRequestPart, ModelResponsePart
 
 
+@pydantic.with_config(extra='allow')
 class LoadCapabilityArgs(TypedDict):
     """Typed arguments for a `load_capability` tool call."""
 
@@ -37,15 +37,37 @@ class LoadCapabilityArgs(TypedDict):
     """ID of the capability to load."""
 
 
+@pydantic.with_config(extra='allow')
 class LoadCapabilityReturn(TypedDict):
     """Typed return value for the `load_capability` tool."""
 
+    message: NotRequired[str]
+    """Confirms the load to the model, and says whether the capability's instructions follow.
+
+    Absent from histories recorded by earlier versions.
+    """
+
     instructions: NotRequired[str]
-    """Instructions for the loaded capability."""
+    """Instructions for the loaded capability, as they were when it loaded, in a realtime session only.
+
+    Elsewhere the load returns only its `message`, and the instructions are recorded as
+    [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s for the capability's block,
+    `capability:<id>`, on the request after the load. Histories from earlier versions carry them here, and
+    those still seed the block's value without being sent again.
+    """
+
+
+DEFERRED_CAPABILITY_CATALOG_ID = 'deferred_capabilities'
+"""The source key of the deferred capability catalog's instruction block, whose id is `capability:deferred_capabilities`."""
+
+CAPABILITY_LOAD_KIND = ToolKind._core(  # pyright: ignore[reportPrivateUsage]
+    'capability-load', args=LoadCapabilityArgs, content=LoadCapabilityReturn
+)
+"""The kind of the `load_capability` tool."""
 
 
 @dataclass(repr=False)
-class LoadCapabilityCallPart(ToolCallPart):
+class LoadCapabilityCallPart(ToolCallPart[LoadCapabilityArgs], kind=CAPABILITY_LOAD_KIND):
     """Typed `ToolCallPart` for the `load_capability` tool."""
 
     _: KW_ONLY
@@ -60,16 +82,6 @@ class LoadCapabilityCallPart(ToolCallPart):
     """Discriminator for the typed subclass."""
 
     @property
-    def typed_args(self) -> LoadCapabilityArgs | None:
-        """Parsed load-capability arguments, or `None` for incomplete streaming args."""
-        if self.args is None:
-            return None
-        try:
-            return cast('LoadCapabilityArgs', self.args_as_dict(raise_if_invalid=True))
-        except (ValueError, AssertionError):
-            return None
-
-    @property
     def capability_id(self) -> str | None:
         """Capability id from the parsed args, if available."""
         typed = self.typed_args
@@ -79,7 +91,7 @@ class LoadCapabilityCallPart(ToolCallPart):
 
 
 @dataclass(repr=False)
-class LoadCapabilityReturnPart(ToolReturnPart):
+class LoadCapabilityReturnPart(ToolReturnPart[LoadCapabilityReturn], kind=CAPABILITY_LOAD_KIND):
     """Typed `ToolReturnPart` for the `load_capability` tool."""
 
     _: KW_ONLY
@@ -101,32 +113,6 @@ class LoadCapabilityReturnPart(ToolReturnPart):
         """Loaded capability instructions, if any."""
         return self.content.get('instructions')
 
-
-_LOAD_CAPABILITY_CALL_ARGS_TA: pydantic.TypeAdapter[str | LoadCapabilityArgs | None] = pydantic.TypeAdapter(
-    Union[str, LoadCapabilityArgs, None]  # noqa: UP007
-)
-_LOAD_CAPABILITY_RETURN_CONTENT_TA: pydantic.TypeAdapter[LoadCapabilityReturn] = pydantic.TypeAdapter(
-    LoadCapabilityReturn
-)
-
-
-def _narrow_load_capability_call(part: ToolCallPart) -> LoadCapabilityCallPart:
-    if isinstance(part, LoadCapabilityCallPart):
-        return part
-    validated_args = _LOAD_CAPABILITY_CALL_ARGS_TA.validate_python(part.args)
-    return copy_dataclass_fields(part, LoadCapabilityCallPart, args=validated_args, tool_kind='capability-load')
-
-
-def _narrow_load_capability_return(part: ToolReturnPart) -> LoadCapabilityReturnPart:
-    if isinstance(part, LoadCapabilityReturnPart):
-        return part
-    validated_content = _LOAD_CAPABILITY_RETURN_CONTENT_TA.validate_python(part.content)
-    return copy_dataclass_fields(part, LoadCapabilityReturnPart, content=validated_content, tool_kind='capability-load')
-
-
-# Narrow on `tool_kind` so user tools named `load_capability` are not promoted.
-_TOOL_CALL_NARROWERS['capability-load'] = _narrow_load_capability_call
-_TOOL_RETURN_NARROWERS['capability-load'] = _narrow_load_capability_return
 
 _TYPED_PART_TAGS[('tool-call', 'capability-load')] = 'capability-load-call'
 _TYPED_PART_TAGS[('tool-return', 'capability-load')] = 'capability-load-return'
@@ -174,15 +160,137 @@ def registered_loaded_capability_ids(messages: Sequence[ModelMessage], capabilit
 
 def _parse_loaded_capabilities(messages: Sequence[ModelMessage]) -> set[str]:
     """Parse capability-load evidence from an already-selected message window."""
-    call_id_by_tool_call_id: dict[str, str] = {}
-    loaded: set[str] = set()
-    for msg in messages:
-        for part in msg.parts:
-            if isinstance(part, LoadCapabilityCallPart):
-                if part.capability_id is not None:
-                    call_id_by_tool_call_id[part.tool_call_id] = part.capability_id
-            elif isinstance(part, LoadCapabilityReturnPart):
-                cap_id = call_id_by_tool_call_id.get(part.tool_call_id)
-                if cap_id is not None:
-                    loaded.add(cap_id)
-    return loaded
+    exchanges = LoadExchanges()
+    for message in messages:
+        for part in message.parts:
+            exchanges.loads(part)
+    return exchanges.loaded
+
+
+@dataclass
+class LoadExchanges:
+    """The one rule for which capabilities a part of history loads.
+
+    A capability is loaded by a `load_capability` return completing its call, the model's load, or by a
+    [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] naming it, which
+    [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] records without a call. A return
+    loads the capability its call named, when the call was seen first and its arguments parsed. A failed load is a
+    plain `ToolReturnPart`, so it loads nothing.
+
+    A `CapabilityLoadDeltaPart` can also unload a capability, in its `unloaded`, after which a load of it counts as
+    a load again.
+
+    A capability loads once: a later load of a capability an earlier part already loaded loads nothing. The
+    no-op return for an already-active capability still confirms the load to the model, but counting it as a
+    load again would state the capability's instructions a second time and reset what later changes are
+    diffed against.
+    """
+
+    _calls: dict[str, str] = field(default_factory=dict[str, str])
+
+    _loaded: set[str] = field(default_factory=set[str])
+
+    def observe(self, part: ModelRequestPart | ModelResponsePart) -> str | None:
+        """Fold in `part`, returning the capability it loads if it's a `load_capability` return completing a load.
+
+        Only the call/return pairing: `loads` also counts a capability loaded without a `load_capability` call.
+        """
+        if isinstance(part, LoadCapabilityCallPart):
+            if part.capability_id is not None:
+                self._calls[part.tool_call_id] = part.capability_id
+        elif isinstance(part, LoadCapabilityReturnPart):
+            capability_id = self._calls.get(part.tool_call_id)
+            if capability_id is not None and capability_id not in self._loaded:
+                self._loaded.add(capability_id)
+                return capability_id
+        return None
+
+    @property
+    def loaded(self) -> set[str]:
+        """The capabilities loaded by the parts folded in so far."""
+        return set(self._loaded)
+
+    def unloads(self, part: ModelRequestPart | ModelResponsePart) -> list[str]:
+        """Fold in the unloads `part` records, returning the loaded capabilities it unloads, in order.
+
+        `loads` folds them in too, so a caller that needs to know which capabilities `part` unloads calls this first.
+        """
+        if not isinstance(part, CapabilityLoadDeltaPart):
+            return []
+        unloaded = [capability_id for capability_id in dict.fromkeys(part.unloaded) if capability_id in self._loaded]
+        self._loaded.difference_update(unloaded)
+        return unloaded
+
+    def loads(self, part: ModelRequestPart | ModelResponsePart) -> list[str]:
+        """Fold in `part`, returning the capabilities it loads, in order."""
+        if isinstance(part, CapabilityLoadDeltaPart):
+            self.unloads(part)
+            fresh = [capability_id for capability_id in part.loaded if capability_id not in self._loaded]
+            self._loaded.update(fresh)
+            return fresh
+        return [capability_id] if (capability_id := self.observe(part)) is not None else []
+
+    def forget(self, capability_id: str) -> None:
+        """Stop counting `capability_id` as loaded, so a later load of it counts as a load again."""
+        self._loaded.discard(capability_id)
+
+
+def unloaded_reveals(messages: Sequence[ModelMessage]) -> set[int]:
+    """The `id()`s of the reveals in `messages` that an unload has since ended.
+
+    A load's reveal is the `ToolAvailabilityDeltaPart` it leaves: after a model's load, the one carrying its
+    `load_capability` call's ID, and after a load from code, the one right after its `CapabilityLoadDeltaPart`.
+    A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] that unloads the capability ends
+    the reveals of its loads before it, so its tools are no longer revealed or announced, and a later load
+    reveals them afresh.
+    """
+    if not any(
+        isinstance(part, CapabilityLoadDeltaPart) and part.unloaded for message in messages for part in message.parts
+    ):
+        # Only a per-step capability that left records an unload, so most histories skip the fold.
+        return set()
+    reveals = _LoadReveals()
+    for message in messages:
+        for part in message.parts:
+            reveals.fold(part)
+    return reveals.ended
+
+
+@dataclass
+class _LoadReveals:
+    """The reveals each capability's loads left, and those an unload has ended, for `unloaded_reveals`."""
+
+    ended: set[int] = field(default_factory=set[int])
+
+    _exchanges: LoadExchanges = field(default_factory=LoadExchanges)
+
+    _by_capability: dict[str, list[int]] = field(default_factory=dict[str, list[int]])
+
+    _owner_by_call_id: dict[str, str] = field(default_factory=dict[str, str])
+
+    _code_loads: list[str] = field(default_factory=list[str])
+    """The capabilities the previous part loaded from code, which the reveal right after it belongs to."""
+
+    _code_load_call_id: str | None = None
+
+    def fold(self, part: ModelRequestPart | ModelResponsePart) -> None:
+        """Fold in `part`: the reveals its unloads end, the reveal it is of a load, and the load it is."""
+        for capability_id in self._exchanges.unloads(part):
+            self.ended.update(self._by_capability.pop(capability_id, []))
+        if isinstance(part, ToolAvailabilityDeltaPart):
+            for capability_id in self._owners(part):
+                self._by_capability.setdefault(capability_id, []).append(id(part))
+        loaded = self._exchanges.loads(part)
+        self._code_loads, self._code_load_call_id = [], None
+        if isinstance(part, CapabilityLoadDeltaPart):
+            self._code_loads, self._code_load_call_id = loaded, part.tool_call_id
+        elif loaded and isinstance(part, LoadCapabilityReturnPart):
+            self._owner_by_call_id[part.tool_call_id] = loaded[0]
+
+    def _owners(self, part: ToolAvailabilityDeltaPart) -> list[str]:
+        """The capabilities whose load left `part` as its reveal."""
+        if self._code_loads and part.tool_call_id == self._code_load_call_id:
+            return self._code_loads
+        if part.tool_call_id is not None and (owner := self._owner_by_call_id.pop(part.tool_call_id, None)):
+            return [owner]
+        return []

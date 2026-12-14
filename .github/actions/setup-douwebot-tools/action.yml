@@ -1,0 +1,81 @@
+name: Set up douwebot fallback tools
+description: Restore or install the pinned OpenCode CLI, ripgrep, and Python dependencies, and on request Vibe.
+inputs:
+  save-cache:
+    description: Save a cache on a push event after installing tools.
+    default: 'false'
+  vibe:
+    description: Also install Mistral's Vibe CLI, which runs a Mistral link, and put `vibe` on the tools' `bin`.
+    default: 'false'
+outputs:
+  cache-hit:
+    description: Whether the exact tool cache was restored.
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Select tool cache key
+      id: key
+      shell: bash
+      run: |
+        echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+        echo "python=$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')" >> "$GITHUB_OUTPUT"
+
+    # A pull request run searches its own `refs/pull/<number>/merge` cache scope first, and the PR's
+    # own `CI` run can write there. These tools run beside provider keys, so restore only on `main`,
+    # whose scope only `main` runs write.
+    - name: Restore fallback tools
+      id: restore
+      if: github.ref == 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/douwebot-tools
+        key: douwebot-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.image }}-${{ steps.key.outputs.python }}-${{ hashFiles('.github/actions/setup-douwebot-tools/action.yml', '.github/actions/setup-douwebot-tools/package-lock.json', '.github/scripts/requirements.txt') }}
+
+    - name: Install fallback tools on cache miss
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        tools="$RUNNER_TEMP/douwebot-tools"
+        mkdir -p "$tools/bin" "$tools/opencode"
+        # OpenCode 2.2.5 downloads this ripgrep build, with this sha256, when `rg` is not on PATH.
+        rg_release=ripgrep-15.1.0-x86_64-unknown-linux-musl
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/$rg_release.tar.gz" \
+          "https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/$rg_release.tar.gz"
+        echo "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599  $RUNNER_TEMP/$rg_release.tar.gz" | sha256sum --check --strict
+        tar -xzf "$RUNNER_TEMP/$rg_release.tar.gz" -C "$tools/bin" --strip-components=1 "$rg_release/rg"
+        # `package-lock.json` pins OpenCode and its platform packages with integrity hashes. After a version change in
+        # `package.json`, regenerate it from the repository root with
+        # `npm install --prefix .github/actions/setup-douwebot-tools --package-lock-only --ignore-scripts`.
+        cp "$GITHUB_ACTION_PATH/package.json" "$GITHUB_ACTION_PATH/package-lock.json" "$tools/opencode/"
+        npm ci --prefix "$tools/opencode" --ignore-scripts --no-audit --no-fund
+        # OpenCode's postinstall only links a platform binary over its `opencode` launcher, choosing one per CPU at
+        # install time. Link the build for GitHub's x64 runners instead, so every install runs the same locked binary.
+        opencode="$tools/opencode/node_modules/@opencode"
+        ln -f "$opencode/cli-linux-x64/bin/opencode" "$opencode/cli/bin/opencode.exe"
+        "$tools/opencode/node_modules/.bin/opencode" --version
+        python3 -m pip install --quiet --require-hashes --no-deps --target "$tools/python" \
+          -r "$GITHUB_ACTION_PATH/../../scripts/requirements.txt"
+
+    # Save only on push, before a reviewer processes any PR content.
+    - name: Save fallback tools
+      if: inputs.save-cache == 'true' && github.event_name == 'push' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/douwebot-tools
+        key: ${{ steps.restore.outputs.cache-primary-key }}
+
+    # After the cache is saved, and outside the cached tools, so no cache holds it. Only `vibe` goes on `bin`:
+    # the virtual environment's own `python3` must not shadow the runner's.
+    - name: Install Vibe
+      if: inputs.vibe == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -m venv "$RUNNER_TEMP/vibe"
+        "$RUNNER_TEMP/vibe/bin/pip" install --quiet --require-hashes --no-deps --only-binary :all: \
+          -r "$GITHUB_ACTION_PATH/vibe-requirements.txt"
+        mkdir -p "$RUNNER_TEMP/douwebot-tools/bin"
+        ln -sf "$RUNNER_TEMP/vibe/bin/vibe" "$RUNNER_TEMP/douwebot-tools/bin/vibe"
+        "$RUNNER_TEMP/douwebot-tools/bin/vibe" --version

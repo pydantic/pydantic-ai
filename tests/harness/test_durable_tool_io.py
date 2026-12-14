@@ -1,78 +1,222 @@
-"""Capabilities whose tools make requests record them under durable execution, instead of repeating them.
+"""`DurableEngineSuite` under DBOS, `TestDBOS`: every capability case's calls and every scenario, in a DBOS workflow.
 
 DBOS runs function tools in workflow code, so a capability's tool I/O is only recorded when the
-capability routes it through a `durable_operation`. Each scenario runs one capability's tools in a
-DBOS workflow, then re-executes the workflow from after its last recorded step, the way recovering a
-committed run does, and checks that no request was made again.
+capability routes it through a `durable_operation` or a workspace call. `DBOSEngine` runs each agent in
+a workflow, and recovers it by forking the workflow from a step, the way recovering a committed run
+re-executes it from after its last recorded step. `pydantic_ai.durable_exec.dbos._conformance` declares
+the cells that aren't `supported`. `tests/harness/test_durable_temporal_replay.py` runs the same suite
+under Temporal.
 
-The other engines run function tools in their own durable unit, which needs the toolset's `id`; the
-construction tests below check every capability supplies one.
+Planning's tools also run with an event stream handler, whose steps for the events a tool emits must
+replay in their recorded order. Shell's `shell` tool names its job in workflow code, so a recovered
+workflow must report the job it started.
+
+Prefect runs function tools in their own durable unit, which needs the toolset's `id`; until a Prefect
+suite runs the calls, the construction test below checks every case Temporal runs supplies one.
 """
 
 from __future__ import annotations
 
-import stat
+import asyncio
+import json
 import tempfile
 import uuid
-from collections import Counter
-from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Generator
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
+import anyio
 import pytest
-from pydantic import BaseModel
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.capability_creation import CapabilityCreation, CapabilityStore
-from pydantic_ai_harness.localstack import LocalStack
-from pydantic_ai_harness.memory import InMemoryStore, Memory
-from pydantic_ai_harness.planning import Planning, SqlitePlanStore
-from tests.conftest import detach_dbos_logging
+from pydantic_ai import Agent, AgentStreamEvent, RunContext, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs, durable_operation
+from pydantic_ai.durable_exec.conformance import EngineRun, Recovery, Support
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import CapabilityEvent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
+from pydantic_ai_harness.planning import (
+    InMemoryPlanStore,
+    PlanCompletedEvent,
+    PlanItem,
+    Planning,
+    PlanStatusChangedEvent,
+)
+from pydantic_ai_harness.shell import Shell
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-# Module scope builds the agents and registers their DBOS workflows, which DBOS requires before launch.
+from ..append_only import skip_unless_installed
+from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, engine_table
+from ._contracts import CASES
+from ._durable_cases import BuiltInEngineSuite, build_case, suite_cases
+
+# Module scope registers the DBOS workflows, which DBOS requires before launch.
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
-    from exa_py.agent.types import AgentEffort, AgentOutput, AgentRun
-    from exa_py.api import (
-        ContentsOptions,
-        DeepOutputSchema,
-        DeepSearchOutput,
-        Result,
-        SearchResponse,
-        SearchType,
-        TextContentsOptions,
-    )
-    from youdotcom import models
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
     from pydantic_ai.durable_exec.prefect import PrefectDurability
-    from pydantic_ai.durable_exec.temporal import TemporalDurability
-    from pydantic_ai_harness.exa import ExaAgent, ExaSearch
-    from pydantic_ai_harness.youdotcom import YouResearch, YouSearch
 except ImportError:  # pragma: lax no cover
-    pytest.skip('dbos, prefect, temporalio, exa-py or youdotcom not installed', allow_module_level=True)
+    pytest.skip('dbos or prefect not installed', allow_module_level=True)
 
-_requests: Counter[str] = Counter()
-"""Requests each scenario's fakes received, by request name."""
+
+def _launch(directory: Path, name: str) -> DBOS:
+    config: DBOSConfig = {'name': name, 'system_database_url': f'sqlite:///{directory / "dbos.sqlite"}'}
+    instance = DBOS(config=config)
+    DBOS.launch()
+    return instance
 
 
 @pytest.fixture
 def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
-    config: DBOSConfig = {
-        'name': 'durable_tool_io',
-        'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
-        'run_admin_server': False,
-    }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = _launch(tmp_path, 'durable_tool_io')
     try:
         yield instance
     finally:
         DBOS.destroy()
-        detach_dbos_logging()
+
+
+_ENGINE_AGENTS: dict[str, Agent[None, str]] = {}
+"""The agents `DBOSEngine` runs, by name, which its one workflow looks up."""
+
+
+@DBOS.workflow(name='durable_engine_suite_run')
+async def _run_agent(agent_name: str, prompt: str) -> str:
+    return (await _ENGINE_AGENTS[agent_name].run(prompt)).output
+
+
+@dataclass
+class DBOSEngine:
+    """DBOS, launched on SQLite: a run is a workflow, and recovery forks it from a step."""
+
+    name: str = 'dbos'
+    agent_names: dict[str, str] = field(default_factory=dict[str, str])
+    """The name of the agent each workflow runs, by workflow id."""
+
+    def durability(self) -> DBOSDurability[None]:
+        return DBOSDurability[None]()
+
+    async def run(self, agent: Agent[None, str], prompt: str) -> EngineRun:
+        assert agent.name is not None
+        _ENGINE_AGENTS[agent.name] = agent
+        workflow_id = str(uuid.uuid4())
+        self.agent_names[workflow_id] = agent.name
+        try:
+            with SetWorkflowID(workflow_id):
+                output: str | BaseException = await _run_agent(agent.name, prompt)
+        # No case or scenario fails a DBOS run now, but the suite judges a failing one by what it raised.
+        except Exception as error:  # pragma: lax no cover
+            output = error
+        units, failed = await self._units(workflow_id)
+        return EngineRun(workflow_id, output, units, failed=failed)
+
+    async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
+        steps = await DBOS.list_workflow_steps_async(run.id)
+        if after is not None and after < len(steps):
+            start = steps[after]['function_id']
+        else:
+            start = max((step['function_id'] for step in steps), default=0) + 1
+        handle = await DBOS.fork_workflow_async(run.id, start)
+        self.agent_names[handle.workflow_id] = self.agent_names[run.id]
+        try:
+            # The default 1s result poll would add up to a second on top of the internal queue's own poll.
+            output: str | BaseException = await handle.get_result(polling_interval_sec=0.01)
+        # As in `run`: no recovery fails under DBOS now.
+        except Exception as error:  # pragma: lax no cover
+            output = error
+        units, failed = await self._units(handle.workflow_id)
+        return EngineRun(handle.workflow_id, output, units, failed=failed)
+
+    async def _units(self, workflow_id: str) -> tuple[list[str], list[str]]:
+        """The steps whose result DBOS recorded, and the ones it recorded an error for."""
+        prefix = f'{self.agent_names[workflow_id]}__'
+        steps = await DBOS.list_workflow_steps_async(workflow_id)
+        units = [step['function_name'].removeprefix(prefix) for step in steps if step['error'] is None]
+        failed = [step['function_name'].removeprefix(prefix) for step in steps if step['error'] is not None]
+        return units, failed
+
+
+class TestDBOS(BuiltInEngineSuite):
+    support = engine_table('dbos').support
+    recovery = engine_table('dbos').recovery
+    cases = suite_cases(DURABLE_DBOS, 'dbos')
+    durable_steps = 'dbos'
+    model_request_units = ('model.request', 'model.request_stream')
+
+    @pytest.fixture(scope='class')
+    @classmethod
+    def engine(cls, tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOSEngine, None, None]:
+        _launch(tmp_path_factory.mktemp('dbos'), 'durable_engine_suite')
+        try:
+            yield DBOSEngine()
+        finally:
+            DBOS.destroy()
+            _ENGINE_AGENTS.clear()
+
+
+@dataclass
+class _RestartingDBOSEngine(DBOSEngine):
+    """DBOS, with a recovery that runs the workflow again from its start, repeating every completed step."""
+
+    async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
+        return await super().recover(run, after=0)
+
+
+class TestTheSuiteCountsTheHarnessStores(HarnessDurableEngineSuite):
+    """A recovery that repeats a public case's store writes fails its cell, with no `count_requests` of the engine's.
+
+    So the check a third-party engine relies on, that a recovery repeats no request, isn't vacuous for the Harness
+    cases whose tools write to a store.
+    """
+
+    cases = {name: HARNESS_CALLS[name] for name in ('Memory', 'Planning')}
+    support = dict.fromkeys(
+        cases,
+        Support('broken', 'its recovery runs the case again', match='recovery made a request again', issue=14514),
+    )
+    test_scenario = None  # pyright: ignore[reportAssignmentType]
+
+    @pytest.fixture(scope='class')
+    @classmethod
+    def engine(cls, tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOSEngine, None, None]:
+        _launch(tmp_path_factory.mktemp('dbos'), 'durable_engine_suite_counts')
+        try:
+            yield _RestartingDBOSEngine()
+        finally:
+            DBOS.destroy()
+            _ENGINE_AGENTS.clear()
+
+    @pytest.fixture
+    def can_fork_mid_run(self) -> bool:
+        return False
+
+
+class TestARestartReadsTheWorkLogOnceMore(HarnessDurableEngineSuite):
+    """A restarting engine passes the `WorkLog` case: its restart reads the log once more, as the first run did.
+
+    The case reads two ranges of the log, which the Harness suite counts by range, so the restart's reads count under
+    the same keys as the first run's, and a correct restart isn't taken for a repeat.
+    """
+
+    cases = {'WorkLog': HARNESS_CALLS['WorkLog']}
+    support = {}
+    recovery = Recovery('restart', 'its recovery runs the case again', issue=14514)
+    test_scenario = None  # pyright: ignore[reportAssignmentType]
+
+    @pytest.fixture(scope='class')
+    @classmethod
+    def engine(cls, tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOSEngine, None, None]:
+        _launch(tmp_path_factory.mktemp('dbos'), 'durable_engine_suite_restarts')
+        try:
+            yield _RestartingDBOSEngine()
+        finally:
+            DBOS.destroy()
+            _ENGINE_AGENTS.clear()
+
+    @pytest.fixture
+    def can_fork_mid_run(self) -> bool:
+        return False
 
 
 def _call_tools(*calls: tuple[str, dict[str, Any]]) -> FunctionModel:
@@ -87,201 +231,6 @@ def _call_tools(*calls: tuple[str, dict[str, Any]]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-class _ExaClient:
-    async def search(
-        self,
-        query: str,
-        *,
-        contents: ContentsOptions | Literal[False],
-        num_results: int | None = None,
-        type: SearchType | None = None,
-        output_schema: DeepOutputSchema | None = None,
-        include_domains: list[str] | None = None,
-        exclude_domains: list[str] | None = None,
-    ) -> SearchResponse[Result]:
-        _requests[f'exa.search.{type}'] += 1
-        output = DeepSearchOutput(content='deep answer', grounding=[]) if type == 'deep' else None
-        result = Result(url='https://a.dev', id='a', title='A', highlights=['excerpt'])
-        return SearchResponse(results=[result], resolved_search_type=None, auto_date=None, output=output)
-
-    async def get_contents(self, urls: str, *, text: TextContentsOptions) -> SearchResponse[Result]:
-        _requests['exa.get_contents'] += 1
-        result = Result(url=urls, id=urls, title='A', text='page text')
-        return SearchResponse(results=[result], resolved_search_type=None, auto_date=None)
-
-
-class _ExaAgentRuns:
-    async def create(
-        self,
-        *,
-        query: str,
-        system_prompt: str | None = None,
-        output_schema: dict[str, object] | type[BaseModel] | None = None,
-        effort: AgentEffort | None = None,
-        previous_run_id: str | None = None,
-    ) -> AgentRun | Any:
-        _requests['exa_agent.create'] += 1
-        return AgentRun(id='run_1', status='queued')
-
-    async def poll_until_finished(
-        self, run_id: str, *, poll_interval: int = 1000, timeout_ms: int = 3600000
-    ) -> AgentRun:
-        _requests['exa_agent.poll'] += 1
-        return AgentRun(id=run_id, status='completed', output=AgentOutput(text='Done.'))
-
-
-class _YouClient:
-    async def search_async(
-        self,
-        *,
-        query: str,
-        count: int | None = None,
-        freshness: str | None = None,
-        country: str | None = None,
-        extraction: models.Extraction | None = None,
-        include_domains: Sequence[str] | None = None,
-        exclude_domains: Sequence[str] | None = None,
-        boost_domains: Sequence[str] | None = None,
-    ) -> models.SearchResponse:
-        _requests['you.search'] += 1
-        return models.SearchResponse()
-
-    async def contents_async(
-        self,
-        *,
-        urls: Sequence[str] | None = None,
-        formats: Sequence[models.ContentsFormats] | None = None,
-    ) -> list[models.ContentsResponse]:
-        _requests['you.contents'] += 1
-        return [models.ContentsResponse(url='https://a.dev', title='A', markdown='body')]
-
-    async def answer_async(
-        self,
-        *,
-        query: str,
-        freshness: str | None = None,
-        country: str | None = None,
-        include_domains: Sequence[str] | None = None,
-        exclude_domains: Sequence[str] | None = None,
-        boost_domains: Sequence[str] | None = None,
-    ) -> models.AnswerResponse:
-        _requests['you.answer'] += 1
-        return models.AnswerResponse(answer='the answer')
-
-    async def research_async(
-        self,
-        *,
-        input: str,
-        research_effort: models.ResearchEffort | None = None,
-        background: bool | None = None,
-        source_control: models.SourceControl | Mapping[str, object] | None = None,
-        output_schema: Mapping[str, object] | None = None,
-    ) -> models.ResearchResult:
-        _requests['you.research'] += 1
-        # An empty answer makes the tool ask the model to retry, which the operation records as data.
-        return models.ResearchResponse(
-            output=models.Output(content='', content_type=models.ContentType.TEXT, sources=[]), warnings=None
-        )
-
-    async def finance_research_async(
-        self,
-        *,
-        input: str,
-        research_effort: models.FinanceResearchEffort | None = None,
-    ) -> models.FinanceResearchResponse:
-        _requests['you.finance_research'] += 1
-        return models.FinanceResearchResponse(
-            output=models.FinanceResearchOutput(
-                content='finance answer', content_type=models.FinanceResearchContentType.TEXT, sources=[]
-            )
-        )
-
-
-def _counting_aws_cli() -> str:
-    """An `aws` stand-in that counts its runs in the file named by `HARNESS_AWS_CLI_COUNT`."""
-    directory = Path(tempfile.mkdtemp(prefix='harness_durable_tool_io_'))
-    script = directory / 'aws'
-    script.write_text('#!/bin/sh\necho run >> "$HARNESS_AWS_CLI_COUNT"\necho ok\n')
-    script.chmod(script.stat().st_mode | stat.S_IXUSR)
-    return str(script)
-
-
-_CREATION_DIRECTORY = Path(tempfile.mkdtemp(prefix='harness_durable_tool_io_creation_'))
-_PLAN_DATABASE = Path(tempfile.mkdtemp(prefix='harness_durable_tool_io_plan_')) / 'plan.db'
-_AUTHORED = """
-from pydantic_ai.capabilities import AbstractCapability
-
-
-class Marker(AbstractCapability):
-    def get_instructions(self):
-        return 'marker'
-"""
-
-
-def _agent(name: str, capability: AbstractCapability[None], *calls: tuple[str, dict[str, Any]]) -> Agent[None, str]:
-    extra: list[AbstractCapability[None]] = []
-    if isinstance(capability, CapabilityCreation):
-        extra.append(LocalWorkspace[None](str(_CREATION_DIRECTORY)))
-    return Agent(
-        _call_tools(*calls),
-        name=name,
-        deps_type=type(None),
-        capabilities=[*extra, capability, DBOSDurability[None]()],
-    )
-
-
-_AGENTS: dict[str, Agent[None, str]] = {
-    'exa_search': _agent(
-        'exa_search_agent',
-        ExaSearch[None](client=_ExaClient(), include_deep_search=True),
-        ('web_search', {'query': 'q'}),
-        ('get_page', {'url': 'https://a.dev'}),
-        ('deep_search', {'question': 'q'}),
-    ),
-    'exa_agent': _agent('exa_agent_agent', ExaAgent[None](runs=_ExaAgentRuns()), ('exa_agent', {'query': 'q'})),
-    'you_search': _agent(
-        'you_search_agent',
-        YouSearch[None](client=_YouClient()),
-        ('web_search', {'query': 'q'}),
-        ('get_page', {'url': 'https://a.dev'}),
-    ),
-    'you_research': _agent(
-        'you_research_agent',
-        YouResearch[None](client=_YouClient()),
-        ('answer', {'query': 'q'}),
-        ('research', {'input': 'q'}),
-        ('finance_research', {'input': 'q'}),
-    ),
-    'localstack': _agent(
-        'localstack_agent',
-        LocalStack[None](aws_cli_path=_counting_aws_cli(), include_instructions=False),
-        ('aws_cli', {'command': 's3 ls'}),
-    ),
-    'capability_creation': _agent(
-        'capability_creation_agent',
-        CapabilityCreation[None](directory=_CREATION_DIRECTORY / 'authored'),
-        ('author_capability', {'name': 'marker', 'code': _AUTHORED}),
-        ('list_authored_capabilities', {}),
-        ('disable_authored_capability', {'name': 'marker'}),
-    ),
-    'memory': _agent(
-        'memory_agent',
-        Memory[None](store=InMemoryStore()),
-        ('write_memory', {'content': 'The user prefers tabs.', 'file': 'style.md'}),
-        # A missing file asks the model to retry, which the operation records as data.
-        ('read_memory', {'file': 'missing.md'}),
-        ('search_memory', {'query': 'tabs'}),
-        ('delete_memory', {'file': 'missing.md'}),
-    ),
-    'planning': _agent(
-        'planning_agent',
-        Planning[None](store=SqlitePlanStore(database=str(_PLAN_DATABASE))),
-        ('write_plan', {'items': [{'id': 'first', 'content': 'Write the migration'}]}),
-        ('add_task', {'content': 'Run the tests'}),
-    ),
-}
-
-
 def _workflow(agent: Agent[None, str]) -> Callable[[], Awaitable[str]]:
     @DBOS.workflow(name=f'{agent.name}_workflow')
     async def run() -> str:
@@ -290,116 +239,216 @@ def _workflow(agent: Agent[None, str]) -> Callable[[], Awaitable[str]]:
     return run
 
 
-_WORKFLOWS = {key: _workflow(agent) for key, agent in _AGENTS.items()}
+_SHELL_DIRECTORY = Path(tempfile.mkdtemp(prefix='harness_durable_tool_io_shell_'))
+_SHELL_AGENT = Agent(
+    _call_tools(('shell', {'command': 'echo one >> side-effects.txt', 'mode': 'background'})),
+    name='shell_agent',
+    deps_type=type(None),
+    capabilities=[LocalWorkspace[None](str(_SHELL_DIRECTORY)), Shell[None](tools=['shell']), DBOSDurability[None]()],
+)
+_shell_returns: list[str] = []
 
 
-@pytest.fixture
-def count_requests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[], Counter[str]]:
-    """Count every request the scenarios' fakes, the `aws` stand-in, and the authoring store make."""
-    _requests.clear()
-    aws_count = tmp_path / 'aws_cli_count'
-    monkeypatch.setenv('HARNESS_AWS_CLI_COUNT', str(aws_count))
-
-    for method in ('write', 'list_all', 'disable'):
-        original = getattr(CapabilityStore, method)
-
-        def counted(self: CapabilityStore, *args: Any, _original: Any = original, _method: str = method) -> Any:
-            _requests[f'store.{_method}'] += 1
-            return _original(self, *args)
-
-        monkeypatch.setattr(CapabilityStore, method, counted)
-
-    # A memory write first looks up its idempotency key; the write is what recovery must not repeat.
-    original_memory_write = InMemoryStore.write
-
-    async def counted_memory_write(self: InMemoryStore, *args: Any, **kwargs: Any) -> Any:
-        _requests['memory.write'] += 1
-        return await original_memory_write(self, *args, **kwargs)
-
-    monkeypatch.setattr(InMemoryStore, 'write', counted_memory_write)
-
-    # The plan tools read the store many times; a write is what recovery must not repeat.
-    for method in ('set_items', 'add_item'):
-        original = getattr(SqlitePlanStore, method)
-
-        async def counted_plan(
-            self: SqlitePlanStore, *args: Any, _original: Any = original, _method: str = method
-        ) -> Any:
-            _requests[f'plan.{_method}'] += 1
-            return await _original(self, *args)
-
-        monkeypatch.setattr(SqlitePlanStore, method, counted_plan)
-
-    def snapshot() -> Counter[str]:
-        counts = Counter(_requests)
-        if aws_count.exists():
-            counts['aws_cli'] = len(aws_count.read_text().splitlines())
-        return counts
-
-    return snapshot
+class _ProcessCrash(BaseException):
+    """Stands in for the process dying: DBOS leaves the workflow `PENDING` for recovery."""
 
 
-_EXPECTED_STEPS: dict[str, Collection[str]] = {
-    'exa_search': ['exa_search.web_search', 'exa_search.get_page', 'exa_search.deep_search'],
-    'exa_agent': ['exa_agent.create_run', 'exa_agent.resolve_run'],
-    'you_search': ['you_search.web_search', 'you_search.get_page'],
-    'you_research': ['you_research.answer', 'you_research.research', 'you_research.finance_research'],
-    'localstack': ['localstack.aws_cli'],
-    'capability_creation': [
-        'capability_creation.write',
-        'capability_creation.list_all',
-        'capability_creation.disable',
-    ],
-    'memory': ['memory.write_memory', 'memory.read_memory', 'memory.search_memory', 'memory.delete_memory'],
-    'planning': ['planning.set_items', 'planning.add_item'],
+@DBOS.workflow(name='shell_agent_workflow')
+async def _shell_workflow() -> str:
+    result = await _SHELL_AGENT.run('go')
+    _shell_returns.extend(
+        str(part.content)
+        for message in result.new_messages()
+        for part in message.parts
+        if part.part_kind == 'tool-return'
+    )
+    if len(_shell_returns) == 1:
+        raise _ProcessCrash
+    return result.output
+
+
+async def test_dbos_recovery_reports_the_same_shell_job(dbos: DBOS) -> None:
+    """The `shell` tool runs in workflow code, so a recovered workflow must name the job its replayed launch started."""
+    _shell_returns.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await _shell_workflow()
+
+    # Resuming the pending workflow re-executes it under the same ID, the way recovery does.
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result(polling_interval_sec=0.01) == 'done'
+    first, recovered = _shell_returns
+    assert recovered == first
+    status = next(line for line in first.splitlines() if line.startswith('Status: '))
+    assert Path(status.removeprefix('Status: ')).exists()
+    assert (_SHELL_DIRECTORY / 'side-effects.txt').read_text().splitlines() == ['one']
+
+
+class _SlowReadPlanStore(InMemoryPlanStore):
+    """A plan store whose `get_item` waits, once a plan tool has emitted `last_event`, until it's handled.
+
+    It stands in for a read slow enough that the event stream handler's steps for the tool's events
+    all start while it is in flight. A replay returns the recorded read without calling the store.
+    The status tools read before emitting, so only a regression makes the wait.
+    """
+
+    def __init__(self, last_event: tuple[type[PlanStatusChangedEvent | PlanCompletedEvent], str]) -> None:
+        super().__init__()
+        self.last_event = last_event
+        self.released = asyncio.Event()
+        """Cleared when the tool emits `last_event` and set again once the handler has handled it."""
+        self.released.set()
+
+    def is_last_event(self, event: object) -> bool:
+        event_type, task_id = self.last_event
+        return isinstance(event, event_type) and event.item.id == task_id
+
+    async def get_item(self, item_id: str) -> PlanItem | None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await self.released.wait()
+        return await super().get_item(item_id)
+
+
+class _AuditToolCalls(AbstractCapability[None]):
+    """Makes one durable call after each tool call, as an auditing capability would."""
+
+    id = 'audit'
+
+    @durable_operation('record')
+    async def record(self, tool_name: str) -> None:
+        pass
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        await self.record(call.tool_name)
+        return result
+
+
+def _plan_event_agent(
+    name: str,
+    update: tuple[str, dict[str, Any]],
+    last_event: tuple[type[PlanStatusChangedEvent | PlanCompletedEvent], str],
+    *extra: AbstractCapability[None],
+) -> tuple[Agent[None, str], _SlowReadPlanStore]:
+    """An agent that writes a two-step plan, makes the `update` plan tool call, then answers."""
+    calls = [('write_plan', {'items': [{'id': 'a', 'content': 'Survey'}, {'id': 'b', 'content': 'Draft'}]}), update]
+
+    # An `event_stream_handler` makes the run stream its model responses.
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        del info
+        turn = len([message for message in messages if isinstance(message, ModelRequest)]) - 1
+        if turn < len(calls):
+            tool_name, args = calls[turn]
+            yield {0: DeltaToolCall(name=tool_name, json_args=json.dumps(args), tool_call_id=tool_name)}
+        else:
+            yield 'done'
+
+    store = _SlowReadPlanStore(last_event)
+
+    async def handle(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if store.is_last_event(event):
+                store.released.set()
+
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        name=name,
+        deps_type=type(None),
+        capabilities=[Planning[None](store=store), *extra, DBOSDurability[None](event_stream_handler=handle)],
+    )
+    return agent, store
+
+
+_PLAN_EVENT_AGENTS: dict[str, tuple[Agent[None, str], _SlowReadPlanStore]] = {
+    'update_task_statuses': _plan_event_agent(
+        'plan_statuses_agent',
+        (
+            'update_task_statuses',
+            {'updates': [{'task_id': 'a', 'status': 'completed'}, {'task_id': 'b', 'status': 'in_progress'}]},
+        ),
+        (PlanStatusChangedEvent, 'b'),
+    ),
+    # A single update reads one step back, so another capability's hook supplies the second durable
+    # call that could follow the tool's events.
+    'update_task_status': _plan_event_agent(
+        'plan_status_agent',
+        ('update_task_status', {'task_id': 'a', 'status': 'completed'}),
+        (PlanCompletedEvent, 'a'),
+        _AuditToolCalls(),
+    ),
 }
+_PLAN_EVENT_WORKFLOWS = {key: _workflow(agent) for key, (agent, _) in _PLAN_EVENT_AGENTS.items()}
 
 
-@pytest.mark.parametrize('scenario', sorted(_AGENTS))
-async def test_dbos_recovery_does_not_repeat_tool_requests(
-    scenario: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
+@pytest.mark.parametrize('scenario', sorted(_PLAN_EVENT_AGENTS))
+async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
+    scenario: str, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A plan tool emits its events after its last store call, so their handler steps keep their order.
+
+    DBOS runs a function tool in workflow code and starts a handler step for each event the tool
+    emits while the tool is still running. Both draw step numbers from one counter. The first
+    durable call the tool call makes after emitting is numbered before any handler step, but a
+    second one is numbered after however many handler steps fit into the first one's I/O: a store
+    round trip live, a journal lookup on replay.
+    """
+    _, store = _PLAN_EVENT_AGENTS[scenario]
+    # A replay re-emits `last_event` without rerunning the handler, so a previous run can leave it closed.
+    store.released.set()
+    emit = RunContext.emit
+    last_event_emits = 0
+
+    async def emit_marking_last_event(self: RunContext[None], event: CapabilityEvent, /) -> CapabilityEvent:
+        nonlocal last_event_emits
+        if store.is_last_event(event):
+            last_event_emits += 1
+            store.released.clear()
+        return await emit(self, event)
+
+    monkeypatch.setattr(RunContext, 'emit', emit_marking_last_event)
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
-        assert await _WORKFLOWS[scenario]() == 'done'
-    first_run = count_requests()
-    assert first_run, 'the scenario made no requests to count'
-    assert set(first_run.values()) == {1}
+        assert await _PLAN_EVENT_WORKFLOWS[scenario]() == 'done'
+    # The status tools read before emitting, so the wait never engages: pin both sides of the
+    # scaffolding before the fork's replay re-emits `last_event` without rerunning the handler.
+    assert last_event_emits == 1, 'the tool should emit `last_event` once through the patched `emit`'
+    assert store.released.is_set(), 'the handler never handled `last_event`'
 
     steps = await dbos.list_workflow_steps_async(workflow_id)
-    # Re-execute the workflow function from after its last step, the way recovery does. Calling it
-    # again under the same ID is no replay: DBOS returns the stored result without running it.
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
-    # The default 1s result poll would add up to a second on top of the internal queue's own poll.
     assert await handle.get_result(polling_interval_sec=0.01) == 'done'
-    assert count_requests() == first_run, 'recovery made a request again'
-
-    step_names = {step['function_name'] for step in steps}
-    agent_name = _AGENTS[scenario].name
-    for operation in _EXPECTED_STEPS[scenario]:
-        capability_id, name = operation.split('.')
-        assert f'{agent_name}__capability__{capability_id}.{name}' in step_names
 
 
-@pytest.mark.parametrize('durability', [TemporalDurability, PrefectDurability])
 @pytest.mark.parametrize(
-    'capability',
-    [
-        pytest.param(lambda: ExaSearch[None](client=_ExaClient()), id='exa_search'),
-        pytest.param(lambda: ExaAgent[None](runs=_ExaAgentRuns()), id='exa_agent'),
-        pytest.param(lambda: YouSearch[None](client=_YouClient()), id='you_search'),
-        pytest.param(lambda: YouResearch[None](client=_YouClient()), id='you_research'),
-        pytest.param(lambda: LocalStack[None](), id='localstack'),
-        pytest.param(lambda: CapabilityCreation[None](directory=_CREATION_DIRECTORY), id='capability_creation'),
-    ],
+    'name',
+    [name for name, case in sorted(CASES.items()) if DURABLE_TEMPORAL.applies(name, case)],
 )
-def test_toolset_can_be_wrapped_by_engines_that_wrap_function_tools(
-    capability: Callable[[], AbstractCapability[None]], durability: type[TemporalDurability | PrefectDurability]
-) -> None:
-    """Temporal and Prefect run each function tool in its own unit, named after the toolset's `id`."""
+def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) -> None:
+    """Prefect, like Temporal, runs each function tool in its own unit, named after the toolset's `id`, so it refuses
+    the same id-less toolsets, which no case has. A case whose capability refuses Prefect is refused when its agent is
+    built, as under Temporal."""
+    skip_unless_installed(name, CASES[name].requires)
+    capabilities = build_case(name, tmp_path)
+    prefect = PrefectDurability[None]()
+    if any(cap.durable_unsupported_reason(prefect.engine_spec) is not None for cap in capabilities):
+        with pytest.raises(UserError, match='does not support durable execution'):
+            Agent(
+                _call_tools(),
+                name=f'wrapped_{uuid.uuid4().hex}',
+                deps_type=type(None),
+                capabilities=[*capabilities, prefect],
+            )
+        return
     Agent(
         _call_tools(),
         name=f'wrapped_{uuid.uuid4().hex}',
         deps_type=type(None),
-        capabilities=[capability(), durability()],
+        capabilities=[*capabilities, prefect],
     )
