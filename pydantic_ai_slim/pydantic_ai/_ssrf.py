@@ -829,8 +829,9 @@ async def safe_download(
                 headers it returns are added to that request only, replacing any of the same name.
                 It cannot set `Host`: returning one raises `UserError`, `request.headers | {...}`
                 included, so return only the headers to add. From the first redirect that
-                crosses origins on, the `Authorization`, `Cookie` and `Proxy-Authorization` headers
-                it returns are dropped, as they are from `headers`. Other headers it returns are sent
+                leaves the origin on, other than an `http` to `https` upgrade on the same host and
+                default ports, the `Authorization`, `Cookie` and `Proxy-Authorization` headers it
+                returns are dropped, as they are from `headers`. Other headers it returns are sent
                 to whatever host the request names. Exceptions it raises propagate.
 
     Returns:

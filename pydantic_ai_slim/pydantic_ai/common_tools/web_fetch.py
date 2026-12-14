@@ -863,7 +863,8 @@ def web_fetch_tool(
             host has passed the domain filters and address checks, with an
             [`OutgoingRequest`][pydantic_ai.common_tools.web_fetch.OutgoingRequest] whose URL names
             that host. The headers it returns are added to that request only. It cannot set `Host`.
-            From the first redirect that crosses origins on, the `Authorization`, `Cookie` and
+            From the first redirect that leaves the origin on, other than an `http` to `https`
+            upgrade on the same host and default ports, the `Authorization`, `Cookie` and
             `Proxy-Authorization` headers it returns are dropped, as they are from `headers`; other
             headers it returns are sent to whatever host the request names. A `ValueError` or httpx
             error the function raises reaches the model as a `ModelRetry` carrying its message, in

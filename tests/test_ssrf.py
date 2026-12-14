@@ -2498,6 +2498,27 @@ class TestSafeDownload:
             ['signature'],
         ]
 
+    async def test_per_request_headers_keep_sensitive_headers_on_an_https_upgrade(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """An `http` to `https` upgrade on the same host and default ports keeps them, as it does for `headers`."""
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            if request.url.scheme == 'http':
+                return httpx2.Response(302, headers={'location': 'https://a.example/'}, request=request)
+            return httpx2.Response(200, content=b'ok', request=request)
+
+        serve_requests(handle_request)
+
+        await safe_download('http://a.example/', per_request_headers=lambda request: {'Authorization': 'Bearer abc'})
+
+        assert [(r.url.scheme, r.headers.get('authorization')) for r in sent] == [
+            ('http', 'Bearer abc'),
+            ('https', 'Bearer abc'),
+        ]
+
     async def test_per_request_headers_not_called_for_a_refused_host(
         self, serve_requests: Callable[[RequestHandler], None]
     ) -> None:
