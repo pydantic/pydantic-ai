@@ -2,10 +2,14 @@
 
 import shlex
 import sys
-from collections.abc import AsyncIterator
+import threading
+import time
+from collections.abc import AsyncIterator, Callable
+from functools import partial
 from io import StringIO
 from pathlib import Path
 
+import anyio
 import pytest
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
@@ -40,7 +44,9 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.ui.menus import text_editor
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners, save_and_close_item
+from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.system_prompt_menu import (
     APPEND,
     INSTRUCTIONS,
@@ -50,7 +56,8 @@ from pydantic_ai_pax.ui.menus.system_prompt_menu import (
     system_prompt_command,
     system_prompt_menu,
 )
-from pydantic_ai_pax.ui.menus.text_editor import EditorApp, TextEditor, build_text_area, edit_text
+from pydantic_ai_pax.ui.menus.text_editor import EditorApp, TextEditor, build_text_area, edit_text, launch_editor
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 from tests.pax.dialog_script import Back, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, make_context, pick
@@ -376,6 +383,55 @@ def test_edit_text_falls_back_to_the_built_in_editor(
         monkeypatch.setattr(sys, 'platform', platform)
         assert edit_text('text', title='Edit', run_area=area) == 'built-in'
     assert len(built_in) == 1
+
+
+async def _seconds_to_cancel(operation: Callable[[], object]) -> float:
+    """How long `run_worker(operation)` takes to return when its owner cancels it as it starts."""
+    started = threading.Event()
+
+    def start() -> object:
+        started.set()
+        return operation()
+
+    begin = time.monotonic()
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(run_worker, start)
+        await anyio.to_thread.run_sync(started.wait, READINESS_WAIT_TIMEOUT)
+        tasks.cancel_scope.cancel()
+    return time.monotonic() - begin
+
+
+@pytest.mark.subprocess(reason='runs a Python script as `$EDITOR`')
+async def test_cancelling_the_worker_stops_an_external_editor(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    monkeypatch.delenv('VISUAL', raising=False)
+    monkeypatch.setenv(
+        'EDITOR', shlex.join([sys.executable, '-c', f'import time; time.sleep({READINESS_WAIT_TIMEOUT})'])
+    )
+    assert await _seconds_to_cancel(partial(edit_text, 'text', title='Edit')) < READINESS_WAIT_TIMEOUT
+
+
+@pytest.mark.subprocess(reason='runs a Python script as the editor')
+def test_an_editor_that_ignores_terminate_is_killed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ready = tmp_path / 'ready'
+    monkeypatch.setattr(text_editor, 'worker_stopping', ready.exists)
+    script = (
+        'import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+        f'pathlib.Path(sys.argv[1]).touch(); time.sleep({READINESS_WAIT_TIMEOUT})'
+    )
+    assert launch_editor([sys.executable, '-c', script, str(ready)]) != 0
+
+
+async def test_cancelling_the_worker_closes_the_built_in_editor(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv('VISUAL', raising=False)
+    monkeypatch.delenv('EDITOR', raising=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        release = threading.Timer(READINESS_WAIT_TIMEOUT, pipe.send_text, ['\x1b'])
+        release.start()
+        try:
+            assert await _seconds_to_cancel(partial(edit_text, 'text', title='Edit')) < READINESS_WAIT_TIMEOUT
+        finally:
+            release.cancel()
 
 
 @pytest.mark.parametrize(

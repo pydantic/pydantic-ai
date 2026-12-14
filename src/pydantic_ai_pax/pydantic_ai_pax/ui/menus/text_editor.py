@@ -15,11 +15,14 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Protocol
 
+import anyio
 from prompt_toolkit.application import Application
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.widgets import TextArea
+
+from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 
 EditorApp = Application[str | None]
 """The built-in editor: its result is the edited text, or `None` when cancelled."""
@@ -52,9 +55,21 @@ def editor_command(*, default: str = '', windows: bool = os.name == 'nt') -> lis
 
 
 def launch_editor(command: Sequence[str]) -> int:
-    """Clear the screen and run `command` in the terminal, returning its exit code; `OSError` when it cannot start."""
+    """Clear the screen and run `command` in the terminal, returning its exit code; `OSError` when it cannot start.
+
+    When the menu worker is stopping, the editor is terminated, then killed if it is still running a second later.
+    """
     print('\x1b[2J\x1b[H', end='', flush=True, file=sys.__stdout__)
-    return subprocess.call(list(command))
+    with subprocess.Popen(list(command)) as process:
+        while not worker_stopping():
+            with suppress(subprocess.TimeoutExpired):
+                return process.wait(timeout=0.05)
+        process.terminate()
+        try:
+            return process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            return process.wait()
 
 
 def run_editor(command: Sequence[str], text: str, *, prefix: str, suffix: str) -> str | None:
@@ -112,9 +127,18 @@ def build_text_area(*, title: str, text: str) -> EditorApp:
     )
 
 
-def run_text_area(app: EditorApp) -> str | None:  # pragma: no cover -- needs a real terminal.
-    """Show the built-in editor on the real terminal."""
-    return app.run()
+def run_text_area(app: EditorApp) -> str | None:
+    """Show the built-in editor on the terminal, cancelling it when the menu worker is stopping."""
+
+    async def cancel_on_stop() -> None:
+        while not worker_stopping():
+            await anyio.sleep(0.05)
+        app.exit(result=None)
+
+    def watch() -> None:
+        app.create_background_task(cancel_on_stop())
+
+    return app.run(pre_run=watch)
 
 
 def edit_text(text: str, *, title: str, run_area: TextAreaRunner = run_text_area) -> str | None:
