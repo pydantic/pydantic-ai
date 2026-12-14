@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import re
 from collections.abc import Generator
 
 import pytest
@@ -57,7 +58,7 @@ async def test_hidden_answer_is_counted_and_pastes_join_into_one_line(key_pipe: 
     with holding_output(surface.held):
         assert await read_line(PROMPT, console=console, hidden=True) == 'https://example.com/callback'
     assert 'callback' not in terminal.getvalue()
-    assert '[28 characters]' in terminal.getvalue()
+    assert re.findall(r'\[\d+ characters?\]', terminal.getvalue())[-1] == '[28 characters]'
 
 
 async def test_ctrl_enter_confirms(key_pipe: PipeInput) -> None:
