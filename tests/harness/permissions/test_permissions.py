@@ -16,6 +16,7 @@ import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic_monty import MountDir
 
 from pydantic_ai import Agent, DeferredToolRequests, Tool
 from pydantic_ai.capabilities import (
@@ -2505,6 +2506,12 @@ class TestCodeExecution:
                 '!git push',
                 'Auto mode asks before IPython cells that delete, push, install, or reach the network.',
             ),
+            # The whole cell is searched, Python included: a name matching a pattern asks too.
+            (
+                'auto',
+                'dd = 1',
+                'Auto mode asks before IPython cells that delete, push, install, or reach the network.',
+            ),
         ],
     )
     async def test_an_ipython_cell_asks_as_a_command_does(
@@ -2535,8 +2542,6 @@ class TestCodeExecution:
     async def test_read_only_makes_code_mode_read_write_mounts_read_only(
         self, tmp_path: Path, mode: PermissionMode, out: str, content: str
     ) -> None:
-        from pydantic_monty import MountDir
-
         (tmp_path / 'file.txt').write_text('keep')
         agent = Agent[None, str](
             _calls(('run_code', {'code': _WRITE_THROUGH_MOUNT})),

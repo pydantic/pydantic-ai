@@ -207,12 +207,12 @@ class Permissions(AbstractCapability[AgentDepsT]):
     holds it, and `'deny'` refuses it with a `ToolReturnPart` whose `outcome` is `'denied'`, even when it was
     approved. Calls no rule matches follow the mode.
 
-    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`
-    and the ACP editor's `write_file`, recognized by their tool kind whatever they are named, and commands, the tools whose metadata declares
-    `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do, and
-    `IPythonCodeMode`'s `run_code` cells, recognized by their tool kind. In `'read-only'`, `CodeMode`'s
-    `'read-write'` mounts are read-only, as `PlanMode` makes them, since their writes can't be asked about. Sub-agents'
-    runs this capability does not reach are not checked: pass it in `SubAgents(shared_capabilities=[...])`.
+    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory` and the ACP
+    editor's `write_file`, recognized by their tool kind whatever they are named, and commands, the tools whose metadata
+    declares `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do, and
+    `IPythonCodeMode`'s `run_code` cells, recognized by their tool kind. In `'read-only'`, `CodeMode`'s `'read-write'`
+    mounts are read-only, as `PlanMode` makes them, since their writes can't be asked about. Sub-agents' runs this
+    capability does not reach are not checked: pass it in `SubAgents(shared_capabilities=[...])`.
 
     `mode` can be a function of the run context. It is read on every call, so a mode changed during a run
     applies from the run's next call.
@@ -232,7 +232,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     ask_commands: Sequence[str] = DEFAULT_ASK_COMMANDS
     """Regular expressions for the commands and IPython cells `'auto'` asks about, searched for anywhere in the command
-    or cell."""
+    or in the cell's whole code, Python included, so a name such as `dd` matches too."""
 
     protected_paths: Sequence[str] = ()
     """Globs for paths only a person may approve a change to, such as the agent's own settings.
