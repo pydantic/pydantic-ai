@@ -182,9 +182,10 @@ _pending_span_attributes: ContextVar[dict[str, AttributeValue] | None] = Context
 
 
 def record_span_attributes(attributes: Mapping[str, AttributeValue]) -> None:
-    """Record *attributes* for the enclosing `compact_with_span`'s span; a no-op outside one."""
+    """Record *attributes* for the enclosing `compact_with_span`'s span, ignored outside one."""
     pending = _pending_span_attributes.get()
-    if pending is not None:  # pragma: no branch -- strategies record them only inside `traced_compaction`
+    # Strategies record them only inside `traced_compaction`.
+    if pending is not None:  # pragma: no branch
         pending.update(attributes)
 
 
