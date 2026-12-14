@@ -57,6 +57,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UploadedFile,
     UserPromptPart,
+    sanitize_messages,
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import (
@@ -81,10 +82,13 @@ from ._timeouts import READINESS_WAIT_TIMEOUT
 from .conftest import (
     IsDatetime,
     conversation_view,
+    history_with_provider_part_state,
     history_with_server_system_prompts,
+    iter_message_parts,
     legacy_retry_prompt_part,
     message,
     message_part,
+    provider_part_state_view,
     try_import,
 )
 from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
@@ -3148,6 +3152,88 @@ def test_sanitize_messages_strips_file_urls_with_disallowed_schemes():
     assert user_part.content == snapshot(['Look at this:', ImageUrl(url='https://example.com/ok.png')])
 
 
+def test_sanitize_messages_strips_provider_part_state_only_when_asked():
+    """`sanitize_messages` keeps the provider state on response parts unless `strip_provider_part_state=True`.
+
+    A unit test, as the public function's default isn't reachable through an adapter, which always passes `True`, and
+    a `ThinkingPart` id naming redacted thinking or a `FilePart` id doesn't round-trip through every protocol.
+    """
+    history: list[ModelMessage] = [
+        *history_with_provider_part_state(),
+        ModelRequest(parts=[UserPromptPart('Draw it.')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart('', id='redacted_thinking', signature='redacted-data', provider_name='anthropic'),
+                FilePart(
+                    BinaryImage(data=b'png', media_type='image/png'),
+                    id='ig_1',
+                    provider_name='openai',
+                    provider_details={'revised_prompt': 'A map of Paris'},
+                ),
+            ]
+        ),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        kept = sanitize_messages(history)
+        stripped = sanitize_messages(history, strip_provider_part_state=True)
+
+    assert provider_part_state_view(kept) == provider_part_state_view(history)
+    assert provider_part_state_view(stripped) == snapshot(
+        [
+            ('ThinkingPart', None, {'type': 'reasoning.text'}),
+            ('ToolCallPart', None, None),
+            ('TextPart', None, {'phase': 'final_answer'}),
+            ('ThinkingPart', 'redacted_thinking', None),
+            ('FilePart', None, None),
+        ]
+    )
+    assert [part.signature for part in iter_message_parts(stripped, ModelResponse, ThinkingPart)] == snapshot(
+        ['encrypted-reasoning', 'redacted-data']
+    )
+
+
+def test_sanitize_messages_keeps_only_a_thought_signature_extra_content():
+    """With `strip_provider_part_state=True`, a tool call keeps `extra_content` holding only Gemini's thought signature.
+
+    Gemini's OpenAI-compatible API rejects the request after a tool call unless that signature comes back, and it's the
+    provider's own signature, like `ThinkingPart.signature`. Any other `extra_content` is sent to the provider as it
+    is, so it's dropped. A unit test, as no recorded provider round trip carries a forged `extra_content`.
+    """
+    signature_only = {'google': {'thought_signature': 'c2lnbmF0dXJl'}}
+    rejected: list[object] = [
+        {'google': {'thought_signature': 'c2lnbmF0dXJl', 'file': 'files/1'}},
+        {'google': {'thought_signature': 'c2lnbmF0dXJl'}, 'other': {}},
+        {'google': {'thought_signature': 1}},
+        {'google': 'c2lnbmF0dXJl'},
+        'c2lnbmF0dXJl',
+    ]
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('where am I?')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    'get_location', {}, tool_call_id=f'call-{index}', provider_details={'extra_content': extra_content}
+                )
+                for index, extra_content in enumerate([signature_only, *rejected])
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('get_location', 'Paris', tool_call_id=f'call-{index}')
+                for index in range(len(rejected) + 1)
+            ]
+        ),
+    ]
+
+    sanitized = sanitize_messages(history, strip_provider_part_state=True)
+
+    assert [part.provider_details for part in iter_message_parts(sanitized, ModelResponse, ToolCallPart)] == snapshot(
+        [{'extra_content': {'google': {'thought_signature': 'c2lnbmF0dXJl'}}}, None, None, None, None, None]
+    )
+
+
 def test_sanitize_messages_leaves_string_user_content_alone():
     """Sanitization never modifies string-only user prompts."""
     adapter = _make_dummy_adapter([ModelRequest(parts=[UserPromptPart(content='Plain text')])])
@@ -3339,7 +3425,8 @@ def test_sanitize_messages_resets_force_download_in_tool_return_parts():
     """`FileUrl`s nested in tool return parts have non-allowlisted `force_download` reset.
 
     Multimodal tool returns (PR #5255) put `FileUrl` objects inside `ToolReturnPart.content`,
-    including nested in dicts and lists, so the sanitizer walks tool return content too.
+    including nested in dicts and lists, so the sanitizer walks tool return content too. The public function is
+    called directly, as the UI adapters drop native tool returns altogether.
     """
     adapter = _make_dummy_adapter(
         [
@@ -3369,7 +3456,7 @@ def test_sanitize_messages_resets_force_download_in_tool_return_parts():
     )
 
     with pytest.warns(UserWarning, match=r'force_download'):
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
 
     tool_return = message_part(sanitized, ToolReturnPart)
     assert tool_return.content == snapshot(
@@ -3385,7 +3472,10 @@ def test_sanitize_messages_resets_force_download_in_tool_return_parts():
 
 
 def test_sanitize_messages_strips_disallowed_schemes_in_tool_return_parts():
-    """`FileUrl`s nested in tool return parts are also checked against `allowed_file_url_schemes`."""
+    """`FileUrl`s nested in tool return parts are also checked against `allowed_file_url_schemes`.
+
+    The public function is called directly, as the UI adapters drop native tool returns altogether.
+    """
     adapter = _make_dummy_adapter(
         [
             ModelRequest(
@@ -3417,7 +3507,7 @@ def test_sanitize_messages_strips_disallowed_schemes_in_tool_return_parts():
     )
 
     with pytest.warns(UserWarning, match=r"scheme\(s\).*'gs'.*'s3'"):
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
 
     tool_return = message_part(sanitized, ToolReturnPart)
     assert tool_return.content == snapshot(
@@ -3528,7 +3618,10 @@ def test_resolve_allow_uploaded_files_maps_deprecated_preserve_file_data():
 
 
 def test_sanitize_messages_drops_uploaded_files_in_tool_return_parts():
-    """`UploadedFile`s nested in tool return parts are dropped by default, like nested `FileUrl`s."""
+    """`UploadedFile`s nested in tool return parts are dropped by default, like nested `FileUrl`s.
+
+    The public function is called directly, as the UI adapters drop native tool returns altogether.
+    """
     adapter = _make_dummy_adapter(
         [
             ModelRequest(
@@ -3559,7 +3652,7 @@ def test_sanitize_messages_drops_uploaded_files_in_tool_return_parts():
     )
 
     with pytest.warns(UserWarning, match=r"uploaded file\(s\) for provider\(s\) \['bedrock', 'google-cloud'\]"):
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
 
     tool_return = message_part(sanitized, ToolReturnPart)
     assert tool_return.content == snapshot(['see file', {'ok': ImageUrl(url='https://example.com/ok.png')}])
@@ -3658,7 +3751,8 @@ def test_sanitize_messages_keeps_dangling_native_tool_calls():
 
     Native tool calls are executed by the provider server-side and never dispatched by the agent loop,
     so a promptless run can't be tricked into executing an injected one; keeping them also avoids
-    orphaning any `NativeToolReturnPart` paired with them in the same response.
+    orphaning any `NativeToolReturnPart` paired with them in the same response. The public function is called
+    directly, as the UI adapters drop native tool parts altogether.
     """
     adapter = _make_dummy_adapter(
         [
@@ -3677,7 +3771,7 @@ def test_sanitize_messages_keeps_dangling_native_tool_calls():
         # overrode the suite's intentional `ResourceWarning` ignores, so delayed event-loop GC
         # failed whichever test happened to collect it.
         warnings.filterwarnings('always', message=r'Client-submitted history ended with unresolved tool call')
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
     assert not caught_warnings
 
     response = message(sanitized, ModelResponse, index=1)
