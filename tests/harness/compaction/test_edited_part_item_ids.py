@@ -102,6 +102,7 @@ async def test_cleared_tool_inputs_reach_the_model(
     assert _input_shape(request_capture.body('/responses', 2)) == snapshot(
         [
             ('user', False),
+            ('system', False),
             ('user', False),
             ('system', False),
             ('function_call', False),

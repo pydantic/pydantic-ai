@@ -121,7 +121,8 @@ def _chat_wire(body: dict[str, Any]) -> _Wire:
         elif role == 'tool':
             messages.append(_Message('tool', _texts(raw['content']), results=[raw['tool_call_id']]))
         else:
-            calls = [call['id'] for call in raw.get('tool_calls') or []]
+            tool_calls: list[dict[str, Any]] = raw.get('tool_calls') or []
+            calls = [call['id'] for call in tool_calls]
             messages.append(
                 _Message('system' if role == 'developer' else role, _texts(raw.get('content')), calls=calls)
             )
@@ -178,16 +179,15 @@ def _block_message(
     message = _Message(role)
     seen_other = False
     for block in _blocks(content):
-        if not isinstance(block, dict):
-            message.texts.append(block)  # pyright: ignore[reportUnknownMemberType]
+        if isinstance(block, str):
+            message.texts.append(block)
             seen_other = True
             continue
-        block = block  # pyright: ignore[reportUnknownVariableType]
         if result in block:
-            message.results.append((block[result] if nested else block)[result_id])  # pyright: ignore[reportUnknownMemberType]
+            message.results.append((block[result] if nested else block)[result_id])
             message.results_first = message.results_first and not seen_other
         elif call in block:
-            message.calls.append((block[call] if nested else block)[call_id])  # pyright: ignore[reportUnknownMemberType]
+            message.calls.append((block[call] if nested else block)[call_id])
             seen_other = True
         else:
             message.texts.extend(_texts([block]))
@@ -196,12 +196,13 @@ def _block_message(
 
 
 def _google_wire(body: dict[str, Any]) -> _Wire:
-    system = body.get('systemInstruction') or body.get('config', {}).get('systemInstruction') or {}
+    system: dict[str, Any] = body.get('systemInstruction') or body.get('config', {}).get('systemInstruction') or {}
     messages: list[_Message] = []
     for content in body['contents']:
         message = _Message('assistant' if content['role'] == 'model' else content['role'])
         seen_other = False
-        for part in content['parts']:
+        parts: list[dict[str, Any]] = content['parts']
+        for part in parts:
             if 'functionResponse' in part:
                 message.results.append(part['functionResponse']['name'])
                 message.results_first = message.results_first and not seen_other
