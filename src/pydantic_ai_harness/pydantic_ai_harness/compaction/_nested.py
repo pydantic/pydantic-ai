@@ -258,6 +258,8 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
             request.messages,
             focus=request.focus,
             model_settings=inherit_run_model_settings(conversation.settings),
+            parameters=conversation.parameters,
+            fallback=request.fallback,
             spent=current_spent_earlier(),
             receipts=resolve_receipts(ctx, strategy),
         )
@@ -353,6 +355,8 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         *,
         focus: str | None = None,
         model_settings: dict[str, object] | None = None,
+        parameters: ModelRequestParameters | None = None,
+        fallback: bool = False,
         spent: RequestUsage | None = None,
         receipts: ResolvedReceipts | None = None,
     ) -> CompactionResult | StrategyFailure | None:
@@ -360,7 +364,8 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
 
         *path* holds the strategy's index in each composite from this one down, so it names the same strategy
         on every replay of the same configuration. *receipts* is resolved in workflow code, as an engine may not
-        carry `ctx.capabilities` into the operation.
+        carry `ctx.capabilities` into the operation. `CompactionRequest.capabilities` holds live capabilities that
+        don't cross the boundary, so the strategy sees `None`: core already chose the handlers it names.
         """
         strategy = self._strategy_at(path)
         model = ctx.model
@@ -373,9 +378,10 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
             conversation_request=CompactionModelRequest(
                 model=model,
                 settings=settings,
-                parameters=ModelRequestParameters(),
+                parameters=parameters or ModelRequestParameters(),
             ),
             focus=focus,
+            fallback=fallback,
         )
         handled = self._handled_errors_along(path)
         try:

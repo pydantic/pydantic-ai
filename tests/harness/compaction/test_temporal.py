@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from uuid import uuid4
@@ -550,6 +550,14 @@ def _summarizer(
     return SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1, receipts=receipts)
 
 
+custom_tier_tools: list[list[str]] = []
+
+
+def lookup(key: str) -> str:
+    """Look up *key*."""
+    return key  # pragma: no cover
+
+
 @dataclass(kw_only=True)
 class _CustomDurableTier(AbstractCapability[None]):
     """A non-summarizer durable strategy to exercise the `compact_strategy` activity path under Temporal."""
@@ -558,6 +566,7 @@ class _CustomDurableTier(AbstractCapability[None]):
     id: str | None = 'custom_durable'
 
     async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        custom_tier_tools.append([tool.name for tool in request.conversation_request.parameters.function_tools])
         return await self._run(ctx, request.messages)
 
     @durable_operation('run')
@@ -576,11 +585,14 @@ def _respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('done')])
 
 
-def _agent(name: str, capability: AbstractCapability[None]) -> Agent[None, str]:
+def _agent(
+    name: str, capability: AbstractCapability[None], *, tools: Sequence[Callable[[str], str]] = ()
+) -> Agent[None, str]:
     return Agent(
         FunctionModel(_respond),
         name=name,
         deps_type=type(None),
+        tools=tools,
         capabilities=[
             CompactionThreshold(tokens=1),
             capability,
@@ -641,6 +653,7 @@ agents: list[tuple[Agent[None, str], bool]] = [
         _agent(
             'custom',
             TieredCompaction(tiers=[_CustomDurableTier(label='other')], target_tokens=1, id='tiers'),
+            tools=[lookup],
         ),
         False,
     ),
@@ -702,6 +715,7 @@ async def test_nested_strategies_under_temporal(temporal_client: Client) -> None
     global _http_port, _http_requests
     _http_requests = 0
     summary_calls.clear()
+    custom_tier_tools.clear()
     server = await asyncio.start_server(_http_server, '127.0.0.1', 0)
     _http_port = server.sockets[0].getsockname()[1]
     runner = SandboxedWorkflowRunner(
@@ -737,6 +751,8 @@ async def test_nested_strategies_under_temporal(temporal_client: Client) -> None
     assert summaries[4] == ['up summary']
     assert len(summaries[5]) == 1 and 'were left out.' in summaries[5][0]
     assert summaries[6] == ['other custom']
+    # The `compact_strategy` activity rebuilds the request with the conversation's tool definitions.
+    assert custom_tier_tools == [['lookup']]
     assert summary_calls == ['tier', 'chain', 'inner', 'down', 'up', 'failing', 'other']
     activities = [
         event.activity_task_scheduled_event_attributes.activity_type.name
