@@ -351,7 +351,7 @@ async def test_input_stops_being_read_once_it_ends(
 
     A spurious wakeup leaves it read. Terminal input exchanges nothing with a provider, so VCR has nothing to record.
     """
-    fd, write = os.pipe()
+    write, fd = os.openpty()
     os.write(write, b'x')
     ended = anyio.Event()
     read = os.read
@@ -366,7 +366,7 @@ async def test_input_stops_being_read_once_it_ends(
 
     monkeypatch.setattr(os, 'read', reading)
     try:
-        with relay(Terminal(input=fd, output=write), lambda: None):
+        with relay(Terminal(input=fd, output=fd), lambda: None):
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await ended.wait()
             assert asyncio.get_running_loop().remove_reader(fd) is isinstance(end, BlockingIOError)
