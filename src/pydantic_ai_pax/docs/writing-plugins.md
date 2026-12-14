@@ -1742,7 +1742,9 @@ What changes for a process-scoped plugin:
   end it.
 - **Its contributions join every session.** Its capabilities, commands, status
   segments, and renderers are in every live session. Turning it off, reloading it, or
-  changing its settings applies to all of them at once.
+  changing its settings applies to all of them at once. A session where another plugin
+  already has one of its commands leaves it out: that session reports the error once,
+  and `/plugins` shows the plugin as failed there.
 - **Other moments come once per session.** `on_turn_start`, `on_turn_end`,
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
