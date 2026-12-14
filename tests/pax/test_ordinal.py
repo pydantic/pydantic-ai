@@ -127,7 +127,7 @@ async def store_sign_in() -> None:
 
 @pytest.fixture
 def vault(monkeypatch: pytest.MonkeyPatch) -> Vault:
-    """A fresh keyring."""
+    """A fresh keyring, and a terminal on stdin unless a test says otherwise."""
     entries: Vault = {}
 
     def get(service: str, account: str) -> str | None:
@@ -139,7 +139,12 @@ def vault(monkeypatch: pytest.MonkeyPatch) -> Vault:
     monkeypatch.setattr(keyring, 'get_password', get)
     monkeypatch.setattr(keyring, 'set_password', set_value)
     monkeypatch.delenv(KEY_NAME, raising=False)
+    terminal(monkeypatch, attached=True)
     return entries
+
+
+def terminal(monkeypatch: pytest.MonkeyPatch, *, attached: bool) -> None:
+    monkeypatch.setattr(sys.stdin, 'isatty', lambda: attached)
 
 
 def script(
@@ -176,7 +181,7 @@ def choose_saved_key(name: str) -> None:
 class Shell:
     """A loader with only the `ordinal` built-in, plus its output and settings file."""
 
-    def __init__(self, tmp_path: Path, settings: dict[str, JsonValue] | None = None, *, terminal: bool = True) -> None:
+    def __init__(self, tmp_path: Path, settings: dict[str, JsonValue] | None = None) -> None:
         self.path = tmp_path / 'config.db'
         self.store = SettingsStore(self.path)
         self.output = io.StringIO()
@@ -184,7 +189,7 @@ class Shell:
         declaration = BUILTIN if settings is None else BUILTIN.model_copy(update={'settings': settings})
         self.loader: PluginLoader[None] = PluginLoader(
             store=self.store,
-            console=Console(file=self.output, width=200, force_terminal=terminal, color_system=None),
+            console=Console(file=self.output, width=200, force_terminal=True, color_system=None),
             commands=self.commands,
             session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
@@ -219,9 +224,8 @@ async def enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **settings: J
     return shell
 
 
-def plugin_host(settings: dict[str, JsonValue] | None = None, *, terminal: bool = True) -> PluginHost[None]:
-    console = Console(file=io.StringIO(), force_terminal=terminal)
-    return PluginHost[None](name='ordinal', console=console, settings=settings or {})
+def plugin_host(settings: dict[str, JsonValue] | None = None) -> PluginHost[None]:
+    return PluginHost[None](name='ordinal', console=Console(file=io.StringIO()), settings=settings or {})
 
 
 async def load_ordinal(plugin_host: PluginHost[None]) -> LoadedPlugin[None]:
@@ -395,7 +399,7 @@ async def test_the_menu_declares_its_rows_and_the_rows_that_ask_more(vault: Vaul
 
 
 async def test_configure_outside_a_terminal_explains_how(vault: Vault) -> None:
-    assert await (await load_ordinal(plugin_host(terminal=False))).plugin.configure() == (
+    assert await (await load_ordinal(plugin_host())).plugin.configure() == (
         'Configure Ordinal from a terminal: /plugins configure ordinal'
     )
 
@@ -527,6 +531,7 @@ async def test_status_names_the_credential_in_use(vault: Vault, monkeypatch: pyt
 
 async def test_logout_ends_the_browser_session(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
     await store_sign_in()
+    terminal(monkeypatch, attached=False)
     plugin = await load_ordinal(plugin_host({'sign_in': 'browser'}))
     assert await run(plugin) == 'Signed in to Ordinal.'
     assert await run(plugin, 'status') == 'Signed in to Ordinal.'
@@ -583,7 +588,8 @@ async def test_command_usage_and_completion(vault: Vault) -> None:
 async def test_no_credential_and_no_terminal_fails_to_enable(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    shell = Shell(tmp_path, {'sign_in': 'key'}, terminal=False)
+    terminal(monkeypatch, attached=False)
+    shell = Shell(tmp_path, {'sign_in': 'key'})
     with pytest.raises(PluginError, match='/plugins configure ordinal'):
         await shell.loader.enable('ordinal')
     assert shell.loader.capabilities() == []
@@ -596,14 +602,15 @@ async def test_no_credential_and_no_terminal_fails_to_enable(
 
 
 async def test_without_a_terminal_only_the_chosen_method_counts(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal(monkeypatch, attached=False)
     monkeypatch.setenv(KEY_NAME, 'token')
     with pytest.raises(UserError, match='sign-in `key`'):
-        await load_ordinal(plugin_host({'sign_in': 'key'}, terminal=False))
-    plugin = await load_ordinal(plugin_host({'sign_in': 'environment'}, terminal=False))
+        await load_ordinal(plugin_host({'sign_in': 'key'}))
+    plugin = await load_ordinal(plugin_host({'sign_in': 'environment'}))
     assert len(plugin.capabilities) == 1
     monkeypatch.delenv(KEY_NAME)
     with pytest.raises(UserError, match='sign-in `environment`'):
-        await load_ordinal(plugin_host({'sign_in': 'environment'}, terminal=False))
+        await load_ordinal(plugin_host({'sign_in': 'environment'}))
 
 
 @pytest.mark.parametrize('settings', [{}, {'sign_in': 'browser'}])
@@ -613,9 +620,10 @@ async def test_no_sign_in_loads_without_tools_and_says_how_never_opening_the_bro
     """Loading waits for every plugin, so a browser left open at load would leave Pax unable to run anything."""
     SignIn.unfinished = True
     for attached in (True, False):
+        terminal(monkeypatch, attached=attached)
         folder = tmp_path / f'terminal-{attached}'
         folder.mkdir()
-        shell = Shell(folder, settings or None, terminal=attached)
+        shell = Shell(folder, settings or None)
         with anyio.fail_after(5):
             await shell.loader.enable('ordinal')
             assert await shell.run_capability() is None
@@ -806,11 +814,8 @@ async def test_saved_catalog_toggle_becomes_the_built_in(
     assert entry.declaration == customized and not entry.builtin
 
 
-async def test_the_missing_credential_check_follows_the_console_off_the_event_loop(
-    vault: Vault, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A session shown in a terminal loads with stdin redirected; one without a terminal is checked in a worker."""
-    monkeypatch.setattr(sys.stdin, 'isatty', lambda: False)
+async def test_the_no_terminal_check_runs_off_the_event_loop(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal(monkeypatch, attached=False)
     on_loop: list[bool] = []
     check = ordinal.missing
 
@@ -819,8 +824,6 @@ async def test_the_missing_credential_check_follows_the_console_off_the_event_lo
         return check(method)
 
     monkeypatch.setattr(ordinal, 'missing', missing)
-    assert len((await load_ordinal(plugin_host({'sign_in': 'key'}))).capabilities) == 1
-    assert on_loop == []
     with pytest.raises(UserError, match='sign-in `key`'):
-        await load_ordinal(plugin_host({'sign_in': 'key'}, terminal=False))
+        await load_ordinal(plugin_host({'sign_in': 'key'}))
     assert on_loop == [False]

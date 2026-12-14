@@ -19,6 +19,7 @@ would keep them in memory, so every launch would sign in again. The sign-in runs
 """
 
 import os
+import sys
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
@@ -149,7 +150,7 @@ class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
 
     async def prepare(self) -> None:
         sign_in = self.settings.sign_in
-        if not self.host.console.is_terminal and await to_thread.run_sync(missing, sign_in):
+        if not sys.stdin.isatty() and await to_thread.run_sync(missing, sign_in):
             raise UserError(f'Ordinal has no credential for sign-in `{sign_in}` and no terminal. {SETUP}')
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:

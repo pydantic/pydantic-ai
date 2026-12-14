@@ -400,7 +400,7 @@ def test_finishing_does_not_wait_for_a_child_holding_gh_output(
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Windows has no SIGTERM to ignore')
 def test_cancelling_kills_a_gh_that_ignores_terminate(monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh) -> None:
-    monkeypatch.setattr('pydantic_ai_pax.gh_cli.STOP_TIMEOUT', 0.5)
+    monkeypatch.setattr('pydantic_ai_pax.gh_cli.STOP_TIMEOUT', 0.05)
     fake_gh.next_login('stubborn')
     login = start_login('github.com')
     assert isinstance(login, GhLogin)
@@ -414,7 +414,7 @@ def test_cancelling_kills_a_gh_that_ignores_terminate(monkeypatch: pytest.Monkey
 async def test_cancelling_sign_in_kills_a_stubborn_gh_off_the_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh
 ) -> None:
-    monkeypatch.setattr('pydantic_ai_pax.gh_cli.STOP_TIMEOUT', 0.5)
+    monkeypatch.setattr('pydantic_ai_pax.gh_cli.STOP_TIMEOUT', 0.05)
     fake_gh.next_login('stubborn')
     stopped: list[tuple[bool, int | None]] = []
     stop = gh_cli._stop  # pyright: ignore[reportPrivateUsage]
