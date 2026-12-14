@@ -30,7 +30,7 @@ from pydantic_ai_pax.auth import CodexAuth, CodexCredentials, code_from_paste, l
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.api_keys import forget_connection
-from pydantic_ai_pax.config.credential_store import has_credentials, load_codex_credentials
+from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import SignInCancelled, codex as codex_models
 from pydantic_ai_pax.models.model_catalog import CODEX_MODELS
@@ -200,7 +200,7 @@ async def test_failed_login_does_not_save(monkeypatch: pytest.MonkeyPatch) -> No
     auth = CodexAuth(Console(file=io.StringIO()), read_line=never_pasted)
     with pytest.raises(UserError, match='denied'):
         await auth.login([])
-    assert load_codex_credentials() is None
+    assert load_credentials() is None
 
 
 @pytest.mark.parametrize('bare', [False, True])
@@ -296,7 +296,7 @@ async def test_lost_race_then_rejected_paste(monkeypatch: pytest.MonkeyPatch) ->
     _, auth = scripted(['', None])
     with pytest.raises(UserError, match='cancelled'):
         await auth.login([])
-    assert load_codex_credentials() is None
+    assert load_credentials() is None
 
 
 @pytest.mark.parametrize(
@@ -314,7 +314,7 @@ async def test_rejected_paste(monkeypatch: pytest.MonkeyPatch, pasted: str | Non
     _, auth = scripted([pasted])
     with pytest.raises(UserError, match=message):
         await auth.login([])
-    assert load_codex_credentials() is None
+    assert load_credentials() is None
 
 
 def test_code_from_paste_state_binding() -> None:
