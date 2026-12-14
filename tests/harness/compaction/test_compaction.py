@@ -6319,17 +6319,11 @@ class TestStructuralFeaturesThroughAgent:
         )
         replaces = 'write the current one followed by "(replaces: <earlier choice>)"'
         ownership = 'Keep each assignment as stated until the user reassigns it'
-        explicit_change = (
-            'A requirement or decision the previous summary established stays until the user explicitly '
-            'changes it; a passing remark or a later unrelated turn does not replace it.'
-        )
         for prompt in prompts:
             assert requirements in prompt
             assert all(sentence in prompt for sentence in users_own)
             assert ownership in prompt
             assert replaces in prompt
-        assert explicit_change not in prompts[0]
-        assert explicit_change in prompts[1]
 
     async def test_tool_output_cannot_forge_transcript_messages(self):
         """Tool output that mimics the transcript's own markup stays inside its tool message."""

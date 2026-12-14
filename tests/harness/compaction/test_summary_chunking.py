@@ -137,7 +137,7 @@ def _compaction(
     )
 
 
-_TINY_WINDOW = 220
+_TINY_WINDOW = 200
 """A window that a handful of short turns overflows many times over, so the request bound is reached cheaply."""
 
 
@@ -453,7 +453,7 @@ class TestSummarizingCompaction:
             requests.append(len(summarizer.prompts))
             ratios.append(sum(measured) / sum(len(prompt) for prompt in summarizer.prompts))
 
-        assert requests == snapshot([6, 18, 31])
+        assert requests == snapshot([4, 10, 22])
         assert all(ratio < 12 for ratio in ratios)
         assert ratios[-1] < 1.5 * ratios[0]
 
