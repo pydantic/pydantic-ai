@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import tomllib
 from collections.abc import Iterator
 from importlib.resources import files
@@ -390,6 +391,10 @@ async def test_agent_searches_then_reads_a_section() -> None:
 def test_reference_lists_every_field_name_that_is_not_its_set_key() -> None:
     """Not a VCR test: it checks the shipped reference against `SETTING_FIELDS` and makes no model request."""
     reference = (PROJECT / 'docs' / 'reference.md').read_text(encoding='utf-8')
-    for key, field in SETTING_FIELDS.items():
-        if field not in (key.rpartition('.')[2], key.replace('.', '_')):
-            assert f'| `{key}` | `{field}` |' in reference
+    table = reference.split('These differ:\n\n', 1)[1].split('\n\n', 1)[0]
+    rows = {tuple(re.findall(r'`([^`]+)`', row)) for row in table.splitlines()[2:]}
+    assert rows == {
+        (key, field)
+        for key, field in SETTING_FIELDS.items()
+        if field not in (key.rpartition('.')[2], key.replace('.', '_'))
+    }
