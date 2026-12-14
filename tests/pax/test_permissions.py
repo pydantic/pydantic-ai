@@ -620,6 +620,14 @@ def write(path: str) -> tuple[str, Mapping[str, object]]:
         pytest.param('xdg/git/config', id='xdg-git-config'),
         pytest.param('db/config.db-wal', id='database-elsewhere'),
         pytest.param('db/plugins/mine.py', id='plugins-next-to-database-elsewhere'),
+        pytest.param('db/sessions.db', id='sessions-next-to-database-elsewhere'),
+        pytest.param('db/sessions.db-wal', id='sessions-wal-next-to-database-elsewhere'),
+        pytest.param('db/plan.db', id='plans-next-to-database-elsewhere'),
+        pytest.param('db/sessions.repl/abc.bin', id='repl-state-next-to-database-elsewhere'),
+        pytest.param('db/work-logs/abc', id='work-logs-next-to-database-elsewhere'),
+        pytest.param('db/input-history', id='input-history-next-to-database-elsewhere'),
+        pytest.param('db/telemetry.log', id='telemetry-log-next-to-database-elsewhere'),
+        pytest.param('db/asyncio.log', id='asyncio-log-next-to-database-elsewhere'),
     ],
 )
 async def test_auto_asks_before_a_write_to_paxs_settings(tmp_path: Path, config_home: Path, path: str) -> None:
@@ -692,6 +700,22 @@ async def test_auto_asks_before_hiding_a_live_session(tmp_path: Path, config_hom
     [asked] = person.asked
     assert asked.person_only and asked.subject == command
     assert RAN == []
+
+
+async def test_auto_runs_a_write_to_other_files_beside_a_database_elsewhere(tmp_path: Path, config_home: Path) -> None:
+    (tmp_path / 'db').mkdir()
+    person = await run(tmp_path, write('db/notes.txt'), store=SettingsStore(tmp_path / 'db' / 'config.db'))
+    assert person.asked == []
+
+
+@pytest.mark.parametrize('name', ['config.db', 'sessions.db', 'plan.db', 'input-history', 'work-logs/abc'])
+async def test_auto_asks_before_a_write_to_the_default_folder(tmp_path: Path, config_home: Path, name: str) -> None:
+    config_home.mkdir(parents=True)
+    path = f'xdg/pydantic-ai-pax/{name}'
+    (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+    person = await run(tmp_path, write(path), store=SettingsStore(config_home / 'config.db'))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == path
 
 
 def test_both_config_folder_names_are_protected_when_the_old_one_is_a_link(tmp_path: Path, config_home: Path) -> None:
