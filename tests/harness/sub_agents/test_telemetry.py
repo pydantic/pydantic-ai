@@ -18,6 +18,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents
+from pydantic_ai_harness.sub_agents._toolset import SubAgentToolset
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import Instrumented
 
@@ -191,6 +192,31 @@ class TestSubAgentsTelemetry:
             'pydantic_ai.sub_agents.outcome': 'error',
             'pydantic_ai.sub_agents.model': 'function:function:crash:',
         }
+
+    async def test_an_exhausted_max_calls_budget_is_recorded_once_for_a_toolset_without_sub_agents(
+        self, instrumented: Instrumented
+    ):
+        worker = SubAgent(Agent(TestModel(), name='worker'), max_calls=1)
+        toolset: SubAgentToolset[object] = SubAgentToolset(
+            agents={'worker': worker},
+            forward_usage=True,
+            inherit_tools=True,
+            shared_capabilities=[],
+            event_stream_handler=None,
+            tool_name='delegate_task',
+            tool_retries=1,
+            contain_errors=False,
+            call_counts={},
+        )
+        instrumentation, exporter = instrumented(False)
+        await Agent(delegating(times=2), toolsets=[toolset], capabilities=[instrumentation]).run('go')
+
+        assert [
+            sub_agents_attributes(span)['pydantic_ai.sub_agents.outcome'] for span in delegation_spans(exporter)
+        ] == [
+            'ok',
+            'max_calls',
+        ]
 
     async def test_an_exhausted_max_calls_budget_is_recorded_without_a_model(self, instrumented: Instrumented):
         worker = SubAgent(Agent(TestModel(), name='worker'), max_calls=1)

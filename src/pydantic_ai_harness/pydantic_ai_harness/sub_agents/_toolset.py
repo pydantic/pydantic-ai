@@ -432,6 +432,8 @@ class _Charge:
     charged: bool = False
     refused: bool = False
     """Whether `charge_delegation` refused the call over budget, for `BudgetRefusals` to return `exhausted` for."""
+    telemetry: TaskTelemetry | None = None
+    """Where `BudgetRefusals` records the refusal's `max_calls` outcome."""
 
     def refund(self) -> None:
         """Give back the slot this call was charged, if it was, for a delegation that never started."""
@@ -484,6 +486,10 @@ class BudgetRefusals(WrapperToolset[AgentDepsT]):
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
         if (charge := _charge.get()) is not None and charge.refused and charge.tool_call_id == ctx.tool_call_id:
+            if charge.telemetry is not None:
+                _record_ended(
+                    charge.telemetry, agent_name=charge.agent_name, record=None, outcome='max_calls', model=None
+                )
             return charge.exhausted
         return await super().call_tool(name, tool_args, ctx, tool)
 
@@ -1032,7 +1038,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         except ModelRetry:
             return _Charge(counts, call.tool_call_id, agent_name, None, '')
         return _Charge(
-            counts, call.tool_call_id, agent_name, sub_agent.max_calls, self._budget_exhausted(agent_name, sub_agent)
+            counts,
+            call.tool_call_id,
+            agent_name,
+            sub_agent.max_calls,
+            self._budget_exhausted(agent_name, sub_agent),
+            telemetry=self._telemetry(ctx),
         )
 
     def _budget_exhausted(self, agent_name: str, sub_agent: SubAgent[AgentDepsT]) -> str:
@@ -1057,6 +1068,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         counts[agent_name] = counts.get(agent_name, 0) + 1
         if counts[agent_name] <= sub_agent.max_calls:
             return None
+        _record_ended(self._telemetry(ctx), agent_name=agent_name, record=None, outcome='max_calls', model=None)
         return self._budget_exhausted(agent_name, sub_agent)
 
     def _admit_controlled(
