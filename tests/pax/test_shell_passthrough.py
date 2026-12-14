@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import html
 import io
 import os
 import shlex
@@ -319,6 +320,10 @@ def _sent_prompts(request: ModelRequestContext) -> list[str]:
     ]
 
 
+def _exit_code_attribute(part: ShellOutputPart) -> str:
+    return '' if part.exit_code is None else f' exit_code="{part.exit_code}"'
+
+
 def _shell_outputs(messages: list[ModelMessage]) -> list[ShellOutputPart]:
     return [
         part
@@ -364,11 +369,10 @@ async def test_shell_context_reaches_next_prompt(
     assert output_part.content == f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}'
     sent = _sent_prompts(requests[-1])
     assert not any('not an agent tool call):' in item for item in sent), 'no unframed preamble'
-    assert any(
-        item.startswith('<shell_output command=')
-        and item.endswith(f'>\n{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}\n</shell_output>')
-        for item in sent
-    )
+    assert (
+        f'<shell_output command="{html.escape(command)}"{_exit_code_attribute(output_part)}>\n'
+        f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}\n</shell_output>'
+    ) in sent
     assert stdout in text
     assert stderr in text
     if stdout and not stderr and not stdout.endswith('\n'):
@@ -449,7 +453,11 @@ async def test_interrupted_shell_output_reaches_next_prompt(tmp_path: Path, monk
     [output_part] = _shell_outputs(saved.messages)
     assert output_part.content == 'Interrupted\n\nstdout:\npartial\n\nstderr:\nproblem'
     sent = _sent_prompts(requests[0])
-    assert any('>\nInterrupted\n\nstdout:\npartial\n\nstderr:\nproblem\n</shell_output>' in s for s in sent)
+    assert (
+        '<shell_output command="printf partial; printf problem &gt;&amp;2; kill -INT $PPID; exec sleep 30"'
+        f'{_exit_code_attribute(output_part)}>\n'
+        'Interrupted\n\nstdout:\npartial\n\nstderr:\nproblem\n</shell_output>'
+    ) in sent
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')

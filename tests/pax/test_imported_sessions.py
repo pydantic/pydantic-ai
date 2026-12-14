@@ -1209,8 +1209,15 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
     retained = [p for p in requests if imported_kind(p) == 'compaction_retained:user']
     assert len(retained) == 3 and all(isinstance(p, UserPromptPart) for p in retained)
     encrypted, local = [body for kind, body in contexts if kind == 'compaction']
-    assert 'only OpenAI can read' in encrypted and 'only OpenAI' not in local
-    assert not any('follows' in body for body in (encrypted, local)), 'names the summary, not its position'
+    # They name the summary, not its position, which providers may reorder.
+    assert encrypted == (
+        "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
+        'which only OpenAI can read, the messages Codex kept with it, and the conversation after them.'
+    )
+    assert local == (
+        "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
+        'the messages Codex kept with it, and the conversation after them.'
+    )
     # The readable summaries, of older versions and of compactions Codex ran itself.
     assert [part.content for part in requests if is_summary_part(part)] == [
         'Summary so far',
