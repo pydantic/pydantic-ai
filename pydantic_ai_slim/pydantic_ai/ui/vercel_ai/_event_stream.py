@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic_core import to_json
 
-from ...exceptions import RunCancelled, RunTimedOut
+from ...exceptions import ContentFilterError, RunCancelled, RunTimedOut
 from ...messages import (
     ERROR_OUTCOMES,
     CapabilityLoadDeltaEvent,
@@ -238,6 +238,11 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         # No `MessageMetadataChunk` here: an errored run has no `AgentRunResultEvent` to source
         # `timestamp` from, so any partial assistant message rendered on the client is persisted
         # without one. A future opt-in that broadens the roundtrip should revisit this path.
+        if isinstance(error, ContentFilterError):
+            # A refusal with no text to return, reported as `handle_run_result` reports one that has text.
+            # No `ErrorChunk`: its text would carry the serialized response.
+            self._finish_reason = 'content-filter'
+            return
         self._finish_reason = 'error'
         yield ErrorChunk(error_text=str(error))
 

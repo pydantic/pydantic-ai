@@ -27,6 +27,7 @@ from acp.interfaces import Client
 
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, ToolDenied, UsageLimitExceeded, capture_run_messages
 from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.exceptions import ContentFilterError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FinishReason,
@@ -854,17 +855,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 await self._fail_outstanding_tool_calls(turn, record=True)
             await self._commit_cancelled_turn(state, turn, repair_messages(captured or history))
             raise
-        except UsageLimitExceeded as exc:
-            # ACP models a turn ending at a limit as a normal stop reason, not a request error.
-            # Unlike a cancellation, the turn is committed up to the limit: its tools may already
-            # have edited files, and rolling the history back would leave the next turn unaware
-            # of those changes. The interrupted pass has no run result, so its usage is summed from
-            # the responses it got before the limit: those of a run the history does not yet hold.
-            await self._fail_outstanding_tool_calls(turn, record=True)
-            if captured:
-                _add_interrupted_pass_usage(usage, captured, history)
-                history = _committable_history(captured, turn.started)
-            stop_reason = _usage_limit_stop_reason(exc)
+        except (UsageLimitExceeded, ContentFilterError) as exc:
+            # ACP models a turn ending at a limit, or at a refusal with no text to return, as a
+            # normal stop reason, not a request error (a refusal with text takes the success path).
+            history = await self._commit_interrupted_turn(turn, captured, history, usage)
+            stop_reason = 'refusal' if isinstance(exc, ContentFilterError) else _usage_limit_stop_reason(exc)
         except Exception:
             # The turn is failing with the error the client receives as the prompt's response;
             # close out its announced tool calls so they are not left rendering as running.
@@ -888,6 +883,22 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 )
                 stop_reason = 'cancelled'
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
+
+    async def _commit_interrupted_turn(
+        self, turn: _TurnState, captured: list[ModelMessage], history: list[ModelMessage], usage: RunUsage
+    ) -> list[ModelMessage]:
+        """Close out a turn a usage limit or a refusal ended, and return the history to commit.
+
+        Unlike a cancellation, the turn is committed up to the interruption: its tools may already
+        have edited files, and rolling the history back would leave the next turn unaware of those
+        changes. The interrupted pass has no run result, so its usage is added to `usage` from the
+        responses it got before the interruption: those of a run the history does not yet hold.
+        """
+        await self._fail_outstanding_tool_calls(turn, record=True)
+        if not captured:
+            return history
+        _add_interrupted_pass_usage(usage, captured, history)
+        return _committable_history(captured, turn.started)
 
     async def _commit_cancelled_turn(
         self, state: SessionState[AgentDepsT], turn: _TurnState, history: list[ModelMessage]

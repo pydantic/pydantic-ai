@@ -3885,6 +3885,49 @@ async def test_run_stream_error_closes_open_text():
     )
 
 
+@dataclass
+class _RefuseWhenNoText(AbstractCapability[None]):
+    """Mark a response with no text as an Anthropic-style refusal, so the run ends in `ContentFilterError`."""
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if response.text:
+            return response
+        return replace(response, finish_reason='content_filter')
+
+
+@pytest.mark.parametrize(
+    'chunks', [[''], [{0: DeltaThinkingPart(content='I should refuse.')}]], ids=['empty', 'thinking-only']
+)
+async def test_run_stream_refusal_without_text_finishes_with_content_filter(
+    chunks: list[str | dict[int, DeltaThinkingPart]],
+):
+    """A refusal with no text raises `ContentFilterError`; it finishes as `content-filter`, not as an error."""
+
+    async def refuse(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaThinkingPart]]:
+        for chunk in chunks:
+            yield chunk
+
+    agent = Agent(model=FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=[_RefuseWhenNoText()])
+    request = SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    adapter = VercelAIAdapter(agent, request, sdk_version=6)
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+    ]
+
+    event_types = [e if isinstance(e, str) else e['type'] for e in events]
+    assert 'error' not in event_types
+    finish = next(e for e in events if not isinstance(e, str) and e['type'] == 'finish')
+    assert finish['finishReason'] == 'content-filter'
+
+
 async def test_run_stream_error_closes_open_thinking():
     """A mid-stream `UsageLimitExceeded` while a thinking part is open must emit `reasoning-end` before `error`."""
 

@@ -14,7 +14,7 @@ import importlib
 import json
 import sys
 from collections.abc import AsyncIterator, Callable
-from dataclasses import FrozenInstanceError, dataclass, fields
+from dataclasses import FrozenInstanceError, dataclass, fields, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Self
@@ -48,7 +48,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import CombinedToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -700,6 +701,18 @@ class TestStreaming:
         assert approval.usage.output_tokens > baseline.usage.output_tokens
 
 
+@dataclass
+class _RefuseWhenNoText(AbstractCapability[None]):
+    """Mark a response with no text as an Anthropic-style refusal, so the run ends in `ContentFilterError`."""
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if response.text:
+            return response
+        return replace(response, finish_reason='content_filter')
+
+
 class TestStopReason:
     """`_finish_reason_to_stop_reason` maps a completed run's finish reason to the ACP stop reason."""
 
@@ -855,6 +868,32 @@ class TestStopReason:
         assert _last_prompt(history) == 'go'
         assert sum(isinstance(part, ToolReturnPart) for message in history for part in message.parts) == spins == 2
 
+        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id, message_id='m2')
+        assert follow_up.stop_reason == 'end_turn'
+
+    @pytest.mark.parametrize(
+        'chunks', [[''], [{0: DeltaThinkingPart(content='I should refuse.')}]], ids=['empty', 'thinking-only']
+    )
+    async def test_refusal_without_text_ends_the_turn_with_refusal(
+        self, chunks: list[str | dict[int, DeltaThinkingPart]]
+    ) -> None:
+        async def refuse(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaThinkingPart]]:
+            if _last_prompt(messages) == 'next':
+                yield 'done'
+                return
+            for chunk in chunks:
+                yield chunk
+
+        agent = Agent(FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=[_RefuseWhenNoText()])
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+
+        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
+
+        assert response.stop_reason == 'refusal'
+        # The refused turn is committed, so the session carries on.
         follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id, message_id='m2')
         assert follow_up.stop_reason == 'end_turn'
 
