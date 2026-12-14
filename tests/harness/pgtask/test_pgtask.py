@@ -45,14 +45,14 @@ from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness import BackgroundTools
-from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability
+from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability, ReplayDivergenceError
 from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
 from ...conftest import try_import
 from .._background_job import BackgroundJobModel
-from ._task import PGTaskDatabase, checkpoints, run_in_task
+from ._task import PGTaskDatabase, checkpoints, run_in_task, tool_result
 
 with try_import() as code_mode_available:
     from pydantic_ai_harness import CodeMode
@@ -83,6 +83,39 @@ def _tool_calling_model(*calls: ToolCallPart, counter: dict[str, int] | None = N
         return ModelResponse(parts=list(calls))
 
     return FunctionModel(fn, model_name='fn')
+
+
+_FALLBACK_CODE = 'try:\n    x = await read()\nexcept ValueError:\n    x = 11\ny = await multiply(x=x)\n[x, y]'
+
+
+def _falling_back_toolset() -> tuple[FunctionToolset[object], list[int], list[int]]:
+    """`read` fails on the first attempt and returns 12 after; `multiply` records each `x` it runs with."""
+    toolset = FunctionToolset[object](id='tools')
+    multiplied: list[int] = []
+    attempts: list[int] = []
+
+    @toolset.tool_plain
+    def read() -> int:
+        if attempts[-1] == 1:
+            raise ValueError('offline')
+        return 12
+
+    @toolset.tool_plain
+    def multiply(x: int) -> int:
+        multiplied.append(x)
+        return x * 10
+
+    return toolset, multiplied, attempts
+
+
+def _run_code_model(code: str) -> FunctionModel:
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        for part in (p for m in messages for p in m.parts):
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code':
+                return ModelResponse(parts=[TextPart(content=f'done: {part.content}')])
+        return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, 'tc1')])
+
+    return FunctionModel(model_fn)
 
 
 def _late_toolset(calls: dict[str, int]) -> FunctionToolset[object]:
@@ -308,7 +341,7 @@ class TestReplay:
         assert outputs == ['done', 'done']
         assert tool_calls['calls'] == 1
         stored = await checkpoints(pgtask_db, task_id)
-        assert stored[('billing__function_toolset__tools.call_tool:charge_card', 0)] == snapshot(
+        assert tool_result(stored[('billing__function_toolset__tools.call_tool:charge_card', 0)]) == snapshot(
             {'result': 'charged 42', 'kind': 'tool_return'}
         )
 
@@ -437,10 +470,10 @@ class TestReplay:
         assert primary['calls'] == cheap['calls'] == 1
         assert list(await checkpoints(pgtask_db, task_id)) == [('a__model.request', 0), ('a__model.request.cheap', 0)]
 
-    async def test_diverged_replay_serves_another_calls_result(self, pgtask_db: PGTaskDatabase) -> None:
+    async def test_diverged_replay_fails_the_run(self, pgtask_db: PGTaskDatabase) -> None:
         # The retry selects a model whose steps are not checkpointed, as after a deploy that changed it, and
-        # that model calls the tool with its arguments in the opposite order. A tool step is looked up by
-        # name and occurrence alone, so each call is served the other call's checkpoint.
+        # that model calls the tool with its arguments in the opposite order, which the replay must not serve
+        # each call the other call's checkpoint for.
         lookups = {'calls': 0}
         toolset = FunctionToolset[object](id='tools')
 
@@ -457,29 +490,15 @@ class TestReplay:
             toolsets=[toolset],
             capabilities=[PGTaskDurability(models={'v2': _tool_calling_model(b, a)})],
         )
-        returned: list[dict[str, object]] = []
 
         async def body(attempt: int) -> None:
-            result = await agent.run('go', model='v2' if attempt == 2 else None)
-            returned.append(
-                {
-                    p.tool_call_id: p.content
-                    for m in result.all_messages()
-                    for p in m.parts
-                    if isinstance(p, ToolReturnPart)
-                }
-            )
+            if attempt == 1:
+                assert (await agent.run('go')).output == 'done'
+                return
+            with pytest.raises(ReplayDivergenceError, match='call_tool:lookup'):
+                await agent.run('go', model='v2')
 
         await run_in_task(pgtask_db, body, attempts=2)
-
-        first_returns, replayed_returns = returned
-        assert first_returns == {'lookup_a': 'A', 'lookup_b': 'B'}
-        # Pins today's wrong behavior: https://github.com/pydantic/pydantic-ai/issues/14502. Once it's fixed, this
-        # run should either fail or return each call's own result; update this test to match.
-        assert replayed_returns == {'lookup_a': 'B', 'lookup_b': 'A'}, (
-            'pgtask no longer serves a diverged replay the checkpoint of another call; '
-            'see https://github.com/pydantic/pydantic-ai/issues/14502 and update this test to match the fix'
-        )
         assert lookups['calls'] == 2
 
     async def test_string_default_model_gets_unsuffixed_step_name(self, pgtask_db: PGTaskDatabase) -> None:
@@ -527,7 +546,7 @@ class TestReplay:
 
         step = 'a__function_toolset__shared.call_tool:echo'
         stored = await checkpoints(pgtask_db, task_id)
-        assert [(stored[(step, 0)], stored[(step, 1)])] == [
+        assert [(tool_result(stored[(step, 0)]), tool_result(stored[(step, 1)]))] == [
             ({'result': 'a', 'kind': 'tool_return'}, {'result': 'b', 'kind': 'tool_return'})
         ]
 
@@ -765,7 +784,8 @@ class TestToolResults:
 
         assert model_calls['calls'] == 2
         assert tool_calls['calls'] == 1
-        assert (await checkpoints(pgtask_db, task_id))[('retry__function_toolset__tools.call_tool:flaky', 0)] == stored
+        step = ('retry__function_toolset__tools.call_tool:flaky', 0)
+        assert tool_result((await checkpoints(pgtask_db, task_id))[step]) == stored
 
     async def test_tool_return_object_round_trips_through_replay(self, pgtask_db: PGTaskDatabase) -> None:
         toolset = FunctionToolset[object](id='tools')
@@ -979,7 +999,7 @@ class TestParallelExecutionMode:
         assert returned == [[('r1', 'first'), ('r2', 'second')]] * 2
         step = 'par__function_toolset__tools.call_tool:record'
         stored = await checkpoints(pgtask_db, task_id)
-        assert (stored[(step, 0)], stored[(step, 1)]) == (
+        assert (tool_result(stored[(step, 0)]), tool_result(stored[(step, 1)])) == (
             {'result': 'first', 'kind': 'tool_return'},
             {'result': 'second', 'kind': 'tool_return'},
         )
@@ -1104,6 +1124,27 @@ class TestCodeMode:
 
         await run_in_task(pgtask_db, body, attempts=2)
         assert calls['calls'] == 1
+
+    async def test_diverged_call_inside_run_code_fails_the_run(self, pgtask_db: PGTaskDatabase) -> None:
+        """A snippet that falls back from a failed call reaches the next call with other arguments on replay (#17749)."""
+        toolset, multiplied, attempts = _falling_back_toolset()
+        agent = Agent(
+            _run_code_model(_FALLBACK_CODE),
+            name='fallback',
+            toolsets=[toolset],
+            capabilities=[CodeMode(), PGTaskDurability()],
+        )
+
+        async def body(attempt: int) -> None:
+            attempts.append(attempt)
+            if attempt == 1:
+                assert (await agent.run('go')).output == 'done: [11, 110]'
+                return
+            with pytest.raises(ReplayDivergenceError, match='call_tool:multiply'):
+                await agent.run('go')
+
+        await run_in_task(pgtask_db, body, attempts=2)
+        assert multiplied == [11]
 
 
 class TestDurableSleep:

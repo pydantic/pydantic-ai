@@ -166,6 +166,9 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   toolset needs its own `id`. `Agent(...)` raises a `UserError` if either is missing.
 - Don't rename an agent or toolset while tasks that use it are still running. Their steps are saved
   under the old names, so after a crash the renamed calls run again.
+- A tool call that a replay reaches with different arguments than the call its saved step recorded, for
+  example after a code change or when a Code Mode snippet takes another branch, fails the run with
+  `ReplayDivergenceError` instead of returning the other call's saved result.
 - Tool results are saved as JSON, so tools must return values that can be converted to JSON. A
   result that can't be fails the task, and pgtask retries it until `max_attempts` runs out. If a
   saved result no longer matches the type the call returns, the run fails with

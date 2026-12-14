@@ -39,8 +39,11 @@ from ._task import PGTaskDatabase, StepKey, checkpoints, run_in_task
 GOLDEN: dict[str, list[tuple[str, int, JSONValue]]] = json.loads(
     (Path(__file__).parent / 'fixtures' / 'recorded_checkpoints.json').read_text()
 )
-# Case -> whether the first `report_finding` call raises `ModelRetry`.
+# Case -> whether the first `report_finding` call raises `ModelRetry`, for the runs the current code records.
 CASES = {'plain': False, 'with_retry': True}
+# The same, for every recorded run. The `_before_tool_args` cases were recorded before a tool step stored its
+# arguments' fingerprint, and replay unchecked.
+RESUMED = {**CASES, 'plain_before_tool_args': False, 'with_retry_before_tool_args': True}
 
 
 class Report(BaseModel):
@@ -139,11 +142,11 @@ def _golden(case: str) -> dict[StepKey, JSONValue]:
     return {(name, occurrence): value for name, occurrence, value in GOLDEN[case]}
 
 
-@pytest.mark.parametrize('case', CASES)
 class TestRecordedCheckpoints:
+    @pytest.mark.parametrize('case', RESUMED)
     async def test_resumes_a_recorded_run(self, case: str, pgtask_db: PGTaskDatabase) -> None:
         executions: list[str] = []
-        agent = _agent(CASES[case], executions)
+        agent = _agent(RESUMED[case], executions)
         outputs: list[JSONValue] = []
 
         async def body(attempt: int) -> None:
@@ -155,6 +158,7 @@ class TestRecordedCheckpoints:
         assert outputs == [EXPECTED_OUTPUT]
         assert executions == []
 
+    @pytest.mark.parametrize('case', CASES)
     async def test_fresh_run_writes_the_same_checkpoints(self, case: str, pgtask_db: PGTaskDatabase) -> None:
         agent = _agent(CASES[case], [])
 

@@ -189,6 +189,9 @@ with a different step sequence: let them finish on the previous version before u
 - The agent needs a `name` (or pass `name=` to `AbsurdDurability`), and every function, MCP, or
   dynamic toolset needs a unique `id`; `Agent(...)` raises a `UserError` otherwise. Don't rename
   either once deployed: in-flight tasks re-run the steps whose names changed.
+- A tool call that a replay reaches with different arguments than the call its saved step recorded, for
+  example after a code change or when a Code Mode snippet takes another branch, fails the run with
+  `ReplayDivergenceError` instead of returning the other call's saved result.
 - A checkpointed tool's return value is stored as JSON, so it must be JSON-serializable.
 - A step is checkpointed after it runs, so a crash between a tool's side effect and its checkpoint
   re-runs the tool. Keep side effects in tools and in an `event_stream_handler` idempotent.
