@@ -56,8 +56,11 @@ from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.tools import ToolDefinition
 
-from ..conftest import RequestCapture
+from ..conftest import RequestCapture, try_import
 from .conftest import mock_downloads
+
+with try_import() as openai_imports_successful:
+    from pydantic_ai.models.cloudflare import CloudflareChatModel
 
 # The `test_live_*` tests record the public `Agent.run` path against Cloudflare. The `MockTransport` tests that remain
 # cover what a recording cannot: guards that fail before any HTTP request, error mapping for statuses and bodies the
@@ -849,6 +852,7 @@ async def test_transport_error():
             )
 
 
+@pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI SDK not installed')
 async def test_chat_prefix_never_selects_clairic(monkeypatch: pytest.MonkeyPatch):
     """`cloudflare:` is the chat adapter for every ID, so a Clairic ID there is not routed to the Clairic adapter.
 
@@ -857,8 +861,7 @@ async def test_chat_prefix_never_selects_clairic(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv('CLOUDFLARE_API_TOKEN', 'token')
     monkeypatch.setenv('CLOUDFLARE_ACCOUNT_ID', 'account')
     model = infer_model('cloudflare:@cf/cloudflare/clairic')
-    assert not isinstance(model, CloudflareClairicModel)
-    assert type(model).__name__ == 'CloudflareChatModel'
+    assert isinstance(model, CloudflareChatModel)
 
 
 @pytest.mark.parametrize('model_name', ['@cf/cloudflare/clairic', '@cf/cloudflare/clairic-flash'])
