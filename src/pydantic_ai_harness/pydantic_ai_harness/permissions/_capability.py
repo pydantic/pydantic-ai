@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, MutableSet, Sequence
 from contextlib import contextmanager
@@ -413,7 +414,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         decision = self._settle(ctx, call.tool_name, decision)
         _trace(ctx, mode, decision)
         if decision.verdict == 'allow':
-            return _with_carried_layer(ctx, tool_def, args)
+            return with_carried_layer(ctx, tool_def, args)
         raise _refusal(decision)
 
     def _settle(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
@@ -869,14 +870,9 @@ def managed_layer_specs(ctx: RunContext[Any]) -> list[CarriedLayer]:
     """The managed layer of each `Permissions` on `ctx`'s run, as data to carry into a durable unit.
 
     Raises:
-        UserError: a rule's `tools` is a predicate, which can't be carried.
+        UserError: a rule's `tools` is a predicate, or a metadata match that JSON doesn't keep, such as a tuple.
     """
     layers = inherited_managed_permissions(ctx)
-    if any(callable(rule.tools) for layer in layers for rule in layer.managed_rules):
-        raise UserError(
-            'A `managed_rules` rule whose `tools` is a predicate cannot be carried into a durable unit, such as a '
-            '`SubAgents` delegation: name the tools or match their metadata instead.'
-        )
     return [
         CarriedLayer(
             max_mode=cast(PermissionMode, layer.max_mode),
@@ -897,17 +893,30 @@ def carrying_managed_layer(layers: Sequence[CarriedLayer] | None) -> Generator[N
         _carried.reset(token)
 
 
-def _with_carried_layer(ctx: RunContext[Any], tool_def: ToolDefinition, args: dict[str, Any]) -> dict[str, Any]:
-    """`args` with the run's managed layer, replacing any the model gave, for a tool that takes it under durability."""
+def with_carried_layer(ctx: RunContext[Any], tool_def: ToolDefinition, args: dict[str, Any]) -> dict[str, Any]:
+    """`args` with the run's managed layer, replacing any the model gave, for a tool that takes it under durability.
+
+    `Permissions` and `SubAgents` both call it, so a layer the model wrote is replaced whenever either is on the run.
+    """
     if not (ctx.durability.active and (tool_def.metadata or {}).get(CARRIES_MANAGED_LAYER)):
         return args
     return {**args, 'managed_layer': managed_layer_specs(ctx)}
 
 
 def _rule_spec(rule: PermissionRule[Any]) -> PermissionRuleSpec:
-    spec = PermissionRuleSpec(
-        verdict=rule.verdict, tools=cast(SerializableToolSelector, rule.tools), args=dict(rule.args)
-    )
+    """`rule` as data that matches the same tools after a durable engine's JSON round trip."""
+    tools = rule.tools
+    if isinstance(tools, str):
+        tools = tools if tools == 'all' else [tools]
+    elif isinstance(tools, Sequence):
+        tools = list(cast(Sequence[str], tools))
+    elif callable(tools) or json.loads(json.dumps(tools, default=repr)) != tools:
+        raise UserError(
+            'A `managed_rules` rule whose `tools` is a predicate, or a metadata match JSON would change, such as one '
+            'holding a tuple, cannot be carried into a durable unit, such as a `SubAgents` delegation: name the tools, '
+            'or match metadata with JSON values.'
+        )
+    spec = PermissionRuleSpec(verdict=rule.verdict, tools=cast(SerializableToolSelector, tools), args=dict(rule.args))
     if rule.command is not None:
         spec['command'] = rule.command
     if rule.reason is not None:
@@ -924,17 +933,16 @@ def inherited_managed_permissions(ctx: RunContext[AgentDepsT]) -> list[Permissio
     delegate's run context.
 
     Inside a durable unit, whose context carries the agent but not the run's capabilities, the layer the delegating
-    call carried in its arguments is read, with the agent's own.
+    call carried in its arguments is read: the delegating run read it, the agent's own `Permissions` included.
+    Without one, the agent's own capabilities are.
     """
     capabilities, in_unit = _run_capabilities(ctx)
     carried = _carried.get() if in_unit else None
-    layers: list[Permissions[AgentDepsT]] = [
-        _InheritedPermissions[AgentDepsT].from_spec(**layer) for layer in carried or ()
-    ]
-    layers += [
+    if carried is not None:
+        return [_InheritedPermissions[AgentDepsT].from_spec(**layer) for layer in carried]
+    return [
         layer for permissions in _permissions(capabilities) if (layer := _managed_layer(permissions, ctx)) is not None
     ]
-    return layers
 
 
 def _permissions(capabilities: Iterable[AbstractCapability[AgentDepsT]]) -> Iterator[Permissions[AgentDepsT]]:

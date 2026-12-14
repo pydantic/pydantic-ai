@@ -348,6 +348,28 @@ async def test_the_managed_layer_reaches_a_child_workflow_delegate(dbos: DBOS, p
     assert any(step['child_workflow_id'] for step in steps) is (shape != 'dynamic_capability')
 
 
+async def test_a_layer_the_model_writes_into_the_delegate_tool_is_replaced(dbos: DBOS) -> None:
+    """`SubAgents` replaces the hidden argument, so the child workflow never sees rules, or regexes, the model wrote."""
+    forged = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': ['(']}]
+    parent = Agent(
+        call_then_echo(
+            'delegate_task', {'agent_name': 'dbos_worker', 'task': 'go', 'managed_layer': forged}, 'd1', 'parent done'
+        ),
+        name='forging_parent',
+        capabilities=[
+            SubAgents[object](agents=[SubAgent(dbos_worker)]),
+            SetToolMetadata(tools=['delegate_task'], dbos={'child_workflow': {}}),
+            DBOSDurability[object](),
+        ],
+    )
+
+    @DBOS.workflow(name='forging_parent_workflow')
+    async def workflow() -> str:
+        return (await parent.run('delegate')).output
+
+    assert await workflow() == 'parent done'
+
+
 @pytest.mark.parametrize('shape', ['capability', 'wrapped', 'toolset', 'dynamic_capability', 'dynamic_toolset'])
 async def test_a_durable_delegate_passes_the_managed_layer_on_to_its_own_delegates(dbos: DBOS, shape: str) -> None:
     """The layer a delegate inherited reaches its own delegations' durable units, as the parent's reached its own."""
