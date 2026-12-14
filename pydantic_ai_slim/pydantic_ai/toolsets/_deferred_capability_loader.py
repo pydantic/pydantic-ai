@@ -179,15 +179,17 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         """Enter the toolsets `capability` owns, which waited for the load, listing their tools so that setup fails here.
 
         Returns the tools the loaded capability will have after the run's `prepare_tools` filters, which the load is named
-        from: a tool they remove isn't revealed, even by name. That listing, which can reach the network again, is
-        inside the same boundary as the first, so its failure is handled the same way.
+        from: a tool they remove isn't revealed, even by name. The filters see the run's whole tool list, so that listing
+        goes through every toolset of the run, not only the capability's. It's outside the load's boundary: a failure
+        there, such as an unrelated MCP server that doesn't cache its tools failing to list them, propagates as it does
+        when a step lists the run's tools, instead of being reported as this capability's failed load.
 
-        If that fails, whatever was entered exits and the capability stays unloaded: the model reads why. The failure is
-        a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later load tries again until
-        they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the retries. Where a replay of
-        the durable container could set up the toolsets successfully after this failure, the error propagates instead, so
-        the invocation fails and retries. An error the durable engine raises to suspend the run or fail a diverged
-        replay always propagates, unchanged.
+        If entering or listing the capability's toolsets fails, whatever was entered exits and the capability stays
+        unloaded: the model reads why. The failure is a `ModelRetry`, charged to the `load_capability` tool's retries
+        like any other, so a later load tries again until they're spent; then it's a `ToolFailed` saying so, which ends
+        neither the run nor the retries. Where a replay of the durable container could set up the toolsets successfully
+        after this failure, the error propagates instead, so the invocation fails and retries. An error the durable
+        engine raises to suspend the run or fail a diverged replay always propagates, unchanged.
         """
         owned = owned_toolsets(self, capability)
         spec = durable_container_spec(list(ctx.capabilities.values()))
@@ -195,8 +197,6 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         try:
             for toolset in owned:
                 await toolset.activate_and_list_tools(ctx)
-            loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
-            return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
         except engine_errors:
             # The engine suspending the run, or failing a replay that diverged: the run must end here, as it does when
             # a direct tool call raises one. What was entered exits with the run.
@@ -227,6 +227,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             else:
                 template, exception = LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE, ToolFailed
             raise exception(template.format(capability_id=capability_id, error=_describe_error(error))) from error
+        loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
+        return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
 
 
 def _replay_may_not_fail_alike(spec: DurabilityEngineSpec | None) -> bool:
