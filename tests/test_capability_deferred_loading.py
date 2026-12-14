@@ -4742,6 +4742,48 @@ async def test_a_hook_loading_a_group_keeps_its_redactions_of_an_unrelated_alway
     assert 'secret' not in repr(result.all_messages())
 
 
+async def test_a_hook_loading_a_group_keeps_its_redactions_of_a_lowered_catalog_entry():
+    """A hook that loads a deferred group and redacts a lowered deferred capability's catalog entry keeps the redaction.
+
+    The entry is stated as a block of data, which the group's load doesn't change, so it isn't resolved again.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class GatedNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'GATED-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadAndRedact(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            for part in request_context.model_request_parameters.instruction_parts or []:
+                part.content = part.content.replace('secret', '[redacted]')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([GatedNote()], id='notes', description='Notes group.', defer_loading=True)
+    plugin = Capability[object](id='plugin', defer_loading=True, description='A secret plugin.').with_authority('user')
+    result = await Agent(FunctionModel(respond), capabilities=[group, plugin, LoadAndRedact()]).run('hi')
+
+    assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
+    assert 'plugin: A [redacted] plugin.' in seen[0]
+    assert 'secret' not in seen[0]
+    assert 'secret' not in repr(result.all_messages())
+
+
 async def test_a_hook_loading_a_group_resolves_only_the_blocks_the_load_changes():
     """A hook that loads a deferred group makes the request resolve the group's blocks again, not unrelated ones.
 
