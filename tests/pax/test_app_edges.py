@@ -229,13 +229,17 @@ async def test_keys_command_in_shell(tmp_path: Path, monkeypatch: pytest.MonkeyP
         texts=[typed('shell_key'), typed('private-value')],
     )
     original = key_menu.run_keys_flow
+    stores: list[SettingsStore] = []
 
     async def scripted(*, store: SettingsStore, runners: Runners = script.runners) -> None:
+        stores.append(store)
         await original(store=store, runners=runners)
 
     monkeypatch.setattr(key_menu, 'run_keys_flow', scripted)
     output = io.StringIO()
-    await chat(Agent(TestModel()), deps=None, console=Console(file=output), store=SettingsStore(tmp_path / 'config.db'))
+    session_store = SettingsStore(tmp_path / 'other.db')
+    await chat(Agent(TestModel()), deps=None, console=Console(file=output), store=session_store)
+    assert stores == [session_store]
     assert api_keys.load_keys()['SHELL_KEY'].get_secret_value() == 'private-value'
     assert '/keys' in output.getvalue()
     assert 'private-value' not in output.getvalue()
