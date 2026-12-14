@@ -2797,15 +2797,17 @@ def _request_part_kinds(hint: Any) -> list[type[Any]]:
 
 
 def test_effective_authority_has_an_arm_for_every_request_part_kind():
-    """A request part kind added later must state its `source`, or it carries no authority."""
+    """Every request part kind, built once, gets its authority from its `source`.
+
+    Unit test because it walks the `ModelRequestPart` union, which no recorded run covers.
+    """
     kinds = _request_part_kinds(ModelRequestPart)
     assert len(kinds) > 10
-    missing = [
-        kind.__name__
-        for kind in kinds
-        if not (hasattr(kind, 'source') or 'source' in getattr(kind, '__dataclass_fields__', {}))
-    ]
-    assert missing == []
+    parts = {kind: factory() for kind, (factory, _) in _CEILING_FACTORIES.items()}
+    assert set(kinds) == set(parts)
+    for kind, part in parts.items():
+        assert isinstance(part, kind)
+        assert effective_authority(part) in ('operator', 'user', 'none')
 
 
 @pytest.mark.parametrize(
@@ -2887,10 +2889,6 @@ def test_a_fixed_kinds_source_gives_the_authority_it_always_had():
             want = expected[type(part)]
         assert part.source.authority == want
         assert effective_authority(part) == want
-
-
-def test_an_unknown_part_kind_has_no_authority():
-    assert effective_authority(object()) == 'none'  # pyright: ignore[reportArgumentType]
 
 
 _RENDER_ONLY_SYSTEM_PROMPTS = {

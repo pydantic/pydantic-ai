@@ -438,7 +438,10 @@ def test_a_stored_authority_that_is_not_a_level_is_rejected_as_before():
 
 
 def test_a_part_that_already_has_a_source_is_loaded_as_it_is():
-    """Only a stored mapping with `authority` and no `source` is translated; a part or a mapping with a source isn't."""
+    """Only a stored mapping with `authority` and no `source` is translated; a part or a mapping with a source isn't.
+
+    Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated.
+    """
     part = InstructionDeltaPart(
         id=InstructionId(CapabilityInstructionSource('mcp')),
         content='Note.',
@@ -447,7 +450,10 @@ def test_a_part_that_already_has_a_source_is_loaded_as_it_is():
     adapter = TypeAdapter(InstructionDeltaPart)
 
     assert adapter.validate_python(part) == part
-    loaded = adapter.validate_python(adapter.dump_python(part, exclude={'authority'}))
+    # A dump always carries the derived `authority` for older readers, so drop it to store a source-only mapping.
+    stored = adapter.dump_python(part)
+    del stored['authority']
+    loaded = adapter.validate_python(stored)
     assert loaded == part
     assert loaded.authority == 'none'
 

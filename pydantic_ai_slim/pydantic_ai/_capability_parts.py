@@ -81,14 +81,13 @@ def effective_authority(part: ModelRequestPart) -> Authority:
       summary have none, except `'no_output'` feedback whose text is one the agent loop writes, which is the
       framework's own and `'operator'`.
 
-    A part with no `source` is `'none'`, so a kind added later carries no authority until it has one.
+    Every request part kind has a `source`, so a kind added later has to state one before this type-checks.
     """
     if isinstance(part, CapabilityPart):
         asked: Authority = 'operator' if part.rendering.voice == 'instruction' else 'none'
         return _lower_authority(asked, part.source.authority)
     # Every other kind states where its content came from, which is what gives it its authority.
-    source: CapabilityPartSource | None = getattr(part, 'source', None)
-    return 'none' if source is None else source.authority
+    return part.source.authority
 
 
 def is_downgraded_request_scoped(part: ModelRequestPart) -> bool:
