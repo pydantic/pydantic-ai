@@ -207,7 +207,7 @@ def tools_from_flag(
             raise TypeError(f'Pass `tools` only: `{flag}` is its deprecated form.')
         warnings.warn(
             f'`{owner}({flag}=...)` is deprecated: pass `{owner}(tools={(*default, tool) if value else tuple(default)!r})` instead. '
-            'Update the call; this deprecated argument will be removed in 1.0.',
+            'Update the call; this deprecated argument will be removed in 2.0.',
             category=HarnessDeprecationWarning,
             stacklevel=stacklevel_past_positional_shim(stacklevel),
         )
