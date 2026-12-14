@@ -52,8 +52,9 @@ class FrameCheck:
 
     def __init__(self, fetch: FetchHeaders = fetch_headers) -> None:
         self._fetch = fetch
-        self._headers: dict[str, tuple[float, httpx.Headers]] = {}
-        """When each page was read, and its headers, by its address without its query, oldest read first."""
+        self._headers: dict[str, tuple[float, httpx.Headers | None]] = {}
+        """When each page was read, and its headers or `None` when it could not be, by its address without its query,
+        oldest read first."""
         self._reading = KeyedLocks[str]()
         """One per page, so checks of a page while it is read wait for that read."""
 
@@ -61,25 +62,29 @@ class FrameCheck:
         """Whether a page on the origin `ancestor`, such as `http://127.0.0.1:8000`, can show `url` in a frame.
 
         A page outside `FRAME_SOURCES`, or that cannot be read now, is not framed, which would show an error box;
-        one that could not be read is read again next time.
+        one that could not be read is read again next time, though not by the checks that waited for that read.
         """
         parts = urlsplit(url)
         if not (parts.scheme == 'https' or (parts.scheme == 'http' and parts.hostname in ('127.0.0.1', 'localhost'))):
             return False
         key = parts._replace(query='', fragment='').geturl()
+        before = self._headers.get(key)
         async with self._reading.hold(key):
             read = self._headers.get(key)
-            if read is None or time.monotonic() - read[0] > HEADERS_FOR:
+            if read is not before and read is not None and read[1] is None:
+                return False  # The read this check waited for failed: it is not tried again at once.
+            if read is None or read[1] is None or time.monotonic() - read[0] > HEADERS_FOR:
                 try:
                     with fail_after(FETCH_TIMEOUT):
-                        read = (time.monotonic(), await self._fetch(url))
+                        headers = await self._fetch(url)
                 except (httpx.HTTPError, httpx.InvalidURL, TimeoutError):
-                    return False
+                    headers = None
+                read = (time.monotonic(), headers)
                 self._headers.pop(key, None)
                 self._headers[key] = read
                 while len(self._headers) > MAX_PAGES:
                     del self._headers[next(iter(self._headers))]
-        return frameable(read[1], page=url, ancestor=ancestor)
+        return read[1] is not None and frameable(read[1], page=url, ancestor=ancestor)
 
 
 def frameable(headers: httpx.Headers, *, page: str, ancestor: str) -> bool:

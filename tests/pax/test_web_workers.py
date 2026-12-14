@@ -384,8 +384,11 @@ def test_a_resumed_or_joined_run_starts_from_the_tasks_history() -> None:
 
 
 def test_only_the_latest_changed_task_rows_are_remembered(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A unit test of what `Workers` keeps, which no page sees: a row forgotten past `SENT_ROWS` is sent again."""
-    monkeypatch.setattr(workers_module, 'SENT_ROWS', 1)
+    """A row forgotten past `SENT_ROWS`, the least recently changed, is sent again.
+
+    Not a VCR test: what `Workers` keeps is local bookkeeping, which no page sees, with no provider request.
+    """
+    monkeypatch.setattr(workers_module, 'SENT_ROWS', 2)
     published: list[ServerMessage] = []
     workers = Workers(publish=published.append, history=lambda task_id: [])
     now = datetime.now(UTC)
@@ -405,12 +408,9 @@ def test_only_the_latest_changed_task_rows_are_remembered(monkeypatch: pytest.Mo
         activity='done',
         usage=RunUsage(),
     )
-    second = replace(first, id='second')
-    for task in (first, second, second, first):
+    second, third = replace(first, id='second'), replace(first, id='third')
+    for task in (first, second, replace(first, activity='reported'), third, second):
         workers.observe(TaskProgress(task=task))
-    assert [message.task.id for message in published if isinstance(message, TaskChanged)] == [
-        'first',
-        'second',
-        'first',
-    ]
-    assert list(workers._sent) == ['first']  # pyright: ignore[reportPrivateUsage]
+    sent = [message.task.id for message in published if isinstance(message, TaskChanged)]
+    assert sent == ['first', 'second', 'first', 'third', 'second']
+    assert list(workers._sent) == ['third', 'second']  # pyright: ignore[reportPrivateUsage]

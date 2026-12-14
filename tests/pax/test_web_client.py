@@ -344,6 +344,7 @@ async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> 
 
 
 def test_a_view_keeps_its_latest_notices() -> None:
+    """Not a VCR test: the limit is local client bookkeeping, applied to messages with no provider request."""
     view = SessionView(WebClient(url='http://127.0.0.1:1/', token='token'))
     for number in range(NOTICES + 5):
         view.apply(Notice(text=str(number)))

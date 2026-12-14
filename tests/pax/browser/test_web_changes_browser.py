@@ -10,13 +10,15 @@ from pathlib import Path
 import anyio
 import pytest
 from anyio.from_thread import start_blocking_portal
-from playwright.async_api import Page, expect
+from playwright.async_api import Page, Request, expect
 
 from pydantic_ai import Agent, models
 from pydantic_ai.messages import ModelMessage, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.file_system import EDIT_FILE_KIND, WRITE_FILE_KIND
 from pydantic_ai_pax.builtin_plugins.web import changes as changes_module
+from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from tests.pax.browser.conftest import Serve
 from tests.pax.test_web import TOKEN
 from tests.pax.test_web_sessions import Fleet
@@ -85,6 +87,8 @@ class ChangesUI:
     url: str
     session: str
     released: threading.Event
+    other: str
+    """The launch session, in a folder of its own, whose turns change nothing."""
 
 
 @pytest.fixture(scope='module')
@@ -96,15 +100,17 @@ def changes_ui(tmp_path_factory: pytest.TempPathFactory, serve: Serve) -> Iterat
         patch.setenv('XDG_STATE_HOME', str(root / 'state'))
         patch.setattr(models, 'ALLOW_MODEL_REQUESTS', False)
         released = threading.Event()
-        fleet = Fleet(root=root, portal=portal, agents={'work': file_writer(root / 'work', released)})
+        agents = {'work': file_writer(root / 'work', released), 'home': Agent(TestModel(call_tools=[]))}
+        fleet = Fleet(root=root, portal=portal, agents=agents)
         try:
+            other = fleet.service.default().id
             session = fleet.new('work')
             # Saved, so it can be renamed.
             saved: list[ModelMessage] = []
             portal.call(fleet.runtimes['work'].session.commit_messages, saved)
             assert fleet.post(f'/api/sessions/{session}/rename', {'title': 'Browser Changes'}).status_code == 204
             with serve(fleet) as url:
-                yield ChangesUI(url=url, session=session, released=released)
+                yield ChangesUI(url=url, session=session, released=released, other=other)
         finally:
             released.set()
             fleet.exit()
@@ -184,3 +190,74 @@ async def test_changes_panel_opened_during_a_turn_loads_at_once(page: Page, chan
     finally:
         changes_ui.released.set()
     await expect(activity).to_have_text('ready')
+
+
+FROZEN_FRAMES = """
+let hidden = false
+Object.defineProperty(document, 'hidden', { get: () => hidden })
+Object.defineProperty(document, 'visibilityState', { get: () => (hidden ? 'hidden' : 'visible') })
+const frame = window.requestAnimationFrame.bind(window)
+window.framesAsked = 0
+window.requestAnimationFrame = (callback) => {
+  if (!window.frozen) return frame(callback)
+  window.framesAsked += 1
+  return 0
+}
+window.hide = () => {
+  hidden = true
+  document.dispatchEvent(new Event('visibilitychange'))
+}
+"""
+"""A tab whose frames stop once `frozen` is set, as a background tab's do, and that `hide()` then hides."""
+
+
+async def post(page: Page, path: str, body: dict[str, str]) -> None:
+    status = await page.evaluate(
+        """([path, header, token, body]) => fetch(path, {
+            method: 'POST',
+            headers: { [header]: token, 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+        }).then((response) => response.status)""",
+        [path, HEADER, TOKEN, body],
+    )
+    assert status in (200, 204)
+
+
+async def show_changes_session(page: Page, changes_ui: ChangesUI) -> None:
+    await page.goto(f'{changes_ui.url}/?token={TOKEN}')
+    await page.locator('.sidebar').get_by_text('Browser Changes', exact=True).click()
+    await expect(page.locator('.session.current .session-title')).to_have_text('Browser Changes')
+    await expect(page.get_by_role('combobox', name='Message Pax')).to_be_enabled()
+
+
+async def test_a_tab_hidden_while_it_waits_for_a_frame_shows_what_arrives(page: Page, changes_ui: ChangesUI) -> None:
+    await page.add_init_script(FROZEN_FRAMES)
+    await show_changes_session(page, changes_ui)
+    await page.evaluate('window.frozen = true')
+    renamed = f'/api/sessions/{changes_ui.session}/rename'
+    try:
+        await post(page, renamed, {'title': 'Browser Changes, renamed while hidden'})
+        await page.wait_for_function('window.framesAsked > 0')
+        await page.evaluate('window.hide()')
+        await expect(page.locator('.session.current .session-title')).to_contain_text('renamed while hidden')
+    finally:
+        await post(page, renamed, {'title': 'Browser Changes'})
+
+
+async def test_a_session_saving_in_another_folder_does_not_ask_for_these_changes(
+    page: Page, changes_ui: ChangesUI
+) -> None:
+    asked: list[str] = []
+
+    def changes(request: Request) -> bool:
+        return '/changes?' in request.url
+
+    page.on('request', lambda request: asked.append(request.url) if changes(request) else None)
+    async with page.expect_request(changes):
+        await show_changes_session(page, changes_ui)
+    await page.wait_for_load_state('networkidle')
+    asked.clear()
+    async with page.expect_request(lambda request: '/api/sessions?' in request.url):
+        await post(page, f'/api/sessions/{changes_ui.other}/input', {'text': 'save a turn elsewhere'})
+    await page.wait_for_load_state('networkidle')
+    assert asked == []

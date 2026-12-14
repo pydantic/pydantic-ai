@@ -380,7 +380,7 @@ class WebService:
         """A turn, or a background `/fork`, ended and saved its outcome and usage: the figures and sidebar show it."""
         channel = self.current()
         channel.publish_status()
-        self.hub.publish(SessionsChanged(saved=channel.id))
+        self.hub.publish(SessionsChanged(saved_in=str(channel.session.workspace)))
 
     def conversation_changed(self, event: ConversationChanged) -> None:
         # By the conversation, not `current()`: a session that is still opening is not listed yet.

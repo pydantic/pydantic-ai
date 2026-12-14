@@ -308,7 +308,10 @@ def test_the_page_may_frame_side_panels(make_web: MakeWeb) -> None:
 
 
 async def test_page_headers_are_read_once_at_a_time_and_kept_for_a_while(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Checks of one page share one read; the last `MAX_PAGES` pages read are kept until `HEADERS_FOR` passes."""
+    """Checks of one page share one read; the `MAX_PAGES` pages read last are kept until `HEADERS_FOR` passes.
+
+    Not a VCR test: what `FrameCheck` keeps is local state, read through an injected `fetch`, with no provider request.
+    """
     monkeypatch.setattr(framing, 'MAX_PAGES', 2)
     fetched: list[str] = []
     answer = anyio.Event()
@@ -319,7 +322,7 @@ async def test_page_headers_are_read_once_at_a_time_and_kept_for_a_while(monkeyp
         return httpx.Headers()
 
     check = FrameCheck(fetch)
-    a, b, c = 'https://a.example/', 'https://b.example/', 'https://c.example/'
+    a, b, c, d = 'https://a.example/', 'https://b.example/', 'https://c.example/', 'https://d.example/'
     async with anyio.create_task_group() as group:
         for _ in range(3):
             group.start_soon(lambda: check(a, ancestor=UI))
@@ -329,6 +332,38 @@ async def test_page_headers_are_read_once_at_a_time_and_kept_for_a_while(monkeyp
     for page in (b, c, c, a):
         assert await check(page, ancestor=UI)
     assert fetched == [a, b, c, a]
+    # Read again once stale, `c` becomes the newest, so `a` goes first.
+    kept_for = framing.HEADERS_FOR
     monkeypatch.setattr(framing, 'HEADERS_FOR', -1)
-    assert await check(a, ancestor=UI)
-    assert fetched == [a, b, c, a, a]
+    assert await check(c, ancestor=UI)
+    monkeypatch.setattr(framing, 'HEADERS_FOR', kept_for)
+    for page in (d, c, a):
+        assert await check(page, ancestor=UI)
+    assert fetched == [a, b, c, a, c, d, a]
+
+
+async def test_checks_waiting_for_a_failed_read_do_not_read_again() -> None:
+    """Not a VCR test: the page is an injected `fetch` that fails once the checks queue behind it."""
+    fetched: list[str] = []
+    fail = anyio.Event()
+
+    async def fetch(url: str) -> httpx.Headers:
+        fetched.append(url)
+        await fail.wait()
+        raise httpx.ConnectError('unreachable')
+
+    check = FrameCheck(fetch)
+    page = 'https://hangs.example/'
+    framed: list[bool] = []
+
+    async def ask() -> None:
+        framed.append(await check(page, ancestor=UI))
+
+    async with anyio.create_task_group() as group:
+        for _ in range(3):
+            group.start_soon(ask)
+        await wait_all_tasks_blocked()
+        fail.set()
+    assert (framed, fetched) == ([False] * 3, [page])
+    assert not await check(page, ancestor=UI)
+    assert fetched == [page, page], 'a later check reads it again'

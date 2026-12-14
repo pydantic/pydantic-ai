@@ -148,15 +148,23 @@ def test_best_ranks_a_path_holding_the_query_across_a_folder() -> None:
 
 
 async def test_stale_listings_and_idle_locks_are_let_go(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A unit test of what the picker keeps, which no suggestion shows: a stale folder's listing goes once another is read."""
+    """A stale folder's listing goes once another is read; fresh ones stay.
+
+    Not a VCR test: what the picker keeps is local state, which no suggestion shows, with no provider request.
+    """
     now = [0.0]
     monkeypatch.setattr(files, 'time', SimpleNamespace(monotonic=lambda: now[0]))
     finder = WorkspaceFiles()
     first, second = tmp_path / 'first', tmp_path / 'second'
     write(first, 'a.py')
     write(second, 'b.py')
+    third = tmp_path / 'third'
+    write(third, 'c.py')
     await finder.find(first, 'py')
-    now[0] = files.FRESH_FOR + 1
+    now[0] = files.FRESH_FOR - 1
     await finder.find(second, 'py')
-    assert list(finder._listings) == [second]  # pyright: ignore[reportPrivateUsage]
+    assert list(finder._listings) == [first, second]  # pyright: ignore[reportPrivateUsage]
+    now[0] = files.FRESH_FOR + 1
+    await finder.find(third, 'py')
+    assert list(finder._listings) == [second, third]  # pyright: ignore[reportPrivateUsage]
     assert not finder._reading  # pyright: ignore[reportPrivateUsage]

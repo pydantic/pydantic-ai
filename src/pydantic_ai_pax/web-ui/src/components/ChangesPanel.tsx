@@ -117,7 +117,7 @@ export function ChangesPanel({
   active: boolean
   /** Whether the page reaches Pax, so Refresh can ask. */
   connected: boolean
-  /** Changes once the session has saved a turn; the panel then asks again. */
+  /** Changes once a session in this workspace has saved a turn; the panel then asks again. */
   saved: number
   /** Changes as a running turn's tool calls finish; the panel then asks again. */
   edits: number

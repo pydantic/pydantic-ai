@@ -112,7 +112,8 @@ export interface State {
   /** What open settings menus ask, oldest first; they belong to the page, not to one session. */
   dialogs: Dialog[]
   sessionsVersion: number
-  /** Bumped once the shown session has saved a turn, so its changes are asked for again. */
+  /** Bumped once a session in the shown session's workspace, the shown one included, has saved a turn, which may have
+   * changed its files, so its changes are asked for again. */
   savedVersion: number
   /** Bumped after every command, which may have changed a plugin; an open plugins panel lists them again. */
   pluginsVersion: number
@@ -392,6 +393,8 @@ function giveUp(state: State): State {
 }
 
 /** Apply one server message or page action to the page's state. */
+const shownWorkspace = (state: State) => (state.shown === null ? undefined : state.chats[state.shown]?.session?.workspace)
+
 export function reduce(state: State, action: Action): State {
   switch (action.type) {
     case 'show': {
@@ -449,7 +452,8 @@ export function reduce(state: State, action: Action): State {
       return {
         ...state,
         sessionsVersion: state.sessionsVersion + 1,
-        savedVersion: state.savedVersion + (action.saved != null && action.saved === state.shown ? 1 : 0),
+        savedVersion:
+          state.savedVersion + (action.saved_in != null && action.saved_in === shownWorkspace(state) ? 1 : 0),
       }
     case 'plugins':
       return { ...state, pluginsVersion: state.pluginsVersion + 1 }
