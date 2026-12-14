@@ -1730,7 +1730,7 @@ class TestProtectedCommandWords:
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:8]
 
     async def test_a_windows_reading_never_asks_less_than_the_posix_one(self) -> None:
-        """A later shell with a `-c` is checked, however a PowerShell or `cmd` before it takes its words."""
+        """A later POSIX shell with a `-c` is checked, however a PowerShell or `cmd` before it takes its words."""
         commands = [
             "<# powershell marker -File #> sh -ec 'echo x > .pax/settings.json'",
             "powershell marker -File a ; sh -ec 'echo x > .pax/settings.json'",
