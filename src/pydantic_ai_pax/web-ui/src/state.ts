@@ -112,6 +112,8 @@ export interface State {
   /** What open settings menus ask, oldest first; they belong to the page, not to one session. */
   dialogs: Dialog[]
   sessionsVersion: number
+  /** Bumped once the shown session has saved a turn, so its changes are asked for again. */
+  savedVersion: number
   /** Bumped after every command, which may have changed a plugin; an open plugins panel lists them again. */
   pluginsVersion: number
   /** Bumped after every command, or edit of a command's menu, which may have changed Pax's settings. */
@@ -138,6 +140,7 @@ export const initial: State = {
   live: {},
   dialogs: [],
   sessionsVersion: 0,
+  savedVersion: 0,
   pluginsVersion: 0,
   settingsVersion: 0,
   theme: null,
@@ -443,7 +446,11 @@ export function reduce(state: State, action: Action): State {
     case 'theme':
       return { ...state, theme: action.theme }
     case 'sessions':
-      return { ...state, sessionsVersion: state.sessionsVersion + 1 }
+      return {
+        ...state,
+        sessionsVersion: state.sessionsVersion + 1,
+        savedVersion: state.savedVersion + (action.saved != null && action.saved === state.shown ? 1 : 0),
+      }
     case 'plugins':
       return { ...state, pluginsVersion: state.pluginsVersion + 1 }
     case 'settings':

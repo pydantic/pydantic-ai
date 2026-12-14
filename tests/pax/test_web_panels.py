@@ -5,6 +5,7 @@ from pathlib import Path
 import anyio
 import httpx
 import pytest
+from anyio import wait_all_tasks_blocked
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent
@@ -304,3 +305,30 @@ def test_the_page_may_frame_side_panels(make_web: MakeWeb) -> None:
     assert panels(web_) == []
     web_.plugin.host.plugins = None
     assert panels(web_) == []
+
+
+async def test_page_headers_are_read_once_at_a_time_and_kept_for_a_while(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Checks of one page share one read; the last `MAX_PAGES` pages read are kept until `HEADERS_FOR` passes."""
+    monkeypatch.setattr(framing, 'MAX_PAGES', 2)
+    fetched: list[str] = []
+    answer = anyio.Event()
+
+    async def fetch(url: str) -> httpx.Headers:
+        fetched.append(url)
+        await answer.wait()
+        return httpx.Headers()
+
+    check = FrameCheck(fetch)
+    a, b, c = 'https://a.example/', 'https://b.example/', 'https://c.example/'
+    async with anyio.create_task_group() as group:
+        for _ in range(3):
+            group.start_soon(lambda: check(a, ancestor=UI))
+        await wait_all_tasks_blocked()
+        answer.set()
+    assert fetched == [a]
+    for page in (b, c, c, a):
+        assert await check(page, ancestor=UI)
+    assert fetched == [a, b, c, a]
+    monkeypatch.setattr(framing, 'HEADERS_FOR', -1)
+    assert await check(a, ancestor=UI)
+    assert fetched == [a, b, c, a, a]

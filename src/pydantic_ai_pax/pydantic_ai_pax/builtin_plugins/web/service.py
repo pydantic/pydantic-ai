@@ -4,11 +4,9 @@ The browser names a session by the conversation it holds. Sessions open and clos
 and each one's channel is made when it is first seen and dropped once it is gone.
 """
 
-from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -26,6 +24,7 @@ from pydantic_ai_pax.builtin_plugins.web.files import WorkspaceFiles
 from pydantic_ai_pax.builtin_plugins.web.framing import FrameCheck
 from pydantic_ai_pax.builtin_plugins.web.host_session import HostSessions
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer, Client, Hub
+from pydantic_ai_pax.builtin_plugins.web.locks import KeyedLocks
 from pydantic_ai_pax.builtin_plugins.web.menu_forms import menu_info, plugin_form, run_action, set_row
 from pydantic_ai_pax.builtin_plugins.web.orchestrator import Orchestrator
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
@@ -83,7 +82,7 @@ from pydantic_ai_pax.runtime.project_identity import (
     MISSING,
     ProjectIdentity,
     placements,
-    project_identity,
+    resolved_identities,
     worktree_roots,
 )
 from pydantic_ai_pax.runtime.session import busy_elsewhere
@@ -128,7 +127,7 @@ class WebService:
             self.live.dialogs = self.dialogs
         self.orchestrator = Orchestrator(service=self)
         """The orchestrator chat, a separate agent with its own conversation, beside the sessions."""
-        self.workspace_locks: defaultdict[str, Lock] = defaultdict(Lock)
+        self.workspace_locks = KeyedLocks[str]()
         """One per workspace, so the page and the orchestrator opening its session at once start one, not two."""
         self.files = WorkspaceFiles()
         """Each session folder's files, for the composer's `@` picker."""
@@ -144,7 +143,8 @@ class WebService:
         """By `LiveSession.id`."""
         self._chosen: str | None = None
         """The `LiveSession.id` the page opened or started last, which legacy routes follow while it is live."""
-        self._identities: dict[str, ProjectIdentity] = {}
+        self.identities: dict[str, ProjectIdentity] = {}
+        """What Git said of each workspace listed so far, which the orchestrator's session tools share."""
         self._theme = self._theme_name()
         """The theme browsers were last sent, so a command that changes it sends it again."""
         self._command_edits = Lock()
@@ -378,8 +378,9 @@ class WebService:
 
     def turn_ended(self) -> None:
         """A turn, or a background `/fork`, ended and saved its outcome and usage: the figures and sidebar show it."""
-        self.current().publish_status()
-        self.hub.publish(SessionsChanged())
+        channel = self.current()
+        channel.publish_status()
+        self.hub.publish(SessionsChanged(saved=channel.id))
 
     def conversation_changed(self, event: ConversationChanged) -> None:
         # By the conversation, not `current()`: a session that is still opening is not listed yet.
@@ -419,6 +420,7 @@ class WebService:
             if self._uv_output:
                 level = 'error' if event.stage == 'failed' else 'info'
                 notice = Notice(text='\n'.join(self._uv_output), level=level, command='uv')
+                self._uv_output = []
                 channel = self.current()
                 channel.publish(notice)
                 asked = self._update_asked
@@ -716,11 +718,11 @@ class WebService:
         workspace = str(self.default().session.workspace)
         empty = [] if query else await checkouts(self.host.plugins)
         workspaces = {entry.workspace for entry in entries} | {workspace} | set(empty)
-        known = dict(self._identities)
+        known = dict(self.identities)
         linked, resolved = await to_thread.run_sync(
             partial(_resolve_identities, workspaces, known, list_worktrees=include_worktrees and not query)
         )
-        self._identities.update(resolved)
+        self.identities.update(resolved)
         empty += linked
         live = {channel.id: channel.session for channel in self.channels()}
         # Checking whether another process runs a session can spawn a program (`tasklist` on Windows).
@@ -731,7 +733,7 @@ class WebService:
             else set()
         )
         # Every workspace seen so far, not only this search's, tells where a removed folder belonged.
-        places = placements(entries, identities=self._identities)
+        places = placements(entries, identities=self.identities)
         here = places[workspace]
         default = self.default().id
         saved_in = {entry.workspace for entry in entries}
@@ -863,20 +865,10 @@ def _resolve_identities(
 
     The identities are `known`'s, with those of the folders it lacks or holds stale resolved.
     """
-    found = {**known, **_resolved(workspaces, known)}
+    found = {**known, **resolved_identities(workspaces, known)}
     repositories = {found[folder].key: found[folder] for folder in workspaces} if list_worktrees else {}
     linked = [root for identity in repositories.values() for root in worktree_roots(identity)]
-    return linked, {**found, **_resolved(linked, found)}
-
-
-def _resolved(folders: Iterable[str], known: Mapping[str, ProjectIdentity]) -> dict[str, ProjectIdentity]:
-    """The identity of each of `folders` that `known` lacks or holds stale."""
-    # A folder removed or recreated since it was last listed resolves again: one stat each, Git only for those.
-    return {
-        folder: project_identity(folder)
-        for folder in folders
-        if (identity := known.get(folder)) is None or Path(folder).exists() == identity.missing
-    }
+    return linked, {**found, **resolved_identities(linked, found)}
 
 
 async def _view(panel: SidePanel) -> PanelView:

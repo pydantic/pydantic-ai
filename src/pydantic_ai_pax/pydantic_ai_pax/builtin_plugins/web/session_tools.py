@@ -7,7 +7,6 @@ agent gets them (`web.orchestrator`), never the session's.
 
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 from anyio import to_thread
 
@@ -16,7 +15,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import ServerMessage, Sessions
 from pydantic_ai_pax.builtin_plugins.web.workspace_tools import reported
 from pydantic_ai_pax.plugins import PluginHost, SessionCatalog
 from pydantic_ai_pax.runtime.imported_sessions import imported_from
-from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, placements, project_identity
+from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, placements, resolved_identities
 
 SCAN = 5000
 """The most saved sessions one `sessions_find` reads, newest first, before filtering by project and age."""
@@ -35,11 +34,17 @@ worktrees is not available here."""
 class SessionTools:
     """The tools, over the host's saved sessions; each change tells the sidebar to list them again."""
 
-    def __init__(self, host: PluginHost[None], *, publish: Callable[[ServerMessage], None]) -> None:
+    def __init__(
+        self,
+        host: PluginHost[None],
+        *,
+        publish: Callable[[ServerMessage], None],
+        identities: dict[str, ProjectIdentity],
+    ) -> None:
+        """`identities` is what Git said of each workspace, shared with the sidebar's listing."""
         self.host = host
         self.publish = publish
-        self._identities: dict[str, ProjectIdentity] = {}
-        """What Git said of each workspace, read once per workspace."""
+        self.identities = identities
 
     def catalog(self) -> SessionCatalog:
         if self.host.sessions is None:
@@ -69,7 +74,10 @@ class SessionTools:
         if older_than_days is not None:
             cutoff = now - timedelta(days=older_than_days)
             entries = [entry for entry in entries if entry.updated_at < cutoff]
-        places = await to_thread.run_sync(self._places, entries)
+        workspaces = {entry.workspace for entry in entries}
+        known = dict(self.identities)
+        self.identities.update(await to_thread.run_sync(resolved_identities, workspaces, known))
+        places = placements(entries, identities=self.identities)
         needle = project.casefold()
         placed = [(entry, places[entry.workspace]) for entry in entries]
         found = [
@@ -123,15 +131,6 @@ class SessionTools:
         if refused:
             lines += [f'Refused {len(refused)}:', *refused]
         return '\n'.join(lines)
-
-    def _places(self, entries: Sequence[ConversationSummary]) -> dict[str, ProjectIdentity]:
-        """Each workspace's project and worktree, as the sidebar groups them; reads Git, so call it off the loop."""
-        for workspace in {entry.workspace for entry in entries}:
-            # A folder removed or recreated since it was last read resolves again, as the sidebar does.
-            known = self._identities.get(workspace)
-            if known is None or Path(workspace).exists() == known.missing:
-                self._identities[workspace] = project_identity(workspace)
-        return placements(entries, identities=self._identities)
 
 
 def _cell(text: str) -> str:

@@ -696,6 +696,8 @@ class SessionsChanged:
     """The saved sessions changed; the sidebar should list them again."""
 
     type: Literal['sessions'] = 'sessions'
+    saved: str | None = None
+    """The conversation whose turn was saved, when that is the change, so only its page asks for its changes again."""
 
 
 @dataclass(kw_only=True)

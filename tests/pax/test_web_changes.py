@@ -7,8 +7,8 @@ import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from itertools import count
-from pathlib import Path
-from typing import Literal
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -551,3 +551,33 @@ async def test_git_scopes_ignore_config_helpers_and_hooks(
     for scope in ('uncommitted', 'branch', 'session'):
         await session_changes(messages, repo, scope=scope)
         assert not marker.exists(), f'session_changes({scope!r}) ran a helper or hook: {marker.read_text()}'
+
+
+async def test_git_is_asked_only_for_what_a_session_scope_can_show(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without file tool calls there is no commit to read: only a turn's search for other changes runs Git."""
+    asked: list[str] = []
+    for name in ('git', 'run_git'):
+        real = getattr(changes_module, name)
+
+        async def spy(workspace: Path, *args: str, _real: Any = real, **kwargs: Any) -> Any:
+            asked.append(args[0])
+            return await _real(workspace, *args, **kwargs)
+
+        monkeypatch.setattr(changes_module, name, spy)
+    history = History()
+    assert (await session_changes(history.messages, repo, scope='session')).files == []
+    assert asked == []
+    history.turn('just talk')
+    assert (await session_changes(history.messages, repo, scope='session')).files == []
+    assert asked == ['ls-files', 'diff']
+
+
+def test_windows_paths_are_shown_relative_to_their_workspace() -> None:
+    """A unit test: a Windows workspace cannot be reached through `session_changes` on a POSIX test host."""
+    shown = changes_module._shown_path  # pyright: ignore[reportPrivateUsage]
+    workspace = PureWindowsPath('C:/Users/me/repo')
+    assert shown(r'src\a.py', workspace) == 'src/a.py'
+    assert shown(r'C:\Users\me\repo\src\..\b.py', workspace) == 'b.py'
+    assert shown('c:/users/ME/repo/c.py', workspace) == 'c.py'
+    assert shown(r'D:\elsewhere\d.py', workspace) == 'D:/elsewhere/d.py'
+    assert shown('src/../../out.py', PurePosixPath('/repo')) == '/out.py'

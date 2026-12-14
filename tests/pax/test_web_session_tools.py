@@ -139,7 +139,7 @@ def test_finding_and_unarchiving(make_web: MakeWeb, tmp_path: Path) -> None:
     """Search by text or project, cut to `limit`; archive and unarchive by ID, refusing unknown ones."""
     web_ = make_web(Agent(TestModel()))
     published: list[ServerMessage] = []
-    tools = SessionTools(web_.plugin.host, publish=published.append)
+    tools = SessionTools(web_.plugin.host, publish=published.append, identities=web_.plugin.service.identities)
 
     def call(tool: Callable[..., Awaitable[str]], *args: object, **kwargs: object) -> str:
         return web_.portal.call(functools.partial(tool, *args, **kwargs))

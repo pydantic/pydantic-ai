@@ -67,16 +67,19 @@ function parseDraft(id: string, raw: string | null): StoredDraft | null {
   }
 }
 
-/** Read every valid `clai-draft:<id>` entry currently in `localStorage`, oldest first. */
+/** Read every valid `clai-draft:<id>` entry currently in `localStorage`, oldest first, removing invalid ones. */
 function readStoredDrafts(): StoredDraft[] | null {
   const found: StoredDraft[] = []
   try {
+    const invalid: string[] = []
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i)
       if (!key?.startsWith(DRAFT_PREFIX)) continue
       const entry = parseDraft(key.slice(DRAFT_PREFIX.length), localStorage.getItem(key))
       if (entry) found.push(entry)
+      else invalid.push(key)
     }
+    for (const key of invalid) localStorage.removeItem(key)
   } catch {
     cachedLengths = null
     return null
@@ -142,7 +145,16 @@ export function loadDrafts(): Drafts {
   return new Map(kept.map((entry) => [entry.id, entry.text]))
 }
 
-/** Return `drafts` with `id` updated to `text`, or removed when empty. */
+/** Drop the entries of `map` set longest ago beyond `DRAFT_LIMIT`, as stored drafts are. */
+function latest<V>(map: Map<string, V>): Map<string, V> {
+  for (const key of map.keys()) {
+    if (map.size <= DRAFT_LIMIT) break
+    map.delete(key)
+  }
+  return map
+}
+
+/** Return `drafts` with `id` updated to `text` as the latest, or removed when empty. */
 export function setSessionDraft(drafts: Drafts, id: string, text: string): Drafts {
   if (!text) {
     if (!drafts.has(id)) return drafts
@@ -152,8 +164,16 @@ export function setSessionDraft(drafts: Drafts, id: string, text: string): Draft
   }
   if (drafts.get(id) === text) return drafts
   const next = new Map(drafts)
-  next.set(id, text)
-  return next
+  next.delete(id)
+  return latest(next.set(id, text))
+}
+
+/** Count a new revision of `id`'s draft in `revisions`, which keeps the latest drafts' as `setSessionDraft` does. */
+export function nextRevision(revisions: Map<string, number>, id: string): number {
+  const revision = (revisions.get(id) ?? 0) + 1
+  revisions.delete(id)
+  latest(revisions.set(id, revision))
+  return revision
 }
 
 /** Persist one session's draft under its own `localStorage` key, removing it when empty or oversized and pruning overflow. */
