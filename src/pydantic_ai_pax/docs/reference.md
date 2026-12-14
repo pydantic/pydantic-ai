@@ -4692,6 +4692,11 @@ whatever the provider, and relies on argument repair and retries instead. A tool
 keeps it (on Gemini, whose mode is request-wide, only while no tool is non-strict), and a `NativeOutput` schema keeps the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
+The built-in `current_time` plugin tells the model today's date in your time zone, from `TZ` or
+the system's zone, as harness [Announce Current Time](../../../docs/harness/announce-current-time.md)
+does. When the date changes during a conversation, the new date is added to the conversation
+instead of rewriting the instructions, so the cached prompt stays as it was. Turn it off with
+`/plugins disable current_time`.
 The built-in `label_cross_model_history` plugin, harness
 [Label Cross Model History](../../../docs/harness/label-cross-model-history.md), tells the model when
 earlier answers in the conversation came from another model: after `/model` switches models mid-session,
