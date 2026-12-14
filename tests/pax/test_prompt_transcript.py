@@ -17,6 +17,7 @@ from termflow.ansi.utils import visible_length
 from termflow.themes import PALETTES
 
 from pydantic_ai.messages import TextPart
+from pydantic_ai_pax.ui.prompt import prompt_transcript
 from pydantic_ai_pax.ui.prompt.prompt_transcript import (
     DROP,
     PREVIEW,
@@ -1005,3 +1006,24 @@ def test_colon_sgr_keeps_the_streaming_line_visible() -> None:
     buffer = TranscriptBuffer()
     buffer.write('\x1b[4:3mcurly \x1b[38:2::255:0:0mred')
     assert plain(buffer) == ['curly red']
+
+
+def test_ending_a_block_drops_its_lines_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    wrapped: list[str] = []
+    real = prompt_transcript.wrap
+
+    def counting(line: Text, *, width: int) -> tuple[str, ...]:
+        wrapped.append(line.plain)
+        return real(line, width=width)
+
+    monkeypatch.setattr(prompt_transcript, 'wrap', counting)
+    block = TranscriptBuffer().markdown(render=_echo, width=80, streaming=True)
+    block.write('a\nb\n')
+    block.rows(width=80)
+    assert wrapped == ['a', 'b']
+    block.drop_rows()
+    block.rows(width=80)
+    assert wrapped == ['a', 'b']
+    block.end()
+    block.rows(width=80)
+    assert wrapped == ['a', 'b', 'a', 'b']
