@@ -700,13 +700,18 @@ class Instrumentation(AbstractCapability[Any]):
         of the failure.
         """
         names = self._instrumentation_names
+        manager = ctx.tool_manager
+        root_capability = manager.root_capability if manager is not None else ctx.root_capability
         trace = ctx._tool_args_trace  # pyright: ignore[reportPrivateUsage]
-        arguments = (
-            trace.masked_rejected_arguments(call)
-            if trace is not None and self.settings.include_content
-            else call.args_as_json_str()
-        )
-        attributes = self._tool_span_attributes(ctx, call, arguments=arguments, declare_arguments=True)
+        arguments: str | None = None
+        if self.settings.include_content:
+            if trace is not None:
+                arguments = trace.masked_rejected_arguments(call)
+            elif root_capability is not None and not root_capability._can_change_validated_args:
+                # Without a trace nothing was compared, so the model's arguments are recorded only when no
+                # validation hook can have changed them, as `wrap_tool_execute` does.
+                arguments = call.args_as_json_str()
+        attributes = self._tool_span_attributes(ctx, call, arguments=arguments, declare_arguments=arguments is not None)
         # The tool never ran: keep the `execute_tool` operation name so backends find the
         # span, but say so in the message and mark the failure stage for querying.
         attributes['logfire.msg'] = f'invalid tool call: {call.tool_name}'

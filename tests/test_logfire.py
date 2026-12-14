@@ -107,7 +107,7 @@ with try_import():
     from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ALWAYS_ON
+    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ALWAYS_ON, Decision, Sampler, SamplingResult
 
 try:
     import logfire
@@ -5200,6 +5200,70 @@ def test_the_arguments_are_traced_only_when_the_run_span_records(
 
     assert result.output == 'done'
     assert len(traces) == (1 if sampled else 0)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('hook', [True, False])
+def test_a_rejected_call_under_a_sampler_that_drops_the_run_span_records_arguments_only_without_a_hook(
+    hook: bool,
+) -> None:
+    """With no trace to compare against, the model's arguments are recorded only when no validation hook can change them."""
+
+    class DropRunSpan(Sampler):
+        def should_sample(
+            self,
+            parent_context: Any,
+            trace_id: int,
+            name: str,
+            kind: Any = None,
+            attributes: Any = None,
+            links: Any = None,
+            trace_state: Any = None,
+        ):
+            dropped = name.startswith('invoke_agent')
+            return SamplingResult(Decision.DROP if dropped else Decision.RECORD_AND_SAMPLE, attributes)
+
+        def get_description(self) -> str:
+            return 'drops the run span'
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(sampler=DropRunSpan())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    class ChangeUrl(AbstractCapability[Any]):
+        async def before_tool_validate(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+        ) -> RawToolArgs:
+            assert isinstance(args, dict)
+            return {**args, 'url': REPLACEMENT_URL}
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('fetch', {'url': SECRET_URL}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(
+                settings=InstrumentationSettings(version=5, include_content=True, tracer_provider=provider)
+            ),
+            *([ChangeUrl()] if hook else []),
+        ],
+    )
+
+    @agent.tool_plain
+    def fetch(url: str, required: int) -> str:
+        raise AssertionError('the arguments do not validate')  # pragma: no cover
+
+    agent.run_sync('Hello')
+
+    [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool fetch']
+    arguments = (span.attributes or {}).get('gen_ai.tool.call.arguments')
+    if hook:
+        assert arguments is None
+    else:
+        assert json.loads(str(arguments)) == {'url': SECRET_URL}
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
