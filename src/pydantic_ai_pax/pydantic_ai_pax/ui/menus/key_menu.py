@@ -19,7 +19,14 @@ from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import credentials_path
 from pydantic_ai_pax.plugins.menus import Action, Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, picked, save_and_close_item
+from pydantic_ai_pax.ui.menus.field_menu import (
+    SAVE_AND_CLOSE_DETAILS,
+    TERMINAL,
+    Runners,
+    is_save_and_close,
+    picked,
+    save_and_close_item,
+)
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import KeyHandler, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
@@ -96,18 +103,26 @@ class KeysSource:
         raise ValueError('An API key is required. Delete it from its menu instead.')
 
 
-async def add_key(dialogs: Dialogs) -> str:
-    """Ask for a new name and its masked value, and save them; empty when backed out of."""
+async def create_key(dialogs: Dialogs) -> tuple[str, str] | None:
+    """Save a new named key and return its name and storage message; `None` when backed out of."""
     keys = await to_thread.run_sync(api_keys.load_keys)
     name = await dialogs.text(
         title='API key name (automatically uppercased)', label='Name', check=partial(_new_name_problem, keys)
     )
     if not name:
-        return ''
+        return None
     # Checked again: the terminal checks as you type, but a key of that name may have been saved since.
     if (problem := _new_name_problem(await to_thread.run_sync(api_keys.load_keys), name)) is not None:
         raise ValueError(problem)
-    return await replace_key(api_keys.normalize_name(name=name), dialogs)
+    name = api_keys.normalize_name(name=name)
+    message = await ask_key_value(name, dialogs, replace=False)
+    return (name, message) if message else None
+
+
+async def add_key(dialogs: Dialogs) -> str:
+    """Ask for a new name and its masked value, and save them; empty when backed out of."""
+    created = await create_key(dialogs)
+    return created[1] if created is not None else ''
 
 
 def _new_name_problem(keys: Container[str], text: str) -> str | None:
@@ -120,14 +135,14 @@ def _new_name_problem(keys: Container[str], text: str) -> str | None:
     return None
 
 
-async def replace_key(name: str, dialogs: Dialogs) -> str:
+async def ask_key_value(name: str, dialogs: Dialogs, *, replace: bool = True) -> str:
     """Ask for `name`'s new masked value and save it; empty when backed out of."""
     value = await dialogs.text(
         title=f'New value for {name}', label='Value', placeholder='Enter a new secret', secret=True
     )
     if not value:
         return ''
-    return await to_thread.run_sync(partial(api_keys.save_key, name=name, value=value))
+    return await to_thread.run_sync(partial(api_keys.save_key, name=name, value=value, replace=replace))
 
 
 async def rename_key(name: str, dialogs: Dialogs) -> str:
@@ -161,7 +176,7 @@ async def delete_key(name: str, dialogs: Dialogs) -> str:
 
 
 _CHANGES: dict[str, tuple[str, Callable[[str, Dialogs], Awaitable[str]]]] = {
-    'replace': ('Replace the value...', replace_key),
+    'replace': ('Replace the value...', ask_key_value),
     'rename': ('Rename...', rename_key),
     'delete': ('Delete...', delete_key),
 }
@@ -187,7 +202,7 @@ def _failure(exc: Exception) -> str:
     return 'Credential operation failed. Check your credential backend.'
 
 
-def _reported(change: Callable[[Dialogs], Awaitable[str]]) -> Action:
+def key_action(change: Callable[[Dialogs], Awaitable[str]]) -> Action:
     """A settings-menu action that runs `change` and reports a failure as an error the page shows."""
 
     async def action(dialogs: Dialogs) -> list[str]:
@@ -205,8 +220,8 @@ def keys_menu() -> SettingsMenu:
 
     Reads the saved names, so call it off the loop.
     """
-    actions: dict[str, Action] = {name: _reported(partial(change_key, name)) for name in KeysSource().names()}
-    actions[ADD] = _reported(add_key)
+    actions: dict[str, Action] = {name: key_action(partial(change_key, name)) for name in KeysSource().names()}
+    actions[ADD] = key_action(add_key)
     return SettingsMenu(source=KeysSource(), actions=actions, searchable=False)
 
 
@@ -216,8 +231,7 @@ def build_keys_menu(*, names: list[str], message: str = '') -> Menu:
     if not names:
         items.append(MenuItem('No saved API keys', disabled=True))
     items.append(MenuItem('Add API key...', value=KeyAction(action='add')))
-    if message:
-        items.append(MenuItem(message, disabled=True))
+    items.extend(MenuItem(line, disabled=True) for line in message.splitlines() if line)
     items.append(save_and_close_item())
 
     def action(kind: Literal['rename', 'delete'], item: MenuItem) -> MenuResult | None:
@@ -229,7 +243,9 @@ def build_keys_menu(*, names: list[str], message: str = '') -> Menu:
         MenuBuilder('API keys')
         .style(markdown_style())
         .items(items)
-        .preview(lambda item: f'{item.label}\n\n{_NOTE}\n\n{message}')
+        .preview(
+            lambda item: SAVE_AND_CLOSE_DETAILS if is_save_and_close(item) else f'{item.label}\n\n{_NOTE}\n\n{message}'
+        )
     )
     hotkeys: dict[str, KeyHandler] = {
         'a': lambda menu, item: MenuResult(item=MenuItem('Add', value=KeyAction(action='add'))),
@@ -248,7 +264,7 @@ async def _act(value: object, dialogs: Dialogs) -> str:
             return await rename_key(value.name, dialogs)
         return await add_key(dialogs)
     if isinstance(value, str):
-        return await replace_key(value, dialogs)
+        return await ask_key_value(value, dialogs)
     return ''
 
 
@@ -267,7 +283,7 @@ async def run_keys_flow(*, runners: Runners = TERMINAL) -> None:
     with full_terminal():
         while True:
             names, status = await to_thread.run_sync(_listing, source)
-            menu = build_keys_menu(names=names, message=f'{message}\n{status}')
+            menu = build_keys_menu(names=names, message='\n'.join(filter(None, (message, status))))
             item = picked(await run_worker(lambda: runners.run_list(menu)))
             if item is None:
                 return

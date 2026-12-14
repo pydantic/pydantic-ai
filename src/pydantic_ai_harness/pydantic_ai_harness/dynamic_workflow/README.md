@@ -35,7 +35,7 @@ that runs in the [Monty](https://github.com/pydantic/monty) sandbox, with each n
 available as an async function. Like [Code Mode](../code_mode/README.md), it replaces repeated tool
 calls with code; unlike Code Mode, it calls whole agents rather than individual tools.
 
-## How this relates to Subagents
+## How this relates to Sub-agents
 
 Use [`SubAgents`](../sub_agents/README.md) for occasional delegations or when the parent needs to
 judge each result before continuing. Use `DynamicWorkflow` for scripted fan-out, chaining, voting,

@@ -22,6 +22,9 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
 
     capability: AbstractCapability[AgentDepsT]
 
+    # Packaging only: the toolset it wraps is judged on its own.
+    _executes_tools = False
+
     # The contributed toolset is the capability's code: a factory or hook in it that enqueues is held to the
     # capability's authority, as its tools are through the `capability_id` stamped on their definitions.
 
@@ -69,8 +72,11 @@ def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapab
     """Recover the id a capability was registered under in `ctx.capabilities` for the current run.
 
     A capability with no explicit `id` is registered under a derived id (see
-    `_build_run_capabilities`), so the resolved id only exists as a registry key.
+    `_build_run_capabilities`), so the resolved id only exists as a registry key. One with an explicit `id` is
+    registered under it, which a durable unit whose run context carries no registry can still resolve.
     """
+    if capability.id is not None:
+        return capability.id
     for capability_id, registered_capability in ctx.capabilities.items():
         if registered_capability is capability:
             return capability_id

@@ -12,8 +12,8 @@ import hashlib
 import importlib
 import logging
 import os
-from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,12 +47,13 @@ from pydantic_ai_pax.plugins import (
     SessionEndReason,
     TaskCatalog,
 )
-from pydantic_ai_pax.plugins.factories import import_file
+from pydantic_ai_pax.plugins.factories import forget_file, import_file
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.user_waits import UserWaits
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
+from pydantic_ai_pax.ui.terminal_osc import TerminalTitleState
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.plugins.loader import SessionPlugins
@@ -173,6 +174,7 @@ class LiveRuntime:
         forks: Callable[[], tuple[ForkInfo, ...]] = tuple,
         idle: Callable[[], bool] | None = None,
         consoles: Callable[[], Iterable[Console]] = tuple,
+        title_state: Callable[[], TerminalTitleState | None] = lambda: None,
     ) -> None:
         """`host` carries the session's context; `running` says whether a turn runs in it, and `forks` lists its forks.
 
@@ -189,6 +191,7 @@ class LiveRuntime:
         self._forks = forks
         self._idle = idle
         self._consoles = consoles
+        self._title_state = title_state
         self._changed = changed
         self._watchers = 0
         self._listeners: list[Callable[[], None]] = []
@@ -197,6 +200,11 @@ class LiveRuntime:
     def is_session_console(self, console: Console) -> bool:
         """Whether `console` belongs to any live session in this process."""
         return any(existing is console for existing in self._consoles())
+
+    @property
+    def title_state(self) -> TerminalTitleState | None:
+        """Shared OSC 0 title-stack state of the terminal showing this session, or `None` when none shows it."""
+        return self._title_state()
 
     @property
     def id(self) -> str:
@@ -383,7 +391,7 @@ def handling(session: LiveRuntime) -> Generator[None]:
 class JoinedSessions:
     """`LiveSessions` over a list of sessions, by default those joined to one `ProcessPlugins`.
 
-    It opens and closes none: a `ClaiProcess` replaces it with its `LiveRuntimes`, which do.
+    It opens and closes none: a `PaxProcess` replaces it with its `LiveRuntimes`, which do.
     """
 
     def __init__(self, sessions: Callable[[], list[LiveRuntime]]) -> None:
@@ -482,11 +490,13 @@ class ProcessPlugins(Generic[DepsT]):
         # then, once that one leaves, the oldest live session that holds the plugin, else a detached stand-in.
         self._bound: dict[str, HostBinding[DepsT]] = {}
         self._agent_skips: set[str] = set()
-        # A process-scoped plugin unloaded while turns run ends after the last of them: the plugin and its
-        # pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
-        self._ending: dict[int, tuple[LoadedPlugin[DepsT], int]] = {}
+        # A process-scoped plugin unloaded while turns run ends after the last of them: its name, the plugin, its
+        # host binding, and its pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
+        self._ending: dict[int, tuple[str, LoadedPlugin[DepsT], HostBinding[DepsT], int]] = {}
+        # Each loaded plugin's module, by the plugin's `id`: a drop-in's leaves `sys.modules` once the plugin ends.
+        self._modules: dict[int, tuple[LoadedPlugin[DepsT], ModuleType]] = {}
         self.live: JoinedSessions = JoinedSessions(lambda: [session.live_session for session in self._sessions])
-        """The live sessions, as process-scoped plugins see them through `host.live`; `ClaiProcess` sets its own."""
+        """The live sessions, as process-scoped plugins see them through `host.live`; `PaxProcess` sets its own."""
 
     @property
     def plugins_dir(self) -> Path:
@@ -677,6 +687,14 @@ class ProcessPlugins(Generic[DepsT]):
         module = importlib.import_module(declaration.factory.partition(':')[0])
         return importlib.reload(module) if fresh else module
 
+    def built_from(self, loaded: LoadedPlugin[DepsT], module: ModuleType) -> None:
+        """Note the `module` that `loaded` was built from, which `release` forgets once it ends if a drop-in."""
+        self._modules[id(loaded)] = (loaded, module)
+
+    def release(self, loaded: LoadedPlugin[DepsT]) -> None:
+        """Take the drop-in module an ended plugin was built from out of `sys.modules`."""
+        forget_file(self._modules.pop(id(loaded), (loaded, None))[1])
+
     @property
     def sessions(self) -> tuple['SessionPlugins[DepsT]', ...]:
         """The live sessions' plugins, oldest first."""
@@ -698,6 +716,9 @@ class ProcessPlugins(Generic[DepsT]):
                 # A plugin still starting stays with its loading session, which finishes or drops it.
                 if binding.session is session and (loaded := self._shared.get(name)) is not None:
                     self._hand_on(name, binding, loaded)
+            for name, loaded, binding, _ in self._ending.values():
+                if binding.session is session:
+                    self._hand_on(name, binding, loaded)
         self.live.changed(session.live_session)
 
     def _hand_on(self, name: str, binding: HostBinding[DepsT], loaded: LoadedPlugin[DepsT]) -> None:
@@ -713,9 +734,16 @@ class ProcessPlugins(Generic[DepsT]):
             binding.session, binding.holding = session, True
             session.adopt(loaded, holding=True)
 
-    def loading(self, name: str) -> Lock:
+    @asynccontextmanager
+    async def loading(self, name: str) -> AsyncGenerator[None]:
         """Held while a session loads `name`, so sessions load it one at a time and build a process plugin once."""
-        return self._loading.setdefault(name, Lock())
+        lock = self._loading.setdefault(name, Lock())
+        try:
+            async with lock:
+                yield
+        finally:
+            if self._loading.get(name) is lock and not lock.locked() and not lock.statistics().tasks_waiting:
+                del self._loading[name]
 
     def bind(self, name: str, session: 'SessionPlugins[DepsT]') -> HostBinding[DepsT]:
         """Bind the process-scoped plugin `name` to `session`, which is loading it, until the plugin is dropped."""
@@ -784,16 +812,16 @@ class ProcessPlugins(Generic[DepsT]):
     async def unload_shared(self, name: str, *, reason: SessionEndReason, origin: 'SessionPlugins[DepsT]') -> None:
         """Take a process-scoped plugin out of every session, and end it once every running turn is over."""
         loaded = self._shared.pop(name)
-        del self._bound[name]
+        binding = self._bound.pop(name)
         holders = [session for session in self._sessions if session.holds(name, loaded)]
         for session in holders:
             session.detach(name, loaded)
-        # Only a turn that bound it may still use it.
-        waiting = [session for session in holders if session.in_turn]
+        # Only a turn that bound it, or a selection handler of it, may still use it.
+        waiting = [session for session in holders if session.held]
         if not waiting:
             await origin.end(name, loaded, reason=reason)
             return
-        self._ending[id(loaded)] = (loaded, len(waiting))
+        self._ending[id(loaded)] = (name, loaded, binding, len(waiting))
         for session in waiting:
             session.retire(name, loaded, reason=reason)
 
@@ -802,8 +830,8 @@ class ProcessPlugins(Generic[DepsT]):
         ending = self._ending.get(id(loaded))
         if ending is None:
             return True
-        if ending[1] > 1:
-            self._ending[id(loaded)] = (loaded, ending[1] - 1)
+        if (pending := ending[3]) > 1:
+            self._ending[id(loaded)] = (*ending[:3], pending - 1)
             return False
         del self._ending[id(loaded)]
         return True

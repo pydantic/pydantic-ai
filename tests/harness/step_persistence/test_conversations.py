@@ -5,7 +5,6 @@ import os
 import sqlite3
 import subprocess
 import sys
-import tracemalloc
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -36,6 +35,11 @@ from pydantic_ai_harness.step_persistence.conversations import (
     conversation_text,
     ensure_inactive,
     ensure_posix_inactive,
+)
+from tests.harness.step_persistence._histories import (
+    assert_record_less_tool_files_loaded,
+    record_less_json,
+    tool_files_history,
 )
 
 
@@ -87,6 +91,17 @@ async def test_listing_newest_first_reads_an_index_not_every_transcript(tmp_path
     steps = ' '.join(row[-1] for row in plan)
     assert 'USING INDEX conversations_updated_at' in steps
     assert 'TEMP B-TREE' not in steps
+
+
+async def test_a_conversation_saved_without_tool_file_records_loads_by_the_default_rules(tmp_path: Path) -> None:
+    """A conversation saved before tool results recorded their files loads them as any record-less history does."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    saved = await store.save(summary=ConversationSummary(workspace='/a'), messages=tool_files_history())
+    with closing(sqlite3.connect(store.database)) as conn, conn:
+        conn.execute(
+            'UPDATE conversations SET messages = ? WHERE id = ?', (record_less_json(tool_files_history()), saved.id)
+        )
+    assert_record_less_tool_files_loaded((await store.get(conversation_id=saved.id)).messages)
 
 
 async def test_content_and_naming_compare_and_swap(tmp_path: Path) -> None:
@@ -410,18 +425,25 @@ async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypa
     def large(count: int) -> list[ModelMessage]:
         return [ModelResponse(parts=[TextPart(f'{i} ' + 'x' * 10_000)]) for i in range(count)]
 
+    statements: list[str] = []
+    connect = sqlite3.connect
+
+    def traced_connect(database: Path, timeout: float = 5.0) -> sqlite3.Connection:
+        conn = connect(database, timeout=timeout)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, 'connect', traced_connect)
+
     async def grow(summary: ConversationSummary, history: list[ModelMessage]) -> tuple[ConversationSummary, bool]:
         history.append(ModelRequest(parts=[UserPromptPart('next')]))
-        tracemalloc.start()
-        try:
-            summary = await store.save(summary=summary, messages=history)
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
+        statements.clear()
+        summary = await store.save(summary=summary, messages=history)
         loaded = await other.get(conversation_id=summary.id)
         assert ModelMessagesTypeAdapter.dump_json(loaded.messages) == ModelMessagesTypeAdapter.dump_json(history)
-        # A rewrite allocates at least the 200 KB history; a kept prefix about one message.
-        return summary, peak < 100_000
+        # The largest statement a save sends carries the text it writes: a rewrite the 200 KB history, a kept prefix
+        # about one message.
+        return summary, max(map(len, statements)) < 100_000
 
     first = large(20)
     a = await store.save(summary=ConversationSummary(workspace='/w'), messages=first)

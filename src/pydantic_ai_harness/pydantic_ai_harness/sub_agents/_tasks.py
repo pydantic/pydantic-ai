@@ -43,7 +43,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
 from pydantic_ai_harness.step_persistence.conversations import process_running
@@ -333,7 +332,7 @@ def _valid_identity(record: DelegationTask, file_name: str) -> bool:
 
 async def _read(path: anyio.Path) -> DelegationTask:
     """A saved task, checked to have the identity its file name gives it."""
-    record = _ADAPTER.validate_json(await path.read_bytes(), context=STORED_HISTORY_CONTEXT)
+    record = _ADAPTER.validate_json(await path.read_bytes())
     if not _valid_identity(record, path.name):
         raise ValueError(f'Invalid saved task identity in {path.name!r}')
     return record
@@ -383,7 +382,7 @@ _INDEX_ADAPTER = TypeAdapter(_Index)
 def _read_index(directory: Path) -> dict[str, _IndexEntry]:
     """The entries of `directory`'s index, or none when it is missing, damaged, or from another version."""
     try:
-        index = _INDEX_ADAPTER.validate_json((directory / _INDEX).read_bytes(), context=STORED_HISTORY_CONTEXT)
+        index = _INDEX_ADAPTER.validate_json((directory / _INDEX).read_bytes())
     except (OSError, ValidationError):
         return {}
     return index.tasks if index.version == _INDEX_VERSION else {}
@@ -1237,7 +1236,7 @@ class DelegationTasks:
         """
         record = self.records[task_id]
         if (path := self._saved_history(record)) is not None:
-            return _ADAPTER.validate_json(path.read_bytes(), context=STORED_HISTORY_CONTEXT).messages
+            return _ADAPTER.validate_json(path.read_bytes()).messages
         return copy.deepcopy(record.messages)
 
     def usage(self, task_id: str) -> RunUsage:
