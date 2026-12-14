@@ -90,8 +90,8 @@ def test_capability_linked_from_top_readme(package: Path) -> None:
 
 _DOCS_DIR = _ROOT / '../../docs/harness'
 # `media.md` and `conversation-store.md` document storage plumbing (see `_NOT_A_CAPABILITY` above),
-# `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, and `integrations.md` is the overview of the
-# integration capabilities, so the capability-page checks do not apply
+# `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, `glossary.md` defines terms, and
+# `integrations.md` is the overview of the integration capabilities, so the capability-page checks do not apply
 # to them. `AGENTS.md` (and its `CLAUDE.md` link) holds the directory's agent instructions.
 _NON_CAPABILITY_PAGES = {
     'AGENTS.md',
@@ -100,6 +100,7 @@ _NON_CAPABILITY_PAGES = {
     'pax.md',
     'examples.md',
     'gh-aw.md',
+    'glossary.md',
     'index.md',
     'integrations.md',
     'media.md',

@@ -232,6 +232,7 @@ Other limits:
 
 - **Sleep**: sleeps get their own per-snippet allowance of `max_duration_seconds`. A sleep past it raises `TimeoutError` and keeps the session.
 - **Suspensions**: `max_suspensions` (default 1,000 per session) caps how often code pauses for the host, counting tool calls, OS callbacks, and other host interactions, so it isn't a tool-call count. Once it's exhausted, host interactions fail and `run_code` lists the calls already started. Restarting discards REPL state, and calling those tools again repeats their side effects, so check partial results first; nothing restarts or replays automatically.
+- **Recursion**: `max_recursion_depth` (default 1,000) caps the sandbox call stack; deeper calls raise `RecursionError`. Values passed to or from tools nested deeper than it arrive truncated to `'<deeply nested>'`.
 - **Nested tool calls**: `max_tool_calls` (default 100) caps nested calls per `run_code` call. A call past it fails at its call site in the sandbox, and the model retry lists the calls already started and whether each finished (a tool can apply a change before it stops).
 - **Run limit**: nested calls, plus the `run_code` call making them, count toward the run's [`tool_calls_limit`](../agent.md#usage-limits). A call that would exceed it ends the run with [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded], even if the snippet catches it.
 
@@ -246,9 +247,9 @@ CodeMode(
 )
 ```
 
-Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time, sleep, and memory caps, but Monty's default suspension budget stays.
+Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay.
 
-In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd or pgtask workflow, or a workflow of a [custom engine](../durable_execution/backends.md) that doesn't declare [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code], `CodeMode` disables `max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, and suspension caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
+In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd or pgtask workflow, or a workflow of a [custom engine](../durable_execution/backends.md) that doesn't declare [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code], `CodeMode` disables `max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, suspension, and recursion caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
 
 ## Submitting the final output
 

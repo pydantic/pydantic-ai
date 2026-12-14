@@ -200,6 +200,7 @@ class SessionPlugins(Generic[DepsT]):
         status: Status | None = None,
         full_screen: FullScreen = bare_screen,
         enabled: bool = True,
+        kept: frozenset[str] = frozenset(),
         submit_prompt: Callable[[str], None] | None = None,
         send_input: SendInput | None = None,
         wake: Callable[[], bool] | None = None,
@@ -234,7 +235,8 @@ class SessionPlugins(Generic[DepsT]):
         session's `.pax/settings.json` (or `.clai/settings.json` fallback); the store overrides it and the built-ins.
 
         `enabled=False` lists and loads no plugins at all, without changing anything saved, except those named
-        in `kept`, which a host sets after construction, as `pax --web --agent` keeps `web`.
+        in `kept`, as `pax --web --agent` keeps `web`. A kept plugin is never taken from an unapproved project
+        declaration.
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
         `conversation`, `status`, `submit_prompt`, `send_input`, `wake`, `can_wake`, `idle`, `interrupt`, `sessions`,
@@ -298,7 +300,7 @@ class SessionPlugins(Generic[DepsT]):
         self.enabled = enabled
         self._agent_includes = agent_includes
         self._agent_yields = agent_yields
-        self.kept: frozenset[str] = frozenset()
+        self.kept = kept
         """Plugins still listed with `enabled=False`, and never taken from an unapproved project declaration."""
         self._base = PluginHost[None](
             name='',

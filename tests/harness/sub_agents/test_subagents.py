@@ -242,21 +242,21 @@ class TestToolset:
         assert isinstance(toolset, SubAgentToolset)
         assert 'run_agent' in toolset.tools
 
-    def test_tool_retries_default_is_resilient(self) -> None:
+    def test_max_retries_default_is_resilient(self) -> None:
         agent = Agent(TestModel(), name='x')
         toolset = SubAgents(agents=[SubAgent(agent)]).get_toolset()
         assert isinstance(toolset, SubAgentToolset)
         assert toolset.tools['delegate_task'].max_retries == 2
 
-    def test_tool_retries_none_inherits_agent_default(self) -> None:
+    def test_max_retries_none_inherits_agent_default(self) -> None:
         agent = Agent(TestModel(), name='x')
-        toolset = SubAgents(agents=[SubAgent(agent)], tool_retries=None).get_toolset()
+        toolset = SubAgents(agents=[SubAgent(agent)], max_retries=None).get_toolset()
         assert isinstance(toolset, SubAgentToolset)
         assert toolset.tools['delegate_task'].max_retries is None
 
-    def test_tool_retries_configures_delegate_tool(self) -> None:
+    def test_max_retries_configures_delegate_tool(self) -> None:
         agent = Agent(TestModel(), name='x')
-        toolset = SubAgents(agents=[SubAgent(agent)], tool_retries=3).get_toolset()
+        toolset = SubAgents(agents=[SubAgent(agent)], max_retries=3).get_toolset()
         assert isinstance(toolset, SubAgentToolset)
         assert toolset.tools['delegate_task'].max_retries == 3
 
@@ -727,7 +727,7 @@ class TestRunControls:
         worker = Agent(FunctionModel(slow_fn), name='worker')
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.01)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.01)])],
         )
         result = await parent.run('go')
         assert result.output == 'all done'
@@ -786,7 +786,7 @@ class TestRunControls:
 
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.05, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.05, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -846,7 +846,7 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
 
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.05, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.05, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -867,7 +867,7 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
 
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.05, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.05, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -884,7 +884,7 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
         worker = Agent(FunctionModel(slow_fn), name='worker')
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=0.01, keep_partial_output=True)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=0.01, keep_partial_output=True)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
@@ -1009,7 +1009,7 @@ steer: decide\
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'),
-            capabilities=[SubAgents(agents=[SubAgent(worker, timeout_seconds=30)])],
+            capabilities=[SubAgents(agents=[SubAgent(worker, timeout=30)])],
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == ['W']

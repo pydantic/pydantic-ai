@@ -3375,7 +3375,7 @@ class TestToolset:
             offered.append(sorted(tool.name for tool in info.function_tools))
             return ModelResponse(parts=[TextPart(content='done')])
 
-        guard = SpendLimits(budgets=[Budget(window='total')], expose_tools=True)
+        guard = SpendLimits(budgets=[Budget(window='total')], tools=['get_spend'])
         agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[guard])
         await agent.run('hi')
 
@@ -3385,7 +3385,7 @@ class TestToolset:
         guard = SpendLimits[None](
             budgets=[Budget(name='daily', usd=Decimal('10'), window='day'), Budget(name='lifetime', window='total')],
             price=lambda r: Decimal('2'),
-            expose_tools=True,
+            tools=['get_spend'],
         )
 
         report = await _call_get_spend(guard)
@@ -3394,7 +3394,7 @@ class TestToolset:
         assert 'lifetime (total): $2 spent, no limit' in report
 
     async def test_the_tool_says_so_when_nothing_is_budgeted(self):
-        assert await _call_get_spend(SpendLimits[None](expose_tools=True)) == 'No budgets are configured.'
+        assert await _call_get_spend(SpendLimits[None](tools=['get_spend'])) == 'No budgets are configured.'
 
 
 class TestExhaustedGate:
@@ -3637,7 +3637,7 @@ class TestSpec:
 
         assert '"budgets"' in schema
         assert '"on_unpriced"' in schema
-        assert '"expose_tools"' in schema
+        assert '"tools"' in schema
         # The four runtime-only fields take callables or a live store and have no spec form.
         for runtime_only in ('"store"', '"price"', '"clock"', '"scope"'):
             assert runtime_only not in schema, runtime_only
@@ -3730,3 +3730,8 @@ class TestDurableClock:
 
         with pytest.raises(ZeroDivisionError, match='the clock is broken'):
             await _gate(guard)
+
+
+def test_a_later_tools_replaces_an_earlier_one() -> None:
+    merged = SpendLimits[None].combine([SpendLimits[None](tools=['get_spend']), SpendLimits[None](tools=[])])
+    assert isinstance(merged, SpendLimits) and list(merged.tools) == []

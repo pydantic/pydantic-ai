@@ -74,7 +74,7 @@ agent = Agent(
 )
 ```
 
-A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. Any other return value raises `UserError`: a classifier label such as `'unsafe'` is truthy, so reading it for truthiness would let the value through. Wrap NumPy or tensor score comparisons in `bool(...)`.
+A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. Any other return value raises `UserError`, since a classifier label such as `'unsafe'` read for truthiness would let the value through. Wrap NumPy or tensor score comparisons in `bool(...)`.
 
 `OutputGuardrail` receives the output unchanged, not stringified. A typed output arrives as the Pydantic model instance, so read a field or call `output.model_dump_json()`; `str(MyModel(...))` gives a repr that hides field contents from regex checks.
 

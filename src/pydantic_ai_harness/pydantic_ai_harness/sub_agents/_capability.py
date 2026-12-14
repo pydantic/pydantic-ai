@@ -20,6 +20,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
+from pydantic_ai_harness._warn import warn_argument_renamed
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
@@ -82,6 +83,14 @@ _SELF_DESCRIPTION = (
     'Use it to hand off a self-contained part of the work.'
 )
 """How the running agent is described in the prompt listing when `include_self` is on."""
+
+
+class _Unset:
+    """`SubAgents.tool_retries` when not passed: `None` is one of its values."""
+
+
+_UNSET = _Unset()
+_DEFAULT_MAX_RETRIES = 2
 
 _MERGEABLE_FIELDS = frozenset({'agents', 'models', 'include_self'})
 """The only fields a merge composes: the roster (including whether it lists the running agent),
@@ -222,7 +231,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     compose with another that does the same.
     """
 
-    tool_retries: int | None = 2
+    max_retries: int | None = _DEFAULT_MAX_RETRIES
     """Retries for the delegate tool -- how many extra attempts it gets after a
     sub-agent error before the parent run aborts. A sub-agent failure (e.g. it
     exhausts its own output retries) surfaces to the parent as a tool retry it
@@ -231,6 +240,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     not total ones. Defaults to `2` (pydantic-ai's per-tool default is `1`) so a
     repeated flaky sub-agent does not abort the parent run on its first repeat;
     set `None` to inherit the parent agent's default tool retries instead."""
+
+    tool_retries: int | None | _Unset = field(default=_UNSET, repr=False)
+    """Deprecated: renamed to `max_retries`."""
 
     contain_errors: bool = False
     """Default for `SubAgent.contain_errors`: whether an unexpected sub-agent crash
@@ -371,6 +383,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     toolset and cleared per run in `wrap_run`."""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.tool_retries, _Unset):
+            if self.max_retries != _DEFAULT_MAX_RETRIES:
+                raise TypeError('Pass `max_retries` only: `tool_retries` is its deprecated name.')
+            warn_argument_renamed('SubAgents', 'tool_retries', 'max_retries', stacklevel=4)
+            self.max_retries, self.tool_retries = self.tool_retries, _UNSET
         self._workspace = secondary_workspace(self.workspace, 'SubAgents')
         if self.deferred_state_store is not None:
             self._deferred_state_store = self.deferred_state_store
@@ -753,7 +770,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             shared_capabilities=self.shared_capabilities,
             event_stream_handler=self.event_stream_handler,
             tool_name=self.tool_name,
-            tool_retries=self.tool_retries,
+            tool_retries=self.max_retries,
             contain_errors=self.contain_errors,
             call_counts=self._call_counts,
             models=self._menu,

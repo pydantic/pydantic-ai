@@ -34,6 +34,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     lowest_authority_under,
 )
+from pydantic_ai_harness._warn import NO_TOOLS, tools_from_flag
 from pydantic_ai_harness._workspace import in_working_dir, innermost_backend, require_workspace, workspace_path
 from pydantic_ai_harness.file_system import DirectoryListedEvent, FileEditedEvent, FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
@@ -138,7 +139,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     1. Instruction autoload (`autoload_instructions`, on by default): load the
        working directory's instruction file, one per directory: the first of
        `filenames` (`AGENTS.md`, then `CLAUDE.md`) that exists. `walk_up` adds the
-       ancestors up to the repository root (`'repo_root'`) or the filesystem root
+       ancestors up to the repository root (`'repo_root'`, the default) or the filesystem root
        (`'all'`); files are deduped by content, broadest first. These are read once at run start
        and injected as system instructions via `get_instructions`, so they stay in
        the cached prefix, stable within a run; a change between runs of a
@@ -148,7 +149,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
        to read with its file tools, and an ancestor's file, which those tools can't
        reach, is sent as repository data, a `ContextFilePart`.
 
-    2. Asset inventory (`expose_inventory_tool`, off by default): a tool that
+    2. Asset inventory (`tools=['inventory_agent_context']`, off by default): a tool that
        reports where the repo's coding-assistant assets live (`.claude`/`.agents`/`.codex`/
        `.grok` and their `skills/`, `agents/`, `settings.json`). It locates
        assets; it does not parse them. It steps aside for `FileSystem`'s
@@ -175,7 +176,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     agent = Agent(
         'anthropic:claude-sonnet-4-6',
-        capabilities=[LocalWorkspace('.'), RepoContext(walk_up='repo_root')],
+        capabilities=[LocalWorkspace('.'), RepoContext()],
     )
     ```
     """
@@ -185,9 +186,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     """The shallowest workspace directory to stop the walk-up at, inclusive, as a workspace path.
 
     A relative path resolves against the working directory. Symlinks in it are followed, as they are in the
-    working directory, so a linked spelling stops the walk-up at the directory it leads to. Setting it walks
-    up to it even with `walk_up=None`, and with `walk_up='all'` it stops the walk there. It cannot be
-    combined with `walk_up='repo_root'`.
+    working directory, so a linked spelling stops the walk-up at the directory it leads to. When set, it
+    replaces `walk_up`'s stopping point: the walk-up goes to it whatever `walk_up` says.
     """
 
     filenames: Sequence[str] = ('AGENTS.md', 'CLAUDE.md')
@@ -215,8 +215,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     [authority][pydantic_ai.workspaces.Workspace.authority_of] level.
     """
 
-    expose_inventory_tool: bool = False
-    """Strategy 2: expose the asset-inventory tool."""
+    tools: Sequence[str] = NO_TOOLS
+    """Optional tools to register: the asset-inventory tool, by its `inventory_tool_name`, is Strategy 2."""
+
+    expose_inventory_tool: bool | None = None
+    """Deprecated: name `'inventory_agent_context'` in `tools` instead."""
 
     inventory_tool_name: str = 'inventory_agent_context'
     """Name of the inventory tool exposed to the model."""
@@ -233,12 +236,12 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     asset_roots: Sequence[str] = ('.claude', '.agents', '.codex', '.grok')
     """Root directories the inventory tool scans, relative to the working directory."""
 
-    walk_up: Literal['repo_root', 'all'] | None = None
+    walk_up: Literal['repo_root', 'all'] | None = 'repo_root'
     """How far above the working directory Strategy 1 looks for instruction files.
 
-    `None` (the default) scans only the working directory, unless `home_dir` is set. `'repo_root'`
-    walks up to the nearest directory holding one of `root_markers`, as Codex does, and scans only the
-    working directory when there is none. `'all'` walks every ancestor up to the filesystem root (or
+    `'repo_root'` (the default) walks up to the nearest directory holding one of `root_markers`, as Codex
+    does, and scans only the working directory when there is none. `None` scans only the working directory,
+    unless `home_dir` is set. `'all'` walks every ancestor up to the filesystem root (or
     `home_dir`), as Claude Code does.
     """
 
@@ -331,10 +334,16 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         self.extra_sources = tuple(coerce_context_source(source) for source in self.extra_sources)
         if self.nested_max_chars is not None and self.nested_max_chars < 0:
             raise UserError('`RepoContext.nested_max_chars` must not be negative.')
-        if self.home_dir is not None and self.walk_up == 'repo_root':
-            raise UserError(
-                "`RepoContext` takes either `home_dir` or `walk_up='repo_root'` to stop the walk-up, not both."
-            )
+        self.tools = tools_from_flag(
+            'RepoContext',
+            'expose_inventory_tool',
+            self.expose_inventory_tool,
+            self.tools,
+            default=NO_TOOLS,
+            tool=self.inventory_tool_name,
+            available=(self.inventory_tool_name,),
+        )
+        self.expose_inventory_tool = None
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> RepoContext[AgentDepsT]:
         """Return a fresh per-run instance with isolated traversal/cache state."""
@@ -496,7 +505,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     def _static_instructions(self) -> list[str]:
         parts: list[str] = []
-        if self.expose_inventory_tool:
+        if self.inventory_tool_name in self.tools:
             parts.append(self._inventory_hint())
         if self.nested_traversal and not self._lowered:
             # In operator voice, it would rank repository files nested deeper over the operator's own.
@@ -540,7 +549,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """The asset-inventory toolset, or `None` when the tool is disabled."""
-        if not self.expose_inventory_tool:
+        if self.inventory_tool_name not in self.tools:
             return None
         if self._toolset is None:
             toolset = RepoContextToolset[AgentDepsT](

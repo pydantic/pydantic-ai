@@ -11,7 +11,7 @@ integration require extras.
 | Need | Use |
 |---|---|
 | Facts/preferences that persist across runs or sessions | `Memory` |
-| Exact details from earlier turns or past runs of a conversation | `ConversationSearch` + `StepPersistence` |
+| Exact details from earlier turns or past conversations | `ConversationSearch` over a `ConversationStore` (`ConversationStoreHistorySource`); over runs recorded with `StepPersistence`, `SnapshotHistorySource` |
 | Full tool results compaction cleared or `ToolOutputLimits` reduced, including calls inside Code Mode | `WorkLog` (with `ResetCompaction`, see CONTEXT-MANAGEMENT.md) |
 | Specialized instructions the model pulls in only when relevant | `Skills` |
 | Agent that writes Pydantic AI code and needs current docs | `PydanticAIDocs` |
@@ -249,6 +249,12 @@ before acting and costs more, and only it takes `domain=` (what the past runs ar
 under-search (such as `gpt-*` or small models), set `add_instructions=False` and send both lines through
 `ModelInstructions({'gpt-*': always_line, '*': when_needed_line})`, naming `search_conversation_history` in each. Pass `search_when='always'` too, so every model gets a tool description that fits either line.
 
+For history saved in a `ConversationStore`, pass
+`ConversationStoreHistorySource(store, conversation_scope=user_id)`. `conversation_scope` is required: it limits
+every search to conversations saved with that `scope`, and `None` means every owner. Build it per run for a
+multi-tenant app. It searches each conversation's current history (not left branches), returns a forked history
+once, and takes its own `max_scanned_messages`.
+
 To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
 own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
@@ -258,10 +264,12 @@ a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` w
 scanning, ranking and tokenizing apply to a `HistorySource`.
 
 Gotchas:
-- `scope` defaults to `'conversation'`. There is no per-run store resolver or tenant
-  filter: to search one tenant's earlier conversations, give each tenant its own step store and pass
+- `scope` defaults to `'conversation'`. A step store has no per-run store resolver or
+  tenant filter: to search one tenant's earlier conversations, give each tenant its own step store and pass
   both capabilities per run with `scope='all'`:
   `agent.run(q, capabilities=[StepPersistence(store=s), ConversationSearch(SnapshotHistorySource(s), scope='all')])`.
+- `scope='all'` is safe only when the source is limited to one principal: a step store holding one principal's
+  history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`.
 - `'conversation'` matches runs by `conversation_id`. Pass an authenticated, tenant-scoped
   `agent.run(..., conversation_id=...)`; follow-up runs that thread `message_history` inherit it,
   a run with neither gets a fresh id and searches only itself.

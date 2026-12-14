@@ -33,7 +33,7 @@ from _pytest.fixtures import SubRequest
 from pydantic_ai import BinaryContent
 from pydantic_ai._file_input import SendableFile, unsupported_file_input
 from pydantic_ai.direct import model_request
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UserError
+from pydantic_ai.exceptions import ModelAPIError, ModelFeatureUnsupportedError, ModelHTTPError, UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.profiles import ModelProfile
@@ -226,6 +226,9 @@ async def _probe(
             # A one-off server fault says nothing about the file; re-record rather than pin it as a verdict.
             raise  # pragma: no cover
         return 'rejected_by_provider'
+    except ModelFeatureUnsupportedError:
+        # The adapter refused a file it can't send; checked first, as it's also a `ModelAPIError`.
+        return 'rejected_by_adapter'
     except ModelAPIError:
         # Any other API error, such as Pydantic AI refusing the request for a reason that isn't the file, needs a look.
         raise  # pragma: no cover

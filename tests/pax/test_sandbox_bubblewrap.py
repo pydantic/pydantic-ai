@@ -212,7 +212,7 @@ async def test_an_agent_that_sandboxes_its_own_workspace_keeps_its_sandbox(
     """Bubblewrap leaves the agent's own wrapper as it is, grouped or not, rather than wrap its workspace again."""
     probe = Probe()
     own = LocalWorkspace[None](folder)
-    sandboxed = BubblewrappedWorkspace[None](CombinedCapability([own]) if grouped else own, network=False)
+    sandboxed = BubblewrappedWorkspace[None](CombinedCapability([own]) if grouped else own, allow_internet_access=False)
     agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[sandboxed])
     loaded = load(folder, {'bubblewrap': True})
     session = Session(agent, deps=None, plugins=[*loaded.capabilities, probe], workspace=folder)

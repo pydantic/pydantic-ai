@@ -35,7 +35,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai.workspaces.workspace import workspace_layers
-from pydantic_ai_harness import BubblewrappedWorkspace
+from pydantic_ai_harness import BubblewrappedWorkspace, HarnessDeprecationWarning
 from pydantic_ai_harness.bubblewrap_sandbox import (
     BubblewrappedWorkspace as SubmoduleBubblewrappedWorkspace,
     BubblewrapWorkspace,
@@ -673,7 +673,9 @@ async def test_capability_wraps_the_ssh_workspace(tools: FakeRemoteTools, tmp_pa
     assert BubblewrappedWorkspace is SubmoduleBubblewrappedWorkspace
     agent = Agent(
         TestModel(call_tools=['probe']),
-        capabilities=[BubblewrappedWorkspace(SSHWorkspace('box', working_dir=str(tmp_path)), network=True)],
+        capabilities=[
+            BubblewrappedWorkspace(SSHWorkspace('box', working_dir=str(tmp_path)), allow_internet_access=True)
+        ],
     )
 
     @agent.tool
@@ -697,6 +699,17 @@ async def test_capability_keeps_the_wrapped_policy_and_declines_foreign_refs(tmp
     assert workspace_layers(result.workspace) == [BubblewrapWorkspace, ReadOnlyWorkspace, LocalWorkspaceBackend]
     with pytest.raises(UserError, match="none of the agent's workspace capabilities recognized it"):
         await agent.run('go', workspace=WorkspaceRef(provider='local', id=str(tmp_path / 'elsewhere')))
+
+
+def test_network_is_a_deprecated_name_for_allow_internet_access(tmp_path: Path) -> None:
+    wrapped = LocalWorkspace(tmp_path)
+    renamed = r'`BubblewrappedWorkspace\(network=\.\.\.\)` has been renamed to `BubblewrappedWorkspace\(allow_internet_access=\.\.\.\)`'
+    with pytest.warns(HarnessDeprecationWarning, match=renamed):
+        assert BubblewrappedWorkspace(wrapped, network=True).allow_internet_access is True
+    with pytest.warns(HarnessDeprecationWarning, match=renamed):
+        assert BubblewrappedWorkspace(wrapped, network=False).allow_internet_access is False
+    with pytest.raises(TypeError, match='Pass `allow_internet_access` only'):
+        BubblewrappedWorkspace(wrapped, network=True, allow_internet_access=True)
 
 
 @pytest.mark.parametrize(

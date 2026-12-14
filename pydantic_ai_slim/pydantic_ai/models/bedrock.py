@@ -78,7 +78,7 @@ from pydantic_ai import (
     _utils,
     usage,
 )
-from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES
+from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES, file_input_feature
 from pydantic_ai._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
@@ -89,6 +89,7 @@ from pydantic_ai.exceptions import (
     ModelSchemaTooComplexError,
     ModelServerError,
     UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.messages import (
     ERROR_OUTCOMES,
@@ -1974,7 +1975,9 @@ class BedrockConverseModel(Model[BaseClient]):
                         self._map_uploaded_file(item, ctx.document_count, include_citations=ctx.include_citations)
                     )
                 case AudioUrl():
-                    raise NotImplementedError('AudioUrl is not supported in Bedrock tool returns')
+                    raise _FeatureUnsupportedNotImplementedError(
+                        self.model_name, 'audio_input', 'AudioUrl is not supported in Bedrock tool returns'
+                    )
                 case ImageUrl() | DocumentUrl() | VideoUrl() | BinaryContent():
                     tool_result_content.append(
                         await self._map_tool_return_file(item, part, ctx, colocated_media_content)
@@ -2006,7 +2009,7 @@ class BedrockConverseModel(Model[BaseClient]):
         Media that this model does allow alongside a `toolResult` stays co-located in the same turn.
         """
         file_block = await self._map_file_to_content_block(
-            item, ctx.document_count, include_citations=ctx.include_citations
+            item, ctx.document_count, include_citations=ctx.include_citations, model_name=self.model_name
         )
         kind = next((k for k in ('image', 'document', 'video') if k in file_block), None)
         if kind in self.profile.get('bedrock_supported_media_kinds_in_tool_returns', frozenset({'image'})):
@@ -2273,6 +2276,7 @@ class BedrockConverseModel(Model[BaseClient]):
         document_count: Iterator[int],
         *,
         include_citations: bool = False,
+        model_name: str,
     ) -> ContentBlockUnionTypeDef:
         """Map a multimodal file directly to a Bedrock content block."""
         source: DocumentSourceTypeDef
@@ -2290,7 +2294,11 @@ class BedrockConverseModel(Model[BaseClient]):
             elif file.is_video:
                 return _make_video_block(file.format, {'bytes': file.data})
             else:
-                raise NotImplementedError(f'Unsupported binary content type for Bedrock: {file.media_type}')
+                raise _FeatureUnsupportedNotImplementedError(
+                    model_name,
+                    file_input_feature(file),
+                    f'Unsupported binary content type for Bedrock: {file.media_type}',
+                )
 
         if file.url.startswith('s3://'):
             source = _parse_s3_source(file.url)
@@ -2338,11 +2346,13 @@ class BedrockConverseModel(Model[BaseClient]):
                     case BinaryContent() | ImageUrl() | DocumentUrl() | VideoUrl():
                         content.append(
                             await BedrockConverseModel._map_file_to_content_block(
-                                item, document_count, include_citations=include_citations
+                                item, document_count, include_citations=include_citations, model_name=self.model_name
                             )
                         )
                     case AudioUrl():
-                        raise NotImplementedError('AudioUrl is not supported in Bedrock user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'audio_input', 'AudioUrl is not supported in Bedrock user prompts'
+                        )
                     case UploadedFile():
                         content.append(
                             self._map_uploaded_file(item, document_count, include_citations=include_citations)

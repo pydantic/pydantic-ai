@@ -253,7 +253,7 @@ and OTEL_SERVICE_VERSION do not change it.
 
 Other options are service_name (default pydantic-ai-pax), send_to_logfire
 (default "if-token-present", or false), token (the name of a /keys entry
-holding a Logfire write token, as {"name": "CLAI2_LOGFIRE_TOKEN"}, whose project
+holding a Logfire write token, as {"name": "PAX_LOGFIRE_TOKEN"}, whose project
 then receives the telemetry), variables_key (the name of a /keys entry holding a
 Logfire API key with the project:read_variables scope, used instead of
 LOGFIRE_API_KEY when a capability reads managed variables through this plugin's
