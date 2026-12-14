@@ -74,6 +74,12 @@ _PromptPart: TypeAlias = 'UserPromptPart | ParentMessagePart'
 """What an input guard screens as the prompt: the user's, or a sub-agent's task from the delegating agent."""
 
 _DEFAULT_INPUT_BLOCK_MESSAGE = 'Request blocked by input guardrail.'
+_INPUT_BLOCKED_KEY = 'input_guardrail'
+"""Key on the `metadata` of the refusal a blocked prompt ends its run with, which isn't sent to the model.
+
+It lets a run resuming from that history tell the prompt before it was refused from the guard's verdict, as recorded
+in the history, without running the guard again.
+"""
 _DEFAULT_OUTPUT_BLOCK_MESSAGE = 'Output blocked by output guardrail.'
 _DEFAULT_OUTPUT_RETRY_MESSAGE = 'Output rejected by output guardrail.'
 
@@ -514,7 +520,9 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             case 'block':
                 message = verdict.message or _DEFAULT_INPUT_BLOCK_MESSAGE
                 trace_block(ctx, direction='input', message=message)
-                raise SkipModelRequest(ModelResponse(parts=[TextPart(content=message)]))
+                raise SkipModelRequest(
+                    ModelResponse(parts=[TextPart(content=message)], metadata={_INPUT_BLOCKED_KEY: 'blocked'})
+                )
             case _:  # pragma: no cover - assert_never exhaustiveness guard
                 assert_never(verdict.action)
 
@@ -635,6 +643,11 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             # reaching pydantic-ai unwrapped.
             with anyio.CancelScope(shield=True):
                 await asyncio.gather(guard_task, handler_task, return_exceptions=True)
+
+
+def is_input_block(response: ModelResponse) -> bool:
+    """Whether `response` is the refusal an `InputGuardrail` ended a run with, its request's prompt being blocked."""
+    return (response.metadata or {}).get(_INPUT_BLOCKED_KEY) == 'blocked'
 
 
 async def input_guardrails_allow(ctx: RunContext[object]) -> bool:
