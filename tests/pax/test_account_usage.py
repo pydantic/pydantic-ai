@@ -434,7 +434,7 @@ async def test_signing_in_again_stops_that_accounts_fetch_before_the_login(tmp_p
             store,
             login=login,
             plugins=lambda: {},
-            forget=lambda _: None,
+            forget=recorder([]),
             usage=lambda item: next(fetches),
             runners=script.runners,
         )
