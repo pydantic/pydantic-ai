@@ -16,6 +16,7 @@ import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic_monty import MountDir
 
 from pydantic_ai import Agent, DeferredToolRequests, Tool
 from pydantic_ai.capabilities import (
@@ -1635,6 +1636,154 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands)) == commands
 
+    async def test_a_windows_shell_or_iex_script_is_checked(self) -> None:
+        commands = [
+            'pwsh -Command "Set-Content .pax\\settings.json x"',
+            'pwsh -c "Set-Content .git/hooks/pre-commit x"',
+            'PowerShell.exe -NoProfile -Com "echo x > .pax\\settings.json"',
+            'C:\\Windows\\System32\\cmd.exe /c "echo x > .pax\\settings.json"',
+            'cmd /k "echo x > .git\\hooks\\pre-commit"',
+            'bash.exe -c "echo x > .pax/settings.json"',
+            'iex "Set-Content .pax\\settings.json x"',
+            'Invoke-Expression "Set-Content .pax\\settings.json x"',
+            'pwsh -ExecutionPolicy Bypass -File notes.ps1',
+            'pwsh -Command "echo hi"',
+            'cmd /c "echo hi"',
+            'iex iex iex iex echo hi',
+            'pwsh -',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:8]
+
+    async def test_a_windows_shell_word_repeated_is_scanned_in_linear_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Count the switch checks at two sizes. This reaches for two private scanners because wall-clock bounds flake
+        and a command big enough to be slow under a quadratic scan makes a slow test (tests/AGENTS.md, "Test cost").
+        """
+        module = importlib.import_module('pydantic_ai_harness.permissions._protected')
+        checks: list[str] = []
+
+        def counted(name: str) -> None:
+            original = getattr(module, name)
+
+            def count(*args: str) -> object:
+                checks.append(name)
+                return original(*args)
+
+            monkeypatch.setattr(module, name, count)
+
+        counted('_is_script_switch')
+        counted('_powershell_switch')
+
+        async def count_for(command: str, size: int) -> int:
+            checks.clear()
+            assert await _held(_command(command * size), workspace=_WindowsRepo()) == []
+            return len(checks)
+
+        for command in ('sh ', 'cmd ', '/pwsh ', '/pwsh -f '):
+            # Doubling the input at most about doubles the checks: a quadratic scan quadruples them.
+            assert await count_for(command, 400) <= 2.5 * await count_for(command, 200)
+
+    async def test_a_powershell_command_without_a_switch_is_checked(self) -> None:
+        """Windows PowerShell 5.1 runs the first positional argument as its `-Command`."""
+        commands = [
+            'powershell "Set-Content .pax\\settings.json x"',
+            'powershell -NoProfile "Set-Content .pax\\settings.json x"',
+            'pwsh.exe -NoLogo -ExecutionPolicy Bypass "Set-Content .pax\\settings.json x"',
+            'powershell "Set-Content .pax\\settings.json x" -Command "echo hi"',
+            'powershell x -File a.ps1 ; powershell "Set-Content .pax\\settings.json x"',
+            'powershell x -File a.ps1 ; cmd /k "echo x > .pax\\settings.json"',
+            'powershell -File build.ps1 "Set-Content .pax\\settings.json x"',
+            'powershell "echo hi"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:6]
+
+    async def test_a_powershell_command_switch_in_any_spelling_is_checked(self) -> None:
+        commands = [
+            'pwsh --command "Set-Content .pax\\settings.json x"',
+            'pwsh \u2013c "Set-Content .pax\\settings.json x"',
+            'pwsh \u2014Command "Set-Content .pax\\settings.json x"',
+            'pwsh /c "Set-Content .pax\\settings.json x"',
+            'pwsh -cwa "Set-Content .pax\\settings.json x"',
+            'pwsh -CommandWithArgs "Set-Content .pax\\settings.json x"',
+            'pwsh -cwa "echo hi"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:6]
+
+    async def test_a_windows_script_with_a_quoted_path_holding_a_space_is_checked(self) -> None:
+        commands = [
+            'powershell -c "Set-Content \'C:\\Users\\Alice Smith\\.config\\pax\\x\' y"',
+            'cmd /c "echo y > \'C:\\Users\\Alice Smith\\.config\\pax\\x\'"',
+            'iex "Set-Content \'C:\\Users\\Alice Smith\\.config\\pax\\x\' y"',
+            'powershell -c "Set-Content \'C:\\Users\\Alice Smith\\.config\\other\\x\' y"',
+        ]
+        held = await _held(
+            *map(_command, commands), workspace=_WindowsRepo(), paths=['C:/Users/Alice Smith/.config/pax/*']
+        )
+        assert held == commands[:3]
+
+    async def test_only_the_documented_cmd_switches_run_a_script(self) -> None:
+        commands = [
+            'CMD /C "echo x > .pax\\y"',
+            'cmd /d /s /k "echo x > .pax\\y"',
+            'go run ./cmd -k "x .pax\\y"',
+            'cmd -c "echo x > .pax\\y"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
+    async def test_a_cmd_switch_in_any_spelling_runs_a_script(self) -> None:
+        commands = [
+            'cmd /d/c "echo x > .pax\\y"',
+            'cmd /s/c "echo x > .pax\\y"',
+            'cmd/c "echo x > .pax\\y"',
+            'cmd.exe/c "echo x > .pax\\y"',
+            'cmd /r "echo x > .pax\\y"',
+            'cmd /c/q "echo x > .pax\\y"',
+            'C:\\Windows\\System32\\cmd.exe/c "echo x > .pax\\y"',
+            '"C:\\Windows\\System32\\cmd.exe"/c "echo x > .pax\\y"',
+            'cmd /d/c "echo hi"',
+            'cmd /q "echo x > .pax\\y"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:8]
+
+    async def test_a_windows_reading_never_asks_less_than_the_posix_one(self) -> None:
+        """A later POSIX shell with a `-c` is checked, however a PowerShell or `cmd` before it takes its words."""
+        commands = [
+            "<# powershell marker -File #> sh -ec 'echo x > .pax/settings.json'",
+            "powershell marker -File a ; sh -ec 'echo x > .pax/settings.json'",
+            "powershell marker ; sh -ec '/bin/rm .pax/settings.json'",
+            "cmd marker ; sh -c 'echo x > .pax/settings.json' ; x /c y",
+            "pwsh -File a ; sh -lc 'echo x > .pax/settings.json' ; grep -c x y",
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands
+
+    async def test_a_string_piped_into_invoke_expression_is_checked(self) -> None:
+        commands = [
+            '"Set-Content .pax\\settings.json x" | iex',
+            "echo 'Remove-Item .pax\\settings.json' | Invoke-Expression",
+            '"echo hi" | iex',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
+    async def test_a_windows_eval_joins_its_words_into_one_script(self) -> None:
+        commands = [
+            'eval echo x \'>\' ".pax\\settings.json"',
+            'eval \'Set-Content "C:\\Users\\Alice Smith\\.config\\pax\\x" y\'',
+            'eval echo hi',
+        ]
+        held = await _held(
+            *map(_command, commands), workspace=_WindowsRepo(), paths=['.pax', 'C:/Users/Alice Smith/.config/pax/*']
+        )
+        assert held == commands[:2]
+
+    async def test_invoke_expression_checks_each_word(self) -> None:
+        commands = [
+            'iex "Set-Content .pax\\settings.json x"',
+            'Invoke-Expression -Command "Set-Content .pax\\settings.json x"',
+            'iex iex iex iex echo hi',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
     @pytest.mark.parametrize(
         'command',
         [
@@ -2482,3 +2631,74 @@ class TestPermissionsTelemetry:
             ('allow', 'approved'),
             ('allow', 'remembered'),
         ]
+
+
+_WRITE_THROUGH_MOUNT = """
+import pathlib
+try:
+    pathlib.Path('/work/file.txt').write_text('changed')
+    out = 'wrote'
+except PermissionError:
+    out = 'blocked'
+out
+"""
+
+
+class TestCodeExecution:
+    @pytest.mark.parametrize(
+        ('mode', 'code', 'reason'),
+        [
+            ('read-only', "open({note!r}, 'w').write('x')", 'Read-only mode asks before every IPython cell.'),
+            (
+                'auto',
+                '!git push',
+                'Auto mode asks before IPython cells that delete, push, install, or reach the network.',
+            ),
+            # The whole cell is searched, Python included: a name matching a pattern asks too.
+            (
+                'auto',
+                'dd = 1',
+                'Auto mode asks before IPython cells that delete, push, install, or reach the network.',
+            ),
+        ],
+    )
+    async def test_an_ipython_cell_asks_as_a_command_does(
+        self, tmp_path: Path, mode: PermissionMode, code: str, reason: str
+    ) -> None:
+        pytest.importorskip('jupyter_client')
+        from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode
+
+        # An absolute path: the kernel's working directory is not the workspace's.
+        code = code.format(note=str(tmp_path / 'note.txt'))
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_code', {'code': code})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), IPythonCodeMode(), Permissions(mode)],
+        )
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        [request] = permission_requests(result.output)
+        assert (request.action, request.subject, request.reason) == ('command', code, reason)
+        assert not (tmp_path / 'note.txt').exists()
+
+    @pytest.mark.parametrize(
+        ('mode', 'out', 'content'), [('read-only', 'blocked', 'keep'), ('auto', 'wrote', 'changed')]
+    )
+    async def test_read_only_makes_code_mode_read_write_mounts_read_only(
+        self, tmp_path: Path, mode: PermissionMode, out: str, content: str
+    ) -> None:
+        (tmp_path / 'file.txt').write_text('keep')
+        agent = Agent[None, str](
+            _calls(('run_code', {'code': _WRITE_THROUGH_MOUNT})),
+            deps_type=type(None),
+            capabilities=[
+                CodeMode(mount=MountDir(virtual_path='/work', host_path=str(tmp_path), mode='read-write')),
+                Permissions(mode),
+            ],
+        )
+
+        assert out in (await agent.run('go')).output
+        assert (tmp_path / 'file.txt').read_text() == content

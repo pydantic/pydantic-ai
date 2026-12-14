@@ -167,7 +167,10 @@ that changes `.github/`. That job is not a required check.
   warns, and a remote `uses:` inside such an action stays outside the lockfile, which fails `--verify`.
   A `./` action therefore runs shell steps only.
 
-## `./` or `$/` for a local action
+# `./` or `$/` for a local action
+
+The workflow lockfile tool follows `$/` into a local action and locks the remote actions it uses, but cannot
+follow `./`. A `./` action therefore runs shell steps only: a remote `uses:` inside it stays outside the lockfile.
 
 `$/` resolves to the commit of the running workflow, which is the pull request's merge commit on a
 pull request event. `workflow_dispatch` runs any ref. So choose by the job's privilege, as
@@ -180,8 +183,8 @@ defines it:
 - **A privileged job** checks out the default branch and calls `./.github/actions/<name>` for a
   shell-only action (any job may call one with `./`): `setup-douwebot-tools`, `fetch-dynamic-prompt` and `install-subprocess-isolation-deps`.
   When it needs a remote action, it calls that action itself: the disabled `harness-localstack-integration` job
-  calls `astral-sh/setup-uv`. Never call `$/` from such a job, and never add a remote `uses:` to a shell-only action,
-  not even in a step disabled with `if: false`.
+  calls `astral-sh/setup-uv`. Never call `$/` from such a job, and never add a `uses:` of a remote action
+  to a shell-only action or an `if: false` step that restates one.
 
 A privileged job that runs on `schedule` or `workflow_dispatch` only may check out the workflow's own commit
 (`job.workflow_sha`, or no `ref`) instead of the default branch. A manual run then uses the ref it was started

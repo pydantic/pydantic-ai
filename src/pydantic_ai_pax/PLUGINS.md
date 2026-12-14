@@ -90,7 +90,9 @@ separately.
 - **URL** (for `http` and `sse`) or **Command** (for `stdio`, the program and its
   arguments, split like a shell would but run without one) is typed straight
   into the form and written into the JSON.
-- **JSON Configuration** opens `$VISUAL` or `$EDITOR` (default `vi`) on the
+- **JSON Configuration** opens `$VISUAL` or `$EDITOR` (default `vi`; on Windows
+  a backslash in a path is kept, a path with spaces needs quotes, and a UNC
+  path works only in single quotes) on the
   server's JSON, with a one-line input as a fallback when no editor runs. The
   preview says whether it is valid and why not. In the web UI it is a multi-line
   field in the page.
@@ -322,7 +324,7 @@ it out, so an exception ends the run there.
 
 ## Credentials
 
-Pax's `/login openai-codex`, `/login github-copilot`, and the vllm and openrouter connections store tokens
+Pax's `/login openai-codex`, `/login github-copilot`, and the openai-compatible, anthropic-compatible, and openrouter connections store tokens
 in the configured keyring backend, not plugin settings. Plugins that need an API key, such as
 [`posthog`](#posthog-posthog-analytics-signed-in-for-pax), keep it in `/keys` and save only its name. Large token bundles use
 multiple entries to fit Windows Credential Manager's size limit. When no keyring
@@ -845,7 +847,7 @@ also leave content out), `httpx` (default `false`), and `send_to_logfire` (defau
 over `LOGFIRE_SEND_TO_LOGFIRE`. Traces carry Pax's own version as
 `service.version`, which `LOGFIRE_SERVICE_VERSION` and `OTEL_SERVICE_VERSION` do
 not change. Tokens are not accepted in plugin settings;
-`token` takes only the name of a `/keys` entry (`{"name": "CLAI2_LOGFIRE_TOKEN"}`),
+`token` takes only the name of a `/keys` entry (`{"name": "PAX_LOGFIRE_TOKEN"}`),
 whose write token then replaces `LOGFIRE_TOKEN` and the credential file, so its
 project receives the telemetry. If that key is missing, the plugin warns and
 exports nothing rather than falling back to another project.
@@ -1376,6 +1378,7 @@ settings using the former import paths are redirected to the new modules.
 | `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium, refusing private and loopback addresses by default and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
+| `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
 | `label_cross_model_history` | `pydantic_ai_pax.builtin_plugins.label_cross_model_history` | `{}` | harness [`LabelCrossModelHistory`](../../docs/harness/label-cross-model-history.md): once the conversation has answers from another model, as after `/model` or importing a Claude Code or Codex session, tells the model they are not its own; the same model on another account counts as the same |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A decision model](docs/reference.md#a-decision-model) |
@@ -1719,13 +1722,13 @@ instance `ResetCompaction` names in its notice, over a `SessionWorkLogStore` (`b
 each conversation's log in a `FileWorkLogStore` in `work-logs/` beside the settings database (in memory on a
 host that saves no conversations, such as `pax acp`), and a delegated task's, an ID `host.tasks` lists or
 `on_task_progress` reported running, in a folder beside the log of the conversation shown as it started, which
-`on_conversation_deleted` deletes with that conversation's log, keeping in memory what a task this session still
+the session deletes with that conversation's log once `on_conversation_deleted` stops writing them, keeping in memory what a task this session still
 runs logs after that. With another strategy, a capability function binds that `WorkLog` for each run whose history
 holds a `ResetNoticePart`, since an earlier reset's notice still names its tools. A fork's log starts with the entries its source logged up to the last one
 whose run the fork kept, copied when the session shows the fork (`on_session_start`, `on_conversation_changed`), or
 at its first run in a `before_run` hook for a fork that runs unshown. The source is read from the conversation ID
-the fork's copied messages carry, since no plugin moment reports a fork. `on_conversation_deleted` deletes a
-conversation's log whatever the strategy. A saved `reset` is tagged `compaction-reset` (only that value, so a
+the fork's copied messages carry, since no plugin moment reports a fork. The session deletes a
+conversation's log whatever the strategy, also with `compaction` off. A saved `reset` is tagged `compaction-reset` (only that value, so a
 build without it keeps a saved `truncation`). With `summarization` and `native` on (the default, tagged
 `compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
@@ -2081,7 +2084,7 @@ status, origin, and description, and a switch that turns it on or off as `/plugi
 - Any other plugin with settings shows a form built from its settings model's JSON Schema: a
   switch for each boolean, a list for each choice, fields for text and numbers, one line per item
   for a list of strings, and JSON for anything else. Each change is validated by the model and
-  saved at once, then the plugin is loaded again with it. A menu of its own (`configure`) opens
+  saved at once, then the plugin is loaded again with it. A deprecated `configure()` override opens
   in the terminal from the panel's **Open its menu**; `pax --web` has no terminal to open it in.
 
 Plugins' [side panels](docs/writing-plugins.md#show-a-page-beside-the-conversation-get_side_panels) each get a button
@@ -2305,9 +2308,9 @@ orchestrator's conversation picked the option `Destroy ID` for that workspace; t
 ask that way. Its questions show only in the orchestrator chat and only you answer them there,
 never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
-session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
-it and the model asks you to type it yourself. A settings dialog you open in the page never
-shows to the orchestrator.
+session with no one there to confirm it (`/workspaces destroy` there, for one), and a `!` shell line
+runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
+to run it yourself. A settings dialog you open in the page never shows to the orchestrator.
 
 **Approving is yours.** An approval a workspace's session asks for waits for you in that
 session's page or the terminal: a tool call `/permissions` holds, a `requires_approval=True` tool's
@@ -2536,7 +2539,7 @@ masked token; an empty one changes nothing. Pax saves that token in `/keys` as
 exists, Pax asks before replacing it, since other connections may use it. The
 name is only a label: Pax does not read an exported `PYLON_ACCESS_TOKEN`.
 
-Only the key's name is saved, in the credential store beside the vLLM and
+Only the key's name is saved, in the credential store beside the compatible-server and
 OpenRouter connections. Each run looks up the key's current value, so replacing
 it in `/keys` takes effect on the next run. A key Pylon uses cannot be renamed
 in `/keys`. Deleting it makes Pylon runs fail with an error naming the key until
@@ -2805,7 +2808,7 @@ key typed in the menu is saved in `/keys` as `POSTHOG_PERSONAL_API_KEY`, the nam
 harness `PostHog` documents. It is a label only: Pax does not read or export the
 environment variable. If a key of that name exists, the menu asks before
 replacing it. Pax remembers only the key's name, in the credential store beside
-the vllm and openrouter connections. Create the key with PostHog's "MCP Server"
+the openai-compatible and openrouter connections. Create the key with PostHog's "MCP Server"
 preset.
 
 One named key can serve several plugins and connections: pick the same `/keys`
@@ -2879,7 +2882,7 @@ the first of these that applies:
    the key up on every run, so replacing it in `/keys` takes effect on the next
    prompt, deleting it makes Grain fail rather than connect without it, and
    `/keys` refuses to rename it while Grain uses it. Several plugins can share one
-   named key, the way `vllm` and `openrouter` connections can. Choose "No API
+   named key, the way `openai-compatible` and `openrouter` connections can. Choose "No API
    key" to go back to the browser sign-in, which starts then unless you are signed in.
 3. A browser sign-in, made with `/grain login` or "No API key", behind a waiting screen that
    shows the sign-in URL in case the browser does not open (over SSH, for
@@ -3136,7 +3139,7 @@ available only inside a Pax session, since the agent can run `pax` from its shel
 | `/plugins add GIT_URL` | clone a trusted repository and load its plugin (in a Pax session only); see [where plugins live](#where-plugins-live) |
 | `/plugins remove NAME` | forget an installed declaration, keeping any Git checkout on disk; persistently disable a drop-in (delete its file yourself to remove it); reset a built-in or project-declared plugin to its declaration |
 | `/plugins enable NAME` / `disable NAME` | load or unload, remembered across restarts; enabling (like `add`) opens the plugin's settings menu if it has one |
-| `/plugins configure NAME` | open a loaded plugin's settings menu, if it overrides `configure` (in a Pax session only); `enable` and `add` open it too |
+| `/plugins configure NAME` | open a loaded plugin's settings menu, if it has one (in a Pax session only); `enable` and `add` open it too |
 | `/plugins reload NAME` | re-import the file and load it again (in a Pax session only; does not fetch Git updates) |
 | `/reload` | reload Pax's own Python modules for development and rebuild the shell without restarting the process |
 
@@ -3173,7 +3176,8 @@ What "load" and "unload" mean for your plugin:
 
 - Load builds the plugin class, calls its `get_*` methods once, and then runs
   `on_session_start`, so a plugin loaded mid-session sees the same first event as
-  one loaded at start.
+  one loaded at start; its `reason` (`startup`, `enabled`, `reloaded`, or
+  `requested`) says which.
 - Unload runs `on_session_end`, then drops everything the plugin declared:
   commands, capabilities, renderers, status segments, spinners, and model
   providers. Nothing else is touched.
@@ -3185,7 +3189,7 @@ What "load" and "unload" mean for your plugin:
   declared. A reload mid-turn can therefore start the new instance before the
   old one ends, which is one more reason to keep state on the instance.
 - A plugin's code that `/plugins` runs mid-turn (`on_session_start`,
-  `configure`) can use `host.full_screen()`; the command already owns the
+  a deprecated `configure()` override) can use `host.full_screen()`; the command already owns the
   screen, so the block does not wait for it.
 - Drop-in entry modules load from current source. Installed entry modules use
   `importlib.reload`, which retains globals absent from the new source. Keep
@@ -3196,11 +3200,13 @@ What "load" and "unload" mean for your plugin:
 How to write a plugin, everything it can declare, and how to test it: see
 [Writing Pax plugins](docs/writing-plugins.md).
 
-## vllm connection
+## OpenAI- and Anthropic-compatible servers
 
-Open `/model add`, choose `vllm`, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks.
+Open `/model add`, choose `openai-compatible` for a server with OpenAI's Chat Completions API, such as vLLM, SGLang, or LiteLLM, or `anthropic-compatible` for one with Anthropic's Messages API, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks.
 
-A `vllm` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry.
+An `openai-compatible` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry. An `anthropic-compatible` model uses the Anthropic SDK's default retries, which do not retry 403, and refuses to run while `ANTHROPIC_CUSTOM_HEADERS` is set, since the SDK would send those headers, which may hold another service's token, to this server.
+
+`vllm` is the deprecated earlier name of `openai-compatible`: saved `vllm` connections, `/login vllm@PROFILE`, and `vllm:` models keep working, and `/model add` offers a saved `vllm` connection to reuse for `openai-compatible`.
 
 ## openrouter connection
 
@@ -3223,28 +3229,28 @@ confirmation. Values are masked and are not shown in previews. Changes save
 immediately; Esc or Ctrl+C closes the menu. Errors appear inside the menu.
 
 The compatibility command `/set api_key` prompts for a name and masked API key. Names are trimmed
-and uppercased automatically, so `my_vllm_key` becomes `MY_VLLM_KEY`. Use letters,
+and uppercased automatically, so `my_lab_key` becomes `MY_LAB_KEY`. Use letters,
 numbers, and underscores, starting with a letter or underscore. Saving an existing
 name asks before replacing it. Ctrl+C or Ctrl+D cancels without saving. Do not put
 the secret on the command line.
 
 Consumers store a key's name, not its value, and look it up each time they
 connect, so replacing a value in `/keys` updates every consumer and a deleted key
-makes them fail with an error. Renaming a key that vLLM, OpenRouter, or a
+makes them fail with an error. Renaming a key that a compatible server, OpenRouter, or a
 plugin uses is refused until they are pointed at another key. Several
 consumers can share one entry: name keys with the conventional variable name for
 the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for that
 service can pick the same entry. The names are labels only; Pax does not export
 them as environment variables.
 
-When saved keys exist, vLLM's token prompt, OpenRouter's **Enter API key** flow,
+When saved keys exist, a compatible server's token prompt, OpenRouter's **Enter API key** flow,
 and plugins such as [`google_workspace`](#google_workspace-gmail-calendar-and-drive-tools),
 [`grain`](#grain-meetings-with-a-saved-sign-in), [`linear`](#linear-issues-and-projects),
 [`logfire_mcp`](#logfire-query-your-telemetry), [`notion`](#notion-workspace-tools),
 [`pylon`](#pylon-support-issues-and-accounts-in-pylon), and
 [`slack`](#slack-your-slack-workspace-as-you) show a
 searchable list of names. Choose one, enter a different key privately, or
-choose **No API key** for vLLM. Esc closes the picker without connecting. Browser
+choose **No API key** for a compatible server. Esc closes the picker without connecting. Browser
 login flows are unchanged. Select keys only for endpoints you trust.
 
 Named keys use the existing credential backend, separate from provider logins and
@@ -3396,7 +3402,7 @@ context, mode, and summary, and Claude classic/adaptive thinking and effort.
 The editor hides generic request fields such as timeouts and penalties.
 Reasoning GPT models do not show sampling controls. Previously saved overrides
 remain visible so they can be reset. Choices depend on the model and API: Chat Completions does not get Responses
-controls. OpenRouter and vLLM GPT routes expose Chat Completions reasoning effort,
+controls. OpenRouter and `openai-compatible` GPT routes expose Chat Completions reasoning effort,
 verbosity, and service tier, not Responses-only controls. `all_turns` appears only on compatible models, and adaptive Claude
 models do not get a token budget. Classic thinking budgets must be at least
 1024 and below an explicit `max_tokens`. Without one, Pydantic AI
@@ -3406,6 +3412,10 @@ Explicit native thinking settings take precedence over generic `thinking`.
 GPT-6 and GPT-5.6 families, including provider-qualified and namespaced names,
 default to `thinking=true`, `service_tier=default`, reasoning effort `medium`,
 context `all_turns`, mode `standard`, summary `detailed`, and verbosity `low`.
+Claude models that support adaptive thinking default to `thinking=true` on the Anthropic API,
+the Pydantic AI Gateway, and Claude Code, under any profile. Pydantic AI sends that as adaptive
+thinking at Anthropic's default effort; **Extended Thinking** or **Effort** set for the model take
+precedence over it.
 Explicit per-model values win; reset restores the family default without saving
 it as an override. Other models keep their existing defaults. Family defaults
 follow the model each request uses and sit beneath the settings of

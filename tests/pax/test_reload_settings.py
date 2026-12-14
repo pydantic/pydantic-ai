@@ -4,20 +4,25 @@ Not VCR tests: `/config`, `/set` and `/reload` are commands that make no model r
 """
 
 import io
-from collections.abc import Callable
+import json
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
+import anyio
 import httpx2
 import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ToolReturnPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_pax import app
+from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_pax import app, warm_imports
 from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.config import Settings
@@ -25,6 +30,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings, load_projec
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
+from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
 from tests.pax.test_app_edges import inputs
 
 
@@ -206,6 +212,41 @@ async def test_reload_checks_project_permissions_against_the_saved_mode(
     assert shell.context.project.pending == {'run.permissions': 'full'}
 
 
+async def test_exit_stops_import_warming_and_reload_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: list[SessionRuntime[None, str]]
+) -> None:
+    """`/exit` stops warming between modules instead of waiting; `/reload` leaves it to finish."""
+    warmings: list[warm_imports.Warming] = []
+    start = warm_imports.start
+
+    def recorded(modules: Sequence[str] = ()) -> warm_imports.Warming:
+        warmings.append(warming := start(()))
+        return warming
+
+    monkeypatch.setattr(warm_imports, 'start', recorded)
+    stopped_at_reload: list[bool] = []
+    rebuild = app.reload_clai
+
+    def reload(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
+        [warming] = warmings
+        stopped_at_reload.append(warming.stopped.is_set())
+        return rebuild(build)
+
+    monkeypatch.setattr(app, 'reload_clai', reload)
+    inputs(monkeypatch, ['/reload', '/exit'])
+    await app.chat(
+        Agent(TestModel()),
+        deps=None,
+        settings=Settings(model='test'),
+        console=Console(file=io.StringIO()),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[],
+    )
+    assert stopped_at_reload == [False]
+    [warming] = warmings
+    assert warming.stopped.is_set()
+
+
 _ReloadT = TypeVar('_ReloadT')
 
 
@@ -263,3 +304,49 @@ async def test_chat_closes_codex_providers_on_reload_and_exit(tmp_path: Path, mo
     assert closed_after_failed_reload == [False], 'a failed reload keeps the existing process providers open'
     assert closed_after_good_reload == [True], 'a successful reload closes the abandoned process providers'
     assert providers[0].client.is_closed() and providers[1].client.is_closed()
+
+
+async def test_reload_keeps_the_write_diffs_of_earlier_turns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A write after `/reload` keeps the diff the reloaded conversation saved before it, live and in its store.
+
+    Not a VCR test: `FunctionModel` drives the turns, with no provider request to record.
+    """
+    monkeypatch.chdir(tmp_path)
+    for name in ('a.py', 'b.py'):
+        (tmp_path / name).write_text('old\n', encoding='utf-8')
+
+    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        last = messages[-1]
+        if any(isinstance(part, ToolReturnPart) for part in last.parts):
+            yield 'Done.'
+            return
+        [prompt] = [part.content for part in last.parts if isinstance(part, UserPromptPart)]
+        path = str(prompt).split()[-1]
+        args = json.dumps({'path': path, 'content': 'new\n'})
+        yield {0: DeltaToolCall(name='write_file', json_args=args, tool_call_id=f'w-{path}')}
+
+    rebuilt: list[SessionRuntime[None, str]] = []
+    seeded: list[list[str]] = []
+
+    def rebuild(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
+        rebuilt.append(build())
+        seeded.append(sorted(rebuilt[-1].session.write_diff_entries()))
+        return rebuilt[-1]
+
+    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    inputs(monkeypatch, ['write a.py', '/reload', 'write b.py', '/exit'])
+    await app.chat(
+        Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem(root_dir=tmp_path)]),
+        deps=None,
+        settings=Settings(model=None, permissions='full'),
+        console=Console(file=io.StringIO()),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[],
+    )
+    assert seeded == [['w-a.py']], 'the reloaded session shows the earlier diff before any new write'
+    [shell] = rebuilt
+    assert sorted(shell.session.write_diff_entries()) == ['w-a.py', 'w-b.py']
+    store = shell.session.conversations
+    assert store is not None
+    saved = SqliteWriteDiffs(database=store.database, conversation_id=shell.session.summary.id)
+    assert sorted(await anyio.to_thread.run_sync(saved.load)) == ['w-a.py', 'w-b.py']

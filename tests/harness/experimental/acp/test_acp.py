@@ -13,11 +13,12 @@ import base64
 import importlib
 import json
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import FrozenInstanceError, dataclass, fields
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from uuid import uuid4
 
 import acp
@@ -48,12 +49,15 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import CombinedToolset, FunctionToolset
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import FileSystem, Permissions, Shell
+from pydantic_ai_harness.compaction import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.experimental import HarnessExperimentalWarning
 from pydantic_ai_harness.experimental.acp import (
     ACPSession,
@@ -89,6 +93,7 @@ from pydantic_ai_harness.experimental.acp._serialize import (
 from pydantic_ai_harness.experimental.acp._session import SessionState
 from pydantic_ai_harness.file_system import FILE_SYSTEM_TOOL_NAMES, FileSystemToolset, FileWrittenEvent
 from pydantic_ai_harness.shell import SHELL_TOOL_NAMES, CommandFinishedEvent, CommandOutputEvent
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.experimental.acp._acp_clients import (
     RecordingClient,
     RecordingClientBase,
@@ -144,6 +149,8 @@ class FakeClient(RecordingClientBase):
                 out.append((kind, getattr(update, 'title', '')))
             elif kind == 'tool_call_update':
                 out.append((kind, getattr(update, 'status', '')))
+            elif kind == 'usage_update':
+                continue
             else:  # pragma: no cover - guards against schema drift, not exercised
                 raise AssertionError(f'unexpected session/update kind: {kind!r}')
         return out
@@ -198,6 +205,22 @@ def _user_texts(messages: list[ModelMessage]) -> list[str]:
             else:
                 texts.extend(item for item in part.content if isinstance(item, str))
     return texts
+
+
+class _CompletedFunctionModel(FunctionModel):
+    """Present a `FunctionModel`'s complete response through the streaming agent API."""
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[object] | None = None,
+    ) -> AsyncGenerator[CompletedStreamedResponse]:
+        del run_context
+        response = await self.request(messages, model_settings, model_request_parameters)
+        yield CompletedStreamedResponse(response, model_request_parameters=model_request_parameters, replay_events=True)
 
 
 def _calls_tool_each_turn(*deltas: DeltaToolCall) -> FunctionModel:
@@ -674,6 +697,119 @@ class TestStreaming:
         assert response.usage.input_tokens > 0 and response.usage.output_tokens > 0
         assert response.usage.total_tokens == response.usage.input_tokens + response.usage.output_tokens
 
+    async def test_prompt_sends_usage_update_once_per_prompt_with_model_usage_and_window(self) -> None:
+        agent = Agent(TestModel(custom_output_text='unused', profile={'context_window': 999}))
+        selected_model = TestModel(custom_output_text='done', profile={'context_window': 123_456})
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        with agent.override(model=selected_model):
+            first = await adapter.prompt(prompt=[acp.text_block('first')], session_id=session_id)
+            second = await adapter.prompt(prompt=[acp.text_block('second')], session_id=session_id)
+
+        assert first.usage is not None and second.usage is not None
+        updates = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
+        assert [(update.used, update.size) for update in updates] == [
+            (first.usage.total_tokens, 123_456),
+            (second.usage.total_tokens, 123_456),
+        ]
+
+    async def test_usage_limit_reports_interrupted_response_usage(self) -> None:
+        model = _CompletedFunctionModel(
+            lambda _messages, _info: ModelResponse(
+                parts=[TextPart(content='done')], usage=RequestUsage(input_tokens=100, output_tokens=20)
+            )
+        )
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(model), usage_limits=UsageLimits(output_tokens_limit=15)
+        )
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+
+        assert response.stop_reason == 'max_tokens'
+        [update] = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
+        assert update.used == 120
+
+    async def test_usage_update_reads_the_context_size_not_a_summed_usage(self) -> None:
+        # A response whose usage sums several requests (a long decode, a server-side tool loop)
+        # carries the input tokens that measure its context; `used` is those plus its output.
+        model = _CompletedFunctionModel(
+            lambda _messages, _info: ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=RequestUsage(input_tokens=300, output_tokens=20),
+                metadata={'__pydantic_ai__': {'context_input_tokens': 100}},
+            )
+        )
+        client = FakeClient()
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(model))
+        session_id = await _start(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+
+        [update] = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
+        assert update.used == 120
+
+    @pytest.mark.parametrize('output_tokens_limit', [None, 15], ids=['completed', 'interrupted'])
+    async def test_usage_update_after_approval_uses_last_request_not_turn_total(
+        self, output_tokens_limit: int | None
+    ) -> None:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _has_tool_return(messages):
+                return ModelResponse(
+                    parts=[TextPart(content='done')],
+                    usage=RequestUsage(input_tokens=100, cache_read_tokens=30, cache_write_tokens=40, output_tokens=20),
+                )
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='delete_file', args={'path': 'x'}, tool_call_id='call')],
+                usage=RequestUsage(input_tokens=50, output_tokens=10),
+            )
+
+        agent = Agent(_CompletedFunctionModel(respond, profile={'context_window': 123_456}))
+
+        @agent.tool_plain(requires_approval=True)
+        def delete_file(path: str) -> str:
+            return f'deleted {path}'
+
+        usage_limits = UsageLimits(output_tokens_limit=output_tokens_limit) if output_tokens_limit is not None else None
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent, usage_limits=usage_limits)
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+
+        assert response.stop_reason == ('max_tokens' if output_tokens_limit is not None else 'end_turn')
+        assert response.usage is not None and response.usage.total_tokens == 180
+        [update] = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
+        assert (update.used, update.size) == (120, 123_456)
+
+    async def test_usage_update_falls_back_to_default_context_window(self) -> None:
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel(custom_output_text='done')))
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+
+        [update] = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
+        assert update.size == DEFAULT_CONTEXT_WINDOW
+
+    async def test_usage_update_errors_do_not_fail_the_committed_turn(self) -> None:
+        class FailingUsageClient(FakeClient):
+            async def session_update(self, session_id: str, update: object, **kwargs: object) -> None:
+                if isinstance(update, schema.UsageUpdate):
+                    raise RuntimeError('usage update failed')
+                await super().session_update(session_id, update, **kwargs)
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel(custom_output_text='done')))
+        session_id = await _start(adapter, FailingUsageClient())
+
+        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+
+        assert response.stop_reason == 'end_turn'
+        assert _user_texts(adapter.session_history(session_id) or []) == ['go']
+
     async def test_usage_sums_across_approval_passes(self) -> None:
         # An approval pause splits the turn into two model passes; the reported usage must cover
         # both, not just the resume.
@@ -896,12 +1032,15 @@ class TestStopReason:
         """A prompt refused before it reached the model is not committed, so the next turn does not resend it."""
         agent = Agent(TestModel())  # never called: the limit refuses the first request
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent, usage_limits=UsageLimits(request_limit=0))
-        session_id = await _start(adapter, FakeClient())
+        client = FakeClient()
+        session_id = await _start(adapter, client)
 
         response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
 
         assert response.stop_reason == 'max_turn_requests'
         assert adapter._sessions[session_id].history == []  # pyright: ignore[reportPrivateUsage]
+        # No request was made, so there is no context reading to report.
+        assert not [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
 
     async def test_limit_inside_a_running_tool_keeps_the_interrupted_call(self) -> None:
         """A limit raised while a tool runs (e.g. a delegate sharing the usage) keeps and fails that call."""
@@ -1283,7 +1422,8 @@ class TestPermission:
 
         stored = await store.load(session_id)
         assert stored is not None
-        assert stored.updates == [acp.update_user_message_text('delete'), *client.updates]
+        persisted_updates = [update for update in client.updates if not isinstance(update, schema.UsageUpdate)]
+        assert stored.updates == [acp.update_user_message_text('delete'), *persisted_updates]
 
     async def test_allow_always_skips_the_prompt_on_later_turns(self) -> None:
         executed: list[str] = []
@@ -1535,6 +1675,9 @@ class TestPermission:
         [(start_id, _title, start_status)] = client.tool_starts()
         assert start_status == 'pending'  # announced as awaiting approval
         assert (start_id, 'failed') in [(cid, status) for cid, status, _out in client.tool_completions()]
+        # The unanswered approval call is closed out, so the next prompt is not refused for it.
+        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)
+        assert follow_up.stop_reason == 'end_turn'
 
     async def test_cancel_during_permission_cancels_the_turn(self) -> None:
         executed: list[str] = []
@@ -1548,6 +1691,9 @@ class TestPermission:
         assert executed == []
         # The tool the dismissed dialog was for is closed out as failed, not left pending forever.
         assert 'failed' in [status for _id, status, _out in client.tool_completions()]
+        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)
+        assert follow_up.stop_reason == 'end_turn'
+        assert executed == []
 
     async def test_external_tool_calls_are_rejected(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
@@ -1599,6 +1745,30 @@ class TestCancellation:
 
         assert response.stop_reason == 'cancelled'
 
+    async def test_cancel_during_usage_update_returns_cancelled(self) -> None:
+        usage_started = asyncio.Event()
+
+        class BlockedUsageClient(FakeClient):
+            async def session_update(self, session_id: str, update: object, **kwargs: object) -> None:
+                if isinstance(update, schema.UsageUpdate):
+                    usage_started.set()
+                    await asyncio.Event().wait()
+                else:
+                    await super().session_update(session_id, update, **kwargs)
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel(custom_output_text='done')))
+        session_id = await _start(adapter, BlockedUsageClient())
+
+        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        await asyncio.wait_for(usage_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.cancel(session_id=session_id)
+        response = await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)
+
+        # The turn was committed before the notification, so it keeps its history and usage.
+        assert response.stop_reason == 'cancelled'
+        assert response.usage is not None and response.usage.total_tokens > 0
+        assert _user_texts(adapter.session_history(session_id) or []) == ['go']
+
     async def test_cancel_closes_out_in_flight_tool_calls(self) -> None:
         started = asyncio.Event()
         release = asyncio.Event()
@@ -1646,7 +1816,114 @@ class TestCancellation:
 
         assert client.tool_completions() == []
 
-    async def test_cancelled_turn_with_a_store_persists_nothing(self) -> None:
+    async def test_cancel_keeps_the_completed_tool_exchange_for_the_next_turn(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[list[ModelMessage]] = []
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            calls.append(messages)
+            if _last_prompt(messages) == 'next':
+                yield 'done'
+            elif not any(isinstance(part, ToolReturnPart) for m in messages for part in m.parts):
+                yield {0: DeltaToolCall(name='write', json_args='{}')}
+            else:
+                yield {0: DeltaToolCall(name='slow_tool', json_args='{}')}
+
+        agent = Agent(FunctionModel(stream_function=stream))
+
+        @agent.tool_plain
+        def write() -> str:
+            return 'written'
+
+        @agent.tool_plain
+        async def slow_tool() -> str:
+            started.set()
+            await release.wait()
+            return 'done'  # pragma: no cover - cancelled before returning
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+
+        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.cancel(session_id=session_id)
+        response = await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)
+        assert response.stop_reason == 'cancelled'
+
+        # The prompt and the completed `write` exchange survive; the cut-short call is closed out.
+        history = adapter.session_history(session_id)
+        assert history is not None
+        assert _user_texts(history) == ['go']
+        returns = [
+            part for m in history if isinstance(m, ModelRequest) for part in m.parts if isinstance(part, ToolReturnPart)
+        ]
+        assert [part.tool_name for part in returns] == ['write', 'slow_tool']
+        assert returns[0].content == 'written'
+        assert returns[1].metadata == {'pydantic_ai_synthesized_tool_return': True}
+
+        # The next prompt sees all of it and is not refused for the dangling call.
+        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)
+        assert follow_up.stop_reason == 'end_turn'
+        assert _user_texts(calls[-1]) == ['go', 'next']
+        assert any(
+            isinstance(part, ToolReturnPart) and part.content == 'written' for m in calls[-1] for part in m.parts
+        )
+
+    async def test_cancel_before_the_model_answers_keeps_the_prompt(self) -> None:
+        started = asyncio.Event()
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            if _last_prompt(messages) == 'next':
+                yield 'done'
+            else:
+                started.set()
+                await asyncio.Event().wait()  # the model never answers; cancel unwinds the turn
+                yield 'unreachable'  # pragma: no cover
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(FunctionModel(stream_function=stream)))
+        session_id = await _start(adapter, FakeClient())
+
+        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.cancel(session_id=session_id)
+        assert (await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)).stop_reason == 'cancelled'
+
+        history = adapter.session_history(session_id)
+        assert history is not None and _user_texts(history) == ['go']
+        assert (await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id)).stop_reason == 'end_turn'
+
+    async def test_cancel_before_the_prompt_reaches_the_run_commits_nothing(self) -> None:
+        store = InMemorySessionStore()
+        entered = asyncio.Event()
+
+        class _SlowEntryToolset(FunctionToolset[None]):
+            async def __aenter__(self) -> Self:
+                entered.set()
+                await asyncio.Event().wait()  # still connecting when the cancel lands
+                raise AssertionError('unreachable')  # pragma: no cover
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel()),
+            session_store=store,
+            session_config=lambda _s: ACPSessionConfig(deps=None, toolsets=[_SlowEntryToolset()]),
+        )
+        session_id = await _start(adapter, FakeClient())
+
+        turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
+        await asyncio.wait_for(entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.cancel(session_id=session_id)
+        assert (await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)).stop_reason == 'cancelled'
+
+        assert adapter.session_history(session_id) == []
+        stored = await store.load(session_id)
+        assert stored is not None and stored.messages == [] and stored.updates == []
+
+    async def test_cancelled_turn_with_a_store_persists_what_it_did(self) -> None:
         store = InMemorySessionStore()
         started = asyncio.Event()
         release = asyncio.Event()
@@ -1669,9 +1946,13 @@ class TestCancellation:
         response = await asyncio.wait_for(turn, timeout=5)
 
         assert response.stop_reason == 'cancelled'
-        # The store still holds the pre-turn (empty) snapshot: a cancelled turn commits nothing.
+        # The store holds the cancelled turn alongside the live history, so `session/load` restores it.
         assert before is not None and before.messages == [] and before.updates == []
-        assert await store.load(session_id) == before
+        stored = await store.load(session_id)
+        assert stored is not None
+        assert stored.messages == adapter.session_history(session_id)
+        assert _user_texts(stored.messages) == ['go']
+        assert stored.updates  # the replayable transcript: the prompt and the failed tool call
 
     async def test_cancel_during_terminal_create_kills_the_terminal_end_to_end(self) -> None:
         # The full leak path: session/cancel raw-cancels the turn (which pierces anyio shields)
@@ -1848,7 +2129,10 @@ class TestMultiTurn:
         response = await asyncio.wait_for(turn, timeout=5)
 
         assert response.stop_reason == 'cancelled'
-        assert cancel_adapter.session_history(cancel_session_id) == before_cancel
+        # The cancelled turn is committed (see `test_cancel_keeps_the_completed_tool_exchange_for_the_next_turn`).
+        assert before_cancel == []
+        cancelled_history = cancel_adapter.session_history(cancel_session_id)
+        assert cancelled_history is not None and _user_texts(cancelled_history) == ['cancel me']
 
     async def test_history_persists_across_turns(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
