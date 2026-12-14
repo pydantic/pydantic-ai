@@ -225,10 +225,10 @@ class WorkspaceTools:
     def _release(self, workspace_id: str, link: _Link) -> bool:
         """Stop following the link once no tool call uses or opens it and no tracked turn runs; whether it stopped."""
         if (
-            link.users
+            self.links.get(workspace_id) is not link
+            or link.users
             or workspace_id in self._turns
             or self._locks[workspace_id].locked()
-            or self.links.get(workspace_id) is not link
         ):
             return False
         del self.links[workspace_id]
