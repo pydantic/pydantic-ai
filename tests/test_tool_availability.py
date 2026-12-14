@@ -937,8 +937,6 @@ async def test_the_free_refusal_of_unknown_tool_names_is_spent_once_per_run() ->
     def two_fresh_names_twice_each(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal calls
         calls += 1
-        if calls > len(names):
-            return make_text_response('done')
         return ModelResponse(parts=[ToolCallPart(tool_name=names[calls - 1], args={}, tool_call_id=f'b{calls}')])
 
     guarded = Capability[Any](
