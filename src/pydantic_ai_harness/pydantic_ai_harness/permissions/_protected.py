@@ -716,9 +716,10 @@ def _command_scripts(command: str, lexed: list[str], tokens: list[str], *, posix
     scripts = _scripts(tokens)
     if posix:
         return scripts
-    raw = _operands(_tokens(command, posix=posix, keep_quotes=True), of=lexed)
+    quoted = _tokens(command, posix=posix, keep_quotes=True)
+    raw = _operands(quoted, of=lexed)
     try:
-        return list(dict.fromkeys([*scripts, *_windows_scripts(tokens, raw), *_encoded_scripts(tokens, raw)]))
+        return list(dict.fromkeys([*scripts, *_windows_scripts(tokens, raw), *_encoded_scripts(lexed, quoted)]))
     except _UndecodableScript:
         return None
 
@@ -861,23 +862,26 @@ def _windows_scripts(words: list[str], raw: list[str]) -> list[str]:
     return positional
 
 
-def _encoded_scripts(words: list[str], raw: list[str]) -> list[str]:
-    """The scripts that the `-EncodedCommand` values of every PowerShell among `words` hold, decoded.
+def _encoded_scripts(lexed: list[str], raw: list[str]) -> list[str]:
+    """The scripts that the `-EncodedCommand` values of every PowerShell among the `lexed` tokens hold, decoded.
 
-    A value belongs to the nearest PowerShell before its switch, up to that PowerShell's `-Command` or `-File`.
+    A value belongs to the nearest PowerShell before its switch, up to that PowerShell's `-Command` or `-File`, or an
+    operator that ends its command. `raw` holds the same tokens with their quotes.
     """
     scripts: list[str] = []
     reading = False
     value = -1
-    for j, word in enumerate(words):
+    for j, word in enumerate(lexed):
         name = _powershell_switch(word)
         if j == value:
             continue
-        if _program(word) in _POWERSHELLS:
+        if set(word) <= set(_OPERATORS):
+            reading = False
+        elif _program(word) in _POWERSHELLS:
             reading = True
         elif not (reading and name):
             continue
-        elif _is_encoded_command_switch(name) and j + 1 < len(words):
+        elif _is_encoded_command_switch(name) and j + 1 < len(lexed) and not set(lexed[j + 1]) <= set(_OPERATORS):
             scripts.append(_decoded_script(_script_text(raw[j + 1])))
             value = j + 1
         elif _is_script_switch('pwsh', word) or 'file'.startswith(name):

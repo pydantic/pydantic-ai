@@ -1749,6 +1749,9 @@ class TestProtectedCommandWords:
             f'pwsh -e {_encoded(f"pwsh -e {write}")}',
             f'pwsh -Command pwsh -e {other}',
             f'pwsh -e {other} ; pwsh -e {other}',
+            'powershell -NoProfile && grep -e ref notes.txt',
+            f'pwsh -e {other} ; grep -e foo notes.txt',
+            'pwsh -e ; grep notes.txt',
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:7]
 
