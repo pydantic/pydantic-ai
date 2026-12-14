@@ -83,6 +83,7 @@ AUDIO = BinaryContent(data=b'fake ogg audio', media_type='audio/ogg')
 
 
 async def test_transcriber_with_test_model():
+    """Not a VCR test: exercises `Transcriber` with the in-memory `TestTranscriptionModel` double without HTTP I/O."""
     test_model = TestTranscriptionModel(text='Hello world.')
     transcriber = Transcriber(test_model)
 
@@ -103,12 +104,14 @@ async def test_transcriber_with_test_model():
 
 
 def test_transcribe_sync():
+    """Not a VCR test: verifies `Transcriber.transcribe_sync()` event-loop wrapper over `TestTranscriptionModel` without HTTP I/O."""
     result = Transcriber(TestTranscriptionModel()).transcribe_sync(AUDIO)
 
     assert result.text == 'success (no audio transcribed)'
 
 
 def test_transcription_result_cost_requires_model_name():
+    """Not a VCR test: checks local `TranscriptionResult.cost()` validation guard without HTTP I/O."""
     result = TranscriptionResult('Hello', model_name='', provider_name='openai')
 
     with pytest.raises(ValueError, match='Model name is required to calculate price'):
@@ -116,7 +119,7 @@ def test_transcription_result_cost_requires_model_name():
 
 
 async def test_settings_merge_model_then_transcriber_then_call():
-    """Per-call settings override the transcriber's, which override the model's own defaults."""
+    """Not a VCR test: verifies per-call > transcriber > model settings precedence via `TestTranscriptionModel` without HTTP I/O."""
     test_model = TestTranscriptionModel(settings={'languages': ['fr'], 'extra_body': {'tier': 'base'}})
     transcriber = Transcriber(test_model, settings={'languages': ['de'], 'extra_headers': {'x-team': 'voice'}})
 
@@ -140,6 +143,7 @@ async def test_settings_merge_model_then_transcriber_then_call():
     ],
 )
 async def test_accepts_audio_video_urls_and_binary_content(audio: TranscriptionInput):
+    """Not a VCR test: checks `Transcriber` forwards all `TranscriptionInput` types using `TestTranscriptionModel` without HTTP I/O."""
     test_model = TestTranscriptionModel()
 
     await Transcriber(test_model).transcribe(audio)
@@ -148,11 +152,13 @@ async def test_accepts_audio_video_urls_and_binary_content(audio: TranscriptionI
 
 
 async def test_rejects_binary_content_without_audio_media_type():
+    """Not a VCR test: pre-request input guard raises `UserError` locally before any HTTP request is sent."""
     with pytest.raises(UserError, match="Transcription input must have an audio or video media type, got 'image/png'"):
         await TestTranscriptionModel().transcribe(BinaryImage(data=b'fake png', media_type='image/png'))
 
 
 async def test_rejects_input_that_is_not_audio_content():
+    """Not a VCR test: pre-request input type check raises `UserError` locally before any HTTP request is sent."""
     with pytest.raises(
         UserError,
         match='Transcription input must be an `AudioUrl`, `VideoUrl`, `BinaryContent`, or `UploadedFile` instance',
@@ -161,6 +167,7 @@ async def test_rejects_input_that_is_not_audio_content():
 
 
 def test_transcription_model_profile_defaults_and_overrides():
+    """Not a VCR test: checks `TranscriptionModel.profile` and `merge_transcription_profile` pure Python resolution without HTTP I/O."""
     default_model = TestTranscriptionModel()
     assert default_model.profile == DEFAULT_TRANSCRIPTION_PROFILE
 
@@ -177,6 +184,7 @@ def test_transcription_model_profile_defaults_and_overrides():
 
 
 def test_transcription_result_cost_rejects_unmeasured_usage():
+    """Not a VCR test: checks local `TranscriptionResult.cost()` error on `unmeasured_requests` without HTTP I/O."""
     result = TranscriptionResult(
         'Hi.',
         model_name='whisper-1',
@@ -188,6 +196,7 @@ def test_transcription_result_cost_rejects_unmeasured_usage():
 
 
 def test_speech_timestamp_speaker_id_serializes_as_null():
+    """Not a VCR test: checks Pydantic serialization schema for `SpeechTimestamp.speaker_id` without HTTP I/O."""
     from pydantic import TypeAdapter
 
     adapter = TypeAdapter(SpeechTimestamp)
@@ -204,7 +213,7 @@ def test_speech_timestamp_speaker_id_serializes_as_null():
 
 
 async def test_transcription_model_opens_download_budget():
-    """`TranscriptionModel.__init_subclass__` opens a per-request download budget around `transcribe()`."""
+    """Not a VCR test: checks `TranscriptionModel.__init_subclass__` per-request download budget contextvar lifecycle without HTTP I/O."""
     seen_budget = None
 
     class BudgetCheckingModel(TranscriptionModel):
@@ -230,6 +239,7 @@ async def test_transcription_model_opens_download_budget():
 
 
 async def test_override():
+    """Not a VCR test: checks `Transcriber.override` nesting using `TestTranscriptionModel` without HTTP I/O."""
     transcriber = Transcriber(TestTranscriptionModel(text='original'))
     override_model = TestTranscriptionModel(text='overridden')
 
@@ -242,7 +252,7 @@ async def test_override():
 
 
 async def test_override_with_falsy_model():
-    """An override is applied by presence, so a model that happens to be falsy is still used."""
+    """Not a VCR test: verifies falsy `TranscriptionModel` overrides apply by presence using a local subclass without HTTP I/O."""
 
     class FalsyTranscriptionModel(TestTranscriptionModel):
         def __len__(self) -> int:
@@ -258,7 +268,7 @@ async def test_override_with_falsy_model():
 
 @requires_openai
 async def test_override_with_model_name(env: TestEnv):
-    """A model name passed to `override` is inferred, here to the OpenAI model, which rejects AAC by name."""
+    """Not a VCR test: `override(model='openai:whisper-1')` infers the model locally and hits its pre-request AAC guard before any HTTP request."""
     env.set('OPENAI_API_KEY', 'test-api-key')
     transcriber = Transcriber(TestTranscriptionModel())
 
@@ -269,6 +279,7 @@ async def test_override_with_model_name(env: TestEnv):
 
 @requires_openai
 def test_transcriber_resolves_model_eagerly_without_deferred_check(env: TestEnv):
+    """Not a VCR test: verifies eager constructor model resolution without executing an HTTP request."""
     env.set('OPENAI_API_KEY', 'test-api-key')
 
     transcriber = Transcriber('openai:gpt-4o-transcribe', defer_model_check=False)
@@ -278,18 +289,21 @@ def test_transcriber_resolves_model_eagerly_without_deferred_check(env: TestEnv)
 
 
 def test_transcriber_defers_model_resolution():
+    """Not a VCR test: verifies deferred string retention in `Transcriber.model` without executing an HTTP request."""
     transcriber = Transcriber('openai:gpt-4o-transcribe')
 
     assert transcriber.model == 'openai:gpt-4o-transcribe'
 
 
 def test_infer_transcription_model_returns_model_instances_unchanged():
+    """Not a VCR test: checks `infer_transcription_model` identity pass-through without HTTP I/O."""
     model = TestTranscriptionModel()
 
     assert infer_transcription_model(model) is model
 
 
 def test_infer_transcription_model_requires_provider_prefix():
+    """Not a VCR test: checks local provider-prefix validation in `infer_transcription_model` without HTTP I/O."""
     with pytest.raises(
         ValueError, match='You must provide a provider prefix when specifying a transcription model name'
     ):
@@ -298,7 +312,7 @@ def test_infer_transcription_model_requires_provider_prefix():
 
 @pytest.mark.parametrize('model', ['anthropic:claude-sonnet-4-5', 'bedrock:claude', 'gateway/azure:whisper'])
 def test_infer_transcription_model_rejects_provider_without_transcription_support(model: str):
-    """Unsupported providers are rejected before the provider resolves, so no credentials are needed."""
+    """Not a VCR test: unsupported providers are rejected before the provider resolves, so no credentials or HTTP requests are needed."""
     provider_factory = MagicMock()
     provider_name = model.split(':', maxsplit=1)[0]
 
@@ -311,6 +325,7 @@ def test_infer_transcription_model_rejects_provider_without_transcription_suppor
 @requires_openai
 @pytest.mark.parametrize('provider_name', ['openai', 'azure', 'litellm', 'openrouter'])
 def test_infer_transcription_model_openai_compatible_providers(provider_name: str):
+    """Not a VCR test: checks `infer_transcription_model` provider-factory routing without executing an HTTP request."""
     provider = OpenAIProvider(api_key='test-api-key')
     provider_factory = MagicMock(return_value=provider)
 
@@ -323,6 +338,7 @@ def test_infer_transcription_model_openai_compatible_providers(provider_name: st
 
 @requires_openai
 def test_infer_transcription_model_gateway(env: TestEnv):
+    """Not a VCR test: checks `gateway/openai:...` base URL inference without executing an HTTP request."""
     env.set('PYDANTIC_AI_GATEWAY_API_KEY', 'test-api-key')
     env.set('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.dev/proxy')
 
@@ -336,6 +352,7 @@ def test_infer_transcription_model_gateway(env: TestEnv):
 
 @requires_openai
 def test_known_transcription_model_names_match_curated_openai_models():
+    """Not a VCR test: static typing literal consistency check without HTTP I/O."""
     curated_openai = set(get_args(LatestOpenAITranscriptionModelNames))
     known_openai = [name for name in get_args(KnownTranscriptionModelName.__value__) if name.startswith('openai:')]
     assert sorted(known_openai) == sorted(f'openai:{name}' for name in curated_openai)
@@ -345,6 +362,7 @@ def test_known_transcription_model_names_match_curated_openai_models():
 
 @requires_openai
 async def test_wrapper_transcription_model_delegates(env: TestEnv):
+    """Not a VCR test: checks `WrapperTranscriptionModel` property/method delegation and `deepcopy` using `TestTranscriptionModel` without HTTP I/O."""
     env.set('OPENAI_API_KEY', 'test-api-key')
     from_name = WrapperTranscriptionModel('openai:whisper-1')
     assert isinstance(from_name.wrapped, OpenAITranscriptionModel)
@@ -370,6 +388,7 @@ async def test_wrapper_transcription_model_delegates(env: TestEnv):
 
 
 def test_instrument_transcription_model_wraps_once():
+    """Not a VCR test: checks `instrument_transcription_model` idempotent wrapping on `TestTranscriptionModel` without HTTP I/O."""
     model = TestTranscriptionModel()
 
     assert instrument_transcription_model(model, False) is model
@@ -381,6 +400,7 @@ def test_instrument_transcription_model_wraps_once():
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 async def test_instrumentation(capfire: CaptureLogfire):
+    """Not a VCR test: pins `CaptureLogfire` span/metric snapshots over `TestTranscriptionModel` with synthetic URL/headers and no HTTP I/O."""
     transcriber = Transcriber(TestTranscriptionModel(text='Book a table for two.'), instrument=True)
 
     await transcriber.transcribe(
@@ -447,6 +467,7 @@ async def test_instrumentation(capfire: CaptureLogfire):
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 async def test_instrumentation_respects_content_and_request_parameter_flags(capfire: CaptureLogfire):
+    """Not a VCR test: verifies `CaptureLogfire` redaction flags over `TestTranscriptionModel` without HTTP I/O."""
     transcriber = Transcriber(
         TestTranscriptionModel(text='Book a table for two.'),
         instrument=InstrumentationSettings(include_content=False, include_model_request_parameters=False),
@@ -468,7 +489,7 @@ async def test_instrumentation_respects_content_and_request_parameter_flags(capf
 async def test_instrumentation_records_settings_only_with_include_content(
     capfire: CaptureLogfire, include_content: bool
 ):
-    """Operational settings are always recorded as `pydantic_ai.request.*`; `transcription_settings` requires `include_content=True`."""
+    """Not a VCR test: uses `TestTranscriptionModel` and `CaptureLogfire` to verify operational `pydantic_ai.request.*` attrs and `include_content=True` gating without HTTP I/O."""
     transcriber = Transcriber(
         TestTranscriptionModel(),
         instrument=InstrumentationSettings(include_content=include_content, include_model_request_parameters=True),
@@ -527,6 +548,7 @@ async def test_instrumentation_records_settings_only_with_include_content(
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 async def test_instrumentation_omits_empty_recorded_settings(capfire: CaptureLogfire):
+    """Not a VCR test: verifies `CaptureLogfire` omits empty `transcription_settings` when only unrecorded headers are supplied over `TestTranscriptionModel`."""
     transcriber = Transcriber(TestTranscriptionModel(), instrument=True)
 
     await transcriber.transcribe(AUDIO, settings={'extra_headers': {'authorization': 'Bearer test'}})
@@ -538,6 +560,8 @@ async def test_instrumentation_omits_empty_recorded_settings(capfire: CaptureLog
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 async def test_instrumentation_prefers_usage_reported_cost(capfire: CaptureLogfire):
+    """Not a VCR test: verifies `CaptureLogfire` prefers explicit `usage.cost` on a synthetic subclass without HTTP I/O."""
+
     class CostReportingModel(TestTranscriptionModel):
         async def transcribe(
             self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None
@@ -558,6 +582,7 @@ async def test_instrumentation_prefers_usage_reported_cost(capfire: CaptureLogfi
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 async def test_instrumentation_does_not_record_metrics_when_transcription_fails(capfire: CaptureLogfire):
+    """Not a VCR test: verifies `CaptureLogfire` error-span/metric suppression when an injected `RuntimeError` is raised without HTTP I/O."""
     wrapped = TestTranscriptionModel()
     wrapped.transcribe = AsyncMock(side_effect=RuntimeError('transcription failed'))
     model = InstrumentedTranscriptionModel(wrapped)
@@ -573,6 +598,7 @@ async def test_instrumentation_does_not_record_metrics_when_transcription_fails(
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 async def test_instrument_all(capfire: CaptureLogfire):
+    """Not a VCR test: verifies global `Transcriber.instrument_all()` toggling over `TestTranscriptionModel` without HTTP I/O."""
     transcriber = Transcriber(TestTranscriptionModel())
     Transcriber.instrument_all()
     try:
@@ -1232,6 +1258,7 @@ async def test_openai_respects_allow_model_requests():
 
 @requires_openai
 def test_openai_model_infers_string_provider(env: TestEnv):
+    """Not a VCR test: tests constructor provider inference and base URL resolution without executing an HTTP request."""
     env.set('OPENAI_API_KEY', 'test-api-key')
 
     model = OpenAITranscriptionModel('whisper-1')
@@ -1244,7 +1271,7 @@ def test_openai_model_infers_string_provider(env: TestEnv):
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 @requires_openai
 async def test_instrumentation_records_duration_and_cost(capfire: CaptureLogfire):
-    """A duration-billed model's span carries `gen_ai.usage.details.audio_seconds` and the cost genai-prices derives from it."""
+    """Not a VCR test: uses `MockTransport` to assert deterministic `CaptureLogfire` duration and genai-prices cost attributes on a synthetic payload."""
     model = _openai_model(
         'whisper-1', _json_response({'text': 'Hi.', 'usage': {'type': 'duration', 'seconds': 36}}), []
     )
@@ -1280,7 +1307,7 @@ async def test_instrumentation_records_duration_and_cost(capfire: CaptureLogfire
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 @requires_openai
 async def test_instrumentation_omits_cost_when_usage_is_unmeasured(capfire: CaptureLogfire):
-    """When usage and duration are omitted on a priced model, cost is unknown (omitted), not `$0`."""
+    """Not a VCR test: uses `MockTransport` to return synthetic usage-omitted JSON and assert `CaptureLogfire` omits `$0` cost."""
     model = _openai_model('whisper-1', _json_response({'text': 'Hi.'}), [])
 
     result = await Transcriber(model, instrument=True).transcribe(AUDIO)
@@ -1294,7 +1321,7 @@ async def test_instrumentation_omits_cost_when_usage_is_unmeasured(capfire: Capt
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 async def test_instrumentation_falls_back_to_request_model_when_result_model_name_is_empty(capfire: CaptureLogfire):
-    """An empty `TranscriptionResult.model_name` falls back to the request model on `gen_ai.response.model`."""
+    """Not a VCR test: subclasses `TestTranscriptionModel` to return an empty `model_name` for `CaptureLogfire` fallback assertions without HTTP I/O."""
 
     class EmptyModelNameModel(TestTranscriptionModel):
         async def transcribe(
@@ -1321,6 +1348,7 @@ async def test_instrumentation_falls_back_to_request_model_when_result_model_nam
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 @requires_openai
 async def test_instrumentation_records_token_metrics(capfire: CaptureLogfire):
+    """Not a VCR test: uses `MockTransport` to return synthetic token usage for deterministic `CaptureLogfire` metric assertions."""
     model = _openai_model(
         'gpt-4o-transcribe',
         _json_response(
@@ -1343,7 +1371,7 @@ async def test_instrumentation_records_token_metrics(capfire: CaptureLogfire):
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 async def test_instrumentation_operational_setting_type_filtering(capfire: CaptureLogfire):
-    """Operational span attributes only record numbers, flags, or code strings/sequences."""
+    """Not a VCR test: passes invalid runtime setting types to `TestTranscriptionModel` to verify `CaptureLogfire` span filtering without HTTP I/O."""
     transcriber = Transcriber(
         TestTranscriptionModel(text='ok'),
         instrument=InstrumentationSettings(include_content=False),

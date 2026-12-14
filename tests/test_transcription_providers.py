@@ -485,8 +485,8 @@ async def test_groq_transcription_url_passthrough_timestamps_and_translate(
 # ---------------------------------------------------------------------------
 
 
-async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
-    """Not a VCR test: pins `cloud_storage_url`, diarization, multichannel, audio events, and error mapping (live call is in `test_elevenlabs_scribe_vcr`)."""
+async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monkeypatch: pytest.MonkeyPatch):
+    """Not a VCR test: pins `cloud_storage_url`, local download fallback (`supports_url_passthrough=False` / `force_download=True`), diarization, multichannel, audio events, and error mapping (live call is in `test_elevenlabs_scribe_vcr`)."""
     requests: list[httpx2.Request] = []
     provider = ElevenLabsProvider(
         api_key='xi-test',
@@ -571,6 +571,18 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
             {'text': '(laughter)', 'start': 0.45, 'end': 0.9, 'type': 'audio_event', 'speaker_id': 'speaker_0'}
         ],
     }
+
+    # 1b. Disabling `supports_url_passthrough` or setting `force_download=True` downloads locally and uploads `file` instead of `cloud_storage_url`
+    el_no_pt = ElevenLabsTranscriptionModel('scribe_v3', provider=provider, profile={'supports_url_passthrough': False})
+    with monkeypatch.context() as mp:
+        dl = AsyncMock(return_value=(b'downloaded-el-audio', 'audio/ogg'))
+        mp.setattr('pydantic_ai.transcription.elevenlabs.download_audio_bytes', dl)
+        await el_no_pt.transcribe(AudioUrl('https://example.com/call.mp3'))
+        await model.transcribe(AudioUrl('https://example.com/call.mp3', force_download=True))
+    assert dl.await_count == 2
+    for req in requests[-2:]:
+        assert 'name="cloud_storage_url"' not in req.content.decode('latin-1')
+        assert b'downloaded-el-audio' in req.content
 
     # 2. Binary upload + scribe_v2 multi-language warning + timestamps=False + explicit granularity + string entity_detection
     v2 = ElevenLabsTranscriptionModel('scribe_v2', provider=provider)
