@@ -614,7 +614,7 @@ def book(*, trip: Trip, travellers: int) -> str:
         with pytest.raises(
             UserError, match=r"`defer_loading='require_approval'` on 'python' can't gate `IPythonCodeMode`"
         ):
-            Agent(_scripted(seen=[]), capabilities=[capability])
+            Agent(_scripted(seen=[]), deps_type=type(None), capabilities=[capability])
 
     async def test_model_facing_tools_stay_native(self, kernel: IPythonKernel) -> None:
         def inside() -> str:
