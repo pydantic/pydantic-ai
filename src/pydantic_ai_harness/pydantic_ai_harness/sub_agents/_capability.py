@@ -29,6 +29,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
+from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
@@ -630,11 +631,13 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         The child workflow reads its agent's own capabilities, so it would run without that layer.
         """
         agent = ctx.agent
+        if agent is None or not ctx.durability.active or not runs_child_workflows(agent):
+            return args
+        # Owned through the capability registered for it, so a wrapper with its own `id` counts too.
+        owner = ctx.capabilities.get(tool_def.capability_id or '')
         if (
-            tool_def.capability_id == self.id
-            and agent is not None
-            and ctx.durability.active
-            and runs_child_workflows(agent)
+            owner is not None
+            and any(isinstance(capability, SubAgents) for capability in wrapper_chain(owner))
             and managed_layer_not_held_by(ctx, agent)
         ):
             raise UserError(

@@ -464,13 +464,37 @@ async def test_a_durable_delegate_with_the_same_managed_layer_runs(
         assert await workflow() == 'parent done'
 
 
-async def test_a_managed_permissions_added_per_run_refuses_a_child_workflow_delegation(dbos: DBOS) -> None:
-    """A child workflow reads its agent's own capabilities, so a managed layer added per run can't reach it."""
+def _per_run_delegator(shape: str) -> Agent[None, str]:
+    sub_agents = SubAgents[None](agents=[SubAgent(dbos_worker)])
+    owner = {
+        'capability': sub_agents,
+        'wrapped': PrefixTools[None](wrapped=sub_agents, prefix='team', id='team'),
+        'dynamic_capability': DynamicCapability[None](lambda ctx: sub_agents, id='team'),
+    }[shape]
+    return Agent(
+        FunctionModel(_delegator if shape == 'capability' else _team_delegator),
+        name=f'dbos_per_run_{shape}',
+        deps_type=type(None),
+        capabilities=[owner, SetToolMetadata(dbos={'child_workflow': {}}), DBOSDurability[None]()],
+    )
 
-    @DBOS.workflow(name='subagents_per_run_managed')
+
+def _team_delegator(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])
+    name = next(tool.name for tool in info.function_tools if tool.name.endswith('delegate_task'))
+    return ModelResponse(parts=[ToolCallPart(name, {'agent_name': 'dbos_worker', 'task': 'Work on it'})])
+
+
+@pytest.mark.parametrize('shape', ['capability', 'wrapped', 'dynamic_capability'])
+async def test_a_managed_permissions_added_per_run_refuses_a_child_workflow_delegation(dbos: DBOS, shape: str) -> None:
+    """A child workflow reads its agent's own capabilities, so a managed layer added per run can't reach it."""
+    agent = _per_run_delegator(shape)
+
+    @DBOS.workflow(name=f'subagents_per_run_managed_{shape}')
     async def workflow() -> str:
         managed = Permissions[None](managed_rules=[PermissionRule('deny', command='rm')])
-        return (await dbos_delegator.run('Delegate it', capabilities=[managed])).output
+        return (await agent.run('Delegate it', capabilities=[managed])).output
 
     with SetWorkflowID(str(uuid.uuid4())), pytest.raises(UserError, match='child workflow'):
         await workflow()
