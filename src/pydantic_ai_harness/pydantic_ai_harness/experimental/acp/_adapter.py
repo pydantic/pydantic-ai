@@ -286,11 +286,11 @@ class _TurnCancelled(Exception):
 
 @dataclass
 class _RequestModelTracker(Generic[AgentDepsT]):
-    """Record the model that served the last request, after `SelectModel`, overrides and `model=` applied."""
+    """Record the model of the last request, after `SelectModel`, overrides and `model=` applied."""
 
     model: Model | None = None
 
-    async def prepare_model_request(
+    async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.model = request_context.model
@@ -811,7 +811,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         deferred_results: DeferredToolResults | None = None
         run_input: list[UserContent] | None = user_content
         model_tracker = _RequestModelTracker[AgentDepsT]()
-        model_hooks = Hooks[AgentDepsT](prepare_model_request=model_tracker.prepare_model_request)
+        model_hooks = Hooks[AgentDepsT](before_model_request=model_tracker.before_model_request)
         approval_names, known_non_approval_names = self._scan_approval_names(config)
         turn = _TurnState(
             conn=conn,
@@ -886,23 +886,37 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 )
                 stop_reason = 'cancelled'
 
-        await self._send_usage_update(turn, history, model_tracker.model)
+        stop_reason = await self._send_usage_update(turn, history, model_tracker.model, stop_reason)
 
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
 
-    async def _send_usage_update(self, turn: _TurnState, history: list[ModelMessage], run_model: Model | None) -> None:
-        """Send the committed history's context size with the serving model's context window."""
+    async def _send_usage_update(
+        self,
+        turn: _TurnState,
+        history: list[ModelMessage],
+        run_model: Model | None,
+        stop_reason: schema.StopReason,
+    ) -> schema.StopReason:
+        """Send the committed history's context size with the serving model's context window.
+
+        Best-effort: the turn is already committed, so a client error does not fail it, and a cancel
+        landing here, as during the save, turns `stop_reason` into `cancelled`.
+        """
         if run_model is None:
-            return
+            return stop_reason
         window = resolve_context_window(run_model)
-        await turn.conn.session_update(
-            session_id=turn.session_id,
-            update=schema.UsageUpdate(
-                session_update='usage_update',
-                used=estimate_context_tokens(history),
-                size=window if window is not None else DEFAULT_CONTEXT_WINDOW,
-            ),
+        update = schema.UsageUpdate(
+            session_update='usage_update',
+            used=estimate_context_tokens(history),
+            size=window if window is not None else DEFAULT_CONTEXT_WINDOW,
         )
+        try:
+            await turn.conn.session_update(session_id=turn.session_id, update=update)
+        except asyncio.CancelledError:
+            return 'cancelled'
+        except Exception:
+            pass
+        return stop_reason
 
     async def _run_model_pass(
         self,

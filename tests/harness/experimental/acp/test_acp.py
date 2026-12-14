@@ -795,7 +795,7 @@ class TestStreaming:
         [update] = [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
         assert update.size == DEFAULT_CONTEXT_WINDOW
 
-    async def test_usage_update_errors_propagate(self) -> None:
+    async def test_usage_update_errors_do_not_fail_the_committed_turn(self) -> None:
         class FailingUsageClient(FakeClient):
             async def session_update(self, session_id: str, update: object, **kwargs: object) -> None:
                 if isinstance(update, schema.UsageUpdate):
@@ -805,8 +805,10 @@ class TestStreaming:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel(custom_output_text='done')))
         session_id = await _start(adapter, FailingUsageClient())
 
-        with pytest.raises(RuntimeError, match='usage update failed'):
-            await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+        response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id)
+
+        assert response.stop_reason == 'end_turn'
+        assert _user_texts(adapter.session_history(session_id) or []) == ['go']
 
     async def test_usage_sums_across_approval_passes(self) -> None:
         # An approval pause splits the turn into two model passes; the reported usage must cover
@@ -1756,7 +1758,10 @@ class TestCancellation:
         await adapter.cancel(session_id=session_id)
         response = await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)
 
+        # The turn was committed before the notification, so it keeps its history and usage.
         assert response.stop_reason == 'cancelled'
+        assert response.usage is not None and response.usage.total_tokens > 0
+        assert _user_texts(adapter.session_history(session_id) or []) == ['go']
 
     async def test_cancel_closes_out_in_flight_tool_calls(self) -> None:
         started = asyncio.Event()
