@@ -3770,6 +3770,8 @@ def test_dump_load_part_provider_fields() -> None:
 
     Not simply the first part's: Gemini can sign the final part of a response. When parts carry different fields,
     none are kept, so one part's data is never sent as another's, like a `'commentary'` phase on a final answer.
+
+    It is a unit test on hand-built responses: it pins the persisted format and the merge rule, which no recorded request shows.
     """
     original: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='Look it up')]),
@@ -3869,6 +3871,8 @@ def test_load_malformed_part_provider_claims(claim: str | dict[str, object]) -> 
     """Provider fields the client mangled or wrote outside our namespace read as absent, like every other claim.
 
     The text and the tool call still load, just without provider fields.
+
+    It is a unit test on hand-built messages: no provider returns a claim a client mangled, so no cassette holds one.
     """
     encrypted_value = claim if isinstance(claim, str) else json.dumps(claim)
     loaded = AGUIAdapter.load_messages(
@@ -3965,8 +3969,8 @@ async def test_dump_load_confirmed_computer_call_goes_back_as_a_plain_call(
     )
 
 
-_PROVIDER_DATA_KEYS = frozenset({'thought_signature', 'phase', 'extra_content'})
-"""The request keys a model fills from a part's `provider_details`: Gemini's signatures, OpenAI's `phase` and `extra_content`."""
+_PROVIDER_DATA_KEYS = frozenset({'thought_signature', 'phase', 'extra_content', 'namespace'})
+"""The request keys a model fills from a part's `provider_details`: Gemini's signatures, OpenAI's `phase`, `extra_content` and `namespace`."""
 
 
 def _without_provider_data(value: JsonValue) -> JsonValue:
@@ -4121,6 +4125,8 @@ def test_reload_leaves_a_computer_call_without_its_replay_data(provider: str) ->
     OpenAI and Anthropic send a `computer` call back as the item or block the provider issued when the part's
     `provider_details` hold it, which differs from the plain call the same history sends without the carrier. The
     carrier decorates and never reshapes, so it leaves those details off every computer call.
+
+    It is a unit test on hand-built calls: it checks what the adapter dumps and loads, not a provider request, so a cassette adds nothing.
     """
     if provider == 'openai':
         item = ResponseComputerToolCall(
@@ -4260,6 +4266,8 @@ def test_load_ignores_provider_fields_a_client_adds_to_a_computer_call() -> None
     The dump leaves them off every computer call. A claim that adds them, such as the replay data of a flagged call
     that a person approved, would bring back the request the exemption avoids: the provider's own call, answered as
     unconfirmed.
+
+    It is a unit test on a hand-built claim: no provider returns a claim a client added, so no cassette holds one.
     """
     claim = {
         'pydantic_ai': {
@@ -4368,6 +4376,30 @@ async def test_reload_keeps_the_signature_of_a_text_beside_a_part_with_no_replay
     reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
 
     assert await _gemini_signatures(mocker, reloaded) == [b'text-sig']
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+async def test_reload_sends_a_tool_calls_namespace_and_drops_its_other_provider_details(
+    allow_model_requests: None, mocker: MockerFixture
+) -> None:
+    """OpenAI Responses reads a tool call's `namespace` to send the call back, so it rides the carrier alone."""
+    call = ToolCallPart(
+        'lookup',
+        {'q': 1},
+        tool_call_id='call-1',
+        provider_name='openai',
+        provider_details={'namespace': 'ns', 'other': 'dropped'},
+    )
+    history = _issued_history([call], provider='openai')
+
+    dumped = AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11')
+    assert 'dropped' not in json.dumps([message.model_dump(mode='json', by_alias=True) for message in dumped])
+
+    sent = await _request_to('openai-responses', AGUIAdapter.load_messages(dumped), mocker)
+    assert isinstance(sent, list)
+    sent_calls = [item for item in sent if isinstance(item, dict) and item.get('type') == 'function_call']
+    assert [sent_call.get('namespace') for sent_call in sent_calls] == ['ns']
 
 
 def _stamped_script(messages: list[ModelMessage]) -> list[ModelResponsePart]:
