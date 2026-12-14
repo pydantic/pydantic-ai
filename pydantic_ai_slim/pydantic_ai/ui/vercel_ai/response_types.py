@@ -167,6 +167,8 @@ class ToolApprovalRequestChunk(BaseChunk):
     type: Literal['tool-approval-request'] = 'tool-approval-request'
     approval_id: str
     tool_call_id: str
+    signature: str | None = None
+    """The approval ticket, set when the adapter has a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer]."""
 
 
 class ToolOutputDeniedChunk(BaseChunk):

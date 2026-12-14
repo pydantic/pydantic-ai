@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import KW_ONLY, Field, dataclass, field, replace
+from datetime import timedelta
 from functools import cached_property
 from http import HTTPStatus
 from typing import (
@@ -28,6 +29,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypeVar
 
 from pydantic_ai import CancellationToken, DeferredToolRequests, DeferredToolResults, _instructions
+from pydantic_ai._approval_tickets import ApprovalTickets, args_digest
 from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai._instrumentation import record_exception
 from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
@@ -38,6 +40,7 @@ from pydantic_ai.capabilities import AbstractCapability, ReinjectSystemPrompt
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationStore
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.history_signing import HistorySigner
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
@@ -833,6 +836,35 @@ def _report_store_failure(action: str, error: Exception) -> None:
         pass
 
 
+_WARNED_WITHOUT_TICKETS: set[type] = set()
+"""The adapter classes already warned that they carry no approval tickets, so each warns once."""
+
+
+def _ticket_conversation(conversation_id: str | None) -> str | None:
+    """The conversation an approval ticket binds: the run's `conversation_id` as passed, `None` for none.
+
+    `'new'` starts a conversation no later request can name, so it binds none, like `None`.
+    """
+    return None if conversation_id == 'new' else conversation_id
+
+
+def _tool_calls_by_id(messages: Sequence[ModelMessage]) -> dict[str, ToolCallPart]:
+    """The tool calls in `messages`, output tools included, by ID, to check approval tickets against.
+
+    Raises a `UserError` for two different calls that share an ID, as one could borrow the other's ticket.
+    """
+    calls: dict[str, ToolCallPart] = {}
+    parts = [part for message in messages if isinstance(message, ModelResponse) for part in message.parts]
+    for part in parts:
+        if not isinstance(part, ToolCallPart):
+            continue
+        earlier = calls.setdefault(part.tool_call_id, part)
+        # `==` alone isn't enough: Python has `True == 1`, which a tool can tell apart and a ticket does.
+        if earlier is not part and (earlier != part or args_digest(earlier) != args_digest(part)):
+            raise UserError(f'Tool call ID {part.tool_call_id!r} is used by more than one tool call.')
+    return calls
+
+
 @dataclass
 class _ServerSystemPromptReinjector(ReinjectSystemPrompt[AgentDepsT]):
     """The reinjector `manage_system_prompt='server'` adds, which keeps the server's own system prompts in the history.
@@ -1119,6 +1151,44 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     holds it and its owner gets that not-found. A client can also tell from that not-found that an ID it
     holds exists under another scope, but no tenant reaches another's messages. A [`delete`][pydantic_ai.conversation_store.ConversationStore.delete] that names the owner's
     scope leaves the conversation as it is, so freeing the ID takes one from your app without a scope.
+
+    With a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer], the approval tickets are bound to it too,
+    whoever holds the history.
+    """
+
+    history_signer: HistorySigner | None = None
+    """A [`HistorySigner`][pydantic_ai.history_signing.HistorySigner] to sign approval requests with, when the client holds the history.
+
+    Each call a run asks to have approved is sent with a ticket: a Vercel AI approval's `signature`, or the
+    AG-UI interrupt's `id`, with its `expiresAt`. The ticket binds the call's tool name and arguments, the
+    [`conversation_id`][pydantic_ai.ui.UIAdapter.conversation_id] the run is given (none, when it has none, and then the
+    ticket binds the call and its arguments only) and the
+    [`conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope], and the `name` you gave the agent, so a ticket
+    from another agent that shares the signer's key isn't valid. Give agents that share a key different names: an agent
+    you didn't name binds none, even once a run has inferred a name for it. An approval or denial from the client is then accepted only with its ticket. A request with one that is missing, wasn't issued by this signer
+    for this scope, or was issued for another conversation or other arguments is rejected with a protocol
+    error event, and no tool runs. Editing the arguments, with `ToolApproved.override_args`, is not supported with a
+    `history_signer`: an approval that changes them is rejected the same way, so a call is approved or denied as proposed.
+    An answer whose ticket expired, after [`ticket_ttl`][pydantic_ai.ui.UIAdapter.ticket_ttl], is turned into
+    a denial, so the model can ask again. Who answered is recorded in
+    [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by]: the scope, or
+    `'system:expiry'` for an expired ticket.
+
+    Only the deferred tool results that come with the request are checked, by the run and by
+    [`deferred_tool_results`][pydantic_ai.ui.UIAdapter.deferred_tool_results] itself: ones you build and pass to a run
+    method are trusted. A valid ticket can be sent again until it expires, after the call ran, since nothing records
+    that it was used. With the history on the server, with
+    [`manage_message_history='server'`][pydantic_ai.ui.UIAdapter.manage_message_history] or a
+    [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store], approvals are checked against the
+    stored history instead, and the signer is ignored with a warning.
+
+    See [Signing client-held approvals](../../ui/overview.md#signing-client-held-approvals).
+    """
+
+    ticket_ttl: timedelta | None = timedelta(hours=24)
+    """How long an approval ticket from [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer] is accepted after it's issued.
+
+    Defaults to 24 hours. `None` issues tickets that don't expire.
     """
 
     allowed_file_url_schemes: frozenset[str] = frozenset({'http', 'https'})
@@ -1206,6 +1276,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     those protocols. Persist the ref server-side and pass an authorized `workspace=` instead.
     """
 
+    _approval_conversation: tuple[str | None] | None = field(default=None, init=False, repr=False)
+    """The conversation the last run bound its approval tickets to, as the one tuple element; `None` before a run."""
+    _approval_history: Sequence[ModelMessage] | None = field(default=None, init=False, repr=False)
+    """The `message_history` the last run was given, whose calls an approval can answer too."""
     _resubmitted_turn: _ServerHeldTurn | None = field(default=None, init=False, repr=False)
     """The turn the run's result replaces a stored one with, when the client resubmitted a message."""
 
@@ -1223,6 +1297,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         default_ui_visibility: ToolUIVisibility = 'public',
         conversation_store: ConversationStore | None = None,
         conversation_scope: str | None = None,
+        history_signer: HistorySigner | None = None,
+        ticket_ttl: timedelta | None = timedelta(hours=24),
         allowed_file_url_schemes: frozenset[str] = frozenset({'http', 'https'}),
         allowed_file_url_force_download: frozenset[ForceDownloadMode] = frozenset(),
         allow_uploaded_files: bool = False,
@@ -1250,6 +1326,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 [`UIAdapter.conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store].
             conversation_scope: The scope to load and save the conversation with, such as the authenticated user. See
                 [`UIAdapter.conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope].
+            history_signer: A signer for approval requests when the client holds the history. See
+                [`UIAdapter.history_signer`][pydantic_ai.ui.UIAdapter.history_signer].
+            ticket_ttl: How long an approval ticket is accepted. See
+                [`UIAdapter.ticket_ttl`][pydantic_ai.ui.UIAdapter.ticket_ttl].
             allowed_file_url_schemes: URL schemes allowed for file URL parts from the client. See
                 [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes].
             allowed_file_url_force_download: Additional `FileUrl.force_download` values allowed on file URL parts
@@ -1279,6 +1359,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             default_ui_visibility=default_ui_visibility,
             conversation_store=conversation_store,
             conversation_scope=conversation_scope,
+            history_signer=history_signer,
+            ticket_ttl=ticket_ttl,
             allowed_file_url_schemes=allowed_file_url_schemes,
             allowed_file_url_force_download=allowed_file_url_force_download,
             allow_uploaded_files=allow_uploaded_files,
@@ -1334,6 +1416,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         rather than when it is called, so the error reaches the client as a protocol error event
         instead of escaping the streaming response. Any other exception escapes as it normally
         would, so a bug in an implementation still surfaces as a server error.
+
+        With a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer], the built-in adapters check each approval's
+        ticket before returning it, against [`conversation_id`][pydantic_ai.ui.UIAdapter.conversation_id] and the calls
+        in [`messages`][pydantic_ai.ui.UIAdapter.messages], and raise `UserError` for one without a valid ticket. So a
+        worker that passes these to `Agent.run()` itself gets checked results too.
         """
         return None
 
@@ -1348,6 +1435,42 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         (e.g. AG-UI's `RunAgentInput.threadId`, Vercel AI's top-level chat `id`).
         """
         return None
+
+    def _approval_tokens(self) -> dict[str, str]:
+        """The approval ticket the request carries with each approval or denial, by tool call ID.
+
+        Only read with a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer]. Empty for a protocol
+        that carries no tickets, so every approval is rejected.
+        """
+        return {}
+
+    @property
+    def _approval_tickets(self) -> ApprovalTickets | None:
+        """What mints and checks approval tickets: set with a `history_signer` when the client holds the history."""
+        if self.history_signer is None or not self._client_holds_history:
+            return None
+        agent_name = self.agent._developer_set_name()  # pyright: ignore[reportPrivateUsage]
+        return ApprovalTickets(self.history_signer, self.conversation_scope, self.ticket_ttl, agent_name)
+
+    def _approval_conversation_id(self) -> str | None:
+        """The conversation approval tickets bind: the run's `conversation_id` as passed, or the adapter's before a run."""
+        if self._approval_conversation is not None:
+            return self._approval_conversation[0]
+        return _ticket_conversation(self.conversation_id)
+
+    def _check_approval_tickets(self, results: DeferredToolResults | None) -> DeferredToolResults | None:
+        """The `results` a request carries, with each approval's ticket checked.
+
+        Without a `history_signer`, or with the history on the server, they're returned as they are. Checking results
+        that were checked before changes nothing: a run checks again what `deferred_tool_results` returns, as a custom
+        adapter's isn't checked, and one read before the run was checked against the adapter's own conversation.
+        """
+        if results is None or (tickets := self._approval_tickets) is None:
+            return results
+        calls = _tool_calls_by_id([*(self._approval_history or ()), *self.messages])
+        return tickets.redeem(
+            results, self._approval_tokens(), calls=calls, conversation_id=self._approval_conversation_id()
+        )
 
     def sanitize_messages(
         self,
@@ -1640,6 +1763,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             on_complete = self._announce_saved_entries(on_complete)
         event_stream = self.build_event_stream()
         event_stream.default_ui_visibility = self.default_ui_visibility
+        event_stream._approval_tickets = self._approval_tickets  # pyright: ignore[reportPrivateUsage]
+        # The conversation the request is checked against, so a ticket round-trips whatever the run resolves its own to.
+        event_stream._approval_conversation_id = self._approval_conversation_id  # pyright: ignore[reportPrivateUsage]
         # A run with a non-public default warns when it starts. Events this adapter didn't run, such as those of a
         # durable run in another process, are encoded like a stream used on its own: they don't warn.
         event_stream._warns_on_hidden_tools = (  # pyright: ignore[reportPrivateUsage]
@@ -1714,7 +1840,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         A `UserError` from [`deferred_tool_results`][pydantic_ai.ui.UIAdapter.deferred_tool_results],
         or one [`manage_message_history='server'`][pydantic_ai.ui.UIAdapter.manage_message_history]
         raises for a regenerate of a message `message_history` doesn't hold or for an approval of a tool
-        call it isn't waiting on, is re-raised on the first iteration of the returned stream rather than
+        call it isn't waiting on, or one a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer] raises
+        for an approval without a valid ticket, is re-raised on the first iteration of the returned stream rather than
         at the call site, so a request rejected this way surfaces as a protocol error event on the stream.
         Any other exception still raises at the call site, and nothing else about the run input is
         deferred.
@@ -1757,6 +1884,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         if conversation_id is None:
             conversation_id = self.conversation_id
         self._check_conversation_store_run(message_history, conversation_id, usage)
+        self._warn_on_history_signer_setup()
+        self._approval_conversation = (_ticket_conversation(conversation_id),)
+        self._approval_history = message_history
 
         # A `UserError` rejecting the request is handed back as a failing stream so it reaches
         # `transform_stream`'s error handling; the early return keeps the run setup below, like
@@ -1764,7 +1894,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         # is only loaded in `stream_events`, so a request it rejects has been through that setup.
         try:
             if deferred_tool_results is None:
-                deferred_tool_results = self.deferred_tool_results
+                deferred_tool_results = self._check_approval_tickets(self.deferred_tool_results)
             message_history = self._run_message_history(message_history, deferred_tool_results)
         except UserError as e:
             # Rebound because Python clears the `except ... as` name when the block exits, leaving
@@ -1840,6 +1970,39 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                     yield event
 
         return stream_events()
+
+    def _warn_on_history_signer_setup(self) -> None:
+        """Warn when a `history_signer` is ignored, as with server-held history, or binds no user, without a `conversation_scope`."""
+        if self.history_signer is None:
+            return
+        if not self._client_holds_history:
+            warnings.warn(
+                '`history_signer` is ignored when the history is held on the server, with '
+                "`manage_message_history='server'` or a `conversation_store`: approvals are checked against "
+                'the stored history instead.',
+                UserWarning,
+                stacklevel=3,
+            )
+            return
+        if self.conversation_scope is None:
+            warnings.warn(
+                '`history_signer` without a `conversation_scope` binds approval tickets to the conversation '
+                'only, so anyone who can send requests for that conversation can use them. Pass the '
+                'authenticated user or tenant as `conversation_scope`.',
+                UserWarning,
+                stacklevel=3,
+            )
+        if (
+            type(self)._approval_tokens is UIAdapter.__dict__['_approval_tokens']
+            and type(self) not in _WARNED_WITHOUT_TICKETS
+        ):
+            _WARNED_WITHOUT_TICKETS.add(type(self))
+            warnings.warn(
+                f'`history_signer` is set on `{type(self).__name__}`, which carries no approval tickets: it does not '
+                'override `_approval_tokens`, so every approval or denial the client sends is rejected.',
+                UserWarning,
+                stacklevel=3,
+            )
 
     def _ui_visibility_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
         """The run capability that writes a non-public `default_ui_visibility` onto the tools without a setting.
@@ -1969,6 +2132,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         default_ui_visibility: ToolUIVisibility = 'public',
         conversation_store: ConversationStore | None = None,
         conversation_scope: str | None = None,
+        history_signer: HistorySigner | None = None,
+        ticket_ttl: timedelta | None = timedelta(hours=24),
         allowed_file_url_schemes: frozenset[str] = frozenset({'http', 'https'}),
         allowed_file_url_force_download: frozenset[ForceDownloadMode] = frozenset(),
         allow_uploaded_files: bool = False,
@@ -2026,6 +2191,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 [`UIAdapter.conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store].
             conversation_scope: The scope to load and save the conversation with, such as the authenticated user. See
                 [`UIAdapter.conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope].
+            history_signer: A signer for approval requests when the client holds the history. See
+                [`UIAdapter.history_signer`][pydantic_ai.ui.UIAdapter.history_signer].
+            ticket_ttl: How long an approval ticket is accepted. See
+                [`UIAdapter.ticket_ttl`][pydantic_ai.ui.UIAdapter.ticket_ttl].
             allowed_file_url_schemes: URL schemes allowed for file URL parts from the client. See
                 [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes].
             allowed_file_url_force_download: Additional `FileUrl.force_download` values allowed on file URL parts from
@@ -2064,6 +2233,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                     default_ui_visibility=default_ui_visibility,
                     conversation_store=conversation_store,
                     conversation_scope=conversation_scope,
+                    history_signer=history_signer,
+                    ticket_ttl=ticket_ttl,
                     allowed_file_url_schemes=allowed_file_url_schemes,
                     allowed_file_url_force_download=allowed_file_url_force_download,
                     allow_uploaded_files=allow_uploaded_files,
