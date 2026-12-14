@@ -735,6 +735,15 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
         assert 'cache-hit: ${{ steps.tools-restore.outputs.cache-hit }}' in text
         if caller != 'ci.yml':
             assert "github.ref == 'refs/heads/main'" in text
+    keys = {
+        caller: re.findall(
+            r'key: (douwebot-tools-[^\n]*)',
+            (WORKFLOW.parent / caller).read_text(encoding='utf-8').replace('.gh-aw-detector/', ''),
+        )
+        for caller in ('ci.yml', 'community-demand.yml', 'feature-digest.yml', 'shared/engine-refuseless.md')
+    }
+    assert {caller: len(found) for caller, found in keys.items()} == dict.fromkeys(keys, 1)
+    assert len({found[0] for found in keys.values()}) == 1, 'every caller restores the key the warm job saves'
     warm = yaml.safe_load((WORKFLOW.parent / 'ci.yml').read_text(encoding='utf-8'))['jobs']['warm-douwebot-tools']
     assert warm['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 
