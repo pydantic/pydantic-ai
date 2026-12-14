@@ -28,17 +28,17 @@ A history that went through JSON, a UI client, a store or a durable engine rende
 Text from a user, tool, file, model or client reaches the model in the operator's voice. This is the class that is a prompt-injection bug, not a quality bug.
 
 - Framework content in the wrong part: a compaction summary as a system prompt (#10573), task output in a `SystemPromptPart` (#10550), receipts as user text (#14597), lowered capability instructions still in system voice (#14457), workspace files below operator in instructions (#11837).
-- Frames that content could close or imitate: a `</system>` in a name ending its block (#10547), unescaped `<system>` on fallback models (#11506), `<context>` lookalikes (#12050), model-written pins (#13630), a forgeable summarizer transcript (#10544, #11583), a tool result forging a `user:` line for judges (#16109, open).
+- Frames that content could close or imitate: a `</system>` in a name ending its block (#10547), unescaped `<system>` on fallback models (#11506), `<context>` lookalikes (#12050), model-written pins (#13630), a forgeable summarizer transcript (#10544, #11583), a tool result forging a `user:` line for judges (#16109, fixed by #16111).
 - Untrusted history honored: client `instructions` (#10897), framework metadata (#11089), `TextContent.metadata` (#10943).
 - Open, tracked: MCP server instructions and tool descriptions at operator authority (#13117, #14985, #15983), hooks of a lowered capability (#14444), sub-agent task text (#14465), stored authority trusted on load (#15979), pins and summaries in the user voice (#14969, #14968).
-- **Guard**: `tests/test_capability_parts.py` (including `test_effective_authority_has_an_arm_for_every_request_part_kind`), `tests/test_system_voice_sink.py` (nothing below `'operator'` becomes a system message), `tests/test_lowered_instructions.py`, `tests/test_framing.py`, `tests/test_framework_frames.py`, `tests/models/test_context_lookalike_note.py`, `tests/test_sanitize_messages.py`. The conformance suite that checks every capability's provenance and authority is #14489 (open), with its role-site allowlist and request-sink checks *(pending #14489)*.
+- **Guard**: `tests/test_capability_parts.py` (including `test_effective_authority_has_an_arm_for_every_request_part_kind`), `tests/test_system_voice_sink.py` (nothing below `'operator'` becomes a system message), `tests/test_lowered_instructions.py`, `tests/test_framing.py`, `tests/test_framework_frames.py`, `tests/models/test_context_lookalike_note.py`, `tests/test_sanitize_messages.py`, `tests/harness/_judge_forgery.py` (used by the `ToolCallJudge` and `ApprovalReviewer` tests). The conformance suite that checks every capability's provenance and authority is #14489 (open), with its role-site allowlist and request-sink checks *(pending #14489)*.
 
 ### 4. A standing instruction is lost or duplicated
 
-- The system prompt dropped by a compaction when the first request has no user prompt (#15941, open; fix #15945), by `ReinjectSystemPrompt` (#10389), by server-mode UI handling (#13798).
+- The system prompt dropped by a compaction when the first request has no user prompt (#15941, fixed by #15945), by `ReinjectSystemPrompt` (#10389), by server-mode UI handling (#13798).
 - `scope='request'` lost on re-evaluation (#15884); an empty append window not ended (#10766); one receipt and system prompt multiplied by repeated summaries (#9716).
 - An adapter that copies every request's recorded `instructions` into one prompt (`MCPSamplingModel`, #8768, open).
-- **Guard**: `tests/test_instruction_updates.py`, `tests/test_instruction_ids.py`, `tests/test_dynamic_system_prompt_changes.py`, `tests/models/test_request_scoped_system_prompts.py`, and `tests/harness/compaction/test_standing_system_prompt.py` *(pending #15945)*.
+- **Guard**: `tests/test_instruction_updates.py`, `tests/test_instruction_ids.py`, `tests/test_dynamic_system_prompt_changes.py`, `tests/models/test_request_scoped_system_prompts.py`, and `tests/harness/compaction/test_standing_system_prompt.py`.
 
 ### 5. A stale copy is followed
 
@@ -56,7 +56,7 @@ The history holds an old copy of something that changed, and nothing says it cha
 
 `new_messages()` or `result.conversation` doesn't start where the run's own messages do, so a store saves too much or too little.
 
-- A capability trimming history mid-run (#13211); resumed runs and `ReinjectSystemPrompt(replace_existing=True)` (#15205, #15232, #15328, #15965, open; #15963, #15966).
+- A capability trimming history mid-run (#13211); resumed runs and `ReinjectSystemPrompt(replace_existing=True)` (#15205 and #15232, fixed by #15963 and #15966; #15328 and #15965, open).
 - **Guard**: `tests/test_conversation_store.py`.
 
 ## Guardrail tests by mechanism
