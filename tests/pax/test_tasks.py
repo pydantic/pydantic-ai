@@ -42,6 +42,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import (
@@ -325,8 +326,6 @@ async def test_presentation_classifies_capability_owned_tool() -> None:
         async for event in stream:
             events.append(event)
 
-    from pydantic_ai.models.test import TestModel
-
     child = Agent(TestModel(custom_output_text='child'), deps_type=object, name='worker')
     parent = Agent(
         FunctionModel(function=respond, stream_function=stream),
@@ -505,8 +504,6 @@ def test_terminal_row_outcomes(success: bool) -> None:
 
 
 async def test_presentation_keeps_ordinary_tool_events() -> None:
-    from pydantic_ai.models.test import TestModel
-
     def ordinary() -> str:
         return 'tool result'
 
@@ -557,8 +554,6 @@ async def test_task_commands_and_plugin_lifetime(tmp_path: Path) -> None:
 
 async def test_resume_names_the_configured_delegate_tool(tmp_path: Path) -> None:
     """`/tasks resume` names a renamed delegate tool; no model is called, so there is nothing to record."""
-    from pydantic_ai.models.test import TestModel
-
     child = Agent(TestModel(), name='worker')
     agent = Agent(
         FunctionModel(stream_function=ForkModel().respond),

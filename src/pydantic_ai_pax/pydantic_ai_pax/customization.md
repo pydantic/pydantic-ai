@@ -150,10 +150,10 @@ pydantic_ai_pax.builtin_plugins.coder (built-in): CoderPlugin, harness Coder
 plus Agent Skills, /skill-name commands, session recall, delegate models,
 Review, and cache notices. Edit it with /plugins configure coder. Never
 replace it with a bare pydantic_ai_harness.coder:Coder, which drops these, or
-add a second Coder. /plugins add coder replaces all its settings;
-keep "repo_context": false: the repo_context built-in already reads
-AGENTS.md or CLAUDE.md from the launch directory, and Coder's bundled RepoContext would load it again. Pax
-enables task delegation in the stock Coder plugin. When the active plugin
+add a second Coder. /plugins add coder replaces all its settings, so keep
+"repo_context": false there; the repo_context built-in already reads AGENTS.md
+or CLAUDE.md from the launch directory, and Coder's bundled RepoContext would
+load it again. Pax enables task delegation in the stock Coder plugin. When the active plugin
 capabilities change, Pax rebuilds its stock agent before the next prompt with
 those capabilities bound to it. A delegated task gets a fresh conversation with
 the same plugin tools, instructions, and guardrails. Supplied agents are unchanged
