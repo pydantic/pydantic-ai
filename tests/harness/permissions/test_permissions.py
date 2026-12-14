@@ -1771,6 +1771,20 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:7]
 
+    async def test_a_quoted_operator_or_a_descriptor_before_a_redirection_does_not_stop_the_encoded_decode(
+        self,
+    ) -> None:
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [
+            f'pwsh "&" -e {write}',
+            f'pwsh ">" -e {write}',
+            f'pwsh -e 2>&1 {write}',
+            f'pwsh -e >nul 2>&1 {write}',
+            f'pwsh "&" -e {other}',
+            f'pwsh -e 2>&1 {other}',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:4]
+
     async def test_a_padded_powershell_encoded_command_switch_is_read_as_powershell_reads_it(self) -> None:
         write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
         commands = [f'pwsh " -e" {write}', f'pwsh "-EncodedCommand " {write}', f'pwsh " -e" {other}']

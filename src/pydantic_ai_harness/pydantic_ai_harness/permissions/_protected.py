@@ -876,10 +876,15 @@ def _is_redirection(token: str) -> bool:
 
 
 def _encoded_value(lexed: list[str], switch: int) -> int | None:
-    """The index of the value of the `-EncodedCommand` at `switch`, after any redirection; `None` if it has none."""
+    """The index of the value of the `-EncodedCommand` at `switch`, after any redirection, as `2>&1`; `None` if none."""
     at = switch + 1
-    while at < len(lexed) and _is_redirection(lexed[at]):
-        at += 2
+    while at < len(lexed):
+        if _is_redirection(lexed[at]):
+            at += 2
+        elif lexed[at].isdigit() and at + 1 < len(lexed) and _is_redirection(lexed[at + 1]):
+            at += 3
+        else:
+            break
     return at if at < len(lexed) and not _is_operator(lexed[at]) else None
 
 
@@ -888,8 +893,9 @@ def _encoded_scripts(lexed: list[str], raw: list[str]) -> list[str]:
 
     A value belongs to the nearest PowerShell before its switch, up to that PowerShell's `-Command` or `-File`, or an
     operator that ends its command. A redirection and its target are skipped. PowerShell trims a switch's padding.
-    `raw` holds the same tokens with their quotes.
+    `raw` holds the same tokens with their quotes, which tell an operator from a quoted word.
     """
+    quoted = raw if len(raw) == len(lexed) else lexed
     scripts: list[str] = []
     reading = False
     resume = -1
@@ -897,9 +903,9 @@ def _encoded_scripts(lexed: list[str], raw: list[str]) -> list[str]:
         if j <= resume:
             continue
         name = _powershell_switch(word.strip())
-        if _is_redirection(word):
+        if _is_redirection(quoted[j]):
             resume = j + 1
-        elif _is_operator(word):
+        elif _is_operator(quoted[j]):
             reading = False
         elif _program(word) in _POWERSHELLS:
             reading = True
@@ -907,8 +913,8 @@ def _encoded_scripts(lexed: list[str], raw: list[str]) -> list[str]:
             continue
         elif not _is_encoded_command_switch(name):
             reading = not (_is_script_switch('pwsh', word.strip()) or 'file'.startswith(name))
-        elif (value := _encoded_value(lexed, j)) is not None:
-            scripts.append(_decoded_script(_script_text(raw[value])))
+        elif (value := _encoded_value(quoted, j)) is not None:
+            scripts.append(_decoded_script(_script_text(quoted[value])))
             resume = value
     return scripts
 
