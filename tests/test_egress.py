@@ -4,6 +4,10 @@ Every destination here is a name this process cannot resolve (`origin.internal`)
 is the local proxy each test starts, which records what reached it. That is the claim: under `Egress` the hostname
 travels to the proxy untouched, nothing is looked up locally, and a proxy that refuses is an error rather than a
 direct connection.
+
+Not VCR tests: no model provider is involved. A `FunctionModel` or `TestModel` drives the run, and the exchanges under
+test are with a local proxy and origin this module starts, or are pure in-process behavior (validation, the digest of a
+proxy, a durable unit's rebuild), so there is nothing a cassette could record.
 """
 
 from __future__ import annotations
@@ -28,7 +32,14 @@ import pydantic_ai._ssrf
 import pydantic_ai.capabilities.egress as egress_module
 from pydantic_ai import Agent
 from pydantic_ai._egress import egress_fingerprint, to_httpx2_proxy
-from pydantic_ai.capabilities import CombinedCapability, Egress, EgressProxy, WebFetch, WrapperCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CombinedCapability,
+    Egress,
+    EgressProxy,
+    WebFetch,
+    WrapperCapability,
+)
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -527,21 +538,30 @@ class TestEgressCapability:
         assert isinstance(merged, Egress)
         assert merged.proxy == EgressProxy('http://127.0.0.1:4751')
 
-    def test_it_derives_a_network_and_leaves_the_one_it_was_given(self) -> None:
-        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-        base = Network()
-        derived = Egress('http://127.0.0.1:4750')._configure_network(ctx, base)  # pyright: ignore[reportPrivateUsage]
-        assert derived == Network(proxy=EgressProxy('http://127.0.0.1:4750'))
-        assert base == Network()
+    @pytest.mark.parametrize('wrap', ['plain', 'wrapper', 'combined'])
+    async def test_every_tool_sees_the_network_egress_derived(self, wrap: str) -> None:
+        """`Egress` reaches the run's `Network` also inside a wrapper capability or a combined group."""
+        networks: list[Network] = []
 
-    def test_the_hook_reaches_egress_inside_wrappers_and_combinations(self) -> None:
-        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        async def read_network(ctx: RunContext[None]) -> str:
+            networks.append(ctx.network)
+            return 'read'
+
         egress = Egress('http://127.0.0.1:4750')
-        for capability in (
-            WrapperCapability(egress),
-            CombinedCapability([WebFetch(native=False, local=True), egress]),
-        ):
-            assert capability._configure_network(ctx, Network()).proxy == egress.proxy  # pyright: ignore[reportPrivateUsage]
+        capability: AbstractCapability[None] = {
+            'plain': egress,
+            'wrapper': WrapperCapability(egress),
+            'combined': CombinedCapability([WebFetch(native=False, local=True), egress]),
+        }[wrap]
+        agent = Agent(
+            calls_then_replies('read_network', {}),
+            deps_type=type(None),
+            capabilities=[capability],
+            tools=[read_network],
+        )
+        await agent.run('go')
+
+        assert networks == [Network(proxy=EgressProxy('http://127.0.0.1:4750'))]
 
     def test_from_spec_round_trips_the_proxy(self) -> None:
         capability = Egress.from_spec('https://proxy.internal:8443', headers={'X-A': '1'}, verify='ca.pem')

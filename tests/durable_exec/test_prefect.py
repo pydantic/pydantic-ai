@@ -7766,7 +7766,10 @@ async def test_prefect_agent_first_event_timeout_paused_after_first_event(monkey
 
 
 def test_cache_key_run_context_projection_forks_on_the_egress_proxy() -> None:
-    """A fetch routed through one egress proxy must not replay a result fetched through another."""
+    """A fetch routed through one egress proxy must not replay a result fetched through another.
+
+    Not a VCR test: the cache-key projection is in-process behavior with no provider exchange to record.
+    """
     from pydantic_ai.network import EgressProxy, Network
 
     def projected(network: Network) -> dict[str, Any]:
