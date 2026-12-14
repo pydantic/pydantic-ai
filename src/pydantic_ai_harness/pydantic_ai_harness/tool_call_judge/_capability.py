@@ -111,6 +111,8 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'tool_call_judge'
+
     model: Model | KnownModelName | str
     """The model that answers the typed risk question."""
 

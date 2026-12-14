@@ -553,9 +553,9 @@ async def test_the_run_span_records_the_matched_call_count() -> None:
     await agent.run('go')
     await agent.run('go')
     counts = [
-        (span.attributes or {})['prompt_injection.matched_calls']
+        (span.attributes or {})['pydantic_ai.prompt_injection.matched_calls']
         for span in exporter.get_finished_spans()
-        if span.name.startswith('invoke_agent')
+        if span.name == 'prompt_injection coverage'
     ]
     assert counts == [1, 1], 'each run counts its own matches'
 

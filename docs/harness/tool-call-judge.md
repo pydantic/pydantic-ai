@@ -242,7 +242,7 @@ Every judged call opens a `judge tool call` span on the run's tracer:
 | `tool_call_judge.error.type` | exception type when the judge failed |
 | `tool_call_judge.arguments` | validated arguments, only when `trace_include_content` is on |
 
-The run's `invoke_agent` span gets `tool_call_judge.matched_calls`: how many calls the selector matched in that run.
+Each run ends with a `tool_call_judge coverage` span whose `pydantic_ai.tool_call_judge.matched_calls` is how many calls the selector matched in that run.
 
 The internal judge agent is not instrumented, so its prompt (which contains the call's arguments) is not recorded even when global instrumentation is on. Its usage is still added to the outer run's usage.
 

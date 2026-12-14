@@ -945,9 +945,9 @@ class TestObservability:
         await agent.run('go')
         await agent.run('go')
         counts = [
-            (span.attributes or {})['tool_call_judge.matched_calls']
+            (span.attributes or {})['pydantic_ai.tool_call_judge.matched_calls']
             for span in exporter.get_finished_spans()
-            if span.name.startswith('invoke_agent')
+            if span.name == 'tool_call_judge coverage'
         ]
         assert counts == [1, 1], 'each run counts its own matches'
 

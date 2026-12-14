@@ -7,8 +7,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from opentelemetry.trace import NoOpTracer, get_current_span
-
 from pydantic_ai.tools import RunContext, ToolSelector
 
 
@@ -25,7 +23,10 @@ class SelectorCoverage:
     matched: int = 0
 
     def report(self, ctx: RunContext[Any], selector: ToolSelector[Any], *, owner: str, prefix: str) -> None:
-        """Warn about listed names no tool in the run had, and record `<prefix>.matched_calls` on the run span."""
+        """Warn about listed names no tool in the run had, and record the matched count as a `<prefix> coverage` span.
+
+        `prefix` is the capability's `telemetry_namespace`.
+        """
         if selector != 'all' and not callable(selector) and not isinstance(selector, Mapping):
             listed = {selector} if isinstance(selector, str) else set(selector)
             if missing := sorted(listed - self.offered):
@@ -34,6 +35,6 @@ class SelectorCoverage:
                     'so it checked no call to it. Match the names the agent exposes, including any toolset prefix.',
                     stacklevel=2,
                 )
-        span = get_current_span()
-        if not isinstance(ctx.tracer, NoOpTracer) and span.is_recording():
-            span.set_attribute(f'{prefix}.matched_calls', self.matched)
+        ctx.instrumentation.record_decision(
+            f'{prefix} coverage', attributes={f'pydantic_ai.{prefix}.matched_calls': self.matched}
+        )

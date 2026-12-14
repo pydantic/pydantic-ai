@@ -173,6 +173,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'prompt_injection'
+
     defense: PromptDefense | None = None
     """An optional custom `stackone_defender.PromptDefense` to classify with.
 
@@ -320,7 +322,11 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         await anyio.to_thread.run_sync(self._defense.warmup_tier2)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> PromptInjectionDefender[AgentDepsT]:
-        """Count this run's tools and matches apart from other runs'."""
+        """Count this run's tools and matches apart from other runs'.
+
+        The classifier dependency probe runs here, on this instance, so per-run copies share its result.
+        """
+        self._classifier_runtime_installed
         run = copy(self)
         run._coverage = SelectorCoverage()
         return run

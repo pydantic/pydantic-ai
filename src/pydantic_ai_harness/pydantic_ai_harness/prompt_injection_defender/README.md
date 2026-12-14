@@ -156,7 +156,7 @@ zero-duration `prompt_injection flagged` span, with or without `on_detection` an
 
 The tool result text is not recorded. Clean results emit no span.
 
-The run's `invoke_agent` span gets `prompt_injection.matched_calls`: how many tool results `tools` matched in that run.
+Each run ends with a `prompt_injection coverage` span whose `pydantic_ai.prompt_injection.matched_calls` is how many tool results `tools` matched in that run.
 
 ## Scope and limitations
 
