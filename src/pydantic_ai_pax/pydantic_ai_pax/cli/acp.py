@@ -48,7 +48,7 @@ from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_path
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import SETTING_FIELDS, Settings, codex_global_instruction_file, resolve_settings
+from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.hooks import PROJECT_HOOKS
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -503,7 +503,7 @@ def _saved_global_file_paths(store: SettingsStore) -> tuple[str, ...]:
         if plugin.id == 'repo_context' and (not plugin.enabled or plugin.settings.get('global_files') is False):
             return ()
     # With the Codex override beside its global file, as `repo_context` loads them, so the workspace authorizes both.
-    return with_codex_override(store.load().repo_context_global_file_paths, codex_global_instruction_file())
+    return with_codex_override(store.load().repo_context_global_file_paths)
 
 
 @asynccontextmanager

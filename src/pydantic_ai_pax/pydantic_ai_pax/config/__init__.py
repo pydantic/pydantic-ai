@@ -1,6 +1,5 @@
 """Validated settings, independent of persistence and terminal code."""
 
-import os
 import re
 from collections import Counter
 from pathlib import Path
@@ -77,7 +76,7 @@ DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.agents/AGENTS.md',
     '~/.codex/AGENTS.md',
 )
-"""User-global instruction files loaded before repository instructions by default, with Codex's at `~/.codex`."""
+"""User-global instruction files loaded before repository instructions by default."""
 DEFAULT_UNTRUSTED_PATHS: tuple[str, ...] = (
     'node_modules',
     'vendor',
@@ -87,21 +86,6 @@ DEFAULT_UNTRUSTED_PATHS: tuple[str, ...] = (
     'site-packages',
 )
 """Workspace paths, besides git submodules, whose files have `'none'` authority even in a trusted folder."""
-
-
-def codex_global_instruction_file() -> str:
-    """Codex's global `AGENTS.md`: in `CODEX_HOME` when that is set, else `~/.codex`.
-
-    Codex also reads an `AGENTS.override.md` beside it first, and only one of the two
-    (https://learn.chatgpt.com/docs/agent-configuration/agents-md); `repo_context` picks between them as it loads.
-    """
-    codex_home = os.environ.get('CODEX_HOME')
-    return str(Path(codex_home) / 'AGENTS.md') if codex_home else DEFAULT_GLOBAL_INSTRUCTION_FILES[-1]
-
-
-def default_global_instruction_files() -> tuple[str, ...]:
-    """The default user-global instruction files, with Codex's where Codex reads it."""
-    return (*DEFAULT_GLOBAL_INSTRUCTION_FILES[:-1], codex_global_instruction_file())
 
 
 def _validate_user_path(value: str) -> str:
@@ -309,7 +293,7 @@ class Settings(BaseModel):
         description='User-only JSON list of trusted target directories for external instruction symlinks. Autoload only.',
     )
     repo_context_global_file_paths: list[_UserPath] = Field(
-        default_factory=lambda: list(default_global_instruction_files()),
+        default=list(DEFAULT_GLOBAL_INSTRUCTION_FILES),
         description=(
             'User-only JSON list of user-global instruction files or directories loaded before repository '
             'instructions when repo_context global_files is on. Use [] to turn them off.'

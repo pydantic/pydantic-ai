@@ -826,8 +826,8 @@ it to a JSON list of directories if your instruction files are symlinks into a
 shared directory.
 
 `repo_context.global_file_paths` defaults to `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`.
-Codex's entry follows Codex: it is `AGENTS.override.md` in place of `AGENTS.md` when that file exists, and
-it lives in `$CODEX_HOME` when that is set. A list you save is used as written.
+As in Codex, `~/.codex/AGENTS.override.md` loads in place of `~/.codex/AGENTS.md` when it exists, also in a
+list you save.
 Missing files are skipped, identical targets or contents load once, and `self`
 delegates carry the same global instructions with `repo_context`. While the
 `repo_context` plugin is loaded with `global_files` on, these files receive

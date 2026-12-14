@@ -191,26 +191,7 @@ async def test_dot_claude_claude_md_loads_when_the_directory_has_no_other_file(t
     assert 'Dot claude rule.' in await _sent_after_first_turn(shell)
 
 
-async def test_codex_home_relocates_the_global_codex_file_and_its_override_wins(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    codex_home = tmp_path / 'codex-home'
-    codex_home.mkdir()
-    (codex_home / 'AGENTS.md').write_text('Codex home rule.\n')
-    (Path.home() / '.codex').mkdir(parents=True)
-    (Path.home() / '.codex' / 'AGENTS.md').write_text('Default codex rule.\n')
-    monkeypatch.setenv('CODEX_HOME', str(codex_home))
-    sent = await _sent_after_first_turn((await _shell(tmp_path / 'one'))[0])
-    assert 'Codex home rule.' in sent
-    assert 'Default codex rule.' not in sent
-
-    (codex_home / 'AGENTS.override.md').write_text('Codex override rule.\n')
-    sent = await _sent_after_first_turn((await _shell(tmp_path / 'two'))[0])
-    assert 'Codex override rule.' in sent
-    assert 'Codex home rule.' not in sent
-
-
-async def test_unset_codex_home_reads_the_override_in_the_default_folder(tmp_path: Path) -> None:
+async def test_codex_override_beats_the_global_codex_file(tmp_path: Path) -> None:
     codex = Path.home() / '.codex'
     codex.mkdir(parents=True)
     (codex / 'AGENTS.md').write_text('Plain codex rule.\n')
@@ -220,29 +201,14 @@ async def test_unset_codex_home_reads_the_override_in_the_default_folder(tmp_pat
     assert 'Plain codex rule.' not in sent
 
 
-async def test_saved_codex_path_gets_the_override_only_where_codex_reads_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A saved list is used as written, except that the Codex global file gets the override beside it."""
+@pytest.mark.parametrize('saved', ['~/.codex/AGENTS.md', 'full'])
+async def test_saved_codex_path_gets_the_override(tmp_path: Path, saved: str) -> None:
+    """A saved list gets the override beside Codex's global file, however that path is written."""
     codex = Path.home() / '.codex'
     codex.mkdir(parents=True)
     (codex / 'AGENTS.md').write_text('Saved codex rule.\n')
     (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
-    saved: list[JsonValue] = ['~/.codex/AGENTS.md']
-    sent = await _sent_after_first_turn((await _shell(tmp_path / 'one', global_file_paths=saved))[0])
-    assert 'Codex override rule.' in sent
-    assert 'Saved codex rule.' not in sent
-
-    # With `CODEX_HOME` elsewhere, the saved `~/.codex/AGENTS.md` isn't the Codex global file, so it's read as written.
-    codex_home = tmp_path / 'codex-home'
-    codex_home.mkdir()
-    monkeypatch.setenv('CODEX_HOME', str(codex_home))
-    sent = await _sent_after_first_turn((await _shell(tmp_path / 'two', global_file_paths=saved))[0])
-    assert 'Saved codex rule.' in sent
-    assert 'Codex override rule.' not in sent
-
-    # With `CODEX_HOME` naming `~/.codex` in full, the saved `~/.codex/AGENTS.md` is the Codex global file again.
-    monkeypatch.setenv('CODEX_HOME', str(codex))
-    sent = await _sent_after_first_turn((await _shell(tmp_path / 'three', global_file_paths=saved))[0])
+    paths: list[JsonValue] = [str(codex / 'AGENTS.md') if saved == 'full' else saved]
+    sent = await _sent_after_first_turn((await _shell(tmp_path, global_file_paths=paths))[0])
     assert 'Codex override rule.' in sent
     assert 'Saved codex rule.' not in sent

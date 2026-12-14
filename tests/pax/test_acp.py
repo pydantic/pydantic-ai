@@ -1990,7 +1990,8 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
     }
 
 
-async def test_acp_session_authorizes_the_codex_override_it_loads(tmp_path: Path) -> None:
+@pytest.mark.parametrize('stock', [False, True])
+async def test_acp_session_authorizes_the_codex_override_it_loads(tmp_path: Path, stock: bool) -> None:
     """`pax acp` loads Codex's `AGENTS.override.md` in place of its `AGENTS.md`, as operator instructions."""
     codex = Path.home() / '.codex'
     codex.mkdir(parents=True, exist_ok=True)
@@ -2006,7 +2007,11 @@ async def test_acp_session_authorizes_the_codex_override_it_loads(tmp_path: Path
 
     store = SettingsStore(tmp_path / 'config.db')
     async with open_acp_agent(
-        workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+        workspace=tmp_path,
+        model=FunctionModel(stream_function=stream),
+        store=store,
+        usage_limits=UsageLimits(),
+        stock=stock,
     ) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
