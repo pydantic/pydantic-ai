@@ -20,6 +20,7 @@ from pydantic import TypeAdapter
 from pydantic_ai import (
     Agent,
     AgentRunResult,
+    CallDeferred,
     Conversation,
     ModelMessage,
     ModelRequest,
@@ -3155,3 +3156,88 @@ async def test_a_nested_run_s_cancellation_keeps_its_own_conversation_as_the_cau
     assert isinstance(nested, RunCancelled)
     assert nested.conversation is not None and nested.conversation.conversation_id == 'inner'
     assert nested.conversation.messages == nested.all_messages()
+
+
+async def test_paused_conversation_windowed_load_rejects_new_prompt() -> None:
+    store = InMemoryConversationStore()
+    responses = [
+        ModelResponse(
+            parts=[
+                ToolCallPart('order_status', {'order_id': 'A-100'}, tool_call_id='order'),
+                ToolCallPart('carrier_reply', {'ticket_id': 'T-200'}, tool_call_id='carrier'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('PKG-7821')]),
+    ]
+    agent = Agent(FunctionModel(lambda messages, info: responses.pop(0)), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain
+    def order_status(order_id: str) -> str:
+        return f'{order_id} shipped. Tracking number PKG-7821.'
+
+    @agent.tool_plain
+    def carrier_reply(ticket_id: str) -> str:
+        raise CallDeferred(metadata={'ticket': ticket_id})
+
+    paused = await agent.run('Did order A-100 ship, and has the carrier answered ticket T-200?')
+    assert isinstance(paused.output, DeferredToolRequests)
+    await store.save(paused)
+
+    # The window keeps only the executed tool's return, so the pending call survives in the conversation alone.
+    window = await store.load(paused.conversation_id, limit=1)
+    assert window is not None
+    assert window.deferred_tool_requests == paused.output
+    assert not any(isinstance(message, ModelResponse) for message in window.messages)
+
+    with pytest.raises(UserError, match='Cannot provide a new user prompt'):
+        await agent.run('Do something else', conversation=window)
+
+    # The rejected run recorded nothing, so the stored pause is intact and still resumable.
+    reloaded = await store.load(paused.conversation_id)
+    assert reloaded is not None
+    assert reloaded.deferred_tool_requests == paused.output
+    [call] = reloaded.deferred_tool_requests.calls
+    resumed = await agent.run(
+        conversation=reloaded,
+        deferred_tool_results=DeferredToolResults(calls={call.tool_call_id: 'carrier replied: delivered'}),
+    )
+    assert isinstance(resumed.output, str)
+    returns = [part for message in resumed.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert ('carrier', 'carrier replied: delivered') in [(part.tool_call_id, part.content) for part in returns]
+
+
+async def test_paused_conversation_full_and_paused_response_windows_still_reject() -> None:
+    store = InMemoryConversationStore()
+    agent = Agent(TestModel(), deps_type=type(None))
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file() -> str:
+        return 'deleted'
+
+    paused = await agent.run('Delete it', output_type=[str, DeferredToolRequests])
+    assert isinstance(paused.output, DeferredToolRequests)
+    await store.save(paused)
+
+    full = await store.load(paused.conversation_id)
+    assert full is not None and full.deferred_tool_requests == paused.output
+    with pytest.raises(UserError, match='Cannot provide a new user prompt'):
+        await agent.run('Do something else', conversation=full, output_type=[str, DeferredToolRequests])
+
+    window = await store.load(paused.conversation_id, limit=2)
+    assert window is not None and window.deferred_tool_requests == paused.output
+    with pytest.raises(UserError, match='Cannot provide a new user prompt'):
+        await agent.run('Do something else', conversation=window, output_type=[str, DeferredToolRequests])
+
+
+async def test_windowed_load_of_unpaused_conversation_continues() -> None:
+    store = InMemoryConversationStore()
+    agent = Agent(TestModel(), deps_type=type(None))
+
+    first = await agent.run('Hello')
+    await store.save(first)
+
+    window = await store.load(first.conversation_id, limit=1)
+    assert window is not None and window.deferred_tool_requests is None
+
+    result = await agent.run('Again', conversation=window)
+    assert isinstance(result.output, str)
