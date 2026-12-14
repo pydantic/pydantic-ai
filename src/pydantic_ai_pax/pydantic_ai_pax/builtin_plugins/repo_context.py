@@ -5,7 +5,7 @@ The built-in `repo_context` plugin: the workspace's instruction files, through h
 
 from collections.abc import Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -13,7 +13,7 @@ import anyio
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
-from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
+from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId, InstructionPart
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.coder._instructions import repo_context_sentences
 from pydantic_ai_harness.repo_context import ContextFilePart, ContextSource, RepoContext
@@ -71,14 +71,15 @@ class _InstructionFileSentences(AbstractCapability[DepsT]):
     """
 
     text: str
-    """Static, so it stays in the cached prompt prefix."""
+    id: str | None = field(default='instruction_file_sentences', kw_only=True)
 
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
         # Below `'operator'` authority, `RepoContext` withholds the working directory's file or sends files as data.
-        return self if ctx.workspace.authority == 'operator' else _InstructionFileSentences[DepsT]('')
+        return self if ctx.workspace.authority == 'operator' else replace(self, text='')
 
-    def get_instructions(self) -> str | None:
-        return self.text or None
+    def get_instructions(self) -> InstructionPart:
+        """An append-mode block from the first request on, so `/trust` appends or withdraws it."""
+        return InstructionPart(self.text, name='sentences', on_change='append')
 
 
 class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
@@ -167,7 +168,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             walk_up='repo_root' if settings.walk_up and home_dir is None else None,
             autoload_symlink_roots=[Path(root).expanduser() for root in symlink_roots],
             extra_sources=extra_sources,
-            expose_inventory_tool=settings.inventory_tool,
+            tools=('inventory_agent_context',) if settings.inventory_tool else (),
         )
 
     def _repo_context(self) -> RepoContext[DepsT]:

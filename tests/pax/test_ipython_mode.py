@@ -136,8 +136,20 @@ class _BubblewrapWorkspacePlugin(AbstractCapability[object]):
         return BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(self.root)))
 
 
+def _guidance(messages: list[ModelMessage], info: AgentInfo) -> str:
+    """The instructions, followed by the changes to them appended to the history, as the model sees them."""
+    appended = [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str) and part.content.startswith('<system>')
+    ]
+    return '\n'.join([info.instructions or '', *appended])
+
+
 class _ScriptedRunner:
-    """Scripts tool calls per prompt and records returns, instructions, and visible tool names."""
+    """Scripts tool calls per prompt and records returns, instructions with their appended changes, and visible tool names."""
 
     def __init__(self, calls_by_prompt: dict[str, list[str | tuple[str, dict[str, object]]]]) -> None:
         self.calls_by_prompt = calls_by_prompt
@@ -152,21 +164,21 @@ class _ScriptedRunner:
     def respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[-1]
         assert isinstance(request, ModelRequest)
-        part = request.parts[-1]
+        part = next(part for part in request.parts if isinstance(part, UserPromptPart | ToolReturnPart))
+        guidance = _guidance(messages, info)
         if isinstance(part, UserPromptPart):
             assert isinstance(part.content, str)
             self._active_prompt = part.content
             self._step = 0
-            self.instructions.append(info.instructions or '')
+            self.instructions.append(guidance)
             self.tool_names.append(sorted(tool.name for tool in info.function_tools))
             for tool in info.function_tools:
                 if tool.name == 'run_code' and tool.description is not None:
                     self.run_code_descriptions.append(tool.description)
         else:
-            assert isinstance(part, ToolReturnPart)
             self.results.append(part.content)
         assert self._active_prompt is not None
-        self.step_instructions_by_prompt.setdefault(self._active_prompt, []).append(info.instructions or '')
+        self.step_instructions_by_prompt.setdefault(self._active_prompt, []).append(guidance)
         calls = self.calls_by_prompt[self._active_prompt]
         if self._step < len(calls):
             item = calls[self._step]
@@ -323,9 +335,6 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
-    @pytest.mark.moves_cache_prefix(
-        reason='resuming a conversation on a fresh IPython kernel adds a restart notice to instructions'
-    )
     async def test_resumed_session_with_prior_run_code_warns_model_kernel_was_restarted(
         self, tmp_path: Path, use_shared_kernel: IPythonKernel
     ) -> None:
@@ -360,9 +369,6 @@ class TestIPythonCodeModeBehavior:
         finally:
             await resumed_shell.close('exit')
 
-    @pytest.mark.moves_cache_prefix(
-        reason='a follow-up turn in a fork starts a fresh per-run kernel and adds the restart notice'
-    )
     async def test_fork_after_run_code_warns_model_kernel_was_restarted(
         self, tmp_path: Path, use_shared_kernel: IPythonKernel
     ) -> None:

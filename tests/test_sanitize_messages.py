@@ -820,6 +820,11 @@ _PROVIDER_FILE_URLS = [
     pytest.param('https://Storage.GoogleAPIs.com/bucket/report.pdf', id='storage-mixed-case'),
     pytest.param('//storage.googleapis.com/bucket/report.pdf', id='schemeless-host'),
     pytest.param('bucket/report.pdf', id='schemeless-path'),
+    pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', id='youtube'),
+    pytest.param('https://youtu.be/lCdaVNyHtjU', id='youtube-short'),
+    pytest.param('https://m.youtube.com/watch?v=lCdaVNyHtjU', id='youtube-mobile'),
+    pytest.param('https://WWW.YouTube.com/watch?v=lCdaVNyHtjU', id='youtube-mixed-case'),
+    pytest.param('https://www.\uff59outube.com/watch?v=lCdaVNyHtjU', id='youtube-full-width-letter'),
 ]
 """File URLs some model passes on for its provider to resolve with the application's credentials."""
 
@@ -923,7 +928,7 @@ def test_non_http_file_urls_follow_the_scheme_allowlist(url: str, position: str)
         pytest.param('http://example.com/report.pdf', id='public-http'),
         pytest.param('https://generativelanguage.googleapis.com.example.com/v1beta/files/abc123', id='lookalike-host'),
         pytest.param('https://notstorage.googleapis.com.example.com/bucket/report.pdf', id='lookalike-storage'),
-        pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', id='youtube'),
+        pytest.param('https://www.youtube.com.example.com/watch?v=lCdaVNyHtjU', id='lookalike-youtube'),
     ],
 )
 def test_public_file_urls_are_kept(url: str, position: str):
@@ -980,6 +985,7 @@ class SanitizeOptions(TypedDict, total=False):
     allowed_file_url_force_download: Collection[ForceDownloadMode]
     allow_uploaded_files: bool
     strip_workspace_refs: bool
+    strip_provider_part_state: bool
     resolved_tool_call_ids: Collection[str]
 
 
@@ -1160,6 +1166,107 @@ _ANSWERED_BY = Rewrite(
             ],
         ),
     ),
+)
+
+
+_STRIPPED_PROVIDER_PART_STATE = Sentinel(
+    before=[
+        _request(_prompt('Where am I?')),
+        _response(
+            ThinkingPart(
+                'Hmm.', id='rs_1', signature='sig', provider_name='openai', provider_details={'type': 't', 'item': 1}
+            ),
+            NativeToolCallPart(
+                'code_execution', {'code': 'locate()'}, tool_call_id='ci_1', id='ci_1', provider_name='openai'
+            ),
+            NativeToolReturnPart(
+                'code_execution',
+                {'output': 'Paris'},
+                tool_call_id='ci_1',
+                provider_name='openai',
+                provider_details={'container_id': 'cntr_1'},
+                timestamp=_T,
+            ),
+            NativeToolSearchCallPart(
+                args={'queries': ['locate'], 'extra': 1},  # pyright: ignore[reportArgumentType]
+                tool_call_id='ts_1',
+                id='ts_1',
+                provider_name='anthropic',
+                provider_details={'strategy': 'regex', 'caller': 'x'},
+            ),
+            NativeToolSearchCallPart(args={'queries': ['unanswered']}, tool_call_id='ts_0', provider_name='anthropic'),
+            NativeToolSearchReturnPart(
+                content={'discovered_tools': [{'name': 'get_location'}], 'message': 'Found it.', 'extra': 1},  # pyright: ignore[reportArgumentType]
+                tool_call_id='ts_1',
+                provider_name='anthropic',
+                provider_details={'id': 'tso_1'},
+                timestamp=_T,
+            ),
+            ToolCallPart('get_location', {}, tool_call_id='call-1', id='fc_1', provider_details={'phase': 'p', 'k': 1}),
+            FilePart(BinaryContent(b'png', media_type='image/png'), id='ig_1', provider_details={'k': 1}),
+            SpeechPart(speaker='assistant', transcript='Paris.', id='speech-1', provider_details={'item': 1}),
+        ),
+        _request(ToolReturnPart('get_location', 'Paris', tool_call_id='call-1', timestamp=_T)),
+        _response(TextPart('In Paris.', id='msg_1', provider_details={'phase': 'final_answer', 'citations': []})),
+        _LAST,
+    ],
+    after=[
+        _request(_prompt('Where am I?')),
+        _response(
+            ThinkingPart('Hmm.', signature='sig', provider_name='openai', provider_details={'type': 't'}),
+            NativeToolSearchCallPart(
+                args={'queries': ['locate']},
+                tool_call_id='ts_1',
+                provider_name='anthropic',
+                provider_details={'strategy': 'regex'},
+            ),
+            NativeToolSearchReturnPart(
+                content={'discovered_tools': [{'name': 'get_location'}], 'message': 'Found it.'},
+                tool_call_id='ts_1',
+                provider_name='anthropic',
+                timestamp=_T,
+            ),
+            ToolCallPart('get_location', {}, tool_call_id='call-1', provider_details={'phase': 'p'}),
+            FilePart(BinaryContent(b'png', media_type='image/png')),
+            SpeechPart(speaker='assistant', transcript='Paris.'),
+        ),
+        _request(ToolReturnPart('get_location', 'Paris', tool_call_id='call-1', timestamp=_T)),
+        _response(TextPart('In Paris.', provider_details={'phase': 'final_answer'})),
+        _LAST,
+    ],
+    options={'strip_provider_part_state': True},
+    kept_with={},
+)
+"""Provider state on response parts, which `strip_provider_part_state=True`, as the UI adapters pass, drops."""
+
+_PROVIDER_PART_ID = Rewrite(
+    'reset',
+    "Some providers resolve a part's `id` to an item they stored, such as an OpenAI Responses reasoning item, so with "
+    '`strip_provider_part_state=True`, which the UI adapters pass, it is reset, keeping a `ThinkingPart` id that names a '
+    'kind of thinking. Kept by default, for history the application loads itself.',
+    (_STRIPPED_PROVIDER_PART_STATE,),
+)
+_PROVIDER_PART_DETAILS = Rewrite(
+    'strip',
+    'Can hold references the provider resolves to its own state, such as file citations, and data sent back to it as '
+    'is, so with `strip_provider_part_state=True`, which the UI adapters pass, keys beyond a short list of labels and '
+    'signatures are dropped. Kept by default, for history the application loads itself.',
+    (_STRIPPED_PROVIDER_PART_STATE,),
+)
+_NATIVE_TOOL_PART = Rewrite(
+    'drop',
+    'A native tool part can carry references the provider resolves to its own state, such as a code execution '
+    'container, so with `strip_provider_part_state=True`, which the UI adapters pass, a native call and its return are '
+    'dropped. A tool search call and its return are kept as a pair, as `NativeToolSearchCallPart` says, and one '
+    'without the other is dropped. Kept by default.',
+    (_STRIPPED_PROVIDER_PART_STATE,),
+)
+_NATIVE_TOOL_SEARCH = Rewrite(
+    'strip',
+    'Kept with `strip_provider_part_state=True`, so a tool it revealed can still be called, or approved, on the next '
+    'run, but only with its queries, the names of the tools it found and its no-matches message: extra keys, the '
+    "provider `id` and every `provider_details` key but Anthropic's `strategy` are dropped.",
+    (_STRIPPED_PROVIDER_PART_STATE,),
 )
 
 
@@ -1453,9 +1560,9 @@ POLICY: dict[type, Fields | Dropped] = {
             'audio': _CONVERSATION,
             'interrupted_at_ms': _CONVERSATION,
             'timestamps': _CONVERSATION,
-            'id': _CONVERSATION,
+            'id': _PROVIDER_PART_ID,
             'provider_name': _CONVERSATION,
-            'provider_details': _CONVERSATION,
+            'provider_details': _PROVIDER_PART_DETAILS,
             'part_kind': _KIND,
         }
     ),
@@ -1491,15 +1598,17 @@ POLICY: dict[type, Fields | Dropped] = {
                 'tool_kind': _KIND,
             }
         )
-        for typed_return in (ToolSearchReturnPart, LoadCapabilityReturnPart, NativeToolSearchReturnPart)
+        for typed_return in (ToolSearchReturnPart, LoadCapabilityReturnPart)
     },
     **{
         typed_call: Fields({'tool_name': _KIND, 'args': _CONVERSATION, 'tool_kind': _KIND})
-        for typed_call in (ToolSearchCallPart, LoadCapabilityCallPart, NativeToolSearchCallPart)
+        for typed_call in (ToolSearchCallPart, LoadCapabilityCallPart)
     },
+    NativeToolSearchReturnPart: Fields({'tool_name': _KIND, 'content': _NATIVE_TOOL_SEARCH, 'tool_kind': _KIND}),
+    NativeToolSearchCallPart: Fields({'tool_name': _KIND, 'args': _NATIVE_TOOL_SEARCH, 'tool_kind': _KIND}),
     ToolReturnPart: Fields({'retry': _CONVERSATION, 'answered_by': _ANSWERED_BY, 'part_kind': _KIND}),
     NativeToolReturnPart: Fields(
-        {'provider_name': _CONVERSATION, 'provider_details': _CONVERSATION, 'part_kind': _KIND}
+        {'provider_name': _CONVERSATION, 'provider_details': _PROVIDER_PART_DETAILS, 'part_kind': _NATIVE_TOOL_PART}
     ),
     RetryInfo: Fields({'cause': _CONVERSATION, 'attempt': _CONVERSATION, 'max_retries': _CONVERSATION}),
     RetryFeedbackPart: Fields(
@@ -1714,9 +1823,9 @@ POLICY: dict[type, Fields | Dropped] = {
     TextPart: Fields(
         {
             'content': _CONVERSATION,
-            'id': _CONVERSATION,
+            'id': _PROVIDER_PART_ID,
             'provider_name': _CONVERSATION,
-            'provider_details': _CONVERSATION,
+            'provider_details': _PROVIDER_PART_DETAILS,
             'citations': _CONVERSATION,
             'part_kind': _KIND,
         }
@@ -1750,29 +1859,32 @@ POLICY: dict[type, Fields | Dropped] = {
             ),
             'tool_kind': _CONVERSATION,
             'ui_visibility': _UI_VISIBILITY,
-            'id': _CONVERSATION,
+            'id': _PROVIDER_PART_ID,
             'provider_name': _CONVERSATION,
-            'provider_details': _CONVERSATION,
+            'provider_details': _PROVIDER_PART_DETAILS,
         }
     ),
     ToolCallPart: Fields({'part_kind': _KIND}),
-    NativeToolCallPart: Fields({'part_kind': _KIND}),
+    NativeToolCallPart: Fields({'part_kind': _NATIVE_TOOL_PART}),
     ThinkingPart: Fields(
         {
             'content': _CONVERSATION,
-            'id': _CONVERSATION,
-            'signature': _CONVERSATION,
+            'id': _PROVIDER_PART_ID,
+            'signature': Keep(
+                "The provider's own signature over the thinking, which it checks, kept even with "
+                '`strip_provider_part_state=True`: a client could replay one it was sent anyway.'
+            ),
             'provider_name': _CONVERSATION,
-            'provider_details': _CONVERSATION,
+            'provider_details': _PROVIDER_PART_DETAILS,
             'part_kind': _KIND,
         }
     ),
     FilePart: Fields(
         {
             'content': _CONVERSATION,
-            'id': _CONVERSATION,
+            'id': _PROVIDER_PART_ID,
             'provider_name': _CONVERSATION,
-            'provider_details': _CONVERSATION,
+            'provider_details': _PROVIDER_PART_DETAILS,
             'part_kind': _KIND,
         }
     ),
@@ -2344,3 +2456,14 @@ def test_a_prompt_an_earlier_handoff_forwarded_is_removed_unless_forwarded_again
     refunds.run_sync('Refund me.', message_history=handed_over)
 
     assert ('escalate VIPs' in str(sent[1])) is forward
+
+
+def test_strip_provider_part_state_resets_a_non_string_thinking_id():
+    """A client can send any JSON as a part's id, so a dict id is reset rather than looked up, which would raise."""
+    messages: list[ModelMessage] = [
+        ModelResponse(parts=[ThinkingPart('Hmm.', id={'a': 1}, provider_name='openai')]),  # pyright: ignore[reportArgumentType]
+        ModelRequest(parts=[UserPromptPart('Go on.')]),
+    ]
+    [response, _] = sanitize_messages(messages, strip_provider_part_state=True)
+    assert isinstance(response, ModelResponse)
+    assert response == ModelResponse(parts=[ThinkingPart('Hmm.', provider_name='openai')], timestamp=response.timestamp)
