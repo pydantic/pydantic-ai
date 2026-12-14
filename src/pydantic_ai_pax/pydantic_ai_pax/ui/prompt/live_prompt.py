@@ -6,6 +6,7 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from functools import partial
 from itertools import islice
 
 import anyio
@@ -17,6 +18,7 @@ from termflow.ansi.utils import visible_length
 from termflow.tui.completion import CompleteEvent, Completion, Document
 from termflow.tui.layout import truncate
 
+from pydantic_ai.messages import BinaryContent
 from pydantic_ai_pax.commands import Commands, expand_bare_command, is_command_input
 from pydantic_ai_pax.config.input_bindings import (
     BusyDelivery,
@@ -218,6 +220,9 @@ class LivePrompt:
         self._completion_owner = anyio.Lock()
         self._completion_scope: anyio.CancelScope | None = None
         self._completion_worker = CompletionWorker()
+        self._paste: asyncio.Task[None] | None = None
+        self._pasted_keys: list[tuple[str, str]] | None = None
+        """Keys typed while a paste reads its images, fed in order once they are attached."""
         self._completion_error = ''
         self._opened = False
         self._panel_shown = False
@@ -324,11 +329,14 @@ class LivePrompt:
         While the recall walk lasts, Down still restores that draft, so it is not added twice. Joined, a
         `/command` or `!` line on either side would turn the other into part of the command, or itself into
         prompt text, so the set-aside draft goes to history instead, where Up finds it. A composer a queue
-        action set aside is not joined: sending the draft brings it back whole.
+        action set aside joins the same way, as no Esc remains to bring it back.
         """
-        if self._editing is None:
-            return
-        if self._action_draft is None and self.buffer.history_index is None and (shelved := self._shelved_draft):
+        if self._editing is not None:
+            self._fold_shelved_draft()
+            self._drop_editing()
+
+    def _fold_shelved_draft(self) -> None:
+        if (self._action_draft is not None or self.buffer.history_index is None) and (shelved := self._shelved_draft):
             edit = self.buffer.text.strip()
             joined = '\n'.join(filter(None, [edit, shelved]))
             # A bare `!` edit is a prompt alone, but joined it would send the draft to the shell.
@@ -340,15 +348,39 @@ class LivePrompt:
             else:
                 self.history.append_string(shelved)
                 self.buffer.history.append(shelved)
-        self._drop_editing()
+        # A composer set aside mid-walk keeps its unsent draft in history, where Up finds it.
+        if (action := self._action_draft) is not None and action.history_index is not None and action.saved_draft:
+            self.history.append_string(action.saved_draft)
+            self.buffer.history.append(action.saved_draft)
+        self._action_draft = None
 
-    def take_queued(self) -> list[QueuedPrompt]:
-        """Remove pending entries without changing their IDs, as another session reads this editor next."""
+    def _end_edit(self) -> None:
+        """Return the prompt being edited unchanged, bringing back the composer a queue action set aside."""
         self._edit(None)
-        queued = self.queued_prompts()
-        for entry in queued:
-            self._discard(entry)
-        return queued
+        self.restore_action_draft()
+
+    def hand_off(self) -> tuple[list[QueuedPrompt], bool]:
+        """Clear the session state left here, as another session reads this editor next.
+
+        Returns the queued prompts, with their IDs, and whether a wakeup was pending. Drafts, overlays, completions
+        and unread Ctrl+C, Ctrl+D or rewinds are dropped: they were typed for a screen no longer shown.
+        """
+        self._edit(None)
+        queued, woken = self.queued_prompts(), self._wake_pending
+        self._submissions.clear()
+        self._submitted.clear()
+        self._wake_pending, self._editing_after = False, None
+        self.buffer = PromptBuffer(history=self.buffer.history)
+        self._action_draft, self._shelved_draft = None, ''
+        self._recall_queue, self._recall_target, self._search_target = [], None, None
+        self.notice, self._chord_prefix, self._last_escape = '', '', None
+        self.queue_panel.close()
+        self.delivery.close()
+        self.dismiss_completions()
+        self.calibration.end()
+        if queued:
+            self.queue_changed()
+        return queued, woken
 
     def submit(self, value: str | QueuedPrompt | KeyboardInterrupt | EOFError | PromptRewind) -> None:
         """Publish a submission without ending or replacing the editor."""
@@ -412,7 +444,9 @@ class LivePrompt:
         if not self._submissions and not self.delivery.active:
             self._keep_edit_as_draft()
         self.paint()
-        await self._submitted.wait()
+        while not self._submissions and not self._wake_pending:
+            self._submitted.clear()
+            await self._submitted.wait()
         # What a read returns starts work, whose spinner animates from its first frame, not the next idle one.
         self._animated_at = self.clock()
         self._animate.set()
@@ -438,18 +472,35 @@ class LivePrompt:
         text = text or None
         self.images.retain(self.drafts)
         self.images.notice = ''
+        paths = pasted_paths(text) if text is not None else []
+        if text is not None and not paths:
+            self.buffer.insert(text, paste=True)
+            return
+        self._pasted_keys = []
+        self._paste = asyncio.create_task(
+            self._attach(partial(read_images, paths) if text is not None else clipboard_images)
+        )
+
+    async def _attach(self, read: Callable[[], list[BinaryContent]]) -> None:
+        """Attach the images `read` returns in a worker thread, as a clipboard command or a large image takes a while."""
         try:
-            paths = pasted_paths(text) if text is not None else []
-            if text is not None and not paths:
-                self.buffer.insert(text, paste=True)
-            else:
-                self.buffer.insert(self.images.attach(read_images(paths) if text is not None else clipboard_images()))
-                self.images.notice = ATTACHED.replace('Enter', self.key_label('send'))
+            self.buffer.insert(self.images.attach(await asyncio.to_thread(read)))
+            self.images.notice = ATTACHED.replace('Enter', self.key_label('send'))
         except (OSError, ValueError, NotImplementedError, Image.DecompressionBombError) as exc:
             self.images.paste_failed(exc, clock=self.clock)
+        finally:
+            # Also after an unexpected error, so no key typed meanwhile is lost; closing the editor drops them.
+            keys, self._pasted_keys = self._pasted_keys or [], None
+            self.refresh_completions()
+            for key, data in keys:
+                self.feed(key, data)
+        self.paint()
 
     def feed(self, key: str, data: str = '') -> None:
         """Route editing, completion and interrupts without rendering a widget tree."""
+        if self._pasted_keys is not None:
+            self._pasted_keys.append((key, data))
+            return
         if self.calibration.feed(key, data, draft=self.buffer):
             self.paint()
             return
@@ -692,7 +743,7 @@ class LivePrompt:
 
     def restore_draft(self, text: str) -> None:
         """Replace the draft after a rewind, without editing a queued submission."""
-        self._edit(None)
+        self._end_edit()
         self.buffer.search = None
         self.buffer.history_index = None
         self.buffer.replace(text)
@@ -700,7 +751,7 @@ class LivePrompt:
 
     def append_to_draft(self, text: str) -> bool:
         """Append `text` to the prompt draft after any existing text; `False` when the draft is a `!` or `/` line."""
-        existing = self.buffer.text
+        existing = (self._action_draft or self.buffer).text
         if existing.lstrip().startswith(('!', '/')):
             return False
         if not text:
@@ -726,6 +777,8 @@ class LivePrompt:
         self.buffer.edit(key)
         # Cancelling (or finding nothing) leaves the original text, and with it the edit target.
         self._edit(self._search_target if self.buffer.text == self.buffer.search_original else None)
+        if self.buffer.search is None and self._editing is None and self._action_draft is not None:
+            self._fold_shelved_draft()
 
     def interrupt(self) -> None:
         """Cancel running work, or else drop the draft and signal the reader.
@@ -737,7 +790,7 @@ class LivePrompt:
         if not cancelled:
             self.buffer.replace('')
             self.buffer.search = None
-            self._edit(None)
+            self._end_edit()
             self.submit(KeyboardInterrupt())
         elif (editing := self._editing) is not None:
             # Only Enter saves an edit: the prompt runs unchanged, or is removed if cleared, as Esc leaves it, and Up
@@ -1338,6 +1391,9 @@ class LivePrompt:
                         tasks.cancel_scope.cancel()
         finally:
             self._opened = False
+            if self._paste is not None:
+                self._paste.cancel()
+            self._pasted_keys = None
             self.keys.stop()
             self._completion_worker.close()
             self.console.file = original

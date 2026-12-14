@@ -1685,6 +1685,16 @@ async def test_open_diff_browser_decodes_bracketed_paste_end_to_end(
     assert '\x1b[?2004h' in painted and '\x1b[?2004l' in painted
 
 
+def test_an_editor_closed_by_stopping_skips_the_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.worker_stopping', lambda: True)
+    (tmp_path / 'notes.py').write_text('x = 1\n')
+    ran: list[list[str]] = []
+    browser, events = make_browser(tmp_path, editor_cmd=['nvim'], ran_editors=ran)
+    browser.launch_editor(OpenInEditor(command=('nvim',), path=tmp_path / 'notes.py', line=1))
+    assert ran == [['nvim', '+1', str(tmp_path / 'notes.py')]]
+    assert events == []
+
+
 def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -> None:
     (tmp_path / 'src').mkdir()
     (tmp_path / 'src' / 'a:1.py').write_text('')
