@@ -488,7 +488,10 @@ def work_log_record(key: str) -> WorkLogRecord:
 
 
 async def test_a_conversation_change_without_saved_sessions_keeps_the_in_memory_log() -> None:
-    """Without saved sessions the work log lives in memory: a conversation change keeps it, with no file to read again."""
+    """Without saved sessions the work log lives in memory: a conversation change keeps it, with no file to read again.
+
+    Not a VCR test: no model request is made, and a cassette can't show whether the in-memory log is read again.
+    """
     loaded = make_plugin(Transcript(messages=[]), strategy='reset')
     assert isinstance(loaded.plugin, CompactionPlugin)
     store = loaded.plugin.work_log.store
