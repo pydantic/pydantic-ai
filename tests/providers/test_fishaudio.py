@@ -36,8 +36,10 @@ def test_fishaudio_provider_explicit_key_secret_and_base_url() -> None:
 async def test_fishaudio_provider_passes_http_client_through() -> None:
     async with httpx2.AsyncClient() as http_client:
         provider = FishAudioProvider(api_key='api-key', http_client=http_client)
-        assert provider.client is http_client
-        assert provider._own_http_client is None  # pyright: ignore[reportPrivateUsage]
+        async with provider:
+            assert provider.client is http_client
+            assert not http_client.is_closed
+        assert not http_client.is_closed
 
 
 async def test_fishaudio_provider_reentry_recreates_http_client() -> None:

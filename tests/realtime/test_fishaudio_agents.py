@@ -25,6 +25,7 @@ from inline_snapshot import snapshot
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, Tool
+from pydantic_ai._http import AsyncHTTPClient
 from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import (
     AudioUrl,
@@ -416,7 +417,7 @@ async def test_profile_flags_are_honest() -> None:
 
 
 def test_model_rejects_foreign_provider() -> None:
-    class _ForeignProvider(Provider[Any]):
+    class _ForeignProvider(Provider[AsyncHTTPClient]):
         @property
         def name(self) -> str:
             return 'foreign'
@@ -426,7 +427,7 @@ def test_model_rejects_foreign_provider() -> None:
             raise NotImplementedError
 
         @property
-        def client(self) -> Any:
+        def client(self) -> AsyncHTTPClient:
             raise NotImplementedError
 
     with pytest.raises(UserError, match='requires a `FishAudioProvider`'):
@@ -1303,7 +1304,7 @@ async def test_client_tools_parallel_fire_and_forget_failure_and_native_tools(mo
     called: list[str] = []
 
     @agent.tool_plain
-    async def get_price(sku: str) -> dict[str, Any]:
+    async def get_price(sku: str) -> dict[str, int]:
         """Return price."""
         called.append(f'price:{sku}')
         return {'price': 42}
@@ -1728,11 +1729,11 @@ class _FakeAudioSource:
     def __init__(self, sample_rate: int, num_channels: int) -> None:
         self.sample_rate = sample_rate
         self.num_channels = num_channels
-        self.frames: list[Any] = []
+        self.frames: list[rtc.AudioFrame] = []
         self.closed = False
         self.fail_capture = False
 
-    async def capture_frame(self, frame: Any) -> None:
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         if self.fail_capture:
             raise RuntimeError('capture error')
         self.frames.append(frame)
@@ -1743,7 +1744,7 @@ class _FakeAudioSource:
 
 
 class _FakeTrack:
-    def __init__(self, kind: Any, *, sid: str | None = None) -> None:
+    def __init__(self, kind: rtc.TrackKind.ValueType, *, sid: str | None = None) -> None:
         self.kind = kind
         self.sid = sid
 
@@ -1764,7 +1765,9 @@ class _FakeParticipant:
         self.attributes = attributes or {}
         self.track_publications = {f'pub_{i}': _FakePub(t) for i, t in enumerate(tracks or [])}
         self.published_data: list[tuple[bytes, bool, str]] = []
-        self.published_tracks: list[Any] = []
+        self.published_tracks: list[
+            tuple[rtc.LocalAudioTrack | tuple[str, str, _FakeAudioSource], rtc.TrackPublishOptions | None]
+        ] = []
         self.fail_data = False
         self.fail_publish = False
 
@@ -1773,7 +1776,11 @@ class _FakeParticipant:
             raise PublishDataError('data error')
         self.published_data.append((payload, reliable, topic))
 
-    async def publish_track(self, track: Any, options: Any = None) -> None:
+    async def publish_track(
+        self,
+        track: rtc.LocalAudioTrack | tuple[str, str, _FakeAudioSource],
+        options: rtc.TrackPublishOptions | None = None,
+    ) -> None:
         if self.fail_publish:
             raise PublishTrackError('no mic')
         self.published_tracks.append((track, options))
@@ -1845,7 +1852,7 @@ class _FakeRoom:
     def unregister_text_stream_handler(self, topic: str) -> None:
         self.text_handlers.pop(topic, None)
 
-    async def connect(self, url: str, token: str, options: Any = None) -> None:
+    async def connect(self, url: str, token: str, options: rtc.RoomOptions | None = None) -> None:
         if self.connect_exc is not None:
             raise self.connect_exc
         self.connected_args = (url, token, options)
@@ -1854,7 +1861,7 @@ class _FakeRoom:
         self.disconnected = True
 
 
-def _fake_create_audio_track(name: str, src: Any) -> tuple[str, str, Any]:
+def _fake_create_audio_track(name: str, src: _FakeAudioSource) -> tuple[str, str, _FakeAudioSource]:
     return ('track', name, src)
 
 
@@ -3598,10 +3605,13 @@ async def test_deeply_nested_json_recursion_error_is_recoverable(monkeypatch: py
         return real_loads(raw, *args, **kwargs)
 
     monkeypatch.setattr(rt_fish.json, 'loads', _fail_nested)
-    assert rt_fish._parse_json_or_str('[[[1]]]') == '[[[1]]]'  # pyright: ignore[reportPrivateUsage]
 
     transport = FakeLiveKitTransport()
     conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_deep')
+    await conn.send(ToolResult(tool_call_id='c_deep', output='[[[1]]]'))
+    assert ('client-event', {'type': 'client_tool.result', 'callId': 'c_deep', 'result': '[[[1]]]'}) in (
+        transport.published_data
+    )
     transport.push(_DataEvent(topic='agent-event', payload=b'[[[1]]]'))
     transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
     flat = [ev for frame in [f async for f in conn.frames()] for ev in frame]
@@ -4014,7 +4024,7 @@ async def test_livekit_transport_capture_frame_exception_wraps_as_transport_erro
     source = transport._audio_source  # pyright: ignore[reportPrivateUsage]
     assert source is not None
 
-    async def _boom(_frame: Any) -> None:
+    async def _boom(_frame: rtc.AudioFrame) -> None:
         raise Exception('ffi capture failed')
 
     monkeypatch.setattr(source, 'capture_frame', _boom)
