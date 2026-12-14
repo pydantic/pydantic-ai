@@ -941,6 +941,9 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('`SubAgents(task_control=TaskControl())` attaches one to each task run it starts')
     ),
     '_WorkerLink': CapabilityCase(Anonymous('`SubAgentWorker` attaches one to each task run it serves')),
+    '_ChildToolCallBudget': CapabilityCase(
+        Anonymous('`SubAgents` attaches one to each managed child run with its own `tool_calls_limit`')
+    ),
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
     ),
