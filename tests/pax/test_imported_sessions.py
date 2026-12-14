@@ -891,6 +891,74 @@ def test_claude_code_import_keeps_a_message_queued_last(tmp_path: Path) -> None:
     assert last.parts[0].content == 'Also this'
 
 
+COLLAPSED_KINDS = (
+    'skill_listing',
+    'agent_listing_delta',
+    'deferred_tools_delta',
+    'mcp_instructions_delta',
+    'environment',
+    'model',
+    'session_context',
+)
+
+
+def test_claude_code_import_collapses_configuration_attachments(tmp_path: Path) -> None:
+    """Each setup listing imports as a one-line note; not VCR: it parses a local transcript and makes no model request."""
+    entries = [claude_entry('u1', None, 'user', 'Start')]
+    parent = 'u1'
+    for kind in [*COLLAPSED_KINDS, 'instructions']:
+        uuid = f'x-{kind}'
+        rendered = f'<system-reminder>\nThe following {kind} are available: demo\n</system-reminder>'
+        entries.append(claude_attachment(uuid, parent, {'type': kind}, rendered))
+        parent = uuid
+    entries.append(claude_attachment('empty', parent, {'type': 'skill_listing'}))
+    path = write_jsonl(tmp_path / 'config.jsonl', entries)
+    imported = [
+        context(p)
+        for m in claude_code_sessions.messages(path)
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if is_imported_context(p)
+    ]
+    imported = [(kind, body) for kind, body in imported if not kind.startswith('import_')]
+    assert imported == (
+        [
+            (
+                'skill_listing',
+                "Claude Code's harness listed its skills here, for its own setup; none of it applies in Pax.",
+            ),
+            (
+                'agent_listing_delta',
+                "Claude Code's harness listed its sub-agent types here, for its own setup; none of it applies in Pax.",
+            ),
+            (
+                'deferred_tools_delta',
+                "Claude Code's harness listed its deferred tools here, for its own setup; none of it applies in Pax.",
+            ),
+            (
+                'mcp_instructions_delta',
+                "Claude Code's harness listed its MCP servers' instructions here, for its own setup; none of it applies in Pax.",
+            ),
+            (
+                'environment',
+                "Claude Code's harness listed its environment (working directory, platform) here, for its own setup; none of it applies in Pax.",
+            ),
+            (
+                'model',
+                "Claude Code's harness listed the model it ran here, for its own setup; none of it applies in Pax.",
+            ),
+            (
+                'session_context',
+                "Claude Code's harness listed its session context here, for its own setup; none of it applies in Pax.",
+            ),
+            (
+                'instructions',
+                '<system-reminder>\nThe following instructions are available: demo\n</system-reminder>',
+            ),
+        ]
+    )
+
+
 def test_claude_code_import_skips_a_queued_command_with_no_text(tmp_path: Path) -> None:
     """A background task's or a peer's queued command with nothing to show the model adds nothing to the history."""
     start = [
@@ -2390,7 +2458,9 @@ def test_claude_code_attachments_become_data_parts(tmp_path: Path, attachment: s
     assert is_imported_context(part) and imported_kind(part) == attachment and not is_typed_prompt(part)
     assert type(part) is cls and isinstance(part, ImportedPart)
     assert part.source == ImportedSource('Claude Code') and part.source.authority == 'none'
-    assert part.model_content() == body and part.type == attachment
+    assert part.type == attachment
+    if attachment not in COLLAPSED_KINDS:
+        assert part.model_content() == body
 
 
 def test_claude_code_messages_of_its_own_become_data_parts(tmp_path: Path) -> None:

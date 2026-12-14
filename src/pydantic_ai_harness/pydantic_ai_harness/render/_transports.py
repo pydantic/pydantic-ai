@@ -45,6 +45,8 @@ from ._compat import (
     model_settings_to_json,
     prepare_function_call_params,
     resolve_mcp_tool_for_definition,
+    serialized_with_history_processed,
+    split_history_processed,
     to_json_object,
 )
 
@@ -281,7 +283,8 @@ class RenderCapabilityOperationTransport(Generic[AgentDepsT], RenderJSONTranspor
     def dump(self, params: CapabilityOperationParams) -> JSONObject:
         payload = _CapabilityOperationPayload(
             arguments=dump_json_object(dict[str, object], params.arguments),
-            run_context=self._context_codec.dump(params.run_context),
+            # The flag sits beside the codec's own keys, which `load` splits off before the codec reads them.
+            run_context=serialized_with_history_processed(self._context_codec.dump(params.run_context), params),
             model_id=params.model_id,
         )
         return dump_json_object(_CapabilityOperationPayload, payload)
@@ -289,10 +292,12 @@ class RenderCapabilityOperationTransport(Generic[AgentDepsT], RenderJSONTranspor
     def load(self, payload: JSONObject, *, runtime: object) -> CapabilityOperationParams:
         del runtime
         decoded = load_json_type(_CapabilityOperationPayload, payload)
+        run_context, history_processed = split_history_processed(decoded.run_context)
         return CapabilityOperationParams(
-            self._context_codec.load(decoded.run_context),
+            self._context_codec.load(run_context),
             arguments=load_json_object(decoded.arguments),
             model_id=decoded.model_id,
+            history_processed=history_processed,
         )
 
 
