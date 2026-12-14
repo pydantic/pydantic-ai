@@ -1743,7 +1743,9 @@ can search what compaction dropped from the current conversation only; while `co
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
 yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
 those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
-and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+and its context warning off. Its `threshold`, `threshold_tokens`, `protected_tokens` and `context_window` also
+bound the web orchestrator's chat, which truncates whatever the `strategy`, and at the defaults while the plugin
+is off (see **Its conversation** under the web plugin). Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
 choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
 terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,

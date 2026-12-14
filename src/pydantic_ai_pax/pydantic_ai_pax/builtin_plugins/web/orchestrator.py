@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 HISTORY = 'orchestrator.json'
 """The conversation's file in Pax's state directory."""
 
-REPLACE_RETRIES = (0.05, 0.1, 0.2, 0.4) if sys.platform == 'win32' else ()
+_REPLACE_RETRIES = (0.05, 0.1, 0.2, 0.4) if sys.platform == 'win32' else ()
 """Seconds to wait before each new try at replacing the file another process holds open, which only Windows refuses."""
 
 INSTRUCTIONS = """\
@@ -130,7 +130,7 @@ def _replace(path: Path, data: bytes) -> None:
     try:
         with os.fdopen(descriptor, 'wb') as file:
             file.write(data)
-        for delay in REPLACE_RETRIES:
+        for delay in _REPLACE_RETRIES:
             try:
                 os.replace(name, path)
                 return

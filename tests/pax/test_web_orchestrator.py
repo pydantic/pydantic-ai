@@ -403,7 +403,7 @@ def test_a_save_retries_a_file_another_process_holds_open(tmp_path: Path, monkey
         replace(source, target)
 
     monkeypatch.setattr(os, 'replace', sharing_violation)
-    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.orchestrator.REPLACE_RETRIES', (0, 0))
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.orchestrator._REPLACE_RETRIES', (0, 0))
     write_saved(path, [ModelRequest(parts=[UserPromptPart(content='kept')])], revision=None)
     saved = read_saved(path)
     assert prompt_of(saved.messages) == 'kept'

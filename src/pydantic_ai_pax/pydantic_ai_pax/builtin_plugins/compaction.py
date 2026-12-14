@@ -84,6 +84,7 @@ from pydantic_ai_pax.plugins import (
     SessionStart,
     TaskProgress,
     TurnEnd,
+    enabled_settings,
 )
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
@@ -91,6 +92,9 @@ from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
 from pydantic_ai_pax.ui.rendering.status import Status
+
+NAME = 'compaction'
+"""The plugin's id, as `/plugins` lists it."""
 
 
 class CompactionSettings(BaseModel):
@@ -493,12 +497,7 @@ def build_threshold(config: CompactionSettings) -> CompactionThreshold | Fallbac
 
 def configured_settings(plugins: PluginCatalog | None) -> CompactionSettings:
     """The `compaction` plugin's saved settings while it is on, for another plugin's agent; the defaults otherwise."""
-    rows = plugins.listing() if plugins is not None else []
-    row = next((row for row in rows if row.name == 'compaction' and row.status == 'on'), None)
-    if row is None or row.settings is None:
-        return CompactionSettings()
-    # Validated again rather than checked with `isinstance`: `/plugins reload` makes a new settings class.
-    return CompactionSettings.model_validate(row.settings.model_dump())
+    return enabled_settings(plugins, NAME, CompactionSettings) or CompactionSettings()
 
 
 @dataclass
