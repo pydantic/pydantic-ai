@@ -196,7 +196,7 @@ def test_workers_stream_steer_and_control(make_web: MakeWeb) -> None:
         # For HTTP callers, resume still asks the agent, as `/tasks resume` does; the page prompts instead.
         assert web_.post(f'/api/tasks/{task_id}/resume').status_code == 204
         receive_until(socket, TurnEnded)
-        assert prompts(web_.shell.session.messages)[-1] == resume_prompt(owner.records[task_id], 'delegate_task')
+        assert prompts(web_.shell.session.messages)[-1] == resume_prompt(owner.records[task_id], tool='delegate_task')
 
         assert web_.post('/api/input', {'text': 'stop me'}).json() == {'menu': None}
         messages, _ = receive_until(socket, TaskItems)

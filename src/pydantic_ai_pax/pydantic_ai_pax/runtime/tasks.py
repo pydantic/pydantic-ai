@@ -178,7 +178,7 @@ def question_row(event: AgentStreamEvent) -> Text | None:
     return row
 
 
-def resume_prompt(record: DelegationTask, tool: str) -> str:
+def resume_prompt(record: DelegationTask, *, tool: str) -> str:
     """What asks the agent to resume a task with its delegate `tool`, once the user has allowed it to."""
     return (
         f'Resume task {record.id} using {tool} with agent_name={record.agent_name!r}, '
@@ -705,7 +705,7 @@ class Tasks:
         stopped = record.user_stopped
         await self.owner.allow_resume(record.id)
         try:
-            self.send_input(resume_prompt(record, self.delegate_tool()))
+            self.send_input(resume_prompt(record, tool=self.delegate_tool()))
         except RuntimeError:
             # The shell's line-mode prompt takes no input: the user's stop still holds.
             record.user_stopped = stopped

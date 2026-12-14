@@ -1574,7 +1574,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         await self.tasks.owner.allow_resume(record.id)
         if self.editor is None:
             return f'Task {record.id} may now be resumed with {self.tasks.delegate_tool()}(resume={record.id!r}).'
-        self.editor.submit(resume_prompt(record, self.tasks.delegate_tool()))
+        self.editor.submit(resume_prompt(record, tool=self.tasks.delegate_tool()))
         return f'Resume requested for task {record.id[:8]}.'
 
     async def prompt_task(self, record: DelegationTask, text: str) -> None:
