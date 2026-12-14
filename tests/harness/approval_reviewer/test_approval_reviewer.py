@@ -661,6 +661,21 @@ class TestRunSettings:
         assert ran == ['danger:1']
         assert seen == [{'openai_store': False}]
 
+    async def test_a_review_on_its_own_model_does_not_inherit_the_runs_settings(self) -> None:
+        seen: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.model_settings)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        ran: list[str] = []
+        agent = _agent(_reviewer(FunctionModel(respond)), outer=_outer_model(_danger()), ran=ran)
+
+        await agent.run('go', model_settings=OpenAIResponsesModelSettings(openai_store=False))
+
+        assert ran == ['danger:1']
+        assert seen == [None]
+
 
 class TestReviewOneCall:
     async def test_review_answers_for_one_call_and_tools_empty_leaves_the_approval_flow_alone(self) -> None:

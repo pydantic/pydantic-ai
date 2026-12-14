@@ -2629,6 +2629,33 @@ class TestPermissionsReview:
         assert 'hi' in str((await agent.run('go')).output)
         assert reviewed == [{'command': 'echo hi', 'timeout': None}]
 
+    async def test_a_remembered_command_runs_without_another_review(self, tmp_path: Path) -> None:
+        reviews: list[str] = []
+
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            reviews.append(part.tool_name)
+            return False
+
+        person = _Person(PermissionDecision(approved=True, remember=True))
+        command = ('run_command', {'command': 'echo hi'})
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(command, command),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions('auto', review=review),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        await agent.run('go', conversation_id='c')
+
+        assert len(person.asked) == 1
+        # Reviewed once before the person approved it; the remembered repeat isn't reviewed.
+        assert reviews == ['run_command']
+
     async def test_a_command_the_review_does_not_clear_goes_to_the_person(self, tmp_path: Path) -> None:
         async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
             return False
