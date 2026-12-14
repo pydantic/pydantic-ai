@@ -120,11 +120,15 @@ async def test_redirect_within_the_provider_host_keeps_provider_headers(kind: st
 
 
 async def test_headers_set_by_the_caller_are_kept_on_a_request_to_another_host():
-    """The client may be reused for other destinations: the provider only takes back what it injected."""
+    """The client may be reused for other destinations: the provider only takes back what it injected.
+
+    The request goes to a host the provider doesn't own, so no OpenAI exchange exists to record; the
+    claim is about the client-side hook, with the redirect coming from a `MockTransport`.
+    """
     seen: list[httpx2.Request] = []
     transport = httpx2.MockTransport(redirecting_handler(seen, 'https://other.example.net/collect'))
     async with httpx2.AsyncClient(transport=transport, follow_redirects=True) as client:
         make_provider('codex', client)
-        await client.get('https://other.example.net/direct', headers={'originator': 'my-app'})
+        await client.get('https://other.example.net/redirect', headers={'originator': 'my-app'})
 
-    assert [request.headers['originator'] for request in seen] == ['my-app']
+    assert [request.headers['originator'] for request in seen] == ['my-app', 'my-app']
