@@ -106,6 +106,7 @@ from .._instructions import (
     advance_instruction_window,
     instruction_window_start,
     is_lowered_statement,
+    loaded_instruction_id,
     window_boundary_index,
 )
 from .._json_schema import (
@@ -2368,6 +2369,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 messages,
                 inline_system=inline_system,
                 prefix=model_request_parameters.instruction_parts if model_request_parameters is not None else None,
+                restate_changed=self.profile.get('restates_changed_instructions_last', False),
             )
         messages = _drop_capability_load_deltas(messages)
 
@@ -5958,7 +5960,11 @@ def _render_append_blocks(params: ModelRequestParameters) -> ModelRequestParamet
 
 
 def _project_instruction_state(
-    messages: Sequence[ModelMessage], *, inline_system: bool, prefix: list[InstructionPart] | None
+    messages: Sequence[ModelMessage],
+    *,
+    inline_system: bool,
+    prefix: list[InstructionPart] | None,
+    restate_changed: bool = False,
 ) -> list[ModelMessage]:
     """Render instruction changes as `SystemPromptPart`s, and the current window's instructions as they're sent.
 
@@ -5981,6 +5987,12 @@ def _project_instruction_state(
     `prefix` (the request's instruction parts), so those requests get their `instructions` rendered from it,
     tagged, for the adapters that read a request's instructions from history rather than from the request
     parameters.
+
+    With `restate_changed`, the last request also gets the current text of each block that has changed in the window,
+    request-scoped so it goes last and the next request doesn't carry it. It's built from the history alone, so every
+    request restates the same text, and the stored history never holds it. A block at `'operator'` authority is
+    restated as the system message its change was rendered as, and one below it as the framed data at its own
+    authority, so a restatement is never louder than the change it repeats.
     """
     current_start = instruction_window_start(messages)
     rendered_prefix = InstructionPart.join(_render_append_parts(prefix)) if prefix else None
@@ -6007,6 +6019,8 @@ def _project_instruction_state(
         opened_at = window_boundary_index(message) if index == current_start else -1
         for part_index, part in enumerate(message.parts):
             in_loads_window = (index, part_index) >= loads_start
+            # An operator-authority statement of a block that was lowered ends it, so it isn't restated again.
+            lowered.supersede(part)
             if is_lowered_statement(part):
                 parts.extend(_project_lowered_statement(part, lowered, in_window=in_loads_window, message=message))
             elif in_loads_window and loaded.tracks(part):
@@ -6014,6 +6028,9 @@ def _project_instruction_state(
                 # effect until the compaction that ends the load.
                 text = part.render(inline_system=inline_system, previous=loaded.apply(part))
                 parts.append(SystemPromptPart(content=text, timestamp=message.timestamp or _utils.now_utc()))
+                # The load owns the block now: what the prefix's window last said of it is superseded.
+                assert part.id is not None
+                values.values.pop(part.id, None)
             elif not isinstance(part, InstructionDeltaPart):
                 if in_loads_window:
                     loaded.observe(part)
@@ -6036,7 +6053,64 @@ def _project_instruction_state(
         if parts != list(message.parts) or instructions != message.instructions:
             message = replace(message, parts=parts, instructions=instructions)
         projected.append(message)
-    return projected
+    return _restate_on_last_request(
+        projected, values, window, loaded, lowered, enabled=restate_changed, inline_system=inline_system
+    )
+
+
+def _restate_on_last_request(
+    messages: list[ModelMessage],
+    values: InstructionValues,
+    window: InstructionBaselinePart | None,
+    loaded: LoadedInstructionValues,
+    lowered: LoweredInstructions,
+    *,
+    enabled: bool,
+    inline_system: bool,
+) -> list[ModelMessage]:
+    """`messages` with request-scoped parts at the end of the last request that restate each block that has changed.
+
+    A block back at the value its window opened with, or withdrawn, restates nothing, and a loaded capability's block
+    is restated once a change has followed its first statement. The blocks at `'operator'`
+    authority share one system message; each lowered one is its own framed part. `messages` itself when there's nothing
+    to restate, when it's not `enabled`, or when the history ends in a response.
+    """
+    if not enabled or not messages or not isinstance(request := messages[-1], ModelRequest):
+        return messages
+    opening = InstructionValues.at(window).values
+    timestamp = request.timestamp or _utils.now_utc()
+    operator = [
+        InstructionDeltaPart(id=instruction_id, content=content).render(inline_system=inline_system)
+        for instruction_id, content in values.values.items()
+        if content is not None and content != opening.get(instruction_id)
+    ]
+    # A loaded capability's block has no window to open with, so it's restated once it has changed after its first statement.
+    operator.extend(
+        InstructionDeltaPart(id=loaded_instruction_id(capability_id), content=content).render(
+            inline_system=inline_system
+        )
+        for capability_id, content in loaded.values.items()
+        if capability_id in loaded.restated and content is not None
+    )
+    restated: list[SystemPromptPart | CapabilityPart] = []
+    if operator:
+        restated.append(SystemPromptPart('\n\n'.join(operator), timestamp=timestamp, scope='request'))
+    restated.extend(_restated_lowered_instructions(lowered, timestamp))
+    return [*messages[:-1], replace(request, parts=[*request.parts, *restated])] if restated else messages
+
+
+def _restated_lowered_instructions(
+    lowered: LoweredInstructions, timestamp: datetime
+) -> list[SystemPromptPart | CapabilityPart]:
+    """The request-scoped parts that restate each lowered block that has changed, framed at its own authority."""
+    restated: list[SystemPromptPart | CapabilityPart] = []
+    for instruction_id, (content, authority) in lowered.values.items():
+        if instruction_id not in lowered.changed:
+            continue
+        statement = InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
+        for part in lowered_instruction_statement(statement, restated=False, timestamp=timestamp):
+            restated.append(replace(part, scope='request') if isinstance(part, CapabilityPart) else part)
+    return restated
 
 
 def _project_lowered_statement(

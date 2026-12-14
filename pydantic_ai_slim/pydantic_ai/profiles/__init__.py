@@ -336,6 +336,26 @@ class ModelProfile(TypedDict, total=False):
     system prompt on every later request.
     """
 
+    restates_changed_instructions_last: bool
+    """Whether the model follows an appended instruction change only when its current text also comes last. Default: `False`.
+
+    An instruction with [`on_change='append'`][pydantic_ai.messages.InstructionPart.on_change] keeps its first value
+    in the cached prefix and delivers each change later in the conversation. A model that weighs the start of the
+    request most can keep following the first value. When this is `True`, `Model.prepare_messages` also ends each
+    request with the current text of every instruction that has changed since its window opened, framed as the change
+    itself was: a system message for an instruction at `'operator'` authority, and, for a capability's instructions
+    below it, the same framed data at the same authority as their change. Nothing before the first change, and
+    nothing once the instruction is back to the value the window opened with.
+
+    The restatement is built again for each request and never stored, so the history stays append-only and the
+    prefix up to it is the same on every request.
+
+    Set for Ministral on Mistral's own API. Measured 2026-11-30/12-01: an appended instruction change held 0/8
+    there, because the change arrives as a native mid-conversation system message that loses to the leading system
+    prompt, and 8/8 with the restatement (Ministral 14B; n=8 per arm). Ministral through OpenRouter, where the change
+    arrives as a user-turn block, didn't need it.
+    """
+
     supports_mid_conversation_effort: bool
     """Whether the provider's API can change the thinking effort from a point in the conversation onward. Default: `False`.
 

@@ -522,6 +522,9 @@ class LoadedInstructionValues:
     _changed: set[str] = field(default_factory=set[str], repr=False)
     """The capabilities whose value an instruction change delivered, rather than their load return."""
 
+    restated: set[str] = field(default_factory=set[str], repr=False)
+    """The capabilities whose block an instruction change stated again after an earlier one was in effect."""
+
     _authorities: dict[str, Authority] = field(default_factory=dict[str, Authority], repr=False)
     """The authority of each loaded capability's block as an instruction change last delivered it."""
 
@@ -576,6 +579,7 @@ class LoadedInstructionValues:
                 if isinstance(block, InstructionPart) and (capability_id := _loaded_block_capability_id(block.id)):
                     self.values.pop(capability_id, None)
                     self._changed.discard(capability_id)
+                    self.restated.discard(capability_id)
                     self._unstated.pop(capability_id, None)
                     # The load no longer owns the block, so a later load of the capability counts again.
                     self._loads.forget(capability_id)
@@ -592,6 +596,7 @@ class LoadedInstructionValues:
             # Only a load return from an earlier version, or in a realtime session, carries the instructions.
             self.values[capability_id] = part.instructions if isinstance(part, LoadCapabilityReturnPart) else None
             self._changed.discard(capability_id)
+            self.restated.discard(capability_id)
             self._unstated.pop(capability_id, None)
         return loaded
 
@@ -608,6 +613,8 @@ class LoadedInstructionValues:
         """
         capability_id = _changed_capability_id(change)
         previous = self.values[capability_id] if capability_id in self._changed else None
+        if previous is not None:
+            self.restated.add(capability_id)
         self.values[capability_id] = change.content
         self._authorities[capability_id] = change.authority
         self._changed.add(capability_id)
@@ -839,6 +846,9 @@ class LoweredInstructions:
     )
     """Each block's text and authority, by id. A withdrawn block isn't in it."""
 
+    changed: set[InstructionId] = field(default_factory=set[InstructionId])
+    """The blocks stated again after an earlier statement was in effect."""
+
     @classmethod
     def of(cls, messages: Sequence[ModelMessage]) -> LoweredInstructions:
         """The values at the end of `messages`."""
@@ -852,9 +862,17 @@ class LoweredInstructions:
         """Fold in a statement `is_lowered_statement` accepted, returning whether an earlier one was in effect."""
         assert change.id is not None
         restated = self.values.pop(change.id, None) is not None
+        if restated:
+            self.changed.add(change.id)
         if change.content is not None:
             self.values[change.id] = (change.content, change.authority)
         return restated
+
+    def supersede(self, part: ModelRequestPart | ModelResponsePart) -> None:
+        """Forget the block `part` takes over, if it's a statement at `'operator'` authority for a lowered block's id."""
+        if isinstance(part, InstructionDeltaPart) and part.id in self.values and not is_lowered_statement(part):
+            self.values.pop(part.id)
+            self.changed.discard(part.id)
 
 
 def restated_lowered_instructions(
