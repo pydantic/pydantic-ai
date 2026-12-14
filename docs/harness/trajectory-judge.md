@@ -41,7 +41,7 @@ The judge delivers exactly one verdict per evaluation, as its output type:
 - `AllGood`: the run is on track; nothing happens.
 - `Steer(message=...)`: the run needs correction. The message is enqueued into the running conversation ([`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue]) and delivered on the next model request, attributed to the judge (see [How steering is framed](#how-steering-is-framed)).
 
-    The steering stays in the conversation (the default `scope='conversation'`), so the correction keeps applying on later requests. Later evaluations show earlier steering to the judge, so it can tell whether the agent followed it. To observe steering, use `on_verdict` (see [Observability](#observability)).
+    The steering stays in the conversation (the default `scope='conversation'`), so the correction keeps applying on later requests. Later evaluations show earlier steering to the judge, so it can tell whether the agent followed it. To observe steering, use `on_verdict` (see [Telemetry](#telemetry)).
 
 Steering is the judge's output, not a tool it calls, so each evaluation ends in exactly one verdict.
 
@@ -66,7 +66,7 @@ print(result.output)
 
 ## How steering is framed
 
-The judge's message is user-channel data, not a system prompt, because a model wrote it after reading the run's tool results. It goes out with a note in the application's voice saying the trajectory judge wrote it, not the user or the application, and telling the model to follow it unless it conflicts with your instructions or the user's request. A second line in the application's voice, a `JudgeScopePart`, says tool calls still need the user's request, even when the feedback asks for one. On models that accept system messages mid-conversation, that line follows the feedback; on the rest, the application's notes are all sent as framed text ahead of the feedback, so the line comes before it.
+The judge's message is user-channel data, not a system prompt, because a model wrote it after reading the run's tool results: [text gets the authority of whoever wrote it](../capabilities/custom.md#where-the-content-came-from), and a model's is `'none'` even when you configured the judge. It goes out with a note in the application's voice saying the trajectory judge wrote it, not the user or the application, and telling the model to follow it unless it conflicts with your instructions or the user's request. A second line in the application's voice, a `JudgeScopePart`, says tool calls still need the user's request, even when the feedback asks for one. On models that accept system messages mid-conversation, that line follows the feedback; on the rest, the application's notes are all sent as framed text ahead of the feedback, so the line comes before it.
 
 Text in the message that imitates a framing tag is marked as written by the judge. A `<judge_feedback>` element the judge didn't send, such as one forged in a tool result, is marked as not from the judge.
 
@@ -76,6 +76,7 @@ The UI adapters leave capability parts out of the history they send to a fronten
 
 - `every` counts model requests within the run; the judge evaluates on each multiple.
 - `window` bounds what each evaluation sees: the transcript is clamped to its most recent `window` tokens (estimated at ~4 characters per token), so per-evaluation cost stays bounded no matter how long the run gets. When the transcript is longer than that, the request that started the current run (its user prompts before the agent's first response) is kept at the top, truncated to half the window if it is longer, and the rest of the window holds the most recent trajectory. The judge can then compare the latest work against what was asked even after large tool results. Earlier runs passed as `message_history` are included ahead of it while they fit, and are the first to be dropped.
+- The transcript is the judge's own record of the run, kept on every model request as the request hooks left it. History that compaction or a `prune_tool_result` call rewrites after that request still reaches the judge as it was, and a compaction summary shows as a `compaction` entry.
 - At most one evaluation per judge is in flight at a time. A cadence tick that finds the previous evaluation still running is skipped, so a slow judge falls behind rather than piling up concurrent calls.
 - Each evaluation is in-flight work the run owns ([`ctx.in_flight`](../capabilities/custom.md#in-flight-work)), cancelled if still running when the run ends: its steering would have nowhere to go.
 
@@ -152,7 +153,9 @@ A judge without an `id` is rejected with `UserError` before the first model requ
 
 `on_verdict` is not part of the durable operation, so a replay calls it again with the recorded verdict. Make the callback idempotent if it writes to an external system.
 
-## Observability
+## Telemetry
+
+Each evaluation by the built-in judge is an agent run named `trajectory_judge`, traced under the judged run's instrumentation and `include_content` setting, and not traced when the judged run isn't. A judge `agent` you pass keeps its own instrumentation. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the evaluation follows the worker's own instrumentation, recording content only if the run allowed it.
 
 `on_verdict` is called with each verdict after it is processed (after any steering has been enqueued):
 
@@ -170,6 +173,7 @@ TrajectoryJudge(
 
 - [System Reminders](system-reminders.md) is the rule-based sibling: cadence or condition-triggered reminders with no extra model call. Reach for it first; a trajectory judge earns its cost when the condition requires actually understanding the trajectory. Its `LLMReminder` also has a second model read the run, but adds a nudge on every firing rather than only when the run drifts: see [`LLMReminder` or `TrajectoryJudge`](system-reminders.md#llmreminder-or-trajectoryjudge).
 - [Guardrails](guardrails.md) remain the enforcement boundary for inputs, tool calls, and outputs. A judge observes and steers; it does not block or rewrite anything.
+- With `defer_loading=True` on its own, `TrajectoryJudge` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
 
 ## Not spec-serializable
 

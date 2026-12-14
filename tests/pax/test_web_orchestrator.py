@@ -6,14 +6,16 @@ from pathlib import Path
 from typing import TypeVar
 
 import anyio
+import pytest
 from starlette.testclient import WebSocketTestSession
 
-from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai import Agent, PartDeltaEvent, PartStartEvent
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, TextPartDelta, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_pax.builtin_plugins.web.orchestrator import HISTORY, Orchestrator, read_saved
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
+    EventTranslator,
     ItemAdded,
     OrchestratorEvent,
     OrchestratorMessage,
@@ -210,6 +212,33 @@ def test_stopping_failing_and_starting_over(make_web: MakeWeb, tmp_path: Path) -
     web_.post('/api/orchestrator/input', {'text': 'Work until I stop you'})
     web_.portal.call(web_.plugin.stop)
     assert not orchestrator.running
+
+
+def test_it_forgets_a_turns_parts_after_the_turn_and_on_clear(
+    make_web: MakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: no provider sends a delta at an ended turn's index, so this probes the chat's translator."""
+    web_ = orchestrated(make_web)
+    translators: list[EventTranslator] = []
+    reset = EventTranslator.reset
+
+    def recording(self: EventTranslator) -> None:
+        translators.append(self)
+        reset(self)
+
+    monkeypatch.setattr(EventTranslator, 'reset', recording)
+    stale = PartDeltaEvent(index=0, delta=TextPartDelta('stale'))
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        web_.post('/api/orchestrator/input', {'text': 'Say hello'})
+        assert orchestrator_until(socket, TurnEnded)[1].outcome == 'completed'
+        [translator] = translators
+        assert translator.translate(stale) == [], 'the turn streamed its text at index 0'
+        translator.translate(PartStartEvent(index=0, part=TextPart('')))
+        assert web_.post('/api/orchestrator/clear').status_code == 204
+        assert translator.translate(stale) == []
 
 
 def test_the_orchestrator_needs_workspaces(make_web: MakeWeb) -> None:

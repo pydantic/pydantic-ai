@@ -1,6 +1,5 @@
 """Actionable terminal messages without changing exceptions delivered to plugins."""
 
-import re
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -15,14 +14,6 @@ def _shorten(text: str) -> str:
     return single[: _DETAIL - 3] + '...' if len(single) > _DETAIL else single
 
 
-_HEADER_VALUE = re.compile(r"((?:Illegal|Invalid) header value) (?:b)?(['\"]).*\2")
-
-
-def scrub_header_value(text: str) -> str:
-    """Replace a rejected header value: the transports echo the offending value back verbatim."""
-    return _HEADER_VALUE.sub(r"\1 '[redacted]'", text)
-
-
 def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseException]) -> str:
     """Format a connection error with its model, phase and innermost OS/transport cause.
 
@@ -30,22 +21,25 @@ def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseExcept
     `websockets`) show their message text, so SDK/provider wrapper text (which may embed credential
     material) stays hidden. This is a plain package filter, not core's `_TRANSPORT_PHASES` pairs.
     """
-    message = str(error)
+    from pydantic_ai.models._transport_errors import redact_echoed_header_value
+
+    # In-tree providers redact their own message; a third-party model may build it from raw transport text.
+    message = redact_echoed_header_value(str(error))
     normalized = ' '.join(message.split())
     causes = [
-        scrub_header_value(text)
+        text
         for current in chain[1:]
         if (
             isinstance(current, OSError)
             or type(current).__module__.partition('.')[0] in {'httpx', 'httpx2', 'httpcore', 'httpcore2', 'websockets'}
         )
-        and (text := ' '.join(str(current).split()))
+        and (text := redact_echoed_header_value(' '.join(str(current).split())))
         and text not in normalized
     ]
     detail = f'model {error.model_name}' + (f', {error.phase}' if error.phase else '')
     if causes:
         detail += f': {_shorten(causes[-1])}'
-    return f'{scrub_header_value(message)} ({detail})'
+    return f'{message} ({detail})'
 
 
 def error_message(error: BaseException) -> str:
@@ -55,12 +49,13 @@ def error_message(error: BaseException) -> str:
     error names its model, transport phase and innermost transport cause.
     """
     from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError, ModelRateLimitError
+    from pydantic_ai.models._transport_errors import redact_echoed_header_value
     from pydantic_ai.providers.openai_codex import CredentialsRefreshError
     from pydantic_ai_pax.models.retry_after import retry_after_message
 
     if isinstance(error, BaseExceptionGroup):
         group = cast('BaseExceptionGroup[BaseException]', error)
-        lines = [str(group).splitlines()[0]]
+        lines = [redact_echoed_header_value(str(group).splitlines()[0])]
         for number, failure in enumerate(group.exceptions, start=1):
             lines.append(f'  {number}. {type(failure).__name__}: {_shorten(error_message(failure))}')
         return '\n'.join(lines)
@@ -82,4 +77,4 @@ def error_message(error: BaseException) -> str:
             )
     if isinstance(error, ModelConnectionError) and not isinstance(error, ModelHTTPError):
         return _connection_message(error=error, chain=chain)
-    return scrub_header_value(str(error))
+    return redact_echoed_header_value(str(error))

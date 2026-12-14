@@ -13,7 +13,6 @@ import httpx
 import httpx2
 import pytest
 from anthropic import RateLimitError
-from botocore.exceptions import HTTPClientError
 from httpx2 import Request, Response
 from openai import APIConnectionError
 from rich.console import Console
@@ -31,7 +30,6 @@ from pydantic_ai.exceptions import (
     TransportPhase,
 )
 from pydantic_ai.models import override_allow_model_requests
-from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
@@ -312,23 +310,40 @@ def test_raw_transport_error_redacts_header_value() -> None:
 
 
 ECHO = "Illegal header value b'Bearer malformedVALUE9f3a2b'"
-BEDROCK_ECHO = HTTPClientError(error=ValueError(ECHO.replace('Illegal', 'Invalid')))
+REDACTED = "Illegal header value '[redacted]'"
+BEDROCK_MESSAGE = f'An HTTP Client raised an unhandled exception: {ECHO.replace("Illegal", "Invalid")}'
 
 
 @pytest.mark.parametrize(
-    'provider, cause, message',
+    'cause, message, expected',
     [
-        ('mistral', httpx2.LocalProtocolError(ECHO), transport_error_message(httpx2.LocalProtocolError(ECHO))),
-        ('cohere', httpx.LocalProtocolError(ECHO), transport_error_message(httpx.LocalProtocolError(ECHO))),
-        ('huggingface', httpx.LocalProtocolError(ECHO), transport_error_message(httpx.LocalProtocolError(ECHO))),
-        ('bedrock', BEDROCK_ECHO, str(BEDROCK_ECHO)),
+        pytest.param(
+            httpx2.LocalProtocolError(ECHO),
+            str(httpx2.LocalProtocolError(ECHO)),
+            f'{REDACTED} (model gpt-x, connect)',
+            id='third-party-raw-message-and-cause',
+        ),
+        pytest.param(
+            httpx.LocalProtocolError(ECHO),
+            REDACTED,
+            f'{REDACTED} (model gpt-x, connect)',
+            id='redacted-message-raw-cause',
+        ),
+        pytest.param(
+            ValueError(BEDROCK_MESSAGE),
+            BEDROCK_MESSAGE,
+            f'An HTTP Client raised an unhandled exception: {REDACTED.replace("Illegal", "Invalid")} (model gpt-x, connect)',
+            id='third-party-raw-message-invalid-wording',
+        ),
     ],
 )
-def test_connection_error_redacts_header_value_in_its_own_message(
-    provider: str, cause: BaseException, message: str
+def test_connection_error_renders_a_rejected_header_value_once_and_redacted(
+    cause: BaseException, message: str, expected: str
 ) -> None:
-    """Providers put the transport's text in the error's own message, where a chained cause is not the only copy."""
-    rendered = error_message(connection_error(cause, message=message))
-    assert 'malformedVALUE9f3a2b' not in rendered
-    assert "header value '[redacted]'" in rendered
-    assert rendered.startswith('An HTTP Client raised' if provider == 'bedrock' else 'Illegal header value')
+    """The echo can be in the error's own message, its cause, or both; it renders redacted and not twice."""
+    assert error_message(connection_error(cause, message=message)) == expected
+
+
+def test_group_message_redacts_a_rejected_header_value() -> None:
+    group = ExceptionGroup(f'failed: {ECHO}', [ValueError('x')])
+    assert error_message(group).splitlines()[0] == f'failed: {REDACTED} (1 sub-exception)'

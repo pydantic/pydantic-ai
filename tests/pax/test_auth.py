@@ -346,9 +346,9 @@ async def test_auth_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('pydantic_ai_pax.auth.open_browser', fake_browser)
     with pytest.raises(UserError, match='timed out'):
         await auth.login([])
-    assert auth.model('openai-codex:test').model_name == 'test'
+    assert (await auth.model('openai-codex:test')).model_name == 'test'
     provider = auth.provider
-    auth.model('openai-codex:test')
+    await auth.model('openai-codex:test')
     assert auth.provider is provider
 
 

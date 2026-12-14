@@ -41,12 +41,13 @@ from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles
 from pydantic_ai_harness.require_verification import RequireVerification
-from pydantic_ai_harness.skills import SkillDefinition, Skills
+from pydantic_ai_harness.skills import SkillCatalog, SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
 from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
 from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
+from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.project_settings import repository_directories
@@ -59,10 +60,16 @@ from pydantic_ai_pax.plugins import (
     PluginHost,
     SessionStart,
     TaskProgress,
+    TurnEnd,
     TurnStart,
 )
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.runtime.session import ModelDefaults, SessionModels, resolve_model_name, supports_local_workspace
+from pydantic_ai_pax.runtime.session import (
+    ModelDefaults,
+    SessionModels,
+    resolve_model_name,
+    supports_local_workspace,
+)
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
@@ -487,6 +494,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._skill_workspace: LocalWorkspaceBackend | None = None
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
+        self._skill_commands: SkillCommands[DepsT] | None = None
         self._saved_models: tuple[str, ...] = ()
         self._cache_monitor: WarnOnCacheBusts[DepsT] | None = (
             WarnOnCacheBusts[DepsT](warn=False, id=CACHE_NOTICES_CAPABILITY_ID) if settings.cache_notices else None
@@ -508,6 +516,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._skills_repository = await self._repository(directory)
         libraries = await self._skill_libraries(self._skills_repository)
         self._skill_workspace = LocalWorkspaceBackend(directory)
+        self._skill_commands = SkillCommands[DepsT](
+            project=self._skills_repository[0], repository=self._skills_repository[-1], load=self._command_skills
+        )
         listed = Skills[DepsT](libraries, missing_directories='skip', duplicate_names='keep_first')
         try:
             catalog = await listed.load(self._skill_workspace)
@@ -654,15 +665,16 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if settings.report_stale_files:
             # One instance for the plugin's life, so a conversation's records outlast each run.
             capabilities.append(ReportStaleFiles[DepsT]())
-        if self._skill_workspace is not None:
-            capabilities.append(
+        if self._skill_workspace is not None and self._skill_commands is not None:
+            capabilities += [
                 _ProjectSkills[DepsT](
                     CombinedCapability([] if self._skills is None else [self._skills]),
                     project=self._skill_workspace,
                     skills=self._skills,
                     skills_in=self._skills_in,
-                )
-            )
+                ),
+                self._skill_commands,
+            ]
         if settings.session_recall:
             capabilities.extend(
                 recall_capabilities(self.host, cross_model='session_recall' in settings.model_fields_set)
@@ -686,10 +698,15 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             if skill.user_invocable and skill.name not in self.settings.disabled_skills
         )
 
-    async def _invoke(self, loaded: SkillDefinition, args: list[str]) -> str:
-        """Send the skill as the folders hold it now, as the model would load it, not as it was at load."""
+    async def _command_skills(self) -> SkillCatalog:
+        """The skills the commands run, read from the launch directory now."""
         assert self._skills is not None and self._skill_workspace is not None, 'skill commands need loaded skills'
-        catalog = await self._skills.load(self._skill_workspace)
+        return await self._skills.load(self._skill_workspace)
+
+    async def _invoke(self, loaded: SkillDefinition, args: list[str]) -> str:
+        """Run the command line as a prompt, followed by the skill as the folders hold it then, not as it was at load."""
+        assert self._skill_commands is not None, 'skill commands need loaded skills'
+        catalog = await self._command_skills()
         skill = next((skill for skill in catalog.skills if skill.name == loaded.name), None)
         if skill is None:
             problem = next((skipped.message for skipped in catalog.skipped if skipped.path == loaded.path), None)
@@ -698,7 +715,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             raise ValueError(terminal_text(f'Skill {loaded.name!r} is gone: {detail} /reload updates the commands.'))
         if not skill.user_invocable:
             raise ValueError(f'Skill {loaded.name!r} is now `user-invocable: false`. /reload updates the commands.')
-        self.host.submit_prompt(skill.render(args[0] if args else ''))
+        self._skill_commands.pending = skill.name, args[0] if args else ''
+        self.host.submit_prompt(f'/{skill.name} {args[0] if args else ""}'.rstrip())
         return ''
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
@@ -726,6 +744,17 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     async def on_turn_start(self, event: TurnStart) -> None:
         if not event.automated:
             self._cache_notice = ''
+            if (commands := self._skill_commands) is not None:
+                # A command's prompt runs before input queued in the editor, so a turn with a line starting `/name` is its own.
+                # One without it means the shell dropped that prompt, such as with no model chosen yet.
+                ours = commands.pending is not None and any(
+                    line.split(maxsplit=1)[:1] == [f'/{commands.pending[0]}'] for line in event.text.splitlines()
+                )
+                commands.armed, commands.pending = commands.pending if ours else None, None
+
+    async def on_turn_end(self, event: TurnEnd) -> None:
+        if self._skill_commands is not None:
+            self._skill_commands.armed = None
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         if event.conversation_id != self._conversation_id:

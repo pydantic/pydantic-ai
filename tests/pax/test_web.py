@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import functools
 import gc
 import gzip
 import hashlib
@@ -39,13 +40,15 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 from websockets.typing import Origin
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentStreamEvent, PartDeltaEvent, PartStartEvent
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import (
     BinaryContent,
     FinalResultEvent,
     ModelMessage,
     ModelRequest,
+    ToolCallPart,
+    ToolCallPartDelta,
     UserContent,
     UserPromptPart,
 )
@@ -76,6 +79,7 @@ from pydantic_ai_pax.builtin_plugins.web.app import (
 )
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
+    ArgsDelta,
     DialogClosed,
     DialogOpened,
     DialogShown,
@@ -87,6 +91,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     QuestionAsked,
     QuestionClosed,
     ServerMessage,
+    SessionMessage,
     SessionsChanged,
     Snapshot,
     StatusChanged,
@@ -118,8 +123,11 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
 from pydantic_ai_pax.ui.rendering import theme as terminal_theme
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_session_browser import git, repository
 from tests.pax.test_tasks import task
+
+pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
 
 TOKEN = 'secret-token'
 HOSTS = frozenset({'testserver'})
@@ -743,6 +751,42 @@ def test_a_session_lets_go_of_the_images_its_history_drops(make_web: 'MakeWeb') 
     del held, hidden
     gc.collect()
     assert freed() is None, 'freed once only the session held it'
+
+
+def test_a_session_forgets_a_turns_parts_when_it_ends_or_switches_conversation(
+    make_web: 'MakeWeb', monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: no provider sends a delta at an ended turn's index, so this drives the events directly."""
+    web_ = make_web(Agent(TestModel()))
+    channel = web_.plugin.service.default()
+    sent: list[SessionMessage] = []
+    monkeypatch.setattr(channel, 'publish', sent.append)
+    cell = PartStartEvent(index=0, part=ToolCallPart('run_code', '', tool_call_id='cell'))
+    args = PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{'))
+
+    def streams(*events: AgentStreamEvent) -> bool:
+        sent.clear()
+        for event in events:
+            web_.portal.call(functools.partial(channel.observe, event, usage=RunUsage(), messages=[]))
+        return any(isinstance(message, ArgsDelta) for message in sent)
+
+    web_.portal.call(channel.run_started, 'go')
+    assert streams(cell, args)
+    web_.portal.call(functools.partial(channel.conversation_changed, title='Renamed'))
+    assert streams(args), 'a retitle keeps the turn streaming'
+    web_.portal.call(channel.run_ended, 'completed')
+    assert not streams(args)
+    assert streams(cell, args)
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        socket.receive_text()
+        running = web_.run()
+        web_.post('/api/input', {'text': '/new'})
+        receive_until(socket, Snapshot)
+        assert not streams(args)
+        web_.post('/api/input', {'text': '/exit'})
+        running.result(timeout=READINESS_WAIT_TIMEOUT)
 
 
 def test_a_prompt_keeps_its_images_while_it_waits_for_the_terminal(
