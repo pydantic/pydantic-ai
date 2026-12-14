@@ -2,8 +2,9 @@
 
 import json
 import os
-import threading
+import sqlite3
 from collections.abc import AsyncIterator
+from contextlib import closing
 from pathlib import Path
 from typing import TypeVar
 
@@ -34,7 +35,6 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     TurnStarted,
 )
 from pydantic_ai_pax.config import PluginSettings
-from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     record_less_json,
@@ -325,40 +325,28 @@ def test_a_turn_another_process_overtook_shows_that_chat(make_web: MakeWeb) -> N
     assert [item.text for item in fresh.items] == ['From the other Pax']
 
 
-def test_concurrent_saves_are_serialized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A save checks and replaces the file under a cross-process lock, so of two from one revision only one lands.
+def test_a_save_checks_and_replaces_under_the_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A save holds the lock every Pax takes while it replaces the file, so another can't save in between.
 
     Not a VCR test: it pins local file locking and replacing, with no model request to record.
     """
     path = tmp_path / HISTORY
-    replacing, release = threading.Event(), threading.Event()
     replace = os.replace
+    replaced: list[str] = []
 
-    def slow_replace(source: str, target: Path) -> None:
-        replacing.set()
-        release.wait(timeout=READINESS_WAIT_TIMEOUT)
+    def replace_while_locked(source: str, target: Path) -> None:
+        with closing(sqlite3.connect(tmp_path / f'.{HISTORY}.lock', timeout=0)) as other:
+            with pytest.raises(sqlite3.OperationalError, match='locked'):
+                other.execute('BEGIN IMMEDIATE')
         replace(source, target)
+        replaced.append(source)
 
-    monkeypatch.setattr(os, 'replace', slow_replace)
-    outcomes: dict[str, str] = {}
-
-    def save(text: str) -> None:
-        try:
-            write_saved(path, [ModelRequest(parts=[UserPromptPart(content=text)])], revision=None)
-            outcomes[text] = 'saved'
-        except ChatChanged:
-            outcomes[text] = 'changed'
-
-    first = threading.Thread(target=save, args=('first',))
-    first.start()
-    assert replacing.wait(timeout=READINESS_WAIT_TIMEOUT)
-    second = threading.Thread(target=save, args=('second',))
-    second.start()
-    second.join(timeout=0.5)  # real-wait: without the lock, the second save lands in this time
-    release.set()
-    first.join()
-    second.join()
-    assert outcomes == {'first': 'saved', 'second': 'changed'}
+    monkeypatch.setattr(os, 'replace', replace_while_locked)
+    write_saved(path, [ModelRequest(parts=[UserPromptPart(content='first')])], revision=None)
+    assert len(replaced) == 1
+    # The save that waited for the lock then finds the file changed, rather than writing over it.
+    with pytest.raises(ChatChanged):
+        write_saved(path, [ModelRequest(parts=[UserPromptPart(content='second')])], revision=None)
     assert prompt_of(read_saved(path).messages) == 'first'
 
 
