@@ -584,7 +584,7 @@ class LoadedInstructionValues:
         for capability_id in self._loads.unloads(part):
             # The block leaves scope with the load, its withdrawal recorded ahead of the unload, so a later load of
             # the capability states its instructions afresh.
-            self.values.pop(capability_id, None)
+            self._fold.forget(capability_id)
             self._changed.discard(capability_id)
             self._unstated.pop(capability_id, None)
         loaded = self._loads.loads(part)
