@@ -709,7 +709,7 @@ class TestV2ToolsAndTerminalStreaming:
         stream_chunks = [base64.b64decode(c.data).decode() for c in chunks if c.terminal_id == 'c-stream']
         assert ''.join(stream_chunks) == 'line 1\nline 2\n'
         stream_terms = [u for u in term_updates if u.terminal_id == 'c-stream']
-        assert stream_terms[0].command == 'echo hi' and stream_terms[0].cwd == '/ws'
+        assert stream_terms[0].command == 'echo hi' and stream_terms[0].cwd is None
         assert stream_terms[-1].exit_status == v2_schema.TerminalExitStatus(exit_code=7)
 
         run_chunks = [base64.b64decode(c.data).decode() for c in chunks if c.terminal_id == 'c-run']
@@ -889,9 +889,9 @@ class TestV2ApprovalsAndCancellation:
             assert idle2.stop_reason == 'end_turn'
 
         assert len(client.permission_requests) == 6
-        assert isinstance(client.permission_requests[0].subject, v2_schema.CommandPermissionSubjectVariant)
-        assert client.permission_requests[0].subject.command == 'echo ok'
-        # Extra arguments or unrecognized execute tools use ToolCallPermissionSubjectVariant so no args are dropped.
+        # Commands are asked about as tool calls: a `command` subject would assert an unverified `cwd`.
+        assert isinstance(client.permission_requests[0].subject, v2_schema.ToolCallPermissionSubjectVariant)
+        assert client.permission_requests[0].subject.tool_call.raw_input == {'command': 'echo ok'}
         assert isinstance(client.permission_requests[1].subject, v2_schema.ToolCallPermissionSubjectVariant)
         assert client.permission_requests[1].subject.tool_call.name == 'run_command'
         assert client.permission_requests[1].subject.tool_call.raw_input == {

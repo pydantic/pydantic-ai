@@ -95,7 +95,6 @@ from pydantic_ai_harness.experimental.acp._v2_session import (
     ACPv2Client,
     ACPv2Session,
     V2McpServers,
-    V2PermissionSubject,
     V2SessionConfigFunc,
     V2SessionState,
 )
@@ -194,15 +193,12 @@ def _make_terminal_update(
     terminal_id: str,
     *,
     command: str | None = None,
-    cwd: str | None = None,
     exit_status: v2_schema.TerminalExitStatus | None = None,
 ) -> v2_schema.SessionTerminalUpdate:
     """Build a patch-safe `SessionTerminalUpdate` containing only explicitly supplied fields."""
     update = v2_schema.SessionTerminalUpdate(terminal_id=terminal_id)
     if command is not None:
         update.command = command
-    if cwd is not None:
-        update.cwd = cwd
     if exit_status is not None:
         update.exit_status = exit_status
     return update
@@ -892,7 +888,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 content=[v2_schema.TerminalToolCallContent(terminal_id=tool_call_id)],
             ),
         )
-        await self._send_update(turn, _make_terminal_update(tool_call_id, command=command, cwd=turn.cwd))
+        await self._send_update(turn, _make_terminal_update(tool_call_id, command=command))
 
     async def _emit_command_started(self, turn: _V2TurnState, event: CommandStartedEvent) -> None:
         tool_call_id = event.tool_call_id
@@ -1068,24 +1064,19 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         person_only: bool,
     ) -> bool | ToolDenied:
         fields = self._tool_call_fields(call, turn.cwd)
-        args = call.args_as_dict()
-        command = args.get('command')
-        if fields.kind == 'execute' and isinstance(command, str) and command and args.keys() == {'command'}:
-            subject: V2PermissionSubject = v2_schema.CommandPermissionSubjectVariant(
-                command=command, cwd=turn.cwd, tool_call_id=call.tool_call_id
+        # Never a `command` subject: its required `cwd` would assert the session directory, but the
+        # command runs in the run's workspace, which the session config or a capability may move.
+        subject = v2_schema.ToolCallPermissionSubjectVariant(
+            tool_call=_make_permission_tool_call(
+                call.tool_call_id,
+                name=call.tool_name,
+                title=fields.title,
+                kind=fields.kind,
+                content=fields.content,
+                locations=fields.locations,
+                raw_input=bounded_jsonable(_raw_input(call)),
             )
-        else:
-            subject = v2_schema.ToolCallPermissionSubjectVariant(
-                tool_call=_make_permission_tool_call(
-                    call.tool_call_id,
-                    name=call.tool_name,
-                    title=fields.title,
-                    kind=fields.kind,
-                    content=fields.content,
-                    locations=fields.locations,
-                    raw_input=bounded_jsonable(_raw_input(call)),
-                )
-            )
+        )
         options = [
             v2_schema.PermissionOption(kind='allow_once', name='Allow', option_id='allow_once'),
             v2_schema.PermissionOption(kind='allow_always', name='Always allow', option_id='allow_always'),
