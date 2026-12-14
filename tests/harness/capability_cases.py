@@ -1061,7 +1061,7 @@ CASES: dict[str, CapabilityCase] = {
         # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files.
         durable_steps=DurableSteps(
             streams=True,
-            dbos=_workspace_steps(21),
+            dbos=_workspace_steps(27),
             temporal=(
                 *('capability__workspace__call',) * 16,
                 'toolset__file_system__call_tool',
