@@ -188,11 +188,11 @@ conversation, also after `/resume`, until it is compacted; after that the agent 
 when it needs it. The server connects only once the
 agent loads it, so an unused server costs one catalog line and no process.
 
-Without a `description`, the catalog shows the first line of the server's own
-instructions, or its title, once it has connected in this session (after
-`/mcp start`, `/mcp tools`, or a load), and `Tools from the NAME MCP server.`
-before that. A `description` you write is the better choice: the agent decides
-whether to load the server from it. `/mcp tools NAME` lists the tools either way.
+Without a `description`, the catalog line is `Tools from the NAME MCP server.`, and
+it stays the same when the server connects or fails: the catalog is part of the
+agent's instructions, so it never carries the server's own instructions or title.
+Write a `description`: the agent decides whether to load the server from it.
+`/mcp tools NAME` lists the tools either way.
 
 Set `"defer_loading": false` (or switch off **On demand** in the form) to keep a
 server eager when most prompts use it: loading it costs the agent an extra step.
