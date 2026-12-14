@@ -1046,7 +1046,6 @@ UploadedFileProviderName: TypeAlias = Literal[
     'bedrock',
     'xai',
     'mistral',
-    'assemblyai',
 ]
 """Provider names supported by [`UploadedFile`][pydantic_ai.messages.UploadedFile].
 

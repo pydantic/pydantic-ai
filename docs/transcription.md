@@ -1,6 +1,6 @@
 ---
 title: Transcription
-description: "Transcribe recorded speech to text with Pydantic AI's Transcriber API across OpenAI, Mistral, Groq, ElevenLabs, Deepgram, AssemblyAI, Google Cloud, Cohere, and OpenAI-compatible providers."
+description: "Transcribe recorded speech to text with Pydantic AI's Transcriber API across OpenAI, Mistral, Groq, ElevenLabs, Deepgram, Google Cloud, Cohere, and OpenAI-compatible providers."
 ---
 
 # Transcription
@@ -49,11 +49,11 @@ _(This example is complete, it can be run "as is" — you'll need to add `asynci
 The audio can be an [`AudioUrl`][pydantic_ai.messages.AudioUrl], a [`VideoUrl`][pydantic_ai.messages.VideoUrl],
 [`BinaryContent`][pydantic_ai.messages.BinaryContent] (including [`BinaryAudio`][pydantic_ai.messages.BinaryAudio])
 holding audio bytes, or an [`UploadedFile`][pydantic_ai.messages.UploadedFile] referencing a file already stored with
-the provider (supported by Mistral, AssemblyAI, and Google Cloud `gs://` URIs). The media type tells the provider how
+the provider (supported by Mistral and Google Cloud `gs://` URIs). The media type tells the provider how
 the audio is encoded, so `BinaryContent` must carry an audio type, or a video type for containers like MP4 and WebM
 whose audio track is transcribed.
 
-Providers that fetch remote URLs directly (Mistral, Groq, ElevenLabs, Deepgram, AssemblyAI, and `gs://` URIs on Google
+Providers that fetch remote URLs directly (Mistral, Groq, ElevenLabs, Deepgram, and `gs://` URIs on Google
 Cloud) receive `AudioUrl` and `VideoUrl` URLs without downloading them locally unless `force_download=True` is set.
 OpenAI and any `force_download=True` URL are downloaded within Pydantic AI's per-request download budget (50 MiB per
 file).
@@ -91,7 +91,6 @@ recognizes for autocompletion; any other name is passed through unchanged.
 | [Groq](#groq) | `groq:`, `gateway/groq:` | `groq` | `GROQ_API_KEY` | Yes | No | No | `word`, `segment` | No | `whisper-large-v3` also supports `groq_task='translate'` |
 | [ElevenLabs](#elevenlabs) | `elevenlabs:` | _(core)_ | `ELEVENLABS_API_KEY` | Yes | No | Yes | `word` (`character` via provider setting) | Yes | `scribe_v3` supports secondary language hints |
 | [Deepgram](#deepgram) | `deepgram:` | _(core)_ | `DEEPGRAM_API_KEY` | Yes | No | Yes | `word`, `segment` | `nova-3` | `nova-3` supports multi-language code-switching |
-| [AssemblyAI](#assemblyai) | `assemblyai:` | _(core)_ | `ASSEMBLYAI_API_KEY` | Yes | Yes (upload URL) | Yes | `word`, `segment` | Yes | Async submit + poll |
 | [Google Cloud](#google-cloud) | `google-cloud:` | `google` | ADC / `GOOGLE_CLOUD_PROJECT` | `gs://` | Yes (`gs://` URI) | `chirp_3` | `word` | Yes | Auto-routes `gs://` URIs to `:batchRecognize` LRO |
 | [Cohere](#cohere) | `cohere:` | `cohere` | `CO_API_KEY` | No | No | No | `2.0` (`word`) | No | `cohere-transcribe-2.0` / `2.0-nano` / `03-2026` |
 
@@ -207,21 +206,6 @@ timestamps, `keyterms` (`nova-3`), smart formatting, multichannel billing, and P
     sensitive terms (such as patient or customer names) should strip query strings from HTTP client and proxy logs
     (or raise the `httpx2` logger level above `INFO`) in addition to setting `include_content=False` and
     `deepgram_redact_usage=True`.
-
-### AssemblyAI
-
-[`AssemblyAITranscriptionModel`][pydantic_ai.transcription.assemblyai.AssemblyAITranscriptionModel] uses AssemblyAI's
-asynchronous `/v2/transcript` API via [`AssemblyAIProvider`][pydantic_ai.providers.assemblyai.AssemblyAIProvider] (no
-extra dependency required; set `ASSEMBLYAI_API_KEY`):
-
-```python {title="assemblyai_transcription.py" test="skip - requires ASSEMBLYAI_API_KEY"}
-from pydantic_ai import Transcriber
-
-transcriber = Transcriber('assemblyai:assemblyai-stt-3-7')
-```
-
-`transcribe()` uploads binary audio to `/v2/upload` (or passes `AudioUrl`/`VideoUrl`/`UploadedFile` directly), submits a
-job, and polls until completion.
 
 ### Google Cloud Speech-to-Text {#google-cloud}
 
@@ -354,8 +338,8 @@ diarization is enabled, matching realtime's [`SpeechPart.timestamps`][pydantic_a
 request `usage`, model and provider identity, and any `provider_details` returned by the backend.
 
 Transcription models are billed either by audio duration — reporting `audio_seconds` in
-[`usage`][pydantic_ai.transcription.TranscriptionResult.usage] (with multichannel providers like Deepgram and AssemblyAI
-reporting billed channel-seconds) — or by token, reporting `input_tokens`, `output_tokens`, and `input_audio_tokens`.
+[`usage`][pydantic_ai.transcription.TranscriptionResult.usage] (with multichannel providers like Deepgram reporting
+billed channel-seconds) — or by token, reporting `input_tokens`, `output_tokens`, and `input_audio_tokens`.
 When a provider omits usage and duration, `usage.unmeasured_requests` is set to `1` and
 [`cost()`][pydantic_ai.transcription.TranscriptionResult.cost] raises `ValueError` rather than silently returning zero.
 Otherwise, `cost()` uses [`genai-prices`](https://github.com/pydantic/genai-prices) to price the request:

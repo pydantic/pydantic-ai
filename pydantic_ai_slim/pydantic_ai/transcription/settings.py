@@ -21,7 +21,7 @@ class TranscriptionSettings(TypedDict, total=False):
     (e.g. `['en']`, `['en', 'de']`; providers such as ElevenLabs also accept ISO-639-3 codes like `'yue'`).
 
     When omitted, the provider's default applies (typically automatic language detection, though some
-    providers such as Deepgram and AssemblyAI default to English unless detection is enabled). Models whose
+    providers such as Deepgram default to English unless detection is enabled). Models whose
     profile sets `supports_multiple_languages=True` receive the full list; single-language models use the
     first entry and emit an [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning]
     when more than one language is passed.

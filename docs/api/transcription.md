@@ -20,8 +20,6 @@
 
 ::: pydantic_ai.transcription.deepgram
 
-::: pydantic_ai.transcription.assemblyai
-
 ::: pydantic_ai.transcription.google
 
 ::: pydantic_ai.transcription.cohere

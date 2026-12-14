@@ -17,7 +17,6 @@ with try_import() as imports_successful:
     from openai import OpenAIError
 
     from pydantic_ai.providers.anthropic import AnthropicProvider
-    from pydantic_ai.providers.assemblyai import AssemblyAIProvider
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.cerebras import CerebrasProvider
@@ -52,7 +51,6 @@ with try_import() as imports_successful:
 
     test_infer_provider_params = [
         ('anthropic', AnthropicProvider, 'ANTHROPIC_API_KEY'),
-        ('assemblyai', AssemblyAIProvider, 'ASSEMBLYAI_API_KEY'),
         ('cohere', CohereProvider, 'CO_API_KEY'),
         ('cloudflare', CloudflareProvider, 'CLOUDFLARE_API_TOKEN'),
         ('deepgram', DeepgramProvider, 'DEEPGRAM_API_KEY'),

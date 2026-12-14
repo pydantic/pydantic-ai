@@ -67,8 +67,6 @@ KnownTranscriptionModelName = TypeAliasType(
         'deepgram:nova-3-general',
         'deepgram:nova-3-medical',
         'deepgram:nova-2',
-        'assemblyai:assemblyai-stt-3-7',
-        'assemblyai:universal-2',
         'google-cloud:chirp_3',
         'google-cloud:chirp_2',
         'cohere:cohere-transcribe-2.0',
@@ -124,10 +122,6 @@ def infer_transcription_model(
         from .deepgram import DeepgramTranscriptionModel
 
         return DeepgramTranscriptionModel(model_name, provider=provider_factory(provider_name))
-    if model_kind == 'assemblyai':
-        from .assemblyai import AssemblyAITranscriptionModel
-
-        return AssemblyAITranscriptionModel(model_name, provider=provider_factory(provider_name))
     if model_kind == 'google-cloud':
         from .google import GoogleTranscriptionModel
 

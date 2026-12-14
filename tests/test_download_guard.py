@@ -71,7 +71,6 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     ),
     'pydantic_ai/providers/_openai_compatible.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/anthropic.py': 'Model provider client; the caller supplies `http_client=`.',
-    'pydantic_ai/providers/assemblyai.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/cloudflare.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/cohere.py': 'Legacy `httpx` model provider client; caller configures `http_client=`.',
     'pydantic_ai/providers/deepgram.py': 'Model provider client; the caller supplies `http_client=`.',
