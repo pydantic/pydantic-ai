@@ -44,7 +44,7 @@ from pydantic_ai_harness.experimental.acp import (
     default_coding_presenter,
 )
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
-from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
+from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths, with_codex_override
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
@@ -523,7 +523,8 @@ def _saved_global_file_paths(store: SettingsStore) -> tuple[str, ...]:
     for plugin in store.plugins():
         if plugin.id == 'repo_context' and (not plugin.enabled or plugin.settings.get('global_files') is False):
             return ()
-    return tuple(store.load().repo_context_global_file_paths)
+    # With the Codex override beside its global file, as `repo_context` loads them, so the workspace authorizes both.
+    return with_codex_override(store.load().repo_context_global_file_paths)
 
 
 @asynccontextmanager
