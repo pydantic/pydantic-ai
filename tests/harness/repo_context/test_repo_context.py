@@ -3925,7 +3925,11 @@ class TestDurableReplayPatch:
 
         ctx = _run_context(FirstReadWaits(Workspace(LocalWorkspaceBackend(working_dir=tmp_path))))
         enqueued: list[object] = []
-        monkeypatch.setattr(RunContext, 'enqueue', lambda self, *content, **_: enqueued.extend(content))
+
+        def record(self: RunContext[object], *content: object, **_: object) -> None:
+            enqueued.extend(content)
+
+        monkeypatch.setattr(RunContext, 'enqueue', record)
         capability = await RepoContext[object](autoload_instructions=False).for_run(ctx)
         capability._by_authority = False  # pyright: ignore[reportPrivateUsage]
         async with anyio.create_task_group() as tg:

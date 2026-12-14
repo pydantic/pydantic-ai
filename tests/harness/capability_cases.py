@@ -186,6 +186,10 @@ def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Ca
     return Calls(((tool, {}),), build=lambda _: [cls(client=hosted_server())])
 
 
+_NESTED_AUTHORITY_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_nested_file_authority'
+"""The DBOS patch step that gates `RepoContext`'s nested-file authority, which a durable run records."""
+
+
 def _workspace_steps(calls: int) -> tuple[str, ...]:
     """The DBOS steps of `calls` workspace calls, the run's `ensure` included."""
     return ('capability__workspace.call',) * calls
@@ -883,7 +887,7 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Coder'],
         durable_steps=DurableSteps(
             streams=True,
-            dbos=_workspace_steps(35),
+            dbos=('capability__workspace.call', _NESTED_AUTHORITY_PATCH_STEP, *_workspace_steps(34)),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
                 *('capability__workspace__call',) * 28,
@@ -1064,7 +1068,7 @@ CASES: dict[str, CapabilityCase] = {
         # `src/.git` to tell a submodule or clone apart.
         durable_steps=DurableSteps(
             streams=True,
-            dbos=_workspace_steps(30),
+            dbos=('capability__workspace.call', _NESTED_AUTHORITY_PATCH_STEP, *_workspace_steps(29)),
             temporal=(
                 *('capability__workspace__call',) * 16,
                 'toolset__file_system__call_tool',
