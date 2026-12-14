@@ -195,7 +195,11 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
 
 @dataclass
 class _RunRepoContext(AbstractCapability[DepsT]):
-    """`RepoContextPlugin.run_repo_context` for each run; it binds no file system, permissions or tool guard, as code mode, which can't see it before the run, trusts."""
+    """`RepoContextPlugin.run_repo_context` for each run.
+
+    Code mode can't see what this builds before the run and trusts it, so it must bind no `FileSystem`,
+    `Permissions` or tool guard.
+    """
 
     plugin: RepoContextPlugin[DepsT]
 

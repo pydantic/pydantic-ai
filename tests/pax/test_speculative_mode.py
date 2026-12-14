@@ -7,7 +7,7 @@ pytest.importorskip('pydantic_monty')
 import io
 import json
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -529,6 +529,15 @@ class OpaqueAgent(WrapperAgent[None, str]):
         raise NotImplementedError
 
 
+def is_a(kind: type[AbstractCapability[None]]) -> Callable[[AbstractCapability[None]], bool]:
+    return lambda leaf: isinstance(leaf, kind)
+
+
+def on_demand_docs(leaf: AbstractCapability[None]) -> bool:
+    """The on-demand `docs` server's own deferred `Toolset`, not `MCPPlugin`'s static one."""
+    return isinstance(leaf, Toolset) and leaf.id == 'mcp_docs' and leaf.defer_loading
+
+
 def mount(granted: Sequence[AgentCapability[None]]) -> str | None:
     """The mount the sandbox gets beside `granted`, as its guidance describes it."""
     [speculative] = [
@@ -797,11 +806,11 @@ class TestWorkspaceMount:
     @pytest.mark.parametrize(
         ('plugin_type', 'settings', 'built'),
         [
-            (CompactionPlugin, {}, WorkLog),
-            (CompactionPlugin, {'strategy': 'reset'}, WorkLog),
-            (RepoContextPlugin, {}, RepoContext),
-            (MCPPlugin, {'servers': {'docs': {'type': 'stdio', 'command': 'unused'}}}, Toolset),
-            (TimersPlugin, {}, Timers),
+            (CompactionPlugin, {}, is_a(WorkLog)),
+            (CompactionPlugin, {'strategy': 'reset'}, is_a(WorkLog)),
+            (RepoContextPlugin, {}, is_a(RepoContext)),
+            (MCPPlugin, {'servers': {'docs': {'type': 'stdio', 'command': 'unused'}}}, on_demand_docs),
+            (TimersPlugin, {}, is_a(Timers)),
         ],
         ids=['compaction', 'compaction_reset', 'repo_context', 'mcp', 'timers'],
     )
@@ -810,7 +819,7 @@ class TestWorkspaceMount:
         tmp_path: Path,
         plugin_type: type[Plugin[BaseModel, None]],
         settings: dict[str, JsonValue],
-        built: type[AbstractCapability[None]],
+        built: Callable[[AbstractCapability[None]], bool],
     ) -> None:
         """Default plugins whose capabilities resolve per run cost no mount, and what they resolve to guards nothing.
 
@@ -846,7 +855,7 @@ class TestWorkspaceMount:
             for capability in plugin.capabilities:
                 assert isinstance(capability, AbstractCapability)
                 (await cast('AbstractCapability[None]', capability).for_run(ctx)).apply(leaves.append)
-        assert any(isinstance(leaf, built) for leaf in leaves)
+        assert any(built(leaf) for leaf in leaves)
         assert not any(isinstance(leaf, FileSystem | Permissions | DynamicCapability) for leaf in leaves)
         assert not guarded_tools(leaves, HOST_GUARDED_TOOLS)
 

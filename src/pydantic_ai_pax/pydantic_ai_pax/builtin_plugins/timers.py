@@ -168,7 +168,11 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
 
 @dataclass
 class _RunTimers(AbstractCapability[DepsT]):
-    """`TimersPlugin.run_timers` for each run; it binds no file system, permissions or tool guard, as code mode, which can't see it before the run, trusts."""
+    """`TimersPlugin.run_timers` for each run.
+
+    Code mode can't see what this builds before the run and trusts it, so it must bind no `FileSystem`,
+    `Permissions` or tool guard.
+    """
 
     plugin: TimersPlugin[DepsT]
 
