@@ -435,6 +435,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 _profile,
                 ModelProfile(supported_document_media_types=document_media_types & TEXT_DOCUMENT_MEDIA_TYPES),
             )
+        if not _profile.get('openai_chat_supports_multiple_system_messages', True):
+            # A template that takes system messages only at the start can't take a mid-conversation one either.
+            _profile = merge_profile(_profile, ModelProfile(supports_inline_system_prompts=False))
         if not self._supports_web_search(_profile):
             new_tools = _profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) - {WebSearchTool}
             _profile = merge_profile(_profile, ModelProfile(supported_native_tools=new_tools))
