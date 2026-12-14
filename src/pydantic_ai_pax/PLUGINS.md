@@ -77,7 +77,7 @@ separately.
  URL: https://mcp.example.com   |
  OAuth sign-in: on              |
  On demand: on                  |
- Description: (server name)      |
+ Description: (server name)     |
  JSON Configuration (valid)     | {"type": "http", "url": "https://...", "auth": "oauth", "timeout": 330}
  Load example for http          |
  Save & Install                 | Configuration is valid
