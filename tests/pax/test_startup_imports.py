@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -123,10 +124,15 @@ def test_warming_failure_is_logged_not_raised(caplog: pytest.LogCaptureFixture) 
     assert [record.getMessage() for record in caplog.records] == ['Could not warm pydantic_ai_pax._no_such_module']
 
 
-def test_stopped_warming_imports_nothing_more(caplog: pytest.LogCaptureFixture) -> None:
-    warming = warm_imports.Warming(('pydantic_ai_pax._no_such_module',))
-    warming.stop()
-    with caplog.at_level(logging.DEBUG, logger=warm_imports.__name__):
-        warming.start()
-        warming.join()
-    assert not caplog.records
+def test_stopped_warming_imports_no_further_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    imported: list[str] = []
+
+    def import_module(name: str) -> None:
+        imported.append(name)
+        warming.stop()
+
+    monkeypatch.setattr(warm_imports, 'importlib', SimpleNamespace(import_module=import_module))
+    warming = warm_imports.Warming(('first', 'second'))
+    warming.start()
+    warming.join()
+    assert imported == ['first']
