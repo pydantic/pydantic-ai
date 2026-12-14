@@ -119,8 +119,9 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.rewind import rewind_points
-from pydantic_ai_pax.runtime.session import ShellLineWorkspace
+from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
@@ -1023,6 +1024,16 @@ def saved_prompts(shell: SessionRuntime[None, str]) -> list[str]:
     ]
 
 
+def saved_shell_outputs(shell: SessionRuntime[None, str]) -> list[ShellOutputPart]:
+    return [
+        part
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ShellOutputPart)
+    ]
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
 async def test_shell_lines_run_in_the_sandbox(checkout: Path, provider: FakeProvider, tmp_path: Path) -> None:
     """A `!` line in a sandboxed conversation runs in the sandbox, where the agent's commands run, and says so."""
@@ -1041,12 +1052,17 @@ async def test_shell_lines_run_in_the_sandbox(checkout: Path, provider: FakeProv
     assert '!! needs this terminal, which the Fake sandbox does not have. Nothing ran.' in text
     cut = f'{"x" * 100_000}\n[Output truncated after 100000 characters]\n'
     assert '\x1b' not in text and '\\x1b]52;c;aGk=\\x07' in text
-    assert '\x1b]52;c;aGk=\x07' in saved_prompts(shell)[-1]
-    assert saved_prompts(shell)[-3:-1] == [
-        f'The user ran a shell command in the Fake sandbox (not an agent tool call):\n'
-        f'$ pwd -P\nExit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
-        f'The user ran a shell command in the Fake sandbox (not an agent tool call):\n'
-        f"$ head -c 100001 /dev/zero | tr '\\0' x >&2; exit 3\nExit code 3\n\nstdout:\n\n\nstderr:\n{cut}",
+    assert saved_prompts(shell)[-3:] == [
+        'The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ pwd -P',
+        "The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ head -c 100001 /dev/zero | tr '\\0' x >&2; exit 3",
+        "The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ printf '\\033]52;c;aGk=\\007'",
+    ]
+    outputs = saved_shell_outputs(shell)
+    assert all(part.source.authority == 'none' for part in outputs)
+    assert '\x1b]52;c;aGk=\x07' in outputs[-1].content
+    assert [part.content for part in outputs[-3:-1]] == [
+        f'Exit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
+        f'Exit code 3\n\nstdout:\n\n\nstderr:\n{cut}',
     ]
 
 
@@ -1095,9 +1111,11 @@ async def test_a_shell_line_reports_a_sandbox_it_cannot_use(
         assert 'Shell error: The Fake sandbox stopped.' in text
         assert saved_prompts(shell) == [
             *saved,
-            'The user ran a shell command in the Fake sandbox (not an agent tool call):\n'
-            '$ pwd\nShell error: The Fake sandbox stopped.\n\nstdout:\n\n\nstderr:\n',
+            'The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ pwd',
         ]
+        [output_part] = saved_shell_outputs(shell)
+        assert output_part.source.authority == 'none'
+        assert output_part.content == 'Shell error: The Fake sandbox stopped.\n\nstdout:\n\n\nstderr:\n'
     assert str(checkout.resolve()) not in text
 
 
@@ -1413,6 +1431,15 @@ class TestE2B:
         [made] = fake_e2b.sandboxes
         assert made.killed
 
+    async def test_a_refused_create_has_nothing_to_delete(
+        self, fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('E2B_API_KEY', 'from-env')
+        fake_e2b.create_error = OSError('E2B is down')
+        with pytest.raises(OSError, match='E2B is down'):
+            await E2BProvider().create(github=None)
+        assert fake_e2b.sandboxes == []
+
 
 @dataclass
 class FakeBoxdAccount:
@@ -1562,6 +1589,7 @@ class TestBoxd:
         await provider.delete(ref)
         # The clients made for workspaces stay open until clai is done with them.
         await provider.close(backend)
+        await provider.close(backend)  # Closing again has nothing left to close.
         await provider.close(reopened)
         assert all(client.closed for client in account.clients[-3:])
 
@@ -1636,6 +1664,18 @@ class TestBoxd:
             await provider.create(github=GitHubCredential(login='Ada', token='gho_x'))
         assert account.secrets == {}
         assert all(machine.status == 'destroyed' for machine in fake.machines.values())
+        assert all(client.closed for client in account.clients)
+
+    async def test_a_refused_machine_without_github_closes_its_client(
+        self, fake_boxd: 'tuple[FakeBoxd, FakeBoxdAccount]', tmp_path: Path
+    ) -> None:
+        import boxd
+
+        fake, account = fake_boxd
+        fake.host_root = tmp_path.resolve()
+        fake.create_errors.append(boxd.APIStatusError('quota exceeded', code='resource_exhausted', grpc_code=8))
+        with pytest.raises(boxd.APIStatusError):
+            await boxd_provider.BoxdProvider(working_dir=str(tmp_path / 'workspace')).create(github=None)
         assert all(client.closed for client in account.clients)
 
 
@@ -2281,6 +2321,16 @@ class TestSprites:
         fake_sprites.create_error = OSError('Sprites is down')
         with pytest.raises(OSError, match='Sprites is down'):
             await provider.create(github=GITHUB)
+
+    async def test_a_sprite_whose_setup_failed_is_destroyed(
+        self, fake_sprites: 'SpriteTransport', tmp_path: Path
+    ) -> None:
+        save_key(name='SPRITE_TOKEN', value='spr-1')
+        provider = sprites_provider.SpritesProvider(working_dir=str(tmp_path / 'workspace'))
+        fake_sprites.connect_error = OSError('exec refused')
+        with pytest.raises(OSError, match='exec refused'):
+            await provider.create(github=None)
+        assert fake_sprites.names == set()
 
 
 @pytest.fixture
@@ -3568,3 +3618,15 @@ async def test_a_run_stops_when_another_session_lowers_its_sandbox_as_it_starts(
     assert plugin.sandbox(ref).hold() == 'none'
     await session.prompt('once more')
     assert seen[0] == 'operator' and seen[-1] == 'none'
+
+
+async def test_a_sandbox_never_lowered_keeps_operator_trust_beside_one_that_was(tmp_path: Path) -> None:
+    store = SandboxTrustStore(tmp_path / 'sessions.db')
+    await store.lower(WorkspaceRef(provider='fake', id='lowered'), 'none')
+    assert await store.lower(WorkspaceRef(provider='fake', id='other'), 'operator') == 'operator'
+
+
+def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: Path) -> None:
+    plugin = plugin_of(load(tmp_path))
+    [workspace] = [c for c in plugin.get_capabilities() if isinstance(c, ConversationWorkspace)]
+    assert workspace.shell_line_workspace([]) is None

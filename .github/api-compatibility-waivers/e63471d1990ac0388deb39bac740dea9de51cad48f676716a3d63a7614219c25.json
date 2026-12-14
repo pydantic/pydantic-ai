@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "False positive: `PGTaskDurability.engine_spec` only gains the private `_suspends_by_ending_run=True`, a new `DurabilityEngineSpec` field with a `False` default that `RunDurability.keeps_tasks_across_waits` reads. Every public field keeps its value.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/17426"
+}
