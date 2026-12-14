@@ -724,6 +724,7 @@ A field name is usually the last part of its `/set` key (`display.thinking` is `
 | `sessions.naming` | `session_namer` |
 | `sessions.naming_model` | `session_namer_model` |
 | `sessions.import_external` | `session_import_external` |
+| `sessions.accept_messages` | `session_accept_messages` |
 | `updates.channel` | `update_channel` |
 | `worktrees.remove_commands` | `worktree_remove_commands` |
 | `input.questions` | `question_placement` |
