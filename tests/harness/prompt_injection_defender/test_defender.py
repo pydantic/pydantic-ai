@@ -551,8 +551,13 @@ async def test_the_run_span_records_the_matched_call_count() -> None:
         return 'unscanned'
 
     await agent.run('go')
-    [run_span] = [span for span in exporter.get_finished_spans() if span.name.startswith('invoke_agent')]
-    assert (run_span.attributes or {})['prompt_injection.matched_calls'] == 1
+    await agent.run('go')
+    counts = [
+        (span.attributes or {})['prompt_injection.matched_calls']
+        for span in exporter.get_finished_spans()
+        if span.name.startswith('invoke_agent')
+    ]
+    assert counts == [1, 1], 'each run counts its own matches'
 
 
 # --- Durable execution ------------------------------------------------------
