@@ -11,6 +11,7 @@ import sys
 import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import ParamSpec
 
@@ -1223,6 +1224,21 @@ def test_web_flag_returns_after_the_web_ui(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr('pydantic_ai_pax.cli.web.run_web', fake_run_web)
     monkeypatch.setattr(sys, 'argv', ['pax', '--web', '--database', str(tmp_path / 'c.db')])
     cli.run()
+
+
+async def test_cancelling_a_browser_wait_still_closes_its_dialog() -> None:
+    dialogs = BrowserDialogs(publish=lambda message: None)
+
+    async def forever(show: Callable[[str], None]) -> None:
+        await anyio.sleep_forever()
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(partial(dialogs.wait, title='Signing in', description='Finish it.', task=forever))
+            await anyio.wait_all_tasks_blocked()
+            assert dialogs.dialogs
+            group.cancel_scope.cancel()
+    assert dialogs.dialogs == [], 'a cancelled wait left browsers behind its modal'
 
 
 async def test_browser_dialogs_back_out_and_cancel_a_wait() -> None:
