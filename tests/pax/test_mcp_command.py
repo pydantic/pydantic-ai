@@ -286,9 +286,15 @@ def test_editor_command_on_windows_keeps_backslashes(
     assert editor_command(windows=True) == expected
 
 
-def test_editor_command_on_windows_rejects_an_unclosed_quote(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv('VISUAL', 'code "unclosed')
-    with pytest.raises(ValueError, match='No closing quotation'):
+@pytest.mark.parametrize(
+    ('value', 'message'),
+    [('code "unclosed', 'No closing quotation'), ('code C:\\dir\\', 'No escaped character')],
+)
+def test_editor_command_on_windows_rejects_what_a_shell_could_not_split(
+    value: str, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('VISUAL', value)
+    with pytest.raises(ValueError, match=message):
         editor_command(windows=True)
 
 

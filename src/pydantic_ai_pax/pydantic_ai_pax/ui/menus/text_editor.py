@@ -27,7 +27,7 @@ TextAreaRunner = Callable[[EditorApp], str | None]
 BUILT_IN_KEYS = 'Ctrl+S save - Esc cancel'
 
 
-_KEEP = re.compile(r""""(?:[^"\\]|\\.)*"|'[^']*'|\\[ \t\r\n"'\\]|\\""", re.S)
+_KEEP = re.compile(r""""(?:[^"\\]|\\.)*"|'[^']*'|\\[ \t\r\n"'\\]|\\(?=.)""", re.S)
 """Quoted spans, escapes POSIX honours, or a lone backslash; only the lone one is doubled for Windows."""
 
 
@@ -41,7 +41,7 @@ def editor_command(*, default: str = '', windows: bool = os.name == 'nt') -> lis
     r"""`$VISUAL`, else `$EDITOR`, else `default`, split as a shell would; empty when none is set.
 
     On Windows a backslash before an ordinary character is kept, as in `C:\Windows\notepad.exe --wait`, where a shell
-    would drop it. Everything else splits as on POSIX. Quote a UNC path (`'\\server\share\ed.exe'`): unquoted, its
+    would drop it. Everything else splits as on POSIX. Single-quote a UNC path (`'\\server\share\ed.exe'`): unquoted, its
     leading `\\` is read as an escaped backslash.
     Raises `ValueError` for a value a shell could not split either, such as one with an unclosed quote.
     """
