@@ -1387,7 +1387,7 @@ settings using the former import paths are redirected to the new modules.
 | `diffs` | `pydantic_ai_pax.builtin_plugins.diffs` | `{}` | `/diffs`: browse Git diffs with review checkpoints and line-anchored notes added to the prompt draft; see [Reviewing diffs](docs/reference.md#reviewing-diffs-diffs) |
 | `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
-| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
+| `workspace` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
 | `web_search` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web_search` | `{}` | web search and page reading through [Keenable](https://keenable.ai), with no key; your queries go to Keenable; see [below](#web_search-keyless-web-search-through-keenable) |
 | `macroscope` (off until enabled) | `pydantic_ai_pax.builtin_plugins.macroscope` | `{}` | deferred harness `Macroscope` (`run_macroscope_review` tool, held outside `full` or in plan mode) and `/review`: runs the local `macroscope` CLI on the current branch, uploading its diff to Macroscope; see [below](#macroscope-local-code-review-through-macroscope) |
@@ -2197,21 +2197,21 @@ IDs are in `ignoring=` do not count, though the view is not `'idle'` while one i
 `'closed'` once the connection ended. `send`, `answer`, and `answer_dialog` go through the view so
 `wait` counts what they started or closed.
 
-### `workspaces`: checkouts for sessions of their own
+### `worktrees`: checkouts for sessions of their own
 
 The built-in `worktrees` plugin (`pydantic_ai_pax.builtin_plugins.workspaces`) starts disabled.
-Enable it with `/plugins enable worktrees`. A workspace is a checkout of a repository on its own
+Enable it with `/plugins enable worktrees`. A worktree is a checkout of a repository on its own
 branch, for sessions of their own: the web UI lists it under its repository, on its branch, as any
 other worktree, and its sessions are live sessions of the same Pax.
 
 | Command | Does |
 |---|---|
-| `/worktrees` or `/worktrees list` | every workspace: its ID, kind, branch, and folder |
-| `/worktrees create KIND [REPO [REF]]` | check out REPO at REF on a new branch named after the workspace's ID; the kind's own repository and ref fill in what is left out; a relative REPO is in the session's folder |
+| `/worktrees` or `/worktrees list` | every worktree: its ID, kind, branch, and folder |
+| `/worktrees create KIND [REPO [REF]]` | check out REPO at REF on a new branch named after the worktree's ID; the kind's own repository and ref fill in what is left out; a relative REPO is in the session's folder |
 | `/worktrees destroy ID` | remove the checkout (or keep it, as the kind says) and forget it; the branch is kept. Before removing the checkout it closes this Pax's live sessions there, so run it from a session outside the checkout: in one of its own, it refuses. A kept checkout's sessions go on |
 
-**Kinds.** The settings are named kinds of workspace, each a backend with its options, edited in
-the settings menu (`/plugins configure workspaces`, or the web UI's plugins panel), which also adds
+**Kinds.** The settings are named kinds of worktree, each a backend with its options, edited in
+the settings menu (`/plugins configure worktrees`, or the web UI's plugins panel), which also adds
 and removes kinds. `local-worktree` is the only backend so far: a linked Git worktree on this
 machine. The default settings have one kind of that name:
 
@@ -2220,7 +2220,7 @@ machine. The default settings have one kind of that name:
 | `repo` | empty | the repository when `create` names none: a local path, or a URL |
 | `ref` | empty | the branch, tag, or commit to start from when `create` names none; empty is the repository's `HEAD` |
 | `root` | empty | the folder checkouts go in, an absolute path; empty is `.worktrees/` in the repository, as for `pax --worktree` |
-| `branch_prefix` | `clai-` | each workspace's branch is this prefix and its ID |
+| `branch_prefix` | `clai-` | each worktree's branch is this prefix and its ID |
 | `teardown` | `remove` | `destroy` removes the checkout, uncommitted changes included, or `keep`s it |
 
 A session in a workspace runs on the model any new session starts with. Settings saved by an older
@@ -2250,7 +2250,7 @@ a `Workspace` record. A new backend implements `backend.Backend`: `create` and `
 `configured(host.plugins)` builds that `Workspaces` from the loaded plugin's settings, or returns
 `None` while it is off.
 
-**In the web UI.** While `workspaces` is on, the sidebar lists each workspace's checkout under its
+**In the web UI.** While `worktrees` is on, the sidebar lists each workspace's checkout under its
 repository's project, as a worktree group named after its branch, even before any session ran
 there, so **New session** in that group starts one in the checkout. A search lists sessions only.
 

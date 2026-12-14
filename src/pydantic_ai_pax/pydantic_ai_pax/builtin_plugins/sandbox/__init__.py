@@ -107,7 +107,7 @@ __all__ = ('SandboxPlugin', 'SandboxSettings')
 
 
 class SandboxSettings(BaseModel):
-    """The `sandbox` plugin's settings; `/workspace bubblewrap on|off` sets `bubblewrap`."""
+    """The `workspace` plugin's settings; `/workspace bubblewrap on|off` sets `bubblewrap`."""
 
     model_config = ConfigDict(extra='forbid', frozen=True)
 
@@ -431,7 +431,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     `/workspace bubblewrap` wraps this folder's commands in bubblewrap instead, keeping every conversation in place.
     """
 
-    # Tagged, so a build without bubblewrap uses the default instead of failing to load `sandbox`.
+    # Tagged, so a build without bubblewrap uses the default instead of failing to load `workspace`.
     requires = {'bubblewrap': [BUBBLEWRAP_FEATURE]}
 
     def __init__(self, host: PluginHost[None], settings: SandboxSettings) -> None:

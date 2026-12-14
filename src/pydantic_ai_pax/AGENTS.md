@@ -64,7 +64,7 @@ they agree in the same PR.
   waits for its tools, so neither may open a browser or wait on a sign-in. Use
   `plugins/sign_in.py`: a `SignInMethod` (`mcp.OAuthSignIn` for MCP OAuth),
   `sign_in_now` from a menu or `/NAME login`, and no tools while signed out.
-- **A built-in that moves some conversations elsewhere, as `sandbox` does,
+- **A built-in that moves some conversations elsewhere, as `workspace` does,
   subclasses `ConversationWorkspace`** and answers `supplies` from the run's own
   history, the same history `get_workspace` resolves from. It answers
   `shell_line_workspace` from that history too, so `!` lines run where the runs do.
@@ -143,7 +143,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `PluginLoader` is the former name of `SessionPlugins`, kept for tests; built with
   `store=` and no `process=`, it gets a process of its own, as one-session hosts do.
 - **`Plugin.scope = 'process'` builds a plugin once per process.** `observability`,
-  `workspaces`, and `web` are. The first session to load one builds it and fires
+  `worktrees`, and `web` are. The first session to load one builds it and fires
   `on_session_start`; it then joins every live session (capabilities, commands, and
   each moment, dispatched per session with `host.live.current()` naming it). It ends
   once, when unloaded (after every running turn that bound it) or when the last

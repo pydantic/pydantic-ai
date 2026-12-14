@@ -342,9 +342,9 @@ the ID. The sidebar lists the checkout under its repository, grouped by that bra
 worktree, so **New session** there starts a session in it, in this same Pax. `destroy ID` closes
 the sessions open in it and removes the checkout, unless the kind's `teardown` is `keep`, keeping
 the branch either way. `/worktrees` lists them all, from any Pax: they are kept in Pax's state
-directory. The kinds of workspace are the plugin's settings (`/plugins configure workspaces`, or
+directory. The kinds of workspace are the plugin's settings (`/plugins configure worktrees`, or
 the web UI's plugins panel); `local-worktree`, a Git worktree on this machine, is the one backend so
-far. See [the plugin guide](PLUGINS.md#workspaces-checkouts-for-sessions-of-their-own).
+far. See [the plugin guide](PLUGINS.md#worktrees-checkouts-for-sessions-of-their-own).
 
 ## Orchestrator
 
@@ -358,7 +358,7 @@ in the sidebar under their repository; a tool card's **Open** shows one in the m
 can follow it or type too. It destroys a workspace only after you picked **Destroy ID** when it
 asked, in its chat. It also finds the saved sessions of every project and cleans them up by
 archiving them ("archive every session older than 3 days"), which you can undo. No tool deletes a
-session, and archiving removes no folder or worktree. It needs `workspaces` on, which the chat
+session, and archiving removes no folder or worktree. It needs `worktrees` on, which the chat
 offers to do in one click, and uses the saved default model, the one a new session starts with
 (`/set model NAME` changes it). Its conversation is kept across reloads and restarts. The session's
 own agent gets none of this. See [the plugin guide](PLUGINS.md#orchestrator-an-agent-that-runs-workspaces).

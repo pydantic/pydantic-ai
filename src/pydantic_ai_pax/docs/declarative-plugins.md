@@ -129,7 +129,7 @@ directory, which Pax never changes after startup.
 
 Some plugins own something the process can only have once: `web` listens on one port,
 `observability` configures Logfire and `Agent.instrument_all` for the whole process,
-and `workspaces` keeps one registry. Building those per session would open a second
+and `worktrees` keeps one registry. Building those per session would open a second
 server or reconfigure tracing under running sessions. `scope = 'process'` builds such
 a plugin once, by the first session that loads it, and joins it to every live session:
 
