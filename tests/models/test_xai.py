@@ -2232,7 +2232,7 @@ async def test_xai_image_input(allow_model_requests: None):
 
 
 async def test_xai_image_url_force_download(allow_model_requests: None) -> None:
-    """Test that force_download=True calls download_item for ImageUrl in XaiModel."""
+    """Test that force_download=True calls _download_item for ImageUrl in XaiModel."""
     from unittest.mock import AsyncMock, patch
 
     response = create_response(content='done')
@@ -2240,7 +2240,7 @@ async def test_xai_image_url_force_download(allow_model_requests: None) -> None:
     model = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
     agent = Agent(model)
 
-    with patch('pydantic_ai.models.xai.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.xai._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': 'data:image/png;base64,iVBORw==', 'data_type': 'png'}
         await agent.run(
             [
@@ -2274,7 +2274,7 @@ async def test_xai_image_url_force_download(allow_model_requests: None) -> None:
 
 
 async def test_xai_image_url_no_force_download(allow_model_requests: None) -> None:
-    """Test that force_download=False does not call download_item for ImageUrl in XaiModel."""
+    """Test that force_download=False does not call _download_item for ImageUrl in XaiModel."""
     from unittest.mock import AsyncMock, patch
 
     response = create_response(content='done')
@@ -2282,7 +2282,7 @@ async def test_xai_image_url_no_force_download(allow_model_requests: None) -> No
     model = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
     agent = Agent(model)
 
-    with patch('pydantic_ai.models.xai.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.xai._download_item', new_callable=AsyncMock) as mock_download:
         await agent.run(
             [
                 'Test image',
@@ -2333,7 +2333,13 @@ class DocumentUrlUploadCase:
                 b'\x00\x01\x02binary',
                 'https://93.184.215.14/file.bin',
                 'report',
-                'file-report',
+                'file-report.bin',
+            ),
+            id='unknown-application-media-type-uses-bin',
+        ),
+        pytest.param(
+            DocumentUrlUploadCase(
+                'text/x-pydantic-unknown', b'text', 'https://93.184.215.14/file', 'report', 'file-report'
             ),
             id='unknown-media-type-no-extension',
         ),
@@ -2346,6 +2352,12 @@ class DocumentUrlUploadCase:
                 'file-report.txt',
             ),
             id='extensionless-url-uses-downloaded-type-without-parameters',
+        ),
+        pytest.param(
+            DocumentUrlUploadCase(
+                'application/pdf', b'%PDF-1.4 test', 'https://93.184.215.14/report', 'report.PDF', 'file-report.PDF'
+            ),
+            id='identifier-already-has-the-extension',
         ),
     ],
 )
@@ -5909,17 +5921,21 @@ async def test_xai_empty_usage_response(allow_model_requests: None):
     assert result.usage == snapshot(RunUsage(requests=1, cost=Decimal('0.00')))
 
 
-async def test_xai_parse_tool_args_invalid_json(allow_model_requests: None):
-    """Test that invalid JSON in tool arguments returns empty dict."""
-    # Create a server-side tool call with invalid JSON arguments
+@pytest.mark.parametrize(
+    'arguments',
+    [
+        pytest.param('not valid json {{{', id='invalid-json'),
+        pytest.param('{"a": ' + '1' * 5_000 + '}', id='oversized-integer'),
+    ],
+)
+async def test_xai_parse_tool_args_invalid_json(allow_model_requests: None, arguments: str):
+    """Test that tool arguments `json.loads` can't parse return empty dict."""
+    # Create a server-side tool call with unparsable JSON arguments
     invalid_tool_call = chat_pb2.ToolCall(
         id='invalid_001',
         type=chat_pb2.ToolCallType.TOOL_CALL_TYPE_WEB_SEARCH_TOOL,
         status=chat_pb2.ToolCallStatus.TOOL_CALL_STATUS_IN_PROGRESS,
-        function=chat_pb2.FunctionCall(
-            name='web_search',
-            arguments='not valid json {{{',  # Invalid JSON
-        ),
+        function=chat_pb2.FunctionCall(name='web_search', arguments=arguments),
     )
 
     response = create_mixed_tools_response([invalid_tool_call], text_content='Search complete')
@@ -5978,6 +5994,20 @@ async def test_xai_parse_tool_args_invalid_json(allow_model_requests: None):
             ),
         ]
     )
+
+
+async def test_xai_tool_result_unparsable_json_stays_string(allow_model_requests: None):
+    """A server-side tool result `json.loads` rejects for an integer past the digit limit stays a string."""
+    content = '{"a": ' + '1' * 5_000 + '}'
+    response = create_web_search_response(query='test query', content=content, assistant_text='done')
+    mock_client = MockXai.create_mock([response])
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, capabilities=[NativeTool(WebSearchTool())])
+
+    result = await agent.run('Search for test')
+
+    returns = [part for part in result.all_messages()[-1].parts if isinstance(part, NativeToolReturnPart)]
+    assert [part.content for part in returns] == [content]
 
 
 async def test_xai_stream_empty_tool_call_name(allow_model_requests: None):

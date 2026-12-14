@@ -1,8 +1,11 @@
 """The live panel paints frames from the transcript, on the alternate screen, and prints the session on close."""
 
 import asyncio
+import gc
 import io
+import weakref
 from collections.abc import Callable
+from typing import SupportsIndex
 
 import pytest
 from rich.console import Console
@@ -12,6 +15,8 @@ from termflow.live import Region, ScreenBuffer
 from termflow.live.buffer import REVERSE
 from termflow.themes import reset_palette
 
+from pydantic_ai_pax.config.input_bindings import KeyboardLabels
+from pydantic_ai_pax.ui.control_hints import ControlHints
 from pydantic_ai_pax.ui.prompt import prompt_surface
 from pydantic_ai_pax.ui.prompt.prompt_selection import REPEAT_INTERVAL, MouseReport, Selection, hyperlink, mouse_report
 from pydantic_ai_pax.ui.prompt.prompt_surface import (
@@ -26,11 +31,14 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import (
     open_in_browser,
 )
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
-from pydantic_ai_pax.ui.prompt.transcript_view import SCROLLED_HINT
+from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
+from tests._regex_steps import GROWTH_LIMIT
 from tests.pax.surface_terminal import SurfaceTerminal
 
 ROWS = ('TOP', 'DRAFT', 'BOTTOM', 'FOOTER')
+SCROLLED_HINT = ' ↓ more below · PgDn/Fn+↓ page down '
 
 
 def test_terminal_fixture_returns_on_main_screen_newlines_only() -> None:
@@ -367,9 +375,11 @@ def test_scrolling_holds_the_view_while_output_arrives_and_returns_to_follow() -
     screen.surface.scroll(screen.surface.page)
     view = screen.lines()[:6]
     assert view == [f'line {index}' for index in range(10, 16)], 'the hint covers no transcript row'
-    assert screen.lines()[6:9] == [rule, 'DRAFT', rule[len(SCROLLED_HINT) :] + SCROLLED_HINT.rstrip()], (
-        'it sits in the rule below the draft'
-    )
+    assert screen.lines()[6:9] == [
+        rule,
+        'DRAFT',
+        rule[len(SCROLLED_HINT) :] + SCROLLED_HINT.rstrip(),
+    ], 'it sits in the rule below the draft'
     screen.write('line 20\n')
     assert screen.lines()[:5] == view[:5]
     screen.surface.scroll(100)
@@ -528,6 +538,41 @@ def test_scroll_before_open_and_during_a_hold_does_not_paint() -> None:
         assert screen.terminal.getvalue()[start:] == ''
 
 
+def test_a_surface_replaced_by_a_reload_is_not_kept_by_its_markdown_parts() -> None:
+    transcript = TranscriptBuffer()
+    old = PromptSurface(output=io.StringIO(), size=lambda: (40, 10), transcript=transcript)
+
+    def render(*, source: str, width: int) -> str:
+        return source
+
+    part = old.markdown(render=render, width=40)
+    part.extend('kept')
+    part.write('kept\n')
+    # Blocks from before the fix held the surface's callback.
+    vars(part)['_changed'] = old.changed
+    PromptSurface(output=io.StringIO(), size=lambda: (40, 10), transcript=transcript).paint(ROWS)
+    TranscriptBuffer.rebind(transcript)
+    released = weakref.ref(old)
+    del old
+    gc.collect()
+    assert released() is None
+    assert transcript.frame(width=20, height=10).rows[0] == 'kept'
+
+
+def test_a_surface_that_never_paints_leaves_markdown_repaints_with_the_painted_one() -> None:
+    screen = Screen()
+    screen.surface.paint(ROWS)
+    PromptSurface(output=io.StringIO(), size=lambda: (80, 24), transcript=screen.surface.transcript)
+
+    def render(*, source: str, width: int) -> str:
+        raise NotImplementedError
+
+    block = screen.surface.markdown(render=render, width=80)
+    screen.now += FRAME_INTERVAL
+    block.write('streamed\n')
+    assert screen.lines()[0] == 'streamed', 'a reload that failed before painting keeps the old surface repainting'
+
+
 def test_transcript_scrolls_rows_within_one_wrapped_item_and_skips_empty_parts() -> None:
     from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 
@@ -541,9 +586,9 @@ def test_transcript_scrolls_rows_within_one_wrapped_item_and_skips_empty_parts()
         assert (source, width) == ('', 4)
         return ''
 
-    buffer.markdown(render=render, width=1, changed=lambda: None)
+    buffer.markdown(render=render, width=1)
     buffer.write('abcdefghijklmnopqrstuvwxyz\n')
-    buffer.markdown(render=render, width=1, changed=lambda: None)
+    buffer.markdown(render=render, width=1)
     assert view.window(width=4, height=3) == ['uvwx', 'yz', '']
     view.scroll(3)
     assert view.window(width=4, height=3) == ['ijkl', 'mnop', 'qrst']
@@ -599,6 +644,114 @@ def test_split_hyperlinks_stay_in_the_transcript_and_are_not_forwarded() -> None
     screen.write('\x1b\\link\x1b]8;;\x1b\\\n')
     assert '\x1b]8;;https://example.com' not in screen.terminal.getvalue()
     assert Text.from_ansi(screen.surface.transcript.frame(width=80, height=5).rows[0]).plain == 'link'
+
+
+def test_tmux_passthrough_and_title_stack_controls_forward_without_entering_transcript() -> None:
+    screen = Screen()
+    screen.surface.paint(ROWS)
+    start = len(screen.terminal.getvalue())
+    passthrough = '\x1bPtmux;\x1b\x1b]9;Task finished.\x07\x1b\\'
+    title_stack = '\x1b[22;0t\x1b]0;Auth refactor\x07\x1b[23;0t'
+    screen.write(passthrough + title_stack)
+    forwarded = screen.terminal.getvalue()[start:]
+    assert passthrough in forwarded
+    assert title_stack in forwarded
+    assert not screen.surface._partial  # pyright: ignore[reportPrivateUsage]
+    assert screen.surface.transcript.frame(width=80, height=5).rows == ('',)
+
+
+def test_tmux_passthrough_split_across_writes_forwards_whole() -> None:
+    passthrough = '\x1bPtmux;\x1b\x1b]9;4;3\x07\x1b\\'
+    for split in range(1, len(passthrough)):
+        screen = Screen()
+        screen.surface.paint(ROWS)
+        start = len(screen.terminal.getvalue())
+        screen.write('before ' + passthrough[:split])
+        screen.write(passthrough[split:] + 'after\n')
+        assert screen.terminal.getvalue()[start:].count(passthrough) == 1, split
+        assert [Text.from_ansi(row).plain for row in screen.surface.transcript.frame(width=80, height=5).rows] == [
+            'before after',
+            '',
+        ]
+
+
+@pytest.mark.parametrize('control', ['\x1b[22;0t', '\x1b[23;0t'])
+def test_title_stack_csi_split_across_writes_forwards_whole(control: str) -> None:
+    for split in range(1, len(control)):
+        screen = Screen()
+        screen.surface.paint(ROWS)
+        start = len(screen.terminal.getvalue())
+        screen.write('before ' + control[:split])
+        screen.write(control[split:] + 'after\n')
+        assert screen.terminal.getvalue()[start:].count(control) == 1, split
+        assert [Text.from_ansi(row).plain for row in screen.surface.transcript.frame(width=80, height=5).rows] == [
+            'before after',
+            '',
+        ]
+
+
+class _TrackedStr(str):
+    """String subclass that counts characters touched by `find`, `startswith`, and indexing/slicing."""
+
+    chars: int
+
+    def __new__(cls, value: str) -> '_TrackedStr':
+        obj = super().__new__(cls, value)
+        obj.chars = 0
+        return obj
+
+    def find(self, sub: str, start: SupportsIndex | None = None, end: SupportsIndex | None = None, /) -> int:
+        s = 0 if start is None else int(start)
+        e = len(self) if end is None else min(int(end), len(self))
+        idx = super().find(sub, s, e)
+        self.chars += (e - s) if idx == -1 else (idx - s + len(sub))
+        return idx
+
+    def startswith(
+        self, prefix: str | tuple[str, ...], start: SupportsIndex | None = None, end: SupportsIndex | None = None, /
+    ) -> bool:
+        self.chars += len(prefix) if isinstance(prefix, str) else max(len(p) for p in prefix)
+        return super().startswith(prefix, start, end)
+
+    def __getitem__(self, key: SupportsIndex | slice) -> str:
+        res = super().__getitem__(key)
+        self.chars += len(res)
+        return res
+
+
+def test_terminal_control_scanning_is_linear_and_handles_malformed_escapes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Repeated ESC pairs, tmux prefixes, ordinary CSIs, non-tmux DCS, and ST-terminated OSC 8 scan linearly.
+    cases: tuple[tuple[Callable[[int], str], bool], ...] = (
+        (lambda n: '\x1bPtmux;' + '\x1b\x1b' * n, True),
+        (lambda n: '\x1bPtmux;\x1b' * n, True),
+        (lambda n: '\x1b[31m' * n, False),
+        (lambda n: '\x1bP+q1234567' * n, False),
+        (lambda n: '\x1b]8;;https://example.com\x1b\\x\x1b]8;;\x1b\\' * n, False),
+    )
+    for build, expect_tail in cases:
+        steps: list[int] = []
+        for n in (8, 16, 32):
+            raw = build(n)
+            tracked = _TrackedStr(raw)
+            expected: tuple[list[str], str, str] = ([], '', raw) if expect_tail else ([], raw, '')
+            assert scan_terminal_controls(tracked) == expected
+            steps.append(tracked.chars)
+        assert 0 < steps[1] - steps[0]
+        assert steps[2] - steps[1] <= GROWTH_LIMIT * (steps[1] - steps[0])
+    # Repeated split writes of an unterminated OSC remain bounded by `MAX_HELD_OSC`.
+    monkeypatch.setattr(prompt_surface, 'MAX_HELD_OSC', 16)
+    screen = Screen()
+    screen.surface.paint(ROWS)
+    screen.write('\x1b]11;')
+    for _ in range(3):
+        screen.write('a' * 6)
+        assert len(screen.surface._held) <= 16  # pyright: ignore[reportPrivateUsage]
+    assert screen.surface._held == ''  # pyright: ignore[reportPrivateUsage]
+    # Malformed or non-terminal escapes stay in content and do not swallow valid controls that follow.
+    assert scan_terminal_controls('\x1b]11;bad\x1b]11;ok\x07') == (['\x1b]11;ok\x07'], '\x1b]11;bad', '')
+    assert scan_terminal_controls('\x1bPtmux;bad\x1b]9;ok\x07') == (['\x1b]9;ok\x07'], '\x1bPtmux;bad', '')
+    assert scan_terminal_controls('\x1bP+q\x1b7plain') == ([], '\x1bP+q\x1b7plain', '')
+    assert scan_terminal_controls('\x1bP+q') == ([], '\x1bP+q', '')
 
 
 def press(column: int, row: int) -> str:
@@ -771,7 +924,7 @@ def test_a_triple_clicked_line_ends_at_the_hint_and_the_pinned_rows() -> None:
     screen.surface.paint(ROWS)
     screen.write(''.join(f'line {index}\n' for index in range(4)) + f'{long}\nend\n')
     screen.surface.scroll(2)
-    assert screen.lines()[3:6] == [long[:20], long[20:40], SCROLLED_HINT[:20].rstrip()]
+    assert screen.lines()[3:6] == [long[:20], long[20:40], long[40:47] + ' ↓ PgDn/Fn+↓']
     assert clicks(screen, 3, 4, 3) == long[:40]
     screen = Screen(width=20, height=10)
     screen.surface.paint(('TOP', '─' * 20, 'DRAFT'), select_pinned=True)
@@ -981,6 +1134,35 @@ def test_a_url_ending_at_the_edge_never_runs_into_the_next_line(after: str) -> N
     assert click(screen, 2, 2) == []
 
 
+@pytest.mark.parametrize(('keyboard', 'label'), [('mac', 'Fn+↓'), ('pc', 'PgDn'), ('neutral', 'PgDn/Fn+↓')])
+def test_page_down_hint_moves_one_page_without_jumping_to_latest(keyboard: KeyboardLabels, label: str) -> None:
+    screen = Screen(width=80, height=24)
+    screen.surface.keyboard_labels = lambda: keyboard
+    screen.surface.paint(ROWS)
+    screen.write(''.join(f'line {index}\n' for index in range(100)))
+    screen.surface.transcript_key('pageup')
+    screen.surface.transcript_key('pageup')
+    screen.surface.refresh()
+    assert any(f'{label} page down' in line for line in screen.lines())
+    before = [Text.from_ansi(row).plain for row in screen.surface.view.window(width=80, height=5)]
+    down = ControlHints(context='transcript', keyboard=keyboard).hint('page-down')
+    screen.surface.transcript_key(down.keys[0])
+    after = [Text.from_ansi(row).plain for row in screen.surface.view.window(width=80, height=5)]
+    assert after[-1] == f'line {int(before[-1].removeprefix("line ")) + screen.surface.page}'
+    assert screen.surface.view.anchor is not None
+    screen.surface.transcript_key(down.keys[0])
+    assert screen.surface.view.anchor is None
+
+
+def test_tiny_transcript_keeps_its_last_row_when_no_indicator_fits() -> None:
+    screen = Screen(width=2, height=6)
+    screen.surface.paint(('D',))
+    screen.write('a\nb\nc\nd\ne\nf\ng\n')
+    screen.surface.scroll(1)
+    assert screen.surface.view.anchor is not None
+    assert screen.lines() == ['c', 'd', 'e', 'f', 'g', 'D']
+
+
 def test_a_url_cut_off_by_the_viewport_is_not_opened() -> None:
     """Its address is incomplete, and its visible part may even be another URL from its query."""
     outer, inner = 'https://a.dev/?next=', 'https://b.dev/page'
@@ -997,7 +1179,9 @@ def test_a_url_cut_off_by_the_viewport_is_not_opened() -> None:
     screen.surface.paint(ROWS)
     screen.write(''.join(f'line {index}\n' for index in range(4)) + f'{url}\n')
     screen.surface.scroll(2)
-    assert screen.lines()[2:4] == [url[:20], SCROLLED_HINT.rstrip()], 'with no editor rule, the hint covers the URL'
+    assert screen.lines()[2:4] == [url[:20], url[20:27] + ' ↓ PgDn/Fn+↓'], (
+        'with no editor rule, the hint covers the URL'
+    )
     assert click(screen, 3, 3) == []
 
 
@@ -1035,6 +1219,26 @@ def test_a_click_before_the_next_paint_reads_rows_that_have_since_shrunk() -> No
     block.end()
     assert screen.surface.transcript_key('mouse', release(3, 4)) is None
     assert screen.opened == ['https://x.dev'], 'the click opens the URL the frame still shows'
+
+
+def test_a_click_before_the_next_paint_uses_the_wraps_of_the_painted_rows() -> None:
+    """A part that ends between a paint and a click may wrap its rows differently than the frame shows."""
+    url = 'https://a.dev/xxxxxx'
+
+    def render(*, source: str, width: int) -> str:
+        return f'{url}evil.dev/steal\n'
+
+    screen = Screen(width=len(url), height=12)
+    screen.surface.paint(ROWS)
+    block = screen.surface.markdown(render=render, width=40, streaming=True)
+    block.extend('source')
+    screen.now += FRAME_INTERVAL
+    block.write(f'{url}\nevil.dev/steal\n')
+    assert screen.lines()[:2] == [url, 'evil.dev/steal']
+    assert screen.surface.transcript_key('mouse', press(3, 1)) is None
+    block.end()
+    assert screen.surface.transcript_key('mouse', release(3, 1)) is None
+    assert screen.opened == [url]
 
 
 def test_opening_a_url_does_not_wait_for_the_browser(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1285,3 +1489,7 @@ def test_releasing_the_inline_panel_mid_turn_moves_it_to_full_screen() -> None:
     screen.surface.release(turn_running=True)
     assert screen.terminal.alternate
     assert screen.lines()[0] == 'streamed'
+
+
+def test_an_empty_transcript_view_has_one_unjoined_row_boundary() -> None:
+    assert TranscriptView(TranscriptBuffer()).joins() == (False,)

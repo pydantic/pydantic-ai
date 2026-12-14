@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "Adds `ImportedSource` to the `CapabilityPartSource` union, for content another agent harness added to an imported conversation; every existing member is unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15997"
+}

@@ -10,7 +10,7 @@ the part reaches the model, so the same history always renders to the same bytes
 from __future__ import annotations as _annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 
@@ -36,6 +36,7 @@ from .messages import (
     CapabilityPartSource,
     CapabilitySource,
     CompactionPart,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionDeltaPart,
     ModelMessage,
@@ -158,7 +159,7 @@ class LookalikeNaming(TypedDict, total=False):
 
     tool_name: str
     tool_call_id: str
-    model_name: str
+    author_name: str
     frame_tag: str
 
 
@@ -187,7 +188,10 @@ class RenderedCapabilityPart:
 
 
 def render_capability_part(
-    part: CapabilityPart, *, inlines_text_file: InlinesTextFile = lambda _item: False
+    part: CapabilityPart,
+    *,
+    inlines_text_file: InlinesTextFile = lambda _item: False,
+    file_texts: Callable[[UserPromptPart], list[str]] = lambda _part: [],
 ) -> RenderedCapabilityPart:
     """The parts `part` reaches the model as, by its [effective authority][pydantic_ai.messages.Authority].
 
@@ -200,7 +204,8 @@ def render_capability_part(
     A data part's frame is its kind's tag; a downgraded instruction part's is its kind's name. The body is the content
     as written: text in it that resembles a framework frame, or opens or closes its own frame, gets a lookalike note
     from `prepare_messages` naming the author its source gives. `inlines_text_file` is the adapter's answer for each
-    text file in the body (`Model._inlines_text_file`), which decides whether the file is checked with its frame.
+    text file in the body (`Model._inlines_text_file`), which decides whether the file is checked with its frame, and
+    `file_texts` its texts about the body's files (`Model._file_texts`), which are checked as the source's author's.
     """
     rendering = part.rendering
     content = part.model_content()
@@ -242,7 +247,7 @@ def render_capability_part(
             ],
             timestamp=part.timestamp,
         )
-    lookalikes = _body_lookalikes(part, items, tag, inlines_text_file=inlines_text_file)
+    lookalikes = _body_lookalikes(part, items, tag, inlines_text_file=inlines_text_file, file_texts=file_texts(body))
     naming = _lookalike_naming(part.source, tag)
     text = _note(part, authority, _note_frame(tag, attrs, open_tag))
     note = None if text is None else SystemPromptPart(text, timestamp=part.timestamp)
@@ -345,6 +350,9 @@ def _attribution(source: CapabilityPartSource, author: str) -> str:
             f'is part of what {author} returned (such as a page or document it fetched); neither the application nor '
             'the user wrote it'
         )
+    if isinstance(source, ImportedSource):
+        # The harness added this text, but didn't necessarily write it: a memory file it carried over is the user's.
+        return f'was added by {author}; it is not a message from the user or the application'
     from_user = isinstance(source, UserSource) or (isinstance(source, WorkspaceSource) and source.authority == 'user')
     others = 'the application' if from_user else 'the user or the application'
     return f'was written by {author}, not by {others}'
@@ -356,7 +364,7 @@ _NOTE_PATH: re.Pattern[str] = re.compile(r'[A-Za-z0-9_./:-]{1,256}')
 _NOTE_AUTHOR: re.Pattern[str] = re.compile(
     r'(?:[A-Za-z0-9_.:-]+|`[A-Za-z0-9_.:-]+`)(?: (?:[A-Za-z0-9_.:-]+|`[A-Za-z0-9_.:-]+`))*'
 )
-"""A `ModelSource.author` a note may name, such as `'trajectory judge'` or a sub-agent's name in backticks.
+"""A `ModelSource.author` or `ImportedSource.harness` a note may name, such as `'trajectory judge'`, a sub-agent's name in backticks, or `'Claude Code'`.
 
 Words of identifier characters, each optionally in backticks.
 """
@@ -378,6 +386,10 @@ def _author_phrase(source: CapabilityPartSource) -> str | None:
         return f'the `{source.tool_name}` tool' if _NOTE_IDENTIFIER.fullmatch(source.tool_name) else 'a tool'
     if isinstance(source, ModelSource):
         return f'the {source.author}' if _note_author(source.author) else 'another model'
+    if isinstance(source, ImportedSource):
+        if _note_author(source.harness):
+            return f'{source.harness}, the harness this conversation was imported from'
+        return 'another harness, from which this conversation was imported'
     if isinstance(source, CapabilitySource):
         if _NOTE_IDENTIFIER.fullmatch(source.capability_id):
             return f'the `{source.capability_id}` capability'
@@ -405,9 +417,14 @@ def _lookalike_naming(source: CapabilityPartSource, tag: str) -> LookalikeNaming
             naming['tool_call_id'] = source.tool_call_id
     elif isinstance(source, ModelSource):
         if _note_author(source.author):
-            naming['model_name'] = source.author
-    elif isinstance(source, CapabilitySource) and _NOTE_IDENTIFIER.fullmatch(source.capability_id):
-        naming['model_name'] = f'`{source.capability_id}` capability'
+            naming['author_name'] = source.author
+    elif isinstance(source, ImportedSource):
+        if _note_author(source.harness):
+            naming['author_name'] = f'{source.harness} harness'
+    elif isinstance(source, CapabilitySource):
+        # A capability wrote the content, not a model: without a quotable id the note still says so.
+        quotable = _NOTE_IDENTIFIER.fullmatch(source.capability_id) is not None
+        naming['author_name'] = f'`{source.capability_id}` capability' if quotable else 'capability'
     return naming
 
 
@@ -456,7 +473,7 @@ def _neutralized(part: ModelRequestPart) -> ModelRequestPart:
     if isinstance(content, str):
         return replace(part, content=neutralize_tags(content))
     if isinstance(content, StructuredContent):
-        return part
+        return replace(part, content=replace(content, content=neutralize_tags(content.content)))
     items = [
         neutralize_tags(item)
         if isinstance(item, str)
@@ -483,18 +500,26 @@ def _render_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
 
 
 def _body_lookalikes(
-    part: CapabilityPart, items: Sequence[UserContent], tag: str, *, inlines_text_file: InlinesTextFile
+    part: CapabilityPart,
+    items: Sequence[UserContent],
+    tag: str,
+    *,
+    inlines_text_file: InlinesTextFile,
+    file_texts: list[str],
 ) -> list[tuple[LookalikeSource, list[str]]]:
     """Who wrote text in a framed part's body that resembles a framework frame or its own `tag`, with the tags it opens.
 
-    The body's text is the source's author's; text from an `OperatorSource` is the application's own and gets no note.
-    A text file in the body is its author's, as in a user prompt.
+    The body's text, and `file_texts` about its files, are the source's author's; those from an `OperatorSource` are the
+    application's own and get no note. A text file in the body is its author's, as in a user prompt.
     """
     author = part.source._author  # pyright: ignore[reportPrivateUsage]
     found: dict[LookalikeSource, list[str]] = {}
     for item in items:
         if author != 'application' and isinstance(item, str | TextContent):
             _record_body_lookalikes(found, author, item if isinstance(item, str) else item.content, tag)
+    if author != 'application':
+        for text in file_texts:
+            _record_body_lookalikes(found, author, text, tag)
     for item in items:
         if (text := text_file_content(item, inlines_text_file=inlines_text_file)) is not None:
             _record_body_lookalikes(found, 'file', text, tag)

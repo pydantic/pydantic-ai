@@ -28,11 +28,19 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.planning import PlanItem, Planning, SqlitePlanStore, TaskStatus
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.planning import (
+    InMemoryPlanStore,
+    PlanCreatedEvent,
+    PlanItem,
+    Planning,
+    SqlitePlanStore,
+    TaskStatus,
+)
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.app import create_stock_agent
-from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE, PlanningPlugin, render_plan_panel
+from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE, PlanningPlugin, PlanPanels, render_plan_panel
 from pydantic_ai_pax.cli import headless, web
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -124,7 +132,7 @@ class Shell:
         self.session.on_delete = self.plugin.dispatch
 
     async def start(self) -> None:
-        await self.plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+        await self.plugin.dispatch(SessionStart(agent=Agent(TestModel())))
 
     async def draw(self, event: AgentStreamEvent) -> None:
         renderable = self.plugin.plugin.render(event)
@@ -204,7 +212,9 @@ async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path, monkeypa
 
         # `host.sessions.delete` dispatches `ConversationDeleted(reason='deleted')` and removes only that plan.
         await shell.sessions.delete(first_id)
-        assert seen_deleted == [ConversationDeleted(conversation_id=first_id, reason='deleted')]
+        assert seen_deleted == [
+            ConversationDeleted(conversation_id=first_id, reason='deleted', workspace=tmp_path.resolve())
+        ]
         assert await SqlitePlanStore(str(database), session=first_id).get_items() == []
         kept = await SqlitePlanStore(str(database), session=second_id).get_items()
         assert [item.id for item in kept] == ['migrate', 'endpoint', 'tests']
@@ -221,7 +231,9 @@ async def test_deleting_a_conversation_removes_its_plan(tmp_path: Path, monkeypa
 
         monkeypatch.setattr(SessionBrowser, 'run', delete_in_browser)
         assert await shell.sessions.browse(None) == ''
-        assert seen_deleted == [ConversationDeleted(conversation_id=second_id, reason='deleted')]
+        assert seen_deleted == [
+            ConversationDeleted(conversation_id=second_id, reason='deleted', workspace=tmp_path.resolve())
+        ]
         assert await SqlitePlanStore(str(database), session=second_id).get_items() == []
     finally:
         await shell.close('exit')
@@ -268,7 +280,7 @@ async def test_reusing_a_session_id_clears_a_stale_plan(tmp_path: Path) -> None:
     # Write a stale plan under `REUSED_ID` with no saved session row in `sessions.db`.
     await SqlitePlanStore(str(database), session=REUSED_ID).set_items([PlanItem(id='old', content='Old step')])
     await shell.session.clear(REUSED_ID)
-    assert seen == [ConversationDeleted(conversation_id=REUSED_ID, reason='reused')]
+    assert seen == [ConversationDeleted(conversation_id=REUSED_ID, reason='reused', workspace=tmp_path.resolve())]
     assert await SqlitePlanStore(str(database), session=REUSED_ID).get_items() == []
     await shell.session.prompt('read')
     assert 'No plan yet.' in script.results[-1]
@@ -307,7 +319,7 @@ async def test_reusing_a_session_id_clears_a_stale_plan(tmp_path: Path) -> None:
         other_id = '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b'
         await SqlitePlanStore(str(database), session=other_id).set_items([PlanItem(id='stale', content='Stale step')])
         await fork_shell.sessions.start(resume=saved_id, session_id=other_id, fork=True)
-        assert seen == [ConversationDeleted(conversation_id=other_id, reason='reused')]
+        assert seen == [ConversationDeleted(conversation_id=other_id, reason='reused', workspace=tmp_path.resolve())]
         assert await SqlitePlanStore(str(database), session=other_id).get_items() == []
         assert len(await SqlitePlanStore(str(database), session=saved_id).get_items()) == len(PLAN)
         await fork_shell.session.prompt('read')
@@ -627,7 +639,7 @@ async def test_the_disabled_builtin_adds_no_tools(tmp_path: Path) -> None:
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(planning,),
     )
     script = Script()
@@ -645,3 +657,16 @@ async def test_the_disabled_builtin_adds_no_tools(tmp_path: Path) -> None:
     ]
     # Loading it from the shell creates the plans' database beside the settings.
     assert (tmp_path / PLAN_DATABASE).exists()
+
+
+class UnreadPlans(InMemoryPlanStore):
+    async def get_items(self) -> list[PlanItem]:
+        # A plan change without a tool call reads no plan, so this is never reached.
+        raise AssertionError('A plan change without a tool call has no panel to draw.')  # pragma: no cover
+
+
+async def test_a_plan_change_without_a_tool_call_reads_no_plan() -> None:
+    panels = PlanPanels[None]()
+    panels.track('run', UnreadPlans())
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
+    await panels.on_event(ctx, event=PlanCreatedEvent(item=PlanItem(content='Plan'), tool_call_id=None))

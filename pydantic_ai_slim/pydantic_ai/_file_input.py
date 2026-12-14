@@ -2,7 +2,7 @@
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
 from ._utils import format_inlined_text_file, is_text_like_media_type
@@ -15,6 +15,8 @@ from .messages import (
     FileUrl,
     ImageMediaType,
     ImageUrl,
+    MultiModalContent,
+    ToolReturnPart,
     VideoMediaType,
     VideoUrl,
 )
@@ -126,6 +128,21 @@ def inferred_media_type(item: SendableFile) -> str | None:
             # A URL whose extension says nothing about its media type, and none was given.
             return None
     return item.media_type
+
+
+def files_outside_media_types(
+    files: Sequence[MultiModalContent], media_types: Sequence[str]
+) -> list[MultiModalContent]:
+    """The `files` whose media type isn't one of `media_types`."""
+    return [
+        file
+        for file in files
+        if (inferred_media_type(file) if isinstance(file, SendableFile) else file.media_type) not in media_types
+    ]
+
+
+NamedToolFiles: TypeAlias = Callable[[ToolReturnPart], Sequence[MultiModalContent]]
+"""The files of a tool result that a model's adapter names by identifier in text the model reads."""
 
 
 InlinesTextFile: TypeAlias = Callable[[BinaryContent | DocumentUrl], bool]

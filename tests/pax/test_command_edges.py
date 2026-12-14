@@ -19,6 +19,7 @@ from pydantic_ai_pax.commands import (
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests.pax.cli_runner import CliRunner
+from tests.pax.menu_script import make_context
 
 
 def test_relative_paths_complete_in_the_workspace(tmp_path: Path) -> None:
@@ -215,7 +216,7 @@ def test_clai2_from_a_shell_cannot_widen_what_the_agent_may_do(
 ) -> None:
     """The agent can run `pax` from its shell, so a change that lets it do more needs a `/command` in a session."""
     store = SettingsStore(tmp_path / 'config.db')
-    store.set('run.permissions', 'auto')
+    store.set('run.permissions', 'read-only')
     store.save_plugin(PluginSettings(id='mine', factory='module:Factory', enabled=False))
     before = (store.overrides(), store.plugins())
     with pytest.raises(SystemExit) as error:
@@ -295,3 +296,94 @@ def test_pax_plugins_list_escapes_control_characters_from_project(tmp_path: Path
     assert not any(line.startswith('forged') for line in lines)
     assert r'bad\x1b]52;c;cHJvYmU=\x07\x0aforged: mod:Cls (enabled): pkg:One (project) (disabled)' in lines
     assert f'by_path: {tmp_path.resolve() / "plug"}\\x1b]52;c;cHJvYmU=\\x07\\x0aforged.py (disabled)' in lines
+
+
+async def test_command_subcommands_dispatch_completion_and_validation() -> None:
+    with pytest.raises(ValueError, match='at least one subcommand'):
+        Command.subcommands('empty', 'No subs', {})
+    with pytest.raises(ValueError, match="Unknown default subcommand 'missing'"):
+        Command.subcommands('bad', 'Bad default', {'status': lambda: 'ok'}, default='missing')
+
+    async def start() -> str:
+        return 'started'
+
+    required = Command.subcommands('svc', 'Manage service', {'start': start, 'stop': lambda: 'stopped'})
+    registry = Commands()
+    registry.register(required)
+    assert await registry.execute_async('/svc start') == 'started'
+    assert await registry.execute_async('/svc stop') == 'stopped'
+    assert await required.run(['start']) == 'started'
+    assert await required.run(['stop']) == 'stopped'
+    with pytest.raises(ValueError, match=r'Usage: /svc <start \| stop>'):
+        await registry.execute_async('/svc')
+    with pytest.raises(ValueError, match=r'Usage: /svc <start \| stop>'):
+        await registry.execute_async('/svc start extra')
+    assert list(required.complete([])) == ['start', 'stop']
+    assert list(required.complete([''])) == ['start', 'stop']
+    assert list(required.complete(['top'])) == ['start', 'stop']
+    assert list(required.complete(['start', ''])) == []
+
+    with_named_default = Command.subcommands(
+        'named', 'Named default', {'status': lambda: 'up', 'stop': lambda: 'down'}, default='status', during_turn=True
+    )
+    registry.register(with_named_default)
+    assert with_named_default.during_turn is True
+    assert await registry.execute_async('/named') == 'up'
+    with pytest.raises(ValueError, match=r'Usage: /named \[status \| stop\]'):
+        await registry.execute_async('/named bogus')
+
+    with_callable_default = Command.subcommands(
+        'toggle',
+        'Callable default',
+        {'on': lambda: 'on', 'off': lambda: 'off'},
+        default=lambda: 'toggled',
+        usage='Custom usage',
+    )
+    registry.register(with_callable_default)
+    assert await registry.execute_async('/toggle') == 'toggled'
+    with pytest.raises(ValueError, match='Custom usage'):
+        await registry.execute_async('/toggle nope')
+
+
+@pytest.mark.parametrize('command', ['set', 'config set'])
+@pytest.mark.parametrize('key', ['run.decision_model', 'sessions.naming_model'])
+@pytest.mark.parametrize(
+    ['typed', 'saved'],
+    [
+        ('system-one:nimble', 'system-one:nimble'),
+        ('\'"system-one:nimble"\'', 'system-one:nimble'),
+        ('null', None),
+        ("' null '", None),
+    ],
+)
+def test_a_nullable_model_setting_is_typed_the_same_in_set_and_config_set(
+    tmp_path: Path, command: str, key: str, typed: str, saved: str | None
+) -> None:
+    """Both commands take a bare model name, a JSON string or `null`.
+
+    Not a VCR test: typing a setting makes no provider request.
+    """
+    context, _ = make_context(tmp_path)
+    commands = Commands()
+    commands.register(Command(name='set', description='Settings', handler=context.set_setting))
+    commands.register(
+        Command(name='config', description='Settings', handler=lambda args: config_command(context.store, args))
+    )
+    commands.execute(f'/{command} {key} {typed}')
+    assert context.store.overrides() == {key: saved}
+
+
+@pytest.mark.parametrize('key', ['run.decision_model', 'sessions.naming_model'])
+def test_pax_config_set_of_a_bare_model_name_from_a_shell_points_to_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], key: str
+) -> None:
+    """The shell refuses these keys and names the in-session command.
+
+    Not a VCR test: the refusal happens before any provider request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    with pytest.raises(SystemExit) as error:
+        _clai2(monkeypatch, store, 'config', 'set', key, 'system-one:nimble')
+    assert error.value.code == 2
+    assert f'/config set {key} system-one:nimble' in capsys.readouterr().err
+    assert store.overrides() == {}

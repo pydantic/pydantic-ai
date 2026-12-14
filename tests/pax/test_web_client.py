@@ -3,7 +3,7 @@
 import io
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import anyio
@@ -19,11 +19,28 @@ from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
-from pydantic_ai_pax.builtin_plugins.web.protocol import Item, MenuEdited, TitleChanged, TurnEnded, TurnStarted
+from pydantic_ai_pax.builtin_plugins.web.protocol import (
+    ApprovalInfo,
+    Item,
+    MenuEdited,
+    Option,
+    PluginsChanged,
+    QuestionAsked,
+    QuestionClosed,
+    QuestionInfo,
+    Questions,
+    Snapshot,
+    TitleChanged,
+    TurnEnded,
+    TurnStarted,
+    dump,
+    dump_session,
+)
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_web import QuestionModel
 
 pytestmark = pytest.mark.anyio
@@ -258,9 +275,68 @@ async def test_a_failed_send_takes_back_only_its_own_input(monkeypatch: pytest.M
     assert await view.wait(timeout=1) == 'idle' and entered == ['fine', '/fails', 'started then lost']
 
 
+async def test_a_command_that_starts_ahead_of_an_earlier_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `/compact` sent after a prompt can end before that prompt's turn starts; each still counts once."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+
+    async def send(text: str) -> None:
+        pass
+
+    monkeypatch.setattr(view.client, 'send', send)
+    view.apply(TurnStarted(item=None))
+    await view.send('later')
+    await view.send('/compact')
+    view.apply(TurnEnded(outcome='completed'))
+    view.apply(PluginsChanged())
+    assert await view.wait(timeout=0) == 'timeout', "the prompt's turn has not started"
+    view.apply(TurnStarted(item=None))
+    view.apply(TurnEnded(outcome='completed'))
+    assert await view.wait(timeout=0) == 'idle'
+
+
 async def test_messages_without_a_snapshot_or_a_prompt() -> None:
     view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
     view.apply(TitleChanged(title='Early'))
     assert view.session is None
     view.apply(TurnStarted(item=None))  # A turn a finished delegated task woke.
     assert view.running and view.items == []
+
+
+async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> None:
+    """An approval with an unknown `action` degrades cleanly instead of ending `messages()` / `SessionView.follow`."""
+    questions = Questions(
+        id='req-future',
+        questions=[
+            QuestionInfo(
+                header='Approval',
+                question='Allow?',
+                options=[Option(label='Approve')],
+            )
+        ],
+        approval=ApprovalInfo(
+            tool='future_tool',
+            action='future_action',
+            subject='something',
+            reason='new permission check',
+        ),
+        needs_user_approval=True,
+    )
+    async with serving(Agent(TestModel()), tmp_path) as served:
+        view, hub = served.view, served.web.service.hub
+        assert view.session is not None
+        session_id = view.session.id
+        # Mark a turn running so `view.wait()` blocks until `QuestionAsked` arrives instead of returning `'idle'`.
+        view.apply(TurnStarted(item=None))
+        hub.send(hub.connected(), dump_session(QuestionAsked(questions=questions), session=session_id))
+        assert await view.wait(timeout=READINESS_WAIT_TIMEOUT) == 'asking'
+        approval = view.questions['req-future'].approval
+        assert approval is not None and approval.action == 'future_action'
+        # The stream stays alive after the unknown value: closing the question and ending the turn returns to idle.
+        hub.send(hub.connected(), dump_session(QuestionClosed(id='req-future'), session=session_id))
+        hub.send(hub.connected(), dump_session(TurnEnded(outcome='completed'), session=session_id))
+        assert await view.wait(timeout=READINESS_WAIT_TIMEOUT, ignoring=('req-future',)) == 'idle'
+        assert not view.closed
+        # `Snapshot` deserialization preserves unknown approval actions too.
+        snapshot = replace(await served.client.state(), questions=[questions])
+        decoded = TypeAdapter(Snapshot).validate_json(dump(snapshot))
+        assert decoded.questions[0].approval == approval

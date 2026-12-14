@@ -10,6 +10,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     RetryFeedbackPart,
     TextPart,
     ThinkingPart,
@@ -18,9 +20,11 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 RESUMED_TURNS = 10
 """How many of the latest prompts `/resume` shows; the model still receives the whole history."""
@@ -92,15 +96,17 @@ async def _render_request(request: ModelRequest, *, steered: bool, console: Cons
                 print_prompt(console, prompt_text(part))
             case ToolReturnPart():
                 await renderer.on_stream_event(FunctionToolResultEvent(part))
+            case ShellOutputPart():
+                console.print(terminal_text(part.content), markup=False, highlight=False)
             case _:
                 pass
 
 
 async def _render_response(response: ModelResponse, *, renderer: StreamRenderer) -> None:
-    """Show `response`'s text, thinking, and tool calls as their parts streamed."""
+    """Show `response`'s text, thinking, and tool calls, native ones included, as their parts streamed."""
     for index, part in enumerate(response.parts):
         match part:
-            case TextPart() | ThinkingPart():
+            case TextPart() | ThinkingPart() | NativeToolCallPart() | NativeToolReturnPart():
                 await renderer.on_stream_event(PartStartEvent(index=index, part=part))
                 await renderer.on_stream_event(PartEndEvent(index=index, part=part))
             case ToolCallPart():

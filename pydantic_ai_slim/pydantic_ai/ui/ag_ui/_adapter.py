@@ -92,6 +92,7 @@ from .._adapter import (
     tool_availability_delta_payload,
     warn_dropped_tool_results,
 )
+from .._event_stream import DEFAULT_KEEPALIVE_INTERVAL
 from .._utils import (
     MCP_APPS_UI_TYPE,
     client_error_text,
@@ -481,6 +482,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         allowed_file_url_force_download: frozenset[ForceDownloadMode] = frozenset(),
         allow_uploaded_files: bool = False,
         allowed_content_types: frozenset[str] | None = DEFAULT_ALLOWED_CONTENT_TYPES,
+        keepalive_interval: float | None = DEFAULT_KEEPALIVE_INTERVAL,
         include_usage: bool = False,
         **kwargs: Any,
     ) -> AGUIAdapter[AgentDepsT, OutputDataT]:
@@ -499,6 +501,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             allowed_file_url_force_download=allowed_file_url_force_download,
             allow_uploaded_files=allow_uploaded_files,
             allowed_content_types=allowed_content_types,
+            keepalive_interval=keepalive_interval,
             include_usage=include_usage,
             **kwargs,
         )
@@ -842,12 +845,12 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         - `NativeToolReturnPart.provider_details` is lost.
         - `tool_kind` is lost when `ag_ui_version < '0.1.11'` (before its `encrypted_value` carrier
           existed), so typed tool parts reload as their base classes.
-        - A failed, denied or interrupted (native) tool return keeps its `tool_kind`, but reloads as a
+        - A failed, denied, interrupted or skipped (native) tool return keeps its `tool_kind`, but reloads as a
           plain `ToolReturnPart` / `NativeToolReturnPart`: only successful returns are promoted to typed parts.
         - A non-`'success'` `outcome` on a (native) tool return survives via the `encrypted_value`
           carrier from 0.1.11 (`ToolMessage` has no outcome slot). Below that, `'failed'` survives
           via `ToolMessage.error`, `'denied'` and `'retried'` reload as `'failed'`, and
-          `'interrupted'` reloads as `'success'`.
+          `'interrupted'` and `'skipped'` reload as `'success'`.
         - `RetryFeedbackPart` dumps as a message in the voice the model is shown it in — a
           `UserMessage` for a `'validation_error'` or `'model_retry'`, a `SystemMessage` for
           `'no_output'` feedback in the framework's own words — with the part
@@ -1066,7 +1069,7 @@ def _load_tool_message(tool_msg: ToolMessage, context: _LoadMessagesContext) -> 
     # serializes to the provider.
     encrypted_tool_kind = parse_encrypted_tool_kind(tool_msg.encrypted_value) if context.use_encrypted_value else None
     tool_kind = encrypted_tool_kind or context.tool_kinds.get(tool_call_id)
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] = 'success'
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] = 'success'
     encrypted_outcome = parse_encrypted_outcome(tool_msg.encrypted_value) if context.use_encrypted_value else None
     retry = None
     if encrypted_outcome is not None:

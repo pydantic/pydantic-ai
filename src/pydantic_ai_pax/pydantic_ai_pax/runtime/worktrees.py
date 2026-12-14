@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.git_command import git_options
+from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.ui.menus.worktree_cleanup import ask_removal
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
 
@@ -424,7 +425,7 @@ def _prepare_removal_command(*, path: Path, common: Path, command: Sequence[str]
 
 def _git(*args: str) -> str:
     return subprocess.run(
-        ['git', *args],
+        [git_executable(), *args],
         check=True,
         capture_output=True,
         text=True,
