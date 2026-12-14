@@ -437,7 +437,7 @@ def _text_file_texts(sections: Sequence[Sequence[str | UserContent]]) -> list[st
     """The text of each file in `sections` that an adapter inlines into the prompt as text, framed as it writes it.
 
     The judge has no model when it builds the prompt, so a file counts when any adapter inlines it: the widest rule,
-    which is the OpenAI and Mistral one.
+    which is the Mistral one and includes every file any adapter inlines.
     """
     texts = (
         text_file_content(
