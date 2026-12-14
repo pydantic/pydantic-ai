@@ -20,16 +20,15 @@ with try_import() as imports_successful:
 
     from ..models.claude_code_fake import FakeClaudeCode, FakeResponse, text, tool_use
 
-try:
+with try_import() as dbos_available:
     from dbos import DBOS, DBOSConfig
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
-except ImportError:  # pragma: lax no cover
-    pytest.skip('DBOS is not installed', allow_module_level=True)
 
 pytestmark = [
     pytest.mark.xdist_group(name='dbos'),
     pytest.mark.skipif(not imports_successful(), reason='claude-agent-sdk not installed'),
+    pytest.mark.skipif(not dbos_available(), reason='DBOS is not installed'),
 ]
 
 
