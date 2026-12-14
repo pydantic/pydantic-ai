@@ -635,9 +635,10 @@ class Job:
     async def _read_small(self, path: str) -> bytes | None:
         """`path`, a job file the command can rewrite, or `None` when it grew past what the wrappers publish."""
         size = (await self.workspace.stat(path)).size
-        if size is not None and size > _STATUS_MAX_BYTES:
+        if size is None or size > _STATUS_MAX_BYTES:
             return None
-        return await self.workspace.read_bytes(path)
+        data = await self.workspace.read_bytes(path)
+        return data if len(data) <= _STATUS_MAX_BYTES else None
 
     async def size(self, path: str) -> int:
         try:

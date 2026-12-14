@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import signal
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Literal, NoReturn, cast
 
 import anyio
 import pytest
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapRunHandler, on_event
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent
@@ -84,6 +85,7 @@ class _WindowsWorkspaceBackend:
         self.status: bytes = b'{"pid": 42, "exit_code": null}'
         self.commands: list[WorkspaceCommand] = []
         self.reads: list[str] = []
+        self.sizes_known = True
         self.liveness_at: list[int] = []
         """`status.json` reads so far at each liveness check."""
         self.status_reads = 0
@@ -115,7 +117,8 @@ class _WindowsWorkspaceBackend:
         if not path.endswith('status.json') and self.started is None:
             raise FileNotFoundError(path)
         data = self.status if path.endswith('status.json') else self.started
-        return FileEntry(name=path.rsplit('\\', 1)[-1], path=path, is_dir=False, size=len(data or b''))
+        size = len(data or b'') if self.sizes_known else None
+        return FileEntry(name=path.rsplit('\\', 1)[-1], path=path, is_dir=False, size=size)
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         raise NotImplementedError
@@ -508,6 +511,13 @@ class TestShellBackgroundEvents:
             backend.status = status
             assert await job.status() == (True, None)
             assert not backend.reads  # never loaded
+        # A backend reporting no size is not read either: the watcher cannot bound what it would load.
+        backend.status = b'{"pid": 42, "exit_code": 0}'
+        backend.sizes_known = False
+        backend.reads.clear()
+        assert await job.status() == (True, None)
+        assert not backend.reads
+        backend.sizes_known = True
         # Under the size cap, nesting deep enough to exhaust the parser on some Pythons still reads as running.
         backend.status = b'[' * 2000 + b']' * 2000
         assert await job.status() == (True, None)
@@ -1241,6 +1251,69 @@ class TestShellJobWatcherAndReports:
             )
             assert [part.tool_call_id for part in _job_notices(result.all_messages())] == ['call_1']
             assert not watcher.waiting('conv-a')
+
+    async def test_events_skipped_where_they_cannot_reach_the_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Not a VCR test: where `event_ctx` gives no context (a durable unit), start and stop work and emit nothing."""
+
+        def unreachable(ctx: RunContext[object], capability: str) -> None:
+            return None
+
+        monkeypatch.setattr('pydantic_ai_harness.shell._toolset.event_ctx', unreachable)
+        recorder = _RecordingEvents()
+        outputs: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('start_command', {'command': 'sleep 30'}, tool_call_id='s')])
+            if len(messages) == 3:
+                started = str(cast(ToolReturnPart, messages[-1].parts[0]).content)
+                outputs.append(started)
+                command_id = re.search(r'[0-9a-f]{32}', started)
+                assert command_id is not None
+                return ModelResponse(
+                    parts=[ToolCallPart('stop_command', {'command_id': command_id.group()}, tool_call_id='x')]
+                )
+            outputs.append(str(cast(ToolReturnPart, messages[-1].parts[0]).content))
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(streamed(respond), capabilities=[Shell(working_dir=tmp_path, denied_commands=[]), recorder])
+        await agent.run('start and stop', conversation_id='conv-durable')
+        assert len(outputs) == 2 and 'stopped' in outputs[1].lower()
+        assert recorder.backgrounded == [] and recorder.collected == []
+
+    async def test_collecting_one_in_flight_notice_keeps_the_other(self) -> None:
+        """Not a VCR test: of two notices queued on a run, collecting one job drops only its notice."""
+        polled: list[str] = []
+
+        def finished(job_id: str) -> Callable[[], Awaitable[tuple[bool, int | None]]]:
+            async def status() -> tuple[bool, int | None]:
+                polled.append(job_id)
+                return False, 0
+
+            return status
+
+        watcher = ShellJobWatcher(conversation_id=lambda: 'conv-a', can_wake=lambda: True, wake=lambda: None)
+
+        class _CollectFirst(AbstractCapability[object]):
+            async def before_run(self, ctx: RunContext[object]) -> None:
+                # Both notices are already queued on this run; the first job is collected before any request.
+                watcher.on_job_collected('1' * 32, conversation_id='conv-a')
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
+        async with watcher.opened():
+            for job_id in ('1' * 32, '2' * 32):
+                watcher.on_job_started(_fake_job(job_id=job_id, conversation_id='conv-a', status=finished(job_id)))
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while len(polled) < 2:
+                    await anyio.lowlevel.checkpoint()
+            await anyio.lowlevel.checkpoint()
+            agent = Agent(streamed(respond), capabilities=[watcher.reports(), _CollectFirst()])
+            result = await agent.run('hi', conversation_id='conv-a')
+        assert [part.job_id for part in _job_notices(result.all_messages())] == ['2' * 32]
 
     async def test_wake_if_waiting_and_empty_event_handle(self) -> None:
         """Not a VCR test: pins `wake_if_waiting()` and `CommandBackgroundedEvent(job=None)` handling."""

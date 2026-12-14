@@ -425,8 +425,7 @@ class ShellJobWatcher:
         conversation_id: str | None,
     ) -> None:
         for enqueue_id, (cid, item, receiver) in list(self._in_flight.items()):
-            matches = (job_id is None or item.job_id == job_id) and (conversation_id is None or cid == conversation_id)
-            if matches:  # pragma: no branch
+            if (job_id is None or item.job_id == job_id) and (conversation_id is None or cid == conversation_id):
                 del self._in_flight[enqueue_id]
                 receiver.dequeue(enqueue_id)
 
@@ -495,8 +494,7 @@ class ShellJobReports(AbstractCapability[object]):
         for tool_def in tool_defs:
             if tool_def.name == 'shell' and tool_def.description is not None:
                 description = tool_def.description.replace(NO_JOB_NOTIFICATION_HINT, _JOB_NOTIFICATION_POINTER)
-                if description != tool_def.description:  # pragma: no branch
-                    tool_def = replace(tool_def, description=description)
+                tool_def = replace(tool_def, description=description)
             prepared.append(tool_def)
         return prepared
 

@@ -769,7 +769,7 @@ async def _emit_best_effort(
     """
     try:
         gated = event_ctx(ctx, 'Shell')
-        if gated is not None:  # pragma: no branch
+        if gated is not None:
             await gated.emit(event)
     except UserError:
         return
