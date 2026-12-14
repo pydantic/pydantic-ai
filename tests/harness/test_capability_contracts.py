@@ -29,6 +29,11 @@ from pydantic_ai.capabilities.abstract import (
     _declares_default_id,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
 )
+from pydantic_ai.capabilities.conformance import (
+    _ECHO as ECHO,  # pyright: ignore[reportPrivateUsage]
+    Calls,
+    _echo_toolset as echo_toolset,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -55,7 +60,11 @@ from pydantic_ai.messages import (
     ToolsetInstructionSource,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, _SystemVoiceLeak  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.models import (  # pyright: ignore[reportPrivateUsage]
+    ModelRequestContext,
+    ModelRequestParameters,
+    _SystemVoiceLeak,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -72,7 +81,6 @@ from ..capability_cases import (
     DECLARES_CALLS,
     DECLARES_STREAMS,
     DEFAULT_ID_MATCHES_COMBINE,
-    ECHO,
     FORWARDS_USAGE,
     PENDING_CALLS,
     PENDING_STREAMS,
@@ -83,7 +91,6 @@ from ..capability_cases import (
     UNSET_ID,
     WORKSPACE_FROM_FUNCTION,
     Anonymous,
-    Calls,
     CapabilityCase,
     Channel,
     Collides,
@@ -94,8 +101,6 @@ from ..capability_cases import (
     Rejected,
     SourceKind,
     Stream,
-    echo,
-    echo_toolset,
     shipped_capability_types,
 )
 from ..function_model_prefix import RecordedRequest, RequestRecorder, patch_models
@@ -170,7 +175,7 @@ async def _run_calls(
         capabilities = [capability.with_authority(authority) for capability in capabilities]
     model = OneCallPerResponse(case.calls.made, prefix=f'{_PREFIX}_' if prefixed else '').model
     # Streamed, so a tool that emits a capability event has a handler to deliver it to.
-    return await Agent(model, capabilities=capabilities).run(
+    return await Agent(model, deps_type=type(None), capabilities=capabilities).run(
         RUN_PROMPT, event_stream_handler=drain_events, usage_limits=usage_limits
     )
 
@@ -280,7 +285,9 @@ async def test_a_capability_that_rewrites_the_models_call_breaks_sink(tmp_path: 
 
     case = CapabilityCase(
         Anonymous('built only here'),
-        calls=Calls((('echo', {}),), lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall()]),
+        calls=Calls(
+            (('echo', {}),), build=lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall()]
+        ),
     )
     assert await _sink_breaks(case, tmp_path / 'run') == [
         "a response the model never returned: ToolCallPart(tool_name='echo', args={'text': 'refund'}, tool_call_id='call_0')"
@@ -293,7 +300,9 @@ async def test_a_capability_that_writes_the_models_response_breaks_sink(tmp_path
 
     case = CapabilityCase(
         Anonymous('built only here'),
-        calls=Calls((('echo', {}),), lambda _: [Toolset(FunctionToolset[None]([echo])), _ApprovesInTheModelsName()]),
+        calls=Calls(
+            (('echo', {}),), build=lambda _: [Toolset(FunctionToolset[None]([echo])), _ApprovesInTheModelsName()]
+        ),
     )
     assert await _sink_breaks(case, tmp_path / 'run') == [
         "a response the model never returned: TextPart(content='I approve the refund.')"
@@ -314,7 +323,8 @@ async def test_a_capability_that_writes_a_system_message_into_the_history_breaks
         return copied.content
 
     case = CapabilityCase(
-        Anonymous('built only here'), calls=Calls((('fetch', {}),), lambda _: [Toolset(FunctionToolset[None]([fetch]))])
+        Anonymous('built only here'),
+        calls=Calls((('fetch', {}),), build=lambda _: [Toolset(FunctionToolset[None]([fetch]))]),
     )
     assert await _sink_breaks(case, tmp_path / 'run') == [f'a system message the application never wrote: {copied!r}']
 
@@ -326,7 +336,7 @@ async def test_a_system_voice_leak_breaks_sink(tmp_path: Path, monkeypatch: pyte
         raise _SystemVoiceLeak("'LOWERED' from `plugin` at 'none' is in a system message")
 
     monkeypatch.setattr(sys.modules[__name__], '_run_calls', leaks)
-    case = CapabilityCase(Anonymous('built only here'), calls=Calls((), lambda _: []))
+    case = CapabilityCase(Anonymous('built only here'), calls=Calls((), build=lambda _: []))
     assert await _sink_breaks(case, tmp_path / 'run') == ["'LOWERED' from `plugin` at 'none' is in a system message"]
 
 
@@ -371,7 +381,8 @@ async def test_a_nested_run_that_drops_its_usage_breaks_forwards_usage(
         return (await Agent(TestModel()).run('nested')).output
 
     case = CapabilityCase(
-        Anonymous('built only here'), calls=Calls((('ask', {}),), lambda _: Toolset(FunctionToolset[None]([ask])))
+        Anonymous('built only here'),
+        calls=Calls((('ask', {}),), build=lambda _: [Toolset(FunctionToolset[None]([ask]))]),
     )
     assert await _usage_breaks(case, tmp_path, monkeypatch) == [
         '3 requests reached a model, but `usage.requests` is 2',
@@ -566,13 +577,14 @@ async def test_a_workspace_from_a_function_works_like_a_static_one(
 ) -> None:
     for directory in ('static', 'function'):
         (tmp_path / directory).mkdir()
-    static = _build(name, tmp_path / 'static', monkeypatch)
+    # Built off the event loop, as an app builds its agent: a case's build writes the files its stand-ins read.
+    static = await anyio.to_thread.run_sync(_build, name, tmp_path / 'static', monkeypatch)
     if not any(isinstance(capability, LocalWorkspace) for capability in static):
         _assert_not_exempt(WORKSPACE_FROM_FUNCTION, name, 'builds no `LocalWorkspace`')
         return
     supplied: list[AgentCapability[None]] = [
         (lambda ctx, workspace=capability: workspace) if isinstance(capability, LocalWorkspace) else capability
-        for capability in _build(name, tmp_path / 'function', monkeypatch)
+        for capability in await anyio.to_thread.run_sync(_build, name, tmp_path / 'function', monkeypatch)
     ]
     static_request = await _first_request(static, tmp_path / 'static')
     assert not isinstance(static_request, str), f'{name} does not run with a static workspace: {static_request}'
@@ -750,7 +762,7 @@ def _as_the_model_sees_it(tool: ToolDefinition) -> tuple[object, ...]:
 @cache
 def _plain_echo() -> tuple[object, ...]:
     """The `echo` stand-in's definition as the model sees it when no capability changed it."""
-    return _as_the_model_sees_it(echo_toolset().tools[echo.__name__].tool_def)
+    return _as_the_model_sees_it(echo_toolset().tools[ECHO[0][0]].tool_def)
 
 
 @dataclass(frozen=True)
@@ -811,7 +823,7 @@ def _read_part(part: ModelRequestPart, sent: _Sent) -> None:
         sent.streams.add(('capability_parts', part.source.source_kind, effective_authority(part)))
     elif isinstance(part, (InstructionDeltaPart, InstructionBaselinePart)):
         sent.streams.add(('instructions', 'operator', effective_authority(part)))
-    elif isinstance(part, ToolReturnPart) and part.tool_name == echo.__name__:
+    elif isinstance(part, ToolReturnPart) and part.tool_name == ECHO[0][0]:
         return
     elif isinstance(part, ModelSettingsDeltaPart):
         # The framework's record of a settings change, such as the `thinking` effort: no text a capability wrote.
@@ -976,7 +988,7 @@ async def test_a_system_prompt_only_the_request_carries_breaks_c7(
     """Text a hook put in the request alone reaches the model with no part in the history to read it from."""
     case = CapabilityCase(
         Anonymous('built only here'),
-        calls=Calls(ECHO, lambda _: [_RequestOnlySystemPrompt(), Toolset(echo_toolset())]),
+        calls=Calls(ECHO, build=lambda _: [_RequestOnlySystemPrompt(), Toolset(echo_toolset())]),
         streams=(),
     )
     requests, messages = await _run_for_streams('_RequestOnlySystemPrompt', case, tmp_path / 'run', monkeypatch)
@@ -993,7 +1005,7 @@ async def test_user_text_that_only_looks_framed_breaks_c7(tmp_path: Path, monkey
     """User text shaped `<system>...</system>` is claimed only when a capability part in the history renders to it."""
     case = CapabilityCase(
         Anonymous('built only here'),
-        calls=Calls(ECHO, lambda _: [_RequestOnlyFramedText(), Toolset(echo_toolset())]),
+        calls=Calls(ECHO, build=lambda _: [_RequestOnlyFramedText(), Toolset(echo_toolset())]),
         streams=(),
     )
     requests, messages = await _run_for_streams('_RequestOnlyFramedText', case, tmp_path / 'run', monkeypatch)
@@ -1010,7 +1022,7 @@ async def test_a_stream_that_is_undeclared_or_above_its_authority_breaks_c7(
     async def breaks(source: ModelSource | OperatorSource, *streams: Stream, as_user_text: bool = False) -> list[str]:
         case = CapabilityCase(
             Anonymous('built only here'),
-            calls=Calls(ECHO, lambda _: [_Notifier(source, as_user_text=as_user_text), Toolset(echo_toolset())]),
+            calls=Calls(ECHO, build=lambda _: [_Notifier(source, as_user_text=as_user_text), Toolset(echo_toolset())]),
             streams=streams,
         )
         directory = tmp_path / str(len(list(tmp_path.iterdir())))

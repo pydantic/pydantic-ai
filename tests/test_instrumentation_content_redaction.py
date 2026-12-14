@@ -789,9 +789,13 @@ async def test_combined_mcp_keeps_the_winning_id_provenance(last_explicit: bool)
 
 
 @pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
-async def test_local_mcp_instruction_id_is_masked_without_tools() -> None:
+@pytest.mark.parametrize('explicit_id', [None, 'docs'])
+async def test_local_mcp_instruction_id_is_masked_without_tools(explicit_id: str | None) -> None:
+    """A URL-derived MCP id is masked wherever an instruction's source is exported; an id the caller chose is not."""
     server = FastMCP('test', instructions='server guidance')
-    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=False, local=Client(server))
+    capability = MCP(
+        'https://mcp.example.test/private/SENTINEL-path', id=explicit_id, native=False, local=Client(server)
+    )
     assert capability.id is not None
 
     def respond(_: list[ModelMessage], __: AgentInfo) -> ModelResponse:
@@ -809,8 +813,55 @@ async def test_local_mcp_instruction_id_is_masked_without_tools() -> None:
     assert isinstance(serialized, str)
     exported = json.loads(serialized)
     assert exported['function_tools'] == []
-    assert '[REDACTED]' in json.dumps(exported['instruction_parts'])
-    assert capability.id not in json.dumps(exported['instruction_parts'])
+    exported_id = explicit_id or '[REDACTED]'
+    assert exported_id in json.dumps(exported['instruction_parts'])
+    # The run span records the same identity as the request span, from the run's last request.
+    run = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    for span in (chat, run):
+        assert span.attributes is not None
+        instructions = span.attributes['pydantic_ai.instructions']
+        assert isinstance(instructions, str)
+        assert json.loads(instructions) == [
+            {'source': {'kind': 'toolset', 'id': exported_id}, 'name': None, 'dynamic': False}
+        ]
+    if explicit_id is None:
+        assert capability.id not in json.dumps(exported['instruction_parts'])
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+async def test_a_removed_mcp_toolsets_instruction_id_stays_masked() -> None:
+    """An append-mode instruction outlives its MCP toolset, and the trace masks its id with nothing left to classify it."""
+    server = FastMCP('test', instructions='server guidance')
+    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=False, local=Client(server))
+    assert capability.id is not None
+    sent: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    settings, exporter = redacted_setup()
+    first = await Agent(FunctionModel(respond), capabilities=[capability, Instrumentation(settings=settings)]).run('go')
+    exporter.clear()
+    await Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)]).run(
+        'again', message_history=first.all_messages()
+    )
+
+    # The model still reads the instruction; only the trace loses its source's id.
+    assert sent[-1] is not None and 'server guidance' in sent[-1]
+    spans = [span for span in exporter.get_finished_spans() if span.attributes]
+    assert all(capability.id not in json.dumps(dict(span.attributes or {})) for span in spans)
+    for span in spans:
+        if span.attributes and span.attributes.get('gen_ai.operation.name') in ('chat', 'invoke_agent'):
+            instructions = span.attributes['pydantic_ai.instructions']
+            assert isinstance(instructions, str)
+            assert json.loads(instructions) == [
+                {'source': {'kind': 'toolset', 'id': '[REDACTED]'}, 'name': None, 'dynamic': False}
+            ]
 
 
 @pytest.mark.parametrize('explicit_id', [None, 'chosen', 'matching'])

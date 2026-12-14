@@ -325,6 +325,8 @@ class MontyRunState:
     session: AsyncMontySession | None = None
     portal: BlockingPortal | None = None
     has_executed_feed: bool = False
+    async_sequential: bool | None = None
+    """Whether `sequential` tools are `async def` for this run, decided at its first step (see `CodeModeToolset`)."""
     stored_state: str | None = None
     """The server's record of the session when each turn runs as a durable operation (see `TurnFeed`)."""
     stores_sessions: bool = True
@@ -668,8 +670,12 @@ class MontyExecutor:
 
     - **Parallel** (`async def`): deferred via `resume({'future': ...})` and eagerly
       scheduled as `asyncio.Task`s. Resolved at `FutureSnapshot` via `asyncio.gather`.
-    - **Per-call sequential** (`def`, name in `sequential_names`): resolved inline at
-      `FunctionSnapshot`. Any pending parallel tasks are awaited first (barrier).
+    - **Inline** (`def`, a sync module function or name in `inline_names`): resolved at `FunctionSnapshot`
+      after the pending parallel tasks finish (barrier).
+    - **Per-call sequential** (`async def`, name in `sequential_names`): run to completion at
+      `FunctionSnapshot`, after the pending parallel tasks finish (barrier) and before any later call
+      starts. The sandbox gets a future whose result is already settled, so `await` works like for
+      any other tool.
     - **Global sequential** (selected by the caller): all calls deferred but
       stored as bare coroutines and awaited one-at-a-time to prevent interleaving.
     """
@@ -678,6 +684,8 @@ class MontyExecutor:
     valid_names: Container[str]
     sequential_names: set[str] = field(default_factory=set[str])
     global_sequential: bool = False
+    # Functions resolved inline like sync module functions: a call returns at once instead of a future.
+    inline_names: set[str] = field(default_factory=set[str])
     # Set inside a Temporal workflow; see `call_monty`.
     portal: BlockingPortal | None = None
     # Total seconds the code may sleep, or `None` for no cap. Sleep time does not count toward
@@ -703,7 +711,8 @@ class MontyExecutor:
     _slept_seconds: float = field(default=0.0, init=False)
     # Parallel calls deferred but not yet resolved, keyed by Monty call id.
     _pending: dict[int, PendingCall] = field(default_factory=dict[int, PendingCall], init=False)
-    # Parallel results awaited early at a sequential barrier, before their FutureSnapshot is reached.
+    # Outcomes settled before their FutureSnapshot is reached: parallel calls awaited at a sequential
+    # barrier, and the sequential calls themselves.
     _pre_resolved: dict[int, ExternalSettledResult] = field(
         default_factory=dict[int, ExternalSettledResult], init=False
     )
@@ -792,23 +801,10 @@ class MontyExecutor:
                     snapshot, TypeError(f'{name}() does not accept positional arguments; use keyword arguments')
                 )
             start = partial(self.dispatch, name, snapshot.kwargs)
-            inline = name in self.sequential_names
+            inline = name in self.inline_names
 
-        if inline:
-            # A sequential tool or a sync module function, called without `await` --
-            # resolve inline. Await pending parallel tasks first (barrier) for ordering.
-            # The dispatch coroutine is created only after the barrier: it is not in
-            # `_pending`, so if it existed while the barrier awaits and we were cancelled
-            # there, `run`'s cleanup would never close it.
-            for cid in list(self._pending):
-                self._pre_resolved[cid] = await _await_external(self._pending.pop(cid), self.reraise)
-            try:
-                call = self._dispatch(snapshot, start, parallel=False)
-            except Exception as exc:
-                return await self._raise_in_sandbox(snapshot, exc)
-            # The wrapped outcome (`{'return_value': ...}` / `{'exception': ...}`) is already
-            # exactly the payload `resume` expects.
-            return await call_monty(self.portal, snapshot.resume, await _await_external(call, self.reraise))
+        if inline or name in self.sequential_names:
+            return await self._settle_now(snapshot, start, inline=inline)
 
         # Deferred execution -- resolved later at FutureSnapshot.
         try:
@@ -822,6 +818,31 @@ class MontyExecutor:
             # clean up and no further work is admitted.
             return await self._raise_in_sandbox(snapshot, exc)
         self._pending[snapshot.call_id] = call
+        return await call_monty(self.portal, snapshot.resume, ExternalFuture(future=...))
+
+    async def _settle_now(
+        self, snapshot: FunctionSnapshot, start: Callable[[], Coroutine[Any, Any, object]], *, inline: bool
+    ) -> Snapshot:
+        """Run a call to completion at its snapshot: an inline call or a sequential tool.
+
+        An inline call (a sync module function, or a name in `inline_names`) resumes the sandbox with its result. A sequential tool resumes it with a
+        future that is already settled, so the sandbox awaits it like any other tool. Pending parallel
+        tasks are awaited first (barrier) for ordering. The dispatch coroutine is created only after the
+        barrier: it is not in `_pending`, so if it existed while the barrier awaits and we were cancelled
+        there, `run`'s cleanup would never close it.
+        """
+        for cid in list(self._pending):
+            self._pre_resolved[cid] = await _await_external(self._pending.pop(cid), self.reraise)
+        try:
+            call = self._dispatch(snapshot, start, parallel=False)
+        except Exception as exc:
+            return await self._raise_in_sandbox(snapshot, exc)
+        # The wrapped outcome (`{'return_value': ...}` / `{'exception': ...}`) is already
+        # exactly the payload `resume` expects.
+        outcome = await _await_external(call, self.reraise)
+        if inline:
+            return await call_monty(self.portal, snapshot.resume, outcome)
+        self._pre_resolved[snapshot.call_id] = outcome
         return await call_monty(self.portal, snapshot.resume, ExternalFuture(future=...))
 
     async def _call_module_function(

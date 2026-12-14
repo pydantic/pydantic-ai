@@ -179,7 +179,7 @@ The first time you start Pax in a folder, it asks whether you trust the files in
 the instruction files, skills, and agent folders it found there. Answer **Yes** for your own
 projects. **No**, the default, keeps the folder untrusted: the agent still reads, edits, and runs
 code there, and instruction files and skills reach the model as the repository's, not yours
-(agent folders still reach it as yours either way, for now). Pax remembers the answer for the
+(agent folders are not loaded at all). Pax remembers the answer for the
 whole repository, and `/trust` shows or changes it. The status row says `trusted` or `untrusted`. See
 [folder trust](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#folder-trust)
 in the reference. Even in a trusted folder, Pax gives dependency folders such as `node_modules` and `vendor`, and git
@@ -364,7 +364,12 @@ keeps the titles taken from each session's first prompt. Press <kbd>/</kbd> to s
 From your shell, `pax --resume` opens the same browser, and `pax --continue` (`-c`)
 restores the most recent session in the current directory. `/resume claude` and
 `/resume codex` continue a session you started in Claude Code or Codex, in the folder
-it ran in.
+it ran in. What that harness added to the session itself, such as Claude Code's
+`<system-reminder>` blocks or Codex's environment context, comes in as data from an
+`ImportedSource`: the model is told that harness
+added it, and it isn't sent as instructions (see
+[capability parts](../capabilities/custom.md#capability-parts)). Text you typed stays your prompt, even when it
+starts with one of those tags.
 
 When you quit, Pax prints the command that reopens the session you were in:
 
