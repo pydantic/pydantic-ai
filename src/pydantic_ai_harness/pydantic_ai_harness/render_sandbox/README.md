@@ -1,4 +1,4 @@
-# Render Sandbox
+# Render Sandboxes
 
 Run your agent's commands and file edits in an isolated [Render sandbox](https://render.com/docs/sandboxes) instead of on your machine.
 
@@ -8,7 +8,7 @@ Run your agent's commands and file edits in an isolated [Render sandbox](https:/
 
 ```mermaid
 flowchart TB
-    accTitle: Render Sandbox: your agent's commands run in a Render sandbox
+    accTitle: Render Sandboxes: your agent's commands run in a Render sandbox
     accDescr: On your machine, the model calls Coder, Shell or FileSystem tools like run_command. Via ctx.workspace, RenderSandbox hands the run a Render sandbox, created on first use over the Render API with RENDER_API_KEY and RENDER_WORKSPACE_ID. Later runs reattach with the WorkspaceRef in the message history or result.workspace.ref. destroy(ref) terminates the sandbox, and Render terminates it when sandbox_timeout runs out.
     subgraph machine["Your machine"]
         model(["model"])
@@ -40,7 +40,7 @@ pip:
 pip install "pydantic-ai-harness[coder,render,anthropic]"
 ```
 
-Set `RENDER_API_KEY` to a [Render API key](https://render.com/docs/api#1-create-an-api-key), and `RENDER_WORKSPACE_ID` to the `tea-...` ID of your [Render workspace](https://render.com/docs/team-members), Render's name for a team. The workspace needs Sandboxes access and billing set up. The examples also use `Coder` and an Anthropic model, so they need the `coder` and `anthropic` extras and `ANTHROPIC_API_KEY`. Swap them for your own tools and model provider.
+Set `RENDER_API_KEY` to a [Render API key](https://render.com/docs/api#1-create-an-api-key), and `RENDER_WORKSPACE_ID` to the `tea-...` ID of your [Render workspace](https://render.com/docs/team-members), Render's name for a team. The workspace needs billing set up. The examples also use `Coder` and an Anthropic model, so they need the `coder` and `anthropic` extras and `ANTHROPIC_API_KEY`. Swap them for your own tools and model provider.
 
 ## Quick start
 

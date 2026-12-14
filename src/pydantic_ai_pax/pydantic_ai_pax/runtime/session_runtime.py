@@ -57,6 +57,7 @@ from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEven
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
+from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, delete_work_logs
 from pydantic_ai_pax.cli.command_context import CommandContext, CommandProvider
 from pydantic_ai_pax.cli.effort import effort_command, effort_completions
 from pydantic_ai_pax.cli.self_update import Relaunch, Updates, WebHandoff, running
@@ -113,6 +114,7 @@ from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
+from pydantic_ai_pax.runtime.diff_review import delete_checkpoint
 from pydantic_ai_pax.runtime.footer_activity import FooterActivity
 from pydantic_ai_pax.runtime.forks import Forks
 from pydantic_ai_pax.runtime.git_actions import git_commands
@@ -380,6 +382,14 @@ async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[
     return await process.run_trust_command(session.trust, folder, args)
 
 
+async def _delete_conversation_files(event: ConversationDeleted, *, settings_database: Path, workspace: Path) -> None:
+    """Delete a conversation's work logs and `/diffs` checkpoint ref, whether or not their plugins are loaded."""
+    await delete_work_logs(settings_database.with_name(WORK_LOGS), event.conversation_id)
+    for folder in {event.workspace, event.repository, workspace}:
+        if folder is not None:
+            await delete_checkpoint(folder, event.conversation_id)
+
+
 def create_shell(
     agent: AbstractAgent[DepsT, OutputT],
     *,
@@ -397,6 +407,7 @@ def create_shell(
     transcript: TranscriptBuffer | None = None,
     headless: bool = False,
     load_plugins: bool = True,
+    kept_plugins: frozenset[str] = frozenset(),
     workspace: Path | None = None,
     process: ClaiProcess[DepsT] | None = None,
     signals: bool = True,
@@ -416,6 +427,7 @@ def create_shell(
     `settings_for` gives the settings Pax starts with beside a project file, which `/project` applies from.
     A `launch_plugins` name that no plugin has, or one only `project` declares, raises `ValueError`, as does
     `launch_plugins` with `load_plugins=False`.
+    `kept_plugins` stay listed with `load_plugins=False` and never come from an unapproved project declaration.
     `trust` is whether you trust the session's directory; by default, what you decided before, else untrusted.
     """
     settings = (
@@ -749,6 +761,7 @@ def create_shell(
         session_id=lambda: shell.session_id,
         status=status,
         enabled=load_plugins,
+        kept=kept_plugins,
         agent_includes=agent_included(agent_capabilities(agent) or ()),
         agent_yields=agent_yielded(agent_capabilities(agent) or ()),
         submit_prompt=lambda text: shell.submit_prompt(text),
@@ -852,7 +865,9 @@ def create_shell(
 
     async def on_delete(event: ConversationDeleted) -> None:
         await shell.plan_mode.clear_conversation(event.conversation_id)
+        # Plugins first, so `compaction` stops a running task writing to a log being deleted.
         await loader.fire(event)
+        await _delete_conversation_files(event, settings_database=store.path, workspace=Path(session.workspace))
 
     session.on_delete = on_delete
     commands.register(
@@ -1305,6 +1320,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._redrawn = Event()
         self._redrawn.set()
         self._question_status = QuestionStatus(self.live_session)
+        if self.session.write_diffs is None:
+            self.session.track_write_diffs()
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
         self.tasks = Tasks(
@@ -1319,6 +1336,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             task_renderers=self.loader.task_renderers,
         )
         self.status.subagent = self.tasks.focused
+        self.session.runs_task = self.tasks.runs
 
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
         def runnable() -> list[QueuedPrompt]:
@@ -1435,7 +1453,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.instructions = self.session.instructions
         child.trust = self.session.trust
         child.folder_trust = self.session.folder_trust
+        child.track_write_diffs(self.session.write_diff_entries())
         child.agent_folder = self.session.agent_folder
+        child.untrusted_paths = self.session.untrusted_paths
+        child.global_instruction_files = self.session.global_instruction_files
+        child.project_instructions = self.session.project_instructions
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model
         child.saved_context_window = self.session.saved_context_window
@@ -2129,7 +2151,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def _execute(self, text: str, ended: list[CommandEnd]) -> None:
         """Run a command, adding its `CommandEnd` to `ended` unless it is cancelled first."""
-        with self._without_terminal(text):
+        with self._without_terminal(text), self.session.shell_line_scope():
             ended.append(await _execute_command(self.commands, text, console=self.console))
 
     def _without_terminal(self, text: str) -> AbstractContextManager[None]:

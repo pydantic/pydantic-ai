@@ -73,11 +73,12 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
+    SavedConversation,
     SessionConflict,
     SqliteSessionStore,
     ensure_inactive,
 )
-from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTask, DelegationTasks
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
 from pydantic_ai_pax.models.agent_settings import settings_beneath
@@ -108,6 +109,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     registered_local_workspaces,
     works_in,
 )
+from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, WriteDiffs
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -1270,6 +1272,8 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.runs_task: Callable[[DelegationTask], bool] = lambda record: record.status == 'running'
+        """Whether a task of `delegations` runs for this session, so may run on its models; by default, any running one."""
         self.agent_folder: Path | None = None
         """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
 
@@ -1352,6 +1356,8 @@ class Session(Generic[DepsT, OutputT]):
         self._stack_tasks: dict[AsyncExitStack, set[str]] = {}
         """The delegated tasks that resolved a model onto each stack, as on falling back: it stays open until they settle."""
         self._models_lock = Lock()
+        self.write_diffs: WriteDiffs | None = None
+        """Records `write_file` diffs to save beside the history; `None` records none."""
         self.saved_context_window: Callable[[str], int | None] | None = None
         """The context window `/model settings` saved for a model name, which each run's requests use as its window."""
         self.saved_model_settings: Callable[[str], AgentModelSettings[DepsT] | None] | None = None
@@ -1399,6 +1405,34 @@ class Session(Generic[DepsT, OutputT]):
     def messages(self) -> list[ModelMessage]:
         """Return a snapshot of the conversation's message list."""
         return list(self._messages)
+
+    def _write_diff_store(self, conversation_id: str | None = None) -> SqliteWriteDiffs | None:
+        """The side store for `conversation_id` (this conversation's by default), when saved."""
+        if self.conversations is None:
+            return None
+        return SqliteWriteDiffs(
+            database=self.conversations.database, conversation_id=conversation_id or self.summary.id
+        )
+
+    def track_write_diffs(self, seed: Mapping[str, WriteDiff] | None = None) -> None:
+        """Record `write_file` diffs from now on, starting from the `seed` entries still in the history."""
+        self.write_diffs = WriteDiffs()
+        self.write_diffs.bind_store(self._write_diff_store())
+        if seed:
+            self.write_diffs.seed_committed(seed)
+            self.write_diffs.retain(self._messages)
+
+    def write_diff_entries(self) -> dict[str, WriteDiff]:
+        """The committed write diffs, by tool-call ID."""
+        return self.write_diffs.committed_entries() if self.write_diffs is not None else {}
+
+    def _copy_write_diffs(self, source_id: str, target_id: str, messages: list[ModelMessage]) -> None:
+        """Copy `source_id`'s diffs still in `messages` to `target_id` and bind to its store. Blocking."""
+        assert self.write_diffs is not None
+        source = self._write_diff_store(source_id)
+        assert source is not None
+        source.copy_to(target_id, messages)
+        self.write_diffs.bind_store(self._write_diff_store(target_id), load=True)
 
     def locate_part(self, part: TextPart) -> tuple[ModelResponse, int] | None:
         """The latest response holding `part`, with its index there; `None` when none does.
@@ -1500,6 +1534,7 @@ class Session(Generic[DepsT, OutputT]):
         *,
         reason: ConversationDeletedReason = 'deleted',
         workspace: str | Path | None = None,
+        repository: str | Path | None = None,
     ) -> None:
         """Tell `on_delete` that `conversation_id` was deleted or claimed fresh, so plugins can drop its state."""
         if self.on_delete is not None:
@@ -1509,6 +1544,7 @@ class Session(Generic[DepsT, OutputT]):
                     conversation_id=conversation_id,
                     reason=reason,
                     workspace=Path(target) if target else None,
+                    repository=Path(repository) if repository else None,
                 )
             )
 
@@ -1531,12 +1567,16 @@ class Session(Generic[DepsT, OutputT]):
                     await to_thread.run_sync(self.repl_states.delete, conversation_id)
                 if self.auxiliary_store is not None:
                     await self.auxiliary_store.delete(conversation_id)
+            if conversation_id is not None and (store := self._write_diff_store(conversation_id)) is not None:
+                await to_thread.run_sync(store.delete)
             cleared = len(self._messages)
             self._messages = []
             self._auxiliary_usage.clear()
             self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
+            if self.write_diffs is not None:
+                await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
         finally:
             self._running = False
         if conversation_id is not None and notify:
@@ -1593,6 +1633,8 @@ class Session(Generic[DepsT, OutputT]):
             saved = await self.conversations.save(summary=await self._with_checkout(copy), messages=copied)
             self.summary = saved
             self._messages = copied
+            if self.write_diffs is not None:
+                await to_thread.run_sync(self._copy_write_diffs, source.id, saved.id, copied)
             self._auxiliary_usage.clear()
             self.unread_steering = []
             if not truncated:
@@ -1635,6 +1677,8 @@ class Session(Generic[DepsT, OutputT]):
         if self._running:
             raise RuntimeError('Cannot replace the history of a running conversation')
         self._messages = list(messages)
+        if self.write_diffs is not None:
+            self.write_diffs.retain(self._messages)
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:
@@ -1642,6 +1686,9 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=messages)
             self._unsaved_turn = False
         self._messages = list(messages)
+        if self.write_diffs is not None:
+            self.write_diffs.retain(self._messages)
+            await to_thread.run_sync(self.write_diffs.sync_store)
 
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Persist a between-turn history replacement before publishing it."""
@@ -1765,6 +1812,20 @@ class Session(Generic[DepsT, OutputT]):
         if self._record_resumed is not None:
             self._record_resumed()
 
+    async def _restorable_messages(self, saved: SavedConversation) -> tuple[list[ModelMessage], str]:
+        """The messages to resume `saved` from, its latest step's when it was running, and the notice's warning."""
+        messages = saved.messages
+        interrupted = saved.summary.outcome in ('running', 'failed', 'cancelled')
+        if saved.summary.outcome == 'running' and saved.summary.run_id and self.step_store:
+            snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
+            if snapshot is not None:
+                messages = snapshot.messages
+        warning = ''
+        if interrupted:
+            warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
+            messages = interrupted_history(messages)
+        return messages, warning
+
     async def _restore(
         self,
         conversation_id: str,
@@ -1790,16 +1851,7 @@ class Session(Generic[DepsT, OutputT]):
                 self.check_workspace(saved.summary.workspace)
             # Forking a fork again for a stale mark would pile up copies.
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
-            messages = saved.messages
-            interrupted = saved.summary.outcome in ('running', 'failed', 'cancelled')
-            if saved.summary.outcome == 'running' and saved.summary.run_id and self.step_store:
-                snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
-                if snapshot is not None:
-                    messages = snapshot.messages
-            warning = ''
-            if interrupted:
-                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
-                messages = interrupted_history(messages)
+            messages, warning = await self._restorable_messages(saved)
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
             if busy is not None:
@@ -1817,6 +1869,8 @@ class Session(Generic[DepsT, OutputT]):
                 copy = replace(fork_summary(saved.summary), forked_from=saved.summary.id)
                 summary = await self.conversations.save(summary=copy, messages=messages)
                 await self._copy_repl(saved.summary.id, summary.id)
+                if self.write_diffs is not None:
+                    await to_thread.run_sync(self._copy_write_diffs, saved.summary.id, summary.id, list(messages))
                 notice = (
                     f'{forking} Resumed a fork of it instead: {summary.title} ({summary.id}). '
                     'The original keeps running there and may still change files. No tools were replayed.'
@@ -1825,6 +1879,8 @@ class Session(Generic[DepsT, OutputT]):
             loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
             self.summary = summary
+            if forking is None and self.write_diffs is not None:
+                await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self.unread_steering = []
             self._record_resumed = partial(
@@ -1863,6 +1919,9 @@ class Session(Generic[DepsT, OutputT]):
         self._messages = interrupted_history(self._messages)
 
     async def _save_turn(self, *, outcome: Literal['running', 'completed', 'failed', 'cancelled']) -> None:
+        if self.write_diffs is not None:
+            self.write_diffs.commit(self._messages)
+            await to_thread.run_sync(self.write_diffs.sync_store)
         if self.conversations is None:
             return
         self.summary = await self.conversations.save(
@@ -2110,10 +2169,8 @@ class Session(Generic[DepsT, OutputT]):
             return model
 
     def _task_ids(self, *, running: bool) -> frozenset[str]:
-        # `delegations` is the process-wide owner: a task started before a `/new` or `/resume` belongs to
-        # another conversation yet may run on this session's models.
         records = self.delegations.records.values() if self.delegations is not None else ()
-        return frozenset(r.id for r in records if not running or r.status == 'running')
+        return frozenset(r.id for r in records if not running or self.runs_task(r))
 
     async def _end_turn_models(self) -> None:
         self._in_turn = False
@@ -2152,10 +2209,11 @@ class Session(Generic[DepsT, OutputT]):
                     logging.getLogger(__name__).warning('Could not close a retired model', exc_info=True)
 
     async def close_models(self) -> None:
-        """Close the models this session resolved, as when it ends."""
+        """Close the models this session resolved, as when it ends, though its caller is cancelled."""
         self._retired_models.append((self._models_stack, frozenset()))
         self._models_stack, self._resolved = AsyncExitStack(), {}
-        await self._close_retired_models(all_of_them=True)
+        with move_on_after(5, shield=True):
+            await self._close_retired_models(all_of_them=True)
 
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
         """Deliver input to the active run, or decline when no run is accepting input."""
@@ -2193,10 +2251,9 @@ class Session(Generic[DepsT, OutputT]):
                     conversation_id=self.summary.id,
                     capabilities=capabilities,
                     metadata={MONTY_CELL: True},
-                    event_stream_handler=self._stream,
+                    event_stream_handler=self._stream_events,
                 )
         finally:
-            self._run_context = self._last_context = None
             self._running = False
             await self._end_turn_models()
         self._monty_notes.append((self.summary.id, cell.note()))
@@ -2253,7 +2310,7 @@ class Session(Generic[DepsT, OutputT]):
 
     @contextmanager
     def shell_line_scope(self) -> Generator[None]:
-        """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
+        """Give a `!` line's or a command's workspace, such as the sandbox's, the folder's trust, as a run's gets it."""
         with self._folder_authority():
             set_folder_authority(self.workspace, self._authority(), None)
             yield
@@ -2588,19 +2645,27 @@ class Session(Generic[DepsT, OutputT]):
         for request in self._pending_steering:
             ctx.enqueue(request, priority='asap')
         self._pending_steering.clear()
+        try:
+            await self._stream_events(ctx, events)
+        finally:
+            self._accepting_steering = False
+            self._run_context = None
+
+    async def _stream_events(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
+        """Stream `events` to the observers without taking steering, as for a Monty cell."""
         if self.on_context_window is not None and (window := await self._context_window(ctx)):
             self.on_context_window(window)
         # Preserve a supplied agent's handler instead of replacing its observers.
         handler = self.agent.event_stream_handler
-        try:
-            if handler is not None:
-                await handler(ctx, self._observed(ctx, events))
-            else:
-                async for _ in self._observed(ctx, events):
-                    pass
-        finally:
-            self._accepting_steering = False
-            self._run_context = None
+        if handler is not None:
+            await handler(ctx, self._observed(ctx, events))
+        else:
+            async for _ in self._observed(ctx, events):
+                pass
+
+    def _record_write_diff(self, event: AgentStreamEvent) -> None:
+        if self.write_diffs is not None:
+            self.write_diffs.record(event)
 
     async def _observed(
         self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]
@@ -2618,6 +2683,7 @@ class Session(Generic[DepsT, OutputT]):
                     self.on_usage(ctx.messages)
             if self.on_context_usage is not None:
                 _report_context_usage(ctx.messages, self.on_context_usage)
+            self._record_write_diff(event)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event

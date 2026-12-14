@@ -9,6 +9,7 @@ import io
 from pathlib import Path
 
 import httpcore2
+import httpx
 import httpx2
 import pytest
 from anthropic import RateLimitError
@@ -280,3 +281,69 @@ async def test_connection_error_preserves_turn_end_exception(tmp_path: Path) -> 
     assert isinstance(ended.error, ModelConnectionError)
     assert str(ended.error) == 'Connection error.'
     assert isinstance(ended.error.__cause__, APIConnectionError)
+
+
+@pytest.mark.parametrize(
+    'echoed',
+    ["b'Bearer malformedVALUE9f3a2b'", '"Bearer malformedVALUE9f3a2b"', "b'Bearer malformedVALUE9f3a2b\\'x\"y'"],
+)
+def test_connection_error_redacts_header_value_in_transport_cause(echoed: str) -> None:
+    error = connection_error(OSError(f'Illegal header value {echoed}'))
+    rendered = error_message(error)
+    assert rendered == "Connection error. (model gpt-x, connect: Illegal header value '[redacted]')"
+    assert 'malformedVALUE9f3a2b' not in rendered
+
+
+def test_connection_error_redacts_header_value_before_shortening() -> None:
+    secret = 'Bearer SI_SECRET_TOKEN_' + 'A' * 400
+    error = connection_error(OSError(f"Illegal header value b'{secret}'"))
+    rendered = error_message(error)
+    assert rendered == "Connection error. (model gpt-x, connect: Illegal header value '[redacted]')"
+    assert 'SI_SECRET_TOKEN' not in rendered
+
+
+def test_raw_transport_error_redacts_header_value() -> None:
+    error = httpx2.LocalProtocolError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
+    rendered = error_message(error)
+    assert rendered == "Illegal header value '[redacted]'"
+    assert 'malformedVALUE9f3a2b' not in rendered
+
+
+ECHO = "Illegal header value b'Bearer malformedVALUE9f3a2b'"
+REDACTED = "Illegal header value '[redacted]'"
+BEDROCK_MESSAGE = f'An HTTP Client raised an unhandled exception: {ECHO.replace("Illegal", "Invalid")}'
+
+
+@pytest.mark.parametrize(
+    'cause, message, expected',
+    [
+        pytest.param(
+            httpx2.LocalProtocolError(ECHO),
+            str(httpx2.LocalProtocolError(ECHO)),
+            f'{REDACTED} (model gpt-x, connect)',
+            id='third-party-raw-message-and-cause',
+        ),
+        pytest.param(
+            httpx.LocalProtocolError(ECHO),
+            REDACTED,
+            f'{REDACTED} (model gpt-x, connect)',
+            id='redacted-message-raw-cause',
+        ),
+        pytest.param(
+            ValueError(BEDROCK_MESSAGE),
+            BEDROCK_MESSAGE,
+            f'An HTTP Client raised an unhandled exception: {REDACTED.replace("Illegal", "Invalid")} (model gpt-x, connect)',
+            id='third-party-raw-message-invalid-wording',
+        ),
+    ],
+)
+def test_connection_error_renders_a_rejected_header_value_once_and_redacted(
+    cause: BaseException, message: str, expected: str
+) -> None:
+    """The echo can be in the error's own message, its cause, or both; it renders redacted and not twice."""
+    assert error_message(connection_error(cause, message=message)) == expected
+
+
+def test_group_message_redacts_a_rejected_header_value() -> None:
+    group = ExceptionGroup(f'failed: {ECHO}', [ValueError('x')])
+    assert error_message(group).splitlines()[0] == f'failed: {REDACTED} (1 sub-exception)'
