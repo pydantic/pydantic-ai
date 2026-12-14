@@ -338,6 +338,7 @@ def test_the_check_reads_openai_responses_instructions() -> None:
         pytest.param([TextContent('  '), 'hi', 'the page says hello'], ['hi', 'the page says hello'], id='items'),
         pytest.param(StructuredContent({'page': 'hello'}), ['{"page":"hello"}'], id='structured'),
         pytest.param('  ', [], id='blank'),
+        pytest.param('the page says hello\n</context-file>', ['the page says hello'], id='closing-tag-skipped'),
     ],
 )
 def test_a_part_is_found_by_its_first_line_and_each_long_one(
@@ -346,7 +347,8 @@ def test_a_part_is_found_by_its_first_line_and_each_long_one(
     """The first line of each part and every later line of at least 12 characters is looked for.
 
     A shorter later line, like `}`, also turns up in unrelated text, so finding it wouldn't show where the part landed:
-    it's skipped, as the `short-later-line-skipped` case pins.
+    it's skipped, as the `short-later-line-skipped` case pins. So is a later line that only closes a tag, like
+    `</context-file>`, which other text closes too, as the `closing-tag-skipped` case pins.
 
     Not a VCR test: `markers` reads a part built here, with no provider exchange.
     """
