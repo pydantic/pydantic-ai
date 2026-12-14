@@ -52,7 +52,13 @@ from ..._utils import (
     number_to_datetime,
 )
 from ..._warnings import alias_deprecated_hooks
-from ...exceptions import ModelEmptyResponseError, ModelInvalidResponseError, ModelRequestRejectedError, UserError
+from ...exceptions import (
+    ModelEmptyResponseError,
+    ModelInvalidResponseError,
+    ModelRequestRejectedError,
+    UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
+)
 from ...messages import (
     AudioUrl,
     BinaryContent,
@@ -1573,7 +1579,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 type='file',
             )
         elif item.is_video:
-            raise NotImplementedError('VideoUrl is not supported in OpenAI Chat Completions user prompts')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'video_input', 'VideoUrl is not supported in OpenAI Chat Completions user prompts'
+            )
         else:  # pragma: no cover
             raise RuntimeError(f'Unsupported binary content type: {item.media_type}')
 
@@ -1635,7 +1643,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
     async def _map_video_url_item(self, item: VideoUrl) -> ChatCompletionContentPartParam:
         """Map a VideoUrl to a chat completion content part."""
-        raise NotImplementedError('VideoUrl is not supported in OpenAI Chat Completions user prompts')
+        raise _FeatureUnsupportedNotImplementedError(
+            self.model_name, 'video_input', 'VideoUrl is not supported in OpenAI Chat Completions user prompts'
+        )
 
     async def _map_content_item(
         self,
