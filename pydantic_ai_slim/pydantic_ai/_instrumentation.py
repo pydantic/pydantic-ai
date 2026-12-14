@@ -123,7 +123,7 @@ def operational_setting_attributes(settings: Mapping[str, object] | None) -> dic
     return attributes
 
 
-UNRECORDED_SETTINGS = frozenset({'extra_headers', 'extra_body', 'extra_query'})
+UNRECORDED_SETTINGS = frozenset({'extra_headers', 'extra_body', 'extra_query', 'google_image_config'})
 """Settings a model's span never records, even with `include_content`: they can carry credentials or request content.
 
 Add a setting here when it can hold a secret, like a webhook URL or its auth header, or passes a raw dict through to the
