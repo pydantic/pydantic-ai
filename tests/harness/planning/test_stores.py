@@ -222,6 +222,15 @@ class TestSqliteSpecifics:
         assert child.parent_id == parent.id
         assert child.depends_on == [parent.id]
 
+    async def test_uses_wal_and_a_long_busy_timeout(self, tmp_path: Path) -> None:
+        database = str(tmp_path / 'p.db')
+        store = SqlitePlanStore(database)
+        await store.get_items()
+        with closing(sqlite3.connect(database)) as connection:
+            assert connection.execute('PRAGMA journal_mode').fetchone() == ('wal',)
+        with closing(store._connect()) as connection:  # pyright: ignore[reportPrivateUsage]
+            assert connection.execute('PRAGMA busy_timeout').fetchone() == (30000,)
+
     def test_invalid_table_name_rejected(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match='invalid table name'):
             SqlitePlanStore(str(tmp_path / 'p.db'), table='bad name;drop')
@@ -238,7 +247,7 @@ class TestSqliteSpecifics:
         opened: list[sqlite3.Connection] = []
         connect = sqlite3.connect
 
-        def connect_without_waiting(database: str) -> sqlite3.Connection:
+        def connect_without_waiting(database: str, timeout: float) -> sqlite3.Connection:
             connection = connect(database, timeout=0, check_same_thread=False)
             opened.append(connection)
             return connection
