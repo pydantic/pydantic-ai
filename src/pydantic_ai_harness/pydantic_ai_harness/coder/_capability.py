@@ -169,8 +169,8 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
     withheld_guidance: tuple[str, str] | None = None
     """The same two texts with the instruction-file sentence naming only the files that were loaded as instructions.
 
-    For an `'operator'` run whose workspace sets a `path_authority` zone below `'operator'`, which may withhold a configured file or send it as data. `None`
-    when the texts carry no such sentence.
+    For an `'operator'` run whose workspace sets a `path_authority` zone below `'operator'`, which may withhold a
+    configured file or send it as data. `None` when the texts carry no such sentence.
     """
     delegate: bool = False
 
@@ -280,7 +280,7 @@ def _delegation(
 def _guidance(
     autonomy: Autonomy, extra: str | None, repo_context: RepoContext[AgentDepsT] | None
 ) -> tuple[tuple[str, str], tuple[str, str] | None, tuple[str, str] | None]:
-    """The guidance texts for `repo_context`, the same without its instruction-file sentences, and with the sentence qualified.
+    """The guidance texts for `repo_context`, without its instruction-file sentences, and with the sentence qualified.
 
     The last two are `None` when `repo_context` has no such sentence (the qualified one, when it doesn't autoload).
     """

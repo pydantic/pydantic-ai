@@ -207,8 +207,8 @@ def repo_context_sentences(repo_context: RepoContext[AgentDepsT] | None, *, with
     The sentence for the files already in context, when it autoloads them, and the one for a subdirectory's files,
     when it inlines them on first touch. `Coder` adds these for the `RepoContext` it bundles; a host that loads
     instruction files through its own `RepoContext` calls this for the same text. Static, so it stays in the
-    cached prompt prefix. With `withheld`, the sentence names only the files that were loaded as instructions, for a run where
-    per-path authority keeps one from being loaded that way.
+    cached prompt prefix. With `withheld`, the sentence names only the files that were loaded as instructions, for a
+    run where per-path authority keeps one from being loaded that way.
     """
     if repo_context is None:
         return []
