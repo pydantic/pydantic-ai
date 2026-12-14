@@ -92,12 +92,13 @@ def mark_compacted_size(request: ModelRequest, prefix: int, responses: int) -> N
 
 
 def unmark_compacted_size(request: ModelRequest) -> None:
-    """Remove the compacted size `mark_compacted_size` recorded, for a compaction that was discarded."""
-    namespace = (request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-    if _utils.is_str_dict(namespace) and _COMPACTED_SIZE_KEY in namespace:
-        rest = {key: value for key, value in namespace.items() if key != _COMPACTED_SIZE_KEY}
-        metadata = {key: value for key, value in (request.metadata or {}).items() if key != _PYDANTIC_AI_METADATA_KEY}
-        request.metadata = {**metadata, _PYDANTIC_AI_METADATA_KEY: rest} if rest else (metadata or None)
+    """Remove the compacted size `mark_compacted_size` recorded on `request`, for a compaction that was discarded."""
+    metadata = dict(request.metadata or {})
+    namespace = {**metadata.pop(_PYDANTIC_AI_METADATA_KEY)}
+    del namespace[_COMPACTED_SIZE_KEY]
+    if namespace:
+        metadata[_PYDANTIC_AI_METADATA_KEY] = namespace
+    request.metadata = metadata or None
 
 
 def compacted_size(request: ModelRequest) -> tuple[int, int] | None:
