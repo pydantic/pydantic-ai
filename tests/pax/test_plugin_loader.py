@@ -730,6 +730,26 @@ class Declared(Plugin[LevelSettings]):
 """
 
 
+MAYBE_DECLARED = """
+from pydantic_ai_pax.plugins import Plugin
+
+
+class MaybeDeclared(Plugin):
+    def settings_menu(self):
+        return None
+"""
+
+
+async def test_a_settings_menu_that_returns_none_is_no_menu(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    (harness.store.plugins_dir / 'maybe.py').write_text(MAYBE_DECLARED)
+    await harness.loader.load('maybe', reason='enabled')
+    [info] = harness.loader.listing()
+    assert (info.has_menu, info.settings_menu, harness.loader.configurable('maybe')) == (False, False, False)
+    with pytest.raises(ValueError, match='Plugin maybe has no settings menu'):
+        await harness.loader.configure('maybe')
+
+
 async def test_plugins_catalog_edits_only_a_declared_menu_one_edit_at_a_time(tmp_path: Path) -> None:
     """`edit_settings` runs one edit on a declared menu and reloads after a change; other edits wait their turn."""
     harness = Harness(tmp_path)
@@ -1498,6 +1518,26 @@ async def test_a_process_plugin_lets_go_of_the_session_that_loaded_it_once_that_
     assert host.session_id == 'conversation-b' and b.text == 'turn in b for conversation-b\n'
     await b.loader.close('eof')
     assert b.text.count('shared stopped') == 1 and b.text.endswith('shared stopped eof\n')
+
+
+async def test_a_retiring_process_plugin_hands_its_host_on_when_its_session_closes(tmp_path: Path) -> None:
+    """Unloaded while another session's turn runs, it still leaves the session that closes before it ends."""
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    a, b, c = (Harness(tmp_path, process=process, name=name) for name in 'abc')
+    (a.store.plugins_dir / 'shared.py').write_text(SHARED)
+    for session in (a, b, c):
+        await session.loader.load_all()
+    [in_a] = a.loader.entries()
+    assert in_a.loaded is not None
+    host = in_a.loaded.plugin.host
+    async with b.loader.turn():
+        await a.loader.unload('shared')
+        await c.loader.close('exit')
+        assert host.conversation is a.conversation, 'c never had its host'
+        await a.loader.close('exit')
+        assert host.conversation is not a.conversation and host.sessions is None
+    assert 'shared stopped' not in a.text + b.text + c.text, 'no session holds it: none lends it a console'
+    await b.loader.close('eof')
 
 
 async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_path: Path) -> None:
