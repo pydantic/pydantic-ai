@@ -1333,3 +1333,41 @@ async def test_stream_text_deltas_do_not_carry_the_rejected_texts_state_into_the
                         deltas = [text async for text in stream.stream_text(delta=True, debounce_by=None)]
 
     assert deltas == [ANNOUNCEMENT, ANSWER]
+
+
+async def test_next_attempt_rejected_with_model_retry_does_not_hand_over_its_stream_again():
+    """An attempt after a rejection that `after_model_request` rejects with `ModelRetry` ends the step's stream.
+
+    The stream of that attempt was handed over once, so the rejection that follows has no other attempt's stream to
+    read, rather than the same exhausted one over and over.
+    """
+    asked: list[int] = []
+
+    async def bad_then_answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        asked.append(len(messages))
+        yield ANSWER if len(messages) > 1 else 'BAD'
+
+    @dataclass
+    class RetryBad(AbstractCapability[Any]):
+        async def after_model_request(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            if response.text == 'BAD':
+                raise ModelRetry(FEEDBACK)
+            return response
+
+    second = FunctionModel(stream_function=bad_then_answer, model_name='second')
+    agent = Agent(announcing_model(), capabilities=[ReattemptAnnouncements(second), RetryBad()])
+
+    events = await collect(agent)
+
+    assert summarize(events) == [
+        ('text', ANNOUNCEMENT),
+        ('rejected', ANNOUNCEMENT, 1, 1),
+        ('text', 'BAD'),
+        ('rejected', 'BAD', 1, 2),
+        ('text', ANNOUNCEMENT),
+        ('rejected', ANNOUNCEMENT, 2, 1),
+        ('text', ANSWER),
+        ('output', ANSWER),
+    ]

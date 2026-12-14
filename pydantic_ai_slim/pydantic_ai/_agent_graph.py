@@ -3920,7 +3920,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             finally:
                 await cancel_and_drain(ready_waiter)
             handler_verdict.between_attempts = False
-            return next_verdict.next_stream
+            opened, next_verdict.next_stream = next_verdict.next_stream, None
+            return opened
 
         # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
         # consumer can't cut the model stream's shielded close short.
