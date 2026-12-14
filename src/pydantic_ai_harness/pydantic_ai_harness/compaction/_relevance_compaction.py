@@ -116,7 +116,7 @@ _JUDGE_INSTRUCTIONS = (
 _PROMPT_TAG_OPENER = re.compile(r'<(?=\s*(?:/\s*)?(?:current_task|recent_context|earlier_step)(?=[\s/>]|$))', re.I)
 """The `<` of a tag of the judge prompt's own markup, in any spelling, so a step cannot close its element.
 
-Matched the way `pydantic_ai._framing` matches the framework's tags, which `_escape` neutralizes too.
+Matched the way `pydantic_ai.framing.neutralize_tags` matches the framework's tags, which `_escape` neutralizes too.
 """
 
 _TRUNCATION_NOTE = (
