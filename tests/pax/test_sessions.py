@@ -1427,3 +1427,26 @@ async def test_committing_a_shorter_history_drops_its_write_diffs_from_the_store
     await session.commit_messages([summary])
     assert session.write_diff_entries() == {}
     assert await anyio.to_thread.run_sync(rows.load) == {}
+
+
+async def test_fork_copies_the_write_diffs_its_history_keeps(tmp_path: Path) -> None:
+    """`Session.fork`, as `/fork` and `--fork-session` use it, copies only the diffs whose calls the fork keeps.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
+    first = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
+    second = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w2', content='ok')])
+    entries = {'w1': ('a.py', '-a', False), 'w2': ('b.py', '-b', False)}
+    session = saved_session(tmp_path)
+    await session.commit_messages([first, second])
+    session.track_write_diffs(entries)
+    await session.commit_messages([first, second])
+    database = tmp_path / 'sessions.db'
+    full = await session.fork(notify=False)
+    assert session.write_diff_entries() == entries
+    full_rows = SqliteWriteDiffs(database=database, conversation_id=full.id)
+    assert await anyio.to_thread.run_sync(full_rows.load) == entries
+    truncated = await session.fork(message_count=1, notify=False)
+    assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
+    truncated_rows = SqliteWriteDiffs(database=database, conversation_id=truncated.id)
+    assert await anyio.to_thread.run_sync(truncated_rows.load) == {'w1': ('a.py', '-a', False)}
