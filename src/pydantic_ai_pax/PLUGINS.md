@@ -90,7 +90,9 @@ separately.
 - **URL** (for `http` and `sse`) or **Command** (for `stdio`, the program and its
   arguments, split like a shell would but run without one) is typed straight
   into the form and written into the JSON.
-- **JSON Configuration** opens `$VISUAL` or `$EDITOR` (default `vi`) on the
+- **JSON Configuration** opens `$VISUAL` or `$EDITOR` (default `vi`; on Windows
+  a backslash in a path is kept, a path with spaces needs quotes, and a UNC
+  path works only in single quotes) on the
   server's JSON, with a one-line input as a fallback when no editor runs. The
   preview says whether it is valid and why not. In the web UI it is a multi-line
   field in the page.
