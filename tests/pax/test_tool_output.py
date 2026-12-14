@@ -659,7 +659,7 @@ async def test_a_newline_less_preview_line_and_refused_calls_stay_bounded(monkey
             line_count=1,
         )
     )
-    assert output.getvalue().rstrip().endswith('y' * 8 + '\n  ⎿ exit 0 · 1 line · log /l.log')
+    assert output.getvalue().rstrip().splitlines()[-2:] == ['y' * 8, '  ⎿ exit 0 · 1 line · log /l.log']
     # A refused call's header state must not hide the header of a later call that reuses its id.
     await renderer.on_stream_event(
         FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'rm -rf /'}, tool_call_id='r'))
