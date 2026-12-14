@@ -2324,7 +2324,7 @@ async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path, 
         json.dumps({**saved, 'id': live, 'owner_pid': os.getpid(), 'started_at': time.time()})
     )
     assert await DelegationTasks(directory=tmp_path).delete('gone') == [gone]
-    assert sorted(path.name for path in tmp_path.glob('*.json')) == [f'{kept}.json', f'{live}.json']
+    assert sorted(path.name for path in tmp_path.glob('*.json')) == sorted([f'{kept}.json', f'{live}.json'])
     assert list(json.loads((tmp_path / '.index').read_bytes())['tasks']) == [kept]
     async with DelegationTasks(directory=tmp_path).opened() as reopened:
         assert list(reopened.records) == [kept]
