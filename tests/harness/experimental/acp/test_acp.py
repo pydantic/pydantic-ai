@@ -53,7 +53,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import CombinedToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend
-from pydantic_ai_harness import FileSystem, Shell
+from pydantic_ai_harness import FileSystem, Permissions, Shell
 from pydantic_ai_harness.experimental import HarnessExperimentalWarning
 from pydantic_ai_harness.experimental.acp import (
     ACPSession,
@@ -115,6 +115,7 @@ class FakeClient(RecordingClientBase):
 
     def __init__(self, decider: PermissionDecider | None = None) -> None:
         super().__init__()
+        self.permission_options: list[list[str]] = []
         self.permission_requests: list[schema.ToolCallUpdate] = []
         self._decider: PermissionDecider = decider or (lambda _call: 'allow_once')
 
@@ -125,6 +126,7 @@ class FakeClient(RecordingClientBase):
         options: list[schema.PermissionOption],
         **kwargs: object,
     ) -> schema.RequestPermissionResponse:
+        self.permission_options.append([option.option_id for option in options])
         self.permission_requests.append(tool_call)
         option_id = self._decider(tool_call)
         if option_id is None:
@@ -1395,6 +1397,38 @@ class TestPermission:
         # One prompt only: the reordered second call resolves to the same scope and auto-approves.
         assert len(client.permission_requests) == 1
         assert deleted == ['x', 'x']
+
+    @pytest.mark.parametrize('answer', ['allow_always', 'reject_always'])
+    async def test_person_only_is_never_remembered(self, tmp_path: Path, answer: str) -> None:
+        from pydantic_ai.capabilities import LocalWorkspace
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            if _has_tool_return(messages):
+                yield 'done'
+                return
+            args = {'path': _user_texts(messages)[-1], 'content': 'x'}
+            yield {0: DeltaToolCall(name='write_file', json_args=json.dumps(args))}
+
+        (tmp_path / 'secret').mkdir()
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions('read-only', protected_paths=('secret',)),
+            ],
+        )
+        adapter = PydanticAIACPAgent(agent, permission_policy=lambda call: call.tool_name)
+        client = FakeClient(decider=lambda _call: answer)
+        session_id = await _start(adapter, client)
+        for path in ('secret/a', 'normal', 'secret/b'):
+            await adapter.prompt(prompt=[acp.text_block(path)], session_id=session_id)
+
+        assert len(client.permission_requests) == 3
+        assert client.permission_options[0] == client.permission_options[2] == ['allow_once', 'reject_once']
+        assert (tmp_path / 'secret/b').exists() is (answer == 'allow_always')
 
     async def test_permission_policy_can_widen_scope_to_the_tool_name(self) -> None:
         deleted: list[str] = []

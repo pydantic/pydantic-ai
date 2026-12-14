@@ -22,7 +22,13 @@ if TYPE_CHECKING:
     from .browser_use import BrowserUse
     from .bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
     from .capability_creation import CapabilityCreation
-    from .cdp_browser import CDPBrowser, CDPDriver
+    from .cdp_browser import (
+        DEFAULT_ALLOWED_CDP_METHODS as CDP_BROWSER_DEFAULT_ALLOWED_METHODS,
+        DEFAULT_ALLOWLIST_REACH,
+        DEFAULT_RESOLVED_KINDS,
+        CDPBrowser,
+        CDPDriver,
+    )
     from .code_mode import CodeMode
     from .coder import BenchmarkInstructions, Coder
     from .compaction import (
@@ -60,6 +66,7 @@ if TYPE_CHECKING:
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
     from .file_system import (
+        DEFAULT_TOOL_NAMES as FILE_SYSTEM_DEFAULT_TOOL_NAMES,
         FILE_MANAGEMENT_TOOL_NAMES,
         FILE_SYSTEM_TOOL_NAMES,
         READ_ONLY_TOOL_NAMES,
@@ -111,7 +118,12 @@ if TYPE_CHECKING:
     from .pixeltable import Pixeltable
     from .plan_mode import DEFAULT_PLAN_MODE_INSTRUCTIONS, PlanMode, PlanModeGuard
     from .planning import Planning
-    from .playwright import PlaywrightBrowser
+    from .playwright import (
+        DEFAULT_ACTION_TIMEOUT_MS as PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS,
+        DEFAULT_MAX_CONTENT_TOKENS as PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS,
+        DEFAULT_NAVIGATION_TIMEOUT_MS as PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS,
+        PlaywrightBrowser,
+    )
     from .posthog import PostHog
     from .prefect import PrefectDurability
     from .prompt_injection_defender import PromptInjectionDefender
@@ -202,6 +214,13 @@ __all__ = [
     'DEFAULT_VERIFICATION_COMMANDS',
     'RIPGREP_TOOL_NAMES',
     'RUN_SCOPED_TOOL_NAMES',
+    'CDP_BROWSER_DEFAULT_ALLOWED_METHODS',
+    'DEFAULT_ALLOWLIST_REACH',
+    'DEFAULT_RESOLVED_KINDS',
+    'FILE_SYSTEM_DEFAULT_TOOL_NAMES',
+    'PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS',
+    'PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS',
+    'PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS',
     'DayAI',
     'DaytonaSandbox',
     'DaytonaSandboxBackend',
@@ -383,6 +402,8 @@ _LAZY_EXPORTS = {
     'DEFAULT_EDIT_COMMANDS': 'require_verification',
     'DEFAULT_VERIFICATION_COMMANDS': 'require_verification',
     'RIPGREP_TOOL_NAMES': 'file_system',
+    'DEFAULT_ALLOWLIST_REACH': 'cdp_browser',
+    'DEFAULT_RESOLVED_KINDS': 'cdp_browser',
     'RUN_SCOPED_TOOL_NAMES': 'shell',
     'DelegationReports': 'sub_agents',
     'DenyUnanswered': 'deny_unanswered',
@@ -523,11 +544,21 @@ _LAZY_EXPORTS = {
 }
 
 
+# Root names for subpackage constants whose own names are ambiguous at the root.
+_RENAMED_EXPORTS = {
+    'CDP_BROWSER_DEFAULT_ALLOWED_METHODS': ('cdp_browser', 'DEFAULT_ALLOWED_CDP_METHODS'),
+    'FILE_SYSTEM_DEFAULT_TOOL_NAMES': ('file_system', 'DEFAULT_TOOL_NAMES'),
+    'PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS': ('playwright', 'DEFAULT_ACTION_TIMEOUT_MS'),
+    'PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS': ('playwright', 'DEFAULT_MAX_CONTENT_TOKENS'),
+    'PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS': ('playwright', 'DEFAULT_NAVIGATION_TIMEOUT_MS'),
+}
+
+
 def __getattr__(name: str) -> object:
-    module_name = _LAZY_EXPORTS.get(name)
+    module_name, attr = _RENAMED_EXPORTS.get(name) or (_LAZY_EXPORTS.get(name), name)
     if module_name is not None:
         from importlib import import_module
 
         module = import_module(f'.{module_name}', __name__)
-        return getattr(module, name)
+        return getattr(module, attr)
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

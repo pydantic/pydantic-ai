@@ -39,7 +39,14 @@ from pydantic_ai_harness.file_system._tool_kinds import (
     written_paths,
 )
 from pydantic_ai_harness.file_system._toolset import FileSystemToolset, creates_parents, parents_to_create
-from pydantic_ai_harness.permissions._protected import command_locations, matches_any, working_dir, write_locations
+from pydantic_ai_harness.permissions._protected import (
+    ProtectedMatch,
+    command_locations,
+    names_variable,
+    protected_matches,
+    working_dir,
+    write_locations,
+)
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
     PermissionRule,
@@ -94,6 +101,7 @@ class _Asked(BaseModel):
     `None` when the call can't create any that a `create_directory` rule covers: no `create_parents`, or no such rule.
     Then an approval records nothing about directories, as before `create_parents` existed.
     """
+    protected_matches: tuple[ProtectedMatch, ...] = ()
 
 
 class _Decision(NamedTuple):
@@ -196,6 +204,13 @@ class PermissionRequest:
     time it runs, it is asked about again. A remembered approval holds only for the same file and directories.
     """
 
+    protected_matches: tuple[ProtectedMatch, ...] = ()
+    """The `protected_paths` this call matched, each with the location it matched, in the order found.
+
+    Empty for a call held for another reason, for one of `protected_commands`, for a command whose paths can't be
+    checked, which counts as protected, or for one naming an environment variable, which may hold a secret.
+    """
+
 
 @dataclass(frozen=True, kw_only=True)
 class PermissionDecision:
@@ -230,9 +245,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
     approved. Calls no rule matches follow the mode.
 
     The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, `create_directory`, and the
-    opt-in `delete_file`, `move_file`, and `copy_file`, recognized by their tool kind whatever they are named,
-    and commands, the tools whose metadata declares `code_arg_language='shell'` and a `code_arg_name`, as the
-    `Shell` tools that take a command do. Sub-agents'
+    opt-in `delete_file`, `move_file`, and `copy_file`, and the ACP editor's `write_file`, recognized by their tool
+    kind whatever they are named, and commands, the tools whose metadata declares `code_arg_language='shell'` and a
+    `code_arg_name`, as the `Shell` tools that take a command do. Sub-agents'
     runs this capability does not reach are not checked: pass it in `SubAgents(shared_capabilities=[...])`.
 
     `mode` can be a function of the run context. It is read on every call, so a mode changed during a run
@@ -540,7 +555,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         *,
         posix: bool,
     ) -> _Asked | None:
-        if subject is None or not await self._protects(ctx, tool_def, args, subject, posix=posix):
+        if subject is None or (matched := await self._protects(ctx, tool_def, args, subject, posix=posix)) is None:
             return None
         action, text = subject
         operation = _OPERATIONS.get(tool_def.tool_kind) if action == 'write' else None
@@ -551,6 +566,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             person_only=True,
             operation=operation,
             creates=creates,
+            protected_matches=matched,
         )
 
     async def _protects(
@@ -561,32 +577,42 @@ class Permissions(AbstractCapability[AgentDepsT]):
         subject: tuple[PermissionAction, str],
         *,
         posix: bool,
-    ) -> bool:
-        """Whether a file write or command changes one of `protected_paths` or runs one of `protected_commands`."""
+    ) -> tuple[ProtectedMatch, ...] | None:
+        """The `protected_paths` a protected file write or command matched, `None` when it isn't protected.
+
+        Empty for one of `protected_commands`, a command that can't be checked and so counts as protected, or one
+        naming a variable, whose value, maybe a secret, the request's metadata would otherwise hold.
+        """
         action, text = subject
         if not (self.protected_paths or self.protected_commands):
-            return False
+            return None
         if action == 'command' and (
             # Too long to check in reasonable time: it counts as protected.
             len(text) > COMMAND_LIMIT or command_matches(self._protected_rules, text, posix=posix)
         ):
-            return True
+            return ()
         if not self.protected_paths:
-            return False
+            return None
         durable = ctx.durability.active
         if action == 'write':
-            # Each path the call changes: both ends of a move, which removes its source, and a copy's destination.
-            for path in written_paths(tool_def.tool_kind, args) or ():
-                if matches_any(await write_locations(ctx.workspace, path), self.protected_paths, posix=posix):
-                    return True
-            return False
-        cwd = await working_dir(ctx.workspace)
-        # Inside a durable run, expanding `~` or a variable from this process's environment could decide
-        # differently on replay: such a command counts as protected.
-        locations = await command_locations(ctx.workspace, text, cwd=cwd, posix=posix, expand=not durable)
-        return locations is None or matches_any(
-            locations, self.protected_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
-        )
+            written = await _written_locations(ctx, tool_def, args)
+            found = protected_matches(written, self.protected_paths, posix=posix)
+        else:
+            cwd = await working_dir(ctx.workspace)
+            # Inside a durable run, expanding `~` or a variable from this process's environment could decide
+            # differently on replay: such a command counts as protected.
+            locations = await command_locations(ctx.workspace, text, cwd=cwd, posix=posix, expand=not durable)
+            found = (
+                None
+                if locations is None
+                else protected_matches(
+                    locations, self.protected_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
+                )
+            )
+            # This process's `os.path.expandvars` reads `%X%` on a Windows host, whatever the workspace.
+            if found and names_variable(text, posix=False):
+                return ()
+        return () if found is None else tuple(found) or None
 
     def _mode_asks(
         self,
@@ -602,7 +628,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if mode == 'full':
             return None
         if tool_def.tool_kind in WRITE_TOOL_KINDS:
-            # The file tools only reach files inside their root, so `'auto'` lets them write.
+            # The `FileSystem` tools only reach files inside their root, so `'auto'` lets them write. The ACP editor's
+            # `write_file` has the same kind but its reach is the client's, and `'auto'` lets it write too.
             subject = _written(tool_def, args)
             if mode == 'read-only' and not allowed and subject is not None:
                 return _Asked(
@@ -761,6 +788,14 @@ def _written(tool_def: ToolDefinition, args: dict[str, Any]) -> str | None:
     return ' -> '.join(json.dumps(path, ensure_ascii=False) for path in paths)
 
 
+async def _written_locations(ctx: RunContext[Any], tool_def: ToolDefinition, args: dict[str, Any]) -> list[str]:
+    """Where the paths a file write changes land: a move's source, which it removes, and destination, too."""
+    locations: list[str] = []
+    for path in written_paths(tool_def.tool_kind, args) or ():
+        locations += await write_locations(ctx.workspace, path)
+    return locations
+
+
 def _rule_asks(
     rule: PermissionRule[Any],
     subject: tuple[PermissionAction, str] | None,
@@ -883,6 +918,7 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
                 person_only=asked.person_only,
                 operation=asked.operation,
                 creates=asked.creates or (),
+                protected_matches=asked.protected_matches,
             )
         )
     return found

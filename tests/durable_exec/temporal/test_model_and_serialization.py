@@ -8,7 +8,7 @@ import uuid
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -123,7 +123,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.profiles import DEFAULT_PROFILE, ModelProfile, merge_profile
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import SpanReference, ToolDefinition
 
 from ..._inline_snapshot import snapshot
 from ...model_lifecycle_utils import LifecycleTrackingModel
@@ -1247,10 +1247,14 @@ def test_temporal_run_context_serialization_is_exhaustive():
         # Live toolsets the run holds entered; an activity may run in another process, so it enters its own
         '_run_held_toolsets',
         '_dispatched_tool_name',  # names a tool in the workflow-side `tool_manager`, which an activity doesn't have
+        '_dispatched_capability',  # the workflow-side capability that owned that tool
         '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
+        'user_id',  # serialized only when the run has one; defaults to `None` otherwise
+        '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
+        '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized = set(TemporalRunContext.serialize_run_context(ctx))
@@ -1303,6 +1307,34 @@ async def test_temporal_run_context_carries_tool_name_path():
 
     assert seen == [1, 0]
     assert '_tool_name_path' not in TemporalRunContext.serialize_run_context(ctx)
+
+
+def test_temporal_run_context_carries_span_references():
+    """A unit parents and links its spans to the run's and the tool call's, which ran in another process.
+
+    The references cross as JSON and come back as `SpanReference`s. An untraced run's payload doesn't grow, and a
+    payload without them, from a worker that predates them, loads with none.
+
+    A unit test, not a workflow test: a workflow run shows the spans, not the payload that crossed the boundary or
+    whether an older payload still loads.
+    """
+    run_span = SpanReference(trace_id='a' * 32, span_id='b' * 16, trace_flags=1, trace_state='vendor=state')
+    tool_call_span = SpanReference(trace_id='a' * 32, span_id='c' * 16, trace_flags=1)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='call-1', tool_name='lookup')
+    traced = replace(ctx, _run_span=run_span, _tool_call_span=tool_call_span)
+
+    wire = to_jsonable_python(TemporalRunContext.serialize_run_context(traced))
+    assert (wire['_run_span'], wire['_tool_call_span']) == (
+        {'trace_id': 'a' * 32, 'span_id': 'b' * 16, 'trace_flags': 1, 'trace_state': 'vendor=state'},
+        {'trace_id': 'a' * 32, 'span_id': 'c' * 16, 'trace_flags': 1, 'trace_state': ''},
+    )
+    restored = TemporalRunContext.deserialize_run_context(wire, deps=None)
+    assert (restored.instrumentation.run_span, restored.instrumentation.tool_call_span) == (run_span, tool_call_span)
+
+    older_wire = {key: value for key, value in wire.items() if key not in ('_run_span', '_tool_call_span')}
+    older = TemporalRunContext.deserialize_run_context(older_wire, deps=None)
+    assert (older.instrumentation.run_span, older.instrumentation.tool_call_span) == (None, None)
+    assert TemporalRunContext.serialize_run_context(ctx).keys() == older_wire.keys()
 
 
 @dataclass
@@ -2721,6 +2753,42 @@ async def test_temporal_model_cancel_suspended_response_outside_workflow():
     response = ModelResponse(parts=[TextPart('paused')], state='suspended')
     await temporal_model.cancel_suspended_response(response)
     assert cancelled == [response]
+
+
+async def test_temporal_cancel_activity_cancels_as_the_runs_user():
+    """The cancel activity binds the serialized run's `user_id`, as the request activities do, so a cancel sent
+    through the Gateway carries the end user; a payload without a run context has no user."""
+    seen: list[str | None] = []
+    recorder: Agent[object, str] = Agent(TestModel(), name='recorder')
+
+    @recorder.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    class RecordingModel(TestModel):
+        async def cancel_suspended_response(self, response: ModelResponse) -> None:
+            # A run started while cancelling inherits the user the activity bound.
+            await recorder.run('while cancelling')
+
+    temporal_model = TemporalModel(
+        RecordingModel(),
+        activity_name_prefix='test__cancel_user_id',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=type(None),
+    )
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='cancel-user', user_id='u-1')
+    response = ModelResponse(parts=[TextPart('paused')], state='suspended')
+
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity,
+        _ModelCancelParams(response=response, serialized_run_context=TemporalRunContext.serialize_run_context(ctx)),
+    )
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity, _ModelCancelParams(response=response)
+    )
+
+    assert seen == ['u-1', None]
 
 
 @dataclass

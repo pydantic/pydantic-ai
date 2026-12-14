@@ -175,7 +175,7 @@ READ_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'read_file', args=ReadFileArgs)
 """The kind of `FileSystem`'s `read_file` tool, whatever it is named."""
 
 WRITE_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'write_file', args=WriteFileArgs)
-"""The kind of `FileSystem`'s `write_file` tool, whatever it is named."""
+"""The kind of a whole-file `write_file` tool, such as `FileSystem`'s or the ACP editor's, whatever it is named."""
 
 EDIT_FILE_KIND = ToolKind(FILE_SYSTEM_EVENTS, 'edit_file', args=EditFileArgs)
 """The kind of `FileSystem`'s `edit_file` tool, whatever it is named."""
@@ -225,7 +225,7 @@ class ReadFileReturnPart(ToolReturnPart, kind=READ_FILE_KIND):
 
 
 class WriteFileCallPart(ToolCallPart[WriteFileArgs], kind=WRITE_FILE_KIND):
-    """A call to `FileSystem`'s `write_file` tool, under whatever name it was offered."""
+    """A call to a whole-file `write_file` tool, such as `FileSystem`'s or the ACP editor's, under whatever name it was offered."""
 
 
 class EditFileCallPart(ToolCallPart[EditFileArgs], kind=EDIT_FILE_KIND):
@@ -300,11 +300,12 @@ WRITE_TOOL_KINDS: frozenset[str] = frozenset(
         COPY_FILE_KIND.id,
     }
 )
-"""Tool kind IDs for `FileSystem` tools that create, modify or delete workspace files or directories."""
+"""Tool kind IDs for tools that create, modify or delete files or directories, such as `FileSystem`'s and the ACP
+editor's `write_file`."""
 
 
 def written_paths(tool_kind: str | None, args: Mapping[str, Any]) -> tuple[str, ...] | None:
-    """The paths a call to a `FileSystem` write tool changes, or `None` for another tool or arguments without them.
+    """The paths a call to a write tool changes, or `None` for another tool or arguments without them.
 
     A move changes both its source, which it removes, and its destination; a copy changes its destination.
     """
