@@ -17,7 +17,7 @@ FIRST_USE_MODULES = (
     'pydantic_ai_pax.models.model_settings',
     'pydantic_ai_pax.auth',
     'pydantic_ai_pax.models.openrouter',
-    'pydantic_ai_pax.models.vllm',
+    'pydantic_ai_pax.models.compatible',
     'pydantic_ai_pax.models.github_copilot',
     'pydantic_ai_pax.ui.menus.model_menu',
     'pydantic_ai.mcp',

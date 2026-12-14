@@ -118,6 +118,6 @@ main()
 
 def test_warming_failure_is_logged_not_raised(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.DEBUG, logger=warm_imports.__name__):
-        warm_imports.start(('pydantic_ai_pax._no_such_module', 'pydantic_ai_pax.models.vllm')).join()
-    assert 'pydantic_ai_pax.models.vllm' in sys.modules
+        warm_imports.start(('pydantic_ai_pax._no_such_module', 'pydantic_ai_pax.models.compatible')).join()
+    assert 'pydantic_ai_pax.models.compatible' in sys.modules
     assert [record.getMessage() for record in caplog.records] == ['Could not warm pydantic_ai_pax._no_such_module']

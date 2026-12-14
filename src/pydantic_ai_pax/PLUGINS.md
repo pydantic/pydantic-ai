@@ -324,7 +324,7 @@ it out, so an exception ends the run there.
 
 ## Credentials
 
-Pax's `/login openai-codex`, `/login github-copilot`, and the vllm and openrouter connections store tokens
+Pax's `/login openai-codex`, `/login github-copilot`, and the openai-compatible, anthropic-compatible, and openrouter connections store tokens
 in the configured keyring backend, not plugin settings. Plugins that need an API key, such as
 [`posthog`](#posthog-posthog-analytics-signed-in-for-pax), keep it in `/keys` and save only its name. Large token bundles use
 multiple entries to fit Windows Credential Manager's size limit. When no keyring
@@ -2538,7 +2538,7 @@ masked token; an empty one changes nothing. Pax saves that token in `/keys` as
 exists, Pax asks before replacing it, since other connections may use it. The
 name is only a label: Pax does not read an exported `PYLON_ACCESS_TOKEN`.
 
-Only the key's name is saved, in the credential store beside the vLLM and
+Only the key's name is saved, in the credential store beside the compatible-server and
 OpenRouter connections. Each run looks up the key's current value, so replacing
 it in `/keys` takes effect on the next run. A key Pylon uses cannot be renamed
 in `/keys`. Deleting it makes Pylon runs fail with an error naming the key until
@@ -2807,7 +2807,7 @@ key typed in the menu is saved in `/keys` as `POSTHOG_PERSONAL_API_KEY`, the nam
 harness `PostHog` documents. It is a label only: Pax does not read or export the
 environment variable. If a key of that name exists, the menu asks before
 replacing it. Pax remembers only the key's name, in the credential store beside
-the vllm and openrouter connections. Create the key with PostHog's "MCP Server"
+the openai-compatible and openrouter connections. Create the key with PostHog's "MCP Server"
 preset.
 
 One named key can serve several plugins and connections: pick the same `/keys`
@@ -2881,7 +2881,7 @@ the first of these that applies:
    the key up on every run, so replacing it in `/keys` takes effect on the next
    prompt, deleting it makes Grain fail rather than connect without it, and
    `/keys` refuses to rename it while Grain uses it. Several plugins can share one
-   named key, the way `vllm` and `openrouter` connections can. Choose "No API
+   named key, the way `openai-compatible` and `openrouter` connections can. Choose "No API
    key" to go back to the browser sign-in, which starts then unless you are signed in.
 3. A browser sign-in, made with `/grain login` or "No API key", behind a waiting screen that
    shows the sign-in URL in case the browser does not open (over SSH, for
@@ -3198,11 +3198,13 @@ What "load" and "unload" mean for your plugin:
 How to write a plugin, everything it can declare, and how to test it: see
 [Writing Pax plugins](docs/writing-plugins.md).
 
-## vllm connection
+## OpenAI- and Anthropic-compatible servers
 
-Open `/model add`, choose `vllm`, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks.
+Open `/model add`, choose `openai-compatible` for a server with OpenAI's Chat Completions API, such as vLLM, SGLang, or LiteLLM, or `anthropic-compatible` for one with Anthropic's Messages API, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks.
 
-A `vllm` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry.
+An `openai-compatible` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry.
+
+`vllm` is the deprecated earlier name of `openai-compatible`: saved `vllm` connections, `/login vllm@PROFILE`, and `vllm:` models keep working, and `/model add` offers a saved `vllm` connection to reuse for `openai-compatible`.
 
 ## openrouter connection
 
@@ -3225,28 +3227,28 @@ confirmation. Values are masked and are not shown in previews. Changes save
 immediately; Esc or Ctrl+C closes the menu. Errors appear inside the menu.
 
 The compatibility command `/set api_key` prompts for a name and masked API key. Names are trimmed
-and uppercased automatically, so `my_vllm_key` becomes `MY_VLLM_KEY`. Use letters,
+and uppercased automatically, so `my_lab_key` becomes `MY_LAB_KEY`. Use letters,
 numbers, and underscores, starting with a letter or underscore. Saving an existing
 name asks before replacing it. Ctrl+C or Ctrl+D cancels without saving. Do not put
 the secret on the command line.
 
 Consumers store a key's name, not its value, and look it up each time they
 connect, so replacing a value in `/keys` updates every consumer and a deleted key
-makes them fail with an error. Renaming a key that vLLM, OpenRouter, or a
+makes them fail with an error. Renaming a key that a compatible server, OpenRouter, or a
 plugin uses is refused until they are pointed at another key. Several
 consumers can share one entry: name keys with the conventional variable name for
 the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for that
 service can pick the same entry. The names are labels only; Pax does not export
 them as environment variables.
 
-When saved keys exist, vLLM's token prompt, OpenRouter's **Enter API key** flow,
+When saved keys exist, a compatible server's token prompt, OpenRouter's **Enter API key** flow,
 and plugins such as [`google_workspace`](#google_workspace-gmail-calendar-and-drive-tools),
 [`grain`](#grain-meetings-with-a-saved-sign-in), [`linear`](#linear-issues-and-projects),
 [`logfire_mcp`](#logfire-query-your-telemetry), [`notion`](#notion-workspace-tools),
 [`pylon`](#pylon-support-issues-and-accounts-in-pylon), and
 [`slack`](#slack-your-slack-workspace-as-you) show a
 searchable list of names. Choose one, enter a different key privately, or
-choose **No API key** for vLLM. Esc closes the picker without connecting. Browser
+choose **No API key** for a compatible server. Esc closes the picker without connecting. Browser
 login flows are unchanged. Select keys only for endpoints you trust.
 
 Named keys use the existing credential backend, separate from provider logins and
@@ -3398,7 +3400,7 @@ context, mode, and summary, and Claude classic/adaptive thinking and effort.
 The editor hides generic request fields such as timeouts and penalties.
 Reasoning GPT models do not show sampling controls. Previously saved overrides
 remain visible so they can be reset. Choices depend on the model and API: Chat Completions does not get Responses
-controls. OpenRouter and vLLM GPT routes expose Chat Completions reasoning effort,
+controls. OpenRouter and `openai-compatible` GPT routes expose Chat Completions reasoning effort,
 verbosity, and service tier, not Responses-only controls. `all_turns` appears only on compatible models, and adaptive Claude
 models do not get a token budget. Classic thinking budgets must be at least
 1024 and below an explicit `max_tokens`. Without one, Pydantic AI
