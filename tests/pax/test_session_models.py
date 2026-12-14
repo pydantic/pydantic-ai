@@ -322,7 +322,7 @@ async def test_shell_close_closes_the_session_models(tmp_path: Path) -> None:
 async def test_a_fork_closes_its_models_after_its_turn(tmp_path: Path) -> None:
     build = _Builder()
     shell = _shell(tmp_path, build)
-    await shell.commands.execute_async('/fork @a:x hello')
+    await shell.commands.execute_async('/fork $a:x hello')
     (record,) = shell.forks.records
     await record.task
     assert record.status == 'done'

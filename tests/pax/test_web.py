@@ -332,7 +332,7 @@ def test_fork_results_and_the_forks_table_reach_the_browser(make_web: 'MakeWeb')
         running = web_.run()
         web_.post('/api/input', {'text': '/forks'})
         _, empty = receive_until(socket, Notice)
-        assert (empty.text, empty.forks) == ('No forks yet. Start one with /fork [@model] PROMPT.', None)
+        assert (empty.text, empty.forks) == ('No forks yet. Start one with /fork [$model] PROMPT.', None)
         web_.post('/api/input', {'text': '/fork look elsewhere'})
         # The fork may finish before its command's notice is sent.
         notices = [receive_until(socket, Notice)[1], receive_until(socket, Notice)[1]]

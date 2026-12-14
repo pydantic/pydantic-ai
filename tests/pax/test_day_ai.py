@@ -177,7 +177,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
             'Saved Server instructions.',
         ]
     )
-    assert 'Not signed in to Day AI. Run /day_ai login to sign in.' in shell.output.getvalue()
+    assert 'Not signed in to Day AI. Run /day-ai login to sign in.' in shell.output.getvalue()
     assert shown.opened == ['list', 'choice', 'text', 'list', 'choice', 'list']
     assert api_keys.load_keys()['DAY_AI_ACCESS_TOKEN'].get_secret_value() == 'day-secret'
     assert shell.saved() == {'auth': {'name': 'DAY_AI_ACCESS_TOKEN'}, 'include_instructions': False}
@@ -226,7 +226,7 @@ async def test_browser_sign_in_is_the_default_even_with_the_conventional_key_sav
     await shell.loader.enable('day_ai')
     assert await shell.run_capability() is None, 'a run without a sign-in leaves Day AI out'
     assert SignIn.attempts == 0, 'neither loading nor a run signs in'
-    assert 'Not signed in to Day AI. Run /day_ai login to sign in.' in shell.output.getvalue()
+    assert 'Not signed in to Day AI. Run /day-ai login to sign in.' in shell.output.getvalue()
     source = DayAISource(shell.host())
     [auth, _] = source.rows()
     assert source.current(auth) == 'oauth' and auth.note == ''
@@ -271,7 +271,7 @@ async def test_failed_sign_in_is_reported_and_adds_no_capability(
         [
             'Saved Sign-in.',
             'Could not sign in to Day AI: Client failed to connect: authorization denied. '
-            'Run /day_ai login to try again.',
+            'Run /day-ai login to try again.',
         ]
     )
     assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}
@@ -301,7 +301,7 @@ async def test_an_unfinished_sign_in_never_holds_up_loading(tmp_path: Path) -> N
         with anyio.fail_after(5):
             await shell.loader.enable('day_ai')
             assert await shell.run_capability() is None
-        assert 'Not signed in to Day AI. Run /day_ai login to sign in.' in shell.output.getvalue()
+        assert 'Not signed in to Day AI. Run /day-ai login to sign in.' in shell.output.getvalue()
         assert SignIn.attempts == 0
         await shell.loader.close('exit')
 
@@ -315,10 +315,10 @@ async def test_esc_cancels_an_unfinished_sign_in_and_leaves_day_ai_signed_out(
     script(monkeypatch, lists=[pick('auth')], choices=[pick('oauth'), CLOSE])
     with anyio.fail_after(5):
         message = await shell.loader.configure('day_ai')
-    assert message == 'Saved Sign-in.\nDay AI sign-in cancelled. Run /day_ai login to try again.'
+    assert message == 'Saved Sign-in.\nDay AI sign-in cancelled. Run /day-ai login to try again.'
     assert SignIn.attempts == 1
     assert await shell.run_capability() is None
-    assert 'Not signed in to Day AI. Run /day_ai login to sign in.' in shell.output.getvalue()
+    assert 'Not signed in to Day AI. Run /day-ai login to sign in.' in shell.output.getvalue()
     await shell.loader.close('exit')
 
 
@@ -332,10 +332,11 @@ async def test_day_ai_login_signs_in_and_the_next_run_connects_without_a_reload(
     await shell.loader.enable('day_ai')
     assert await shell.run_capability() is None
     commands = shell.commands
-    assert await commands.execute_async('/day_ai') == 'Not signed in to Day AI. Run /day_ai login to sign in.'
-    assert await commands.execute_async('/day_ai login') == 'Signed in to Day AI.'
+    assert await commands.execute_async('/day-ai') == 'Not signed in to Day AI. Run /day-ai login to sign in.'
+    assert await commands.execute_async('/day_ai') == 'Not signed in to Day AI. Run /day-ai login to sign in.'
+    assert await commands.execute_async('/day-ai login') == 'Signed in to Day AI.'
     assert isinstance(await shell.client(), Client), 'no reload needed'
-    assert await commands.execute_async('/day_ai logout') == 'Signed out of Day AI. Run /day_ai login to sign in again.'
+    assert await commands.execute_async('/day-ai logout') == 'Signed out of Day AI. Run /day-ai login to sign in again.'
     assert await shell.run_capability() is None
     await shell.loader.close('exit')
 
@@ -527,7 +528,7 @@ async def test_backing_out_of_the_sign_in_wait_leaves_day_ai_signed_out(tmp_path
     scripted = ScriptedDialogs([Pick(value='oauth'), Back()])
     with anyio.fail_after(5):
         messages = await shell.choose_auth(scripted)
-    assert messages == ['Saved Sign-in.', 'Day AI sign-in cancelled. Run /day_ai login to try again.']
+    assert messages == ['Saved Sign-in.', 'Day AI sign-in cancelled. Run /day-ai login to try again.']
     assert await shell.run_capability() is None
     await shell.loader.close('exit')
 

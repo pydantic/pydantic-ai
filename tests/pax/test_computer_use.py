@@ -52,6 +52,7 @@ from pydantic_ai_pax.builtin_plugins import sandbox
 from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, _Sandbox, history_sandbox  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import (
     COMPUTER_USE,
+    computer_use_state,
     format_action,
     format_actions,
     render_computer_event,
@@ -109,6 +110,14 @@ def render_plain(renderable: object) -> str:
 # ---------------------------------------------------------------------------
 # Action formatting & terminal rendering
 # ---------------------------------------------------------------------------
+
+
+def test_computer_use_state_reads_the_former_metadata_key() -> None:
+    assert computer_use_state([ModelResponse(parts=[], metadata={'clai2_computer_use': True})]) is True
+    assert (
+        computer_use_state([ModelResponse(parts=[], metadata={'clai2_computer_use': True, COMPUTER_USE: False})])
+        is False
+    )
 
 
 def test_action_formatting_and_rendering() -> None:
@@ -232,7 +241,7 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     result = await session.prompt('click and type')
     assert 'computer' in seen_tools[-1]
     assert result.response.workspace_ref == ref
-    assert result.response.metadata == {'clai2_computer_use': True, 'pax_sandbox_authority': 'operator'}
+    assert result.response.metadata == {'pax_computer_use': True, 'pax_sandbox_authority': 'operator'}
     assert display.actions == [Click(x=120, y=240), TypeText(text='hi')]
     [first_req] = [m for m in result.new_messages() if isinstance(m, ModelRequest)][:1]
     assert 'also has a desktop' in (first_req.instructions or '')

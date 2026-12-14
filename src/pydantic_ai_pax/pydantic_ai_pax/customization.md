@@ -47,7 +47,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   models=...) values from get_logins to add /login NAME and save those models
   once it succeeds. ModelProvider(settings_from='anthropic') gives its models
   Anthropic's /model settings controls.
-- Give the model standing instructions without a plugin: /system_prompt edits
+- Give the model standing instructions without a plugin: /system-prompt edits
   run.instructions, which Pax sends after its built-in, AGENTS.md, and plugin
   instructions, and shows the full system prompt read-only. A plugin adds
   instructions with get_capabilities instead.

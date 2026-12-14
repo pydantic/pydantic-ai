@@ -41,7 +41,7 @@ DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
 
 USAGE = (
-    'Usage: /fork [@model] PROMPT   run a copy of this conversation in the background\n'
+    'Usage: /fork [$model] PROMPT   run a copy of this conversation in the background\n'
     '       /fork cancel ID         stop a running fork\n'
     '       /forks                  list forks'
 )
@@ -109,8 +109,8 @@ def failure_line(error: BaseException) -> str:
 
 
 def parse_fork_args(text: str) -> tuple[str | None, str]:
-    """Split `[@model] prompt`; no `@model` means the foreground model."""
-    if not text.startswith('@'):
+    """Split `[$model] prompt`, also taking the deprecated `@model`; no model means the foreground one."""
+    if not text.startswith(('$', '@')):
         return None, text
     model, *rest = text.split(maxsplit=1)
     return model[1:] or None, ''.join(rest).strip()
@@ -220,13 +220,13 @@ class Forks(Generic[DepsT, OutputT]):
             return self.cancel(''.join(rest).strip())
         model, prompt = parse_fork_args(text)
         if not prompt:
-            raise ValueError('Fork what, exactly? Usage: /fork [@model] PROMPT')
+            raise ValueError('Fork what, exactly? Usage: /fork [$model] PROMPT')
         return await self.start(prompt, model=model)
 
     def complete(self, args: list[str]) -> Iterable[str]:
-        """Suggest `cancel` and saved models as `@model` for the first argument."""
+        """Suggest `cancel` and saved models as `$model` for the first argument."""
         if len(args) <= 1:
-            return ('cancel', *(f'@{name}' for name in self._models()))
+            return ('cancel', *(f'${name}' for name in self._models()))
         return ()
 
     async def start(self, prompt: str, *, model: str | None = None) -> str:
@@ -411,7 +411,7 @@ class Forks(Generic[DepsT, OutputT]):
         if args:
             raise ValueError('Usage: /forks')
         if not self._records:
-            return 'No forks yet. Start one with /fork [@model] PROMPT.'
+            return 'No forks yet. Start one with /fork [$model] PROMPT.'
         table = Table(title='Forks', header_style=theme.color(theme.ACCENT), border_style=theme.color(theme.MUTED))
         table.add_column('ID', justify='right')
         table.add_column('Model', style=theme.color(theme.INFO))

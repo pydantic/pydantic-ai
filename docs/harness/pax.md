@@ -338,13 +338,13 @@ press Space to step through the levels, or type it: `/auto-compact 70%` or `/aut
 
 ![/usage table, /cost line, and /compact reporting the tokens it saved](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/usage.png)
 
-### Your own instructions: `/system_prompt`
+### Your own instructions: `/system-prompt`
 
-`/system_prompt` shows what the model is told: Pax's instructions, your project's
+`/system-prompt` shows what the model is told: Pax's instructions, your project's
 `AGENTS.md`, and what your plugins add. Add instructions of your own and Pax sends them
 with every prompt, in this and later sessions.
 
-![The /system_prompt menu](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/system-prompt.png)
+![The /system-prompt menu](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/system-prompt.png)
 
 ## Sessions
 

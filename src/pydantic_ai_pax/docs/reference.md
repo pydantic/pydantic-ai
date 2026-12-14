@@ -9,7 +9,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 - [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [OpenAI- and Anthropic-compatible servers](#openai-and-anthropic-compatible-servers), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
 - [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
-- [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
+- [The agent](#the-agent): [Your instructions: /system-prompt](#your-instructions-system-prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
 - [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Forking a conversation: /fork](#forking-a-conversation-fork), [Git worktrees](#git-worktrees), [Reviewing diffs: /diffs](#reviewing-diffs-diffs), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
 - [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications](#desktop-notifications), [Terminal status](#terminal-status), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
 - [Using Pax from code](#using-pax-from-code): [Your own agent](#your-own-agent), [Headless mode](#headless-mode), [The stock agent in your own code](#the-stock-agent-in-your-own-code), [Bring an agent](#bring-an-agent)
@@ -39,7 +39,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/trust [yes\|no]` | Show whether you trust this session's folder, or trust it or not; see [Folder trust](#folder-trust) |
 | `/set [KEY [VALUE]]` | Change a setting; no arguments opens the menu (alias `/settings`) |
 | `/config show\|get\|set\|reset` | Read or write saved settings; writes apply at the next start or `/reload` |
-| `/system_prompt` | View the system prompt and edit your own instructions |
+| `/system-prompt` | View the system prompt and edit your own instructions |
 | `/theme [NAME]` | Pick a colour palette |
 | `/spinner [NAME [SECONDS]]` | Pick the working animation; `/spinner init` writes a starter `spinners.json` |
 | `/plugins [...]` | Manage plugins; no arguments opens the menu |
@@ -71,7 +71,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `!COMMAND` | Run a shell command, in the sandbox in a `/workspace` conversation; the command and output are saved for the next prompt |
 | `!!COMMAND` | Give an interactive program the whole terminal, on this machine only; only its exit status is saved |
 
-Plugins add their own commands, such as `/notion login` or `/google_workspace`. `/help` lists them.
+Plugins add their own commands, such as `/notion login` or `/google-workspace`. `/help` lists them.
 
 ### Command-line options
 
@@ -134,7 +134,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.code_mode_backend` | `monty` | Code mode runner: `monty` runs inside the Monty sandbox with eager execution; `ipython` runs full CPython in a persistent local IPython kernel (requires `pydantic-ai-pax[ipython]`). |
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
 | `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network, always asks before changes to Pax's own settings, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
-| `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system_prompt edits them. |
+| `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system-prompt edits them. |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
 | `models.chains` | `{}` | JSON object of fallback chains, each `NAME` to its models in order, run as `chain:NAME`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
@@ -161,7 +161,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PAX_BLEEDING_URL` | Where the `main` update channel looks for builds; see [Updating](#updating) (falls back to `CLAI_BLEEDING_URL`) |
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
-| `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
+| `VISUAL`, `EDITOR` | The editor `/system-prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
 | `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
@@ -643,14 +643,14 @@ While a turn is running, non-blocking menus, status queries, and quick controls
 run right away instead of queueing:
 
 - Menus and pickers (typed without further arguments): `/set`, `/settings`,
-  `/system_prompt`, `/model`, `/model add`, `/model decision`, `/model settings`,
+  `/system-prompt`, `/model`, `/model add`, `/model decision`, `/model settings`,
   `/model chains`, `/accounts`, `/tasks`, `/keys`, `/login`, `/resume`,
-  `/auto-compact`, and the `/google_workspace`, `/grain`, and `/pylon` settings
+  `/auto-compact`, and the `/google-workspace`, `/grain`, and `/pylon` settings
   menus.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
   `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
   `/project list`), `/workspaces` (and `/workspaces list`), and bare sign-in
-  status commands (`/linear`, `/day_ai`, `/notion`, `/posthog`, `/logfire`,
+  status commands (`/linear`, `/day-ai`, `/notion`, `/posthog`, `/logfire`,
   `/logfire_mcp`, `/ordinal`).
 - Quick controls (with or without arguments): `/theme`, `/spinner`, `/timers`,
   `/effort`, `/fast`, `/config`, `/web`, `/permissions`, `/plan`, `/input`, and
@@ -854,7 +854,7 @@ repository symlinks can select any readable file beneath it. See
 [Repo Context](../../../docs/harness/repo-context.md#shared-instruction-symlinks)
 for symlink loading, scope, and backend requirements.
 
-Interactive commands: `/login`, `/set` (alias `/settings`), `/system_prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
+Interactive commands: `/login`, `/set` (alias `/settings`), `/system-prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
 `/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
@@ -2444,10 +2444,10 @@ fragments move and hide together through `plugins`, not as individual fields.
 
 After a turn that sent the model an instruction file you changed, such as an
 edited `AGENTS.md`, the built-in `repo_context` plugin adds `AGENTS.md updated`
-to the `plugins` group until your next prompt. `/system_prompt` shows the new
+to the `plugins` group until your next prompt. `/system-prompt` shows the new
 text when the file went to the model as instructions. An untrusted folder's
 ancestor file goes as the repository's data instead, so the notice shows and
-`/system_prompt` does not list it. To hide the notice, hide `plugins`, which
+`/system-prompt` does not list it. To hide the notice, hide `plugins`, which
 hides every plugin's fragment, or turn the plugin off with
 `/plugins disable repo_context`, which also stops the instruction files from
 loading.
@@ -2666,13 +2666,13 @@ and why. A saved name that no longer exists, such as a removed plugin's, shows
 
 ## The agent
 
-### Your instructions: `/system_prompt`
+### Your instructions: `/system-prompt`
 
 ```text
-/system_prompt
+/system-prompt
 ```
 
-`/system_prompt` shows what the model is told and lets you add instructions of
+`/system-prompt` shows what the model is told and lets you add instructions of
 your own. Pax builds the system prompt from its built-in coding instructions,
 the repository's `AGENTS.md` or `CLAUDE.md`, and the instructions of the plugins
 you turned on. The menu shows those parts but cannot change them; turn a plugin
@@ -2700,9 +2700,9 @@ spaces needs quotes, and a UNC path works only in single quotes.
 
 Your instructions are the `run.instructions` setting, saved with your other
 preferences, so later sessions and `/fork` use them too. They apply from your
-next prompt. During a turn, `/system_prompt` opens right away, and the running
+next prompt. During a turn, `/system-prompt` opens right away, and the running
 turn keeps the instructions it started with. `/set run.instructions TEXT` sets
-them in one go; `/set` on its own leaves them to `/system_prompt`, which keeps
+them in one go; `/set` on its own leaves them to `/system-prompt`, which keeps
 their line breaks.
 
 ### Code mode and speculative execution
@@ -3981,7 +3981,7 @@ keep working while it answers. It follows Code Puppy's `/fork`.
 ```text
 /fork                                   pick a turn and switch into a new forked session
 /fork write tests for the parser        fork with the current model
-/fork @openai:gpt-5 review this         fork with another model
+/fork $openai:gpt-5 review this         fork with another model
 /fork cancel 2                          stop fork #2
 /forks                                  list this session's forks
 ```
@@ -3990,8 +3990,9 @@ The fork copies the retained history at the moment `/fork` runs and continues
 from that copy as its own saved session. Later turns in the foreground do not
 reach it, and it does not change the foreground history. With no history yet, or
 if the copy fails, the fork starts with a fresh context and says so. It uses the
-current model, plugins, and model settings unless `@model` names another model.
-Pax has one agent, so unlike Code Puppy there is no `@agent` argument.
+current model, plugins, and model settings unless `$model` names another model, as
+in a prompt; `@model` still works but is deprecated. Pax has one agent, so unlike
+Code Puppy there is no `@agent` argument.
 
 While forks run, the editor shows one row per fork above the prompt, like Code
 Puppy's sub-agent panel: the fork number, its model, your `/spinner`, the elapsed
@@ -4705,7 +4706,7 @@ The built-in `refinement` plugin adds `/refine` and `/reflect`:
 Other harness capabilities are not listed in `/plugins`; add one on purpose with
 `/plugins add`, see [other harness capabilities](../PLUGINS.md#other-harness-capabilities).
 The disabled built-in `google_workspace` connects Gmail, Calendar, and Drive with a
-token kept in `/keys`. `/google_workspace` opens its settings menu: the `/keys`
+token kept in `/keys`. `/google-workspace` opens its settings menu: the `/keys`
 entry to use (`GOOGLE_ACCESS_TOKEN` by default), products, and read-only tools; see
 [its settings](../PLUGINS.md#google_workspace-gmail-calendar-and-drive-tools).
 `/plugins enable logfire_mcp` turns on the Logfire plugin, which lets the agent query

@@ -38,6 +38,7 @@ from pydantic_ai_pax.runtime.git_diff import (
     temp_index,
 )
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
+from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
 from pydantic_ai_pax.runtime.session import STEERING
 
 ChangeScope = Literal['turn', 'session', 'uncommitted', 'branch']
@@ -119,7 +120,7 @@ def _file_calls(messages: Sequence[ModelMessage]) -> tuple[list[_FileCall], list
     for message in messages:
         if isinstance(message, ModelRequest):
             prompt = next((part for part in message.parts if is_typed_prompt(part)), None)
-            if prompt is not None and not (message.metadata or {}).get(STEERING):
+            if prompt is not None and not saved_metadata(message.metadata, STEERING):
                 starts.append(prompt.timestamp)
             found += _returned_calls(message, pending)
             continue

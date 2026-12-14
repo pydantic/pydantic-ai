@@ -16,8 +16,10 @@ from rich.console import Console
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    OperatorSource,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -612,6 +614,15 @@ def recording(requests: list[tuple[str | None, list[ModelMessage]]]) -> Function
 def project_parts(messages: list[ModelMessage]) -> list[ProjectInstructionsPart]:
     """The project instructions recorded in `messages`, by type."""
     return [part for message in messages for part in message.parts if isinstance(part, ProjectInstructionsPart)]
+
+
+def test_saved_project_instructions_under_the_former_namespace_still_load() -> None:
+    part = ProjectInstructionsPart(content='Rule.', source=OperatorSource(), path='settings.json')
+    saved = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])]).decode()
+    assert '"kind":"pax.project_instructions"' in saved
+    former = saved.replace('"kind":"pax.project_instructions"', '"kind":"clai2.project_instructions"')
+    [loaded] = project_parts(ModelMessagesTypeAdapter.validate_json(former))
+    assert (loaded.content, loaded.path) == ('Rule.', 'settings.json')
 
 
 @pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)

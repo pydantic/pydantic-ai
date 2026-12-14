@@ -22,7 +22,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
-MONTY_CELL = 'clai2_monty_cell'
+MONTY_CELL = 'pax_monty_cell'
 """Run metadata marking a user's Monty cell, so observers can tell it from a turn."""
 
 RUN_CODE = 'run_code'

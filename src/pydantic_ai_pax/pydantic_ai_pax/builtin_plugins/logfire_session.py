@@ -37,7 +37,7 @@ class SessionTracing(AbstractCapability[None]):
 
     instance: logfire.Logfire
     session_id: Callable[[], str | None]
-    id: str | None = 'clai2_session_tracing'
+    id: str | None = 'pax_session_tracing'
     _email: str | None = field(default=None, init=False)
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False)
     """The loop the session started on, while it is active."""
