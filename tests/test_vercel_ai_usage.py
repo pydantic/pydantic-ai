@@ -1,4 +1,8 @@
-"""Token usage in Vercel AI message metadata, with `VercelAIAdapter(include_usage=True)`."""
+"""Token usage in Vercel AI message metadata, with `VercelAIAdapter(include_usage=True)`.
+
+Not VCR tests: they assert what the adapter streams and dumps to the client, which has no provider API response
+to record. `FunctionModel` and `TestModel` report fixed usage, so the expected counts are exact.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +10,7 @@ import json
 from collections.abc import AsyncIterator, MutableMapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -349,7 +353,7 @@ async def test_dispatch_request_forwards_include_usage():
     events: list[str] = []
 
     async def send(message: MutableMapping[str, Any]) -> None:
-        events.extend(cast(bytes, message.get('body', b'')).decode('utf-8').split('\n\n'))
+        events.extend(message.get('body', b'').decode('utf-8').split('\n\n'))
 
     await response.stream_response(send)
 

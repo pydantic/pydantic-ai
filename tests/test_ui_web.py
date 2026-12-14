@@ -579,7 +579,10 @@ async def test_post_chat_reports_token_usage():
 
 
 async def test_post_chat_keeps_token_usage_on_the_server_when_asked():
-    """`to_web(include_usage=False)` sends no usage, for an app whose users shouldn't see how much context a run sent."""
+    """`to_web(include_usage=False)` sends no usage, for an app whose users shouldn't see how much context a run sent.
+
+    Not a VCR test: this asserts the server→client SSE stream, which has no provider API to record.
+    """
     metadata = _chat_message_metadata(
         Agent(TestModel(custom_output_text='Hello from test!')).to_web(include_usage=False)
     )
