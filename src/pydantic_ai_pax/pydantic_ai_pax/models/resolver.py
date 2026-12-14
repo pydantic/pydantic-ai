@@ -124,7 +124,7 @@ class ModelResolver:
     codex_providers: 'dict[str, OpenAICodexProvider]' = field(default_factory=dict[str, 'OpenAICodexProvider'])
     """The native Codex provider per account, which the process's sessions share; sign-ins prompt on `console`."""
     hold_codex_provider: 'Callable[[OpenAICodexProvider], Awaitable[OpenAICodexProvider]] | None' = None
-    """Hold one entry on a cached Codex provider for the owning process's lifetime."""
+    """Hold one entry on a cached Codex provider until it is released or the process closes."""
     release_codex_provider: 'Callable[[OpenAICodexProvider], Awaitable[None]] | None' = None
     """Release a dropped Codex provider's hold, closing it."""
     _auth: 'CodexAuth | None' = None

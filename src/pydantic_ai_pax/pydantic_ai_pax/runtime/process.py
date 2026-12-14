@@ -55,7 +55,7 @@ class ClaiProcess(Generic[DepsT]):
         self._codex_hold = CodexProviderHold(self.codex_providers)
 
     async def hold_codex_provider(self, provider: 'OpenAICodexProvider') -> 'OpenAICodexProvider':
-        """Hold one entry on `provider` until this process closes, so turns exiting a model leave it open."""
+        """Hold one entry on `provider` until it is released or this process closes, so turns exiting a model leave it open."""
         return await self._codex_hold.hold(provider)
 
     async def release_codex_provider(self, provider: 'OpenAICodexProvider') -> None:

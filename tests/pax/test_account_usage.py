@@ -32,6 +32,7 @@ from pydantic_ai_pax.plugins import AccountUsage, PluginLogin, UsageWindow
 from pydantic_ai_pax.ui.menus import account_usage, accounts_menu
 from pydantic_ai_pax.ui.menus.account_usage import UsageBoard
 from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, open_accounts_menu
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.menu_script import pick
 from tests.pax.test_accounts import CODEX, menu_script, plugin_login, recorder, signed, store_at
 
@@ -237,7 +238,7 @@ async def test_the_board_loads_in_the_background_and_says_how_each_account_stand
         await anyio.Event().wait()
         raise AssertionError  # pragma: no cover -- the timeout cancels the wait
 
-    board.forget('slow')
+    await board.stop('slow')
     monkeypatch.setattr(account_usage, 'TIMEOUT', -5)  # time out at once
     async with anyio.create_task_group() as tasks:
         board.load(tasks, [account('hangs')], lambda item: hangs)
@@ -402,3 +403,39 @@ async def test_signing_out_stops_that_accounts_fetch_before_deleting_its_login(t
     assert message == 'Signed out of openai-codex@work.'
     assert signed_in_when_stopped == [True], 'the fetch ended while the login still existed'
     assert not has_credentials(account='openai-codex@work')
+
+
+async def test_signing_in_again_stops_that_accounts_fetch_before_the_login(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    save_codex_credentials(account='openai-codex', value=CODEX)
+    events: list[str] = []
+
+    async def stale() -> AccountUsage:
+        try:
+            await anyio.Event().wait()
+        finally:
+            events.append('stale fetch ended')
+        raise AssertionError  # pragma: no cover -- the wait only ends by cancellation
+
+    async def fresh() -> AccountUsage:
+        events.append('fresh fetch')
+        return AccountUsage(windows=())
+
+    fetches = iter([stale, fresh])
+
+    async def login(args: list[str]) -> str:
+        events.append('login')
+        return f'Signed in as {args[0]}.'
+
+    default = next(item for item in accounts(store) if item.login == 'openai-codex')
+    script = menu_script([MenuResult(item=MenuItem('default', value=default)), MenuResult(cancelled=True)])
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await open_accounts_menu(
+            store,
+            login=login,
+            plugins=lambda: {},
+            forget=lambda _: None,
+            usage=lambda item: next(fetches),
+            runners=script.runners,
+        )
+    assert events == ['stale fetch ended', 'login', 'fresh fetch']

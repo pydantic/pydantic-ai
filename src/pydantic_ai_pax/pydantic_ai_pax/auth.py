@@ -290,7 +290,7 @@ class CodexAuth:
         """Defer all credential access until login or a Codex request; `read_line` defaults to one under `console`.
 
         `providers` is the cache the process's sessions share, so each account refreshes its tokens once;
-        `hold` keeps one entry on each provider until the process closes, and `release` closes one `forget` drops.
+        `hold` keeps one entry on each cached provider until `forget` releases it through `release` or the process closes.
         """
         self.console = console
         self.read_line = read_line or partial(line_input.read_line, console=console, hidden=True)
@@ -438,7 +438,7 @@ class CodexAuth:
                 await self._release(provider)
 
     async def hold_provider(self, provider: OpenAICodexProvider) -> OpenAICodexProvider:
-        """Hold one entry on `provider` for the owning process's lifetime, when a hold hook is wired."""
+        """Hold one entry on cached `provider` until it is released or the process closes, when a hold hook is wired."""
         return await self._hold(provider) if self._hold is not None else provider
 
     async def model(self, name: str, *, base_url: str | None = None) -> OpenAICodexModel:
