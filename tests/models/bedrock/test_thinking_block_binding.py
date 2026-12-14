@@ -138,9 +138,18 @@ async def test_bedrock_retries_stale_thinking_block_with_drop_block(
 
     # The run remembers the drop: a later request asks for it up front, so Bedrock has nothing to reject.
     with _enforce_thinking_binding(bedrock_provider.client) as sent:
-        await agent.run('Check once more.', message_history=result.all_messages())
+        later = await agent.run('Check once more.', message_history=result.all_messages())
     assert [(fields['thinking']['block_binding'], fields.get('anthropic_beta')) for fields in sent] == snapshot(
         [({'prefix_mismatch_behavior': 'drop_block'}, ['thinking-binding-controls-2026-08-01'])]
+    )
+    # Converse doesn't say whether a block was dropped, so the up-front request is recorded as having dropped one.
+    later_response = later.all_messages()[-1]
+    assert isinstance(later_response, ModelResponse)
+    assert later_response.provider_details == snapshot(
+        {
+            'finish_reason': 'end_turn',
+            'input_transformations': [{'type': 'thinking_dropped', 'reason': 'prefix_binding_mismatch'}],
+        }
     )
 
 

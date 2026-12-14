@@ -397,8 +397,9 @@ def _register_call_handlers(client: BedrockRuntimeClient) -> None:
 _THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01'
 _STALE_THINKING_BLOCK_MARKER = 'The block is bound to a different conversation'
 # What a response reports in `provider_details['input_transformations']` once its request had to drop a thinking
-# block, in the shape `AnthropicModel` reports. This is only the report: `sanitize_messages` keeps it on client history,
-# so it is never read back. Later requests read the mark below, which sanitization strips.
+# block, or asked for the drop up front while replaying one (Converse doesn't say which blocks it dropped), in the
+# shape `AnthropicModel` reports. This is only the report: `sanitize_messages` keeps it on client history, so it is
+# never read back. Later requests read the mark below, which sanitization strips.
 _THINKING_DROPPED: dict[str, str] = {'type': 'thinking_dropped', 'reason': 'prefix_binding_mismatch'}
 _BEDROCK_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY = 'bedrock_dropped_stale_thinking_blocks'
 
@@ -432,6 +433,11 @@ def _with_drop_block(params: ConverseRequestTypeDef) -> ConverseRequestTypeDef |
     fields['anthropic_beta'] = list(dict.fromkeys([*(fields.get('anthropic_beta') or []), _THINKING_BINDING_BETA]))
     fields['thinking'] = {'type': 'adaptive', **thinking, 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}
     return {**params, 'additionalModelRequestFields': fields}
+
+
+def _replays_thinking_block(messages: Sequence[MessageUnionTypeDef]) -> bool:
+    """Whether the request replays a thinking block, which is what `drop_block` may drop."""
+    return any('reasoningContent' in block for message in messages for block in message['content'])
 
 
 def _warn_stale_thinking_block_recovery(model_name: str) -> None:
@@ -1768,11 +1774,15 @@ class BedrockConverseModel(Model[BaseClient]):
             params['additionalModelRequestFields'] = additional_model_requests_fields
 
         # A response in the history told us this conversation needs the drop, so ask for it up front.
-        params = self._with_remembered_drop(params, messages)
+        sent_params = self._with_remembered_drop(params, messages)
+        # Converse does not report which blocks `drop_block` dropped, so a response to a request that asked for it up
+        # front and replayed a thinking block is recorded as having dropped one.
+        asked_up_front = sent_params is not params and _replays_thinking_block(bedrock_messages)
+        params = sent_params
         # One client object for both registration and the call, in case the property is reassigned mid-request.
         client = self.client
         try:
-            return await self._send_converse(client, params, stream, settings), False
+            return await self._send_converse(client, params, stream, settings), asked_up_front
         except ModelHTTPError as e:
             retry_params = _with_drop_block(params) if _is_stale_thinking_block_error(self.profile, e) else None
             if retry_params is None:
