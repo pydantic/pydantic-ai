@@ -6,7 +6,12 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai_pax.models import hosted
-from pydantic_ai_pax.models.model_settings import GLM_REASONING_EFFORTS, ModelSettingsForm, gpt_defaults
+from pydantic_ai_pax.models.model_settings import (
+    GLM_REASONING_EFFORTS,
+    ModelSettingsForm,
+    claude_defaults,
+    gpt_defaults,
+)
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 
 
@@ -21,7 +26,7 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
     if provider in ('openai', 'openai-chat', 'openai-responses', 'openai-codex'):
         options = _openai_options(provider=provider, name=name, family_defaults=family_defaults)
     elif provider in ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-code'):
-        options = _anthropic_options(name=name)
+        options = _anthropic_options(name=name, thinking_default=bool(claude_defaults(model=model)))
     elif provider in ('google', 'google-gla', 'google-vertex'):
         options['top_p'] = ()
         if name.startswith(('gemini-2.5', 'gemini-3')):
@@ -65,12 +70,15 @@ def effort_control(*, model: str) -> tuple[str, tuple[str, ...]] | None:
     return None
 
 
-def _anthropic_options(*, name: str) -> dict[str, tuple[str, ...]]:
+def _anthropic_options(*, name: str, thinking_default: bool) -> dict[str, tuple[str, ...]]:
     options: dict[str, tuple[str, ...]] = {key: () for key in ('max_tokens', 'temperature', 'top_p', 'custom_params')}
     for key in ('anthropic_cache', 'anthropic_cache_instructions', 'anthropic_cache_tool_definitions'):
         options[key] = ()
     claude = anthropic_model_profile(name) or {}
     adaptive = claude.get('anthropic_supports_adaptive_thinking', False)
+    if thinking_default:
+        # A row for the thinking default Pax sends, so it can be seen, changed, and reset.
+        options['thinking'] = ()
     options['anthropic_thinking_mode'] = _anthropic_thinking_modes(claude=claude)
     if not adaptive:
         options['anthropic_thinking_budget'] = ()
