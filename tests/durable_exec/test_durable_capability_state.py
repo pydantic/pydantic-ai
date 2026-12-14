@@ -317,3 +317,48 @@ async def test_a_unit_records_exactly_the_outcomes_whose_state_changes_are_kept(
         await wrap_tool_call_result(raising(outcome))
     with pytest.raises(RuntimeError):
         await wrap_tool_call_result(raising(RuntimeError('boom')))
+
+
+async def test_a_unit_change_to_state_two_capabilities_hold_under_one_key_raises():
+    """The run finds the capability a unit's change belongs to by its key, so two that share it can't be told apart."""
+    first, second = Ledger(), Ledger()
+    agent = Agent(
+        FunctionModel(_sequential_calls('record')),
+        name='ledger',
+        deps_type=type(None),
+        capabilities=[first, second, JournalDurability({})],
+    )
+
+    @agent.tool
+    def record(ctx: RunContext[None]) -> str:
+        first.entries(ctx).items.append('recorded')
+        return 'recorded'
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('Go')
+    assert str(exc_info.value) == snapshot(
+        "More than one `Ledger` in this run holds `Ledger.entries` with `tool_access='copy'`, which a tool call or durable unit finds by the capability's `id`: construct each with a distinct `id`, such as `Ledger(id='...')`."
+    )
+
+
+async def test_a_replayed_change_to_state_no_capability_of_the_run_declares_raises():
+    """A worker built with other capability `id`s than the run that recorded the unit can't place its change."""
+    journal: dict[tuple[str, int], object] = {}
+
+    def build(ledger: Ledger) -> Agent[None, str]:
+        agent = _ledger_agent(journal, ledger, FunctionModel(_sequential_calls('record')))
+
+        @agent.tool
+        def record(ctx: RunContext[None]) -> str:
+            ledger.entries(ctx).items.append('recorded')
+            return 'recorded'
+
+        return agent
+
+    await build(Ledger(id='recorded')).run('Go')
+
+    with pytest.raises(UserError) as exc_info:
+        await build(Ledger(id='renamed')).run('Go')
+    assert str(exc_info.value) == snapshot(
+        "A durable unit changed capability state 'recorded:Ledger.entries', but no capability of this run declares it: the worker that ran the unit must be built with the same capabilities, and `id`s, as the run's agent."
+    )

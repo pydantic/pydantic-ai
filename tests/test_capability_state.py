@@ -11,6 +11,7 @@ import itertools
 import threading
 from copy import copy
 from dataclasses import dataclass, field, fields
+from functools import partial
 from typing import Any, ClassVar, assert_type
 
 import anyio
@@ -510,12 +511,17 @@ def test_copy_state_needs_a_value_pydantic_can_serialize() -> None:
     def annotated() -> list[int]:
         return []
 
-    assert CapabilityState(annotated, tool_access='copy').tool_access == 'copy'
-    with pytest.raises(UserError) as exc_info:
-        CapabilityState(lambda: 0, tool_access='copy')
-    assert str(exc_info.value) == snapshot(
+    assert CapabilityState(annotated, tool_access='copy').factory() == []
+    message = snapshot(
         "`CapabilityState(..., tool_access='copy')` needs a factory that's a class, or a function with a return annotation Python can resolve, so the value can be serialized."
     )
+    with pytest.raises(UserError) as exc_info:
+        CapabilityState(lambda: 0, tool_access='copy')
+    assert str(exc_info.value) == message
+    # Nor can the hints of an object that isn't a function be read, such as a `partial`.
+    with pytest.raises(UserError) as exc_info:
+        CapabilityState(partial(list[int]), tool_access='copy')
+    assert str(exc_info.value) == message
     with pytest.raises(
         UserError, match=r"^`CapabilityState\(\.\.\., tool_access='copy'\)` needs a value Pydantic can serialize"
     ):
@@ -541,6 +547,18 @@ async def test_copy_state_of_two_capabilities_of_one_class_needs_distinct_ids() 
         await build(Notebook(), Notebook()).run('write')
     assert str(exc_info.value) == snapshot(
         "More than one `Notebook` in this run holds `Notebook.pages` with `tool_access='copy'`, which a tool call or durable unit finds by the capability's `id`: construct each with a distinct `id`, such as `Notebook(id='...')`."
+    )
+
+    # The same when a hook read both before the call, so the run holds both values as the call starts.
+    @dataclass
+    class ReadsFirst(Notebook):
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            self.pages(ctx)
+
+    with pytest.raises(UserError) as exc_info:
+        await build(ReadsFirst(), ReadsFirst()).run('write')
+    assert str(exc_info.value) == snapshot(
+        "More than one `ReadsFirst` in this run holds `Notebook.pages` with `tool_access='copy'`, which a tool call or durable unit finds by the capability's `id`: construct each with a distinct `id`, such as `ReadsFirst(id='...')`."
     )
 
     first, second = Notebook(id='first'), Notebook(id='second')
