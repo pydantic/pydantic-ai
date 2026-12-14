@@ -37,7 +37,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
+from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition, ToolSelector
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
 from tests.conftest import legacy_retry_prompt_part
@@ -420,6 +420,10 @@ class TestDecisions:
         assert 'continues the entry above it' in instructions[0]
 
 
+def _no_tool(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
+    return False
+
+
 class TestToolSelection:
     async def test_unselected_tools_run_unjudged(self) -> None:
         ran: list[str] = []
@@ -526,6 +530,21 @@ class TestToolSelection:
 
         await agent.run('go')
         assert [v.tool_name for v in verdicts] == ['late']
+
+    @pytest.mark.parametrize(
+        'tools',
+        [{'risk': 'high'}, _no_tool],
+        ids=['metadata', 'predicate'],
+    )
+    async def test_a_selector_without_names_never_warns(self, tools: ToolSelector[None]) -> None:
+        ran: list[str] = []
+        agent = _agent(
+            _judge(_judge_model('yes'), tools=tools),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='c')),
+            ran=ran,
+        )
+        await agent.run('go')
+        assert ran == ['danger:1']
 
 
 class TestHumanApproval:
@@ -924,8 +943,13 @@ class TestObservability:
         )
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
         await agent.run('go')
-        [run_span] = [span for span in exporter.get_finished_spans() if span.name.startswith('invoke_agent')]
-        assert (run_span.attributes or {})['tool_call_judge.matched_calls'] == 1
+        await agent.run('go')
+        counts = [
+            (span.attributes or {})['tool_call_judge.matched_calls']
+            for span in exporter.get_finished_spans()
+            if span.name.startswith('invoke_agent')
+        ]
+        assert counts == [1, 1], 'each run counts its own matches'
 
     async def test_the_span_records_the_verdict_and_confidence_without_arguments(self) -> None:
         tracer, exporter = _recording_tracer()
