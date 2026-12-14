@@ -7,6 +7,7 @@ run never builds a real provider, and the environment is set and cleared with `m
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +72,10 @@ _DECLARED_ENV_VARS: dict[str, tuple[str, ...]] = {
 
 class _DeclaredProvider:
     credential_env_vars: tuple[str, ...] = ()
+
+    @classmethod
+    def credential_from_env(cls) -> str | None:
+        return next((value for name in cls.credential_env_vars if (value := os.environ.get(name))), None)
 
 
 def _declared_provider_class(provider: str) -> type[_DeclaredProvider]:

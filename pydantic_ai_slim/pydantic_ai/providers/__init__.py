@@ -96,7 +96,8 @@ class Provider(ABC, Generic[InterfaceClient]):
     credential_env_vars: ClassVar[tuple[str, ...]] = ()
     """The environment variables this provider reads its API key from, in order.
 
-    Empty when it authenticates another way, like a cloud credential chain or a local server.
+    Declared only when the key alone is enough to use the provider. Empty when it also needs an endpoint or account,
+    or authenticates another way, like a cloud credential chain or a local server.
     """
 
     @classmethod

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -27,6 +27,10 @@ from .model_fallback import _SPEC_FALLBACK_ERRORS, ModelFallback, _SpecFallbackE
 __all__ = ('ModelFromCredentials',)
 
 _SPAN_ATTRIBUTE = 'pydantic_ai.usable_models'
+
+
+def _unusable() -> None:
+    return None
 
 
 @dataclass(init=False)
@@ -120,7 +124,7 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
             for provider, env_vars in (credentials or {}).items()
         }
         self._checked = False
-        unknown = [model for model in self.models if isinstance(model, str) and self._env_vars(model) == ()]
+        unknown = [model for model in self.models if isinstance(model, str) and self._credentials(model)[0] == ()]
         if unknown:
             raise UserError(
                 f'`ModelFromCredentials` has no environment variables to check for {", ".join(f"`{m}`" for m in unknown)}. '
@@ -151,31 +155,29 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
                 _SPAN_ATTRIBUTE, [model if isinstance(model, str) else model.model_id for model in self.models]
             )
 
-    def _env_vars(self, model_id: str) -> tuple[str, ...] | None:
-        """The variables holding the credentials of the model ID's provider, or `None` if its package isn't installed."""
+    def _credentials(self, model_id: str) -> tuple[tuple[str, ...] | None, Callable[[], object]]:
+        """The variables holding the credentials of the model ID's provider, and how the provider reads them.
+
+        The variables are `None` when the provider's package isn't installed.
+        """
         provider, _ = parse_model_id(model_id)
         if provider is None:
-            return ()
+            return (), _unusable
         key = 'gateway' if provider.startswith('gateway/') else provider
-        if key in self.credentials:
-            return self.credentials[key]
+        if (env_vars := self.credentials.get(key)) is not None:
+            return env_vars, lambda: any(os.environ.get(env_var) for env_var in env_vars)
         if key == 'gateway':
-            return gateway.API_KEY_ENV_VARS
+            return gateway.API_KEY_ENV_VARS, gateway.api_key_from_env
         try:
-            return infer_provider_class(provider).credential_env_vars
+            provider_class = infer_provider_class(provider)
         except ValueError:
-            return ()
+            return (), _unusable
         except ImportError:
-            return None
+            return None, _unusable
+        return provider_class.credential_env_vars, provider_class.credential_from_env
 
     def _is_usable(self, model: Model | str) -> bool:
-        if isinstance(model, Model):
-            return True
-        env_vars = self._env_vars(model)
-        # Not replaced by `credentials`, the Gateway's key is read as `gateway_provider()` reads it.
-        if env_vars is gateway.API_KEY_ENV_VARS:
-            return bool(gateway.api_key_from_env())
-        return any(os.environ.get(env_var) for env_var in env_vars or ())
+        return isinstance(model, Model) or bool(self._credentials(model)[1]())
 
     def _usable(self) -> list[Model | KnownModelName | str]:
         return [model for model in self.models if self._is_usable(model)]
@@ -184,7 +186,7 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
         usable = self._usable()
         if not usable:
             checked = ', '.join(
-                f'`{model}` ({self._describe_env_vars(self._env_vars(model))})'
+                f'`{model}` ({self._describe_env_vars(self._credentials(model)[0])})'
                 for model in self.models
                 if isinstance(model, str)
             )
