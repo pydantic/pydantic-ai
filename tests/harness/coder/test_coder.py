@@ -490,15 +490,6 @@ def test_coder_spec_still_takes_the_deprecated_workspace_and_a_task_control() ->
     assert next(c for c in coder.capabilities if isinstance(c, SubAgents)).task_control is control
 
 
-@pytest.mark.parametrize(
-    'flag',
-    ['unrestricted_filesystem', 'repo_context', 'sub_agents', 'caching', 'detect_loops', 'wrap_up_at_limits', 'strict'],
-)
-def test_spec_refuses_a_non_bool_flag(flag: str) -> None:
-    with pytest.raises(TypeError, match=f"`{flag}` must be a bool, got 'false'"):
-        Coder[None].from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]
-
-
 def test_python_spec_takes_configured_parts() -> None:
     repo_context = RepoContext[None](walk_up=None)
     sub_agents = SubAgents[None]()

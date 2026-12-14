@@ -23,7 +23,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Tool
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai_harness._from_spec import check_spec_bools, use_default_from_spec
+from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.step_persistence._context import (
     IncrementalSaveHint,
@@ -272,7 +272,6 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         **kwargs: Any,
     ) -> StepPersistence[Any]:
         """Build the store a spec names, and pass the other arguments on, so a subclass keeps its fields and defaults."""
-        check_spec_bools(**{name: kwargs[name] for name in ('capture_frontier', 'defer_loading') if name in kwargs})
         for option, value, owner in (('directory', directory, 'file'), ('database', database, 'sqlite')):
             if value is not None and backend != owner:
                 raise ValueError(f'`{option}` is only used by `backend: {owner}`, not `backend: {backend!r}`.')

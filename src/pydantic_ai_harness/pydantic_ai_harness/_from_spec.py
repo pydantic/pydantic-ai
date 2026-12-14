@@ -8,13 +8,6 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import AgentDepsT
 
 
-def check_spec_bools(**flags: object) -> None:
-    """Refuse a quoted flag such as `'false'`, which `Agent.from_file` passes through unchecked."""
-    for name, value in flags.items():
-        if isinstance(value, str):
-            raise TypeError(f'`{name}` must be a bool, got {value!r}.')
-
-
 def use_default_from_spec(
     cls: type[AbstractCapability[AgentDepsT]],
     narrowed: type[AbstractCapability[AgentDepsT]],

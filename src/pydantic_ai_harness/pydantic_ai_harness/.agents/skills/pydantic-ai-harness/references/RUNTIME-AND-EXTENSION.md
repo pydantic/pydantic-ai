@@ -223,7 +223,7 @@ Gotchas:
 - Spec form: `{'StepPersistence': {'backend': 'memory' | 'file' | 'sqlite', 'directory': ..., 'database':
   ..., 'max_snapshots_per_run': ...}}`, plus the capability's own fields (`agent_name`, `run_id`,
   `capture_frontier`, `defer_loading`, ...). Any other `backend`, or a `directory`/`database` the backend
-  doesn't use, raises `ValueError`; a quoted bool (`'false'`) raises `TypeError`. Mongo is Python-only.
+  doesn't use, raises `ValueError`. Mongo is Python-only.
 
 ## Conversation stores
 

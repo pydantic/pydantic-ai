@@ -2386,11 +2386,6 @@ class TestFromSpecBackendValidation:
         cap: StepPersistence[Any] = StepPersistence.from_spec(backend='sqlite', database=str(tmp_path / 'runs.db'))
         assert isinstance(cap.store, SqliteStepStore)
 
-    @pytest.mark.parametrize('flag', ['capture_frontier', 'defer_loading'])
-    def test_spec_refuses_a_non_bool_flag(self, flag: str) -> None:
-        with pytest.raises(TypeError, match=f"`{flag}` must be a bool, got 'false'"):
-            StepPersistence.from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]
-
     @pytest.mark.parametrize(
         ('spec', 'message'),
         [
