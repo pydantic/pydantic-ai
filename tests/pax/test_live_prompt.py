@@ -46,6 +46,7 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import LINK_END, LINK_START, hyp
 from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER, KEYS_ON, LEAVE, MODES_OFF, WHEEL_ROWS
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -385,11 +386,26 @@ async def test_paste_is_atomic_and_alt_word_editing_works() -> None:
         assert live.buffer.text == ''
 
 
+async def _pasted(live: LivePrompt) -> None:
+    """Wait for a key fed now: keys typed while a pasted image is read wait for it."""
+    fed = anyio.Event()
+
+    def mark() -> str:
+        fed.set()
+        return ''
+
+    live.chords['f24'] = mark
+    live.feed('f24')
+    await fed.wait()
+    del live.chords['f24']
+
+
 async def test_image_paste_and_failure_notice(monkeypatch: pytest.MonkeyPatch) -> None:
     async with editor() as (live, _, _):
         image = BinaryContent(data=b'png', media_type='image/png')
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
         live.feed('alt-v')
+        await _pasted(live)
         assert live.images.resolve(live.buffer.text) == ('', [image])
 
         def fail() -> list[BinaryContent]:
@@ -397,9 +413,35 @@ async def test_image_paste_and_failure_notice(monkeypatch: pytest.MonkeyPatch) -
 
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
         live.feed('ctrl-v')
+        await _pasted(live)
         assert 'clipboard unavailable' in live.images.notice
         live.feed('paste', 'plain\r\ntext')
         assert live.buffer.text.endswith('plain\ntext')
+
+
+async def test_clipboard_images_are_read_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clipboard command can take seconds, as WSL's PowerShell does: keys keep arriving meanwhile."""
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        reading, release = ThreadEvent(), ThreadEvent()
+
+        def slow() -> list[BinaryContent]:
+            reading.set()
+            assert release.wait(READINESS_WAIT_TIMEOUT), 'the event loop waited for the clipboard'
+            return [image]
+
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', slow)
+        live.feed('ctrl-v')
+        for key in 'ab':
+            live.feed(key, key)
+        live.feed('enter')
+        # Released from the event loop only once the read has started, so a read on the loop never ends.
+        await in_worker(reading.wait)
+        release.set()
+        # Keys typed meanwhile follow the image, in order, so Enter sends it.
+        sent = await live.read()
+        assert sent.startswith('[image:') and sent.endswith('] ab')
+        assert live.images.resolve(sent) == ('ab', [image])
 
 
 async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -408,6 +450,7 @@ async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyP
         image = BinaryContent(data=b'png', media_type='image/png')
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
         live.feed('paste', '')
+        await _pasted(live)
         assert live.images.resolve(live.buffer.text) == ('', [image])
 
         def fail() -> list[BinaryContent]:
@@ -416,6 +459,7 @@ async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyP
         live.buffer.replace('')
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
         live.feed('paste', '')
+        await _pasted(live)
         assert live.buffer.text == ''
         assert 'No image in the clipboard' in live.images.notice
 
@@ -438,6 +482,7 @@ async def test_paste_error_expires_without_input_or_state_loss(
 
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
         live.feed('ctrl-v')
+        await _pasted(live)
         assert 'No image in the clipboard' in terminal.lines()[-1]
         assert 'Linux' not in live.images.notice
         clock.now = 29.999
@@ -446,9 +491,11 @@ async def test_paste_error_expires_without_input_or_state_loss(
         assert live.tick() == pytest.approx(0.001), 'the next wake cannot pass the deadline'
         if replacement == 'error':
             live.feed('ctrl-v')
+            await _pasted(live)
         elif replacement == 'success':
             monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
             live.feed('alt-v')
+            await _pasted(live)
         elif replacement == 'unrelated':
             live.images.notice = 'An unrelated image notice'
         clock.now = 30
@@ -585,6 +632,7 @@ async def test_literal_paths_attach_images_and_queue_is_bounded(tmp_path: Path) 
     Image.new('RGB', (2, 2)).save(path)
     async with editor() as (live, _, _):
         live.feed('paste', str(path))
+        await _pasted(live)
         caption, images = live.images.resolve(live.buffer.text)
         assert caption == '' and len(images) == 1
         for i in range(10):
@@ -1540,7 +1588,8 @@ async def test_idle_descriptions_and_queue_actions_without_a_turn() -> None:
         live.delivery.choose()
         await anyio.lowlevel.checkpoint()
         live.feed('x')
-        live.take_queued()
+        for entry in live.queued_prompts():
+            live.discard(entry)
         live.wake()
         with pytest.raises(PromptWakeup):
             await live.read()

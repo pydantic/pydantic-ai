@@ -406,6 +406,7 @@ async def _open_session_agent(
         settings=lambda: effective,
         codex_providers=codex.providers,
         hold_codex_provider=codex.hold,
+        release_codex_provider=codex.release,
     )
     accounts = partial(account_settings, effective.accounts)
     loader: SessionPlugins[None]
