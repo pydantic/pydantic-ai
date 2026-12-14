@@ -4750,27 +4750,27 @@ async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_th
 
 
 @dataclass
-class _SnapshotCalls(AbstractCapability[object]):
-    """A tool counts its calls in `durable='snapshot'` state, from inside its step."""
+class _CopyCalls(AbstractCapability[object]):
+    """A tool counts its calls in `tool_access='copy'` state, from inside its step."""
 
     @dataclass
     class Counts:
         calls: int = 0
 
-    counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, durable='snapshot')
+    counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, tool_access='copy')
 
 
 @pytest.mark.parametrize('where', ['workflow_code', 'step', 'child_workflow'])
-async def test_dbos_snapshot_capability_state_crosses_into_steps(
+async def test_dbos_copy_capability_state_crosses_into_steps(
     dbos: DBOS, where: Literal['workflow_code', 'step', 'child_workflow']
 ) -> None:
-    """A tool counts in `durable='snapshot'` state wherever DBOS runs it.
+    """A tool counts in `tool_access='copy'` state wherever DBOS runs it.
 
     A plain function tool runs in workflow code, which recovery runs again. A dynamic toolset's tool runs in a step,
     and a tool with `child_workflow` metadata in a child workflow: each gets the value the workflow holds, and its
     change comes back in the recorded result.
     """
-    counter = _SnapshotCalls()
+    counter = _CopyCalls()
 
     async def count_call(ctx: RunContext[object]) -> int:
         counts = counter.counts(ctx)
@@ -4784,13 +4784,13 @@ async def test_dbos_snapshot_capability_state_crosses_into_steps(
         return ModelResponse(parts=[TextPart(f'counted {returns[-1].content}')])
 
     tool = Tool(count_call, metadata={'dbos': {'child_workflow': {}}} if where == 'child_workflow' else None)
-    toolset: AbstractToolset[object] = FunctionToolset([tool], id=f'snapshot_calls_{where}')
+    toolset: AbstractToolset[object] = FunctionToolset([tool], id=f'copy_calls_{where}')
     if where == 'step':
-        toolset = DynamicToolset(lambda ctx: FunctionToolset([count_call]), id='snapshot_calls_dynamic')
+        toolset = DynamicToolset(lambda ctx: FunctionToolset([count_call]), id='copy_calls_dynamic')
     agent = Agent(
         FunctionModel(model_fn),
         deps_type=object,
-        name=f'dbos_snapshot_state_{where}',
+        name=f'dbos_copy_state_{where}',
         toolsets=[toolset],
         capabilities=[counter, DBOSDurability()],
     )
@@ -4815,7 +4815,7 @@ class _RecoverToolErrors(AbstractCapability[object]):
 
 @pytest.mark.parametrize('error', ['model_retry', 'unexpected'])
 @pytest.mark.parametrize('where', ['workflow_code', 'step', 'child_workflow'])
-async def test_dbos_snapshot_capability_state_of_a_tool_that_raises(
+async def test_dbos_copy_capability_state_of_a_tool_that_raises(
     dbos: DBOS, where: Literal['workflow_code', 'step', 'child_workflow'], error: Literal['model_retry', 'unexpected']
 ) -> None:
     """A change a tool made before raising `ModelRetry` is kept, and one before an unexpected error is dropped.
@@ -4823,7 +4823,7 @@ async def test_dbos_snapshot_capability_state_of_a_tool_that_raises(
     Wherever DBOS runs the tool, as without durable execution: a step or child workflow that fails records no result
     to carry the change back in.
     """
-    counter = _SnapshotCalls()
+    counter = _CopyCalls()
     tool_runs: list[None] = []
 
     async def count_call(ctx: RunContext[object]) -> int:
@@ -4844,14 +4844,14 @@ async def test_dbos_snapshot_capability_state_of_a_tool_that_raises(
         return ModelResponse(parts=[TextPart(f'counted {last_return.content}')])
 
     tool = Tool(count_call, metadata={'dbos': {'child_workflow': {}}} if where == 'child_workflow' else None)
-    toolset: AbstractToolset[object] = FunctionToolset([tool], id=f'snapshot_raises_{where}')
+    toolset: AbstractToolset[object] = FunctionToolset([tool], id=f'copy_raises_{where}')
     if where == 'step':
-        toolset = DynamicToolset(lambda ctx: FunctionToolset([count_call]), id='snapshot_raises_dynamic')
+        toolset = DynamicToolset(lambda ctx: FunctionToolset([count_call]), id='copy_raises_dynamic')
     capabilities: list[AbstractCapability[object]] = [counter, _RecoverToolErrors(), DBOSDurability()]
     agent = Agent(
         FunctionModel(model_fn),
         deps_type=object,
-        name=f'dbos_snapshot_raises_{where}_{error}',
+        name=f'dbos_copy_raises_{where}_{error}',
         toolsets=[toolset],
         capabilities=capabilities,
     )

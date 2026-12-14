@@ -194,7 +194,7 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # the same `timeout=` has the same deadline and still hits. Projected only when set, so the
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
-        # A tool reads `durable='snapshot'` capability state from a copy of these values, and its recorded result
+        # A tool reads `tool_access='copy'` capability state from a copy of these values, and its recorded result
         # carries its change against them, so a task that started from other values must not replay it. Projected
         # only when there are any, so other keys are unchanged.
         **(

@@ -1624,7 +1624,7 @@ class ToolManager(Generic[AgentDepsT]):
 
         run_state = validated.ctx._run_state  # pyright: ignore[reportPrivateUsage]
         try:
-            # The call works on its own copies of `durable='snapshot'` capability state, as it would inside a durable
+            # The call works on its own copies of `tool_access='copy'` capability state, as it would inside a durable
             # unit, and writes back what it changed when it finishes. The user is bound per call, so a run a tool
             # starts inherits the run the call belongs to, whichever task or interleaved run is driving.
             with (

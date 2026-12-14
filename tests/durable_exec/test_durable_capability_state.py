@@ -1,4 +1,4 @@
-"""`CapabilityState(..., durable='snapshot')` crosses into durable units and comes back in their recorded results.
+"""`CapabilityState(..., tool_access='copy')` crosses into durable units and comes back in their recorded results.
 
 The engine here journals each unit's JSON payload by name and position, and a run that finds a unit in the journal
 returns the recorded payload without running the unit's body, as DBOS recovery, a Prefect cache hit or a Temporal
@@ -44,8 +44,8 @@ class Ledger(AbstractCapability[Any]):
     class Notes:
         items: list[str] = field(default_factory=list[str])
 
-    entries: ClassVar[CapabilityState[Entries]] = CapabilityState(Entries, durable='snapshot')
-    notes: ClassVar[CapabilityState[Notes]] = CapabilityState(Notes, durable='snapshot')
+    entries: ClassVar[CapabilityState[Entries]] = CapabilityState(Entries, tool_access='copy')
+    notes: ClassVar[CapabilityState[Notes]] = CapabilityState(Notes, tool_access='copy')
     hook_only: ClassVar[CapabilityState[Entries]] = CapabilityState(Entries)
 
     async def after_run(self, ctx: RunContext[Any], *, result: Any) -> Any:
@@ -97,7 +97,7 @@ def _ledger_agent(journal: dict[tuple[str, int], object], ledger: Ledger, model:
     return Agent(model, name='ledger', deps_type=type(None), capabilities=[ledger, JournalDurability(journal)])
 
 
-async def test_tool_changes_to_snapshot_state_survive_a_replay():
+async def test_tool_changes_to_copy_state_survive_a_replay():
     journal: dict[tuple[str, int], object] = {}
     tool_runs: list[str] = []
 
@@ -145,7 +145,7 @@ async def test_tool_changes_to_snapshot_state_survive_a_replay():
     assert replayed.reports == first.reports
 
 
-async def test_refused_state_inside_a_unit_names_the_snapshot_option():
+async def test_refused_state_inside_a_unit_names_the_copy_option():
     ledger = Ledger()
     agent = _ledger_agent({}, ledger, FunctionModel(_sequential_calls('peek')))
 
@@ -158,7 +158,7 @@ async def test_refused_state_inside_a_unit_names_the_snapshot_option():
     assert str(exc_info.value) == (
         '`Ledger.hook_only` is not available inside a durable unit: capability state lives in the journal, and a '
         'change made here would be lost when the unit is replayed. Declare it with `CapabilityState(..., '
-        "durable='snapshot')` to give tools a copy whose changes are recorded with the unit, or read it in a "
+        "tool_access='copy')` to give tools a copy whose changes are recorded with the unit, or read it in a "
         'capability hook, which runs in journal-level code, and pass what the operation needs as an argument.'
     )
 
@@ -247,7 +247,7 @@ class _RecoverErrors(AbstractCapability[Any]):
 
 @pytest.mark.parametrize('durable', [False, True], ids=['plain', 'journal'])
 @pytest.mark.parametrize('error', ['model_retry', 'tool_failed', 'unexpected'])
-async def test_a_tool_that_raises_after_changing_snapshot_state(durable: bool, error: str):
+async def test_a_tool_that_raises_after_changing_copy_state(durable: bool, error: str):
     """What a call changed before it raised: kept for an outcome the run continues from, dropped for any other error.
 
     The same with and without durable execution, and on a replay, which returns the recorded results.

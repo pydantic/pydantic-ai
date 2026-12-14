@@ -4051,7 +4051,7 @@ async def test_durability_capability_state_is_refused_inside_an_activity(client:
             UserError,
             '`_CountedRequests.counts` is not available inside a durable activity: capability state lives in the '
             'workflow, and a change made here would be lost when the activity is replayed. Declare it with '
-            "`CapabilityState(..., durable='snapshot')` to give tools a copy whose changes are recorded with the "
+            "`CapabilityState(..., tool_access='copy')` to give tools a copy whose changes are recorded with the "
             'activity, or read it in a capability hook, which runs in workflow-level code, and pass what the '
             'operation needs as an argument.',
         ):
@@ -4060,16 +4060,16 @@ async def test_durability_capability_state_is_refused_inside_an_activity(client:
             )
 
 
-class _SnapshotCalls(AbstractCapability[Any]):
-    """A tool counts its calls in `durable='snapshot'` state, from inside its activity."""
+class _CopyCalls(AbstractCapability[Any]):
+    """A tool counts its calls in `tool_access='copy'` state, from inside its activity."""
 
-    id = 'snapshot_calls'
+    id = 'copy_calls'
 
     @dataclass
     class Counts:
         calls: int = 0
 
-    counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, durable='snapshot')
+    counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, tool_access='copy')
 
     def get_toolset(self) -> FunctionToolset[Any]:
         toolset = FunctionToolset[Any](id=self.id)
@@ -4083,37 +4083,37 @@ class _SnapshotCalls(AbstractCapability[Any]):
         return toolset
 
 
-def _snapshot_calls_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+def _copy_calls_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
     if len(returns) < 2:
         return ModelResponse(parts=[ToolCallPart(tool_name='count_call', args='{}')])
     return ModelResponse(parts=[TextPart(f'counted {returns[-1].content}')])
 
 
-_snapshot_calls_agent = Agent(
-    FunctionModel(_snapshot_calls_model_fn),
-    name='snapshot_calls',
-    capabilities=[_SnapshotCalls(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+_copy_calls_agent = Agent(
+    FunctionModel(_copy_calls_model_fn),
+    name='copy_calls',
+    capabilities=[_CopyCalls(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
 )
 
 
 @workflow.defn
-class SnapshotCallsWorkflow:
+class CopyCallsWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
-        return (await _snapshot_calls_agent.run(prompt)).output
+        return (await _copy_calls_agent.run(prompt)).output
 
 
-async def test_durability_snapshot_capability_state_crosses_into_activities(client: Client):
+async def test_durability_copy_capability_state_crosses_into_activities(client: Client):
     """Each tool activity gets the value the workflow holds, and its change comes back in the activity's result."""
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
-        workflows=[SnapshotCallsWorkflow],
-        plugins=[AgentPlugin(_snapshot_calls_agent)],
+        workflows=[CopyCallsWorkflow],
+        plugins=[AgentPlugin(_copy_calls_agent)],
     ):
         output = await client.execute_workflow(
-            SnapshotCallsWorkflow.run, args=['hi'], id=SnapshotCallsWorkflow.__name__, task_queue=TASK_QUEUE
+            CopyCallsWorkflow.run, args=['hi'], id=CopyCallsWorkflow.__name__, task_queue=TASK_QUEUE
         )
     # The second activity started from the change the first one recorded.
     assert output == 'counted 2'

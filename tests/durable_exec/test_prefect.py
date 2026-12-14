@@ -799,15 +799,15 @@ async def test_prefect_durability_submit_output_needs_the_tool_in_flow_code(wher
             await run_durable_agent()
 
 
-class _SnapshotCalls(AbstractCapability[None]):
-    """A tool counts its calls in `durable='snapshot'` state, from inside its task."""
+class _CopyCalls(AbstractCapability[None]):
+    """A tool counts its calls in `tool_access='copy'` state, from inside its task."""
 
-    counts: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], durable='snapshot')
+    counts: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], tool_access='copy')
 
 
-async def test_prefect_durability_snapshot_capability_state_survives_cached_tool_tasks() -> None:
+async def test_prefect_durability_copy_capability_state_survives_cached_tool_tasks() -> None:
     """Each tool task gets the value the flow holds, and its change comes back in its result, cached ones included."""
-    counter = _SnapshotCalls()
+    counter = _CopyCalls()
     tool_runs: list[int] = []
 
     async def count_call(ctx: RunContext[None]) -> int:
@@ -824,7 +824,7 @@ async def test_prefect_durability_snapshot_capability_state_survives_cached_tool
 
     agent = Agent(
         FunctionModel(model),
-        name='prefect_durability_snapshot_state',
+        name='prefect_durability_copy_state',
         deps_type=type(None),
         tools=[count_call],
         # Cached by input alone, so a second flow run replays each tool task's result.
@@ -832,7 +832,7 @@ async def test_prefect_durability_snapshot_capability_state_survives_cached_tool
     )
     prompt = f'Count {uuid.uuid4()}'
 
-    @flow(name='test_prefect_durability_snapshot_state')
+    @flow(name='test_prefect_durability_copy_state')
     async def run_durable_agent() -> str:
         return (await agent.run(prompt)).output
 
@@ -3944,7 +3944,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
     }
     projected_via_derived_key = {
         'workspace',  # projected as `workspace_id`, known without connecting a deferred workspace
-        # Projected as `_capability_state`, the serialized `durable='snapshot'` values a tool task starts from, and
+        # Projected as `_capability_state`, the serialized `tool_access='copy'` values a tool task starts from, and
         # only when there are any.
         '_run_state',
     }
@@ -4052,7 +4052,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
 
 
 class _Notes(AbstractCapability[Any]):
-    lines: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], durable='snapshot')
+    lines: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], tool_access='copy')
 
 
 def _run_state_with_notes(lines: list[str]) -> CapabilityStateValues:
