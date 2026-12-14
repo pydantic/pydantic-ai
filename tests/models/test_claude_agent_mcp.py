@@ -345,18 +345,19 @@ async def test_tool_choice_none_brings_no_servers_to_an_agent_without_tools():
 
 async def test_tool_choice_none_brings_no_servers():
     """A request that allows no tool call can't reach the user's own servers either, nor reuse a process that can."""
-    model, fake = claude_agent(FakeResponse([text('One.')]))
+    model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]))
     agent = Agent(model)
 
     @agent.tool_plain
     def get_city() -> str:
         return 'Lisbon'  # pragma: no cover
 
-    await agent.run('Hi', model_settings={**ALL, 'tool_choice': 'none'})
+    async with agent:
+        first = await agent.run('Hi', model_settings=ALL)
+        await agent.run('Again', message_history=first.all_messages(), model_settings={**ALL, 'tool_choice': 'none'})
 
-    assert fake.discoveries == []
-    [session] = fake.sessions
-    assert (session.options.strict_mcp_config, session.options.disallowed_tools) == (True, [])
+    assert [session.options.strict_mcp_config for session in fake.sessions] == [False, True]
+    assert fake.sessions[1].options.disallowed_tools == []
 
 
 async def test_an_edited_tool_result_starts_a_new_process():
