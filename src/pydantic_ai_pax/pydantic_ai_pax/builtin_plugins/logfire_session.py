@@ -104,7 +104,6 @@ class SessionTracing(AbstractCapability[None]):
         for left, span in tuple(self._roots.items()):
             if left not in held:
                 del self._roots[left]
-                self._turns.pop(left, None)
                 if span.is_recording():
                     self._left.setdefault(left, span.get_span_context())
                     span.end()
@@ -147,6 +146,8 @@ class SessionTracing(AbstractCapability[None]):
         for span in tuple(self._roots.values()):
             if span.is_recording():
                 span.end()
+        for session_id in self._turns.keys() - self._roots.keys():
+            del self._turns[session_id]
 
     def _announce(self, root: Span, session_id: str, email: str | None) -> None:
         """Log the root's identity now: a span is exported only when it ends, at exit or after `ROOT_LIFETIME`."""
