@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 
@@ -7,7 +8,6 @@ from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._system_prompt import SystemPromptRunner
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.models import DeferredCapabilityEntry
 from pydantic_ai.tools import AgentDepsT
@@ -73,17 +73,21 @@ async def _render_deferred_capability_catalog(
     return f'{prefix}\n{entries}'
 
 
-_LOWERED_CAPABILITY_ID = re.compile(r'[A-Za-z0-9_.-]{1,64}')
+_BLOCK_ID_SAFE = re.compile(r'[A-Za-z0-9_.-]{1,64}')
+_BLOCK_ID_UNSAFE = re.compile(r'[^A-Za-z0-9_.-]')
 
 
-def _check_lowered_capability_id(capability_id: str) -> None:
-    # The id is model-visible (the `load_capability` argument, its error and return messages), so one a lower
-    # authority names is held to a bounded identifier, which can carry no instruction.
-    if not _LOWERED_CAPABILITY_ID.fullmatch(capability_id):
-        raise UserError(
-            f"Deferred capability id {capability_id!r} is not allowed below `'operator'` authority: "
-            'it must be 1-64 letters, digits, `_`, `.` or `-`.'
-        )
+def lowered_catalog_block_id(capability_id: str) -> str:
+    """The id of the block that states a lowered deferred capability's catalog entry.
+
+    A capability id of no more than 64 letters, digits, `_`, `.` or `-` is used as is. Any other id (the
+    capability-id rule only forbids `:`) has its other characters replaced with `_` and is cut to 48 characters, with
+    a hash of the whole id appended, so two ids that differ only in what was replaced or cut still get distinct blocks.
+    """
+    if _BLOCK_ID_SAFE.fullmatch(capability_id):
+        return f':deferred_description.{capability_id}'
+    digest = hashlib.sha256(capability_id.encode()).hexdigest()[:12]
+    return f':deferred_description.{_BLOCK_ID_UNSAFE.sub("_", capability_id)[:48]}-{digest}'
 
 
 @dataclass
@@ -144,7 +148,6 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
             authority = capability._effective_authority
             if authority != 'operator':
                 # What a lower authority wrote, its id included, is never in the operator's prefix.
-                _check_lowered_capability_id(capability_id)
                 lowered[capability_id] = (description or None, authority)
                 description = None
             catalog.append(

@@ -2381,7 +2381,7 @@ async def _add_lowered_catalog_entries(
     The catalog in the instruction prefix leaves such a capability out, since its id and description are text a
     lower authority wrote.
     """
-    from .capabilities._deferred_capability_loader import DeferredCapabilityLoader
+    from .capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
 
     loader = next(
         (
@@ -2395,7 +2395,7 @@ async def _add_lowered_catalog_entries(
         return
     await loader.catalog(run_context)
     for capability_id, (description, authority) in loader.lowered_entries.items():
-        block_id = f':deferred_description.{capability_id}'
+        block_id = lowered_catalog_block_id(capability_id)
         parts[block_id] = [
             _messages.InstructionPart(
                 content=f'{capability_id}: {description}' if description else capability_id,
