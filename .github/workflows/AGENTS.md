@@ -180,8 +180,8 @@ defines it:
 - **A privileged job** checks out the default branch and calls `./.github/actions/<name>` for a
   shell-only action (any job may call one with `./`): `setup-douwebot-tools`, `fetch-dynamic-prompt` and `install-subprocess-isolation-deps`.
   When it needs a remote action, it calls that action itself: the disabled `harness-localstack-integration` job
-  calls `astral-sh/setup-uv`. Never call `$/` from such a job, and never add a `uses:` of a remote action
-  to a shell-only action or an `if: false` step that restates one.
+  calls `astral-sh/setup-uv`. Never call `$/` from such a job, and never add a remote `uses:` to a shell-only action,
+  not even in a step disabled with `if: false`.
 
 A privileged job that runs on `schedule` or `workflow_dispatch` only may check out the workflow's own commit
 (`job.workflow_sha`, or no `ref`) instead of the default branch. A manual run then uses the ref it was started
