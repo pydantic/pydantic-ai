@@ -44,12 +44,20 @@ CASES = pytest.mark.parametrize(
 
 @CASES
 @pytest.mark.parametrize(
-    'visibility,expected', [('private', 'private'), ('redacted', 'redacted'), ('public', None), (None, None)]
+    'visibility,sibling,expected',
+    [
+        ('private', 'redacted', 'private'),
+        ('redacted', 'private', 'private'),
+        ('redacted', 'public', 'redacted'),
+        ('public', 'public', None),
+        (None, 'public', None),
+    ],
 )
 async def test_outer_result_takes_strictest_visibility(
     capability: ToolBridge | CodeMode,
     call: ToolCallPart,
     visibility: ToolUIVisibility | None,
+    sibling: ToolUIVisibility,
     expected: ToolUIVisibility | None,
 ):
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -57,7 +65,7 @@ async def test_outer_result_takes_strictest_visibility(
             return ModelResponse(parts=[call])
         return ModelResponse(parts=[TextPart('done')])
 
-    tools = [Tool(secret, ui_visibility=visibility), Tool(shown, ui_visibility='public')]
+    tools = [Tool(secret, ui_visibility=visibility), Tool(shown, ui_visibility=sibling)]
     result = await Agent(FunctionModel(model), tools=tools, capabilities=[capability]).run('go')
     messages = result.all_messages()
     [returned] = [p for m in messages if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, ToolReturnPart)]
