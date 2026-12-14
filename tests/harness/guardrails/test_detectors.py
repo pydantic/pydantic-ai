@@ -579,9 +579,10 @@ class TestUnicodeEvasion:
     def test_a_full_width_keyword_matches_plain_text(self):
         assert blocked_keywords(['\uff33\uff45\uff43\uff52\uff45\uff54'])('a secret').action == 'block'
 
-    def test_a_keyword_of_only_hidden_characters_is_refused(self):
-        with pytest.raises(UserError, match='empty keyword'):
-            blocked_keywords(['\u200b'])
+    def test_a_keyword_of_only_hidden_characters_blocks_them(self):
+        detector = blocked_keywords(['\u200b'])
+        assert detector('a\u200bb').action == 'block'
+        assert detector('ab').action == 'allow'
 
     @pytest.mark.parametrize(
         'key',

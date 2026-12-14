@@ -407,24 +407,31 @@ def blocked_keywords(
             f'block nearly every input. Pass a sequence: blocked_keywords([{keywords!r}]).'
         )
     flags = 0 if case_sensitive else re.IGNORECASE
-    terms = tuple(map(fold, keywords))
+    terms = tuple(keywords)
     if any(not keyword for keyword in terms):
         raise UserError('blocked_keywords() was given an empty keyword, which would match every input.')
-    compiled = tuple(
+    if not terms:
+        raise UserError('blocked_keywords() was given no keywords, so it would never match anything.')
+
+    def compile_keyword(keyword: str) -> re.Pattern[str]:
         # `(?<!\w)`/`(?!\w)` rather than `\b`: a boundary needs a word character on
         # one side, so `\bC\+\+\b` never matches `C++` and the keyword would be
         # silently inert.
-        re.compile(rf'(?<!\w){re.escape(keyword)}(?!\w)' if whole_words else re.escape(keyword), flags)
-        for keyword in terms
-    )
-    if not compiled:
-        raise UserError('blocked_keywords() was given no keywords, so it would never match anything.')
+        return re.compile(rf'(?<!\w){re.escape(keyword)}(?!\w)' if whole_words else re.escape(keyword), flags)
+
+    # Raw keywords match the raw text, so one made of hidden characters still finds them; folded keywords
+    # match the folded text, so hiding or widening a keyword's letters does not dodge it.
+    raw = tuple(map(compile_keyword, terms))
+    folded_terms = tuple(compile_keyword(folded) for folded in map(fold, terms) if folded)
 
     def detect(text: object) -> GuardrailResult:
         text = _require_text(text)
         folded = fold(text)
-        for pattern in compiled:
-            match = pattern.search(text) or pattern.search(folded)
+        for pattern, source in [
+            *((pattern, text) for pattern in raw),
+            *((pattern, folded) for pattern in folded_terms),
+        ]:
+            match = pattern.search(source)
             if match:
                 return GuardrailResult.block(message or f'Blocked term: {match.group()!r}.')
         return GuardrailResult.allow()
