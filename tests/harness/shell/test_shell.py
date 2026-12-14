@@ -1868,6 +1868,7 @@ class TestCodeModeInterop:
             pytest.skip('Agent.run() requires asyncio')
         tools, catalog = await _tools_offered_to_model(tmp_path, shell_first=shell_first)
 
+        assert 'run_code' in tools
         for name in ('run_command', 'start_command', 'check_command', 'stop_command'):
             assert name in tools
             assert f'async def {name}' not in catalog
