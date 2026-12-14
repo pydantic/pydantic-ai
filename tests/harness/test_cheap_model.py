@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from anthropic import AsyncAnthropicBedrock
 from openai import AsyncAzureOpenAI, AsyncOpenAI
@@ -14,13 +13,14 @@ from openai import AsyncAzureOpenAI, AsyncOpenAI
 from pydantic_ai import Agent, DeferredToolRequests
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models import override_allow_model_requests
+from pydantic_ai.models import AbstractModel, override_allow_model_requests
 from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.instrumented import InstrumentedModel
-from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.deepseek import DeepSeekProvider
@@ -34,7 +34,7 @@ from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.cheap_model import CHEAP_MODELS, cheap_model
 
 
-def _ctx(model: Any) -> RunContext[None]:
+def _ctx(model: AbstractModel) -> RunContext[None]:
     return RunContext(deps=None, model=model, usage=RunUsage())
 
 
@@ -77,6 +77,24 @@ class TestCheapModel:
         assert cheap.model_name == 'claude-haiku-5-5'
         assert cheap.provider is provider
         assert cheap.base_url == 'https://gateway.example.com/proxy/anthropic/'
+
+    def test_the_run_models_settings_are_kept(self) -> None:
+        run_model = OpenAIResponsesModel(
+            'gpt-6.2-sol',
+            provider=OpenAIProvider(api_key='key'),
+            settings=OpenAIResponsesModelSettings(openai_store=False),
+        )
+        assert cheap_model(_ctx(run_model)).settings == {'openai_store': False}
+
+    def test_a_server_other_than_the_providers_own_api_returns_the_run_model(self) -> None:
+        ollama = OpenAIChatModel('llama4', provider=OpenAIProvider(base_url='http://localhost:11434/v1', api_key='k'))
+        assert cheap_model(_ctx(ollama)) is ollama
+
+    def test_a_wrapper_other_than_instrumentation_returns_the_run_model(self) -> None:
+        limited = ConcurrencyLimitedModel(
+            AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='key')), limiter=1
+        )
+        assert cheap_model(_ctx(limited)) is limited
 
     def test_wrapper_models_are_looked_through(self) -> None:
         provider = AnthropicProvider(api_key='key')
@@ -130,11 +148,10 @@ class TestCheapModel:
 
 
 class TestApprovalReviewerCheapModel:
-    @pytest.mark.anyio
     async def test_no_model_reviews_on_the_small_sibling_of_the_run_model(self) -> None:
         seen: list[str] = []
 
-        def handler(request: httpx.Request) -> httpx.Response:
+        def handler(request: httpx2.Request) -> httpx2.Response:
             body = json.loads(request.content)
             seen.append(body['model'])
             if body['model'] == 'gpt-6-luna':
@@ -152,7 +169,7 @@ class TestApprovalReviewerCheapModel:
                 )
             return _response(body['model'], _call('danger', {'x': 1}))
 
-        client = AsyncOpenAI(api_key='key', http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        client = AsyncOpenAI(api_key='key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
         outer = OpenAIResponsesModel('gpt-6.2-sol', provider=OpenAIProvider(openai_client=client))
         agent = Agent(
             outer,
@@ -172,7 +189,6 @@ class TestApprovalReviewerCheapModel:
         assert ran == [1]
         assert seen == ['gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.2-sol']
 
-    @pytest.mark.anyio
     async def test_no_model_reviews_on_the_run_model_without_a_small_sibling(self) -> None:
         reviews: list[str] = []
 
@@ -203,7 +219,7 @@ class TestApprovalReviewerCheapModel:
         assert reviewer.model is None
 
 
-def _call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _call(name: str, args: dict[str, object]) -> dict[str, object]:
     return {
         'type': 'function_call',
         'id': 'fc_1',
@@ -214,8 +230,8 @@ def _call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _response(model: str, item: dict[str, Any]) -> httpx.Response:
-    return httpx.Response(
+def _response(model: str, item: dict[str, object]) -> httpx2.Response:
+    return httpx2.Response(
         200,
         json={
             'id': 'resp_1',

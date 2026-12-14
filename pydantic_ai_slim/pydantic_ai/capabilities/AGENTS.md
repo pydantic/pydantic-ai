@@ -1,11 +1,17 @@
 # capabilities/ Guidelines
 
-Capabilities are the composable home for cross-cutting agent behavior.
+Capabilities are the composable home for cross-cutting agent behavior. Read this before changing the capability base class, hook dispatch, ordering, merging, wrappers, dynamic or deferred capabilities, or capability specs: this directory, `_capability_*.py` and `_deferred_capabilities.py`.
+
+When adding a capability, changing what one contributes (tools, tool hooks, instructions, parts it enqueues, a workspace), or reviewing a PR that does, read [Capability Conformance](../../../agent_docs/capability-conformance.md), the checklist every capability passes. For where hooks sit in the run loop, see [Agent Loop, Run and Output](../../../agent_docs/agent-loop.md); for anything that writes or renders history, [Message History & Prompt Caching](../../../agent_docs/message-history-and-caching.md), which also owns what capability state means; for replay, [durable_exec/AGENTS.md](../durable_exec/AGENTS.md).
+
+last checked: 2026-12-11 @ 33b2ad6609eb30038200d10bf73c7ff384955d59
+
+## Guidelines
 
 - Prefer a capability over a new `Agent` constructor kwarg when behavior contributes instructions, settings, tools, native tools, wrappers, lifecycle hooks, or event/history processing.
 - Keep capabilities provider-agnostic unless the capability is explicitly modeling a provider-native feature; provider-specific facts belong in providers/profiles or provider-native tool classes.
 - Preserve composition order. If a capability wraps model/tool/output/event behavior, check how it interacts with `CombinedCapability` and adjacent capabilities.
-- Work that depends on which model serves a request (context-window fitting, per-provider translation) belongs in `prepare_model_request`, which runs once per attempt with the serving model; `before_model_request` runs once per step, before a fallback or retry may change the model. In `prepare_model_request`, changes to `request_context` are for that attempt only; changes through `ctx.messages` persist, for state that doesn't depend on the attempt. Compaction belongs in `compact_history`, which runs per attempt after `prepare_model_request`, when compaction was requested.
+- Work that depends on which model serves a request (context-window fitting, per-provider translation) belongs in `prepare_model_request`, which runs once per attempt with the serving model; `before_model_request` runs once per step, before a fallback or retry may change the model. What each may change, and what persists, is under [Hook order](#hook-order-and-what-a-hook-may-change). Compaction belongs in `compact_history`, which runs per attempt after `prepare_model_request`, when compaction was requested.
 - Don't warn when two different capabilities contribute to the same thing, such as model settings. Composition order decides the result, and the user chose the order.
 - Every capability decides what two of it on one agent mean, by declaring a default `id` or not, as [Building Custom Capabilities](../../../docs/capabilities/custom.md) describes, and records it as the `combine` of its `CASES` entry in `tests/capability_cases.py`. [Deciding What Two Of It Mean](../../../src/pydantic_ai_harness/agent_docs/capability-authoring.md#deciding-what-two-of-it-mean) is the decision guide.
 - Don't warn when two capabilities that share an `id` disagree. `combine` resolves the disagreement by its documented rule, or raises `UserError` when no rule fits. The default merge unions collections and otherwise takes the later value; a capability whose fields must agree overrides `combine` and raises, as harness `SubAgents` does.
@@ -13,8 +19,162 @@ Capabilities are the composable home for cross-cutting agent behavior.
 - Check durable execution and serialized configuration before adding non-serializable state or hidden runtime dependencies. Anything a capability reads from `RunContext` at tool-call time must survive the durable boundary: inside a Temporal activity an uncarried field raises, reads as `None`, or reads as a stated default — `tool_manager` reads as `None`, so `ctx.tools` empties to `{}` instead of raising — and state keyed by `id(...)` or another process-local address misses entirely, because the object it keyed lives in the workflow process. `_GUARDED_FIELDS`, `_NONE_UNLESS_ATTACHED` and `_DEFAULTED_UNLESS_CARRIED` in `durable_exec/_run_context.py` say which a field is (`validation_context` is the exception: it's rebuilt from the agent on first read); prove the behavior with a test in `tests/durable_exec/`.
 - Keep `get_wrapper_toolset` repeatable, free of side effects and callable on the instance passed to the agent: under Temporal and Prefect the durability capability also calls it once at agent construction, before any `for_run`, around a placeholder toolset, to register the toolsets it adds, and the tools of the toolsets added then are the ones that run. So they can't depend on the wrapped toolset, and a toolset added for a run under a registered `id` must match: a `FunctionToolset` rebuilt with the same functions (or methods of the same object) and the same settings, any other toolset the same instance, or the run raises a `UserError`. A toolset it adds is recorded only when it has an explicit, stable `id`; a tool the wrapper toolset handles itself runs in the workflow or flow.
 
-## Prompt-cache prefix stability
+### Prompt-cache prefix stability
 
 - Follow [Message History & Prompt Caching](../../../agent_docs/message-history-and-caching.md): history is append-only across steps and runs, per-request nudges are enqueued request-scoped `InstructionCapabilityPart`s, and content goes in the channel that matches who wrote it.
 - Keep tool definitions and their ordering stable across steps. Providers serialize tools before instructions and messages.
 - Use date-only timestamps in instructions. Finer-grained timestamps invalidate an otherwise stable prefix.
+
+## What the area is for
+
+A capability bundles everything one behavior contributes to an agent: instructions, model settings, tools, native tools, a model, a workspace, and hooks around each stage of a run. The framework composes any number of them into one tree with a predictable order, so that two authors who never met can have their capabilities on one agent.
+
+## How it's built
+
+- **Base.** `AbstractCapability` (`abstract.py`) defines every `get_*` contribution and every hook, all no-ops by default. `Capability` (`capability.py`) is the decorator-friendly class and `Hooks` (`hooks.py`) the one for hooks alone.
+- **Composition.** `CombinedCapability` (`combined.py`) holds the sorted children and dispatches each hook over them. A nested plain container is flattened into its parent; a deferred group (`defer_loading=True` with an `id`) loads as one capability while its members keep their own hook positions.
+- **Ordering.** `_ordering.py` sorts children by `CapabilityOrdering` (`position`, `wraps`, `wrapped_by`, `requires`). List order breaks ties.
+- **Merging.** `_combine_duplicate_capabilities` (`abstract.py`) leaves one capability per `id`, calling `combine`, whose default is the field-by-field merge in `_merge.py`.
+- **Wrappers.** `WrapperCapability` (`wrapper.py`) delegates to one wrapped capability; `PrefixTools` is built on it.
+- **Dynamic.** `DynamicCapability` (`_dynamic.py`) calls a factory once per run, or before each step with `per_run_step=True`.
+- **Deferred.** `_deferred_capability_loader.py` offers the catalog and the `load_capability` tool. `../_capability_loads.py` and `../_deferred_capabilities.py` read and record what is loaded.
+- **Internal agents.** A capability that runs an agent of its own, such as a judge, passes `parent_instrumentation(ctx)` (`_internal_agent.py`) as that agent's capabilities, so its traces follow the parent run's settings. (#15569)
+- **Specs.** `CAPABILITY_TYPES` in `__init__.py` names the capabilities an agent spec can load. `get_serialization_name()` returning `None` opts a class out, and `from_spec()` builds one from spec arguments.
+
+A capability binds once with `for_agent()`, then resolves for each run with `for_run()`. `Agent._resolve_run_capabilities()` resolves the layers, merges them and collects what the result contributes, for agent runs and realtime sessions alike.
+
+## Invariants and decided rules
+
+Each rule names its source. A PR that changes one changes documented behavior and needs the same bar as an API change.
+
+### Hook order, and what a hook may change
+
+The public description is [Composition and middleware semantics](../../../docs/capabilities/custom.md#composition-and-middleware-semantics). The first capability in the sorted order is the outermost.
+
+| Hooks | Order | Result |
+|---|---|---|
+| `before_*`, `prepare_*` | first to last | a hook that returns a value passes it to the next |
+| `on_event` | first to last | each listener is notified; nothing is passed on |
+| `process_history` | first to last, each right before the same capability's `before_model_request` | the history it returns is kept, and passed to the next |
+| `after_*` | last to first | a hook that returns a value passes it to the next |
+| `on_*_error` | last to first | the first to return a result recovers; a raised error goes to the next, except `RetryModelRequest`, which answers for the whole chain |
+| `wrap_*`, `get_wrapper_toolset`, `get_wrapper_model` | nested | the first capability is the outermost layer |
+| `handle_deferred_tool_calls` | first to last | each gets the calls still unanswered |
+| `compact_history`, `resolve_model_id`, `get_workspace` | first to last | the first result wins |
+| `get_model` | first to last | the last one set wins; a default such as `ModelFallback`'s counts only when nothing else is set |
+| `get_model_settings` | first to last | merged, the later value wins |
+
+- Every `wrap_*` of a stage enters before any of its `before_*` and exits after every `after_*`. A wrapper that returns without calling its handler skips the rest of the stage, `before_*` and `after_*` included, so policy that must always run goes in an outer `wrap_*`. (#7053)
+- `process_history` is for lasting history changes. It runs inside the `before_model_request` chain, at its capability's position. (#15036)
+- Which of `before_model_request` and `prepare_model_request` to use is under [Guidelines](#guidelines). (#9348) Changes to `request_context` in `prepare_model_request` are for that attempt only. Changes to `request_context.messages` in `before_model_request` are for the request, except that appending to it still persists, with a deprecation warning. Changes through `ctx.messages` are kept in the history, from either hook, so use them for state that doesn't depend on the attempt. (#7053, #11802)
+- The tool gate is `prepare_tools`, not `before_model_request`: a capability can become active within a step, and its tools are prepared again then, while the request hooks have already run. (#8071)
+- `on_model_request_error` recovers only with a `ModelResponse`; anything else it returns is a `UserError` that names the hook. (#16051)
+- A realtime session has no graph nodes, per-request boundary or output stage, so it never calls the hooks in `_REALTIME_UNCALLED_HOOKS`, and warns about a capability that implements one. A new hook is either called there or added to that list and to [the realtime docs](../../../docs/realtime/capabilities.md). (#11094)
+
+### Ordering
+
+- A capability that needs a position declares it in `get_ordering()`; nothing depends on the user listing capabilities in the right order. A cycle or a missing `requires` is a `UserError`. (#5036)
+- The innermost tier, where durability capabilities sit, binds in a second `for_agent` phase, after the others have contributed their toolsets. (#4977)
+- An agent holds one durable engine, counting the run's capabilities. A second is refused before either binds. (#9391)
+
+### Precedence, and agent level against run level
+
+- What the user states for a run beats what a capability contributes: `run(model=...)` beats `get_model()`, and `run(model_settings=...)` is merged after the capabilities' settings. An active `Agent.override(model=...)` beats an explicit run model too, and skips capability selection. (#6333; `test_run_model_arg_beats_capability_model` and `test_override_model_beats_capability_model` in `tests/test_capability_native_or_local.py`)
+- Capabilities passed to a run join the agent's. One with the same `id` as an agent capability replaces it whole and is never merged with it, so a narrower run-level restriction isn't widened. Replacing isn't combining: the run's capability keeps its own authority, whatever the agent's was lowered to. (#7248)
+- `Agent.override(capabilities=...)` replaces the whole set. Items taken unchanged from the agent aren't bound again; new ones are, and keep their authority. (#12551)
+- Within one layer, same-`id` capabilities of one class are resolved as [Guidelines](#guidelines) describes: merged, or refused when the class declares no default `id`. The run's own are merged before `for_run`, as the agent's are at construction. One `id` on two classes is always refused. (#7248, #16888)
+- Combining never raises authority, whatever `combine` returns. (#16888) Like all authority framing, this is best-effort hardening, not a boundary ([`THREAT_MODEL.md`](../../../THREAT_MODEL.md)).
+- An `id` derived from configuration must not carry a secret, because it names durable operations and shows in telemetry. Two derived ids that collide are refused, and the user picks an explicit `id`. (#10807)
+- An attribute a class sets without declaring it as a field can't be merged, so the merge refuses it instead of dropping it. (#7248)
+
+### Lifecycle
+
+- `for_agent()` returns a bound copy and `for_run()` returns a per-run copy or `self`. Neither mutates `self`: one instance serves concurrent runs. (#4640, #6333)
+- Model and workspace selection run before `for_run()`, so it can use `ctx.workspace`, and one that changes the selected workspace is refused. A workspace that only exists on what `for_run()` returns is asked for afterwards, and only when nothing else supplied one. (#10528)
+- A copy from `for_agent()` or `for_run()` keeps the authority of the capability it came from. (#11935)
+- A wrapper with no `id` of its own adopts the wrapped capability's `id` and `defer_loading`, and adopts it again after binding and resolving. (#16997)
+- A container is rebuilt with `_rebound()` or `replace_no_init()`, so a subclass's `__init__` and `__post_init__` don't run again. (#6677)
+
+### Configuration has to reach what runs
+
+- A restriction set on a capability, such as `allowed_domains`, must be carried by the tool that actually runs, native or local. One that can't be is a `UserError`, never dropped, as `WebFetch`, `WebSearch`, `XSearch` and `MCP` do. (#15684)
+- Every parameter a spec can set appears in the spec schema, and every published form loads. A parameter left out on purpose is listed as a known exception in the conformance test. (#13982)
+- A capability that can't run durably says so in `durable_unsupported_reason()`. Core checks the whole tree in one place, before anything binds, wherever a capability enters a durable run. (#15976)
+- What `get_wrapper_toolset()` adds must be recordable by a durable engine; the rule is under [Guidelines](#guidelines). (#16077)
+- A capability records spans and attributes only through `ctx.instrumentation`, under its own `telemetry_namespace`; see [Instrumentation](../../../agent_docs/instrumentation.md). (#13150)
+
+### Authority
+
+- `with_authority()` only lowers. It covers what the capability says mid-conversation and its instructions. It doesn't cover tool names, tool descriptions or tool return values. (#11935, #14457) It's best-effort framing, not a boundary ([`THREAT_MODEL.md`](../../../THREAT_MODEL.md)).
+- Instructions below `'operator'` never join the instructions sent as the system prompt. They are stated in the history as framed data. That framing is best effort: the model still reads the text. The rules for that text belong to [Trust tiers map to channels](../../../agent_docs/message-history-and-caching.md#trust-tiers-map-to-channels-and-nothing-is-ever-promoted). (#14457)
+
+### Deferred capabilities, and restarting from any point
+
+- **What is loaded is read from the history**, never from memory in the process. On a restart from any point, the catalog, the loaded capabilities, and the instructions, tools and authority a capability contributes come out as they were in the original run at that point, as [the owning rule](../AGENTS.md#message-history-invariant-restart-from-any-point) requires.
+- A compaction that removes a load records it again, and states the capability's instructions on that same request, whether it runs as a capability, in the provider, or inside a model request. (#11394, #16752, #17171) One made inside a model request restores loads only for responses a run produced: a history rebuilt without `run_id`, as a UI adapter does, resets them. (#17171)
+- A call to a capability-owned tool is refused until its capability is loaded, and a call to a deferred tool until it has been revealed. (#7271) #16731 tracks ways a deferred capability's tools reach the model before the load, so don't rely on deferral to keep a tool from a run: use the toolset's filtering or approval.
+- The catalog lists every deferred capability whether or not it's loaded, so loading one doesn't move the cached prefix. (#11103, #15774)
+- Before the load, a deferred capability's `prepare_tools` runs on its own tools only, and its other hooks don't run. (#16829)
+- A deferred group loads as one. A deferred capability inside another, a deferred one without an explicit `id`, and a deferred one that supplies the workspace are refused. (#10321)
+- A per-step factory may return only deferred capabilities. One it stops returning is unloaded with an appended record, never by rewriting earlier messages, and has to be loaded again if it comes back. The factory has to give the same answer for the same run context, since durable engines run it again. (#13342)
+
+## Known failure classes
+
+Bugs cluster in these classes. The issues and PRs cited are examples. A PR in the area should say which ones it could touch.
+
+- **A wrapper or container that isn't transparent**: something reads the outer object and misses what it holds. #17518 (ordering dropped), #14427 and #16997 (`id` not adopted again after a rebind), #16995 (a lowered authority not applied to what a wrapped container holds), #17049 and #15347 (durable operations run as the wrong capability).
+- **A load or reveal lost when history is rewritten**: #11394, #11773 (tool search discoveries), #16752, #17171.
+- **A deferred capability acting before its load**: #16829, #7271, #16731, #17199.
+- **A copy that loses state**: a merge, `for_run()` or `dataclasses.replace()` that drops a field with `init=False`, or keeps one derived from the old configuration. #9477, #16888.
+- **A hook result ignored or misread**: #16051, #15402 (history changes of a durable hook lost).
+- **State read from the wrong moment**: a cache keyed on too little, or a record taken before or after the hook that changes it. #8071 (tools cached for the step), #10528 (workspace chosen after `for_run()`), #13211 (a trimmed history recorded as the whole conversation).
+- **An exception that keeps the run's `deps` alive**: #11255.
+- **An entry point that skips a hook or a check the others run**: #15582 (`run_stream()` skipped deferred call handlers), #15736 (deprecated durable agents skipped a refusal).
+- **Configuration dropped without an error**: #15684, #13982.
+- **Capability work that runs outside its durable unit, or on the wrong copy of the capability**: #8395, #9700, #15567, #16077.
+- **Work per hook that grows with the number of capabilities**: #13812 (the active set rebuilt for every deferred capability on every hook).
+
+## Guardrail tests
+
+- Every capability has a case and passes the contracts: `tests/test_capability_cases.py`, `tests/harness/test_capability_contracts.py`. See [Capability Conformance](../../../agent_docs/capability-conformance.md).
+- Hook order: `tests/test_capability_hooks.py::TestCompositionOrder`, `::TestRunHooksRunStream`.
+- What hooks may change: `tests/test_capability_process_history.py::test_each_capability_processes_history_right_before_its_before_model_request`, `tests/test_model_request_message_persistence.py::test_before_model_request_list_stops_persisting_after_the_before_chain`, `tests/test_model_request_attempts.py::test_history_changes_in_prepare_model_request_persist_across_attempts`, `tests/test_tool_availability.py::test_capability_prepare_tools_governs_a_tool_the_wire_window_admits`.
+- Ordering: the `test_ordering_*` tests and `test_innermost_binds_after_capability_toolsets` in `tests/test_capabilities.py`.
+- Merging and layers: `tests/test_capability_combine.py`, including `::test_a_run_level_capability_replaces_the_agent_level_one_whole`, `::test_two_capabilities_supplied_for_one_run_combine_before_for_run` and `::test_combining_keeps_the_lowest_authority_of_what_it_merged`. `tests/test_capabilities.py::test_override_capabilities_binds_only_the_capabilities_it_adds`.
+- Copies: `tests/test_capabilities.py::test_concurrent_runs_capability_isolation`, `::test_combined_capability_subclass_custom_init_for_run`.
+- Wrappers: `tests/test_capability_combine.py::test_wrapper_readopts_identity_when_the_agent_copy_is_a_container`, `tests/test_capability_visit_and_replace.py`.
+- Authority: `tests/test_capability_parts.py::test_with_authority_never_raises_authority`, `::test_with_authority_survives_a_fresh_instance_from_for_run`.
+- Deferred loading: `tests/test_capability_deferred_loading.py`, including `::test_deferred_capability_catalog_bytes_stable_across_turns`; `tests/test_tool_availability.py`; `tests/test_loaded_capability_instructions.py`; `tests/test_capability_per_step.py::test_capability_a_resumed_run_lacks_is_unloaded_even_if_no_factory_returned_it`.
+- Loads across compaction: `tests/test_capability_compaction.py::test_capability_loads_survive_an_in_request_provider_compaction`, `::test_resuming_on_an_in_request_compaction_response_restores_the_load`, `::test_a_history_rebuilt_without_run_id_keeps_the_reset`.
+- Restart from any point: a PR that records or reads capability state adds a test that restarts from each relevant point, as [the owning rule](../AGENTS.md#message-history-invariant-restart-from-any-point) requires.
+- Configuration: `tests/test_capability_native_or_local.py::test_restricted_instance_replaced_by_merge_raises`.
+- Specs: `tests/test_capability_spec.py`, `tests/harness/test_spec_conformance.py::test_schema_publishes_spec_parameters`. Realtime: `tests/realtime/test_capabilities.py::test_capability_with_uncalled_hook_warns`.
+- Durable: `tests/durable_exec/test_capability_durable_operation.py::test_two_durable_engines_for_one_run_are_refused_before_either_binds`, `::test_per_request_hook_dispatches_on_run_instance`.
+
+## This check
+
+A reviewer of a PR that touches the area verifies:
+
+1. **Every shape.** New behavior on `AbstractCapability` works through a `CombinedCapability`, a `WrapperCapability` (and `prefix_tools()`), a `DynamicCapability`, a deferred capability and a deferred group. A new method is delegated by `WrapperCapability`, or the PR says why not.
+2. **Hook order.** A new hook fits a row of the table above, and its docs say which. It runs on the streaming path as well as the plain one.
+3. **Two of it.** The PR says what two on one agent mean, and what one on the run means beside one on the agent. A `combine` override keeps every field it doesn't decide about.
+4. **Explicit user values.** A capability doesn't override what the user stated for the run.
+5. **Copies.** State survives `for_agent()`, `for_run()` and a merge, and concurrent runs don't share it.
+6. **Restart.** A run restarted from each relevant point of the history shows the model the same instructions, tools and loaded capabilities, with a test.
+7. **Authority.** Text from a source below `'operator'` is lowered, and no path raises it.
+8. **Realtime, durable and specs.** The PR says what happens in a realtime session, under a durable engine, and when the capability is loaded from a spec.
+9. **Docs.** `docs/capabilities/` describes the behavior, and this file changes when a rule above does.
+10. **Related work.** A PR that adds or changes public API names the open PRs, issues and features that touch the same concept, or says none were found and where it searched. Flag one that duplicates an existing hook or adds a second way to do what ordering, `combine` or deferral already does.
+
+## Needs a human or the expert
+
+- A new hook, a new `get_*` contribution, or a new field on `AbstractCapability` or `CapabilityOrdering`.
+- A change to hook order, to the default merge, or to what a run-level capability does to its agent-level namesake.
+- A new source of authority: anything that lets a capability, a spec or a history raise what its text may do.
+- A new engine or run boundary that calls capability hooks itself.
+- A new way to load or unload a capability, or a new kind of evidence that one is loaded.
+- A new auto-injected capability, since every agent gets it.
+
+## Canary rule
+
+The docstring of every new hook on `AbstractCapability` says in which order the hook runs across capabilities: first to last, last to first, or nested. A PR that adds a hook without saying so breaks this rule; a reviewer who read this file flags it.

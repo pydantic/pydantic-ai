@@ -193,7 +193,12 @@ with try_import() as openai_available:
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    from .models.mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message
+    from .models.mock_openai import (
+        MockOpenAIResponses,
+        get_mock_responses_kwargs,
+        response_message,
+        with_history_digests,
+    )
 
 with try_import() as google_available:
     import google.genai  # pyright: ignore[reportUnusedImport]  # noqa: F401
@@ -4948,6 +4953,304 @@ async def test_openai_execution_client_round_trip(allow_model_requests: None, op
     ]
     assert client_tool_search, 'expected a client-executed tool_search tool in the request'
     assert client_tool_search[0].get('description'), 'tool_search description must be non-null'
+
+
+@pytest.mark.vcr
+async def test_openai_execution_client_chained_round_trip(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+) -> None:
+    """With `openai_previous_response_id='auto'`, the `tool_search_call` stays in the stored response, so the
+    request after the search carries only the result, which must still be a `tool_search_output` for the
+    provider to load the discovered tool."""
+
+    def match_exchange_rate(ctx: RunContext, queries: Sequence[str], tools: Sequence[ToolDefinition]) -> list[str]:
+        return ['get_exchange_rate']
+
+    model = OpenAIResponsesModel(
+        'gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    )
+    agent = Agent(
+        model=model,
+        model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto', openai_store=True),
+        instructions=(
+            'When you need a capability not provided by your visible tools, call the built-in '
+            'tool search first to discover and activate the right one before answering.'
+        ),
+        capabilities=[ToolSearch(strategy=match_exchange_rate)],
+    )
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:  # pragma: no cover
+        """Get the current weather for a city."""
+        return f'Weather in {city} is sunny.'
+
+    @agent.tool_plain(defer_loading=True)
+    def get_exchange_rate(from_currency: str, to_currency: str) -> str:
+        """Look up the current exchange rate between two currencies."""
+        return f'1 {from_currency} = 0.92 {to_currency}'
+
+    result = await agent.run('What is the current exchange rate from USD to EUR?')
+
+    called_tools = [
+        part.tool_name
+        for message in result.all_messages()
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    ]
+    assert called_tools == snapshot(['search_tools', 'get_exchange_rate'])
+    second_request = request_capture.body('/responses', 1)
+    assert second_request.get('previous_response_id') == snapshot(
+        'resp_0b189caaaeb39efd006b1913439e7887d2953bb84f1b0abe4c'
+    )
+    assert second_request['input'] == snapshot(
+        [
+            {
+                'type': 'tool_search_output',
+                'execution': 'client',
+                'tools': [
+                    {
+                        'name': 'get_exchange_rate',
+                        'parameters': {
+                            'additionalProperties': False,
+                            'properties': {'from_currency': {'type': 'string'}, 'to_currency': {'type': 'string'}},
+                            'required': ['from_currency', 'to_currency'],
+                            'type': 'object',
+                        },
+                        'type': 'function',
+                        'description': 'Look up the current exchange rate between two currencies.',
+                        'strict': True,
+                        'defer_loading': True,
+                    }
+                ],
+                'call_id': 'call_e8273eea6d0345d0b3598517119c5b8c',
+                'status': 'completed',
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ('chain', 'call_item_id', 'result_call_id', 'expected_type'),
+    [
+        pytest.param(
+            'previous_response_id', 'tsc_abc', 'search-a', 'tool_search_output', id='previous-response-held-call'
+        ),
+        pytest.param(
+            'previous_response_id', 'tsc_abc', 'other-call', 'function_call_output', id='previous-response-no-call'
+        ),
+        pytest.param(
+            'previous_response_id',
+            'fc_abc',
+            'search-a',
+            'function_call_output',
+            id='previous-response-call-stored-as-function-call',
+        ),
+        pytest.param('conversation_id', 'tsc_abc', 'search-a', 'tool_search_output', id='conversation-held-call'),
+        pytest.param('conversation_id', 'tsc_abc', 'other-call', 'function_call_output', id='conversation-no-call'),
+    ],
+)
+async def test_chained_client_tool_search_result_promotes_only_for_a_held_call(
+    allow_model_requests: None,
+    chain: Literal['previous_response_id', 'conversation_id'],
+    call_item_id: str,
+    result_call_id: str,
+    expected_type: str,
+) -> None:
+    """A chained request trims the stored `tool_search_call`, so only a result whose id matches it is promoted.
+
+    A unit test because the matching rule is about which ids the request knows, which a recording of
+    the matching case alone would not pin; the round trip itself is recorded in
+    `test_openai_execution_client_chained_round_trip`.
+    """
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=mock_client))
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('weather?'),
+        ModelResponse(
+            parts=[ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='search-a', id=call_item_id)],
+            provider_name='openai',
+            provider_response_id='resp_1',
+            provider_details={'conversation_id': 'conv_1'},
+        ),
+        ModelRequest(parts=[ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id=result_call_id)]),
+    ]
+    settings = (
+        OpenAIResponsesModelSettings(openai_previous_response_id='auto', openai_store=True)
+        if chain == 'previous_response_id'
+        else OpenAIResponsesModelSettings(openai_conversation_id='conv_1', openai_store=True)
+    )
+    corpus_tool = ToolDefinition(name='get_weather', defer_loading=True, with_native=ToolSearchTool.kind)
+
+    await model.request(
+        with_history_digests(history),
+        settings,
+        ModelRequestParameters(function_tools=[corpus_tool], native_tools=[ToolSearchTool(optional=True)]),
+    )
+
+    request_kwargs = get_mock_responses_kwargs(mock_client)[0]
+    assert [item['type'] for item in request_kwargs['input']] == [expected_type]
+
+
+async def test_chained_client_tool_search_result_needs_active_tool_search(allow_model_requests: None) -> None:
+    """Without tool search on the request, a result whose call the server holds stays a `function_call_output`.
+
+    A unit test because no single recorded run holds a `tool_search_call` yet sends no tool search tool: it takes
+    history from a run that had one, continued on a request that doesn't.
+    """
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=mock_client))
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('weather?'),
+        ModelResponse(
+            parts=[ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='search-a')],
+            provider_name='openai',
+            provider_response_id='resp_1',
+        ),
+        ModelRequest(parts=[ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='search-a')]),
+    ]
+
+    await model.request(
+        with_history_digests(history),
+        OpenAIResponsesModelSettings(openai_previous_response_id='auto', openai_store=True),
+        ModelRequestParameters(),
+    )
+
+    request_kwargs = get_mock_responses_kwargs(mock_client)[0]
+    assert [item['type'] for item in request_kwargs['input']] == ['function_call_output']
+
+
+def _withheld_capability_agent(model: OpenAIResponsesModel) -> Agent[None, str]:
+    """An agent whose `get_weather` belongs to a `defer_loading` capability that is not loaded, so its schema is withheld."""
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    def get_weather(city: str) -> str:  # pragma: no cover
+        """Get the weather."""
+        return city
+
+    def get_time() -> str:  # pragma: no cover
+        """Get the time."""
+        return 'now'
+
+    # A second deferred tool, outside the capability, keeps tool search active on the request.
+    return Agent(
+        model,
+        deps_type=type(None),
+        capabilities=[
+            Capability[None](id='weather', description='Weather tools.', toolsets=[toolset], defer_loading=True),
+            ToolSearch(strategy='keywords'),
+        ],
+        tools=[Tool[None](get_time, defer_loading=True)],
+    )
+
+
+async def test_openai_client_tool_search_output_omits_withheld_tool(allow_model_requests: None) -> None:
+    """A replayed client `tool_search_output` leaves out a tool whose schema this request withholds.
+
+    A unit test because the exact outgoing `tool_search_output` item pins that the definition stays out
+    more tightly than a recording, which would only add provider acceptance of `tools: []`.
+    """
+    mock_client = MockOpenAIResponses.create_mock(
+        response_message(
+            [
+                ResponseOutputMessage(
+                    id='msg_done',
+                    content=[ResponseOutputText(text='done', type='output_text', annotations=[])],
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
+    agent = _withheld_capability_agent(
+        OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=mock_client))
+    )
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('weather?'),
+        ModelResponse(parts=[ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='search-a')]),
+        ModelRequest(
+            parts=[
+                ToolSearchReturnPart(content={'discovered_tools': [{'name': 'get_weather'}]}, tool_call_id='search-a')
+            ]
+        ),
+    ]
+
+    await agent.run('go', message_history=history)
+
+    request_kwargs = get_mock_responses_kwargs(mock_client)[0]
+    assert [item for item in request_kwargs['input'] if item.get('type') == 'tool_search_output'] == snapshot(
+        [
+            {
+                'type': 'tool_search_output',
+                'execution': 'client',
+                'tools': [],
+                'call_id': 'search-a',
+                'status': 'completed',
+            }
+        ]
+    )
+
+
+async def test_openai_server_tool_search_output_omits_withheld_tool(allow_model_requests: None) -> None:
+    """A replayed server `tool_search_output` leaves out a tool whose schema this request withholds.
+
+    A unit test for the same reason as `test_openai_client_tool_search_output_omits_withheld_tool`.
+    """
+    mock_client = MockOpenAIResponses.create_mock(
+        response_message(
+            [
+                ResponseOutputMessage(
+                    id='msg_done',
+                    content=[ResponseOutputText(text='done', type='output_text', annotations=[])],
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
+    agent = _withheld_capability_agent(
+        OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=mock_client))
+    )
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('weather?'),
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(
+                    provider_name='openai',
+                    args={'queries': ['weather']},
+                    tool_call_id='search-a',
+                    id='tsc_1',
+                    provider_details={'call_id': None, 'execution': 'server', 'status': 'completed'},
+                ),
+                NativeToolSearchReturnPart(
+                    provider_name='openai',
+                    content={'discovered_tools': [{'name': 'get_weather'}]},
+                    tool_call_id='search-a',
+                    provider_details={'id': 'tso_1', 'call_id': None, 'execution': 'server', 'status': 'completed'},
+                ),
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+    await agent.run('go', message_history=history)
+
+    request_kwargs = get_mock_responses_kwargs(mock_client)[0]
+    assert [item for item in request_kwargs['input'] if item.get('type') == 'tool_search_output'] == snapshot(
+        [
+            {
+                'type': 'tool_search_output',
+                'execution': 'server',
+                'tools': [],
+                'call_id': None,
+                'status': 'completed',
+                'id': 'tso_1',
+            }
+        ]
+    )
 
 
 @pytest.mark.vcr

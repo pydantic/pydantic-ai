@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 import logfire
 from anyio import CancelScope, to_thread
 from opentelemetry.propagate import get_global_textmap, set_global_textmap
+from opentelemetry.sdk.environment_variables import OTEL_BSP_MAX_EXPORT_BATCH_SIZE, OTEL_BSP_MAX_QUEUE_SIZE
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
 
 from pydantic_ai.capabilities import AgentCapability, Instrumentation
@@ -115,6 +116,21 @@ class LogfireSettings(BaseModel):
     )
 
 
+SPAN_QUEUE_SIZE = 512
+"""Finished spans held while export lags: OTel's default of 2,048 let a stalled exporter hold ~1 GiB with content."""
+
+
+def _bound_span_queue() -> bool:
+    """Size the batch span queues `logfire.configure` builds, unless `OTEL_BSP_MAX_QUEUE_SIZE` is set; whether it did."""
+    if OTEL_BSP_MAX_QUEUE_SIZE in os.environ:
+        return False
+    batch = 0
+    with suppress(ValueError):
+        batch = int(os.environ.get(OTEL_BSP_MAX_EXPORT_BATCH_SIZE, ''))
+    os.environ[OTEL_BSP_MAX_QUEUE_SIZE] = str(max(SPAN_QUEUE_SIZE, batch))
+    return True
+
+
 class LogfirePlugin(Plugin[LogfireSettings]):
     """Core instrumentation for every agent, without changing the supplied agent or global OTel providers.
 
@@ -139,6 +155,8 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         api_key = _variables_key(settings, host)
         private_dir = logfire_dir()
         propagator = get_global_textmap()
+        # Logfire has no queue size option, so the OTel variable is set process-wide only while it configures.
+        bounded = _bound_span_queue()
         try:
             self.instance = logfire.configure(
                 local=True,
@@ -164,6 +182,8 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         finally:
             # Even local SDK configuration replaces the process-wide propagator.
             set_global_textmap(propagator)
+            if bounded:
+                del os.environ[OTEL_BSP_MAX_QUEUE_SIZE]
         try:
             self.instrumentation = Instrumentation(
                 settings=InstrumentationSettings(
@@ -171,6 +191,8 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                     meter_provider=self.instance.config.get_meter_provider(),
                     include_content=settings.include_content,
                     include_binary_content=settings.include_binary_content,
+                    # The run span keeps the whole history; repeating it on every model span grows the export queue.
+                    include_message_history=False,
                 )
             )
         except BaseException:

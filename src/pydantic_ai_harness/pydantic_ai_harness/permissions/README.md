@@ -39,11 +39,11 @@ A coding agent's [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/
 
 `Permissions` holds the calls a permission mode asks about and lets the rest run:
 
-| Mode | File writes | Commands |
-|---|---|---|
-| `'full'` (default) | run | run |
-| `'auto'` | run | run, unless they match `ask_commands` |
-| `'read-only'` | ask | ask |
+| Mode | File writes | Commands and IPython cells | `CodeMode` `'read-write'` mounts |
+|---|---|---|---|
+| `'full'` (default) | run | run | writable |
+| `'auto'` | run | run, unless they match `ask_commands` | writable |
+| `'read-only'` | ask | ask | read-only |
 
 A call that asks raises [`ApprovalRequired`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#human-in-the-loop-tool-approval), so it uses the same deferred approval flow as `requires_approval=True`. Without a handler the run ends with the call in its `DeferredToolRequests` output. To ask a person inside the run instead, add a [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/) whose handler is `approval_ask` with an approver:
 
@@ -92,8 +92,10 @@ In a [durable](https://pydantic.dev/docs/ai/capabilities/durable_execution/overv
 
 ## Which calls are checked
 
-- **File writes** are the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`, recognized by their tool kind, so a renamed or prefixed tool is still recognized. They only reach files inside the file system's root, so `'auto'` lets them run.
+- **File writes** are the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`, recognized by their tool kind, so a renamed or prefixed tool is still recognized. They only reach files inside the file system's root, so `'auto'` lets them run. The exception is the ACP editor's `write_file`: it writes through the client, which decides its reach, yet `'auto'` still lets it run. Use `'read-only'` or `protected_paths` to gate it.
 - **Commands** are the tools whose metadata declares `code_arg_language='shell'` and a `code_arg_name`, the argument holding the command, as the `Shell` tools that take a command (`run_command`, `start_command`, and `shell`) do.
+- **IPython cells** are the `run_code` calls of [`IPythonCodeMode`](https://pydantic.dev/docs/ai/harness/ipython-code-mode/), recognized by their tool kind. A cell can write files and run `!` shell lines, so it asks as a command does: `'read-only'` asks before every cell, and `'auto'` before a cell whose code matches `ask_commands`. `ask_commands` searches the cell's whole code, Python included, so a name such as `dd` (as in `import dask.dataframe as dd`) or a string naming `ssh` makes `'auto'` ask too. A rule's `command`, `protected_paths`, and `protected_commands` don't look inside a cell.
+- **[`CodeMode`](https://pydantic.dev/docs/ai/harness/code-mode/) mounts** can't ask before each write, so in `'read-only'` a `'read-write'` mount is read-only for the run's code, as [`PlanMode`](https://pydantic.dev/docs/ai/harness/plan-mode/) makes it, and a write through it fails. `'full'` and `'auto'` leave mounts as configured, and writes through them aren't checked against `protected_paths`.
 - **Sub-agents** run only the capabilities that reach them. A delegate does not see a `Permissions` passed to the parent's run, so pass it in [`SubAgents(shared_capabilities=[permissions, handler])`](https://pydantic.dev/docs/ai/harness/subagents/) to check delegates too.
 - Every other tool runs in every mode, unless a [rule](#rules) matches it. Gate a tool of your own with `requires_approval=True`, a [`ToolGuardrail`](https://pydantic.dev/docs/ai/harness/guardrails/), or a [`ToolCallJudge`](https://pydantic.dev/docs/ai/harness/tool-call-judge/).
 
@@ -202,6 +204,31 @@ permissions = Permissions(
 
 `parse_permission_rule(rule, verdict)` parses one string.
 
+## Protected paths
+
+`protected_paths` names paths only a person may approve a change to, such as the agent's own settings, as globs. `protected_commands` names commands that change them, such as the agent's own settings command, as words like an ask rule's `command`. Outside `'full'`, a call that changes one always asks. Writes through a `CodeMode` mount and the code of an IPython cell aren't checked against them:
+
+```python
+from pydantic_ai_harness.permissions import Permissions
+
+permissions = Permissions(
+    'auto',
+    protected_paths=['/home/me/.config/my-agent', '.git/hooks'],
+    protected_commands=['my-agent config set'],
+)
+```
+
+- A **file write** to a matching path asks. The path is matched as resolved against the working directory and, where the workspace can follow symlinks, as where it leads. A hard link isn't followed, but making one names the protected file, so that asks. A relative glob also matches the end of a path, so `.git/hooks` covers every repository's hooks. A glob that matches a folder also covers everything in it, as in `.gitignore`. Case is ignored, as macOS and Windows file systems do by default.
+- A **command** asks when one of its words names a matching path or the folder that directly holds one, as `cp x .git/` may write `.git/config`, or when it matches one of `protected_commands`, by the same word matching as an ask rule's `command`. Words are split as the shell would, so quotes and, on POSIX, backslash escapes keep a space in a path, and on Windows backslashes are separators.
+    - **Every word counts**: redirection targets, `--option=value` values, a value attached to a short option, as in `-o.pax/x` or `-vt.git/hooks`, a PowerShell parameter's `-Path:value`, and the parts of an interpreter's one-liner, as in `python -c "open('.pax/x', 'w')"`. So do the words of a script a shell runs with `-c`, as in `sh -c '...'`, or one `eval` runs. `~` and environment variables are expanded as in this process, except `$PWD`, which is the working directory, so a variable the shell sets differently, as `Shell(env=...)` can, is not seen. A recursive `**/` may stand for any folders, none included, as in zsh or with bash's `globstar`.
+    - **Wildcards and braces**: a word with wildcards, such as `.git/hook?/pre-commit` or `.pa[x]/x`, asks when a path it could expand to matches, and on POSIX braces are expanded, as in `.pa{x,y}/x`. As in POSIX shells by default, a wildcard doesn't match a name's leading `.`, so `cp dist/* out/` runs while `cp dist/.* out/` asks, but a pattern's group, such as bash's `@(...)` or zsh's `*(D)`, may match one. On Windows, PowerShell's wildcards match a leading `.`, so any wildcard may.
+    - **A command that can't be checked asks**: one too long, one whose words expand to too much text, one nesting scripts too deep, one with a word holding too many short options or wildcards, or braces that expand to too many words, or with too many words holding a wildcard, one with a wildcard that could expand to `.` or `..`, such as `.*`, as it changes where the rest of the path leads, and one that mentions an option letting wildcards match a leading `.`, such as `dotglob`, `GLOBIGNORE` or zsh's `globdots`, as a persistent shell keeps it for the commands after. Inside a durable run, where a replay may run in a process with another environment, nothing is expanded, so a command with a word that would need it asks too.
+    - **Reading commands run**: a command made only of programs that read the files they name (`cat`, `grep`, `head`, `ls`, and a few more), run by name rather than by a path such as `./cat` and without redirection.
+    - **Not seen**: a program that walks into folders itself, as `find . -delete` or `rm -r` on a folder above one does, a path a command builds at run time, as with `cd .git && ...`, a relative path in a folder an earlier approved `cd` left a persistent shell (`Shell(persist_cwd=True)`) in, a `$(...)` substitution, a variable the command sets itself, or a script the agent wrote, and an option letting wildcards match a leading `.` that was set some other way, as by a shell's rc file or an earlier command a person approved.
+- A rule's allow does not let such a call run, and a rule's deny still refuses it. The call is held as soon as its arguments are valid, before a tool registered with `requires_approval=True` or another capability defers it. The held request's `PermissionRequest.person_only` is `True`, its `protected_matches` lists each `ProtectedMatch`, a glob of `protected_paths` with the location it matched (for a command, maybe the folder holding a protected path or where a copied file would land), and an [`ApprovalReviewer`](https://pydantic.dev/docs/ai/harness/approval-reviewer/) never reviews it. A `PermissionDecision(remember=True)` doesn't cover later calls either, so a person approves each one.
+
+The check is best effort, by the command's text. It keeps an agent from changing these paths without a person noticing, and is not a sandbox: use [one](https://pydantic.dev/docs/ai/core-concepts/workspace/) when the agent must not reach a path.
+
 ## Changing the mode during a run
 
 `mode` can be a function of the run context. It is read on every call, so an application can switch modes while a run is going, and the run's next call follows the new mode:
@@ -220,7 +247,7 @@ permissions = Permissions(lambda ctx: current)
 | Attribute | Value |
 | --- | --- |
 | `permissions.decision` | `allow`, `ask`, or `deny` |
-| `permissions.source` | what decided: `rule`, `mode`, `approved` (a held call a person approved), or `remembered` (an approval given with `remember=True`) |
+| `permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved), or `remembered` (an approval given with `remember=True`) |
 | `permissions.mode` | the permission mode in effect |
 | `permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
 

@@ -49,7 +49,6 @@ def test_jobs_with_write_permissions_are_found():
     jobs = {job_id for job_id, _ in _jobs_with_write_permissions()}
     assert {
         ('at-claude.yml', 'at-claude'),  # `id-token`, issues and pull requests
-        ('benchmark.yml', 'benchmarks'),  # `id-token: write`
         ('pr-guard.yml', 'guard'),  # issues and pull requests
         ('pydantic-ai-weekly-ce-audit.lock.yml', 'safe_outputs'),
     } <= jobs

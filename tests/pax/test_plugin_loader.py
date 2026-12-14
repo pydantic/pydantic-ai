@@ -1,10 +1,12 @@
 """Loading, unloading, reloading, and dispatching between turns."""
 
 import asyncio
+import gc
 import io
 import json
 import re
 import sys
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
@@ -20,6 +22,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.repo_context import AgentContextInventory
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SavedConversation
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.commands import Command, Commands
@@ -30,8 +33,10 @@ from pydantic_ai_pax.plugins import (
     NoSettings,
     Plugin,
     PluginHost,
+    SessionCatalog,
     SessionEnd,
     SessionStart,
+    Transcript,
     TurnEnd,
     TurnStart,
     load_plugin,
@@ -67,6 +72,31 @@ class Recorder(Plugin):
 """
 
 
+class Catalog(SessionCatalog):
+    """A session's own catalog, told apart by identity; these tests never read it."""
+
+    @property
+    def follows_workspace(self) -> bool:
+        raise NotImplementedError  # pragma: no cover
+
+    async def listing(self, **_: object) -> list[ConversationSummary]:
+        raise NotImplementedError  # pragma: no cover
+
+    async def saved(self, conversation_id: str) -> SavedConversation:
+        raise NotImplementedError  # pragma: no cover
+
+    async def rename(self, conversation_id: str, title: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def delete(self, conversation_id: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def fork(self, conversation_id: str) -> ConversationSummary:
+        raise NotImplementedError  # pragma: no cover
+
+    archive = unarchive = fork
+
+
 class Harness:
     def __init__(
         self,
@@ -76,6 +106,7 @@ class Harness:
         project: tuple[PluginSettings, ...] = (),
         process: ProcessPlugins[None] | None = None,
         name: str = 'one',
+        settings_overrides: dict[str, dict[str, JsonValue]] | None = None,
     ) -> None:
         """One session; with `process`, one of several live sessions joined to it, told apart by `name`."""
         self.store = process.store if process is not None else SettingsStore(tmp_path / 'config.db')
@@ -83,17 +114,28 @@ class Harness:
         self.output = io.StringIO()
         self.commands = Commands()
         self.commands.register(Command(name='help', description='Built in', handler=lambda _: ''))
+        self.conversation = Transcript()
+        self.name = name
+        self.sessions = Catalog()
         self.loader: PluginLoader[None] = PluginLoader(
             store=None if process is not None else self.store,
             process=process,
             console=Console(file=self.output, width=200),
+            conversation=self.conversation,
             commands=self.commands,
+            sessions=self.sessions,
             session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=builtin,
             project=project,
             session_id=lambda: f'conversation-{name}',
+            default_model=lambda: self.model(),
+            default_model_name=lambda: self.model(),
             live_id=name,
+            settings_overrides=settings_overrides,
         )
+
+    async def model(self) -> str:
+        return f'model-{self.name}'
 
     def write(
         self,
@@ -286,8 +328,10 @@ async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatc
     package.mkdir(parents=True)
     (package / '__init__.py').write_text('')
     (package / 'caps.py').write_text(
-        'from pydantic_ai.capabilities import Capability\n'
+        'from pydantic_ai.capabilities import AbstractCapability, Capability\n'
         'from pydantic_ai_pax.plugins import Plugin\n'
+        'class Unsigned(dict, AbstractCapability[None]):\n'
+        '    pass\n'
         'class Greeter(Capability[None]):\n'
         "    def __init__(self, *, greeting: str = 'hi') -> None:\n"
         '        super().__init__(instructions=greeting)\n'
@@ -320,6 +364,13 @@ async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatc
     )
     assert await harness.loader.command(['add', 'single', 'clai_extras.single']) == 'Added and loaded single.'
     assert len(harness.loader.capabilities()) == 3
+    with pytest.raises(PluginSettingsError, match=r'clai_extras.caps:Greeter does not take these settings'):
+        await harness.loader.command(['add', 'typo', 'clai_extras.caps:Greeter', '{"greting": "hello"}'])
+    assert 'typo' not in {plugin.id for plugin in harness.store.plugins()}
+    assert (
+        await harness.loader.command(['add', 'unsigned', 'clai_extras.caps:Unsigned']) == 'Added and loaded unsigned.'
+    )
+    assert await harness.loader.command(['remove', 'unsigned']) == 'Removed unsigned.'
     with pytest.raises(PluginError, match='neither a `Plugin` nor a capability class'):
         await harness.loader.command(['add', 'number', 'clai_extras.caps:NOT_A_PLUGIN'])
     with pytest.raises(PluginError, match='neither a `Plugin` nor a capability class'):
@@ -333,10 +384,10 @@ async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatc
             await harness.loader.command(['add', name, factory])
         assert str(legacy.value) == (
             f'Plugin {name!r}: TypeError: {factory} is an `activate(host)` function; plugins are now `Plugin`'
-            ' subclasses. See "What a plugin declares" in PLUGINS.md.'
+            ' subclasses. See "What a plugin declares" in docs/writing-plugins.md.'
         )
-    plugins_md = Path(__file__).parents[2] / 'src' / 'pydantic_ai_pax' / 'PLUGINS.md'
-    assert '\n## What a plugin declares\n' in plugins_md.read_text()
+    guide = Path(__file__).parents[2] / 'src' / 'pydantic_ai_pax' / 'docs' / 'writing-plugins.md'
+    assert '\n## What a plugin declares\n' in guide.read_text()
     with pytest.raises(PluginError, match='ModuleNotFoundError'):
         await harness.loader.command(['add', 'missing', 'clai_extras.nope'])
     listing = await harness.loader.command(['list'])
@@ -1267,7 +1318,68 @@ async def test_a_process_plugin_is_built_once_and_hears_every_session(tmp_path: 
     assert 'shared stopped' not in a.text and 'shared' not in a.commands
     assert [entry.loaded for entry in b.loader.entries()] == [in_b.loaded] and 'shared' in b.commands
     await b.loader.close('eof')
-    assert a.text.count('shared stopped') == 1 and a.text.endswith('shared stopped eof\n')
+    assert 'shared stopped' not in a.text, 'b took over from closed a'
+    assert b.text.count('shared stopped') == 1 and b.text.endswith('shared stopped eof\n')
+
+
+async def test_a_process_plugin_lets_go_of_the_session_that_loaded_it_once_that_closes(tmp_path: Path) -> None:
+    a, b = two_sessions(tmp_path)
+    (a.store.plugins_dir / 'shared.py').write_text(SHARED)
+    await a.loader.load_all()
+    await b.loader.load_all()
+    [in_b] = b.loader.entries()
+    assert in_b.loaded is not None
+    host = in_b.loaded.plugin.host
+    closed = weakref.ref(a.loader)
+    await a.loader.close('exit')
+    del a
+    gc.collect()
+    assert closed() is None, 'a closed session is not kept by a process plugin it loaded'
+    await b.loader.fire(TurnEnd(text='hi', outcome='completed'))
+    assert host.session_id == 'conversation-b' and b.text == 'turn in b for conversation-b\n'
+    await b.loader.close('eof')
+    assert b.text.count('shared stopped') == 1 and b.text.endswith('shared stopped eof\n')
+
+
+async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_path: Path) -> None:
+    """The oldest live session holding the plugin takes its host, else the oldest live one."""
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    a, off, c, d, off2 = (Harness(tmp_path, process=process, name=name) for name in ('a', 'off', 'c', 'd', 'off2'))
+    off.loader.enabled = off2.loader.enabled = False
+    (a.store.plugins_dir / 'shared.py').write_text(SHARED)
+    for session in (a, off, c, d, off2):
+        await session.loader.load_all()
+    [in_a] = a.loader.entries()
+    assert in_a.loaded is not None
+    host = in_a.loaded.plugin.host
+    await a.loader.close('exit')
+    await d.loader.fire(TurnEnd(text='hi', outcome='completed'))
+    assert (c.text, d.text, off.text) == ('turn in d for conversation-d\n', '', ''), 'older holder c, not d or off'
+    assert host.status is c.loader.live_session.host.status, 'the status row follows the adopting session'
+    assert host.conversation is c.conversation and host.sessions is c.sessions
+    assert (await host.default_model(), await host.default_model_name()) == ('model-c', 'model-c')
+    await c.loader.close('exit')
+    await d.loader.close('exit')
+    host.console.print('fallback')
+    assert (off.text, off2.text) == ('', ''), 'no holder left: a session not holding the plugin lends nothing'
+    assert host.conversation is not off.conversation and host.status is not off.loader.live_session.host.status
+    assert (await host.complete('/'), host.command_menu('help'), host.sessions) == ([], None, None), (
+        'nor commands or catalog'
+    )
+    assert await host.default_model() == 'model-off', 'routed attributes fall back to the oldest live session'
+    e = Harness(tmp_path, process=process, name='e')
+    await e.loader.load_all()
+    host.console.print('back')
+    assert (e.text, off.text) == ('back\n', ''), 'a session that loads it takes the host back'
+    assert host.conversation is e.conversation
+    assert [completion.text for completion in await host.complete('/he')] == ['help']
+    assert host.sessions is e.sessions and await host.default_model() == 'model-e'
+    closed = tuple(weakref.ref(s.loader) for s in (c, d, off2, off, e))
+    for s in (off2, off, e):
+        await s.loader.close('eof')
+    del a, off, c, d, off2, e, s, session, in_a, host
+    gc.collect()
+    assert [ref() for ref in closed] == [None] * 5, 'process keeps no closed session'
 
 
 async def test_live_sessions_tell_listeners_when_one_joins_or_leaves(tmp_path: Path) -> None:
@@ -1410,6 +1522,7 @@ async def test_one_session_ends_its_own_plugins_before_the_process_ones(tmp_path
     harness.write('alpha')
     (harness.store.plugins_dir / 'shared.py').write_text(SHARED)
     await harness.loader.load_all()
+    assert harness.loader.live_session.idle, 'without an idle check, a session is idle when not busy'
     await harness.loader.close('exit')
     assert harness.text.index('alpha stopped exit') < harness.text.index('shared stopped exit')
 
@@ -1439,7 +1552,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             host.send_input('typed')
             host.submit_prompt('submitted')
             host.interrupt()
-            calls.append(f'{host.workspace.name} {host.setting("theme")} {host.tasks}')
+            calls.append(f'{host.workspace.name} {host.setting("theme")} {host.tasks} {host.idle}')
             assert await host.resolve_model('chosen') == f'{host.workspace.name}:chosen'
             assert host.model_settings('chosen') == {'temperature': 0.1 if host.workspace.name == 'a' else 0.2}
 
@@ -1466,6 +1579,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             setting=lambda key: f'{name}-{key}',
             workspace=lambda: tmp_path / name,
             running=lambda: name == 'b',
+            idle=lambda: name == 'a',
             live_id=name,
             resolve_model=resolve_model,
             model_settings=lambda model: ModelSettings(temperature=0.1 if name == 'a' else 0.2),
@@ -1475,7 +1589,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
     await a.load_all()
     await b.load_all()
     await b.fire(TurnEnd(text='hi', outcome='completed'))
-    assert calls == ['b send typed', 'b submit submitted', 'b interrupt', 'b b-theme None']
+    assert calls == ['b send typed', 'b submit submitted', 'b interrupt', 'b b-theme None False']
     calls.clear()
     with handling(a.live_session):
         live = a.entries()[0].loaded
@@ -1485,6 +1599,8 @@ async def test_a_process_plugin_follows_the_session_being_handled(
         assert live.plugin.host.model_settings('chosen') == {'temperature': 0.1}
     other = process.live.get('b')
     assert (other.running, other.workspace, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)
+    assert a.live_session.idle and not other.idle
+    assert live.plugin.host.idle and not live.plugin.host.process_idle, 'a is idle, b is not'
     assert other.conversation is not a.live_session.conversation and other.status is not a.live_session.status
     other.send_input('hi')
     assert other.interrupt() and calls == ['b send hi', 'b interrupt']
@@ -1787,6 +1903,105 @@ async def test_repo_context_authorizes_workspace_links_independently_of_walk_up(
     text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
     assert 'Authorized workspace link sentinel.' in text
     assert 'AGENTS.md' in text
+
+
+async def test_load_all_exclude_skips_shared_process_plugins(tmp_path: Path) -> None:
+    """`load_all(exclude=...)` does not attach an already-running process-scoped plugin."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(exist_ok=True)
+    (store.plugins_dir / 'shared.py').write_text(
+        'from pydantic_ai_pax.commands import Command\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class Shared(Plugin):\n'
+        '    scope = "process"\n'
+        '    def get_commands(self):\n'
+        '        return [Command(name="shared_cmd", description="shared", handler=lambda _: "ok")]\n'
+    )
+    process: ProcessPlugins[None] = ProcessPlugins(store=store)
+    first = Harness(tmp_path, process=process, name='first')
+    await first.loader.load_all()
+    assert 'shared_cmd' in {c.name for c in first.commands}
+
+    second = Harness(tmp_path, process=process, name='second')
+    await second.loader.load_all(exclude=('shared',))
+    assert 'shared_cmd' not in {c.name for c in second.commands}
+    assert second.loader.entries()[0].loaded is None
+
+    await second.loader.close('exit')
+    await first.loader.close('exit')
+
+
+async def test_save_settings_preserves_saved_values_under_settings_overrides(tmp_path: Path) -> None:
+    """`host.save_settings()` does not persist host-level `settings_overrides` into the shared store."""
+    saver_source = (
+        'from pydantic import BaseModel\n'
+        'from pydantic_ai_pax.commands import Command\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class SaverSettings(BaseModel):\n'
+        '    sub_agents: bool = True\n'
+        '    label: str = "default"\n'
+        'class Saver(Plugin[SaverSettings]):\n'
+        '    def get_commands(self):\n'
+        '        def _save(args: list[str]) -> str:\n'
+        '            self.host.save_settings(self.settings.model_copy(update={"label": args[0]}))\n'
+        '            return f"sub={self.settings.sub_agents}"\n'
+        '        return [Command(name="save_label", description="save", handler=_save)]\n'
+    )
+
+    # Case 1: no stored declaration yet. The overridden key is omitted rather than persisted as False.
+    dir_a = tmp_path / 'a'
+    dir_a.mkdir()
+    first = Harness(dir_a, settings_overrides={'saver': {'sub_agents': False}})
+    (first.store.plugins_dir / 'saver.py').write_text(saver_source)
+    await first.loader.load_all()
+    cmd_a = first.commands.get('save_label')
+    assert cmd_a is not None and cmd_a.handler(['fresh']) == 'sub=False'
+    assert first.store.plugins()[0].settings == {'label': 'fresh'}
+    await first.loader.close('exit')
+
+    # Case 2: existing stored declaration with sub_agents=True. The overridden key stays True on save.
+    dir_b = tmp_path / 'b'
+    dir_b.mkdir()
+    second = Harness(dir_b, settings_overrides={'saver': {'sub_agents': False}})
+    (second.store.plugins_dir / 'saver.py').write_text(saver_source)
+    second.store.save_plugin(
+        PluginSettings(
+            id='saver',
+            factory='saver',
+            path=str(second.store.plugins_dir / 'saver.py'),
+            settings={'sub_agents': True, 'label': 'old'},
+        )
+    )
+    await second.loader.load_all()
+    cmd_b = second.commands.get('save_label')
+    assert cmd_b is not None and cmd_b.handler(['updated']) == 'sub=False'
+    assert second.store.plugins()[0].settings == {'sub_agents': True, 'label': 'updated'}
+    await second.loader.close('exit')
+
+    # Case 3: saving during a staged `/plugins add` preserves the staged value instead of persisting the host override.
+    dir_c = tmp_path / 'c'
+    dir_c.mkdir()
+    staged_source = (
+        'from pydantic import BaseModel\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class StagedSettings(BaseModel):\n'
+        '    sub_agents: bool = True\n'
+        '    label: str = "default"\n'
+        'class StagedSaver(Plugin[StagedSettings]):\n'
+        '    async def on_session_start(self, event):\n'
+        '        self.host.save_settings(self.settings.model_copy(update={"label": "during-add"}))\n'
+    )
+    third = Harness(dir_c, settings_overrides={'staged_saver': {'sub_agents': False}})
+    module_path = dir_c / 'staged_saver_mod.py'
+    module_path.write_text(staged_source)
+    sys.path.insert(0, str(dir_c))
+    try:
+        await third.loader.command(['add', 'staged_saver', 'staged_saver_mod:StagedSaver', '{"sub_agents": true}'])
+    finally:
+        sys.path.remove(str(dir_c))
+        sys.modules.pop('staged_saver_mod', None)
+    assert third.store.plugins()[0].settings == {'sub_agents': True, 'label': 'during-add'}
+    await third.loader.close('exit')
 
 
 async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt_out(
