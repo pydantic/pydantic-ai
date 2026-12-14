@@ -7674,9 +7674,17 @@ async def test_dbos_durability_override_capabilities_entered_inside_a_workflow(d
     builds afresh for a list without them are infrastructure, not additions. A `ToolSearch` the list supplies itself
     is an addition, refused like `run(capabilities=[ToolSearch(...)])`.
     """
-    agent = Agent(_durability_fn_model, name='durability_override_inside', capabilities=[DBOSDurability()])
+    agent = Agent(
+        TestModel(custom_output_text='Echo: Hello'), name='durability_override_inside', capabilities=[DBOSDurability()]
+    )
     bound = DBOSDurability.from_agent(agent)
     assert bound is not None
+
+    events: list[str] = []
+
+    @agent.on_event
+    async def record(ctx: RunContext[None], event: AgentStreamEvent) -> None:
+        events.append(event.event_kind)
 
     @DBOS.workflow()
     async def run_with_instrumentation() -> str:
@@ -7694,6 +7702,7 @@ async def test_dbos_durability_override_capabilities_entered_inside_a_workflow(d
             await agent.run('Hello')
 
     assert await run_with_instrumentation() == snapshot('Echo: Hello')
+    assert events
     with workflow_raises(
         UserError,
         snapshot(

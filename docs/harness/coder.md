@@ -441,7 +441,7 @@ the model should plan around its budget.
 | `agent_folders` | `None` | `agents`, in the project's and your home's `.agents`, `.claude` and `.codex` | Delegates a repository defines load only when you opt in. |
 | `task_control` | `None` | `TaskControl()` | Background tasks add tools and need a host to steer them. |
 | `DetectLoops` | `DetectLoops(repeated_call_threshold=None)` | `Coder(detect_loops=False)`, plus `DetectLoops(action='nudge', stream_channels=('thinking',))` from its `detect_loops` plugin | Rerunning tests after an edit repeats a call without looping, so `Coder` flags only calls whose results don't change. |
-| Strict mode | off for `Coder`'s tools | off for every tool and output tool | `Coder` leaves tools bound next to it alone. |
+| Strict mode | off for `Coder`'s tools | off for every tool and output tool that leaves it unset | `Coder` leaves tools bound next to it alone. |
 
 To compact like Pax, bind the chain next to `Coder`:
 
@@ -524,7 +524,7 @@ See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_
 
 ## Telemetry
 
-`Coder` emits no spans of its own. The capabilities it bundles record theirs: see the Telemetry sections of [FileSystem](filesystem.md#telemetry), [Shell](shell.md#telemetry), [Repo Context](repo-context.md#telemetry), [Subagents](subagents.md), [Tool Output Limits](tool-output-limits.md), and [Repair Tool Arguments](repair-tool-arguments.md#telemetry). Its own work is a retry guard that turns an exhausted retry budget into a failed tool call with steering, which shows in core's tool spans, and a `UserWarning` when it is used with a `FallbackModel`.
+`Coder` emits no spans of its own. The capabilities it bundles record theirs: see the Telemetry sections of [FileSystem](filesystem.md#telemetry), [Shell](shell.md#telemetry), [Repo Context](repo-context.md#telemetry), [Sub-agents](subagents.md), [Tool Output Limits](tool-output-limits.md), and [Repair Tool Arguments](repair-tool-arguments.md#telemetry). Its own work is a retry guard that turns an exhausted retry budget into a failed tool call with steering, which shows in core's tool spans, and a `UserWarning` when it is used with a `FallbackModel`.
 
 `BenchmarkInstructions` adds no spans either: on an instrumented run its guidance appears with the other instructions.
 
