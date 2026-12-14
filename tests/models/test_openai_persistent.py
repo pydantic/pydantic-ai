@@ -162,7 +162,7 @@ async def test_persistent_reasoning_background(allow_model_requests: None):
     queued.background = True
     done = response_message(_output())
     done.background = True
-    client = cast(AsyncOpenAI, MockOpenAIResponses(response=queued, retrieve_responses=[done]))
+    client = MockOpenAIResponses.create_mock(queued, retrieve_responses=[done])
     model = _model(client)
     settings = DEADLINE | {'openai_background': True}
 
@@ -175,6 +175,24 @@ async def test_persistent_reasoning_background(allow_model_requests: None):
 
     sent = await _replayed_input([START, merged, FOLLOW], DEADLINE | {'openai_store': False})
     assert [item for item in sent if item.get('type') in TIMING_TYPES] == TIMING
+
+
+async def test_persistent_reasoning_overrides_unified_thinking(allow_model_requests: None):
+    """An agent-level deadline beats a run's unified `thinking`, with a warning, and no effort is sent."""
+    answer = responses.ResponseOutputMessage(
+        id='msg_1',
+        content=[responses.ResponseOutputText(text='ok', type='output_text', annotations=[])],
+        role='assistant',
+        status='completed',
+        type='message',
+    )
+    client = MockOpenAIResponses.create_mock(response_message([answer]))
+    agent = Agent(_model(client), model_settings=DEADLINE)
+    with pytest.warns(UserWarning, match='`openai_reasoning_deadline` from .* takes precedence over `thinking=.high.`'):
+        await agent.run('start', model_settings={'thinking': 'high'})
+    reasoning = get_mock_responses_kwargs(client)[0]['reasoning']
+    assert reasoning['experimental'] == {'persistent': {'deadline': '24h'}}
+    assert 'effort' not in reasoning
 
 
 @pytest.mark.parametrize(
@@ -230,8 +248,8 @@ async def test_persistent_reasoning_live(allow_model_requests: None, openai_api_
     assert all('effort' not in body['reasoning'] for body in bodies)
     assert all({'type': 'clock'} in body['tools'] for body in bodies)
     assert all(body['store'] is False for body in bodies)
-    replayed = [item for item in bodies[-1]['input'] if item.get('type') in TIMING_TYPES]
-    assert replayed == first_run
+    for body, history in [(bodies[1], messages[:2]), (bodies[-1], messages)]:
+        assert [item for item in body['input'] if item.get('type') in TIMING_TYPES] == _timing_items(history)
 
 
 @pytest.mark.vcr
