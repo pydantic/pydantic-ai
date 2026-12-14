@@ -862,7 +862,7 @@ Available sub-agents:
             "(AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
             in text
         )
-        assert 'that it loads as instructions' not in text
+        assert 'that were loaded as instructions' not in text
 
     async def test_the_sentence_names_only_the_files_loaded_as_instructions_when_one_is_withheld(
         self, tmp_path: Path
@@ -878,7 +878,7 @@ Available sub-agents:
         await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
         assert model.last_model_request_parameters is not None
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
-        assert "if any, that it loads as instructions are already in your context; don't search for them." in text
+        assert "that were loaded as instructions are already in your context; don't search for them." in text
         assert "if any, are already in your context; don't search for them." not in text
 
     async def test_a_delegate_below_operator_authority_is_not_told_the_instruction_files_are_loaded(
@@ -931,9 +931,7 @@ Available sub-agents:
         # `Sequence` subclass, so `text` is a `str`.
         match run_guidance.get_instructions():
             case [str() as text, *_]:
-                assert (
-                    "if any, that it loads as instructions are already in your context; don't search for them." in text
-                )
+                assert "that were loaded as instructions are already in your context; don't search for them." in text
             case instructions:  # pragma: no cover
                 raise AssertionError(f'expected the guidance sentence first, got {instructions!r}')
 
@@ -951,7 +949,7 @@ Available sub-agents:
             "(AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
             in text
         )
-        assert 'that it loads as instructions' not in text
+        assert 'that were loaded as instructions' not in text
 
     async def test_instructions_name_the_configured_instruction_files(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])

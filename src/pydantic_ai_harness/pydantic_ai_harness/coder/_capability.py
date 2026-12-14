@@ -167,38 +167,38 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
     When there are any, they can differ between models, so running on a `FallbackModel` gets a warning.
     """
     withheld_guidance: tuple[str, str] | None = None
-    """The same two texts with the instruction-file sentence naming only the files loaded as instructions.
+    """The same two texts with the instruction-file sentence naming only the files that were loaded as instructions.
 
     For an `'operator'` run whose workspace sets a `path_authority` zone below `'operator'`, which may withhold a configured file or send it as data. `None`
     when the texts carry no such sentence.
     """
     delegate: bool = False
-    lowered: bool = False
-    withheld: bool = False
 
     def __post_init__(self) -> None:
         self.id = 'coder_instructions'
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
-        guidance, delegated_guidance = (
-            self.bare_guidance
-            if self.lowered and self.bare_guidance
-            else self.withheld_guidance
-            if self.withheld and self.withheld_guidance
-            else (self.guidance, self.delegated_guidance)
-        )
-        return [delegated_guidance if self.delegate else guidance, *self.model_specific]
+        return [
+            self.delegated_guidance if self.delegate else self.guidance,
+            *self.model_specific,
+        ]
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         if self.model_specific and isinstance(ctx.model, FallbackModel):
             # Python's default warning filter shows this once per process: it's raised from one line.
             warnings.warn(_FALLBACK_MODEL_WARNING, UserWarning, stacklevel=1)
-        lowered = self.bare_guidance is not None and ctx.workspace.authority != 'operator'
-        withheld = not lowered and self.withheld_guidance is not None and self._withholds(ctx.workspace)
+        pair = (
+            self.bare_guidance
+            if self.bare_guidance is not None and ctx.workspace.authority != 'operator'
+            else self.withheld_guidance
+            if self.withheld_guidance is not None and self._withholds(ctx.workspace)
+            else None
+        )
         delegate = delegation_depth() > 1
-        if not lowered and not withheld and not delegate:
+        if pair is None and not delegate:
             return self
-        return replace(self, delegate=delegate, lowered=lowered, withheld=withheld)
+        guidance, delegated_guidance = pair or (self.guidance, self.delegated_guidance)
+        return replace(self, guidance=guidance, delegated_guidance=delegated_guidance, delegate=delegate)
 
     def _withholds(self, workspace: Workspace) -> bool:
         """Whether the workspace is configured with a `path_authority` zone below `'operator'`.

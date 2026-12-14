@@ -37,7 +37,10 @@ _READING = (
 _REPO_FILES = "Instruction files ({names}) for the project, if any, are already in your context; don't search for them."
 """Only when the bundled `RepoContext` autoloads instruction files."""
 
-_REPO_FILES_LOADED = "Instruction files ({names}) for the project, if any, that it loads as instructions are already in your context; don't search for them."
+_REPO_FILES_LOADED = (
+    'Instruction files ({names}) for the project that were loaded as instructions are already in your context; '
+    "don't search for them."
+)
 """The same sentence for a run where per-path authority withholds an instruction file, or sends it as data."""
 
 _NESTED_REPO_FILES = (
@@ -204,7 +207,7 @@ def repo_context_sentences(repo_context: RepoContext[AgentDepsT] | None, *, with
     The sentence for the files already in context, when it autoloads them, and the one for a subdirectory's files,
     when it inlines them on first touch. `Coder` adds these for the `RepoContext` it bundles; a host that loads
     instruction files through its own `RepoContext` calls this for the same text. Static, so it stays in the
-    cached prompt prefix. With `withheld`, the sentence names only the files it loads as instructions, for a run where
+    cached prompt prefix. With `withheld`, the sentence names only the files that were loaded as instructions, for a run where
     per-path authority keeps one from being loaded that way.
     """
     if repo_context is None:
