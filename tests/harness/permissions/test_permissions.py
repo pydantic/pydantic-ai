@@ -6,6 +6,7 @@ import glob
 import importlib.util
 import ntpath
 import re
+import time
 from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -1645,14 +1646,71 @@ class TestProtectedCommandWords:
             'bash.exe -c "echo x > .pax/settings.json"',
             'iex "Set-Content .pax\\settings.json x"',
             'Invoke-Expression "Set-Content .pax\\settings.json x"',
-            'iex iex iex iex echo hi',
             'pwsh -ExecutionPolicy Bypass -File notes.ps1',
             'pwsh -Command "echo hi"',
             'cmd /c "echo hi"',
-            'iex iex iex echo hi',
+            'iex iex iex iex echo hi',
             'pwsh -',
         ]
-        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:9]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:8]
+
+    async def test_a_windows_shell_word_repeated_is_checked_in_linear_time(self) -> None:
+        started = time.perf_counter()
+        for program in ('sh', 'cmd', 'pwsh', 'iex'):
+            assert await _held(_command(f'{program} ' * (60000 // (len(program) + 1))), workspace=_WindowsRepo()) == []
+        assert time.perf_counter() - started < 10
+
+    async def test_a_powershell_command_without_a_switch_is_checked(self) -> None:
+        """Windows PowerShell 5.1 runs the first positional argument as its `-Command`."""
+        commands = [
+            'powershell "Set-Content .pax\\settings.json x"',
+            'powershell -NoProfile "Set-Content .pax\\settings.json x"',
+            'pwsh.exe -NoLogo -ExecutionPolicy Bypass "Set-Content .pax\\settings.json x"',
+            'powershell -File build.ps1 "Set-Content .pax\\settings.json x"',
+            'powershell "echo hi"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:3]
+
+    async def test_a_powershell_command_switch_in_any_spelling_is_checked(self) -> None:
+        commands = [
+            'pwsh --command "Set-Content .pax\\settings.json x"',
+            'pwsh \u2013c "Set-Content .pax\\settings.json x"',
+            'pwsh \u2014Command "Set-Content .pax\\settings.json x"',
+            'pwsh /c "Set-Content .pax\\settings.json x"',
+            'pwsh -cwa "Set-Content .pax\\settings.json x"',
+            'pwsh -CommandWithArgs "Set-Content .pax\\settings.json x"',
+            'pwsh -cwa "echo hi"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:6]
+
+    async def test_a_windows_script_with_a_quoted_path_holding_a_space_is_checked(self) -> None:
+        commands = [
+            'powershell -c "Set-Content \'C:\\Users\\Alice Smith\\.config\\pax\\x\' y"',
+            'cmd /c "echo y > \'C:\\Users\\Alice Smith\\.config\\pax\\x\'"',
+            'iex "Set-Content \'C:\\Users\\Alice Smith\\.config\\pax\\x\' y"',
+            'powershell -c "Set-Content \'C:\\Users\\Alice Smith\\.config\\other\\x\' y"',
+        ]
+        held = await _held(
+            *map(_command, commands), workspace=_WindowsRepo(), paths=['C:/Users/Alice Smith/.config/pax/*']
+        )
+        assert held == commands[:3]
+
+    async def test_only_the_documented_cmd_switches_run_a_script(self) -> None:
+        commands = [
+            'CMD /C "echo x > .pax\\y"',
+            'cmd /d /s /k "echo x > .pax\\y"',
+            'go run ./cmd -k "x .pax\\y"',
+            'cmd -c "echo x > .pax\\y"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
+    async def test_invoke_expression_evaluates_one_string(self) -> None:
+        commands = [
+            'iex "Set-Content .pax\\settings.json x"',
+            'Invoke-Expression -Command "Set-Content .pax\\settings.json x"',
+            'iex iex iex iex echo hi',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
 
     @pytest.mark.parametrize(
         'command',
