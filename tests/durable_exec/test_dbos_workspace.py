@@ -614,10 +614,9 @@ async def test_dbos_background_calls_in_a_workspace_run_get_one_unit_each(dbos: 
     assert len(units) == 3
 
 
-async def submitter(ctx: RunContext[None], label: str) -> str:
+async def submitter(ctx: RunContext[None], label: str) -> None:
     await ctx.workspace.write_text(f'{label}.txt', label)
     await ctx.submit_output('final_result', {'response': True})
-    return label
 
 
 submit_agent = Agent(
@@ -645,6 +644,61 @@ async def test_dbos_submit_output_is_refused_in_a_unit(dbos: DBOS) -> None:
         UserError, match=r'cannot be called from a tool call that runs in a durable unit.*sequential=True'
     ):
         await submit_workflow()
+
+
+hang_started: anyio.Event
+hangs_stopped: anyio.Event
+hangs_running: list[str] = []
+hangs_cancelled: list[str] = []
+
+
+async def hang(ctx: RunContext[None], label: str) -> str:
+    hangs_running.append(label)
+    if len(hangs_running) == 2:
+        hang_started.set()
+    try:
+        await anyio.sleep_forever()
+    finally:
+        hangs_cancelled.append(label)
+        if len(hangs_cancelled) == 2:
+            hangs_stopped.set()
+    raise AssertionError('unreachable')  # pragma: no cover
+
+
+hang_agent = Agent(
+    FunctionModel(
+        lambda messages, info: ModelResponse(
+            parts=[ToolCallPart('hang', {'label': label}, tool_call_id=label) for label in ('a', 'b')]
+        )
+    ),
+    name='dbos_hanging_units',
+    tools=[hang],
+    capabilities=[provider.capability(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def hang_workflow() -> str:
+    return (await hang_agent.run('go')).output
+
+
+async def test_dbos_cancelling_a_run_stops_its_units_work(dbos: DBOS) -> None:
+    """Cancelling the run stops the work running in its units, as a crash would, leaving their workflows to recovery."""
+    global hang_started, hangs_stopped
+    hang_started, hangs_stopped = anyio.Event(), anyio.Event()
+    hangs_running.clear()
+    hangs_cancelled.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        run = asyncio.create_task(hang_workflow())
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await hang_started.wait()
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await hangs_stopped.wait()
+    assert sorted(hangs_cancelled) == ['a', 'b']
 
 
 async def test_dbos_a_unit_recovered_before_its_run_reaches_it_waits_to_be_handed_its_work(

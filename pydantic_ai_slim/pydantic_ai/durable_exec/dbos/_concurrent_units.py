@@ -164,7 +164,8 @@ async def run_unit(
         return await body()
 
     handed_over = _unit_body(unit_id)
-    if not handed_over.done():
+    # Handed over once per unit until a call can be dispatched before it runs (#16537).
+    if not handed_over.done():  # pragma: no branch
         handed_over.set_result(in_unit)
 
     # Started outside the run's workflow, under the run's identity, so its steps check the same roles.

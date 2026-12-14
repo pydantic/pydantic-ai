@@ -500,3 +500,24 @@ async def test_nested_calls_run_one_at_a_time_but_not_another_run_s_calls() -> N
 
     assert (await outer.run('go')).output == 'done'
     assert modes == {'nested in outer run': 'sequential', 'inner run': 'parallel'}
+
+
+async def test_isolated_calls_run_as_usual_where_the_engine_gives_no_unit() -> None:
+    """An engine whose `dispatch_concurrent_unit` returns `None` runs a response's concurrent calls as it would anyway."""
+    ran: list[str] = []
+    agent: Agent[object, str] = Agent(
+        _calling('first', 'second'), name='isolated', capabilities=[_IsolatingDurability()]
+    )
+
+    @agent.tool_plain
+    def first() -> str:
+        ran.append('first')
+        return 'first'
+
+    @agent.tool_plain
+    def second() -> str:
+        ran.append('second')
+        return 'second'
+
+    assert (await agent.run('go')).output == 'done'
+    assert sorted(ran) == ['first', 'second']
