@@ -771,7 +771,7 @@ def test_prepare_messages_fits_tool_call_ids_to_profile_length():
 
 
 def test_prepare_messages_fits_tool_call_ids_to_restricted_characters():
-    """With `restricts_tool_call_id_characters`, IDs with a character outside `[a-zA-Z0-9_-]` are replaced, consistently.
+    """With `restricts_tool_call_id_characters`, IDs outside `[a-zA-Z0-9_-]` are replaced, consistently.
 
     A unit test because the edge cases (`.` and `:`, a non-ASCII letter, the empty ID, a `tool_call_id_length` set
     too) are about which IDs count as fitting, which the Anthropic VCR test only samples. The empty ID is kept, so the

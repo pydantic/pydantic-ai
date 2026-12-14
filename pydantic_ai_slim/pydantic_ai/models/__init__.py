@@ -2339,8 +2339,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         say the model can't read with a note naming it, and puts the tool results in each request in the order of the
         calls they answer, so the request bytes (and the provider's prompt cache) don't depend on the order a history
         happened to store them in. When the profile sets `tool_call_id_length` or `restricts_tool_call_id_characters`,
-        tool call IDs that don't fit it are replaced with stable hashes that do. When it sets `needs_json_string_tool_returns`, a successful tool return of
-        a string goes out as a `{"tool_output": ...}` JSON string field.
+        tool call IDs that don't fit it are replaced with stable hashes that do. When it sets
+        `needs_json_string_tool_returns`, a successful tool return of a string goes out as a `{"tool_output": ...}`
+        JSON string field.
 
         Subclasses normally don't need to override this; the framework calls it on the
         agent's behalf in `_agent_graph._make_request` so per-adapter message-prep code

@@ -1257,8 +1257,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         if 'restricts_tool_call_id_characters' not in profile:
             profile = merge_profile(
                 profile,
-                # The rejection of a `tool_use.id` outside `^[a-zA-Z0-9_-]+$` was reproduced on the Claude API, directly and
-                # through the Gateway, and not on the other clients (https://github.com/pydantic/pydantic-ai/issues/14062).
+                # Absent from `DEFAULT_PROFILE` on purpose: the `not in profile` check above needs it unset.
+                # The rejection of a `tool_use.id` outside `^[a-zA-Z0-9_-]+$` was reproduced on the Claude API,
+                # directly and through the Gateway, and not on the other clients:
+                # https://github.com/pydantic/pydantic-ai/issues/14062
                 AnthropicModelProfile(restricts_tool_call_id_characters=type(client) is AsyncAnthropic),
             )
         return profile
