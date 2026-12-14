@@ -1,4 +1,8 @@
-"""The built-in `spend_limits` plugin: harness `SpendLimits` from saved budgets, with totals in the status row."""
+"""The built-in `spend_limits` plugin: harness `SpendLimits` from saved budgets, with totals in the status row.
+
+Not VCR tests: `FunctionModel` stands in for the model, since what is checked is the counting, the status row and
+the settings, not a provider exchange. The declaration and settings tests make no model request at all.
+"""
 
 import io
 from collections.abc import AsyncIterator
