@@ -14,11 +14,11 @@ if TYPE_CHECKING:
     from termflow.diff import DiffRenderer, DiffTheme
     from termflow.themes import TerminalPalette
 
-_ACTIVE: ContextVar[Callable[[], str]] = ContextVar('clai_theme', default=lambda: 'default')
-_BRANDED: ContextVar[bool] = ContextVar('clai_branded', default=False)
-_LIGHT_BACKGROUND: ContextVar[str | None] = ContextVar('clai_light_background', default=None)
-_REPORTED_BACKGROUND: ContextVar[str | None] = ContextVar('clai_reported_background', default=None)
-_DIFF_BLOCKS: ContextVar[Callable[[], bool]] = ContextVar('clai_diff_blocks', default=lambda: False)
+_ACTIVE: ContextVar[Callable[[], str]] = ContextVar('pax_theme', default=lambda: 'default')
+_BRANDED: ContextVar[bool] = ContextVar('pax_branded', default=False)
+_LIGHT_BACKGROUND: ContextVar[str | None] = ContextVar('pax_light_background', default=None)
+_REPORTED_BACKGROUND: ContextVar[str | None] = ContextVar('pax_reported_background', default=None)
+_DIFF_BLOCKS: ContextVar[Callable[[], bool]] = ContextVar('pax_diff_blocks', default=lambda: False)
 
 
 def names() -> tuple[str, ...]:

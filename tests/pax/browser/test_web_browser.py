@@ -2414,3 +2414,124 @@ async def test_prompt_recall_preserves_saved_draft_until_edited(page: Page, web_
     await expect(composer).to_have_value(f'{anchor} edited')
     await page.reload()
     await expect(composer).to_have_value(f'{anchor} edited')
+
+
+async def _attach_images(page: Page, count: int, first: int = 0) -> None:
+    """Drop `count` distinct PNGs, from the `first`th, on the composer and wait for their previews."""
+    await page.get_by_role('combobox', name='Message Pax').evaluate(
+        """async (area, [first, count]) => {
+            const transfer = new DataTransfer();
+            for (let i = first; i < first + count; i++) {
+                const canvas = new OffscreenCanvas(4, 4);
+                const context = canvas.getContext('2d');
+                context.fillStyle = `rgb(${i}, 0, 0)`;
+                context.fillRect(0, 0, 4, 4);
+                const blob = await canvas.convertToBlob({ type: 'image/png' });
+                transfer.items.add(new File([blob], `red-${i}.png`, { type: 'image/png' }));
+            }
+            area.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+        }""",
+        [first, count],
+    )
+    await expect(page.get_by_role('button', name=re.compile(r'^Remove red-'))).to_have_count(count)
+
+
+async def test_attached_images_close_their_bitmaps(page: Page, web_ui: WebUI) -> None:
+    """A decoded image is closed even when it needs no redrawing."""
+    await page.add_init_script(
+        """{
+            const create = window.createImageBitmap;
+            window.claiTestBitmaps = [];
+            window.createImageBitmap = async (...args) => {
+                const bitmap = await create(...args);
+                window.claiTestBitmaps.push(bitmap);
+                return bitmap;
+            };
+        }"""
+    )
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    await _attach_images(page, 1)
+    assert await page.evaluate('window.claiTestBitmaps.map(bitmap => bitmap.width)') == [0]
+    await page.get_by_role('button', name='Remove red-0.png').click()
+
+
+async def test_fetched_prompt_images_are_cached_within_a_bound(page: Page, web_ui: WebUI) -> None:
+    """The page keeps the 32 most recently shown prompt images, fetching an evicted one again."""
+    fetched: list[str] = []
+    page.on(
+        'request', lambda request: fetched.append(request.url.rsplit('/', 1)[-1]) if '/images/' in request.url else None
+    )
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    prompts = page.locator('.user-images')
+    sent = await prompts.count()
+
+    async def show(first: int, count: int) -> list[str]:
+        """Send images `first` onwards, and the IDs this fetched."""
+        nonlocal sent
+        before = len(fetched)
+        await _attach_images(page, count, first)
+        await composer.press('Enter')
+        sent += 1
+        await expect(prompts).to_have_count(sent)
+        await expect(prompts.last.locator('img')).to_have_count(count)
+        return fetched[before:]
+
+    older = await show(0, 16)
+    newer = await show(16, 16)
+    assert len(set(older + newer)) == 32
+    # Showing the older half again fetches nothing, and makes the newer half the least recently shown.
+    assert await show(0, 16) == []
+    assert len(await show(32, 1)) == 1
+    assert await show(0, 16) == []
+    # Only images of the newer half were pushed out.
+    evicted = await show(16, 16)
+    assert evicted
+    assert set(evicted) <= set(newer)
+
+
+async def test_deleting_a_session_drops_its_unsent_draft_and_images(page: Page, web_ui: WebUI) -> None:
+    """A deleted session's composer text and images leave the page too, not only its saved draft."""
+
+    async def accept(dialog: Dialog) -> None:
+        await dialog.accept()
+
+    async def fake_delete(route: Route) -> None:
+        if route.request.method == 'DELETE':
+            await route.fulfill(status=204)
+        else:
+            await route.fallback()
+
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    # Moved, saved in Gamma's folder, opens live while Gamma is the default session.
+    await _open_draft_session(page, 'Browser Gamma')
+    await _open_draft_session(page, 'Browser Moved')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await composer.fill('moved draft')
+    await _attach_images(page, 1)
+    # Showing five others stops the page watching Moved, so Pax closes it as it archives it, and its row can be deleted.
+    for title in ('Browser Beta', 'Browser Gamma', 'Browser Delta', 'Browser Epsilon', 'Browser Lines'):
+        await _open_draft_session(page, title)
+    response = web_ui.fleet.post(f'/api/sessions/{web_ui.moved}/archive')
+    assert response.status_code == 204, response.text
+    sidebar = page.locator('.sidebar')
+    await sidebar.get_by_role('button', name='Archived', exact=True).click()
+    page.on('dialog', accept)
+    await page.route(f'**/api/sessions/{web_ui.moved}', fake_delete)
+    try:
+        row = sidebar.locator('.session').filter(has=page.get_by_text('Browser Moved', exact=True))
+        await row.hover()
+        await row.get_by_role('button', name='Session actions').click()
+        async with page.expect_response(f'**/api/sessions/{web_ui.moved}'):
+            await row.get_by_role('menu').get_by_role('button', name='Delete').click()
+    finally:
+        page.remove_listener('dialog', accept)
+        await page.unroute(f'**/api/sessions/{web_ui.moved}', fake_delete)
+    assert web_ui.fleet.post(f'/api/sessions/{web_ui.moved}/unarchive').status_code == 204
+    await sidebar.get_by_role('button', name='Projects', exact=True).click()
+    await _open_draft_session(page, 'Browser Gamma')
+    await _open_draft_session(page, 'Browser Moved')
+    await expect(composer).to_have_value('')
+    await expect(page.get_by_role('button', name=re.compile(r'^Remove red-'))).to_have_count(0)

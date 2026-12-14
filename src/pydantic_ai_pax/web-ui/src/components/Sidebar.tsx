@@ -1,7 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import { ApiError, api } from '../api'
-import { saveSessionDraft } from '../drafts'
 import { MOD } from '../platform'
 import { Logo } from './Logo'
 import type { LiveEntry, Project, SessionEntry, TaskEntry, ThemeInfo } from '../protocol'
@@ -78,6 +77,8 @@ interface Props {
   onPlugins: () => void
   onSettings: () => void
   onError: (message: string) => void
+  /** A session was deleted, so its draft and images go too. */
+  onDeleted: (id: string) => void
   /** The current session's delegated tasks, shown under it. */
   tasks: TaskEntry[]
   /** The worker open in the main pane. */
@@ -153,6 +154,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     onPlugins,
     onSettings,
     onError,
+    onDeleted,
     tasks,
     worker,
     onWorker,
@@ -490,7 +492,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
                 window.confirm(`Delete "${session.title}"? This cannot be undone.`) &&
                 void act(async () => {
                   await api.remove(session.id)
-                  saveSessionDraft(session.id, '')
+                  onDeleted(session.id)
                 })
               }
             >

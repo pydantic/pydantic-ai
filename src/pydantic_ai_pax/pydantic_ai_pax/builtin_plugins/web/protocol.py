@@ -59,7 +59,6 @@ from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, PanelIcon, Pl
 from pydantic_ai_pax.runtime.eager_timing import NESTED_CALL
 from pydantic_ai_pax.runtime.forks import failure_line
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
-from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
@@ -1180,18 +1179,14 @@ def _is_image(item: UserContent) -> TypeIs[BinaryContent]:
 
 
 def user_text(part: UserPromptPart, *, thumbnails: bool = False) -> str:
-    """A prompt's text, naming the attachments the browser does not show: images too, unless as `thumbnails`.
-
-    Notes telling the model about `/monty` cells are left out: the Monty panel shows those cells.
-    """
+    """A prompt's text, naming the attachments the browser does not show: images too, unless as `thumbnails`."""
     if isinstance(part.content, str):
         return part.content
     return '\n'.join(
         item if isinstance(item, str) else '[image]' if _is_image(item) else f'[{type(item).__name__}]'
         for item in part.content
         # A prompt sent as images alone has an empty text.
-        if not (isinstance(item, str) and (not item or item.startswith(NOTE_PREFIX)))
-        and not (thumbnails and _is_image(item))
+        if item != '' and not (thumbnails and _is_image(item))
     )
 
 
@@ -1392,6 +1387,12 @@ class EventTranslator:
         self._streamed: set[str] = set()
         """`run_code` cells already shown from their streamed part, so their call event only completes them."""
 
+    def reset(self) -> None:
+        """Forget the ended turn's parts, pending writes and streamed cells; item IDs stay unique."""
+        self._parts.clear()
+        self._writes.clear()
+        self._streamed.clear()
+
     def translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
         """The item messages `event` makes; none for an event the browser does not show."""
         messages = self._translate(event)
@@ -1424,6 +1425,7 @@ class EventTranslator:
         if isinstance(event, FunctionToolCallEvent):
             part = event.part
             if part.tool_call_id in self._streamed:
+                self._streamed.remove(part.tool_call_id)
                 return [ToolArgs(id=part.tool_call_id, args=part.args_as_json_str())]
             item = Item(id=part.tool_call_id, kind='tool', name=part.tool_name, args=part.args_as_json_str())
             return [ItemAdded(item=replace(item, state='running'))]
@@ -1438,15 +1440,14 @@ class EventTranslator:
 
     def _start(self, event: PartStartEvent) -> list[ItemMessage]:
         part = event.part
-        if isinstance(part, ToolCallPart):
-            if part.tool_name != MONTY_TOOL:
-                return []
+        if isinstance(part, ToolCallPart) and part.tool_name == MONTY_TOOL:
             self._parts[event.index] = part.tool_call_id
             self._streamed.add(part.tool_call_id)
             args = part.args if isinstance(part.args, str) else part.args_as_json_str() if part.args else ''
             item = Item(id=part.tool_call_id, kind='tool', name=MONTY_TOOL, args=args, state='running')
             return [ItemAdded(item=item)]
         if not isinstance(part, TextPart | ThinkingPart):
+            self._parts.pop(event.index, None)
             return []
         self._count += 1
         item_id = f'live{self._count}'

@@ -19,10 +19,10 @@ from pydantic_ai_pax.config.credential_store import (
     credential_lock,
     credentials_path,
     delete_credentials,
-    load_codex_credentials,
+    load_credentials,
     plugin_key_accounts,
     profile_accounts,
-    save_codex_credentials,
+    save_credentials,
 )
 from pydantic_ai_pax.models.profiles import KEY_NAME
 from pydantic_ai_pax.ui import telemetry
@@ -76,7 +76,7 @@ def save_key_connection(*, account: str, token: SecretStr | KeyReference, value:
         if isinstance(token, KeyReference) and token.name not in _load_keys():
             guidance = setup if setup is not None else f'Select a saved key again through {_setup(account)}.'
             raise UserError(f'The selected API key no longer exists. {guidance}')
-        save_codex_credentials(account=account, value=value)
+        save_credentials(account=account, value=value)
 
 
 def forget_connection(*, account: str) -> None:
@@ -120,7 +120,7 @@ def load_keys() -> dict[str, SecretStr]:
 
 
 def _load_keys() -> dict[str, SecretStr]:
-    raw = load_codex_credentials(account='api-keys')
+    raw = load_credentials(account='api-keys')
     if raw is None:
         return {}
     try:
@@ -157,7 +157,7 @@ def save_key(*, name: str, value: str, replace: bool = True) -> str:
 
 
 def _save_keys(*, keys: dict[str, SecretStr]) -> None:
-    save_codex_credentials(
+    save_credentials(
         account='api-keys', value=json.dumps({label: key.get_secret_value() for label, key in keys.items()})
     )
 
@@ -229,7 +229,7 @@ class _KeyUser:
 
 def _key_user_entry(*, account: str, is_plugin_slot: bool, name: str) -> _KeyUser | None:
     """Inspect one credential account for a reference to `name`; corrupt third-party slots are skipped."""
-    raw = load_codex_credentials(account=account)
+    raw = load_credentials(account=account)
     if raw is None:
         return None
     if is_plugin_slot:

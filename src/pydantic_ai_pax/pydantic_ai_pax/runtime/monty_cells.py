@@ -3,31 +3,36 @@
 A cell runs as a run of the session's agent whose model is scripted: it calls `run_code` once with
 the user's code and stops. So the cell gets everything the model's cells get, the session's tools,
 sandbox mounts, resource limits, and the Monty state that code mode keeps with the session, without
-a second way to drive the sandbox. The run is kept out of the conversation; the next prompt tells the
-model what the user ran, since its variables are in Monty now.
+a second way to drive the sandbox. The run is kept out of the conversation; the next prompt sends the
+model what the user ran as a `MontyCellPart`, since its variables are in Monty now.
 """
 
 import json
-from collections.abc import AsyncIterator
+import re
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    DataCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolResultSource,
     ToolReturnPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.tools import AgentDepsT
 
 MONTY_CELL = 'pax_monty_cell'
 """Run metadata marking a user's Monty cell, so observers can tell it from a turn."""
 
 RUN_CODE = 'run_code'
-NOTE_PREFIX = 'Between turns, the user ran this cell in Monty, the sandbox your `run_code` runs in'
-"""How each note to the model starts, so a UI that shows the cells already can leave the notes out."""
 NOTE_CHARS = 4_000
 """The most of a cell's result the next prompt repeats to the model."""
 
@@ -35,6 +40,37 @@ NOTE_CHARS = 4_000
 def is_monty_cell(ctx: RunContext[object]) -> bool:
     """Whether `ctx` is a run of a user's Monty cell rather than of a prompt."""
     return bool(ctx.metadata and ctx.metadata.get(MONTY_CELL))
+
+
+@dataclass(kw_only=True)
+class MontyCellPart(
+    DataCapabilityPart[str],
+    namespace='pax',
+    tag='monty_cell',
+    attributes=('outcome',),
+    note=(
+        'The accompanying {frame} holds a cell the user ran between turns in Monty, the sandbox your `run_code` runs in, '
+        'so its state is there now: its code, then what it printed and returned.'
+    ),
+):
+    """A `/monty` cell the user ran, sent before the next prompt as `run_code`'s output. Find it in history by type."""
+
+    code: str
+    outcome: Literal['failed'] | None = None
+
+
+@dataclass
+class MontyCellNotes(AbstractCapability[AgentDepsT]):
+    """Sends the cells `take` returns before a run's prompt; a turn that fails before its first request keeps them."""
+
+    take: Callable[[], list[MontyCellPart]]
+
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if cells := self.take():
+            ctx.enqueue(*cells, placement='before_prompt')
+        return request_context
 
 
 @dataclass(kw_only=True)
@@ -85,13 +121,15 @@ class MontyCell:
             lines.append(f'-> {result if isinstance(result, str) else json.dumps(result)}')
         return '\n'.join(lines)
 
-    def note(self) -> str:
-        """What the next prompt tells the model about this cell."""
+    def part(self) -> MontyCellPart:
+        """What the next prompt sends the model about this cell."""
         report = self.report()
         if len(report) > NOTE_CHARS:
             report = report[:NOTE_CHARS] + f'\n... {len(report) - NOTE_CHARS:,} more characters'
-        outcome = 'It failed' if self.failed else 'It returned'
-        return (
-            f'{NOTE_PREFIX}, so its state is there now:\n'
-            f'```python\n{self.code}\n```\n{outcome}:\n{report or "(nothing)"}'
+        fence = '`' * max([3, *(len(run) + 1 for run in re.findall('`+', self.code))])
+        return MontyCellPart(
+            content=f'{fence}python\n{self.code}\n{fence}\n{report or "(nothing)"}',
+            source=ToolResultSource(tool_name=RUN_CODE),
+            code=self.code,
+            outcome='failed' if self.failed else None,
         )

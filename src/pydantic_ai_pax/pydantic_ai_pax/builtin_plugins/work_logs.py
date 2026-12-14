@@ -1,15 +1,46 @@
 """Where the `compaction` plugin's `reset` strategy keeps the work log of each conversation a live session runs."""
 
+import hashlib
+import shutil
 from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
+import anyio.to_thread
 from pydantic import TypeAdapter
 
 from pydantic_ai import ModelMessage
-from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry, WorkLogRecord, WorkLogStore
+from pydantic_ai_harness.work_log import (
+    FileWorkLogStore,
+    InMemoryWorkLogStore,
+    WorkLogEntry,
+    WorkLogRecord,
+    WorkLogStore,
+)
+
+WORK_LOGS = 'work-logs'
+"""The `reset` strategy's work logs' folder, beside the settings database and `sessions.db`: one file per conversation."""
 
 _RECORD = TypeAdapter(WorkLogRecord)
 """Reads an entry back as a record, without the `seq` its new log assigns again."""
+
+
+def tasks_folder(folder: Path, conversation_id: str) -> Path:
+    """The folder of the work logs of the tasks a conversation started, beside its own log in `folder`."""
+    return folder / hashlib.sha256(conversation_id.encode()).hexdigest()
+
+
+async def delete_work_logs(folder: Path, conversation_id: str) -> None:
+    """Delete a conversation's work log in `folder`, and its tasks': a log holds the full results of its tool calls."""
+    log = Path(FileWorkLogStore(folder).locate(conversation_id))
+    tasks = tasks_folder(folder, conversation_id)
+
+    def delete() -> None:
+        log.unlink(missing_ok=True)
+        if tasks.is_dir():
+            shutil.rmtree(tasks)
+
+    await anyio.to_thread.run_sync(delete)
 
 
 @dataclass
