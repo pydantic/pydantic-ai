@@ -175,7 +175,7 @@ def test_completions_and_the_add_model_menu_offer_plugin_models(tmp_path: Path) 
         apply_setting=lambda key, settings: None,
         plugin_models=lambda: ('echo-test:hello',),
     )
-    completions = tuple(set_completions(['model', ''], plugin_models=context.plugin_models()))
+    completions = tuple(set_completions(['model', ''], models=context.plugin_models()))
     assert {'echo-test:', 'echo-test:hello'} <= set(completions)
     assert 'echo-test:hello' not in set_completions(['model', ''])
     menu = ModelMenu(context)
