@@ -22,7 +22,6 @@ import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
 from pathlib import Path
@@ -1935,15 +1934,13 @@ class FakeDaytonaSecrets:
     secrets: dict[str, tuple[str, str, list[str]]] = field(default_factory=dict[str, tuple[str, str, list[str]]])
     """Each secret's name, value, and hosts, by id."""
     numbers: Iterator[int] = field(default_factory=lambda: itertools.count(1))
-    created: dict[str, datetime] = field(default_factory=dict[str, datetime])
-    """When each secret `create` made was made; one added directly is old."""
+    descriptions: dict[str, str] = field(default_factory=dict[str, str])
 
     async def create(self, params: object) -> object:
 
         number = next(self.numbers)
         name, value, hosts = getattr(params, 'name'), getattr(params, 'value'), getattr(params, 'hosts')
         self.secrets[f'sec-{number}'] = (name, value, hosts)
-        self.created[f'sec-{number}'] = datetime.now(UTC)
         return SimpleNamespace(id=f'sec-{number}', name=name, placeholder=f'dtn_secret_{number}', hosts=hosts)
 
     delete_error: Exception | None = None
@@ -1956,10 +1953,13 @@ class FakeDaytonaSecrets:
         if self.secrets.pop(secret_id, None) is None:
             raise NotFoundException(status=404, reason='Not Found')
 
+    async def update(self, secret_id: str, params: object) -> None:
+        self.descriptions[secret_id] = getattr(params, 'description')
+
     async def list(self, cursor: str | None = None, name: str | None = None) -> object:
         # One secret a page, so a sweep follows the cursor.
         items = [
-            SimpleNamespace(id=id, name=n, created_at=self.created.get(id, datetime(2026, 1, 1, tzinfo=UTC)))
+            SimpleNamespace(id=id, name=n, description=self.descriptions.get(id))
             for id, (n, _, _) in self.secrets.items()
             if name is None or name in n
         ]
@@ -2118,18 +2118,16 @@ class TestDaytona:
         await provider.close(backend)
         gone, backend = await provider.create(github=GITHUB)
         await provider.close(backend)
-        account.secrets['sec-own'] = ('USER_OWN', 'x', [])
-        # Another `/workspace daytona` has made its secret but not yet labelled its sandbox.
-        account.secrets['sec-new'] = ('CLAI_GITHUB_NEW', 'gho_y', [])
-        account.created['sec-new'] = datetime.now(UTC)
+        # Each secret names its sandbox, so another's, a teammate's or a `create` still running, is never taken for it.
+        assert account.descriptions == {'sec-1': kept.id, 'sec-2': gone.id}
+        account.secrets['sec-other'] = ('CLAI_GITHUB_OTHER', 'gho_y', [])
         # Daytona deleted the second sandbox itself, as on an auto-delete timer, so only its secret is left,
         # on a later page than the first's.
-        account.created['sec-2'] -= daytona_provider.SWEEP_AFTER
         fake.purge(fake.sandboxes[1])
         await provider.delete(gone)
-        assert set(account.secrets) == {'sec-1', 'sec-own', 'sec-new'}
+        assert set(account.secrets) == {'sec-1', 'sec-other'}
         await provider.delete(kept)
-        assert set(account.secrets) == {'sec-own', 'sec-new'}
+        assert set(account.secrets) == {'sec-other'}
 
     async def test_a_failed_secret_delete_keeps_the_sandbox_for_a_retry(
         self,
@@ -3774,3 +3772,23 @@ async def test_forgetting_a_trust_never_saved_makes_no_database(tmp_path: Path) 
     folder.mkdir()
     with pytest.raises(UserError, match=r"^Could not delete this sandbox's trust in "):
         await SandboxTrustStore(folder).forget(ref)
+
+
+async def test_a_restart_saves_a_deleted_sandbox_s_recorded_trust_again(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    database = tmp_path / 'settings.db'
+    session, plugin, _ = trust_session(checkout, database, trusted=False)
+    await plugin.command(['fake'])
+    await session.prompt('go')
+    ref = history_sandbox(session.messages)
+    assert ref is not None
+    store = SandboxTrustStore(tmp_path / 'sessions.db')
+    saved = await store.lower(ref, 'operator')
+    assert saved != 'operator'
+    await plugin.command(['delete'])
+    assert await store.lower(ref, 'operator') == 'operator'
+    # Another process can't know the sandbox is gone, so resuming saves the trust the history recorded, never higher.
+    resumed, restarted, _ = trust_session(checkout, database, trusted=False, messages=session.messages)
+    await restarted.on_session_start(SessionStart(agent=resumed.agent))
+    assert await store.lower(ref, 'operator') == saved

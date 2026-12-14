@@ -9,7 +9,6 @@ basic-auth check, a wrong password 401.
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
@@ -33,10 +32,7 @@ if TYPE_CHECKING:
 KEY_NAME = 'DAYTONA_API_KEY'
 
 SECRET_PREFIX = 'CLAI_GITHUB_'
-"""How a sweep tells Pax's GitHub secrets from the organization's others."""
-
-SWEEP_AFTER = timedelta(minutes=10)
-"""How old a secret no sandbox names must be for a sweep to delete it, well past the time a `create` takes to label it."""
+"""The start of the name of each GitHub secret Pax makes."""
 
 SECRET_LABEL = 'clai-github-secret'
 """The sandbox label naming its GitHub secret, so `delete` deletes the secret too."""
@@ -113,6 +109,8 @@ class DaytonaProvider:
                 if not stand_in or stand_in == github.token:
                     # The token would sit in every command's environment.
                     raise RuntimeError('Daytona did not give the sandbox a stand-in for the GitHub token')
+                # The label finds the secret while the sandbox exists; the description, once Daytona deleted it.
+                await client.secret.update(secret.id, daytona.UpdateSecretParams(description=sandbox.id))
                 # `set_labels` replaces them all, so the harness's own label is kept.
                 await sandbox.set_labels({**sandbox.labels, SECRET_LABEL: secret.id})
         except BaseException:
@@ -169,8 +167,7 @@ class DaytonaProvider:
             try:
                 secret = (await client.get(ref.id)).labels.get(SECRET_LABEL)
             except daytona.DaytonaNotFoundError:
-                secret = None
-                await _delete_unnamed_secrets(client)
+                secret = await _secret_of(client, ref)
             # The secret goes first: its id is only in the sandbox's label, so a failure here leaves the sandbox
             # for a retry to find it by, rather than the token in the organization with nothing pointing to it.
             if secret is not None:
@@ -185,26 +182,19 @@ class DaytonaProvider:
         await DaytonaSandbox[None](client=client).destroy(ref)
 
 
-async def _delete_unnamed_secrets(client: 'daytona.AsyncDaytona') -> None:
-    """Delete every GitHub secret of Pax's older than `SWEEP_AFTER` that no sandbox's label names.
+async def _secret_of(client: 'daytona.AsyncDaytona', ref: WorkspaceRef) -> str | None:
+    """The GitHub secret `create` described with `ref`'s sandbox, found once Daytona deleted the sandbox and its label.
 
-    Such a secret is one whose sandbox Daytona deleted itself; a younger one may be a running `create`'s, not yet labelled.
+    Per the daytona 0.226.1 SDK, `secret.list` pages with `next_cursor`, and `name` filters by partial match.
     """
-    cutoff = datetime.now(UTC) - SWEEP_AFTER
-    named = {sandbox.labels.get(SECRET_LABEL) async for sandbox in client.list()}
-    unnamed: list[str] = []
     cursor: str | None = None
     while True:
         page = await client.secret.list(cursor=cursor, name=SECRET_PREFIX)
-        unnamed += [
-            secret.id
-            for secret in page.items
-            if secret.name.startswith(SECRET_PREFIX) and secret.id not in named and secret.created_at < cutoff
-        ]
+        for secret in page.items:
+            if secret.description == ref.id:
+                return secret.id
         if (cursor := page.next_cursor) is None:
-            break
-    for secret_id in unnamed:
-        await _delete_secret(client, secret_id)
+            return None
 
 
 async def _delete_secret(client: 'daytona.AsyncDaytona', secret_id: str) -> None:
