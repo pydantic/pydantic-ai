@@ -21,7 +21,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.announce_current_time import AnnounceCurrentTime
 from pydantic_ai_pax.builtin_plugins import current_time
 from pydantic_ai_pax.builtin_plugins.current_time import CurrentTimePlugin, local_zone
-from pydantic_ai_pax.plugins import PluginHost, load_plugin
+from pydantic_ai_pax.plugins import PluginHost, prepare_plugin
 
 
 def _path_to(link: Path) -> Callable[[str], Path]:
@@ -70,10 +70,10 @@ def test_without_a_zone_name_the_current_offset_is_used(
     assert local_zone() == datetime.now().astimezone().tzinfo
 
 
-def test_the_model_is_told_today_s_date_in_the_local_zone(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_the_model_is_told_today_s_date_in_the_local_zone(monkeypatch: pytest.MonkeyPatch) -> None:
     zone = timezone(timedelta(hours=-6), 'CST')
     monkeypatch.setattr(current_time, 'local_zone', lambda: zone)
-    plugin = load_plugin(
+    plugin = await prepare_plugin(
         CurrentTimePlugin[None], PluginHost(name='current_time', console=Console(file=io.StringIO()), settings={})
     )
     [capability] = plugin.capabilities

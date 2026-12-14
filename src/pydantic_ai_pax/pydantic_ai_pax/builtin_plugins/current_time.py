@@ -11,6 +11,8 @@ from datetime import datetime, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from anyio import to_thread
+
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.announce_current_time import AnnounceCurrentTime
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin
@@ -39,5 +41,10 @@ def local_zone() -> tzinfo:
 class CurrentTimePlugin(Plugin[NoSettings, DepsT]):
     """Harness `AnnounceCurrentTime` with this machine's time zone and the date, not the hour."""
 
+    zone: tzinfo
+
+    async def prepare(self) -> None:
+        self.zone = await to_thread.run_sync(local_zone)
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        return (AnnounceCurrentTime[DepsT](timezone=local_zone()),)
+        return (AnnounceCurrentTime[DepsT](timezone=self.zone),)
