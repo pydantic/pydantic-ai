@@ -26,7 +26,7 @@ from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from types import MappingProxyType, TracebackType
+from types import MappingProxyType
 from typing import Any, Literal, TypeAlias, assert_never, cast
 
 from ._json_schema import InlinedSchemaTooLargeError, InlinedValues
@@ -427,7 +427,7 @@ class FunctionSignature:
         types (e.g. both define a `User` `$def` with different structures) are handled
         by `get_conflicting_type_names` at a later stage.
         """
-        token = _inline_state.set(_InlineState())
+        token = _inline_sizes.set({})
         try:
             # Process parameter schema with its own $defs
             param_defs = parameters_schema.get('$defs', {})
@@ -445,7 +445,7 @@ class FunctionSignature:
                     return_schema, return_defs, return_referenced, name, path='Return'
                 )
         finally:
-            _inline_state.reset(token)
+            _inline_sizes.reset(token)
 
         # Merge referenced types, deduplicating structurally identical types within this signature.
         # Cross-signature collisions are handled later by get_conflicting_type_names.
@@ -621,44 +621,109 @@ _JSON_TYPE_TO_PYTHON: dict[str, str] = {
 # registering a placeholder before it walks the fields.
 _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', default=frozenset())
 
+# The size of each non-object def that inlining expands, by the schema document's `$defs` and the def's name: the
+# JSON values it expands to, or `None` past `MAX_INLINED_SCHEMA_VALUES`. Set per `from_schema` call.
+_inline_sizes: ContextVar[dict[tuple[int, str], int | None]] = ContextVar('_inline_sizes')
+
+# Keywords whose values are data, not schemas, so a `$ref` inside them is not a reference.
+_DATA_KEYWORDS = frozenset({'enum', 'const', 'default', 'examples'})
+
 
 @dataclass
-class _InlineFrame:
-    """What resolving one non-object def inline found: the part of a `_InlineState` that is local to a def."""
+class _SizeFrame:
+    """A non-object def whose expansion `_inline_size` is adding up."""
 
-    values: InlinedValues | None
-    """The size of the def: the values in it and in every def it refers to. `None` outside any def."""
+    name: str
+    values: InlinedValues
+    refs: Iterator[str]
+    """The `$ref`s in the def that are still to add."""
     cuts: set[str] = field(default_factory=set[str])
-    """The defs still being resolved that a `$ref` inside it turned into `Any`."""
-    deps: set[str] = field(default_factory=set[str])
-    """The defs it refers to, directly or through other defs."""
-    path_named: bool = False
-    """Whether an object inside it is named after the path of the `$ref`, so each `$ref` to it resolves differently."""
+    """The defs on the path that a `$ref` in the def points back at."""
 
 
-@dataclass
-class _InlineState:
-    """What one `from_schema` call knows about the non-object defs it resolved inline.
+def _is_inline_def(name: str, defs: dict[str, dict[str, Any]]) -> bool:
+    """Whether a `$ref` to the def resolves to its expansion, as `_ref_to_expr` does, and not to a named type."""
+    if name not in defs:
+        return False
+    schema = _normalize_schema_node(defs[name])
+    return '$ref' not in schema and not (schema.get('type') == 'object' and 'properties' in schema)
 
-    A def resolves once per schema document, however many `$ref`s point at it, so defs that each refer to the next
-    one twice cost one resolution each. A def whose size, the JSON values it expands to, passes
-    `MAX_INLINED_SCHEMA_VALUES` resolves to `Any`.
 
-    The bound is on each def's expansion, not on the whole signature: K references to a def under the bound render
-    K copies of it.
+def _inline_refs(name: str, defs: dict[str, dict[str, Any]]) -> Iterator[str]:
+    """The non-object defs that the def `name` refers to, once per `$ref`."""
+    stack: list[Any] = [defs[name]]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            node = cast(dict[str, Any], value)
+            ref = node.get('$ref')
+            if isinstance(ref, str) and _is_inline_def(ref.split('/')[-1], defs):
+                yield ref.split('/')[-1]
+            stack.extend(v for k, v in node.items() if k not in _DATA_KEYWORDS)
+        elif isinstance(value, list):
+            stack.extend(cast(list[Any], value))
+
+
+def _open_size_frame(
+    name: str, defs: dict[str, dict[str, Any]], tool_name: str, stack: list[_SizeFrame], path: set[str]
+) -> None:
+    """Start adding up the def `name`, counting the JSON values in it."""
+    frame = _SizeFrame(name, InlinedValues(subject=tool_name), _inline_refs(name, defs))
+    stack.append(frame)
+    path.add(name)
+    frame.values.add_copy(defs[name])
+
+
+def _next_unsized_ref(
+    frame: _SizeFrame, path: set[str], sizes: dict[tuple[int, str], int | None], document: int, tool_name: str
+) -> str | None:
+    """Add the known sizes of the `$ref`s in the def of `frame`, and return the first `$ref` that has none yet."""
+    for ref in frame.refs:
+        if ref in path:
+            frame.cuts.add(ref)
+        elif (document, ref) not in sizes:
+            return ref
+        elif (size := sizes[document, ref]) is None:
+            raise InlinedSchemaTooLargeError(tool_name)
+        else:
+            frame.values.add(size)
+    return None
+
+
+def _inline_size(root: str, defs: dict[str, dict[str, Any]], tool_name: str) -> int | None:
+    """The JSON values that a `$ref` to the non-object def `root` expands to, or `None` past the limit.
+
+    Each def is added up once per `from_schema` call, so defs that each refer to the next one twice cost one pass each,
+    and a def is not resolved before its size is known. A `$ref` back to a def still being added up counts nothing, as
+    `_ref_to_expr` resolves it to `Any`. This is a loop, not a recursion, so it nests no deeper than `_ref_to_expr`.
     """
-
-    resolved: dict[tuple[int, str, str | None], tuple[TypeExpr, int | None, set[str]]] = field(
-        default_factory=dict[tuple[int, str, str | None], tuple[TypeExpr, int | None, set[str]]]
-    )
-    """Each def's expression, size (`None` past the budget) and dependencies, by the document's `referenced_types` and
-    the def's name. A def that a still-resolving def cut short is left out: another reference would resolve it
-    differently."""
-    frame: _InlineFrame = field(default_factory=lambda: _InlineFrame(values=None))
-    """The def being resolved."""
-
-
-_inline_state: ContextVar[_InlineState] = ContextVar('_inline_state')
+    sizes = _inline_sizes.get()
+    document = id(defs)
+    if (document, root) in sizes:
+        return sizes[document, root]
+    stack: list[_SizeFrame] = []
+    path: set[str] = set()
+    try:
+        _open_size_frame(root, defs, tool_name, stack, path)
+        while stack:
+            frame = stack[-1]
+            child = _next_unsized_ref(frame, path, sizes, document, tool_name)
+            if child is not None:
+                _open_size_frame(child, defs, tool_name, stack, path)
+                continue
+            stack.pop()
+            path.discard(frame.name)
+            size = frame.values.count
+            if not stack or frame.cuts <= {frame.name}:
+                sizes[document, frame.name] = size
+            if stack:
+                stack[-1].values.add(size)
+                stack[-1].cuts |= frame.cuts - {frame.name}
+        return sizes[document, root]
+    except InlinedSchemaTooLargeError:
+        # Each def still being added up contains the one that went over.
+        sizes.update({(document, frame.name): None for frame in stack})
+        return None
 
 
 def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
@@ -839,82 +904,6 @@ def _schema_to_type_expr(
     return _type_to_expr(schema_type, schema, defs, referenced_types, tool_name, path)
 
 
-@dataclass
-class _InlineRef:
-    """A `$ref` to a non-object def, resolved inline once per def, with its size added to the def it sits in.
-
-    A context manager, not a function that calls the resolver: it is off the stack while the def's schema resolves,
-    so a chain of defs nests as deep as it does without this bookkeeping. When `values` is set, the block counts the
-    def's schema into it and resolves the schema into `expr`. `expr` is the result after the block.
-    """
-
-    name: str
-    key: tuple[int, str, str | None]
-    path: str
-    tool_name: str
-    expr: TypeExpr = field(init=False)
-    """What the `$ref` resolves to."""
-    values: InlinedValues | None = field(init=False, default=None)
-    """The def's size, when the block has to resolve it: it is not being resolved, and was not resolved before."""
-
-    def __enter__(self) -> _InlineRef:
-        resolving = _resolving_refs.get()
-        self.state = state = _inline_state.get()
-        self.outer = outer = state.frame
-        self.expr, self.size, self.deps, self.counted = _ANY, 0, set[str](), True
-        if self.name in resolving:
-            # A self-referential non-object def has no finite inline expression and no
-            # TypedDict to name, so `Any` keeps the rendered signature self-contained.
-            outer.cuts.add(self.name)
-            self.counted = False
-        elif (
-            resolved := state.resolved.get(self.key) or state.resolved.get((*self.key[:2], self.path))
-        ) is not None and resolved[2].isdisjoint(resolving):
-            self.expr, self.size, self.deps = resolved
-        else:
-            # Resolved at most once however many `$ref`s point at the def, unless a def it refers to is
-            # still being resolved: that one has to be cut here, not where this def first resolved.
-            self.values = InlinedValues(subject=self.tool_name)
-            self.inner = state.frame = _InlineFrame(values=self.values)
-            self.token = _resolving_refs.set(resolving | {self.name})
-        return self
-
-    def __exit__(
-        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
-    ) -> bool:
-        if self.values is not None and not self._resolved(self.values, exc):
-            return False
-        if self.counted:
-            outer = self.outer
-            outer.deps |= self.deps | {self.name}
-            if outer.values is not None:
-                if self.size is None:
-                    raise InlinedSchemaTooLargeError(outer.values.subject)
-                outer.values.add(self.size)
-        return True
-
-    def _resolved(self, values: InlinedValues, exc: BaseException | None) -> bool:
-        """Leave the def the block resolved, and keep what it resolved to. `False` when the block raised."""
-        _resolving_refs.reset(self.token)
-        inner, outer = self.inner, self.outer
-        self.state.frame = outer
-        if exc is None:
-            self.size = values.count
-        elif isinstance(exc, InlinedSchemaTooLargeError):
-            # Past the budget, `Any` keeps one oversized tool from failing the listing of every tool.
-            self.expr, self.size = _ANY, None
-        else:
-            return False
-        self.deps = inner.deps
-        outer.cuts |= inner.cuts - {self.name}
-        outer.path_named |= inner.path_named
-        if inner.cuts <= {self.name}:
-            # A def that names an object after the path of the `$ref` resolves the same way only from that path.
-            key = (*self.key[:2], self.path) if inner.path_named else self.key
-            self.state.resolved[key] = self.expr, self.size, self.deps
-        return True
-
-
 def _ref_to_expr(
     ref: str,
     defs: dict[str, dict[str, Any]],
@@ -934,11 +923,20 @@ def _ref_to_expr(
             # aliases, list aliases and unions as non-object defs, which would render as
             # a bare class name that is never defined, so resolve them inline instead:
             # `Literal[...]`, `int`, `list[str]`, `int | None`.
-            with _InlineRef(ref_name, (id(referenced_types), ref_name, None), path, tool_name) as inline:
-                if inline.values is not None:
-                    inline.values.add_copy(ref_schema)
-                    inline.expr = _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
-            return inline.expr
+            resolving = _resolving_refs.get()
+            if ref_name in resolving:
+                # A self-referential non-object def has no finite inline expression and no
+                # TypedDict to name, so `Any` keeps the rendered signature self-contained.
+                return _ANY
+            if _inline_size(ref_name, defs, tool_name) is None:
+                # A def that expands past the limit has no expression worth the work of building it, so `Any`
+                # keeps one oversized tool from failing the listing of every tool.
+                return _ANY
+            token = _resolving_refs.set(resolving | {ref_name})
+            try:
+                return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
+            finally:
+                _resolving_refs.reset(token)
     # Return the TypeSignature object if available, otherwise the name
     if ref_name in referenced_types:
         return referenced_types[ref_name]
@@ -1008,11 +1006,7 @@ def _object_to_expr(
         # Use `title` from the schema if available and is a valid Python identifier
         # (preserves real class names like `User`), otherwise fall back to a path-based name
         title = schema.get('title')
-        if title and title.isidentifier():
-            td_name = title
-        else:
-            td_name = _path_to_typename(tool_name, path)
-            _inline_state.get().frame.path_named = True
+        td_name = title if title and title.isidentifier() else _path_to_typename(tool_name, path)
         if td_name not in referenced_types:
             _build_and_register_type(td_name, schema, defs, referenced_types, tool_name, path)
         return referenced_types[td_name]
@@ -1105,12 +1099,7 @@ def _build_and_register_type(
     """
     placeholder = TypeSignature(name=name)
     referenced_types[name] = placeholder
-    # An object def is one named type however many places refer to it, so it adds nothing to the def it sits in.
-    state = _inline_state.get()
-    outer = state.frame
-    state.frame = _InlineFrame(values=None)
     built = _build_type_signature(name, schema, defs, referenced_types, tool_name, path)
-    state.frame = outer
     placeholder.fields = built.fields
     placeholder.description = built.description
     return placeholder

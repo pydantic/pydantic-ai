@@ -945,6 +945,13 @@ def test_ref_chain_of_non_object_defs_stops_expanding_at_the_budget(monkeypatch:
     over_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(10))
     assert str(over_budget.params['x'].type) == 'Any | None'
 
+    # A def that refers to one already known to pass the limit passes it too.
+    schema = _chain_of_non_object_defs(10)
+    schema['$defs']['E'] = {'anyOf': [{'$ref': '#/$defs/D2'}, {'type': 'null'}]}
+    schema['properties']['y'] = {'$ref': '#/$defs/E'}
+    sig = FunctionSignature.from_schema(name='chain', parameters_schema=schema)
+    assert str(sig.params['y'].type) == 'Any | None'
+
 
 def test_shared_non_object_def_is_not_charged_per_reference(monkeypatch: pytest.MonkeyPatch):
     """A def many properties refer to costs its own size once, so the budget does not turn the last ones into `Any`."""
@@ -1073,6 +1080,74 @@ class ToolOG(TypedDict):
 class ToolFirst(TypedDict):
     a: NotRequired[int]\
 """,
+            ],
+        )
+    )
+
+
+def test_object_named_for_one_reference_is_not_reused_by_another_through_a_def_that_refers_to_it():
+    """A def that refers to a def with an untitled object is resolved for each reference, as the object is named for it."""
+    items = {'type': 'array', 'items': {'type': 'object', 'properties': {'a': {'type': 'integer'}}}}
+    assert _rendered_with_types(
+        {
+            'type': 'object',
+            'properties': {
+                'p': {'anyOf': [{'$ref': '#/$defs/L'}, {'$ref': '#/$defs/P'}]},
+                'q': {'$ref': '#/$defs/P'},
+            },
+            '$defs': {'L': items, 'P': {'anyOf': [{'$ref': '#/$defs/L'}, {'type': 'null'}]}},
+        }
+    ) == snapshot(
+        (
+            """\
+def tool(*, p: list[ToolPitem] | list[ToolPitem] | None | None = None, q: list[ToolQitem] | None | None = None) -> Any:
+    ...\
+""",
+            [
+                """\
+class ToolPitem(TypedDict):
+    a: NotRequired[int]\
+""",
+                """\
+class ToolQitem(TypedDict):
+    a: NotRequired[int]\
+""",
+            ],
+        )
+    )
+
+
+def test_refs_to_defs_that_are_not_expanded_add_nothing_to_a_def():
+    """A `$ref` to a missing def, an object def or a def that is itself a `$ref` is a name, not an expansion."""
+    assert _rendered_with_types(
+        {
+            'type': 'object',
+            'properties': {'x': {'$ref': '#/$defs/A'}},
+            'required': ['x'],
+            '$defs': {
+                'A': {
+                    'anyOf': [
+                        {'$ref': '#/$defs/Missing'},
+                        {'$ref': '#/$defs/Obj'},
+                        {'$ref': '#/$defs/Alias'},
+                        {'type': 'null'},
+                    ]
+                },
+                'Alias': {'$ref': '#/$defs/Obj'},
+                'Obj': {'type': 'object', 'properties': {'a': {'type': 'integer'}}},
+            },
+        }
+    ) == snapshot(
+        (
+            """\
+def tool(*, x: Missing | Obj | Alias | None) -> Any:
+    ...\
+""",
+            [
+                """\
+class Obj(TypedDict):
+    a: NotRequired[int]\
+"""
             ],
         )
     )
