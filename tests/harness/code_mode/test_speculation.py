@@ -218,7 +218,9 @@ class TestSpeculation:
         assert log.started_during_stream == 1
         [cell] = seen
         assert cell is not None
-        assert 'search(query="alpha")' in cell.code
+        # Launched once its call streamed, before the rest of the cell did.
+        assert 'search(query="alpha")' in cell.code and 'print(a)' not in cell.code
+        assert code.startswith(cell.code)
         assert [part.tool_name for part in cell.tool_calls.values()] == ['search']
 
     async def test_renamed_parameters_launch_under_their_schema_names(self):
