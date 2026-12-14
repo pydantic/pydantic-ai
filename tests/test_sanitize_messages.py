@@ -919,7 +919,7 @@ _STRIPPED_PROVIDER_PART_STATE = Sentinel(
                 timestamp=_T,
             ),
             NativeToolSearchCallPart(
-                args={'queries': ['locate'], 'extra': 1},
+                args={'queries': ['locate'], 'extra': 1},  # pyright: ignore[reportArgumentType]
                 tool_call_id='ts_1',
                 id='ts_1',
                 provider_name='anthropic',
@@ -927,7 +927,7 @@ _STRIPPED_PROVIDER_PART_STATE = Sentinel(
             ),
             NativeToolSearchCallPart(args={'queries': ['unanswered']}, tool_call_id='ts_0', provider_name='anthropic'),
             NativeToolSearchReturnPart(
-                content={'discovered_tools': [{'name': 'get_location'}], 'message': 'Found it.', 'extra': 1},
+                content={'discovered_tools': [{'name': 'get_location'}], 'message': 'Found it.', 'extra': 1},  # pyright: ignore[reportArgumentType]
                 tool_call_id='ts_1',
                 provider_name='anthropic',
                 provider_details={'id': 'tso_1'},
@@ -1939,7 +1939,6 @@ def test_strip_provider_part_state_resets_a_non_string_thinking_id():
         ModelResponse(parts=[ThinkingPart('Hmm.', id={'a': 1}, provider_name='openai')]),  # pyright: ignore[reportArgumentType]
         ModelRequest(parts=[UserPromptPart('Go on.')]),
     ]
-    sanitized = sanitize_messages(messages, strip_provider_part_state=True)
-    assert sanitized[0] == ModelResponse(
-        parts=[ThinkingPart('Hmm.', provider_name='openai')], timestamp=sanitized[0].timestamp
-    )
+    [response, _] = sanitize_messages(messages, strip_provider_part_state=True)
+    assert isinstance(response, ModelResponse)
+    assert response == ModelResponse(parts=[ThinkingPart('Hmm.', provider_name='openai')], timestamp=response.timestamp)
