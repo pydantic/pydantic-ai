@@ -33,7 +33,7 @@ import re
 import threading
 import unicodedata
 import warnings
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final, Literal, NewType, get_args
@@ -432,17 +432,12 @@ def escape_sealed_copies_across(texts: Sequence[str]) -> list[str]:
     brackets.
     """
     joined = ''.join(texts)
-    escapes: list[tuple[int, str]] = []
-    for start, end in _sealed_copy_tag_spans(joined):
-        escapes.append((start, '&lt;'))
-        if joined[end - 1] in '>\uff1e\ufe65':
-            escapes.append((end - 1, '&gt;'))
-    if not escapes:
+    pending = _sealed_copy_escapes(joined)
+    upcoming = next(pending, None)
+    if upcoming is None:
         return list(texts)
     escaped: list[str] = []
     offset = 0
-    pending = iter(escapes)
-    upcoming = next(pending, None)
     for text in texts:
         pieces: list[str] = []
         last = 0
@@ -457,19 +452,23 @@ def escape_sealed_copies_across(texts: Sequence[str]) -> list[str]:
     return escaped
 
 
-def _sealed_copy_tag_spans(text: str) -> list[tuple[int, int]]:
-    """Where `text` has the sealing tags of a copied seal: its `<system verified>` openers and every `</system>`."""
+def _sealed_copy_escapes(text: str) -> Iterator[tuple[int, str]]:
+    """The `(position, replacement)` bracket escapes of `text`'s copied seal: its `<system verified>` openers and `</system>`s.
+
+    Yielded one at a time, so a text with many tags isn't held in memory as a list of them.
+    """
     if not any(char in text for char in _COULD_FOLD_TO_A_TAG):
-        return []
+        return
     # Two passes, so a text with no copy keeps nothing: a candidate is folded and dropped while looking for an opener.
     if not any(_is_seal_opener(_comparable(m.group())) for m in _TAG_CANDIDATE.finditer(text)):
-        return []
-    spans: list[tuple[int, int]] = []
+        return
     for match in _TAG_CANDIDATE.finditer(text):
         folded = _comparable(match.group())
         if _is_seal_opener(folded) or _SEAL_COPY_CLOSER.match(folded):
-            spans.append(match.span())
-    return spans
+            start, end = match.span()
+            yield start, '&lt;'
+            if text[end - 1] in '>\uff1e\ufe65':
+                yield end - 1, '&gt;'
 
 
 def lookalike_note_announcement(*, system_role: bool, sealed: bool = False, omits_quoted_content: bool = False) -> str:
