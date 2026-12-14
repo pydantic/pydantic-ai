@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     TextPart,
     ThinkingPart,
     ToolCallPart,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -34,6 +35,7 @@ from pydantic_ai_pax import chat
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import LEAVE, PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.history import render_history, turn_starts
@@ -131,6 +133,25 @@ async def test_prompts_answers_thinking_and_tool_calls_render_like_a_live_turn()
     assert text.index("● grep 'needle' in 'src'") < text.index('● lookup key="value"') < text.index('found it')
     assert 'system' not in text and 'output invalid' not in text
     assert 'pondering' not in await rendered(messages, thinking=False)
+
+
+async def test_saved_shell_output_is_shown_on_resume() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
+                ShellOutputPart(
+                    command='git status',
+                    exit_code=0,
+                    content='Exit code 0\n\nstdout:\nchanged\x1b\x07\n\nstderr:\n',
+                    source=ToolResultSource(tool_name='user_shell'),
+                ),
+            ]
+        )
+    ]
+    text = await rendered(messages)
+    assert r'changed\x1b\x07' in text
+    assert text.index('$ git status') < text.index('Exit code 0') < text.index('changed')
 
 
 def saved_prior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session[None, str]:

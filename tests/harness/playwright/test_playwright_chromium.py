@@ -21,7 +21,7 @@ from typing import get_args
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
-from playwright.async_api import Browser, Error, async_playwright
+from playwright.async_api import Browser, BrowserType, Error, async_playwright
 
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai_harness.playwright import (
@@ -91,6 +91,10 @@ def server() -> Iterator[_Server]:
                 self.end_headers()
                 return
             self.send_response(200)
+            if url.path == '/reporting':
+                self.send_header('Reporting-Endpoints', f'default="http://127.0.0.1:{state.port}/refused"')
+                self.send_header('NEL', '{"report_to": "default", "max_age": 60, "failure_fraction": 1.0}')
+                self.send_header('Content-Security-Policy', "img-src 'none'; report-to default")
             if url.path in _RULE_HEADERS:
                 self.send_header('Speculation-Rules', _RULE_HEADERS[url.path])
             if url.path in _RULE_FILES:
@@ -137,10 +141,10 @@ async def _browser(
 ) -> AsyncGenerator[PlaywrightBrowserToolset[None]]:
     # `.test` names need a resolver rule inside Chromium, and the session takes no launch arguments,
     # so the rule joins the switches it launches with.
-    launch_args = toolset_module._ENFORCED_POLICY_LAUNCH_ARGS  # pyright: ignore[reportPrivateUsage]
+    launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(
         toolset_module,
-        '_ENFORCED_POLICY_LAUNCH_ARGS',
+        '_ENFORCED_POLICY_ARGS',
         (*launch_args, '--host-resolver-rules=MAP *.test 127.0.0.1'),
     )
     # Under the default policy Chromium sends `.test` names to the launch proxy, which skips that rule and dials what
@@ -399,6 +403,40 @@ async def test_another_context_is_left_alone_while_the_session_starts(server: _S
 
     assert failures == []
     assert 'theirs' not in recorded
+
+
+async def test_a_launched_browser_queues_no_report(server: _Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, _ = _urls(server, 307)
+    launched: list[Browser] = []
+    launch = BrowserType.launch
+
+    async def recording(self: BrowserType, **kwargs: object) -> Browser:
+        launched.append(browser := await launch(self, **kwargs))  # pyright: ignore[reportArgumentType]
+        return browser
+
+    monkeypatch.setattr(BrowserType, 'launch', recording)
+    # Chromium keeps the Reporting API to secure contexts.
+    launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(
+        toolset_module,
+        '_ENFORCED_POLICY_ARGS',
+        (*launch_args, f'--unsafely-treat-insecure-origin-as-secure={origin}'),
+    )
+    reports: list[object] = []
+
+    def added(event: object) -> None:
+        reports.append(event)
+
+    async with _browser(_POLICIES['allowlist'], monkeypatch) as toolset:
+        await toolset.navigate(f'{origin}/reporting?body={quote("<img src=/blocked.png>")}')
+        (page,) = [page for context in launched[0].contexts for page in context.pages if page.url.startswith(origin)]
+        cdp = await page.context.new_cdp_session(page)
+        cdp.on('Network.reportingApiReportAdded', added)
+        await cdp.send('Network.enable')  # pyright: ignore[reportUnknownMemberType]
+        # Enabling replays every report already queued.
+        await cdp.send('Network.enableReportingApi', {'enable': True})  # pyright: ignore[reportUnknownMemberType]
+
+    assert reports == []
 
 
 @pytest.mark.parametrize('attached', [False, True], ids=['launched', 'attached'])
