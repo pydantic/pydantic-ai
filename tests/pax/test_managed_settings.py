@@ -12,6 +12,7 @@ import anyio
 import logfire
 import pytest
 from logfire.testing import TestExporter
+from opentelemetry import propagate
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from pydantic import JsonValue
 
@@ -26,7 +27,6 @@ from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
-from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.cli.acp import open_acp_agent
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import config_command, refuse_locked
@@ -57,7 +57,13 @@ from pydantic_ai_pax.runtime.permissions import (
 )
 from pydantic_ai_pax.ui.rendering.status import Status
 from tests.harness.experimental.acp._wire import wire_agent
-from tests.pax.test_acp import ApprovingClient, _answered as acp_answered  # pyright: ignore[reportPrivateUsage]
+from tests.pax.cli_runner import CliRunner
+from tests.pax.test_acp import (  # noqa: F401 -- `served` and `models` are fixtures
+    ApprovingClient,
+    _answered as acp_answered,  # pyright: ignore[reportPrivateUsage]
+    models,  # pyright: ignore[reportUnusedImport]
+    served,  # pyright: ignore[reportUnusedImport]
+)
 from tests.pax.test_permissions import COMMAND, RAN, Person, calling, run, run_command
 
 LOCKED_BY = "Locked by your organization's managed settings"
@@ -203,14 +209,22 @@ def test_a_file_without_a_version_records_none(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize('euid', [0, 1000])
-@pytest.mark.parametrize('writable', [True, False])
-def test_the_file_is_locked_down_unless_a_user_can_write_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, euid: int, writable: bool
+@pytest.mark.parametrize('file_writable', [True, False])
+@pytest.mark.parametrize('folder_writable', [True, False])
+def test_the_file_is_locked_down_unless_a_user_can_write_it_or_its_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, euid: int, file_writable: bool, folder_writable: bool
 ) -> None:
+    path = write_managed(tmp_path, {})
     monkeypatch.setattr(sys, 'platform', 'linux')
     monkeypatch.setattr(os, 'geteuid', lambda: euid, raising=False)
-    monkeypatch.setattr(os, 'access', answers(writable))
-    assert loaded(tmp_path, {}).locked_down is (euid == 0 or not writable)
+
+    def access(target: Path, mode: int) -> bool:
+        return file_writable if Path(target) == path else folder_writable
+
+    monkeypatch.setattr(os, 'access', access)
+    managed = load_managed_settings(path)
+    assert managed is not None
+    assert managed.locked_down is (euid == 0 or not (file_writable or folder_writable))
 
 
 def test_windows_does_not_claim_whether_the_file_is_locked_down(
@@ -349,12 +363,15 @@ def test_a_launch_option_cannot_move_a_locked_key_but_a_flag_naming_one_refuses(
     assert layer_settings(store={}, project={}, flags={'model': 'x:y'}, managed=managed).settings.model == 'x:y'
 
 
-def test_the_cli_settings_use_the_same_merge(tmp_path: Path, store: SettingsStore, point_at: PointAt) -> None:
+@pytest.mark.usefixtures('served')
+def test_a_launch_uses_the_same_merge(run_cli: CliRunner, request: pytest.FixtureRequest, point_at: PointAt) -> None:
+    launched: list[object] = request.getfixturevalue('models')
     point_at({'requirements': {'locked': ['run.request_limit']}, 'defaults': {'run.request_limit': 9, 'model': 'a:b'}})
-    assert cli._settings_for(store, model=None, request_limit=None)(ProjectSettings()).request_limit == 9  # pyright: ignore[reportPrivateUsage]
-    assert cli._settings_for(store, model='x:y', request_limit=None)(ProjectSettings()).model == 'x:y'  # pyright: ignore[reportPrivateUsage]
-    with pytest.raises(ManagedSettingsError, match='--request-limit'):
-        cli._settings_for(store, model=None, request_limit=4)(ProjectSettings())  # pyright: ignore[reportPrivateUsage]
+    run_cli('acp')
+    run_cli('-m', 'x:y', 'acp')
+    refused = run_cli('acp', '--request-limit', '4')
+    assert launched == [('a:b', 9), ('x:y', 9)]
+    assert refused.returncode != 0 and '--request-limit' in refused.stderr
 
 
 def test_launch_settings_keep_the_agent_model_unset(store: SettingsStore) -> None:
@@ -644,7 +661,8 @@ async def test_a_plain_managed_ask_is_denied_where_no_one_can_be_asked(tmp_path:
     assert denied.outcome == 'denied'
 
 
-async def test_a_managed_deny_reaches_acp_sessions(tmp_path: Path, point_at: PointAt) -> None:
+@pytest.mark.parametrize('stock', [False, True])
+async def test_a_managed_deny_reaches_acp_sessions(tmp_path: Path, point_at: PointAt, stock: bool) -> None:
     point_at({'requirements': {'permission_rules': {'deny': ['read_file(.env)']}}})
     workspace = tmp_path / 'work'
     workspace.mkdir()
@@ -661,7 +679,11 @@ async def test_a_managed_deny_reaches_acp_sessions(tmp_path: Path, point_at: Poi
         yield {0: DeltaToolCall(name='read_file', json_args=json.dumps({'path': '.env'}), tool_call_id='r1')}
 
     async with open_acp_agent(
-        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+        workspace=workspace,
+        model=FunctionModel(stream_function=stream),
+        store=store,
+        usage_limits=UsageLimits(),
+        stock=stock,
     ) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
@@ -701,6 +723,10 @@ async def test_a_plain_ask_without_a_reason_uses_the_managed_wording(tmp_path: P
     requests = DeferredToolRequests(approvals=[call], metadata={'c1': {'permissions': {'person_only': True}}})
     [plain] = plain_requests(requests)
     assert plain.reason == MANAGED_ASK
+    given = DeferredToolRequests(
+        approvals=[call], metadata={'c1': {'permissions': {'person_only': True}, 'reason': 'Why'}}
+    )
+    assert [request.reason for request in plain_requests(given)] == ['Why']
     other = DeferredToolRequests(approvals=[call], metadata={'c1': {'reason': 'x'}})
     assert plain_requests(other) == []
     malformed = DeferredToolRequests(approvals=[call], metadata={'c1': 'text'})  # pyright: ignore[reportArgumentType]
@@ -748,13 +774,19 @@ def _delegate_then_run(messages: list[ModelMessage], info: AgentInfo) -> ModelRe
 async def test_every_span_of_a_run_carries_the_managed_attributes(tmp_path: Path) -> None:
     managed = await anyio.to_thread.run_sync(loaded, tmp_path, {'version': 'v7'})
     exporter = TestExporter()
+    propagator = propagate.get_global_textmap()
     instance = logfire.configure(
         local=True,
         send_to_logfire=False,
         console=False,
+        metrics=False,
         inspect_arguments=False,
+        config_dir=tmp_path / 'logfire',
+        data_dir=tmp_path / 'logfire',
         additional_span_processors=[SimpleSpanProcessor(exporter)],
+        advanced=logfire.AdvancedOptions(emit_configuration_span=False),
     )
+    propagate.set_global_textmap(propagator)
     attributes = managed.span_attributes()
     tracing = SessionTracing(instance=instance, session_id=lambda: None, attributes=attributes)
     instrumentation = Instrumentation(
@@ -763,7 +795,10 @@ async def test_every_span_of_a_run_carries_the_managed_attributes(tmp_path: Path
         )
     )
     agent = Agent(TestModel(), deps_type=type(None), tools=[Tool(run_command)], capabilities=[tracing, instrumentation])
-    await agent.run('go')
+    try:
+        await agent.run('go')
+    finally:
+        instance.shutdown(timeout_millis=3000)
     spans = [span for span in exporter.exported_spans if span.name in {'invoke_agent agent', 'running tool'}]
     assert spans
     for span in exporter.exported_spans:
