@@ -325,7 +325,12 @@ plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeErr
 skipping `prepare`. Harness owns the trigger; do not add
 threshold math or an orchestrator in Pax. Register the usage gauge after the
 chain so yellow means the compacted request still exceeds the threshold.
-`/compact` drives the chain without the judge, regardless of threshold, keeps the result only
+With `native` on, `summarization` and no background compaction, `NativeFirst` (core `NativeCompaction`) leads the
+automatic chain. `/compact` without a focus first runs it through `host.conversation.compact_history`, not
+`compact_now`, so the provider's request carries the conversation's tools and prompt cache. That agent also holds
+the automatic chain, so `_NATIVE_ONLY` makes `NativeFirst` raise `_NotNative` when it declines, fails, or saves
+nothing, ending that compaction before the automatic chain runs; `/compact` then runs its explicit chain.
+Otherwise `/compact` drives the chain without the judge, regardless of threshold, keeps the result only
 when harness `estimate_message_tokens` (provider-reported usage) says it shrank,
 reports the saving out of the status row's `estimate_context_tokens` figure (capped at the per-message sum), and passes `runtime/agent_instrumentation.tracer()` so it is traced. Only `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` select truncation after a
