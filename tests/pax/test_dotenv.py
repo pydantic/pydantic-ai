@@ -369,6 +369,9 @@ def _plant_routes(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _routed() -> dict[str, str]:
+    # Checking the environment at entry is enough because Pax's loader is the only `.env` reader: the provider SDKs
+    # don't load one themselves. If a dependency ever reads `.env` on its own, these tests also need a fake server
+    # that asserts no request reaches a base URL from an untrusted folder.
     return {name: os.environ[name] for name in _ROUTED if name in os.environ}
 
 
