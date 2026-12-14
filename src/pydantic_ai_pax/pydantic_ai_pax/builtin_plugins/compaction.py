@@ -15,7 +15,7 @@ or with a focus, it declines to the chain.
 
 import re
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -583,12 +583,13 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         whose notice still names its tools.
         """
         self.chain = build_chain(settings, work_log=self.work_log, summarization_capabilities=self._recorder)
+        self._models = AsyncExitStack()
 
     async def prepare(self) -> None:
         if self.settings.strategy == 'reset':  # A reset calls no model: no judge leads it.
             return
         try:
-            judge = await decision_model(self.host)
+            judge = await decision_model(self.host, self._models)
         except UserError as exc:  # Compaction keeps working without relevance compaction.
             self.host.warn(f'Relevance compaction is off: {exc}')
             return
@@ -766,7 +767,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
     async def on_session_end(self, event: SessionEnd) -> None:
         self.host.status.context_window = None
         self.host.status.context_alert = False
-        await self.chain.aclose()
+        try:
+            await self.chain.aclose()
+        finally:
+            await self._models.aclose()
 
     async def _compact_natively(self, before: list[ModelMessage], model: Model | str) -> str | None:
         """`/compact` with the provider's compaction, or `None` to leave it to the chain.

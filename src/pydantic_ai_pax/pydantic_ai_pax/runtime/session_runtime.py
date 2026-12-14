@@ -511,9 +511,7 @@ def create_shell(
     )
     commands = Commands(workspace=lambda: Path(session.workspace))
     commands.register_many(
-        git_commands(
-            workspace=lambda: Path(session.workspace), model=session.resolved_model, record_usage=session.record_usage
-        )
+        git_commands(workspace=lambda: Path(session.workspace), conversation=session, record_usage=session.record_usage)
     )
     commands.register(
         Command(
