@@ -28,7 +28,15 @@ from pydantic_ai_pax.cli.self_update import Relaunch
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import AgentCapability, Plugin, PluginInfo, SessionEnd, SessionStart, loader
+from pydantic_ai_pax.plugins import (
+    AgentCapability,
+    Plugin,
+    PluginInfo,
+    SessionEnd,
+    SessionStart,
+    SessionStartReason,
+    loader,
+)
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -743,9 +751,11 @@ async def test_headless_agent_loads_the_launched_plugin_only(
     loaded_names: list[str] = []
     real_load = loader.SessionPlugins.load
 
-    async def record_load(self: loader.SessionPlugins[None], name: str, *, fresh: bool = False) -> None:
+    async def record_load(
+        self: loader.SessionPlugins[None], name: str, *, fresh: bool = False, reason: SessionStartReason = 'enabled'
+    ) -> None:
         loaded_names.append(name)
-        await real_load(self, name, fresh=fresh)
+        await real_load(self, name, fresh=fresh, reason=reason)
 
     monkeypatch.setattr(loader.SessionPlugins, 'load', record_load)
     model = TestModel(call_tools=[], custom_output_text='done')

@@ -509,7 +509,18 @@ async def test_session_start_says_why_the_plugin_loaded(tmp_path: Path) -> None:
     await harness.loader.enable('why')
     await harness.loader.reload('why')
     await harness.loader.reload_here('why')
-    assert re.findall(r'why (\w+)', harness.text) == ['startup', 'enabled', 'reloaded', 'requested']
+    # Catching up with another session's change: a reload there, or a load there.
+    await harness.loader.follow('why', again=True)
+    await harness.loader.unload('why')
+    await harness.loader.follow('why', again=False)
+    assert re.findall(r'why (\w+)', harness.text) == [
+        'startup',
+        'enabled',
+        'reloaded',
+        'requested',
+        'reloaded',
+        'enabled',
+    ]
 
 
 async def test_plugins_unloaded_during_a_turn_end_after_it(tmp_path: Path) -> None:
