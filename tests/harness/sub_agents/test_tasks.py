@@ -2384,9 +2384,8 @@ async def test_delete_waits_for_a_save_already_writing(tmp_path: Path, monkeypat
     write_bytes = anyio.Path.write_bytes
 
     async def paused(path: anyio.Path, data: bytes) -> int:
-        if not release.is_set():
-            writing.set()
-            await release.wait()
+        writing.set()
+        await release.wait()
         return await write_bytes(path, data)
 
     async with DelegationTasks(directory=tmp_path).opened() as owner:
