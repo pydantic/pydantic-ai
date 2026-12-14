@@ -551,7 +551,10 @@ def _douwebot_review(
         ),
         pytest.param(
             _douwebot_review(
-                17, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[], discussion=''), engine='opencode-refuseless'
+                17,
+                'APPROVED',
+                ReviewResult(verdict='APPROVE', comments=[], discussion=''),
+                engine='opencode-refuseless',
             ),
             False,
             '',
@@ -729,6 +732,7 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
     for caller in ('ci.yml', 'community-demand.yml', 'feature-digest.yml', 'shared/engine-refuseless.md'):
         text = (WORKFLOW.parent / caller).read_text(encoding='utf-8')
         assert "actions/setup-douwebot-tools/package-lock.json'" in text
+        assert 'cache-hit: ${{ steps.tools-restore.outputs.cache-hit }}' in text
         if caller != 'ci.yml':
             assert "github.ref == 'refs/heads/main'" in text
     warm = yaml.safe_load((WORKFLOW.parent / 'ci.yml').read_text(encoding='utf-8'))['jobs']['warm-douwebot-tools']
@@ -742,7 +746,11 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
         assert entry['resolved'].startswith('https://registry.npmjs.org/'), path
         assert entry['integrity'].startswith('sha512-'), path
     version = manifest['dependencies']['@opencode/cli']
-    assert locked['node_modules/@opencode/cli']['version'] == locked['node_modules/@opencode/cli-linux-x64']['version'] == version
+    assert (
+        locked['node_modules/@opencode/cli']['version']
+        == locked['node_modules/@opencode/cli-linux-x64']['version']
+        == version
+    )
 
 
 @pytest.mark.skipif(shutil.which('jq') is None, reason='the step reads the payload with jq')
@@ -751,9 +759,7 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
     [(None, 'true'), ({'fork': True}, 'true'), ({'fork': False}, 'false')],
     ids=['head-repo-gone', 'fork', 'same-repository'],
 )
-def test_at_claude_counts_a_gone_head_repository_as_a_fork(
-    tmp_path: Path, repo: dict[str, bool] | None, is_fork: str
-):
+def test_at_claude_counts_a_gone_head_repository_as_a_fork(tmp_path: Path, repo: dict[str, bool] | None, is_fork: str):
     """`at-claude` skips a pull request unless `get-pr-info` reports that it is not from a fork."""
     workflow = yaml.safe_load(WORKFLOW.with_name('at-claude.yml').read_text(encoding='utf-8'))
     (step,) = [step for step in workflow['jobs']['get-pr-info']['steps'] if step.get('id') == 'pr-info']

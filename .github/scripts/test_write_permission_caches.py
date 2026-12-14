@@ -19,6 +19,9 @@ from workflow_caches import GITHUB, Job, Step, Workflow, load, possible_caches a
 # `actions/stale` keeps its progress between runs in a cache, and no input turns that off.
 EXEMPT = {('stale.yml', 'stale')}
 
+# A secret other than `GITHUB_TOKEN`, however a job reaches it.
+SECRET = re.compile(r"secrets\.(?!GITHUB_TOKEN\b)|secrets\[|toJSON\(secrets|'secrets': 'inherit'")
+
 
 def _has_write(permissions: dict[str, str] | str | None) -> bool:
     if isinstance(permissions, dict):
@@ -45,13 +48,11 @@ def test_jobs_with_write_permissions_build_from_clean_caches():
 def _privileged_jobs() -> Iterator[tuple[tuple[str, str], Job]]:
     """Jobs with a write permission, and jobs that hold a secret other than `GITHUB_TOKEN`."""
     for path in sorted((GITHUB / 'workflows').glob('*.yml')):
-        raw = load(path)
-        raw_jobs = TypeAdapter(dict[str, object]).validate_python(
-            TypeAdapter(dict[str, object]).validate_python(raw)['jobs']
-        )
-        workflow = Workflow.model_validate(raw)
+        raw_workflow = TypeAdapter(dict[str, object]).validate_python(load(path))
+        raw_jobs = TypeAdapter(dict[str, object]).validate_python(raw_workflow['jobs'])
+        workflow = Workflow.model_validate(raw_workflow)
         for name, job in workflow.jobs.items():
-            holds_secret = re.search(r'secrets\.(?!GITHUB_TOKEN\b)', str(raw_jobs[name]))
+            holds_secret = SECRET.search(str(raw_jobs[name]) + str(raw_workflow.get('env', '')))
             if holds_secret or _has_write(workflow.permissions if job.permissions is None else job.permissions):
                 yield (path.name, name), job
 
