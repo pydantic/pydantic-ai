@@ -1451,8 +1451,8 @@ class TestMCPToolsetIntegration:
             with pytest.raises(UsageLimitExceeded, match='output_tokens_limit of 50'):
                 await agent.run('Hello', usage_limits=UsageLimits(output_tokens_limit=50), usage=usage)
         assert sampled == snapshot(['sampled', 'sampled'])
-        # The run's own next request still goes out: check_before_request doesn't read output_tokens (#16021).
-        assert usage == snapshot(RunUsage(output_tokens=82, input_tokens=4, requests=4, tool_calls=1))
+        # The run's own next request is refused too: `check_before_request` reads `output_tokens`.
+        assert usage == snapshot(RunUsage(output_tokens=81, input_tokens=3, requests=3, tool_calls=1))
 
     # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
     @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
