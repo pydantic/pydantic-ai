@@ -1704,6 +1704,17 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
 
+    async def test_a_windows_eval_joins_its_words_into_one_script(self) -> None:
+        commands = [
+            'eval echo x \'>\' ".pax\\settings.json"',
+            'eval \'Set-Content "C:\\Users\\Alice Smith\\.config\\pax\\x" y\'',
+            'eval echo hi',
+        ]
+        held = await _held(
+            *map(_command, commands), workspace=_WindowsRepo(), paths=['.pax', 'C:/Users/Alice Smith/.config/pax/*']
+        )
+        assert held == commands[:2]
+
     async def test_invoke_expression_evaluates_one_string(self) -> None:
         commands = [
             'iex "Set-Content .pax\\settings.json x"',
