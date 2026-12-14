@@ -7,7 +7,7 @@ pytest.importorskip('pydantic_monty')
 import io
 import json
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
@@ -32,12 +32,14 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolResultEvent,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     RetryFeedbackPart,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -79,20 +81,7 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     speculative_capabilities,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-
-
-def streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
-    """Speculative runs stream, so replay each response as one delta per part."""
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-        for index, part in enumerate(respond(messages, info).parts):
-            if isinstance(part, TextPart):
-                yield part.content
-            else:
-                assert isinstance(part, ToolCallPart)
-                yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
-
-    return FunctionModel(respond, stream_function=stream)
+from tests.pax.function_models import streamed
 
 
 def fold_agent(model: FunctionModel, counters: SpeculationCounters, root: Path) -> Agent[None, str]:
@@ -949,7 +938,7 @@ class TestWorkspaceMount:
                 for capability in speculative_capabilities(SpeculationCounters(), granted)
                 if isinstance(capability, SpeculativeExecution)
             ]
-            assert guidance(expected).strip() in speculative.get_instructions()(local_ctx)
+            assert guidance(expected).strip() in speculative.get_instructions()(local_ctx).content
 
     @pytest.mark.parametrize(
         ('rule', 'snippet', 'seen', 'phrase', 'kept'),
@@ -1098,7 +1087,7 @@ class TestWorkspaceMount:
         local_ctx = RunContext[None](
             deps=None, model=TestModel(), usage=RunUsage(), workspace=Workspace(LocalWorkspaceBackend(tmp_path))
         )
-        assert 'mounted read-only' in standalone.get_instructions()(local_ctx)
+        assert 'mounted read-only' in standalone.get_instructions()(local_ctx).content
 
     async def test_workspace_code_mode_for_run_isolates_mount_narrowing(self, tmp_path: Path) -> None:
         """Narrowing `mount_mode` via `get_wrapper_toolset` in one run does not leak into the next."""
@@ -1384,6 +1373,30 @@ class TestSandboxCallDisplay:
         # Nothing was held, so the claim reports nothing; emitting would fail, as this context has no stream.
         await show.on_event(context(), event=claimed(ready=True, elapsed_ms=1, launch_id=call.tool_call_id))
 
+    async def test_tool_return_is_unwrapped_for_sandbox_call_finished(self, tmp_path: Path) -> None:
+        """A sandbox call returning `ToolReturn` emits its unwrapped text and metadata on `SandboxCallFinishedEvent`."""
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await run_tool()'})])
+
+        agent = fold_agent(streamed(respond), SpeculationCounters(), tmp_path)
+
+        @agent.tool_plain
+        def run_tool() -> ToolReturn[str]:
+            """Return a `ToolReturn` carrying metadata."""
+            return ToolReturn('plain output', metadata={'exit_code': 3})
+
+        finished: list[SandboxCallFinishedEvent] = []
+        async with agent.run_stream_events('go') as events:
+            async for event in events:
+                if isinstance(event, SandboxCallFinishedEvent):
+                    finished.append(event)
+        [report] = finished
+        assert report.result.content == 'plain output'
+        assert report.result.metadata == {'exit_code': 3}
+
 
 async def test_guidance_mentions_raw_triple_quoted_multiline_shell_commands(tmp_path: Path) -> None:
     instructions: list[str] = []
@@ -1435,3 +1448,26 @@ async def test_run_code_multiline_shell_command_keyword_raw_string_runs(tmp_path
         for message in messages
         for part in message.parts
     )
+
+
+async def test_a_permissions_change_between_runs_appends_the_mount_guidance(tmp_path: Path) -> None:
+    """`/permissions` narrowing the mount between runs appends the new guidance rather than rewriting the prompt."""
+    held: list[PermissionMode] = ['full']
+    instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    file_system = FileSystem[object](read_only_patterns=[])
+    permissions = Permissions[object](lambda _: held[0])
+    sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
+    agent = Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)])
+    first = await agent.run('go')
+    held[0] = 'read-only'
+    second = await agent.run('again', message_history=first.all_messages())
+
+    assert instructions[0] == instructions[1]
+    assert 'mounted read-write' in (instructions[0] or '')
+    [delta] = [part for part in second.new_messages()[0].parts if isinstance(part, InstructionDeltaPart)]
+    assert 'mounted read-only' in (delta.content or '')

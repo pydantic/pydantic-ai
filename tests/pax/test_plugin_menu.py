@@ -25,6 +25,8 @@ from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.ui.menus.field_menu import is_save_and_close
 from pydantic_ai_pax.ui.menus.plugin_menu import Configure, PluginMenu, open_plugins_menu
 
+pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
+
 
 def unstyled(text: str) -> str:
     return re.sub(r'\x1b\[[0-9;]*m', '', text)

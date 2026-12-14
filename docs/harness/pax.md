@@ -33,11 +33,14 @@ Pax is batteries included, and most of what it ships is the Harness's
   rough edges of real tool use
 
 Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, and
-model and account switching. Two things it does not do by default are worth knowing. **Pax runs the agent's
-actions without asking you first**; [`Permissions`](permissions.md) is the capability that adds an
-approval step when you compose an agent yourself. And Pax works in the directory you started it in until
-you run [`/workspace`](#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
-on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with [Modal](modal-sandbox.md).
+model and account switching. Two defaults are worth knowing. **Pax runs in `/permissions auto` by default**
+(backed by harness [`Permissions`](permissions.md)): file edits and most commands run without asking, while
+commands that delete, push, rewrite history, use `sudo`, reach the network, or install packages, and changes
+to Pax's own settings, ask first (a convenience rather than a sandbox; `/permissions read-only` asks before
+every file write and command, and `/permissions full` runs everything without asking). And Pax works in the
+directory you started it in until you run [`/workspace`](#sandboxes), which starts a conversation somewhere
+isolated instead: a micro-VM on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with
+[Modal](modal-sandbox.md).
 
 
 Everything in Pax is a plugin, the coding agent included, so you can add tools,
@@ -69,8 +72,11 @@ loads that agent on its own without Pax's plugins, unless you name some with `-x
   rewind it to an earlier prompt. `pax --resume-claude` and `pax --resume-codex` continue a
   Claude Code or Codex session, tool calls and sub-agents included, on any model.
 
-Pax runs commands and edits files as you, with no sandbox and no approval step. Run it in a
-project you trust, or put it in a [sandbox](#sandboxes).
+Pax runs commands and edits files as you, outside any sandbox: by default,
+[`/permissions auto`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
+asks before commands that delete, push, rewrite history, use `sudo`, reach the network, or install
+packages, and before changes to Pax's own settings, a convenience rather than a sandbox. Run it in a
+project you trust, or in a [sandbox](#sandboxes).
 
 ## Pydantic AI, the harness SDK, `Coder`, and Pax
 
@@ -165,7 +171,7 @@ for queue ordering, Save/requeue, and Stop editing.
 
 Type `/` to see every command, or `/help` for the full list.
 
-Pax reads `AGENTS.md` (or `CLAUDE.md`) from the folder you start it in and the folders above
+Pax reads `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` (the first that exists) from the folder you start it in and the folders above
 it, then a subfolder's as it works there, and follows what they say (not yet on Windows). If
 the folder (or a parent) has a `.env` file, Pax loads it at startup.
 
@@ -173,7 +179,7 @@ The first time you start Pax in a folder, it asks whether you trust the files in
 the instruction files, skills, and agent folders it found there. Answer **Yes** for your own
 projects. **No**, the default, keeps the folder untrusted: the agent still reads, edits, and runs
 code there, and instruction files and skills reach the model as the repository's, not yours
-(agent folders still reach it as yours either way, for now). Pax remembers the answer for the
+(agent folders are not loaded at all). Pax remembers the answer for the
 whole repository, and `/trust` shows or changes it. The status row says `trusted` or `untrusted`. See
 [folder trust](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#folder-trust)
 in the reference. Even in a trusted folder, Pax gives dependency folders such as `node_modules` and `vendor`, and git
@@ -197,8 +203,9 @@ These are on from the start:
   child still raises). Separately enable a read-only `Review`
   specialist to review another directory; see [delegate models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#delegate-models-and-review-directory).
 - `ask_user`: questions from the model
-- `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
+- `repo_context`: reads `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` from the folder, its parents, and subfolders
 - `compaction`: summarises older messages, `/compact`, and `/auto-compact`
+- `current_time`: tells the model today's date in your time zone
 - `label_cross_model_history`: tells the model which earlier answers another model wrote, after `/model` or an import
 - `refinement`: `/refine`, which has the model review and revise its last answer, and `/reflect`,
   which turns session and repo-history friction into proposed `AGENTS.md`, skill, hook, or plugin edits
@@ -208,14 +215,15 @@ These are on from the start:
 - `diffs`: `/diffs`, a Git diff browser with review checkpoints and line notes for the prompt draft
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
-- `notifications`: a desktop notification when a turn finishes
-- `terminal_status`: OSC 7501 status reports, which terminals such as cmux show per pane
+- `notifications`: desktop or OSC 9 terminal notification when a turn finishes or input is needed
+- `terminal_status`: OSC 7501 status reports, OSC 0 tab titles, and OSC 9;4 tab progress
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
 conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
-and `browser` (a headless Chromium the model drives; it needs the `playwright` extra).
+`browser` (a headless Chromium the model drives; it needs the `playwright` extra),
+and `macroscope` (local Macroscope code review with `/review`).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -290,6 +298,10 @@ Press <kbd>Ctrl</kbd>+<kbd>X</kbd> <kbd>Ctrl</kbd>+<kbd>S</kbd> to turn on specu
 reads and searches the moment their line appears. A row above the status line counts how
 many early starts paid off, and the time they saved.
 
+Install Pax with the `ipython` extra and run `/set run.code_mode_backend ipython` to use a
+persistent local IPython kernel instead of the Monty sandbox. It runs Python on your machine with
+your own permissions, not in a sandbox, so it requires `/permissions full`.
+
 ![A run_code call reading files, with the Speculative Execution row showing hits](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/code-mode.png)
 
 ### Rewind a conversation
@@ -353,7 +365,12 @@ keeps the titles taken from each session's first prompt. Press <kbd>/</kbd> to s
 From your shell, `pax --resume` opens the same browser, and `pax --continue` (`-c`)
 restores the most recent session in the current directory. `/resume claude` and
 `/resume codex` continue a session you started in Claude Code or Codex, in the folder
-it ran in.
+it ran in. What that harness added to the session itself, such as Claude Code's
+`<system-reminder>` blocks or Codex's environment context, comes in as data from an
+`ImportedSource`: the model is told that harness
+added it, and it isn't sent as instructions (see
+[capability parts](../capabilities/custom.md#capability-parts)). Text you typed stays your prompt, even when it
+starts with one of those tags.
 
 When you quit, Pax prints the command that reopens the session you were in:
 
@@ -385,12 +402,16 @@ and the session to resume if you want to continue it.
 
 By default Pax works in the directory you started it in, as you. `/workspace` starts a new
 conversation somewhere else instead: a micro-VM on your own machine, with [smol](smol-sandbox.md) or [BoxLite](boxlite-sandbox.md), or
-a hosted sandbox with [E2B](e2b-sandbox.md), [boxd](boxd-sandbox.md), [Daytona](daytona-sandbox.md), [OpenSandbox](opensandbox-sandbox.md), [Modal](modal-sandbox.md), [Render](render-sandbox.md), [Sprites](sprites-sandbox.md) or [Kubernetes](kubernetes-sandbox.md). The file and shell tools are the same either way, and `!`
+a hosted sandbox with [E2B](e2b-sandbox.md), [boxd](boxd-sandbox.md), [Daytona](daytona-sandbox.md), [OpenSandbox](opensandbox-sandbox.md), [Modal](modal-sandbox.md), [Render](render-sandboxes.md), [Sprites](sprites-sandbox.md) or [Kubernetes](kubernetes-sandbox.md). The file and shell tools are the same either way, and `!`
 runs your command inside the sandbox rather than on your machine.
 
 The sandbox stands in for the launch directory for that conversation, and `/workspace delete`
 removes it when you are done. A conversation stays in the sandbox its first turn ran in, and
 forked, resumed and background copies open that same sandbox.
+
+Some hosted sandboxes have a lifetime. Modal and Render sandboxes are terminated, with their files,
+24 hours after they start. An E2B sandbox pauses after an hour, the longest E2B's Hobby plan allows:
+a turn still running then fails, and the next turn resumes the sandbox with its files.
 
 The sandbox's files take the folder trust of the folder you ran `/workspace` from: in an untrusted
 folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
@@ -442,6 +463,21 @@ Each model keeps its own settings. Change them later with `/model settings`, or 
 shortcuts: `/effort high` sets reasoning effort, and `/fast` picks the speed of Codex
 models, ultrafast by default on the models that offer it.
 
+To override the model or reasoning effort for one prompt only, include `$PROVIDER:MODEL`,
+`$PROVIDER:MODEL+EFFORT`, or a bare `+EFFORT` (for example,
+`$anthropic:claude-sonnet-4-6+high review this diff` or `+high explain this`). A bare `+EFFORT`
+counts only as the first or last word of the prompt unless a `$MODEL` word is also present. The
+override words are stripped before the prompt reaches the model, and your session model and saved
+settings stay unchanged. Words that do not resolve (such as `$PATH` or `+1`) are left as text,
+but a `$PROVIDER:MODEL` word for a provider Pax knows whose credentials are missing or signed out
+fails the turn instead of passing through.
+
+Pax also includes `orcarouter`, `refuseless`, `synthetic` (synthetic.new), and
+`deepinfra`. Use `/login PROVIDER` for an API key, then `/model PROVIDER:MODEL_ID`,
+or set the service's `PROVIDER_API_KEY` environment variable. See the
+[hosted provider reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#orcarouter-refuseless-synthetic-and-deepinfra)
+for endpoints, named accounts, and per-model overrides.
+
 ### Sign in: `/login` and `/accounts`
 
 `/login openai-codex` signs in with your ChatGPT subscription. `/login github-copilot`
@@ -490,18 +526,22 @@ Variables already set in your shell win. In a folder you do not trust, start Pax
 
 Shell commands the agent runs do not see your provider API keys.
 
-`/keys` keeps named API keys in an encrypted store. vLLM and OpenRouter connections,
+`/keys` keeps named API keys in an encrypted store. OpenAI- and Anthropic-compatible server and OpenRouter connections,
 `/login PROVIDER@PROFILE`, a model's `api_key` in `/model settings`, and plugins such as
 Linear and Notion can use a saved key by name, so you change it in one place. The names are labels: Pax does not set them as
 environment variables. Press <kbd>a</kbd> to add a key, <kbd>Enter</kbd> to replace one, <kbd>r</kbd> to rename, and
 <kbd>d</kbd> to delete. Values are never shown.
+
+In `/model settings`, choose **API Key** to select a saved key or **Add an API key**
+to name and enter a new one. Creating a key selects it for that model. Press
+<kbd>Esc</kbd> to keep the current choice, or reset the row to use the default credential.
 
 ![/keys listing saved API key names](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/keys.png)
 
 See [Models and their settings](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#models-and-their-settings),
 [Several accounts and fallback chains](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#several-accounts-and-fallback-chains),
 and [Environment variables](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#environment-variables)
-in the reference for everything else, including vLLM and OpenRouter.
+in the reference for everything else, including compatible servers and OpenRouter.
 
 ## Pax Web (alpha)
 
@@ -528,7 +568,7 @@ You can also skip Pax and use what it is built on. [`Coder`](coder.md) is a capa
 other, so adding it to an agent of your own gives that agent the same file, shell and context
 tools Pax drives, with no terminal involved:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Coder
@@ -581,7 +621,7 @@ covers everything in detail:
   [environment variables](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#environment-variables-at-a-glance),
   and [files](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#files)
 - [Models and accounts](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#models-and-accounts):
-  per-model settings, Codex, Copilot, vLLM, OpenRouter, and saved keys
+  per-model settings, Codex, Copilot, compatible servers, OpenRouter, and saved keys
 - [The prompt](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#the-prompt):
   keys, images, history, and `!` commands
 - [Sessions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sessions):

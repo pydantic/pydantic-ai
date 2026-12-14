@@ -26,6 +26,8 @@ Pydantic AI supports ten durable execution engines, plus a [builder](./backends.
 | [Azure Durable Task](../harness/azure-durable-task.md) | `pydantic-ai-harness[azure-durable-task]` | `AzureDurableTaskDurability` from `pydantic_ai_harness.azure_durable_task` |
 | [Apache Airflow](./airflow.md) | `apache-airflow-providers-common-ai` | `AgentOperator(..., durable=True)` from `airflow.providers.common.ai.operators.agent` |
 
+[Compatibility](./compatibility.md) shows which capabilities and run features each engine supports, limits or refuses, as each engine's tests check them.
+
 Temporal, DBOS, Prefect, Restate, and AWS Lambda are co-maintained by the Pydantic and vendor teams. AWS Lambda, Absurd, pgtask, and Azure Durable Task ship in [Pydantic AI Harness](../harness/index.md); Restate and Airflow ship in the engine's own package.
 
 !!! warning "One durable execution engine per agent"
@@ -135,6 +137,28 @@ An engine's own metadata key wins when a tool sets it, so a tool with `durable=F
 | [Render Workflows](../harness/render-workflows.md) | the parent task run | `'render_workflows'`, whose `False` only lets a per-run toolset through; per tool, `resolve_tool_options` can return `False` |
 
 Restate and Apache Airflow ship their own integrations; see their pages for how they wrap tools.
+
+## Waiting inside a run
+
+A run can wait for an approval or an answer without ending, through a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler that takes a resume token or [`AskUser`](../harness/ask-user.md), and it can keep work running in the background with [`BackgroundTools`](../harness/background-tools.md) or [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight]. What a wait does depends on the engine, and a capability reads it from [`ctx.durability`][pydantic_ai.tools.RunContext.durability] instead of the engine's name: [`waits_for_external_events`][pydantic_ai.tools.RunDurability.waits_for_external_events] says whether the engine records a wait for an approval or answer, and [`keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits] whether work the run has running keeps running while it waits, for an answer or for a durable sleep. Outside durable execution, both are `True`: the run waits in its own process.
+
+| Engine | Wait for an approval or answer | Work keeps running across a wait |
+|---|---|---|
+| [Temporal](./temporal.md) | Yes, until a signal resolves it | Yes |
+| [DBOS](./dbos.md) | Yes, until a DBOS message resolves it | Yes, though `ctx.in_flight` isn't available yet ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)) |
+| [Prefect](./prefect.md#waiting-for-approvals-and-answers) | Yes, until a flow run input resolves it, while the flow's process polls for it | Yes |
+| [Hatchet](./hatchet.md) | No: refused with a `UserError` ([#12975](https://github.com/pydantic/pydantic-ai/issues/12975)) | Yes, though `ctx.in_flight` isn't available yet ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)) |
+| [AWS Lambda](../harness/aws-lambda.md) | Yes, until a callback resolves it | No: waiting ends the invocation |
+| [Absurd](../harness/absurd.md#waiting-for-approvals-and-answers) | Yes, until an Absurd event resolves it | No: waiting ends the run |
+| [pgtask](../harness/pgtask.md#waiting-for-approvals-and-answers) | Yes, until a pgtask signal resolves it | No: waiting ends the run |
+| [Azure Durable Task](../harness/azure-durable-task.md) | No: refused with a `UserError`; wait in your own orchestrator instead | Yes |
+| [Render Workflows](../harness/render-workflows.md) | No: refused with a `UserError` | Yes |
+
+Where the wait is refused, end the run with [`DeferredToolRequests`](../deferred-tools.md) output and start a new run with the results, which works on every engine.
+
+On AWS Lambda, Absurd and pgtask, a wait can't be combined with background work. AWS Lambda and, by default, Absurd and pgtask run tool calls one at a time, so `BackgroundTools` runs them in the foreground. On all three, `ctx.in_flight` raises a [`UserError`][pydantic_ai.exceptions.UserError] ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)), and on Absurd and pgtask `BackgroundTools` refuses `parallel_execution_mode='parallel_ordered_events'` with one. Once `ctx.in_flight` is available on Absurd and pgtask ([#16537](https://github.com/pydantic/pydantic-ai/issues/16537)), work the run waits for will finish before the run parks, each within its tool's timeout, as parking ends the run.
+
+While a run waits, a stream consumer sees a [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent], and a [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] once the wait ends, outside durable execution and on Temporal. On DBOS, Prefect, AWS Lambda, Absurd and pgtask, the run waits without them ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)).
 
 ## Secrets in tool arguments
 
