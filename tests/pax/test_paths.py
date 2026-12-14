@@ -39,7 +39,7 @@ def test_fresh_install_uses_pax(tmp_path: Path, config: Path) -> None:
     assert not (config / 'pydantic-clai2').exists()
 
 
-@pytest.mark.parametrize('xdg', ['', 'relative-config'])
+@pytest.mark.parametrize('xdg', ['', 'relative-config', '~/config'])
 def test_empty_or_relative_config_home_falls_back_to_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, xdg: str
 ) -> None:
