@@ -37,6 +37,7 @@ from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
+from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context
 from pydantic_ai._utils import aclose_if_supported, get_union_args, is_str_dict
 from pydantic_ai.agent import Agent, EventStreamHandler
@@ -2680,8 +2681,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         response: ModelResponse | None = None
         start = AttemptStart()
         try:
-            async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
-                response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
+            async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (
+                model,
+                durable_ctx,
+            ):
+                # Added here, where the request is sent, so they're never part of the unit's recorded input.
+                model_settings = merge_request_settings(
+                    params.model_settings, await resolve_request_settings(durable_ctx, model)
+                )
+                response = await model.request(params.messages, model_settings, params.model_request_parameters)
                 mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
@@ -2725,8 +2733,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 model,
                 durable_ctx,
             ):
+                model_settings = merge_request_settings(
+                    params.model_settings, await resolve_request_settings(durable_ctx, model)
+                )
                 async with open_durable_unit_stream(
-                    model, params.messages, params.model_settings, params.model_request_parameters, durable_ctx
+                    model, params.messages, model_settings, params.model_request_parameters, durable_ctx
                 ) as streamed:
                     await consume_event_stream(
                         run_context=durable_ctx,

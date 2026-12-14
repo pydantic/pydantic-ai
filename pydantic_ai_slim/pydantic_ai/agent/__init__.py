@@ -91,6 +91,7 @@ from .._output import OutputToolset
 from .._run_context import (
     RealtimeEventBuffer,
     check_realtime_durability,
+    current_enclosing_runs,
     dispatch_event_stream,
     find_durability,
     set_current_run_context,
@@ -2320,6 +2321,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # instead of silently running the operation inline.
         durable_operations: dict[tuple[str, str], Callable[..., Awaitable[Any]]] = {}
         run_capabilities_by_id: dict[str, AbstractCapability[AgentDepsT]] = {}
+        # A run started inside another, such as a capability's summary or review, is asked about by the enclosing
+        # runs' `resolve_model_settings` too.
+        enclosing_runs = current_enclosing_runs()
 
         # Build initial RunContext for for_run lifecycle hooks. Includes every
         # field that's already known here — `tool_manager` and `validation_context`
@@ -2329,6 +2333,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             agent=self,
             _durable_operations=durable_operations,
             _run_capabilities_by_id=run_capabilities_by_id,
+            _enclosing_runs=enclosing_runs,
             model=model_used,
             _model_id=model_id,
             usage=usage,
@@ -2585,6 +2590,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             cancellation=cancellation,
             in_flight=InFlightRegistry(state.event_stream_buffer),
             deadline=deadline,
+            enclosing_runs=enclosing_runs,
             compaction_only=compaction_only,
         )
 

@@ -371,6 +371,9 @@ class DurableModel(WrapperModel):
         # `first_event_timeout` deadline, and this side just `request_timeout`'s.
         return super()._start_request_deadline(model_settings, stream=False)
 
+    def _hands_requests_to_durable_unit(self) -> bool:
+        return True
+
     def _with_serving_wrapper(self, wrap: Callable[[Model], Model]) -> Model:
         # The requests are sent from the durable unit, which wraps the model it rebuilds there, so this side only
         # wraps the model that answers `continuation_delay` and the like.

@@ -11,6 +11,8 @@ from pydantic_ai import (
     ModelMessage,
     ModelResponse,
 )
+from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai._utils import fill_run_metadata
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.models import CompletedStreamedResponse, Model, ModelRequestParameters, StreamedResponse
@@ -39,6 +41,17 @@ def _stamp_response_provenance(response: ModelResponse, messages: list[ModelMess
         fill_run_metadata(response, run_id=final_request.run_id, conversation_id=final_request.conversation_id)
 
 
+async def _sent_model_settings(
+    model: Model, model_settings: ModelSettings | None, run_context: RunContext[Any] | None
+) -> ModelSettings | None:
+    """A task's recorded settings, plus what capabilities add with `resolve_model_settings` where it's sent.
+
+    Outside a flow, the agent graph already added them.
+    """
+    resolved = await resolve_request_settings(run_context, model) if FlowRunContext.get() is not None else None
+    return merge_request_settings(model_settings, resolved)
+
+
 class PrefectModel(WrapperModel):
     """A wrapper for Model that integrates with Prefect, turning request and request_stream into Prefect tasks."""
 
@@ -62,8 +75,9 @@ class PrefectModel(WrapperModel):
             model_settings: ModelSettings | None,
             model_request_parameters: ModelRequestParameters,
         ) -> ModelResponse:
+            sent_settings = await _sent_model_settings(self.wrapped, model_settings, get_current_run_context())
             with durable_unit_scope():
-                response = await super(PrefectModel, self).request(messages, model_settings, model_request_parameters)
+                response = await super(PrefectModel, self).request(messages, sent_settings, model_request_parameters)
             _stamp_response_provenance(response, messages)
             mark_context_window(response, self.wrapped.model_name, self.wrapped.context_window)
             return response
@@ -78,9 +92,10 @@ class PrefectModel(WrapperModel):
             ctx: RunContext[Any] | None,
         ) -> ModelResponse:
             event_stream_handler = self._get_event_stream_handler()
+            sent_settings = await _sent_model_settings(self.wrapped, model_settings, ctx)
             with durable_unit_scope():
                 async with open_durable_unit_stream(
-                    self.wrapped, messages, model_settings, model_request_parameters, ctx
+                    self.wrapped, messages, sent_settings, model_request_parameters, ctx
                 ) as streamed_response:
                     if event_stream_handler is not None:
                         assert ctx is not None, (
@@ -113,6 +128,9 @@ class PrefectModel(WrapperModel):
 
     def _with_serving_wrapper(self, wrap: Callable[[Model], Model]) -> Model:
         return reject_serving_wrapper(self, wrap, 'PrefectAgent', 'PrefectDurability')
+
+    def _hands_requests_to_durable_unit(self) -> bool:
+        return FlowRunContext.get() is not None
 
     def _run_scope(self) -> AbstractAsyncContextManager[None]:
         # The flow's run must not create resources shared across durable tasks implicitly.

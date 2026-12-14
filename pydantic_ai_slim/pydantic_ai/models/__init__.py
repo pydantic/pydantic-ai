@@ -1878,6 +1878,14 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         return False
 
+    def _hands_requests_to_durable_unit(self) -> bool:
+        """Whether a request made here is sent from a durable unit that records its settings, rather than from here.
+
+        A durable execution engine's model in workflow code answers `True`: the unit adds the settings capabilities
+        return from `resolve_model_settings` itself, where the request is sent, so they're never recorded with its input.
+        """
+        return False
+
     def _with_serving_wrapper(self, wrap: Callable[[Model], Model]) -> Model:
         """This model with `wrap` applied to the model that sends its requests.
 

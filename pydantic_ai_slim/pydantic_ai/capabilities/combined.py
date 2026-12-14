@@ -17,6 +17,7 @@ from pydantic_ai._instructions import (
     normalize_instructions,
     validate_instruction_id_segment,
 )
+from pydantic_ai._request_settings import merge_request_settings
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
@@ -534,6 +535,19 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if (model := await capability.resolve_model_id(ctx, model_id=model_id)) is not None:
                 return model
         return None
+
+    async def resolve_model_settings(
+        self,
+        ctx: ModelResolutionContext[AgentDepsT],
+        *,
+        model: Model,
+    ) -> ModelSettings | None:
+        settings: ModelSettings | None = None
+        for capability in self._dispatch:
+            if capability.defer_loading is True:
+                continue
+            settings = merge_request_settings(settings, await capability.resolve_model_settings(ctx, model=model))
+        return settings
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         toolsets: list[AbstractToolset[AgentDepsT]] = []

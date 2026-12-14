@@ -113,7 +113,10 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # capability that reads it doesn't raise.
 # `_run_span` and `_tool_call_span` are carried only in a traced run, and `None` is what an untraced run
 # has: a payload without them, also from a worker that predates them, opens its spans as before.
+# `_enclosing_runs` holds live contexts and is never carried: a run started inside a unit is started in the
+# unit's context, and the unit's own requests are asked about by the run's capabilities alone.
 _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
+    ('_enclosing_runs', ()),
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),

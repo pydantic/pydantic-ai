@@ -138,6 +138,26 @@ An engine's own metadata key wins when a tool sets it, so a tool with `durable=F
 
 Restate and Apache Airflow ship their own integrations; see their pages for how they wrap tools.
 
+## Credentials
+
+A durable engine records each model request's input in its history, settings included, so a credential passed as a static setting, such as an `Authorization` header in `extra_headers` given to `run(model_settings=...)` or `Agent(model_settings=...)`, is stored there in plaintext. Anything that reaches a durable unit is recorded the same way, `deps` included, so a secret can't be passed in `deps` either: pass what the worker needs to look the secret up, like a tenant name, and keep the secret itself in the worker's environment or a secret store.
+
+Return the credential from a capability's [`resolve_model_settings()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_settings] instead. It runs where the request is sent, inside the durable unit on the worker, once the unit's recorded input is fixed, and its result is merged over the request's settings without being recorded: not in the unit's input or output, not in [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], and not on spans. A request that replays from the history doesn't call it, and a retried one calls it again. It works the same on every engine in Pydantic AI and Pydantic AI Harness, and outside durable execution. See [Adding settings where a request is sent](../capabilities/custom.md#adding-settings-where-a-request-is-sent) for an example.
+
+A capability's own model request, such as a [`SummarizingCompaction`](../harness/compaction.md) summary or an [`ApprovalReviewer`](../harness/approval-reviewer.md) review, is made by an agent run started in the run, and is asked about too, so it gets the same settings with no extra code. Check the `model` the hook is given before adding a credential that only one provider should see.
+
+Headers that are the same for every run can also be set on the HTTP client of the provider the worker builds, or the provider a [`resolve_model_id()`](../capabilities/custom.md#resolving-model-ids) capability builds worker-side.
+
+When a durable run records `extra_headers` whose name looks like a credential (`Authorization`, `Proxy-Authorization`, `Cookie`, or a name ending in `-key`, `-token` or `-secret`, in any case), a [`PydanticAIDeprecationWarning`][pydantic_ai.PydanticAIDeprecationWarning] names the header. The header is still sent and recorded as before. To refuse such a run instead, turn the warning into an error:
+
+```python {title="refuse_recorded_credentials.py"}
+import warnings
+
+from pydantic_ai import PydanticAIDeprecationWarning
+
+warnings.filterwarnings('error', message=r"The '.*' header in `extra_headers`", category=PydanticAIDeprecationWarning)
+```
+
 ## Secrets in tool arguments
 
 Temporal, Azure Durable Task, Render Workflows and Hatchet run a function tool in another process and send its arguments there as JSON, which writes a `SecretStr`, `SecretBytes` or `Secret[T]` as `'**********'`. So each one is sent with its value instead, and the tool gets the secret, as it would outside a durable engine. The engine stores the value in its history in plaintext, as it already stores the model response that requested the call. A secret that isn't in that response, because a [hook](../hooks.md) added it to the arguments or a validator built it, say from a reference the model passed, newly lands in history. Encrypt that history where the engine supports it, as Temporal does with a [payload codec](./temporal.md#tool-argument-validation), and give a tool secrets your application owns, such as API keys, through [`deps`](../dependencies.md) or the worker's environment rather than tool arguments, so the model never sees or chooses them. The other engines that ship in Pydantic AI and Pydantic AI Harness run a function tool in the process that validated its arguments, and pass them on unchanged. Each engine's page says how it stores the value.

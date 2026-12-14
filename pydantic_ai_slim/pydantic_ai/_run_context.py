@@ -621,6 +621,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     process, where the span is bound for the call instead. Read through `RunInstrumentation.tool_call_span`.
     """
 
+    _enclosing_runs: tuple[RunContext[Any], ...] = field(default=(), repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The contexts of the agent runs this run was started in, outermost first, such as the run whose capability started
+    this one for a summary or a review. Their capabilities' `resolve_model_settings` add to this run's model requests
+    too. Not carried into a durable unit: a run started there is started in the unit's context.
+    """
+
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -1898,6 +1906,12 @@ def get_current_run_context() -> RunContext[Any] | None:
         The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` outside an agent run.
     """
     return _CURRENT_RUN_CONTEXT.get()
+
+
+def current_enclosing_runs() -> tuple[RunContext[Any], ...]:
+    """The contexts of the runs a run started now is started in, outermost first: the current one and its own."""
+    current = _CURRENT_RUN_CONTEXT.get()
+    return () if current is None else (*current._enclosing_runs, current)  # pyright: ignore[reportPrivateUsage]
 
 
 @contextmanager

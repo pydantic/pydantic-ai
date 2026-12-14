@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, ModelResolutionContext
     from pydantic_ai.output import OutputContext
     from pydantic_ai.run import AgentRunResult
+    from pydantic_ai.settings import ModelSettings
 
 
 def _registers_children(wrapped: AbstractCapability[Any], collected: Sequence[AbstractCapability[Any]]) -> bool:
@@ -378,6 +379,14 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         model_id: KnownModelName | str,
     ) -> Model | None:
         return await self.wrapped.resolve_model_id(ctx, model_id=model_id)
+
+    async def resolve_model_settings(
+        self,
+        ctx: ModelResolutionContext[AgentDepsT],
+        *,
+        model: Model,
+    ) -> ModelSettings | None:
+        return await self.wrapped.resolve_model_settings(ctx, model=model)
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         return self.wrapped.get_toolset()
