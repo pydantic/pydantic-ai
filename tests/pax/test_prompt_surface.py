@@ -951,7 +951,10 @@ def test_multi_clicks_on_an_unselectable_row_select_nothing() -> None:
 
 
 def test_a_drag_on_unselectable_rows_selects_nothing() -> None:
-    """A drag that starts and ends below the transcript must not clamp onto its last cell."""
+    """A drag that starts and ends below the transcript must not clamp onto its last cell.
+
+    Not a VCR test: mouse selection over locally painted cells makes no provider request.
+    """
     screen = Screen(width=10, height=8)
     screen.surface.paint(ROWS)
     screen.write(''.join(f'row {index}\n' for index in range(9)) + 'last words')
@@ -1136,6 +1139,7 @@ def test_clicking_a_url_wrapped_across_rows_opens_all_of_it() -> None:
 
 
 def test_clicking_a_url_wrapped_before_a_double_width_character_opens_all_of_it() -> None:
+    """Not a VCR test: a click over locally painted cells makes no provider request."""
     url = 'https://ex.com/日本語'
     screen = Screen(width=16, height=10)
     screen.surface.paint(ROWS)
