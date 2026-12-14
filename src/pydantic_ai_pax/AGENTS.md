@@ -78,6 +78,10 @@ they agree in the same PR.
 - **Pax moments are `on_<subject>_<moment>`** (`on_turn_start`). Core hooks stay
   core's, reached through a `Hooks` capability. Do not wrap a core hook in a
   plugin method.
+- **Built-in plugins bind capabilities code mode can inspect.** Code mode mounts
+  nothing beside a capability function or a `Hooks`, since neither shows what it
+  guards before the run. Build a per-run capability in a class's `for_run`, and
+  put a hook that checks no tool on your own capability.
 - **Payloads are kw-only dataclasses.** Not `BaseModel`. Pydantic is for the
   settings JSON boundary only.
 - **No `getattr`/`hasattr` on a plugin** to discover what it supports. It
@@ -317,7 +321,7 @@ saved `truncation` in builds without `reset`. `reset`'s `SessionWorkLogStore` ke
 `host.tasks` lists or `TaskProgress` reported running) in a folder beside its conversation's log, since no
 `ConversationDeleted` names a task's ID and a saved task resumes after a restart. It copies a fork's log from its
 source's when the session shows the fork, before the source can be deleted, and in a `before_run` hook for a fork
-that runs unshown. With another strategy, `_work_log_after_a_reset` binds the same `WorkLog` for a run whose history
+that runs unshown. With another strategy, `_WorkLogAfterAReset` binds the same `WorkLog` for a run whose history
 holds a `ResetNoticePart`, since the notice keeps naming its tools. While `run.decision_model` is set, `prepare`
 reads it (`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
 chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain without the

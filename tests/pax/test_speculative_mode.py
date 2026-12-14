@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 import anyio
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, AgentRunResultEvent, ModelRetry, PartStartEvent, RunContext, Tool
@@ -61,12 +61,17 @@ from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from pydantic_ai_pax import Session, StreamRenderer
 from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.builtin_plugins.hooks import HooksPlugin
+from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
+from pydantic_ai_pax.builtin_plugins.timers import TimersPlugin
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.mcp import MCPPlugin
 from pydantic_ai_pax.pax_docs import PaxDocs
-from pydantic_ai_pax.plugins import PluginHost, load_plugin
+from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin, prepare_plugin
 from pydantic_ai_pax.runtime.eager_timing import EagerExecutionCompletedEvent
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -781,6 +786,59 @@ class TestWorkspaceMount:
         coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
         assert mount([coder, *plugin.capabilities]) == expected
 
+    @pytest.mark.parametrize(
+        ('plugin_type', 'settings'),
+        [
+            (CompactionPlugin, {}),
+            (CompactionPlugin, {'strategy': 'reset'}),
+            (RepoContextPlugin, {}),
+            (MCPPlugin, {}),
+            (TimersPlugin, {}),
+        ],
+        ids=['compaction', 'compaction_reset', 'repo_context', 'mcp', 'timers'],
+    )
+    async def test_default_plugins_keep_the_mount(
+        self, tmp_path: Path, plugin_type: type[Plugin[BaseModel, None]], settings: dict[str, JsonValue]
+    ) -> None:
+        """Default plugins whose capabilities resolve per run hide no `FileSystem` or tool guard, so they cost no mount."""
+        host = PluginHost[None](
+            name='plugin',
+            console=Console(file=io.StringIO()),
+            settings=settings,
+            session_id=lambda: 'session-1',
+            workspace=lambda: tmp_path,
+            wake=lambda: True,
+        )
+        plugin = await prepare_plugin(plugin_type, host)
+        coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
+        assert mount([coder, *plugin.capabilities]) == 'read-write'
+
+    async def test_stock_plugins_keep_the_mount(self, tmp_path: Path) -> None:
+        """Stock Pax binds every default plugin beside the sandbox, and still mounts its workspace."""
+        store = SettingsStore(tmp_path / 'config.db')
+        store.set('run.code_mode', True)
+        shell = create_shell(
+            Agent(TestModel(), deps_type=type(None)),
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=store.load(),
+            store=store,
+            builtin_plugins=STOCK_PLUGINS,
+            project=ProjectSettings(),
+            headless=True,
+            workspace=tmp_path,
+        )
+        try:
+            await shell.loader.load_all()
+            mounts = [
+                capability.mount for capability in shell.run_plugins() if isinstance(capability, SpeculativeExecution)
+            ]
+            assert mounts == ['read-write']
+        finally:
+            await shell.close('exit')
+
     @pytest.mark.parametrize(('mode', 'seen'), [('read-only', 'original PermissionError'), ('auto', 'original')])
     async def test_one_permissions_passed_directly_limits_the_mount(
         self, tmp_path: Path, mode: PermissionMode, seen: str
@@ -876,6 +934,20 @@ class TestWorkspaceMount:
         assert returned == ['FileNotFoundError FileNotFoundError']
         assert secret.read_text() == 'original'
         assert guidance('remote').strip() in (instructions[0] or '')
+
+    async def test_windows_workspace_is_mounted(self, tmp_path: Path) -> None:
+        """A `'windows'` workspace is this machine too, so the guidance describes its mount, not a remote one."""
+        instructions: list[str | None] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions)
+            return ModelResponse(parts=[TextPart('done')])
+
+        file_system = FileSystem(read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+        capabilities: list[AbstractCapability[object]] = [WindowsPlugin(tmp_path), file_system, *sandbox]
+        await Agent(streamed(respond), capabilities=capabilities).run('go')
+        assert guidance('read-write').strip() in (instructions[0] or '')
 
     @pytest.mark.parametrize(
         ('rule', 'expected'),
@@ -1119,6 +1191,24 @@ class SandboxPlugin(AbstractCapability[object]):
 
     def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
         return Sandbox(self.root)
+
+
+class WindowsHere(LocalWorkspaceBackend):
+    """A backend on this machine that names the `'windows'` provider, as `WindowsWorkspace` does."""
+
+    @property
+    def ref(self) -> WorkspaceRef:
+        return WorkspaceRef(provider='windows', id='C:\\project')
+
+
+class WindowsPlugin(AbstractCapability[object]):
+    """A plugin that supplies a `'windows'` workspace on this machine."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        return WindowsHere(self.root)
 
 
 def claimed(*, ready: bool, elapsed_ms: float, launch_id: str = 'l') -> SpeculativeCallClaimedEvent:

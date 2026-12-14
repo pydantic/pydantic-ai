@@ -372,6 +372,17 @@ class MCPServers:
         return MCPToolset(transport, id=capability_id(entry.name), init_timeout=timeout)
 
 
+@dataclass
+class OnDemandServers(AbstractCapability[None]):
+    """`MCPServers.capability` for each run: a class, not a capability function, which code mode can't inspect."""
+
+    servers: MCPServers
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        capability = await self.servers.capability(ctx)
+        return self if capability is None else await capability.for_run(ctx)
+
+
 @dataclass(kw_only=True)
 class _OnDemandToolset(AbstractToolset[None]):
     """An on-demand server's tools, once the model has loaded its capability; no connection before that.

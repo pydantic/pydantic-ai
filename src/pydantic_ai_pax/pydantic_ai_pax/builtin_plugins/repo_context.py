@@ -95,7 +95,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         if not supports_local_workspace():
             return ()
         sentences = repo_context_sentences(self._repo_context())
-        return (self._for_run, _InstructionFileSentences[DepsT]('\n'.join(sentences)))
+        return (_RunRepoContext[DepsT](self), _InstructionFileSentences[DepsT]('\n'.join(sentences)))
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (lambda: 'AGENTS.md updated' if self._reloaded_in is not None else '',)
@@ -145,7 +145,8 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             return tuple(_PATHS.validate_python(self.host.setting('repo_context.global_file_paths'), strict=True))
         return DEFAULT_GLOBAL_INSTRUCTION_FILES
 
-    async def _for_run(self, _ctx: RunContext[DepsT]) -> RepoContext[DepsT]:
+    async def run_repo_context(self) -> RepoContext[DepsT]:
+        """The `RepoContext` for the next run, from the settings at its start."""
         # Read once per run: settings edits apply to the next run, not its cached instructions.
         walk_up_roots = ['~']
         symlink_roots: list[str] = []
@@ -190,6 +191,16 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             key=lambda root: len(root.parts),
             default=None,
         )
+
+
+@dataclass
+class _RunRepoContext(AbstractCapability[DepsT]):
+    """`RepoContextPlugin.run_repo_context` for each run: a class, not a capability function, which code mode can't inspect."""
+
+    plugin: RepoContextPlugin[DepsT]
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        return await (await self.plugin.run_repo_context()).for_run(ctx)
 
 
 def _global_source(raw: str, home: Path) -> ContextSource:

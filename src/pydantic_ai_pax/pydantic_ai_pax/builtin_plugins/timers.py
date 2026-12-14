@@ -8,11 +8,12 @@ prompt to wake.
 
 import asyncio
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.timers import TimerRegistry, Timers
 from pydantic_ai_pax.commands import Command
@@ -62,7 +63,7 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         if not self.host.can_wake:
             return ()
-        return (self._for_run,)
+        return (_RunTimers[DepsT](self),)
 
     def get_commands(self) -> Sequence[Command]:
         return (
@@ -149,7 +150,8 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
             return f'Cancelled timer {target}.'
         raise ValueError('Usage: /timers [cancel <id|all>]')
 
-    def _for_run(self, ctx: RunContext[DepsT]) -> Timers[DepsT] | None:
+    def run_timers(self, ctx: RunContext[DepsT]) -> Timers[DepsT] | None:
+        """`Timers` for a run of the shown conversation while the registry is open, else `None`."""
         conversation_id = self.host.conversation.conversation_id
         if not self.host.can_wake or not self.timers.is_open or ctx.conversation_id != conversation_id:
             return None
@@ -162,3 +164,14 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
             min_delay_seconds=self.settings.min_delay_seconds,
             max_delay_seconds=self.settings.max_delay_seconds,
         )
+
+
+@dataclass
+class _RunTimers(AbstractCapability[DepsT]):
+    """`TimersPlugin.run_timers` for each run: a class, not a capability function, which code mode can't inspect."""
+
+    plugin: TimersPlugin[DepsT]
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        timers = self.plugin.run_timers(ctx)
+        return self if timers is None else await timers.for_run(ctx)
