@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from .models import StreamedResponse
 
 __all__ = (
+    'COMPACTED_SIZE_PATCH',
     'compacted_size',
     'compaction_kept_responses',
     'context_input_tokens',
@@ -49,6 +50,11 @@ _INITIAL_INPUT_TOKENS_KEY = 'initial_input_tokens'
 # the compacted history's size. Responses rather than messages, as a request is sent merged with the ones next to it.
 _COMPACTION_KEPT_RESPONSES_KEY = 'compaction_kept_responses'
 _COMPACTED_SIZE_KEY = 'compacted_size'
+COMPACTED_SIZE_PATCH = 'pydantic_ai:compacted_size'
+"""Patch ID marking durable histories in which a compaction records its compacted size.
+
+The record changes the token estimate of a history reloaded after it, so a run recorded before it replays without.
+"""
 # Internal, not public API: on a response a durable model unit returned, the context window of the model that served
 # it, as `{'model_name': ..., 'tokens': ...}`. Measured inside the unit, so a replay reads the recorded window rather
 # than the one its own release or pricing data would resolve, and decides what the recorded run did.

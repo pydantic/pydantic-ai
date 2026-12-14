@@ -130,6 +130,7 @@ from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
 from ._context_size import (
+    COMPACTED_SIZE_PATCH,
     context_input_tokens,
     context_tokens,
     mark_compacted_size,
@@ -1257,18 +1258,23 @@ def _mark_kept_responses(committed: Sequence[_messages.ModelMessage], holder: in
         mark_compaction_kept_responses(committed[holder], kept)
 
 
-def _mark_compacted_size(committed: Sequence[_messages.ModelMessage], holder: int, *, sends: bool) -> None:
+async def _mark_compacted_size(
+    run_context: RunContext[Any], committed: Sequence[_messages.ModelMessage], holder: int, *, sends: bool
+) -> None:
     """Record on the request a compaction ends with how many responses the compacted history holds, if it's sent.
 
     A conversation store keeps the messages the compaction replaced, so a reloaded history can hold more before the
     compacted request than it sent: the size estimate finds them with this. Only for a part in a request: a provider
-    trims the history before a part in a response itself, so a reload sends no more than the compaction left.
+    trims the history before a part in a response itself, so a reload sends no more than the compaction left. A durable
+    run recorded before the record replays without it, so its estimates don't change.
     """
-    if (
+    if not (
         sends
         and isinstance(committed[holder], _messages.ModelRequest)
         and isinstance(last := committed[-1], _messages.ModelRequest)
     ):
+        return
+    if await run_context.durability._patched(COMPACTED_SIZE_PATCH):  # pyright: ignore[reportPrivateUsage]
         mark_compacted_size(last, sum(isinstance(message, _messages.ModelResponse) for message in committed))
 
 
@@ -5379,7 +5385,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # at the start of the run's, so the position holds after it too.
         position = _part_position(committed, result.part)
         _mark_kept_responses(committed, position.message_index)
-        _mark_compacted_size(committed, position.message_index, sends=not ctx.deps.compaction_only)
+        await _mark_compacted_size(run_context, committed, position.message_index, sends=not ctx.deps.compaction_only)
         compaction.record = record = _messages.CompactionRecord(
             part=result.part,
             handler=result.handler,

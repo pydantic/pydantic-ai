@@ -7410,3 +7410,29 @@ async def test_a_reloaded_history_over_the_threshold_compacts_on_its_first_reque
         conversation = await store.load(result.conversation_id)
 
     assert all(size <= limit for size in request_sizes), request_sizes
+
+
+async def test_a_durable_run_recorded_before_the_size_record_replays_without_it(monkeypatch: pytest.MonkeyPatch):
+    """Replaying a run recorded before the record keeps its old estimates, so its threshold decisions don't move."""
+    from pydantic_ai._run_durability import RunDurability
+
+    async def recorded_before(self: RunDurability, patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai:compacted_size'
+
+    monkeypatch.setattr(RunDurability, '_patched', recorded_before)
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=estimate_token_count(messages)))
+
+    agent = Agent(
+        FunctionModel(reply),
+        capabilities=[
+            CompactionThreshold(tokens=1500),
+            SlidingWindowCompaction(keep_tokens=100, preserve_first_user_message=False),
+        ],
+    )
+    first = await agent.run('a ' * 2000)
+    second = await agent.run('b ' * 2000, message_history=first.all_messages())
+
+    assert second.compactions
+    assert not any((message.metadata or {}).get('__pydantic_ai__') for message in second.all_messages())
