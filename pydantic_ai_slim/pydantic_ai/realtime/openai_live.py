@@ -2322,7 +2322,11 @@ async def _tool_result_media(
         _utils.validate_uploaded_file_provider(item, system=provider_name, model_type_name='OpenAILiveModel')
         return uploaded_file_to_response_content(item)
     else:
-        return await OpenAIResponsesModel._map_file_to_response_content(item, 'tool returns')  # pyright: ignore[reportPrivateUsage]
+        # The checks above already refuse the audio and video this mapper would raise a feature error for with
+        # `model_name`, so it can't be reached; `provider_name` is only what the signature asks for.
+        return await OpenAIResponsesModel._map_file_to_response_content(  # pyright: ignore[reportPrivateUsage]
+            item, 'tool returns', model_name=provider_name
+        )
     raise UserError(
         f'OpenAI GPT-Live cannot send {kind} in a tool result to its delegated backend, which takes only text, '
         'images, and documents. Describe it in text instead.'
@@ -2426,7 +2430,9 @@ def _check_seeded_history(expected: list[dict[str, Any]], session: SessionResour
         'An OpenAI GPT-Live session takes its history when it starts, which on a WebRTC call is when '
         '`answer_webrtc_offer()` starts it, so the sideband must be opened with the same `message_history`. '
         'Bind the history once with `agent.realtime(model, message_history=...)` and use that for both the '
-        'offer and the session, or pass the same history to `answer_webrtc_offer()` and `connect_webrtc()`.'
+        'offer and the session, or pass the same history to `answer_webrtc_offer()` and `connect_webrtc()`. '
+        'History processors, such as `ProcessHistory`, run for both, so they must change the history the same way '
+        'each time.'
     )
 
 

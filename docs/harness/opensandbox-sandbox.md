@@ -249,7 +249,7 @@ OpenSandbox's [Credential Vault](https://github.com/opensandbox-group/OpenSandbo
 
 Turn it on by passing `credential_proxy` and `network_policy` to `OpenSandboxBackend`. Both take the SDK's own objects and pass them on unchanged. In an image with `git` and `gh`, both then work as the token's owner, while `echo $GH_TOKEN` in the sandbox prints `placeholder`:
 
-```python {test="skip"}
+```python
 import base64
 
 from opensandbox.models.sandboxes import (
@@ -318,7 +318,7 @@ Before you rely on it:
 
 A deleted sandbox takes its files with it. To keep a workspace's files after you delete its sandbox, pass `volumes` to `OpenSandboxBackend`: the SDK's own `Volume` objects, for a host directory, a named volume (a Kubernetes PVC or a Docker named volume) or an OSSFS bucket, passed to `Sandbox.create` unchanged. Mount the volume at the working directory and a later sandbox created with the same volume starts with the files the last one left:
 
-```python {test="skip" names="defined"}
+```python {names="defined"}
 from opensandbox.models.sandboxes import PVC, Volume
 
 from pydantic_ai_harness.opensandbox_sandbox import OpenSandboxBackend

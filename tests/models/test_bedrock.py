@@ -100,7 +100,6 @@ from .._inline_snapshot import snapshot
 from ..cassette_utils import request_json, single_request_body
 from ..conftest import IsDatetime, IsInstance, IsNow, IsStr, TestEnv, legacy_retry_prompt_part, try_import
 from .conftest import capture_bedrock_request_bodies, stream_bedrock_converse_mock
-from .test_model_settings_support import DOCUMENT_REQUEST, PROBE_KEY, botocore_probe
 
 with try_import() as imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
@@ -10053,33 +10052,17 @@ def test_bedrock_drops_stop_sequences_where_converse_rejects_them(
         ('meta.llama3-70b-instruct-v1:0', False),
     ],
 )
-async def test_bedrock_sends_citations_only_to_models_that_cite(
-    allow_model_requests: None, model_name: str, cites: bool
+def test_bedrock_declares_citations_on_models_that_never_cite(
+    bedrock_provider: BedrockProvider, model_name: str, cites: bool
 ):
-    """`citations=True` turns citations on for a document only on models with `bedrock_supports_citations`.
+    """Only the models with `bedrock_supports_citations` cite, so the others declare `citations` unsupported.
 
-    The others send the request unchanged. Not a VCR test: the probe stops the request in botocore's `before-send`, so
-    the request body is all there is to compare. Each probe builds its own provider: a probe's hook stays registered on
-    the client it was given.
+    Not a VCR test: the declaration is computed from the model profile and changes no request and emits no warning, so
+    no recorded exchange can show it.
     """
+    model = BedrockConverseModel(model_name, provider=bedrock_provider)
 
-    probe = botocore_probe(
-        lambda: BedrockConverseModel(
-            model_name,
-            provider=BedrockProvider(
-                aws_access_key_id=PROBE_KEY, aws_secret_access_key=PROBE_KEY, region_name='us-east-1'
-            ),
-        )
-    )
-
-    baseline = (await probe({}, DOCUMENT_REQUEST)).payload
-    with_citations = await probe({'citations': True}, DOCUMENT_REQUEST)
-
-    assert baseline is not None
-    assert with_citations.payload is not None, f'{model_name} sent no request with citations'
-    assert (with_citations.payload != baseline) is cites
-    # `citations` isn't a setting that warns, so its declaration shows only in what the model reports it ignores.
-    assert ('citations' in with_citations.observed.unsupported) is not cites
+    assert ('citations' in model._unsupported_settings()) is not cites  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_bedrock_stop_sequences_dropped_where_converse_rejects_them(

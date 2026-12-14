@@ -153,4 +153,4 @@ Avoid dual-running side-effectful agents unless tools are in dry-run mode or eve
 - [ ] Transitional bridges have been removed or have owners and removal dates.
 - [ ] Dependency files and operational documentation match the new runtime.
 
-Primary references: [Pydantic AI testing](https://pydantic.dev/docs/ai/guides/testing/), [Pydantic Evals](https://pydantic.dev/docs/ai/evals/evals/), [Logfire integration](https://pydantic.dev/docs/ai/integrations/logfire/), and [durable execution](https://pydantic.dev/docs/ai/integrations/durable_execution/overview/).
+Primary references: [Pydantic AI testing](https://pydantic.dev/docs/ai/guides/testing/), [Pydantic Evals](https://pydantic.dev/docs/ai/evals/evals/), [Logfire integration](https://pydantic.dev/docs/ai/integrations/logfire/), and [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/).

@@ -150,8 +150,9 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'anthropic') -> Ge
             ) from e
         raise _model_errors.connection_error(model_name, e.message, e, timeout=isinstance(e, APITimeoutError)) from e
     except httpx2.TransportError as e:
-        # `anthropic` wraps transport failures in `APIConnectionError` only until the response starts; one that breaks
-        # off a stream mid-way surfaces as the raw `httpx2` error.
+        # Before 2.17.0, `anthropic` wraps transport failures in `APIConnectionError` only until the response starts, so
+        # one that breaks off a stream mid-way surfaces as the raw `httpx2` error. From 2.17.0 it wraps that one too (a
+        # timeout as `APITimeoutError`), and the `APIConnectionError` branch above handles it.
         timeout = isinstance(e, httpx2.TimeoutException)
         raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
     except _model_errors.aws_credential_retrieval_errors() as e:

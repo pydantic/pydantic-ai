@@ -122,7 +122,9 @@ async def test_adding_a_model_asks_provider_model_and_account(tmp_path: Path) ->
     assert await add_model(context, dialogs) == ['Saved model. Applied.']
     providers = dialogs.asked[0]
     assert 'openai' in [option.value for option in providers.options]
-    assert not {'github-copilot', 'openrouter', 'vllm'} & {option.value for option in providers.options}
+    assert not {'github-copilot', 'openrouter', 'openai-compatible', 'anthropic-compatible'} & {
+        option.value for option in providers.options
+    }
     assert providers.current == 'openai-codex', 'the current model is a Codex one'
     assert dialogs.asked[1].title == 'Add a model: openai'
     assert context.settings.model == ADDED and ADDED in context.store.models()
