@@ -80,9 +80,13 @@ def _configured(name: str) -> str:
 
 
 def _protected_models(context: CommandContext) -> dict[str, str]:
-    """Explain why the current model, the saved default, and chains the settings set cannot be deleted."""
+    """Explain why the current model, saved model preferences, and chains the settings set cannot be deleted."""
     protected = {f'chain:{name}': _configured(name) for name in context.settings.chains}
-    saved_default = context.store.overrides().get('model')
+    overrides = context.store.overrides()
+    for key in ('sessions.naming_model', 'run.decision_model'):
+        if isinstance(model := overrides.get(key), str):
+            protected[model] = f'{key} uses this model. Change it with /set {key} first.'
+    saved_default = overrides.get('model')
     if isinstance(saved_default, str):
         protected[saved_default] = 'This is your saved default model. Choose another with /set model first.'
     if context.settings.model is not None:
@@ -229,9 +233,9 @@ def _confirm_delete(context: CommandContext, name: str, runners: Runners, *, mes
 
 
 def _remove(context: CommandContext, name: str) -> tuple[bool, str]:
-    """Delete a saved model and its settings unless another session just made it the saved default; what to say."""
+    """Delete a saved model and its settings unless another session just saved a preference naming it; what to say."""
     if not context.store.remove_model(name=name):
-        return False, f'Kept {name}: it became the saved default.'
+        return False, f'Kept {name}: a saved model setting now uses it.'
     return True, f'Deleted {name}.'
 
 
