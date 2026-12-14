@@ -988,11 +988,15 @@ class MessagesSnapshot:
     # By the `id` of each message and request part received, what it said, to tell one the hook edited in place.
     said: dict[int, object]
     # What each response and request part received said, by `_fingerprint`, to tell a new one from a copy.
-    copies: dict[tuple[type, object], list[object]]
+    copies: dict[object, list[object]]
     # The `instructions` of the requests received.
     instructions: set[str | None]
     # By the `id` of each request received, what its request-scoped system prompts said: one belongs to its own request.
     request_scoped: dict[int, list[object]] = field(default_factory=dict[int, list[object]])
+    # The typed tool returns received, by their type and `tool_call_id`, to find what one said when a hook rebuilt it.
+    typed_returns: dict[tuple[type, str], list[ToolReturnPart[Any, Any]]] = field(
+        default_factory=dict[tuple[type, str], list[ToolReturnPart[Any, Any]]]
+    )
 
 
 def snapshot_messages(messages: Sequence[ModelMessage]) -> MessagesSnapshot:
@@ -1118,11 +1122,36 @@ def _snapshot_item(snapshot: MessagesSnapshot, item: ModelResponse | ModelReques
     snapshot.received.append(item)
     snapshot.said[id(item)] = said
     snapshot.copies.setdefault(_fingerprint(said), []).append(said)
+    if _is_typed_return(said):
+        snapshot.typed_returns.setdefault((type(said), said.tool_call_id), []).append(said)
 
 
-def _fingerprint(item: object) -> tuple[type, object]:
-    """A key equal items share, so a new item is only compared with the received ones that could equal it."""
-    return type(item), getattr(item, 'timestamp', None)
+def _fingerprint(item: object) -> object:
+    """A key that items which `says_the_same` share, so a new item is only compared with received ones that match it.
+
+    It holds everything `says_the_same` compares, so a bucket holds items that say the same, not only ones sharing a
+    timestamp: many similar items don't make a lookup scan them all.
+    """
+    if is_dataclass(item) and not isinstance(item, type):
+        # The codec narrows binary content to the class its media type implies, which `says_the_same` ignores.
+        kind = BinaryContent if isinstance(item, BinaryContent) else type(item)
+        return kind, tuple(
+            _fingerprint(getattr(item, f.name)) for f in fields(item) if f.compare and f.name != 'metadata'
+        )
+    if isinstance(item, list | tuple):
+        return tuple(_fingerprint(value) for value in cast(Sequence[object], item))
+    if isinstance(item, dict):
+        return frozenset((key, _fingerprint(value)) for key, value in cast(dict[object, object], item).items())
+    return _fingerprint_scalar(item)
+
+
+def _fingerprint_scalar(item: object) -> object:
+    """`_fingerprint` of a value with no parts: itself, a boolean only itself as `says_the_same` has it."""
+    try:
+        hash(item)
+    except TypeError:
+        return type(item)
+    return (bool, item) if isinstance(item, bool) else item
 
 
 def hold_added_messages(
@@ -1255,12 +1284,8 @@ class _Added:
         said = self._snapshot.said.get(id(part), _NOT_RECEIVED)
         if _is_typed_return(said) or _is_legacy_discovery(said):
             return said
-        for (part_type, _), olds in self._snapshot.copies.items():
-            if part_type is type(part):
-                for old in olds:
-                    if _is_typed_return(old) and old.tool_call_id == part.tool_call_id:
-                        return old
-        return None
+        olds = self._snapshot.typed_returns.get((type(part), part.tool_call_id))
+        return olds[0] if olds else None
 
 
 def held_part(part: ModelRequestPart, capability_id: str, ceiling: Authority) -> ModelRequestPart:
