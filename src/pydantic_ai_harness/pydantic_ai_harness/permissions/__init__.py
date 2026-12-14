@@ -14,6 +14,7 @@ from pydantic_ai_harness.permissions._capability import (
     denial_message,
     permission_requests,
 )
+from pydantic_ai_harness.permissions._protected import ProtectedMatch
 from pydantic_ai_harness.permissions._rules import (
     PermissionRule,
     PermissionRuleSpec,
@@ -33,6 +34,7 @@ __all__ = (
     'PermissionRuleSpec',
     'PermissionVerdict',
     'Permissions',
+    'ProtectedMatch',
     'RememberedApproval',
     'approval_ask',
     'ask_permissions',

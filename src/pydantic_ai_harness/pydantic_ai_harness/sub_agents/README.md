@@ -1,4 +1,4 @@
-# Subagents
+# Sub-agents
 
 Let an agent delegate self-contained tasks to named child agents, each in its own run with its own message history.
 
@@ -8,7 +8,7 @@ Let an agent delegate self-contained tasks to named child agents, each in its ow
 
 ```mermaid
 flowchart TB
-    accTitle: Subagents: hand a task to another agent run
+    accTitle: Sub-agents: hand a task to another agent run
     accDescr: The parent model calls delegate_task and gets a result. The SubAgents capability passes the task to researcher, writer or self, a new run with its own message history, and gets str(result.output) back. It does not run the child on an unknown agent name, max_calls used up or max_depth reached, and a child stops early if timeout_seconds or usage_limits is reached or it failed.
     model(["parent model"])
     subagents["SubAgents()<br/>delegate_task"]:::capability

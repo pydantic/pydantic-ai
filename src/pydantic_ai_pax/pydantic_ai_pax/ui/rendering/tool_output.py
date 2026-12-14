@@ -42,6 +42,11 @@ def terminal_text(text: str, *, keep: str = '\n\t') -> str:
     return ''.join(char if char.isprintable() or char in keep else f'\\x{ord(char):02x}' for char in text)
 
 
+def terminal_plain_text(text: str) -> str:
+    """Escape terminal controls without changing Unicode spacing or emoji in plain text."""
+    return re.sub(r'[\x00-\x1f\x7f-\x9f]+', lambda match: terminal_text(match[0]), text)
+
+
 def tool_header(*, name: str, argument: str | Text = '') -> Group:
     """Highlight the tool name, leaving its marker and a plain-string argument muted, on one row.
 
