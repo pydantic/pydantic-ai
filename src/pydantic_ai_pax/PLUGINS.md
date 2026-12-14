@@ -522,7 +522,7 @@ done
 
 **Conversation.** The current conversation ID goes to `session_id` beside the status
 file, and to `$XDG_STATE_HOME/pydantic-ai-pax/aoe/<id>` (default
-`~/.local/state/pydantic-ai-pax/aoe/<id>`, mode 0600). When AoE restarts the session,
+`~/.local/state/pydantic-ai-pax/aoe/<id>`, mode 0600), which deleting the conversation removes. When AoE restarts the session,
 Pax starts empty, so the plugin resumes the conversation recorded there and shows its
 history, as `/resume ID` does; `--resume`,
 `--continue` when it finds a session, `--session-id`, and `--fork-session` take precedence
@@ -2236,7 +2236,8 @@ repository, ref, branch, folder, creation time, teardown, and `conversation`, th
 orchestrator runs there, if any. Every Pax reads the same folders, so a workspace made in one
 session can be destroyed from another. `destroy` removes only a checkout named after the workspace
 directly inside the folder it was made in, through `git worktree remove`, which also refuses
-anything that is not a worktree.
+anything that is not a worktree. A `create` whose record fails to save, or is cancelled, removes its
+checkout and deletes its new branch.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
 `/workspaces` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
@@ -2245,7 +2246,8 @@ from `host.plugins` (the `workspaces` row's `settings`, a `WorkspacesSettings`).
 `base`), `attach(id, conversation)`, which records the session run there, and
 `destroy(id, live=host.live)`, which closes the live sessions in the checkout before it removes it
 (refusing, with none closed, when the session asking is one of them), each returning
-a `Workspace` record. A new backend implements `backend.Backend`: `create` and `destroy`.
+a `Workspace` record. A new backend implements `backend.Backend`: `create` and `destroy(workspace, *, branch=False)`,
+which with `branch=True`, as a failed or cancelled `create` calls it, also deletes the new branch.
 `configured(host.plugins)` builds that `Workspaces` from the loaded plugin's settings, or returns
 `None` while it is off.
 

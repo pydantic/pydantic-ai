@@ -1,6 +1,7 @@
 """`/update`: release lookup, install commands, the footer notice, and the shell exit after an install."""
 
 import argparse
+import atexit
 import json
 import os
 import re
@@ -2130,8 +2131,6 @@ def test_announcement_shows_even_when_it_cannot_be_remembered(
 
 def test_hold_environment_removes_its_lock_at_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A clean exit leaves no `.lock` behind for `/update` to sweep."""
-    import atexit
-
     hooks: list[tuple[Callable[..., None], tuple[object, ...]]] = []
 
     def register(hook: Callable[..., None], *args: object) -> None:
