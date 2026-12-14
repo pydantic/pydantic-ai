@@ -13,9 +13,9 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, StructuredDict, UserContent, models
-from pydantic_ai._utils import is_model_like, is_str_dict
+from pydantic_ai._utils import has_yaml_structured_suffix, is_model_like, is_str_dict, is_text_like_media_type
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import MULTI_MODAL_CONTENT_TYPES, ModelResponse
+from pydantic_ai.messages import MULTI_MODAL_CONTENT_TYPES, BinaryContent, ModelResponse
 from pydantic_ai.models.decision import DecisionModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
@@ -432,8 +432,22 @@ def _section_items(content: Any) -> list[str | UserContent]:
     return [item if isinstance(item, (str, *MULTI_MODAL_CONTENT_TYPES)) else _stringify(item) for item in items]
 
 
+def _text_file_texts(sections: Sequence[Sequence[str | UserContent]]) -> list[str]:
+    """The text of each file in `sections` that an adapter inlines into the prompt as text, or sends as a text document."""
+    return [
+        item.data.decode(errors='replace')
+        for items in sections
+        for item in items
+        if isinstance(item, BinaryContent)
+        and (
+            is_text_like_media_type(item.media_type)
+            or (has_yaml_structured_suffix(item.media_type) and not item.is_image)
+        )
+    ]
+
+
 def _section_tag_suffix(sections: Sequence[Sequence[str | UserContent]], rubric: str | None) -> str:
-    """The suffix for every section's tags, which is empty unless one of `sections` contains a section tag."""
+    """The suffix for every section's tags, which is empty unless one of `sections` contains a section tag, in a string or a text file."""
     # Next to multimodal content, strings are separate parts, which a provider may join with nothing between them.
     multimodal = any(not isinstance(item, str) for items in sections for item in items)
     separators = ('\n', '') if multimodal else ('\n',)
@@ -442,6 +456,7 @@ def _section_tag_suffix(sections: Sequence[Sequence[str | UserContent]], rubric:
         for items in sections
         for separator in separators
     ]
+    texts.extend(_text_file_texts(sections))
     if not any(_SECTION_TAG.search(text) for text in texts):
         return ''
     used = set(_NUMBERED_SECTION_NAME.findall('\n'.join([*texts, str(rubric)])))
@@ -468,7 +483,7 @@ def _build_prompt(
     A judge whose questions live on its output type rather than in the prompt passes no `rubric`,
     so the prompt carries only the material to judge.
 
-    When the input, output or expected output contains a section tag, every section's tags get the
+    When the input, output or expected output contains a section tag, in a string or a text file, every section's tags get the
     first number not used in any of them or in the rubric, as in `<Output_1>`. So the content goes in as
     written, in tags it can't contain. The rubric doesn't trigger this and goes in as written too, so
     once the tags are numbered, a rubric that names a section by its tag, such as `<Output>`, refers
