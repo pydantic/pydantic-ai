@@ -15,8 +15,9 @@ from typing import Protocol
 
 from anyio import CancelScope, Event, create_task_group, sleep, to_thread
 from anyio.abc import TaskGroup, TaskStatus
+from rich.console import Console
 
-from pydantic_ai_harness.step_persistence.conversations import SqliteConversationStore
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.plugins import LiveSession, SessionEndReason
 from pydantic_ai_pax.plugins.menus import Dialogs
@@ -92,7 +93,7 @@ class LiveRuntimes(JoinedSessions):
     def __init__(
         self,
         *,
-        conversations: SqliteConversationStore,
+        conversations: SqliteSessionStore,
         clock: Callable[[], float] = time.monotonic,
         idle_after: float = IDLE_AFTER,
         check_every: float = CHECK_EVERY,
@@ -108,6 +109,13 @@ class LiveRuntimes(JoinedSessions):
         """Builds the sessions `open` and `new` start; `None` where Pax opens no others, as with `-p`."""
         self.focused: str | None = None
         """The session the terminal shows, never closed for being idle; `None` while no terminal shows one."""
+        self.composer = False
+        """Whether the terminal shows sessions with an editor, where a hidden session's request waits to be shown.
+
+        `False` with no terminal, as with `-p` or `pax --web`, and with a line prompt, which never opens an editor.
+        """
+        self.shown_console: Console | None = None
+        """Where a hidden session lists the input it drops at close: the shown session's console, or `pax --web`'s."""
         self.dialogs: Dialogs | None = None
         """A remote UI's dialogs, where a command asks while Pax has no terminal; the web UI sets its own."""
         self._group: TaskGroup | None = None

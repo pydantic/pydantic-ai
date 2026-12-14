@@ -106,7 +106,7 @@ def rename_chain(context: CommandContext, name: str, runners: Runners) -> ChainC
 
 
 def _ask_name(context: CommandContext, runners: Runners, *, title: str, initial: str) -> str | None:
-    taken = set(context.store.chains()) - {initial}
+    taken = set(context.chains()) - {initial}
     typed = runners.run_text(
         TextInputBuilder(title)
         .style(markdown_style())

@@ -5,7 +5,8 @@ import re
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
-from pydantic_ai_pax.models.model_settings import ModelSettingsForm, gpt_defaults
+from pydantic_ai_pax.models import hosted
+from pydantic_ai_pax.models.model_settings import GLM_REASONING_EFFORTS, ModelSettingsForm, gpt_defaults
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 
 
@@ -19,7 +20,7 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
     options: dict[str, tuple[str, ...]] = {key: () for key in ('max_tokens', 'temperature', 'seed', 'custom_params')}
     if provider in ('openai', 'openai-chat', 'openai-responses', 'openai-codex'):
         options = _openai_options(provider=provider, name=name, family_defaults=family_defaults)
-    elif provider in ('anthropic', 'gateway/anthropic', 'claude-code'):
+    elif provider in ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-code'):
         options = _anthropic_options(name=name)
     elif provider in ('google', 'google-gla', 'google-vertex'):
         options['top_p'] = ()
@@ -30,9 +31,12 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
         options.pop('seed')
         options['thinking'] = ()
         # Azure runs on Chat Completions, so it gets rows for the family defaults it sends.
-        if provider in ('openrouter', 'vllm') or (provider == 'azure' and family_defaults):
+        if provider in ('openrouter', 'openai-compatible', 'vllm', *hosted.ENDPOINTS) or (
+            provider == 'azure' and family_defaults
+        ):
             options = _openai_options(provider='openai-chat', name=name, family_defaults=family_defaults)
     options['cache'] = ()
+    options['context_window'] = ()
     if takes_endpoint(provider):
         options['base_url'] = ()
     if takes_key(provider):
@@ -47,8 +51,18 @@ def _glm_options(*, name: str) -> dict[str, tuple[str, ...]]:
         return {}
     options: dict[str, tuple[str, ...]] = {'glm_thinking': (), 'glm_clear_thinking': ()}
     if glm >= (5, 2):
-        options['glm_reasoning_effort'] = ()
+        options['glm_reasoning_effort'] = GLM_REASONING_EFFORTS
     return options
+
+
+def effort_control(*, model: str) -> tuple[str, tuple[str, ...]] | None:
+    """The native reasoning effort setting key and its supported choices for `model`, or `None`."""
+    options = model_options(model=model)
+    # GLM's native effort wins over a control offered by its OpenAI-compatible transport.
+    for key in ('glm_reasoning_effort', 'anthropic_effort', 'openai_reasoning_effort'):
+        if key in options:
+            return key, options[key]
+    return None
 
 
 def _anthropic_options(*, name: str) -> dict[str, tuple[str, ...]]:
@@ -128,7 +142,7 @@ def validate_model_options(*, model: str, form: ModelSettingsForm) -> None:
         raise ValueError('Set anthropic_thinking_mode to enabled before setting its budget.')
     if form.anthropic_thinking_mode == 'enabled':
         _validate_classic_thinking(form=form)
-    if provider_of(model) == 'anthropic':
+    if provider_of(model) in ('anthropic', 'anthropic-compatible'):
         profile = anthropic_model_profile(model.partition(':')[2]) or {}
         if (
             profile.get('anthropic_disallows_top_effort_when_thinking_disabled', False)

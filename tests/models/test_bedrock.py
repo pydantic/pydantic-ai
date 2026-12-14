@@ -5,7 +5,7 @@ import json
 import os
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import count
@@ -18,6 +18,7 @@ import anyio
 import anyio.from_thread
 import anyio.to_thread
 import pytest
+from _pytest.mark import ParameterSet
 from pydantic import BaseModel, ConfigDict, Field
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
@@ -82,7 +83,7 @@ from pydantic_ai.messages import (
     UploadedFile,
     UserContent,
 )
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool
@@ -98,24 +99,34 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from .._inline_snapshot import snapshot
 from ..cassette_utils import request_json, single_request_body
 from ..conftest import IsDatetime, IsInstance, IsNow, IsStr, TestEnv, legacy_retry_prompt_part, try_import
-from .conftest import stream_bedrock_converse_mock
+from .conftest import capture_bedrock_request_bodies, stream_bedrock_converse_mock
 
 with try_import() as imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
     from botocore.client import BaseClient
+    from botocore.credentials import RefreshableCredentials
     from botocore.eventstream import ParserError as EventStreamParserError
     from botocore.exceptions import (
         BotoCoreError,
         ClientError,
+        CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        MetadataRetrievalError,
+        NoCredentialsError,
         ParamValidationError,
+        PartialCredentialsError,
         ReadTimeoutError,
+        SSOTokenLoadError,
+        TokenRetrievalError,
+        UnauthorizedSSOTokenError,
     )
     from botocore.hooks import HierarchicalEmitter
+    from botocore.session import Session as BotocoreSession
     from cassetter import Cassette
     from mypy_boto3_bedrock_runtime import BedrockRuntimeClient
     from mypy_boto3_bedrock_runtime.type_defs import MessageUnionTypeDef, SystemContentBlockTypeDef, ToolTypeDef
+    from openai import OpenAIError
     from urllib3 import HTTPConnectionPool, HTTPResponse
     from urllib3.exceptions import ProtocolError as Urllib3ProtocolError, ReadTimeoutError as Urllib3ReadTimeoutError
 
@@ -125,9 +136,17 @@ with try_import() as imports_successful:
         BedrockModelSettings,
         _support_tool_forcing,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.models.bedrock_mantle import BedrockMantleChatModel, BedrockMantleResponsesModel
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.bedrock import BedrockModelProfile, BedrockProvider
+    from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+
+with try_import() as anthropic_imports_successful:
+    from anthropic import AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle
+
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='bedrock not installed'),
@@ -290,10 +309,17 @@ async def test_bedrock_openai_converse(
 
 
 @pytest.mark.parametrize(
-    'model_name', ['global.openai.gpt-5.6-sol', 'global.openai.gpt-5.6-luna', 'global.openai.gpt-5.6-terra']
+    'model_name',
+    [
+        'global.openai.gpt-5.6-sol',
+        'global.openai.gpt-5.6-luna',
+        'global.openai.gpt-5.6-terra',
+        'global.openai.gpt-6.2-sol',
+        'global.openai.gpt-6.2-astra',
+    ],
 )
 @pytest.mark.vcr(additional_matchers=['body'])
-async def test_gateway_bedrock_gpt_5_6_converse(
+async def test_gateway_bedrock_openai_converse(
     allow_model_requests: None, gateway_api_key: str | None, model_name: str
 ):
     provider = gateway_provider(
@@ -375,32 +401,6 @@ def _capture_bedrock_request_headers(
         yield captured
     finally:
         model.client.meta.events.unregister(event, capture)
-
-
-@contextmanager
-def _capture_bedrock_request_bodies(
-    model: BedrockConverseModel, operation: Literal['Converse', 'ConverseStream'] | None = None
-) -> Generator[list[dict[str, Any]]]:
-    """Record final request bodies of `operation`, or of either operation, unregistering after the request.
-
-    `request()` uses `ConverseStream` for a Claude model whose maximum output it sends as the default `maxTokens`.
-    """
-    captured: list[dict[str, Any]] = []
-
-    def capture(request: Any, **_: Any) -> None:
-        body = request.body.decode() if isinstance(request.body, bytes) else request.body
-        captured.append(json.loads(body))
-
-    events = [
-        f'before-send.bedrock-runtime.{op}' for op in ([operation] if operation else ['Converse', 'ConverseStream'])
-    ]
-    for event in events:
-        model.client.meta.events.register_last(event, capture)
-    try:
-        yield captured
-    finally:
-        for event in events:
-            model.client.meta.events.unregister(event, capture)
 
 
 def _decode_header(value: str | bytes) -> str:
@@ -821,16 +821,195 @@ async def test_bedrock_count_tokens_transport_error(allow_model_requests: None):
     assert exc_info.value.message == snapshot('Read timeout on endpoint URL: "https://bedrock.stub"')
 
 
-async def test_bedrock_request_param_validation_error_not_wrapped(allow_model_requests: None):
-    """Only transport failures become `ModelAPIError`; client-side botocore errors still surface as themselves.
+@pytest.mark.parametrize(
+    'make_error',
+    [
+        pytest.param(lambda: ParamValidationError(report='bad params'), id='param-validation'),
+        pytest.param(lambda: NoCredentialsError(), id='no-credentials'),
+        pytest.param(
+            lambda: PartialCredentialsError(provider='env', cred_var='AWS_SECRET_ACCESS_KEY'), id='partial-credentials'
+        ),
+        pytest.param(lambda: SSOTokenLoadError(error_msg='Token for s does not exist'), id='no-sso-login'),
+        # An expired SSO login raises `TokenRetrievalError` with an `sso_session` profile, and
+        # `UnauthorizedSSOTokenError` with a legacy profile.
+        pytest.param(
+            lambda: TokenRetrievalError(provider='sso', error_msg='Token has expired and refresh failed'),
+            id='expired-sso-session-login',
+        ),
+        pytest.param(lambda: UnauthorizedSSOTokenError(), id='expired-legacy-sso-login'),
+    ],
+)
+async def test_bedrock_request_client_side_error_not_wrapped(
+    allow_model_requests: None, make_error: Callable[[], BotoCoreError]
+):
+    """Invalid parameters, missing credentials and interactive SSO logins surface as the botocore error.
 
     Not a VCR test: a real request never raises a client-side botocore error on demand.
     """
-    error = ParamValidationError(report='bad params')
+    error = make_error()
     model = _bedrock_model_with_error(error)
 
-    with pytest.raises(ParamValidationError):
+    with pytest.raises(type(error)) as exc_info:
         await model.request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
+
+    assert exc_info.value is error
+
+
+_needs_anthropic = pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed')
+
+
+@dataclass(frozen=True)
+class SigV4Route:
+    """A way to reach Bedrock that signs requests with botocore."""
+
+    make_model: Callable[[], Model]
+    sdk_wraps_botocore_errors: bool = False
+    """Whether the SDK raises botocore's error as an `OpenAIError` from it, as the OpenAI SDK's Bedrock client does."""
+
+
+SIGV4_ROUTES: list[ParameterSet] = [
+    pytest.param(
+        SigV4Route(
+            lambda: BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(region_name='us-east-1'))
+        ),
+        id='converse',
+    ),
+    pytest.param(
+        SigV4Route(
+            lambda: AnthropicModel(
+                'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+                provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrock(aws_region='us-east-1')),
+            )
+        ),
+        id='anthropic-bedrock',
+        marks=_needs_anthropic,
+    ),
+    pytest.param(
+        SigV4Route(
+            lambda: AnthropicModel(
+                'anthropic.claude-sonnet-4-5',
+                provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrockMantle(aws_region='us-east-1')),
+            )
+        ),
+        id='anthropic-bedrock-mantle',
+        marks=_needs_anthropic,
+    ),
+    pytest.param(
+        SigV4Route(
+            lambda: BedrockMantleResponsesModel(
+                'openai.gpt-5.4', provider=BedrockMantleProvider(region_name='us-east-1')
+            ),
+            sdk_wraps_botocore_errors=True,
+        ),
+        id='mantle-responses',
+    ),
+]
+"""Every way to reach Bedrock that signs requests with botocore and counts tokens ahead of a request."""
+
+MANTLE_CHAT_ROUTE = pytest.param(
+    SigV4Route(
+        lambda: BedrockMantleChatModel(
+            'openai.gpt-oss-safeguard-120b', provider=BedrockMantleProvider(region_name='us-east-1')
+        ),
+        sdk_wraps_botocore_errors=True,
+    ),
+    id='mantle-chat',
+)
+
+
+def _expire_aws_credentials(env: TestEnv, mocker: MockerFixture, error: Exception) -> None:
+    """Make botocore's credential chain return expired credentials whose refresh raises `error`."""
+    env.remove('AWS_BEARER_TOKEN_BEDROCK')
+    env.remove('ANTHROPIC_AWS_API_KEY')
+
+    def refresh() -> dict[str, str]:
+        raise error
+
+    credentials = RefreshableCredentials(
+        access_key='test-access-key',
+        secret_key='test-secret-key',
+        token='test-token',
+        expiry_time=datetime.now(UTC) - timedelta(minutes=1),
+        refresh_using=refresh,
+        method='custom-process',
+    )
+    mocker.patch.object(BotocoreSession, 'get_credentials', return_value=credentials)
+
+
+def _assert_raised_by_sdk(route: SigV4Route, raised: BaseException | None, error: Exception) -> None:
+    """Assert `raised` is what the route's SDK raises when botocore raises `error` as it signs a request."""
+    if route.sdk_wraps_botocore_errors:
+        assert type(raised) is OpenAIError and raised.__cause__ is error
+    else:
+        assert raised is error
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('route', [*SIGV4_ROUTES, MANTLE_CHAT_ROUTE])
+async def test_bedrock_credential_refresh_error_falls_back(
+    allow_model_requests: None, env: TestEnv, mocker: MockerFixture, route: SigV4Route, stream: bool
+):
+    """botocore refreshes expired credentials while it signs the request, so a failed refresh surfaces from the call.
+
+    The Anthropic SDK's Bedrock clients raise botocore's error as it is, and the OpenAI SDK's Bedrock client raises an
+    `OpenAIError` from it. botocore's message, which can hold a credential command's stderr, stays out of the failed
+    attempt in the history.
+
+    Not a VCR test: the refresh fails before a request is sent.
+    """
+    _expire_aws_credentials(
+        env, mocker, CredentialRetrievalError(provider='custom-process', error_msg='stderr of the credential command')
+    )
+    agent = Agent(FallbackModel(route.make_model(), TestModel(custom_output_text='from fallback')))
+
+    if stream:
+        async with agent.run_stream('hi') as result:
+            output = await result.get_output()
+    else:
+        result = await agent.run('hi')
+        output = result.output
+
+    assert output == 'from fallback'
+    assert [attempt.error for attempt in result.response.failed_attempts or []] == snapshot(
+        ['ModelConnectionError: Failed to retrieve AWS credentials (`CredentialRetrievalError`)']
+    )
+
+
+@pytest.mark.parametrize('route', SIGV4_ROUTES)
+async def test_bedrock_credential_refresh_error_on_count_tokens(
+    allow_model_requests: None, env: TestEnv, mocker: MockerFixture, route: SigV4Route
+):
+    """Counting tokens signs its request too, so it raises the same `ModelConnectionError`.
+
+    Not a VCR test: the refresh fails before a request is sent.
+    """
+    error = MetadataRetrievalError(error_msg='response body of the metadata endpoint')
+    _expire_aws_credentials(env, mocker, error)
+
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await route.make_model().count_tokens([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
+
+    assert exc_info.value.message == snapshot('Failed to retrieve AWS credentials (`MetadataRetrievalError`)')
+    _assert_raised_by_sdk(route, exc_info.value.__cause__, error)
+
+
+@pytest.mark.parametrize('route', [*SIGV4_ROUTES, MANTLE_CHAT_ROUTE])
+async def test_bedrock_sso_token_refresh_error_not_wrapped(
+    allow_model_requests: None, env: TestEnv, mocker: MockerFixture, route: SigV4Route
+):
+    """An expired SSO login surfaces as the SDK raises it, as on Converse.
+
+    botocore does not tell an expired SSO login from a transient failure.
+
+    Not a VCR test: the refresh fails before a request is sent.
+    """
+    error = TokenRetrievalError(provider='sso', error_msg='Token has expired and refresh failed')
+    _expire_aws_credentials(env, mocker, error)
+
+    with pytest.raises((TokenRetrievalError, OpenAIError)) as exc_info:
+        await route.make_model().request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
+
+    _assert_raised_by_sdk(route, exc_info.value, error)
 
 
 def _bedrock_arn(resource: str) -> str:
@@ -1113,6 +1292,7 @@ The temperature in London on 1st January 2022 was 30°C.\
                         tool_name='final_result',
                         args={'date': '2022-01-01', 'city': 'London', 'temperature': '30°C'},
                         tool_call_id='tooluse_qVHAm8Q9QMGoJRkk06_TVA',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=821, output_tokens=31, cost=Decimal('0.000033075')),
@@ -1132,6 +1312,7 @@ The temperature in London on 1st January 2022 was 30°C.\
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -3074,7 +3255,7 @@ async def test_bedrock_adaptive_thinking_keeps_tool_output_unforced(
     model = BedrockConverseModel(model_name, provider=bedrock_provider)
     agent = Agent(model, output_type=ToolOutput(int), model_settings={'thinking': True})
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         if stream:
             async with agent.run_stream('Return the number 42.') as result:
                 output = await result.get_output()
@@ -3083,7 +3264,7 @@ async def test_bedrock_adaptive_thinking_keeps_tool_output_unforced(
 
     assert len(sent_requests) == 1
     sent = sent_requests[0]
-    assert sent['additionalModelRequestFields']['thinking'] == {'type': 'adaptive'}
+    assert sent['additionalModelRequestFields']['thinking'] == {'type': 'adaptive', 'display': 'summarized'}
     assert sent['toolConfig']['toolChoice'] == {'auto': {}}
     assert output == 42
 
@@ -3097,13 +3278,13 @@ async def test_bedrock_opus_5_thinking_uses_native_output(
     model = BedrockConverseModel('us.anthropic.claude-opus-5', provider=bedrock_provider)
     agent = Agent(model, output_type=int)
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('Return the number 42.', model_settings=model_settings)
 
     assert len(sent_requests) == 1
     sent = sent_requests[0]
     assert sent.get('additionalModelRequestFields', {}) == (
-        {'thinking': {'type': 'adaptive'}} if model_settings else {}
+        {'thinking': {'type': 'adaptive', 'display': 'summarized'}} if model_settings else {}
     )
     assert 'toolConfig' not in sent
     assert sent['outputConfig']['textFormat']['type'] == 'json_schema'
@@ -3124,7 +3305,7 @@ async def test_bedrock_native_output_unsupported_regex_pattern(
     model = BedrockConverseModel('us.anthropic.claude-opus-4-7', provider=bedrock_provider)
     agent = Agent(model, output_type=Code, model_settings={'thinking': True})
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('Return the code 123.')
 
     [sent] = sent_requests
@@ -3138,12 +3319,12 @@ async def test_bedrock_anthropic_unified_max_effort(allow_model_requests: None, 
     model = BedrockConverseModel('us.anthropic.claude-sonnet-4-6', provider=bedrock_provider)
     agent = Agent(model, model_settings=ModelSettings(thinking='max'))
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('What is 2+2? Reply with just the number.')
 
     assert result.output
     assert [sent['additionalModelRequestFields'] for sent in sent_requests] == snapshot(
-        [{'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'max'}}]
+        [{'thinking': {'type': 'adaptive', 'display': 'summarized'}, 'output_config': {'effort': 'max'}}]
     )
 
 
@@ -3764,7 +3945,7 @@ async def test_bedrock_output_tool_with_extended_thinking_is_unforced(
 
     agent = Agent(m, output_type=ToolOutput(int))
 
-    with _capture_bedrock_request_bodies(m) as sent_requests:
+    with capture_bedrock_request_bodies(m) as sent_requests:
         result = await agent.run('What is 3 + 3?')
     assert sent_requests[0]['toolConfig']['toolChoice'] == {'auto': {}}
     assert result.output == 6
@@ -3787,7 +3968,7 @@ async def test_bedrock_output_tool_with_unified_extended_thinking_is_unforced(
 
     agent = Agent(m, output_type=ToolOutput(int))
 
-    with _capture_bedrock_request_bodies(m) as sent_requests:
+    with capture_bedrock_request_bodies(m) as sent_requests:
         result = await agent.run('What is 3 + 3?')
     assert sent_requests[0]['toolConfig']['toolChoice'] == {'auto': {}}
     assert result.output == 6
@@ -4220,7 +4401,7 @@ async def test_bedrock_tool_choice_none_after_tool_call_claude(
         """Look something up. Must be called twice."""
         return 'partial; call lookup again with q="y" to get the answer'
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('Use lookup with q="x" and follow its instructions, then answer.')
 
     assert [
@@ -4269,7 +4450,7 @@ async def test_bedrock_tool_choice_none_after_tool_call_nova(
         """Look something up."""
         return 'the answer is 42'
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('Use lookup with q="x", then tell me the answer.')
 
     assert '42' in result.output
@@ -4620,7 +4801,7 @@ async def test_bedrock_thinking_openai_responses_variant(
     """
     model = BedrockConverseModel('us.openai.gpt-5.6-luna', provider=bedrock_provider)
     agent = Agent(model, model_settings=ModelSettings(thinking=thinking))
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run(
             'How many positive integers below 10000 have a digit sum of exactly 20? Reply with only the number.'
         )
@@ -4636,8 +4817,8 @@ async def test_bedrock_thinking_openai_responses_variant_keeps_tool_output(
 ) -> None:
     """GPT-5.6 and GPT-6 accept output tools while they reason, so `thinking` leaves Tool Output in place.
 
-    The guards for the other non-Anthropic variants would raise a `UserError` here or switch to prompted output. The
-    profile doesn't enable forced tool choice for these models, so the output tool is offered without forcing it.
+    The guards for the other non-Anthropic variants would raise a `UserError` here or switch to prompted output.
+    GPT-5.6 Luna's profile doesn't enable forced tool choice, so the output tool is offered without forcing it.
     """
 
     class DigitCount(BaseModel):
@@ -4645,7 +4826,7 @@ async def test_bedrock_thinking_openai_responses_variant_keeps_tool_output(
 
     model = BedrockConverseModel('us.openai.gpt-5.6-luna', provider=bedrock_provider)
     agent = Agent(model, output_type=ToolOutput(DigitCount), model_settings=ModelSettings(thinking='low'))
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run('How many positive integers below 10000 have a digit sum of exactly 20?')
 
     assert result.output == snapshot(DigitCount(count=633))
@@ -4670,7 +4851,7 @@ async def test_bedrock_thinking_false_openai_responses_variant_always_on(
     """GPT-6 Astra rejects `effort='none'`, so `thinking=False` sends its lowest effort instead."""
     model = BedrockConverseModel('global.openai.gpt-6-astra', provider=bedrock_provider)
     agent = Agent(model, model_settings=ModelSettings(thinking=False))
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         await agent.run('Reply with the single word: ok')
 
     assert [sent['additionalModelRequestFields'] for sent in sent_requests] == [{'reasoning': {'effort': 'low'}}]
@@ -4816,7 +4997,7 @@ async def test_bedrock_default_max_tokens(
     response that long can outlast the read timeout. An explicit `max_tokens` and other models keep `Converse`, and an
     explicit `max_tokens` above Claude's maximum output is lowered to it."""
     model = BedrockConverseModel(model_name, provider=bedrock_provider)
-    with _capture_bedrock_request_bodies(model, expected_operation) as bodies:
+    with capture_bedrock_request_bodies(model, expected_operation) as bodies:
         result = await Agent(model).run('Reply with the single word: ok', model_settings=model_settings)
 
     assert [body['inferenceConfig'] for body in bodies] == [expected_inference_config]
@@ -5422,7 +5603,7 @@ async def test_unified_cache_writes_then_reads_real_api(
         return f'Sunny in {city}'
 
     prompt = 'Name one Python web framework, in one word.'
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         first = await agent.run(prompt)
         second = await agent.run(prompt)
 
@@ -5467,7 +5648,7 @@ async def test_unified_cache_reads_history_after_wide_turn_real_api(
         ),
     ]
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         first = await model.request([first_request], ModelSettings(cache=True), params)
         second = await model.request(history, ModelSettings(cache=True), params)
 
@@ -5528,7 +5709,7 @@ async def test_bedrock_cache_messages_with_document_as_last_content(
         document2,
     ]
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run(run_args)
     assert result.output == snapshot("""\
 I'd be happy to analyze the documents you've provided.
@@ -5566,7 +5747,7 @@ Is there a specific aspect of these documents you'd like me to focus on, or any 
 
     messages = result.all_messages()
 
-    with _capture_bedrock_request_bodies(model) as sent_requests_2:
+    with capture_bedrock_request_bodies(model) as sent_requests_2:
         result = await agent.run('How long is the doc?', message_history=messages)
     assert result.output == snapshot("""\
 Based on the documents provided:
@@ -5619,7 +5800,7 @@ async def test_bedrock_cache_messages_trailing_text_document(
     agent = Agent(model, model_settings=BedrockModelSettings(bedrock_cache_messages=True, max_tokens=4000))
     document = BinaryContent(data=b'The quarterly report shows revenue grew by 12 percent.', media_type='text/plain')
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         first = await agent.run([f'Session: trailing txt.\n{_DOCUMENT_ANALYST_PROMPT}', 'Summarize this:', document])
         second = await agent.run('How much did revenue grow?', message_history=first.all_messages())
 
@@ -5641,7 +5822,7 @@ async def test_bedrock_cache_messages_trailing_pdf_document(
     model = BedrockConverseModel('us.anthropic.claude-opus-5-5', provider=bedrock_provider)
     agent = Agent(model, model_settings=BedrockModelSettings(bedrock_cache_messages=True, max_tokens=4000))
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         first = await agent.run(
             [f'Session: trailing PDF.\n{_DOCUMENT_ANALYST_PROMPT}', 'Summarize this:', document_content]
         )
@@ -5697,7 +5878,7 @@ async def test_bedrock_cache_point_after_trailing_pdf_document(
     model = BedrockConverseModel('us.anthropic.claude-opus-5-5', provider=bedrock_provider)
     agent = Agent(model, model_settings=BedrockModelSettings(max_tokens=4000))
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         first = await agent.run(
             [
                 f'Session: explicit cache point after PDF.\n{_DOCUMENT_ANALYST_PROMPT}',
@@ -5727,7 +5908,7 @@ async def test_bedrock_cache_messages_trailing_text_document_after_cache_point(
     agent = Agent(model, model_settings=BedrockModelSettings(bedrock_cache_messages=True, max_tokens=4000))
     document = BinaryContent(data=b'The quarterly report shows revenue grew by 12 percent.', media_type='text/plain')
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result = await agent.run(
             [f'Session: explicit cache point.\n{_DOCUMENT_ANALYST_PROMPT}', CachePoint(), 'Summarize this:', document]
         )
@@ -7552,6 +7733,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         args={'result': 7006652.0},
                         tool_call_id='tooluse_DaRsVjwcShCI_3pOsIsWqg',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1002, output_tokens=59, cost=Decimal('0.00049291')),
@@ -7571,6 +7753,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_DaRsVjwcShCI_3pOsIsWqg',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7612,6 +7795,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         args={'result': 14013304.0},
                         tool_call_id='tooluse_RyG7SphVTsuS_8GFmX9hIA',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1148, output_tokens=59, cost=Decimal('0.00054109')),
@@ -7631,6 +7815,7 @@ async def test_bedrock_model_with_code_execution_tool(allow_model_requests: None
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_RyG7SphVTsuS_8GFmX9hIA',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7721,7 +7906,7 @@ while True:
         ]
     )
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         result2 = await agent.run(
             'In one sentence: what did the code interpreter return?', message_history=result1.all_messages()
         )
@@ -7795,6 +7980,7 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                         tool_name='final_result',
                         args='{"result":7006652.0}',
                         tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                        tool_kind='output',
                     ),
                 ],
                 usage=RequestUsage(input_tokens=1002, output_tokens=59, cost=Decimal('0.00049291')),
@@ -7814,6 +8000,7 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -7863,7 +8050,9 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
             ),
             PartStartEvent(
                 index=2,
-                part=ToolCallPart(tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'),
+                part=ToolCallPart(
+                    tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw', tool_kind='output'
+                ),
                 previous_part_kind='builtin-tool-return',
             ),
             FinalResultEvent(tool_name='final_result', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'),
@@ -7876,12 +8065,18 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
             PartEndEvent(
                 index=2,
                 part=ToolCallPart(
-                    tool_name='final_result', args='{"result":7006652.0}', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'
+                    tool_name='final_result',
+                    args='{"result":7006652.0}',
+                    tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                 ),
             ),
             OutputToolCallEvent(
                 part=ToolCallPart(
-                    tool_name='final_result', args='{"result":7006652.0}', tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw'
+                    tool_name='final_result',
+                    args='{"result":7006652.0}',
+                    tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                 ),
                 args_valid=True,
             ),
@@ -7890,6 +8085,7 @@ async def test_bedrock_model_code_execution_tool_stream(allow_model_requests: No
                     tool_name='final_result',
                     content='Final result processed.',
                     tool_call_id='tooluse_ptgCcZ0uQu-UUMz0abqoWw',
+                    tool_kind='output',
                     timestamp=IsDatetime(),
                 )
             ),
@@ -8461,6 +8657,35 @@ async def test_bedrock_zai_native_output(allow_model_requests: None, bedrock_pro
     assert not any(isinstance(part, ToolCallPart) for message in result.all_messages() for part in message.parts)
 
 
+async def test_bedrock_ergo_native_output(allow_model_requests: None, bedrock_provider: BedrockProvider) -> None:
+    class Answer(BaseModel):
+        code: str
+        count: int = Field(ge=0, le=8, multiple_of=2)
+        codes: list[str] = Field(max_length=2)
+
+    model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
+    agent = Agent(model, output_type=NativeOutput(Answer))
+    with capture_bedrock_request_bodies(model, 'Converse') as sent_requests:
+        result = await agent.run('Return code ERGO-842, count 4, and a list of codes containing only ERGO.')
+
+    assert result.output == Answer(code='ERGO-842', count=4, codes=['ERGO'])
+    [sent] = sent_requests
+    text_format = sent['outputConfig']['textFormat']
+    assert text_format['type'] == 'json_schema'
+    assert json.loads(text_format['structure']['jsonSchema']['schema']) == snapshot(
+        {
+            'properties': {
+                'code': {'type': 'string'},
+                'count': {'maximum': 8, 'minimum': 0, 'multipleOf': 2, 'type': 'integer'},
+                'codes': {'items': {'type': 'string'}, 'maxItems': 2, 'type': 'array'},
+            },
+            'required': ['code', 'count', 'codes'],
+            'title': 'Answer',
+            'type': 'object',
+        }
+    )
+
+
 class _NestedInner(BaseModel):
     tags: list[str] = Field(json_schema_extra={'contains': {'type': 'string'}})
 
@@ -8913,6 +9138,75 @@ async def test_bedrock_leading_assistant_message_prepended_for_nova(bedrock_prov
     )
 
 
+@pytest.mark.parametrize('model_name', ['mistral.mistral-large-3-675b-instruct', 'mistral.ministral-3-8b-instruct'])
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_mistral_3_leading_assistant_and_tool_result_with_text_and_image(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+    vcr: Cassette,
+    image_content: BinaryContent,
+    model_name: str,
+):
+    """Mistral Large 3 and Ministral 3 accept a leading assistant turn, and text and an image next to a `toolResult`.
+
+    So the history is sent without a synthetic leading user turn, and the tool result and the next prompt share one
+    user turn instead of being split by a synthetic assistant turn. Pixtral Large still needs both.
+    """
+    agent = Agent(BedrockConverseModel(model_name, provider=bedrock_provider))
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return '18C and sunny'  # pragma: no cover
+
+    result = await agent.run(
+        ['Should I bring a jacket, and what fruit is in this image? Answer in one sentence.', image_content],
+        message_history=[
+            ModelResponse(parts=[TextPart(content='Hi! I can look up the weather for you.')]),
+            ModelRequest(parts=[UserPromptPart(content='What is the weather in Paris?')]),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='get_weather', args={'city': 'Paris'}, tool_call_id='weather01')]
+            ),
+            ModelRequest(
+                parts=[ToolReturnPart(tool_name='get_weather', content='18C and sunny', tool_call_id='weather01')]
+            ),
+        ],
+    )
+
+    assert single_request_body(vcr)['messages'] == snapshot(
+        [
+            {'role': 'assistant', 'content': [{'text': 'Hi! I can look up the weather for you.'}]},
+            {'role': 'user', 'content': [{'text': 'What is the weather in Paris?'}]},
+            {
+                'role': 'assistant',
+                'content': [{'toolUse': {'toolUseId': 'weather01', 'name': 'get_weather', 'input': {'city': 'Paris'}}}],
+            },
+            {
+                'role': 'user',
+                'content': [
+                    {
+                        'toolResult': {
+                            'toolUseId': 'weather01',
+                            'content': [{'text': '18C and sunny'}],
+                            'status': 'success',
+                        }
+                    },
+                    {'text': 'Should I bring a jacket, and what fruit is in this image? Answer in one sentence.'},
+                    {'image': {'format': 'jpeg', 'source': {'bytes': IsStr()}}},
+                ],
+            },
+        ]
+    )
+    expected_outputs = {
+        'mistral.mistral-large-3-675b-instruct': snapshot(
+            "You don't necessarily need a jacket in Paris right now as it's **18°C and sunny**, and the fruit in the image is a kiwi."
+        ),
+        'mistral.ministral-3-8b-instruct': snapshot(
+            "No, you don't need a jacket since it's sunny at **18°C in Paris**, and the fruit in the image is a **kiwi**."
+        ),
+    }
+    assert result.output == expected_outputs[model_name]
+
+
 async def test_bedrock_empty_history_prepended_for_anthropic(bedrock_provider: BedrockProvider):
     """Even Anthropic needs a synthetic user turn when there are no messages, since Converse requires at least one.
 
@@ -8954,7 +9248,7 @@ async def test_bedrock_specific_tool_choice_with_adaptive_thinking_runs(
         allow_text_output=True,
     )
 
-    with _capture_bedrock_request_bodies(model) as sent_requests:
+    with capture_bedrock_request_bodies(model) as sent_requests:
         response = await model.request(
             [ModelRequest.user_text_prompt('What is the weather in Paris?')], settings, params
         )
@@ -9207,7 +9501,12 @@ async def test_bedrock_default_output_mode_stays_put_when_thinking_toggles_per_s
     assert [tool['toolSpec']['name'] for tool in first['toolConfig']['tools']] == ['get_population', 'final_result']
     assert [
         (kwargs['toolConfig']['toolChoice'], kwargs.get('additionalModelRequestFields')) for kwargs in (first, second)
-    ] == snapshot([({'any': {}}, None), ({'auto': {}}, {'thinking': {'type': 'enabled', 'budget_tokens': 10000}})])
+    ] == snapshot(
+        [
+            ({'any': {}}, None),
+            ({'auto': {}}, {'thinking': {'type': 'enabled', 'budget_tokens': 10000, 'display': 'summarized'}}),
+        ]
+    )
 
 
 async def test_bedrock_default_output_mode_resolves_again_where_the_kept_one_is_invalid(
@@ -9288,6 +9587,52 @@ def test_bedrock_deepseek_default_output_mode_falls_back_while_thinking_on(bedro
         model.prepare_request(BedrockModelSettings(thinking=True), replace(params, output_mode='tool'))
 
 
+class _PickupAddress(BaseModel):
+    street: str
+    city: str
+
+
+async def test_bedrock_deepseek_v3_2_sends_object_tool_arguments_as_objects(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+) -> None:
+    """DeepSeek V3.2 gets inline tool schemas, so it sends an object argument as an object, not a JSON string (#12273)."""
+    model = BedrockConverseModel('deepseek.v3.2', provider=bedrock_provider)
+    agent = Agent(model, instructions='Complete the request with the tools. All the details are given.', retries=0)
+    pickups: list[_PickupAddress] = []
+
+    @agent.tool_plain
+    def schedule_pickup(order_id: str, pickup: _PickupAddress) -> str:
+        """Schedule a return pickup for an order."""
+        pickups.append(pickup)
+        return 'scheduled'
+
+    with capture_bedrock_request_bodies(model) as sent_requests:
+        result = await agent.run(
+            'Schedule a return pickup for order A-1001. Pickup address: street 12 Main St, city Springfield.'
+        )
+
+    [tool] = sent_requests[0]['toolConfig']['tools']
+    assert tool['toolSpec']['inputSchema']['json'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {
+                'order_id': {'type': 'string'},
+                'pickup': {
+                    'properties': {'street': {'type': 'string'}, 'city': {'type': 'string'}},
+                    'required': ['street', 'city'],
+                    'title': '_PickupAddress',
+                    'type': 'object',
+                },
+            },
+            'required': ['order_id', 'pickup'],
+            'type': 'object',
+        }
+    )
+    [call] = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolCallPart)]
+    assert isinstance(call.args_as_dict()['pickup'], dict)
+    assert pickups == snapshot([_PickupAddress(street='12 Main St', city='Springfield')])
+
+
 def test_bedrock_zai_default_output_mode_falls_back_while_thinking_on(bedrock_provider: BedrockProvider) -> None:
     """A default output type falls back from Tool Output to Native Output while Z.AI GLM thinks.
 
@@ -9315,7 +9660,7 @@ async def test_bedrock_zai_explicit_tool_output_while_thinking_on(
 
     model = BedrockConverseModel('zai.glm-5', provider=bedrock_provider)
     agent = Agent(model, output_type=ToolOutput(City))
-    with _capture_bedrock_request_bodies(model, 'Converse') as sent:
+    with capture_bedrock_request_bodies(model, 'Converse') as sent:
         result = await agent.run('What is the capital of France?', model_settings={'thinking': True})
 
     assert result.output == City(city='Paris', country='France')
@@ -9348,7 +9693,7 @@ async def test_bedrock_reasoning_effort_thinking(
     `thinking=False` sends `'none'` and gets none back.
     """
     model = BedrockConverseModel(model_name, provider=bedrock_provider)
-    with _capture_bedrock_request_bodies(model, 'Converse') as sent:
+    with capture_bedrock_request_bodies(model, 'Converse') as sent:
         result = await Agent(model).run('What is 17 * 23?', model_settings={'thinking': thinking})
 
     assert '391' in result.output
@@ -9528,7 +9873,9 @@ async def test_bedrock_claude_thinking_drops_the_sampling_settings_it_rejects(
     assert result.output.strip() == snapshot('4')
     sent = single_request_body(vcr)
     assert sent.get('inferenceConfig') == snapshot({'maxTokens': 64000})
-    assert sent['additionalModelRequestFields'] == snapshot({'thinking': {'type': 'enabled', 'budget_tokens': 10000}})
+    assert sent['additionalModelRequestFields'] == snapshot(
+        {'thinking': {'type': 'enabled', 'budget_tokens': 10000, 'display': 'summarized'}}
+    )
 
 
 @pytest.mark.vcr(additional_matchers=['body'])

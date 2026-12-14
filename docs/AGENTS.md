@@ -12,10 +12,20 @@ Follow the general [documentation guidance](../agent_docs/documentation.md). The
 - Keep provider-specific configuration and behavior in `docs/models/{provider}.md` and `docs/api/models/{provider}.md`. General guides use a minimal provider-agnostic example and link to the provider page.
 - In provider feature tables, use a `Notes` or `Provider Support Notes` column for variations, limitations, and special values. Use the standard labels `Full feature support` and `Limited parameter support`, and put unsupported variants in the `Unsupported` column.
 
+## Security claims
+
+Follow the [security claims rules](../agent_docs/documentation.md#security-claims). They apply to every user-facing text, including docstrings that render as API pages. The cases that keep coming up in `docs/`:
+
+- `Shell(allowed_commands=...)` validates the first token, and `harness/shell.md` warns "Best-effort, not a security boundary", so it does not run those commands "and nothing else".
+- `workspace-custom.md` says "Authority doesn't limit what the agent can do. Use tool approval or a sandbox for that.", so per-path authority is not per-path "trust".
+- `BubblewrappedWorkspace` says it is "**not a security boundary** and **not a sandbox for untrusted code or untrusted agents**", and points at the hosted sandboxes, whose own pages do call them sandboxes.
+- `capabilities/custom.md` says a capability's `authority` ceiling covers what it sends mid-conversation and its instructions, but not its tool names, descriptions or tools' return values, so "everything a capability adds" claims more than the ceiling gives.
+
 ## Examples
 
 - Keep code examples executable unless they require external services, credentials, or non-deterministic behavior. Use mocks or fixtures when they keep the example representative.
-- Put example-level exclusions on the fence, such as `{test="skip" lint="skip"}`, rather than adding tooling suppressions to pedagogical code. Examples that are linted are also type-checked with pyright; opt one out with `typecheck="skip - <reason>"` only when no natural fix exists, such as a deliberate type error or an uninstalled dependency.
+- Put example-level exclusions on the fence rather than adding tooling suppressions to pedagogical code. A `test="skip"` needs a reason, inline as `test="skip - <reason>"` or in a `<!-- test="skip": <reason> -->` comment on the line above the fence (enforced by `tests/test_docs_skip_reasons.py`). Examples that are linted are also type-checked with pyright; opt one out with `typecheck="skip - <reason>"` only when no natural fix exists, such as a deliberate type error or an uninstalled dependency.
+- An example that builds a module-level `Agent` without running it should say so with `run_agent="<variable>"` on its fence. The example's test then runs that agent with a `TestModel` that calls no tools and the prompt `'Hello'` (or `run_prompt="..."`), which fails on what construction skips, like capability and toolset conflicts. Its output is not compared with anything. Opt out with `run_agent="skip - <reason>"` when the agent can't run here, such as one that needs a real sandbox, directory or priced model. Keep backticks out of the reason: a backtick in a fence's info string stops Markdown from opening the code block.
 - Use `{gateway_toggle="skip"}` for examples that use features unavailable through Pydantic AI Gateway. Keep the marker on unsupported examples even when the renderer does not automatically toggle explicit provider constructors; see the [renderer contract](https://github.com/pydantic/unified-docs/blob/877c3a80f635bd100b86599c76e1873f3983ec57/README.md#gateway-toggle-examples).
 - Check Google examples against Google Cloud support before allowing Gateway variants. Mark Gemini API-only examples with `{gateway_toggle="skip"}`. Link to [Google model guidance](models/google.md) when documenting Gateway support.
 - Keep `gateway_toggle` separate from `test` and `lint` metadata. The flag controls rendered Gateway variants and does not suppress example checks.

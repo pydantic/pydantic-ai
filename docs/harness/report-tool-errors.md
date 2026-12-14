@@ -15,7 +15,7 @@ Send an exception a tool raises back to the model as a failed tool result, so th
 pip/uv-add pydantic-ai-harness
 ```
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import ReportToolErrors
 
@@ -60,10 +60,28 @@ report = ReportToolErrors(exceptions=(TimeoutError, ConnectionError))
 
 ## How it works
 
+```mermaid
+flowchart TB
+    accTitle: Report Tool Errors: return a tool exception to the model
+    accDescr: The model calls a tool, and the tool raises an exception. If ReportToolErrors reports that exception type, the model gets a failed tool result naming the tool and the exception type, and the run continues. Otherwise the exception is handled as it would be without the capability: ModelRetry still retries, and an unhandled exception ends the run.
+    call["model calls a tool"]
+    tool["tool raises<br/>an exception"]
+    rte{"ReportToolErrors()<br/>reports this type?"}:::capability
+    failed["failed tool result<br/>names the tool and<br/>the exception type"]
+    model["model sees the failure,<br/>run continues"]
+    asis["handled as without<br/>ReportToolErrors"]
+    call --> tool --> rte
+    rte -->|"yes"| failed --> model
+    rte -->|"no"| asis
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 `ReportToolErrors` wraps the agent's toolset and turns an exception from a tool into a [`ToolFailed`][pydantic_ai.exceptions.ToolFailed], as if the tool had raised it, so the rest of the agent treats the call like any other failed call:
 
 - The tool stays available and nothing counts the failures: the model decides whether to call it again. [`UsageLimits.request_limit`](../agent.md#usage-limits) stops a model that keeps calling a failing tool; `tool_calls_limit` counts only successful calls. To cap calls to one tool, use [Tool Budgets](tool-budgets.md).
-- `ModelRetry`, `ToolFailed`, `ApprovalRequired`, `CallDeferred` and `SkipToolExecution` pass through unchanged, and so does `RunCancelled` from a sub-agent, which core already reports. `UsageLimitExceeded` and `UserError` still end the run: a spent budget or a setup bug is not something the model can work around.
+- `ModelRetry`, `ToolFailed`, `ApprovalRequired`, `CallDeferred` and `SkipToolExecution` pass through unchanged, and so does `RunCancelled` from a sub-agent, which core already reports. `UsageLimitExceeded`, `UserError` and `WorkspaceUnavailableError` still end the run: a spent budget, a setup bug or a lost workspace (where a command may already have run) is not something the model can work around.
 - A tool that raises `ModelRetry` more often than its `retries` allow still ends the run with `UnexpectedModelBehavior`, so a tool's retry limit keeps working. [Coder](coder.md) reports those to the model instead.
 - Every function tool is covered, including MCP tools and tools other capabilities add. Output tools and argument validation errors aren't.
 

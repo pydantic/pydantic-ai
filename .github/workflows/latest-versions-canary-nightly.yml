@@ -53,10 +53,7 @@ jobs:
         # The `pydantic` pin and dependency closure every triage-script job shares, with `--no-deps`
         # so pip resolves nothing else: this job holds a write-scoped token, so no new release may
         # reach it.
-        run: >-
-          python3 -m pip install --quiet 'pydantic==2.13.4'
-          'pydantic-core==2.46.4' 'typing-extensions==4.16.0' 'annotated-types==0.7.0' 'typing-inspection==0.4.4'
-          --no-deps
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
 
       - name: File or update the canary issues
         env:
@@ -77,7 +74,7 @@ jobs:
     permissions: {}
     steps:
       - name: Report canary reporter failure privately
-        uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           errors: true
           payload: '{"text":":rotating_light: Latest versions canary reporter failed: <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|inspect the run>"}'

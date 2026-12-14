@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
-from pydantic import ConfigDict, with_config
+from pydantic import ConfigDict, Field, with_config
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._instrumentation import (
@@ -18,6 +19,8 @@ from pydantic_ai.durable_exec._capability_operation import (
     CapabilityMethodDeclaration,
     CapabilityOperationParams,
     capability_operation_result_type,
+    serialized_with_history_processed,
+    split_history_processed,
 )
 from pydantic_ai.durable_exec._operation import (
     DynamicToolsetCallToolParams,
@@ -28,8 +31,15 @@ from pydantic_ai.durable_exec._operation import (
     ParameterTransports,
     ToolsetCallToolParams,
     ToolsetGetToolsParams,
+    event_stream_handler_params,
+    handled_events,
 )
-from pydantic_ai.durable_exec._toolset import CallToolResult, DynamicToolsResult, Instructions, revalidate_function_call
+from pydantic_ai.durable_exec._toolset import (
+    CallToolResult,
+    DynamicToolsResult,
+    Instructions,
+    revalidate_function_call,
+)
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallParams, WorkspaceCallResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
@@ -44,7 +54,7 @@ from pydantic_ai.workspaces import WorkspaceRef
 
 from ._operation_backend import TemporalParameterTransport
 from ._spec import TEMPORAL_ENGINE_SPEC
-from ._toolset import CallToolParams, GetToolsParams
+from ._toolset import CallToolParams, DynamicCallToolParams, GetToolsParams
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
@@ -174,28 +184,37 @@ class _MCPCallTransport(TemporalParameterTransport[ToolsetCallToolParams, tuple[
         )
 
 
-class _DynamicCallTransport(TemporalParameterTransport[DynamicToolsetCallToolParams, tuple[CallToolParams, Any]]):
-    wire_type = CallToolParams
+class _DynamicCallTransport(
+    TemporalParameterTransport[DynamicToolsetCallToolParams, tuple[DynamicCallToolParams, Any]]
+):
+    wire_type = DynamicCallToolParams
     result_type = CallToolResult
 
     def __init__(self, durability: TemporalDurability[Any]) -> None:
         self._durability = durability
 
-    def dump(self, params: DynamicToolsetCallToolParams) -> tuple[CallToolParams, Any]:
+    def dump(self, params: DynamicToolsetCallToolParams) -> tuple[DynamicCallToolParams, Any]:
         return (
-            CallToolParams(
+            DynamicCallToolParams(
                 name=params.name,
                 tool_args=params.tool_args,
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(params.ctx),
                 tool_def=params.tool_def,
+                discovered_fingerprint=params.discovered_fingerprint,
             ),
             params.ctx.deps,
         )
 
-    def load(self, payload: tuple[CallToolParams, Any], *, runtime: object) -> DynamicToolsetCallToolParams:
+    def load(self, payload: tuple[DynamicCallToolParams, Any], *, runtime: object) -> DynamicToolsetCallToolParams:
         params, deps = payload
         ctx = self._durability.deserialize_operation_run_context(params.serialized_run_context, deps)
-        return DynamicToolsetCallToolParams(params.name, tool_args=params.tool_args, ctx=ctx, tool_def=params.tool_def)
+        return DynamicToolsetCallToolParams(
+            params.name,
+            tool_args=params.tool_args,
+            ctx=ctx,
+            tool_def=params.tool_def,
+            discovered_fingerprint=params.discovered_fingerprint,
+        )
 
 
 class _DynamicGetToolsTransport(_GetToolsTransport):
@@ -216,6 +235,7 @@ class _RequestParams:
     telemetry_mcp_url_tool_names: set[str] | None = None
     serialized_run_context: Any
     model_id: str | None = None
+    attempt: int = 1
 
 
 @dataclass(kw_only=True)
@@ -238,7 +258,9 @@ class _CapabilityOperationTransport(
         return (
             _CapabilityOperationParams(
                 arguments=params.arguments,
-                serialized_run_context=self._durability.run_context_type.serialize_run_context(params.run_context),
+                serialized_run_context=serialized_with_history_processed(
+                    self._durability.run_context_type.serialize_run_context(params.run_context), params
+                ),
                 model_id=params.model_id,
             ),
             params.run_context.deps,
@@ -246,8 +268,11 @@ class _CapabilityOperationTransport(
 
     def load(self, payload: tuple[_CapabilityOperationParams, Any], *, runtime: object) -> CapabilityOperationParams:
         params, deps = payload
-        ctx = self._durability.deserialize_operation_run_context(params.serialized_run_context, deps)
-        return CapabilityOperationParams(ctx, arguments=params.arguments, model_id=params.model_id)
+        serialized_run_context, history_processed = split_history_processed(params.serialized_run_context)
+        ctx = self._durability.deserialize_operation_run_context(serialized_run_context, deps)
+        return CapabilityOperationParams(
+            ctx, arguments=params.arguments, model_id=params.model_id, history_processed=history_processed
+        )
 
 
 @dataclass(kw_only=True)
@@ -275,7 +300,7 @@ class _CompactMessagesParams:
 @dataclass(kw_only=True)
 @with_config(ConfigDict(arbitrary_types_allowed=True))
 class _EventStreamHandlerParams:
-    event: AgentStreamEvent
+    event: AgentStreamEvent | list[AgentStreamEvent]
     serialized_run_context: Any
 
 
@@ -376,6 +401,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
                 telemetry_mcp_url_tool_names=params.model_request_parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(ctx),
                 model_id=params.model_id,
+                attempt=params.attempt,
             ),
             ctx.deps,
         )
@@ -396,6 +422,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
             model_settings=cast(ModelSettings | None, request.model_settings),
             model_request_parameters=request.model_request_parameters,
             run_context=ctx,
+            attempt=request.attempt,
         )
 
 
@@ -493,9 +520,13 @@ class _EventStreamHandlerTransport(
 
     def dump(self, params: _SemanticEventStreamHandlerParams) -> tuple[_EventStreamHandlerParams, Any]:
         ctx = params.run_context
+        # A one-event unit keeps the single-event wire shape, so per-event dispatch (an unpatched history, or a
+        # burst of one) stays readable by workers that predate batching.
+        events = handled_events(params)
+        event = events[0] if len(events) == 1 else events
         return (
             _EventStreamHandlerParams(
-                event=params.event,
+                event=event,
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(ctx),
             ),
             ctx.deps,
@@ -506,14 +537,19 @@ class _EventStreamHandlerTransport(
     ) -> _SemanticEventStreamHandlerParams:
         params, deps = payload
         ctx = self._durability.deserialize_operation_run_context(params.serialized_run_context, deps)
-        return _SemanticEventStreamHandlerParams(params.event, run_context=ctx)
+        events = params.event if isinstance(params.event, list) else [params.event]
+        return event_stream_handler_params(events, ctx)
 
 
-@dataclass(kw_only=True)
+# A Pydantic dataclass, unlike the other wires: the payload converter dumps by runtime type, and only a Pydantic
+# dataclass's own schema applies `exclude_if`, which leaves `create_token` out when unset so the input of a call
+# without a token is byte-identical to one recorded before the field existed.
+@pydantic_dataclass(kw_only=True)
 class _WorkspaceCallWire:
     call: WorkspaceCall
     ref: WorkspaceRef | None
     serialized_run_context: Any
+    create_token: Annotated[str | None, Field(exclude_if=lambda token: token is None)] = None
 
 
 class _WorkspaceCallTransport(TemporalParameterTransport[WorkspaceCallParams, tuple[_WorkspaceCallWire, Any]]):
@@ -527,17 +563,24 @@ class _WorkspaceCallTransport(TemporalParameterTransport[WorkspaceCallParams, tu
         ctx = params.run_context
         serialized_run_context = self._durability.run_context_type.serialize_run_context(ctx)
         return _WorkspaceCallWire(
-            call=params.call, ref=params.ref, serialized_run_context=serialized_run_context
+            call=params.call,
+            ref=params.ref,
+            serialized_run_context=serialized_run_context,
+            create_token=params.create_token,
         ), ctx.deps
 
     def load(self, payload: tuple[_WorkspaceCallWire, Any], *, runtime: object) -> WorkspaceCallParams:
         wire, deps = payload
         ctx = self._durability.deserialize_operation_run_context(wire.serialized_run_context, deps)
-        return WorkspaceCallParams(run_context=ctx, ref=wire.ref, call=wire.call)
+        return WorkspaceCallParams(run_context=ctx, ref=wire.ref, call=wire.call, create_token=wire.create_token)
 
 
 class TemporalParameterTransports(ParameterTransports):
     """Carry every operation's parameters into a Temporal activity."""
+
+    # `PydanticAIPayloadConverter` dumps with `to_json`, which dumps by alias by default.
+    _function_args_by_alias = True
+    _function_args_round_trip = True
 
     def __init__(self, durability: TemporalDurability[Any]) -> None:
         self._durability = durability

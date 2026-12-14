@@ -1,17 +1,51 @@
 """Actionable terminal messages without changing exceptions delivered to plugins."""
 
-from typing import cast
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from pydantic_ai.exceptions import ModelConnectionError
 
 _DETAIL = 200
-"""Characters of each failed model's error to show; provider error bodies can be long."""
+"""Characters of each failed model's error or connection root cause to show; provider bodies can be long."""
+
+
+def _shorten(text: str) -> str:
+    single = ' '.join(text.split())
+    return single[: _DETAIL - 3] + '...' if len(single) > _DETAIL else single
+
+
+def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseException]) -> str:
+    """Format a connection error with its model, phase and innermost OS/transport cause.
+
+    Only OS errors and exceptions from the transport packages (`httpx`, `httpx2`, `httpcore`, `httpcore2`,
+    `websockets`) show their message text, so SDK/provider wrapper text (which may embed credential
+    material) stays hidden. This is a plain package filter, not core's `_TRANSPORT_PHASES` pairs.
+    """
+    message = str(error)
+    normalized = ' '.join(message.split())
+    causes = [
+        text
+        for current in chain[1:]
+        if (
+            isinstance(current, OSError)
+            or type(current).__module__.partition('.')[0] in {'httpx', 'httpx2', 'httpcore', 'httpcore2', 'websockets'}
+        )
+        and (text := ' '.join(str(current).split()))
+        and text not in normalized
+    ]
+    detail = f'model {error.model_name}' + (f', {error.phase}' if error.phase else '')
+    if causes:
+        detail += f': {_shorten(causes[-1])}'
+    return f'{message} ({detail})'
 
 
 def error_message(error: BaseException) -> str:
     """Explain Codex refresh failures and Pax's rate-limit veto, including wrapped errors.
 
-    A fallback chain or `PROVIDER@*` that failed on every model lists why each one failed, in order.
+    A fallback chain or `PROVIDER@*` that failed on every model lists why each one failed, in order. A connection
+    error names its model, transport phase and innermost transport cause.
     """
-    from pydantic_ai.exceptions import ModelRateLimitError
+    from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError, ModelRateLimitError
     from pydantic_ai.providers.openai_codex import CredentialsRefreshError
     from pydantic_ai_pax.models.retry_after import retry_after_message
 
@@ -19,22 +53,24 @@ def error_message(error: BaseException) -> str:
         group = cast('BaseExceptionGroup[BaseException]', error)
         lines = [str(group).splitlines()[0]]
         for number, failure in enumerate(group.exceptions, start=1):
-            detail = ' '.join(error_message(failure).split())
-            if len(detail) > _DETAIL:
-                detail = detail[: _DETAIL - 3] + '...'
-            lines.append(f'  {number}. {type(failure).__name__}: {detail}')
+            lines.append(f'  {number}. {type(failure).__name__}: {_shorten(error_message(failure))}')
         return '\n'.join(lines)
+    chain: list[BaseException] = []
     current: BaseException | None = error
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, ModelRateLimitError) and (message := retry_after_message(error=current)) is not None:
-            return message
+        chain.append(current)
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    for current in chain:
+        if isinstance(current, ModelRateLimitError) and (veto := retry_after_message(error=current)) is not None:
+            return veto
         if isinstance(current, CredentialsRefreshError):
             return (
                 # The error does not say which account failed, so point to every way back in.
                 'Could not refresh your Codex login. Sign in again with /login openai-codex, or press Enter on '
                 'the account in /accounts, then retry your message.'
             )
-        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    if isinstance(error, ModelConnectionError) and not isinstance(error, ModelHTTPError):
+        return _connection_message(error=error, chain=chain)
     return str(error)

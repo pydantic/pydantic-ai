@@ -54,10 +54,19 @@ dependencies = [
     "pydantic-ai-slim=={{ version }}",
     "anyio>=4.7.0",
     "pyyaml>=6.0.2",
+    # `_otel_emit.py` emits API `LogRecord(context=..., event_name=...)` events. `opentelemetry-api` 1.34 and below
+    # rejects those arguments, and `opentelemetry-sdk` 1.35 and 1.36 hand the API record to exporters unconverted,
+    # so exporting fails; 1.37.0 is the first version that exports it (#14074).
+    "opentelemetry-api>=1.37.0",
 ]
 
 [project.optional-dependencies]
 logfire = ["logfire>=3.14.1"]
+pytest = [
+    # The oldest pytest the plugin is tested with: the repository's test suite pins `pytest>=9.0.3`, so the
+    # lowest-versions job can't test an older one. The plugin's hook wrappers (`wrapper=True`) need pytest 8 at least.
+    "pytest>=9.0.3",
+]
 
 [project.urls]
 Homepage = "https://pydantic.dev/docs/ai/evals/evals/"
