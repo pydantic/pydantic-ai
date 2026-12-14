@@ -1220,6 +1220,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     def join(self) -> None:
         """Count this session among the process's live sessions, as again after a failed `/reload`; `close` leaves them."""
+        self._closing = False
         self.sessions.join()
         self.tasks.join()
         self.process.live.add(self)
@@ -1227,8 +1228,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     async def close(self, reason: SessionEndReason) -> None:
         """Name the input this drops, end this session's plugins, and leave the process's live sessions.
 
-        A new selection is refused from here on, and a plugin's selection handler still running is cancelled and
-        awaited first: a handler that swallows its cancellation holds `close` up.
+        A new selection is refused until `join` brings the session back, and a plugin's selection handler still running
+        is cancelled and awaited first: a handler that swallows its cancellation holds `close` up.
         """
         self._closing = True
         dropped = [
