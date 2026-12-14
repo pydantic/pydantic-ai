@@ -278,7 +278,7 @@ class ShellJobWatcher:
                 for enqueue_id, entry in list(self._in_flight.items())
                 if entry[2] is receiver and self._in_flight.pop(enqueue_id, None) is not None
             ]:
-                self._pending.setdefault(cid, []).append(completion)  # pragma: no cover
+                self._pending.setdefault(cid, []).append(completion)
             if (
                 not failed
                 and not queue_closed_at_start
@@ -309,7 +309,7 @@ class ShellJobWatcher:
         queued = self._pending.pop(conversation_id, [])
         for index, completion in enumerate(queued):
             delivered = self._deliver_to_receiver(conversation_id, completion, receiver, priority=priority)
-            if not delivered:  # pragma: no cover
+            if not delivered:
                 self._pending[conversation_id] = [*queued[index:], *self._pending.get(conversation_id, [])]
                 return False
         return True
@@ -394,7 +394,7 @@ class ShellJobWatcher:
         if enqueue_id is not None:
             self._in_flight[enqueue_id] = (conversation_id, completion, receiver)
             return True
-        return False  # pragma: no cover
+        return False
 
     def _wake_if_active(self, conversation_id: str) -> None:
         if conversation_id == self._conversation_id() and self._can_wake():

@@ -17,6 +17,7 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapRunHandler, on_event
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
@@ -1211,6 +1212,51 @@ class TestShellJobWatcherAndReports:
             assert not watcher.waiting('conv-a')
             watcher.on_job_collected('missing', conversation_id='conv-a')
             watcher.clear()
+
+    async def test_notice_survives_a_run_that_ends_before_taking_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Not a VCR test: a notice a run never took (closed queue, or the run failing first) waits for the next run."""
+        wakes: list[str] = []
+
+        async def status_done() -> tuple[bool, int | None]:
+            return False, 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
+        class _FailBeforeModel(AbstractCapability[object]):
+            async def before_run(self, ctx: RunContext[object]) -> None:
+                raise RuntimeError('setup failed')
+
+        watcher = ShellJobWatcher(
+            conversation_id=lambda: 'conv-a', can_wake=lambda: True, wake=lambda: wakes.append('wake')
+        )
+        async with watcher.opened():
+            watcher.on_job_started(_fake_job(job_id='7' * 32, conversation_id='conv-a', status=status_done))
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while not watcher.waiting('conv-a'):
+                    await anyio.lowlevel.checkpoint()
+            assert wakes == ['wake']
+
+            # A run whose queue already refuses parts keeps the notice pending and wakes no one.
+            def refuse(self: RunContext[object], *args: object, **kwargs: object) -> str:
+                raise UserError('run ended')
+
+            with monkeypatch.context() as patch:
+                patch.setattr(RunContext, 'enqueue', refuse)
+                await Agent(streamed(respond), capabilities=[watcher.reports()]).run('hi', conversation_id='conv-a')
+            assert watcher.waiting('conv-a') and wakes == ['wake']
+
+            # A run that fails after enqueueing but before its first request returns the notice, without a wake.
+            failing = Agent(streamed(respond), capabilities=[watcher.reports(), _FailBeforeModel()])
+            with pytest.raises(RuntimeError, match='setup failed'):
+                await failing.run('hi', conversation_id='conv-a')
+            assert watcher.waiting('conv-a') and wakes == ['wake']
+
+            result = await Agent(streamed(respond), capabilities=[watcher.reports()]).run(
+                'hi', conversation_id='conv-a'
+            )
+            assert [part.tool_call_id for part in _job_notices(result.all_messages())] == ['call_1']
+            assert not watcher.waiting('conv-a')
 
     async def test_wake_if_waiting_closed_queue_and_empty_event_handle(self) -> None:
         """Not a VCR test: pins `wake_if_waiting()` and `CommandBackgroundedEvent(job=None)` handling."""
