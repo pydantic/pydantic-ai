@@ -13,8 +13,18 @@ import pytest
 from starlette.testclient import WebSocketTestSession
 
 from pydantic_ai import Agent, PartDeltaEvent, PartStartEvent
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, TextPartDelta, UserPromptPart
+from pydantic_ai.messages import (
+    CompactionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    TextPartDelta,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionSettings
 from pydantic_ai_pax.builtin_plugins.web.orchestrator import (
     HISTORY,
     ChatChanged,
@@ -393,12 +403,12 @@ def test_a_save_retries_a_file_another_process_holds_open(tmp_path: Path, monkey
         replace(source, target)
 
     monkeypatch.setattr(os, 'replace', sharing_violation)
-    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.orchestrator.REPLACE_RETRIES', (0,))
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.orchestrator.REPLACE_RETRIES', (0, 0))
     write_saved(path, [ModelRequest(parts=[UserPromptPart(content='kept')])], revision=None)
     saved = read_saved(path)
     assert prompt_of(saved.messages) == 'kept'
     # One that stays open fails the save, leaving the file as it was and no staging file.
-    refusals = iter([PermissionError('in use')] * 2)
+    refusals = iter([PermissionError('in use')] * 3)
     with pytest.raises(PermissionError):
         write_saved(path, [], revision=saved.revision)
     assert read_saved(path) == saved
@@ -415,37 +425,15 @@ def test_a_save_it_cannot_lock(tmp_path: Path) -> None:
         write_saved(tmp_path / HISTORY, [], revision=None)
 
 
-def test_a_long_chat_is_compacted_before_it_is_saved(make_web: MakeWeb) -> None:
-    """The orchestrator compacts its history as a session does, so its file and context stay bounded.
-
-    Not a VCR test: a recorded chat over the compaction threshold would be a cassette of hundreds of thousands of
-    tokens, and sliding-window compaction makes no model request of its own.
-    """
-    web_ = orchestrated(make_web)
-    path = web_.plugin.service.orchestrator.path
-    long: list[ModelMessage] = []
-    for turn in range(40):
-        long += [
-            ModelRequest(parts=[UserPromptPart(content=f'hello {turn} ' + 'x' * 20_000)]),
-            ModelResponse(parts=[TextPart(content='y' * 20_000)]),
-        ]
-    write_saved(path, long, revision=None)
-    with web_.client.websocket_connect(
-        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
-    ) as socket:
-        opened(socket)
-        web_.post('/api/orchestrator/input', {'text': 'Say hello'})
-        assert orchestrator_until(socket, TurnEnded)[1].outcome == 'completed'
-    assert len(read_saved(path).messages) < len(long)
-
-
-def short_chat() -> list[ModelMessage]:
-    """About 10k tokens: under the default threshold, over a saved one."""
+def chat_of(turns: int, chars: int) -> list[ModelMessage]:
+    """A saved chat of `turns` exchanges of `chars` characters each, whose last response reports its context size."""
     chat: list[ModelMessage] = []
-    for turn in range(10):
+    for turn in range(turns):
         chat += [
-            ModelRequest(parts=[UserPromptPart(content=f'hello {turn} ' + 'x' * 2_000)]),
-            ModelResponse(parts=[TextPart(content='y' * 2_000)]),
+            ModelRequest(parts=[UserPromptPart(content=f'hello {turn} ' + 'x' * chars)]),
+            ModelResponse(
+                parts=[TextPart(content='y' * chars)], usage=RequestUsage(input_tokens=(turn + 1) * chars // 2)
+            ),
         ]
     return chat
 
@@ -462,21 +450,45 @@ def saved_after_a_turn(web_: Web, chat: list[ModelMessage]) -> list[ModelMessage
     return read_saved(path).messages
 
 
+def assert_compacted(saved: list[ModelMessage], chat: list[ModelMessage]) -> None:
+    """The oldest messages gave way to a truncation note; the first prompt and the new turn stayed."""
+    assert len(saved) < len(chat)
+    notes = [part for message in saved for part in message.parts if isinstance(part, CompactionPart)]
+    assert [note.kind for note in notes] == ['truncation']
+    assert prompt_of(saved[:2]).startswith('hello 0 ')
+    assert prompt_of(saved) == 'Say hello'
+
+
+def test_a_long_chat_is_compacted_before_it_is_saved(make_web: MakeWeb) -> None:
+    """While the `compaction` plugin is off, its default threshold still bounds the orchestrator's file and context.
+
+    Not a VCR test: a recorded chat over the default threshold would be a cassette of hundreds of thousands of
+    tokens, and sliding-window compaction makes no model request of its own.
+    """
+    chat = chat_of(40, 20_000)
+    assert_compacted(saved_after_a_turn(orchestrated(make_web), chat), chat)
+
+
 def test_the_orchestrator_compacts_at_the_saved_compaction_settings(make_web: MakeWeb) -> None:
-    """The `compaction` plugin's saved threshold bounds the orchestrator too, not only a session.
+    """The `compaction` plugin's saved threshold bounds the orchestrator too, read again for each turn.
 
     Not a VCR test: `FunctionModel` drives the turn, and sliding-window compaction makes no model request.
     """
     compaction = PluginSettings(
         id='compaction',
         factory='pydantic_ai_pax.builtin_plugins.compaction',
-        settings={'strategy': 'truncation', 'threshold_tokens': 2_000, 'protected_tokens': 500},
+        settings={'strategy': 'truncation', 'threshold_tokens': 50_000},
     )
     web_ = make_web(
         Agent(FunctionModel(stream_function=orchestrating), deps_type=type(None)), extra=[WORKSPACES, compaction]
     )
-    chat = short_chat()
-    assert len(saved_after_a_turn(web_, chat)) < len(chat)
+    chat = chat_of(10, 2_000)
+    assert len(saved_after_a_turn(web_, chat)) == len(chat) + 2
+    plugins = web_.plugin.service.orchestrator.host.plugins
+    assert plugins is not None
+    lower = CompactionSettings(strategy='truncation', threshold_tokens=2_000, protected_tokens=500)
+    web_.portal.call(plugins.save_settings, 'compaction', lower)
+    assert_compacted(saved_after_a_turn(web_, chat), chat)
 
 
 def test_the_orchestrator_compacts_at_the_window_saved_for_its_model(make_web: MakeWeb) -> None:
@@ -485,6 +497,6 @@ def test_the_orchestrator_compacts_at_the_window_saved_for_its_model(make_web: M
     Not a VCR test: `FunctionModel` drives the turn, and sliding-window compaction makes no model request.
     """
     web_ = orchestrated(make_web)
-    chat = short_chat()
-    web_.shell.process.store.save_model_settings('function::orchestrating', {'context_window': 8_000})
-    assert len(saved_after_a_turn(web_, chat)) < len(chat)
+    web_.shell.process.store.save_model_settings('function::orchestrating', {'context_window': 100_000})
+    chat = chat_of(24, 10_000)  # Over 85% of that window, under 85% of the 200k fallback.
+    assert_compacted(saved_after_a_turn(web_, chat), chat)

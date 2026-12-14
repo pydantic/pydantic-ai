@@ -12,6 +12,7 @@ import functools
 import hashlib
 import os
 import sqlite3
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
@@ -23,7 +24,7 @@ from anyio import get_cancelled_exc_class, to_thread
 from pydantic import ValidationError
 
 from pydantic_ai import Agent, AgentStreamEvent
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, repair_messages
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer
@@ -60,8 +61,8 @@ if TYPE_CHECKING:
 HISTORY = 'orchestrator.json'
 """The conversation's file in Pax's state directory."""
 
-REPLACE_RETRIES = (0.05, 0.1, 0.2, 0.4)
-"""Seconds to wait before each new try at replacing the file another process holds open."""
+REPLACE_RETRIES = (0.05, 0.1, 0.2, 0.4) if sys.platform == 'win32' else ()
+"""Seconds to wait before each new try at replacing the file another process holds open, which only Windows refuses."""
 
 INSTRUCTIONS = """\
 You are Pax's orchestrator. You manage workspaces: checkouts of a repository on their own branch, each \
@@ -208,24 +209,13 @@ class Orchestrator:
             self._send(message)
 
     def agent(self) -> Agent[None, str]:
-        """The orchestrator's agent, made on first use: the workspace and session tools and `ask_user_question`.
-
-        It drops its oldest messages past the threshold the saved `compaction` settings set, or their defaults while
-        that plugin is off, over the windows `/model settings` saved, so its file and context stay bounded.
-        """
+        """The orchestrator's agent, made on first use: the workspace and session tools and `ask_user_question`."""
         if self._agent is None:
             from pydantic_ai_pax.builtin_plugins.web import session_tools
             from pydantic_ai_pax.builtin_plugins.web.workspace_tools import WorkspaceTools
 
             self._tools = WorkspaceTools(self.service)
             sessions = session_tools.SessionTools(self.host, publish=self._publish)
-            compaction = configured_settings(self.host.plugins)
-            database = self.host.settings_database
-            windows = (
-                []
-                if database is None
-                else [SavedContextWindows[None](functools.partial(saved_context_window, SettingsStore(database)))]
-            )
             self._agent = Agent(
                 name='orchestrator',
                 deps_type=type(None),
@@ -234,12 +224,29 @@ class Orchestrator:
                     Capability[None](tools=[*self._tools.tools(), *sessions.tools()]),
                     AskUser[None](answerer=self.answerer),
                     NON_STRICT_SCHEMAS,
-                    build_threshold(compaction),
-                    SlidingWindowCompaction[None](keep_tokens=compaction.protected_tokens),
-                    *windows,
                 ],
             )
         return self._agent
+
+    def _compaction(self) -> list[AbstractCapability[None]]:
+        """A turn's compaction, which keeps the file and context bounded by dropping the oldest messages.
+
+        It compacts past the saved `compaction` settings' threshold, or their defaults while that plugin is off, over
+        the windows `/model settings` saved. Read for each turn: a changed setting reloads only the `compaction`
+        plugin, not this agent.
+        """
+        compaction = configured_settings(self.host.plugins)
+        database = self.host.settings_database
+        windows = (
+            []
+            if database is None
+            else [SavedContextWindows[None](functools.partial(saved_context_window, SettingsStore(database)))]
+        )
+        return [
+            build_threshold(compaction),
+            SlidingWindowCompaction[None](keep_tokens=compaction.protected_tokens),
+            *windows,
+        ]
 
     # What the browser does.
 
@@ -272,7 +279,9 @@ class Orchestrator:
             model = await self.host.default_model()
             if model is None:
                 raise RuntimeError('Choose a model with /model first.')
-            async with self.agent().iter(prompt, message_history=messages, model=model) as run:
+            async with self.agent().iter(
+                prompt, message_history=messages, model=model, capabilities=self._compaction()
+            ) as run:
                 try:
                     async for node in run:
                         if Agent.is_model_request_node(node) or Agent.is_call_tools_node(node):
