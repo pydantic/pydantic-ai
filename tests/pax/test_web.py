@@ -2034,6 +2034,8 @@ async def test_a_server_beyond_loopback_warns(tmp_path: Path, monkeypatch: pytes
 
 
 async def test_a_launcher_on_loopback_does_not_warn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: the command and its warning make no model request."""
+
     class Served:
         port = 4321
 

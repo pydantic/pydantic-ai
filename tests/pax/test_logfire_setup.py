@@ -503,6 +503,7 @@ def test_credentials_in_an_address_are_rejected_without_echoing_them() -> None:
 
 
 async def test_the_write_token_path_escapes_project_names(set_up: SetUp) -> None:
+    """Not a VCR test: the Logfire API is scripted and no model request is made."""
     server = FakeLogfire(
         projects=httpx.Response(200, json=[{'organization_name': 'a b', 'project_name': 'x/y?z'}]),
         write_path='/v1/organizations/a%20b/projects/x%2Fy%3Fz/write-tokens/',

@@ -306,15 +306,16 @@ export function connect(
   const retry = async () => {
     if (++failures >= 3) {
       const check = await fetch('/api/state', { headers: { 'x-clai-token': token } }).catch(() => null)
-      if (stopped) return
       if (check?.status === 403) {
         onState('expired')
         return
       }
     }
-    timer = window.setTimeout(open, delay)
-    // At most 2 seconds apart, so a page waiting on `/update`'s restart is back soon after Pax is.
-    delay = Math.min(delay * 2, 2000)
+    if (!stopped) {
+      timer = window.setTimeout(open, delay)
+      // At most 2 seconds apart, so a page waiting on `/update`'s restart is back soon after Pax is.
+      delay = Math.min(delay * 2, 2000)
+    }
   }
   const opened = () => {
     delay = 500
