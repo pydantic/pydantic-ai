@@ -239,7 +239,7 @@ def run_case(
             'SECRET_CAPTURE_FIXTURE_SECRET': FIXTURE_SECRET,
             'RUNNER_TEMP': str(work / 'runner'),
             'PYDANTIC_AI_WORKFLOW_ENGINE_SOURCE': str(
-                Path(__file__).resolve().parents[1] / 'workflows/shared/engine-zai.md'
+                Path(__file__).resolve().parents[1] / 'workflows/shared/engine-refuseless.md'
             ),
         }
         execute(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations as _annotations
 
+import sys
 from collections.abc import Iterator, Mapping
 from typing import Protocol, cast
 
@@ -529,16 +530,17 @@ def bedrock_credential_error(model_name: str, error: Exception) -> ModelConnecti
 
 
 def aws_credential_retrieval_errors() -> tuple[type[Exception], ...]:
-    """The botocore errors that `bedrock_credential_error` maps, or none when botocore isn't installed.
+    """The botocore errors that `bedrock_credential_error` maps, or none while botocore isn't imported.
 
     `TokenRetrievalError` isn't one: botocore does not tell a dead SSO login from a transient sso-oidc failure.
-    botocore is imported here, not at module level, because the Anthropic and OpenAI adapters only reach it through
-    their SDKs' Bedrock clients.
+
+    This runs in `except` clauses on the event loop, so it never imports botocore for the first time: that reads from
+    disk. Nothing is lost, as no botocore error can exist before `botocore.exceptions` is imported.
     """
-    try:
-        from botocore.exceptions import CredentialRetrievalError, MetadataRetrievalError
-    except ImportError:  # pragma: lax no cover
+    if sys.modules.get('botocore.exceptions') is None:
         return ()
+    from botocore.exceptions import CredentialRetrievalError, MetadataRetrievalError
+
     return (CredentialRetrievalError, MetadataRetrievalError)
 
 

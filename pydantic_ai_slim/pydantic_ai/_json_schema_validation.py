@@ -53,7 +53,11 @@ def json_schema_validator(json_schema: JsonSchemaValue) -> Callable[[dict[str, A
         },
     )
     # An empty registry resolves references inside the schema and never fetches a remote one.
-    validator: Any = validator_class(json_schema, registry=Registry[Any]())
+    # A `$schema` would make `jsonschema` switch back to its stock validator, which checks patterns with Python's `re`,
+    # when a `$ref` resolves to the schema's root, so it's left out: `validator_class` already is that dialect.
+    validator: Any = validator_class(
+        {key: value for key, value in json_schema.items() if key != '$schema'}, registry=Registry[Any]()
+    )
 
     def validate(value: dict[str, Any]) -> dict[str, Any]:
         if VALIDATING_PARTIAL_OUTPUT.get():

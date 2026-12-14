@@ -127,6 +127,109 @@ fi
     return dict(line.split('=', maxsplit=1) for line in output.read_text(encoding='utf-8').splitlines())
 
 
+def _reuse_step() -> dict[str, object]:
+    steps = JOB_STEPS_ADAPTER.validate_python(_workflow()['jobs']['classify'])['steps']
+    (step,) = [step for step in steps if step.get('id') == 'reuse']
+    return step
+
+
+def test_reuse_runs_only_on_a_push_to_main():
+    """On a merge group, `reuse` would let `check` skip every test job in the merge queue."""
+    assert _reuse_step()['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    job = JOB_ADAPTER.validate_python(_workflow()['jobs']['classify'])
+    # The merge-group run lookup needs it; without it every push runs in full.
+    assert job['permissions'] == {'actions': 'read', 'contents': 'read', 'pull-requests': 'read'}
+
+
+def _reuse(
+    tmp_path: Path,
+    *,
+    green_runs: str = '1',
+    changed_files: tuple[str, ...] = ('pydantic_ai_slim/pydantic_ai/agent/__init__.py',),
+    before: str = '2026-12-10T13:00:00Z',
+    head: str = '2026-12-10T14:00:00Z',
+    file_count: int | None = None,
+    failing: str = '',
+) -> bool:
+    run = STRING_ADAPTER.validate_python(_reuse_step()['run'])
+    gh = tmp_path / 'gh'
+    gh.write_text(
+        """#!/usr/bin/env bash
+if [[ "$*" == *"event=merge_group&status=success"* ]]; then
+  [[ "$GH_FAILING" != runs ]] || exit 1
+  printf '%s\\n' "$GH_GREEN_RUNS"
+elif [[ "$*" == *"/compare/before...head"* ]]; then
+  [[ "$GH_FAILING" != compare ]] || exit 1
+  printf '%s\\n' "$GH_COMPARE"
+else
+  exit 2
+fi
+""",
+        encoding='utf-8',
+    )
+    gh.chmod(0o755)
+    output = tmp_path / 'github-output'
+    output.touch()
+    count = len(changed_files) if file_count is None else file_count
+    env = {
+        **os.environ,
+        'PATH': f'{tmp_path}:{os.environ["PATH"]}',
+        'GITHUB_OUTPUT': str(output),
+        'GITHUB_REPOSITORY': 'pydantic/pydantic-ai',
+        'GITHUB_SHA': 'head',
+        'BEFORE_SHA': 'before',
+        'GH_GREEN_RUNS': green_runs,
+        'GH_COMPARE': '\n'.join([before, head, str(count), *changed_files]),
+        'GH_FAILING': failing,
+    }
+    process = subprocess.run(['bash', '-e', '-c', run], env=env, text=True, capture_output=True, check=False)
+    assert process.returncode == 0, process.stderr
+    return output.read_text(encoding='utf-8') == 'reuse=true\n'
+
+
+def test_main_push_reuses_a_green_merge_group(tmp_path: Path):
+    assert _reuse(tmp_path)
+
+
+@pytest.mark.parametrize(
+    'changed_file',
+    [
+        'uv.lock',
+        'pyproject.toml',
+        'pydantic_ai_slim/pyproject.toml',
+        'uv.toml',
+        'pydantic_graph/uv.toml',
+        '.github/scripts/requirements.txt',
+        'requirements.in',
+        'constraints.txt',
+        'constraints.in',
+        '.github/workflows/ci.yml',
+        '.github/actions/setup-uv/action.yml',
+        'src/pydantic_ai_pax/web-ui/package-lock.json',
+    ],
+)
+def test_main_push_runs_in_full_when_cache_inputs_change(tmp_path: Path, changed_file: str):
+    assert not _reuse(tmp_path, changed_files=('README.md', changed_file))
+
+
+def test_main_push_runs_in_full_without_a_green_merge_group(tmp_path: Path):
+    assert not _reuse(tmp_path, green_runs='0')
+
+
+@pytest.mark.parametrize('failing', ['runs', 'compare'])
+def test_main_push_runs_in_full_when_a_lookup_fails(tmp_path: Path, failing: str):
+    assert not _reuse(tmp_path, failing=failing)
+
+
+def test_main_push_runs_in_full_on_a_truncated_file_list(tmp_path: Path):
+    assert not _reuse(tmp_path, file_count=300)
+
+
+@pytest.mark.parametrize('before', ['2026-12-10T11:59:00Z', 'null'])
+def test_main_push_runs_in_full_on_the_first_push_of_a_window(tmp_path: Path, before: str):
+    assert not _reuse(tmp_path, before=before)
+
+
 @pytest.mark.parametrize(
     ('changed_files', 'expected'),
     [
@@ -142,6 +245,10 @@ fi
         ([('pydantic_ai_slim/README.md', '')], {'content_only': 'true', 'docs_changed': 'true'}),
         ([('src/pydantic_ai_harness/README.md', '')], {'content_only': 'true', 'docs_changed': 'true'}),
         ([('.agents/skills/review/SKILL.md', '')], {'content_only': 'true', 'docs_changed': 'false'}),
+        (
+            [('pydantic_ai_slim/pydantic_ai/.agents/skills/building-pydantic-ai-agents/references/TOOLS.md', '')],
+            {'content_only': 'true', 'docs_changed': 'true'},
+        ),
         ([('.macroscope/ignore.md', '')], {'content_only': 'false', 'docs_changed': 'false'}),
         ([('.macroscope/correctness/review-discipline.md', '')], {'content_only': 'false', 'docs_changed': 'false'}),
         ([('.macroscope/AGENTS.md', '')], {'content_only': 'false', 'docs_changed': 'false'}),
@@ -272,7 +379,7 @@ def test_non_pr_events_keep_full_ci_defaults(tmp_path: Path):
         ([('tests/pax/test_image_input.py', '')], 'true'),
         ([('.github/workflows/ci.yml', '')], 'true'),
         ([('.github/actions/setup-uv/action.yml', '')], 'true'),
-        ([('.github/workflows/clai2-web.yml', '')], 'false'),
+        ([('.github/workflows/pax-web.yml', '')], 'false'),
         ([('.github/scripts/test_ci_content_classifier.py', '')], 'false'),
         ([('.github/scripts/test_agentic_workflow_guard.py', '')], 'false'),
         ([('src/pydantic_ai_harness/pydantic_ai_harness/media/__init__.py', '')], 'false'),
@@ -294,14 +401,14 @@ def test_clai2_clipboard_runs_only_for_clai2_changes(
         ([('src/pydantic_ai_pax/web-ui/src/App.tsx', '')], 'true'),
         ([('tests/pax/browser/test_web_browser.py', '')], 'true'),
         ([('.github/workflows/ci.yml', '')], 'true'),
-        ([('.github/workflows/clai2-web.yml', '')], 'true'),
-        ([('.github/actions/build-clai2-web-ui/action.yml', '')], 'true'),
+        ([('.github/workflows/pax-web.yml', '')], 'true'),
+        ([('.github/actions/build-pax-web-ui/action.yml', '')], 'true'),
         ([('.github/actions/setup-uv/action.yml', '')], 'true'),
         ([('pyproject.toml', '')], 'true'),
         ([('uv.lock', '')], 'true'),
         ([('.github/scripts/test_ci_content_classifier.py', '')], 'false'),
         ([('docs/agent.md', '')], 'false'),
-        ([('src/renamed.py', '.github/workflows/clai2-web.yml')], 'true'),
+        ([('src/renamed.py', '.github/workflows/pax-web.yml')], 'true'),
     ],
 )
 def test_clai2_web_runs_for_its_workflow_and_dependencies(
@@ -415,7 +522,7 @@ def test_agent_data_uses_content_only_route(tmp_path: Path, changed_files: list[
         ('pydantic_ai_slim/pydantic_ai/ui/__init__.py', 'false'),
         ('pydantic_ai_slim/pydantic_ai/realtime/__init__.py', 'false'),
         ('pydantic_ai_slim/pydantic_ai/common_tools/webfetch.py', 'false'),
-        ('pydantic_ai_slim/pydantic_ai/_ssrf.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/_ssrf.py', 'true'),
         ('pydantic_ai_slim/pydantic_ai/retries.py', 'false'),
         ('pydantic_ai_slim/pydantic_ai/new_module.py', 'true'),
         ('pydantic_evals/pydantic_evals/evaluators/llm_as_a_judge.py', 'false'),
@@ -644,18 +751,29 @@ def test_python_test_jobs_use_content_only_output():
         'test-examples',
         'test-fastmcp-3',
         'test-harness-browser-use',
-        'test-clai2-clipboard',
+        'test-pax-clipboard',
         'coverage',
     ):
         job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
         assert "needs.classify.outputs.content_only != 'true'" in job['if']
 
-    for name in ('quality', 'complexity'):
-        job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
-        assert job['if'] == "needs.classify.outputs.content_only != 'true'"
+    quality = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['quality'])
+    assert quality['if'] == "needs.classify.outputs.content_only != 'true'"
+    complexity = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['complexity'])
+    assert complexity['if'] == (
+        "needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'"
+    )
 
 
-def test_docs_checks_cover_harness_readmes():
+def test_harness_integration_changes_skips_where_no_live_job_can_run():
+    jobs = _workflow()['jobs']
+    assert DEPENDENT_JOB_ADAPTER.validate_python(jobs['harness-integration-changes']).get('needs') == 'classify'
+    job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['harness-integration-changes'])
+    for output in ('content_only', 'clai2_only'):
+        assert f"needs.classify.outputs.{output} != 'true'" in job['if']
+
+
+def test_docs_only_job_runs_docs_and_skill_example_tests():
     docs_job = JOB_STEPS_ADAPTER.validate_python(_workflow()['jobs']['docs-only'])
     snippet_steps = [step for step in docs_job['steps'] if step.get('name') == 'Test documentation snippets']
     assert len(snippet_steps) == 1
@@ -669,6 +787,8 @@ def test_docs_checks_cover_harness_readmes():
         'tests/harness/test_docs_parity.py',
         'tests/harness/test_doc_snippets.py',
         'tests/harness/test_workspace_quickstarts.py',
+        # A change to only the core skill's Markdown runs this job, not `test`.
+        'tests/test_skill_examples.py',
     ):
         assert test_path in command
 
@@ -690,25 +810,26 @@ def test_aggregate_requires_the_selected_lightweight_job():
     harness_docs_skips = set(branches[3].split(','))
     harness_skips = set(branches[4].split(','))
     tag_skips = set(branches[5].split(','))
-    default_skips = set(branches[6].split(','))
-    assert len(branches) == 7
+    # `branches[6]` is the `main` push that reuses the merge group (see `test_ci_matrix.py`).
+    default_skips = set(branches[7].split(','))
+    assert len(branches) == 8
 
     assert 'content-checks' in docs_skips
     assert 'docs-only' not in docs_skips
-    assert {'docs-only', 'docs-assets', 'test-clai2-web'} <= content_skips
+    assert {'docs-only', 'docs-assets', 'test-pax-web'} <= content_skips
     assert 'content-checks' not in content_skips
     assert {'docs-only', 'content-checks'} <= clai2_skips
     assert {'docs-only', 'content-checks'} <= tag_skips
     assert {'docs-only', 'content-checks'} <= default_skips
-    assert 'test-clai2-web' in default_skips
-    assert 'test-clai2-clipboard' in check['needs']
-    assert 'test-clai2-web' in check['needs']
-    assert 'test-clai2-clipboard' not in clai2_skips
-    assert 'test-clai2-web' not in clai2_skips
-    assert 'test-clai2-clipboard' in tag_skips
+    assert 'test-pax-web' in default_skips
+    assert 'test-pax-clipboard' in check['needs']
+    assert 'test-pax-web' in check['needs']
+    assert 'test-pax-clipboard' not in clai2_skips
+    assert 'test-pax-web' not in clai2_skips
+    assert 'test-pax-clipboard' in tag_skips
     assert harness_skips - harness_docs_skips == {'docs-only'}
     assert harness_docs_skips <= harness_skips
-    assert {'test-clai2-web'} <= harness_skips
+    assert {'test-pax-web'} <= harness_skips
     for job in (
         'quality',
         'complexity',
@@ -736,7 +857,7 @@ def test_latest_versions_canary_runs_on_tags_without_gating_any_job():
 def test_only_tag_jobs_of_ci_run_setup_uv_without_the_retry():
     direct = {
         (path.name, name)
-        for path in (WORKFLOW, WORKFLOW.with_name('clai2-web.yml'))
+        for path in (WORKFLOW, WORKFLOW.with_name('pax-web.yml'))
         for name, job in _workflow(path)['jobs'].items()
         if 'astral-sh/setup-uv@' in json.dumps(job)
     }
@@ -814,31 +935,32 @@ def test_live_service_images_daily_runs_the_ci_jobs_on_their_floating_tags():
         assert actual == json.loads(expected), name
 
 
-def test_clai2_clipboard_job_is_gated_on_the_classifier_output():
-    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-clai2-clipboard'])
+def test_pax_clipboard_job_is_gated_on_the_classifier_output():
+    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-pax-clipboard'])
 
     assert "needs.classify.outputs.clai2_changed == 'true'" in job['if']
     assert "github.ref_type != 'tag'" in job['if']
 
 
-def test_clai2_web_workflow_is_gated_on_the_classifier_output():
-    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-clai2-web'])
+def test_pax_web_workflow_is_gated_on_the_classifier_output():
+    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-pax-web'])
 
     assert job['if'] == (
         "needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_web_changed == 'true'"
+        " && needs.classify.outputs.reuse != 'true'"
     )
 
 
-def test_clai2_bleeding_validates_the_published_commit():
-    bleeding = _workflow(WORKFLOW.with_name('clai2-bleeding.yml'))
+def test_pax_bleeding_validates_the_published_commit():
+    bleeding = _workflow(WORKFLOW.with_name('pax-bleeding.yml'))
     jobs = bleeding['jobs']
     validate = TypeAdapter(dict[str, object]).validate_python(jobs['validate'])
     publish = TypeAdapter(dict[str, object]).validate_python(jobs['publish'])
-    assert validate['uses'] == './.github/workflows/clai2-web.yml'
+    assert validate['uses'] == './.github/workflows/pax-web.yml'
     assert publish['needs'] == 'validate'
     for workflow, job in (
         (bleeding, 'publish'),
-        (_workflow(WORKFLOW.with_name('clai2-web.yml')), 'web-ui'),
+        (_workflow(WORKFLOW.with_name('pax-web.yml')), 'web-ui'),
     ):
         steps = JOB_STEPS_ADAPTER.validate_python(workflow['jobs'][job])['steps']
         checkout = steps[0]

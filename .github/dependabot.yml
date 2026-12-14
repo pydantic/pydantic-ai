@@ -3,7 +3,7 @@ updates:
   labels:
   - dependencies
   - area:clai2-web-ui
-  - pkg:clai2
+  - pkg:pax
   open-pull-requests-limit: 0
   package-ecosystem: npm # zizmor: ignore[dependabot-cooldown] -- Security-only updates; cooldown applies only to version updates.
   schedule:

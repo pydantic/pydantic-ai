@@ -1,0 +1,77 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/google-vertex/v1beta1/publishers/google/models/gemini-4-neon:generateContent
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "196"
+      content-type:
+      - application/json
+      host:
+      - gateway.pydantic.info
+    body:
+      type: json
+      content:
+        contents:
+        - parts:
+          - text: What is 2+2? Reply with just the number.
+          role: user
+        generationConfig:
+          responseModalities:
+          - TEXT
+          thinkingConfig:
+            thinking_level: LOW
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json; charset=UTF-8
+      logfire-ai-gateway-cost:
+      - 0.000876USD
+      pydantic-ai-gateway-active-provider:
+      - google-vertex
+      pydantic-ai-gateway-price-estimate:
+      - 0.0009USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin,X-Origin,Referer
+    body:
+      type: json
+      content:
+        candidates:
+        - content:
+            role: model
+            parts:
+            - text: "4"
+              thoughtSignature: >-
+                AY89a19zQqeZxgWd2ongrHRmhoph8/pupsKEqxuiphAo4UGesHt8bJYYxQoLQ2w/D0Le1psBUtJk//vcSIQdUzEY63dTdOPP9TVKf13KhdcL1+vMLyw8f7z0C8BmlsmDQYE19MMehNk9vRiCQ85ySuAq7rKU3L5EcV72aTbVBOQsC2U2VZ0bck5asAZYu17lyAHFDDiipSgxQt0m2+8hWpWXHgfVAc5pg5I6NhiTEsKuY4TTKIlK7q6XcyiujoNCxNYJFkCBvTknv3K0w3KY3cdma1ZpGGGTkQc9recapV6Uy4RMjvUCgd5Bat2+JRxMukGlDFFSDTjN0X1eMZWL0Xprs5eAyrMhgtkMmJmfWds/9yy8hV4j3jiolcP+h1jn5gp6Pp2+zfc=
+          finishReason: STOP
+        usageMetadata:
+          promptTokenCount: 47
+          candidatesTokenCount: 1
+          totalTokenCount: 96
+          trafficType: ON_DEMAND
+          promptTokensDetails:
+          - modality: TEXT
+            tokenCount: 47
+          candidatesTokensDetails:
+          - modality: TEXT
+            tokenCount: 1
+          thoughtsTokenCount: 48
+        modelVersion: gemini-4-neon
+        createTime: 2026-12-03T04:51:12.503450Z
+        responseId: QPUQa5rdHpWCz_IPrIG98AE
+  recorded_at: 2026-12-03T04:51:14.244385+00:00

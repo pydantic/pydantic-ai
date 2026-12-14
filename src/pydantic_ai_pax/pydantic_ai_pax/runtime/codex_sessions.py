@@ -50,11 +50,13 @@ from pydantic_ai_pax.runtime.imported_history import (
     number,
     obj,
     objects,
+    plain_identifier,
     records,
     text,
     timestamp,
     title_text,
 )
+from pydantic_ai_pax.runtime.imported_parts import CODEX, CodexContextPart, codex_part, import_note
 
 PROVIDER = 'openai-codex'
 """Codex's model provider, signed in with a ChatGPT subscription, which can read what Codex's models encrypted."""
@@ -94,12 +96,14 @@ _ENCRYPTED = "[Encrypted by Codex for OpenAI's models, and left out.]"
 
 _RETAINED_USER = 'compaction_retained:user'
 """The kind of a prompt compaction kept, which Codex counts as the turn it started."""
+_RETAINED_USER_CONTINUED = 'compaction_retained:user_continued'
+"""The kind of what the user typed in a kept message after context Codex added to it, which starts no turn of its own."""
 _RETAINED_AGENT_MESSAGE = 'compaction_retained:agent_message'
 _RETAINED_CONTEXT = 'compaction_retained:context'
 """The kind of the context compaction kept on the user's channel, which starts no turn."""
 
 _OPENING = (
-    '{subject} was imported from Codex session {session_id}. Up to the note at its end, it ran in '
+    '{subject} was imported from {source}. Up to the note at its end, it ran in '
     "Codex's harness: the tool calls in it (such as exec, exec_command, apply_patch, spawn_agent and wait_agent), "
     'its developer instructions, `<environment_context>`, AGENTS.md and the other context it added are '
     "Codex's, and its sub-agents' final answers appear as `<task_output>` blocks."
@@ -194,12 +198,15 @@ def messages(path: Path) -> list[ModelMessage]:
     lines = [f'- Codex sub-agent {agent.name} is task {agent.task.id}' for agent in agents.values()]
     closing = _CLOSING + (
         "\n\nCodex's sub-agents were imported as tasks, by task ID. One whose report is not above stopped "
-        'before it answered:\n' + '\n'.join(lines)
+        'before it answered; the list follows.'
         if lines
         else ''
     )
-    opening = _OPENING.format(subject='This conversation', session_id=session_id)
-    return framed(_history(list(records(path)), agents), source=SOURCE, opening=opening, closing=closing)
+    listing = CodexContextPart(content='\n'.join(lines), source=CODEX, type='sub_agents') if lines else None
+    opening = _OPENING.format(subject='This conversation', source=_source(session_id))
+    return framed(
+        _history(list(records(path)), agents), scope=session_id, opening=opening, closing=closing, listing=listing
+    )
 
 
 def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
@@ -211,7 +218,9 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
     found: list[DelegationTask] = []
     for agent in agents.values():
         entries = list(records(agent.path))
-        opening = _OPENING.format(subject=f'This sub-agent conversation ({agent.name})', session_id=session_id)
+        name = plain_identifier(agent.name)
+        subject = f'This sub-agent conversation ({name})' if name else 'This Codex sub-agent conversation'
+        opening = _OPENING.format(subject=subject, source=_source(session_id))
         history = _history(entries, agents)
         task = agent.task
         output = final_answer(history)
@@ -223,13 +232,19 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
         found.append(
             replace(
                 task,
-                messages=framed(history, source=SOURCE, opening=opening, closing=_CLOSING),
+                messages=framed(history, scope=task.id, opening=opening, closing=_CLOSING),
                 output=_STOPPED if output is None else output,
                 started_at=times[0].timestamp() if times else task.started_at,
                 finished_at=times[-1].timestamp() if times else None,
             )
         )
     return found
+
+
+def _source(session_id: str) -> str:
+    """The session as an opening note names it, or generically when its ID is not a plain identifier."""
+    safe_id = plain_identifier(session_id)
+    return f'Codex session {safe_id}' if safe_id else 'a Codex session'
 
 
 def _parent(meta: JsonObject) -> str:
@@ -445,11 +460,16 @@ def _compacted(history: HistoryBuilder, payload: JsonObject, *, at: datetime, mo
     ]
     # Without an encrypted summary, Codex compacted the history itself, its summary a readable message.
     note = _COMPACTED if sealed else _COMPACTED_LOCALLY
-    history.request(imported_context(note, source=SOURCE, kind='compaction', at=at), at=at)
+    history.request(import_note(note, moment='compaction', at=at), at=at)
     for item in sealed:
         # A boundary for the provider that can read it, which sends nothing before it; others skip it.
-        details = {'type': 'compaction', 'encrypted_content': text(item.get('encrypted_content'))}
-        part = CompactionPart(None, id=text(item.get('id')) or None, provider_name=PROVIDER, provider_details=details)
+        part = CompactionPart(
+            None,
+            id=text(item.get('id')) or None,
+            encrypted_content=text(item.get('encrypted_content')),
+            provider_name=PROVIDER,
+            provider_details={'type': 'compaction'},
+        )
         history.respond(part, at=at, model_name=model, provider_name=PROVIDER)
     retained: list[JsonObject] = []
     for item in replacement:
@@ -476,9 +496,47 @@ def _retained_context(history: HistoryBuilder, retained: list[JsonObject], *, at
         content = _retained(item)
         body = '\n\n'.join(entry for entry in content if isinstance(entry, str))
         files = [entry for entry in content if not isinstance(entry, str)]
-        if body or files:
-            kind = _retained_kind(item)
-            history.request(imported_context(body, source=SOURCE, kind=kind, files=files, at=at), at=at)
+        if not (body or files):
+            continue
+        kind = _retained_kind(item)
+        if kind == _RETAINED_USER:
+            _retained_prompt(history, item, at=at)
+        else:
+            history.request(codex_part(body, files, kind=kind, role=text(item.get('role')), at=at), at=at)
+
+
+def _retained_prompt(history: HistoryBuilder, item: JsonObject, *, at: datetime) -> None:
+    """A user message compaction kept, block by block as `_message` reads it: what the user typed stays theirs.
+
+    The model may see only this copy, past an encrypted summary. Context Codex added to the same message stays data.
+    """
+    kinds = _kinds(item)
+    typed: list[str] = []
+    files: list[UserContent] = []
+    kind = _RETAINED_USER
+
+    def prompt() -> None:
+        nonlocal kind
+        if typed or files:
+            part = imported_context('\n\n'.join(typed), source=SOURCE, kind=kind, files=files, at=at)
+            history.request(part, at=at)
+            # The message is one turn to Codex, however much context it holds between what the user typed.
+            kind = _RETAINED_USER_CONTINUED
+        typed.clear()
+        files.clear()
+
+    for index, block in enumerate(objects(item.get('content'))):
+        body = text(block.get('text'))
+        if block.get('type') == 'input_image' and (url := text(block.get('image_url'))):
+            files.append(_image(url))
+        elif not body:
+            continue
+        elif _typed(body, kinds[index] if index < len(kinds) else ''):
+            typed.append(body)
+        else:
+            prompt()
+            history.request(codex_part(body, kind=_RETAINED_CONTEXT, role='user', at=at), at=at)
+    prompt()
 
 
 def _retained_kind(item: JsonObject) -> str:
@@ -583,7 +641,7 @@ def _message(history: HistoryBuilder, item: JsonObject, *, role: str, at: dateti
         else:
             typed()
             context_kind = _context_kind(body, kind, role=role)
-            history.request(imported_context(body, source=SOURCE, kind=context_kind, at=at), at=at)
+            history.request(codex_part(body, kind=context_kind, role=role, at=at), at=at)
     typed()
 
 
@@ -638,7 +696,8 @@ def _agent_message(
         part = replace(replace(task, output=answer.strip(), generation=generation).report(), timestamp=at)
     elif body:
         message_type = header.partition('Message Type: ')[2].partition('\n')[0].strip().lower()
-        part = imported_context(body, source=SOURCE, kind=f'agent_message:{message_type or "message"}', at=at)
+        kind = f'agent_message:{message_type or "message"}'
+        part = codex_part(body, kind=kind, role='', at=at)
     else:
         return
     history.request(part, at=at)

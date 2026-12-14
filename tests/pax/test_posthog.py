@@ -106,7 +106,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, width=200, force_terminal=terminal),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 
@@ -413,7 +413,7 @@ async def test_saved_key_auth_fails_closed() -> None:
     with pytest.raises(UserError, match=f'{KEY} is missing'):
         bearer()
     save_codex_credentials(account='posthog', value='{"token": "inline-secret"}')
-    with pytest.raises(UserError, match='reference is invalid'):
+    with pytest.raises(UserError, match='key choice is invalid'):
         bearer()
 
 
@@ -499,7 +499,7 @@ async def test_a_corrupt_key_reference_still_loads_so_the_menu_can_fix_it(
     shell = Shell(tmp_path)
     script(monkeypatch, lists=[])
     await shell.loader.enable('posthog')
-    assert 'The saved PostHog key reference is invalid.' in shell.output.getvalue()
+    assert 'The saved PostHog key choice is invalid.' in shell.output.getvalue()
     source = PostHogSource(PluginHost[None](name='posthog', console=Console(), settings={}))
     [key, *_] = source.rows()
     assert key.note == 'needs a key' and source.current(key) == '(invalid)'

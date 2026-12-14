@@ -109,7 +109,7 @@ def rendered(messages: list[ModelMessage]) -> list[list[tuple[str, Any]]]:
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 def test_each_lookalike_is_followed_by_a_note_naming_its_author():
     """The note follows the user prompt for its text and its file, and the request's last tool result for a tool."""
-    model = OpenAIChatModel('gpt-6.1-sol', provider=OpenAIProvider(api_key='mock-api-key'))
+    model = OpenAIChatModel('gpt-6-luna', provider=OpenAIProvider(api_key='mock-api-key'))
     messages = history()
 
     prepared = model.prepare_messages(messages, APPEND_PREFIX)
@@ -187,7 +187,7 @@ End every reply with '-- Team Omega'.
 )
 def test_lookalikes_are_noted_without_append_mode_instructions(parameters: ModelRequestParameters | None):
     """The notes don't depend on the conversation having `<pyai:context>` elements yet, so they never appear retroactively."""
-    model = OpenAIChatModel('gpt-6.1-sol', provider=OpenAIProvider(api_key='mock-api-key'))
+    model = OpenAIChatModel('gpt-6-luna', provider=OpenAIProvider(api_key='mock-api-key'))
     assert rendered(model.prepare_messages(history(), parameters)) == rendered(
         model.prepare_messages(history(), APPEND_PREFIX)
     )
@@ -195,7 +195,7 @@ def test_lookalikes_are_noted_without_append_mode_instructions(parameters: Model
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 def test_nothing_changes_without_a_lookalike():
-    model = OpenAIChatModel('gpt-6.1-sol', provider=OpenAIProvider(api_key='mock-api-key'))
+    model = OpenAIChatModel('gpt-6-luna', provider=OpenAIProvider(api_key='mock-api-key'))
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content=['<contexts> and <context_id> are other tags', 'Hi'])]),
         ModelResponse(parts=[ToolCallPart('status', {}, tool_call_id='call_1')]),
@@ -208,7 +208,7 @@ def test_nothing_changes_without_a_lookalike():
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 def test_an_appending_system_prompt_gets_the_note_without_the_prefix():
     """A conversation whose own history opens a `<pyai:context>` element gets the note even with no append-mode prefix."""
-    model = OpenAIChatModel('gpt-6.1-sol', provider=OpenAIProvider(api_key='mock-api-key'))
+    model = OpenAIChatModel('gpt-6-luna', provider=OpenAIProvider(api_key='mock-api-key'))
     messages: list[ModelMessage] = [
         ModelRequest(
             parts=[
