@@ -1,6 +1,6 @@
 """Persistent reasoning on OpenAI Responses: `openai_reasoning_deadline`, the hosted clock and timing item replay.
 
-`test_persistent_reasoning_recorded` records GPT-6.3 Astra. The others are mocked, as openai-python parses these beta
+`test_persistent_reasoning_live` records GPT-6.3 Astra. The others are mocked, as openai-python parses these beta
 timing items as messages: they pin the item shapes from https://developers.openai.com/api/docs/guides/persistent-reasoning
 and the paths a recording can't reach, such as expiry, background retrieval and the refused settings.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations as _annotations
 from typing import Any, cast
 
 import pytest
+from cassetter import Cassette
 
 from pydantic_ai import (
     Agent,
@@ -25,7 +26,8 @@ from pydantic_ai import (
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models._continuation import merge_responses
 
-from ..conftest import RequestCapture, try_import
+from ..cassette_utils import request_json
+from ..conftest import try_import
 from .mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message, response_stream
 
 with try_import() as imports_successful:
@@ -45,6 +47,7 @@ TIMING: list[dict[str, Any]] = [
     {'type': 'clock_call_output', 'id': 'cco', 'call_id': 'call', 'output': '2026-12-11T12:01:00Z'},
 ]
 REASONING: dict[str, Any] = {'type': 'reasoning', 'id': 'rs', 'summary': [], 'encrypted_content': 'sealed'}
+TIMING_TYPES = {item['type'] for item in TIMING}
 DEADLINE = OpenAIResponsesModelSettings(openai_reasoning_deadline='24h')
 START = ModelRequest(parts=[UserPromptPart('start')])
 FOLLOW = ModelRequest(parts=[UserPromptPart('continue')])
@@ -148,7 +151,7 @@ async def test_timing_items_not_replayed_without_deadline(allow_model_requests: 
     """A request without the deadline drops the timing items, which OpenAI only takes in a persistent turn."""
     result = await _first_response()
     sent = await _replayed_input([START, result, FOLLOW], OpenAIResponsesModelSettings())
-    assert all(item.get('type') not in {t['type'] for t in TIMING} for item in sent)
+    assert all(item.get('type') not in TIMING_TYPES for item in sent)
 
 
 async def test_persistent_reasoning_background(allow_model_requests: None):
@@ -170,7 +173,7 @@ async def test_persistent_reasoning_background(allow_model_requests: None):
     merged = merge_responses(suspended, resumed)
 
     sent = await _replayed_input([START, merged, FOLLOW], DEADLINE | {'openai_store': False})
-    assert [item for item in sent if item.get('type') in {t['type'] for t in TIMING}] == TIMING
+    assert [item for item in sent if item.get('type') in TIMING_TYPES] == TIMING
 
 
 @pytest.mark.parametrize(
@@ -192,33 +195,49 @@ async def test_persistent_reasoning_rejects(
 
 @pytest.mark.vcr
 @pytest.mark.parametrize('stream', [False, True])
-async def test_persistent_reasoning_recorded(
-    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture, stream: bool
-):
-    """GPT-6.3 Astra sends timing items in a persistent turn, and takes them back on a stateless continuation."""
-    model = OpenAIResponsesModel(
-        'gpt-6.3-astra', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
-    )
+async def test_persistent_reasoning_live(allow_model_requests: None, openai_api_key: str, vcr: Cassette, stream: bool):
+    """GPT-6.3 Astra with the hosted clock and a function tool, then a stateless continuation.
+
+    With `openai_store=False`, every request replays the full history, so the second request of the first run
+    and the continuation must send back each timing item in the order the API returned them.
+    """
+    model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(api_key=openai_api_key))
     agent = Agent(model, model_settings=DEADLINE | {'openai_store': False})
-    prompt = 'Check the clock, then reply with only the current UTC hour as two digits.'
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return f'Sunny and 21C in {city}.'
+
+    prompt = 'Check the clock, then call get_weather for Paris. Reply in one short sentence with the UTC time and the weather.'
     if stream:
         async with agent.run_stream(prompt) as streamed:
             await streamed.get_output()
-        history = streamed.all_messages()
+        messages = streamed.all_messages()
     else:
-        history = (await agent.run(prompt)).all_messages()
+        messages = (await agent.run(prompt)).all_messages()
 
-    response = history[-1]
-    assert isinstance(response, ModelResponse)
-    timing_types = [
-        (part.provider_details or {})['timing_item']['type']
-        for part in response.parts
-        if 'timing_item' in (part.provider_details or {})
+    first_run = _timing_items(messages)
+    assert {item['type'] for item in first_run} >= {'reasoning_deadline', 'clock_call', 'clock_call_output'}
+
+    follow = await agent.run(
+        'Check the clock again. How many seconds passed? One short sentence.', message_history=messages
+    )
+    assert follow.output
+
+    bodies = [request_json(r) for r in vcr.requests]
+    assert all(body['reasoning']['experimental'] == {'persistent': {'deadline': '24h'}} for body in bodies)
+    assert all('effort' not in body['reasoning'] for body in bodies)
+    assert all({'type': 'clock'} in body['tools'] for body in bodies)
+    assert all(body['store'] is False for body in bodies)
+    replayed = [item for item in bodies[-1]['input'] if item.get('type') in TIMING_TYPES]
+    assert replayed == first_run
+
+
+def _timing_items(messages: list[ModelMessage]) -> list[dict[str, Any]]:
+    return [
+        (part.provider_details or {})['timing_item']
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if (part.provider_details or {}).get('timing_item')
     ]
-    assert 'clock_call' in timing_types
-
-    await agent.run('Reply with only the word OK.', message_history=history)
-    first, *_, last = cast(list[dict[str, Any]], request_capture.bodies('/v1/responses'))
-    assert first['reasoning']['experimental'] == {'persistent': {'deadline': '24h'}}
-    assert {'type': 'clock'} in first['tools']
-    assert [item['type'] for item in last['input'] if item.get('type') in {t['type'] for t in TIMING}] == timing_types

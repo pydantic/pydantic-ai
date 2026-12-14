@@ -1,0 +1,571 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "551"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.3-astra
+        stream: true
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: >-
+            Check the clock, then call get_weather for Paris. Reply in one short sentence
+            with the UTC time and the weather.
+        reasoning:
+          experimental:
+            persistent:
+              deadline: 24h
+        store: false
+        tool_choice: auto
+        tools:
+        - name: get_weather
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          type: function
+          description: null
+          strict: true
+        - type: clock
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      cache-control:
+      - no-cache
+      connection:
+      - keep-alive
+      content-type:
+      - text/event-stream
+      openai-processing-ms:
+      - "184"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: text
+      content: |+
+        event: response.created
+        data: {"type": "response.created", "sequence_number": 0, "response": {"input_transformations": [], "id": "resp_00f21cc45fbaa14e016b203ba602c887d1a8da4995c8987ae1", "object": "response", "created_at": 1797274534, "completed_at": null, "status": "in_progress", "background": false, "frequency_penalty": 0.0, "presence_penalty": 0.0, "moderation": null, "model": "gpt-6.3-astra", "access_programs": null, "previous_response_id": null, "instructions": null, "output": [], "error": null, "incomplete_details": null, "tools": [{"type": "function", "name": "get_weather", "description": null, "parameters": {"additionalProperties": false, "properties": {"city": {"type": "string"}}, "required": ["city"], "type": "object"}, "output_schema": null, "strict": true}, {"type": "clock"}], "tool_choice": "auto", "parallel_tool_calls": true, "prompt_cache_key": null, "prompt_cache_retention": "24h", "text": {"format": {"type": "text"}, "verbosity": "medium"}, "top_p": 1.0, "top_logprobs": 0, "temperature": 1.0, "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}, "effort": null, "context": "all_turns", "summary": null, "mode": "standard"}, "user": null, "usage": null, "tool_usage": {"image_gen": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "input_tokens_details": {"text_tokens": 0, "image_tokens": 0}, "output_tokens_details": {"image_tokens": 0, "text_tokens": 0}}, "web_search": {"num_requests": 0}}, "safety_identifier": null, "store": false, "metadata": {}, "max_output_tokens": null, "max_tool_calls": null, "service_tier": "auto", "truncation": "disabled", "image": {"context_compression": "disabled"}}}
+
+        event: response.in_progress
+        data: {"type": "response.in_progress", "sequence_number": 1, "response": {"input_transformations": [], "id": "resp_00f21cc45fbaa14e016b203ba602c887d1a8da4995c8987ae1", "object": "response", "created_at": 1797274534, "completed_at": null, "status": "in_progress", "background": false, "frequency_penalty": 0.0, "presence_penalty": 0.0, "moderation": null, "model": "gpt-6.3-astra", "access_programs": null, "previous_response_id": null, "instructions": null, "output": [], "error": null, "incomplete_details": null, "tools": [{"type": "function", "name": "get_weather", "description": null, "parameters": {"additionalProperties": false, "properties": {"city": {"type": "string"}}, "required": ["city"], "type": "object"}, "output_schema": null, "strict": true}, {"type": "clock"}], "tool_choice": "auto", "parallel_tool_calls": true, "prompt_cache_key": null, "prompt_cache_retention": "24h", "text": {"format": {"type": "text"}, "verbosity": "medium"}, "top_p": 1.0, "top_logprobs": 0, "temperature": 1.0, "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}, "effort": null, "context": "all_turns", "summary": null, "mode": "standard"}, "user": null, "usage": null, "tool_usage": {"image_gen": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "input_tokens_details": {"text_tokens": 0, "image_tokens": 0}, "output_tokens_details": {"image_tokens": 0, "text_tokens": 0}}, "web_search": {"num_requests": 0}}, "safety_identifier": null, "store": false, "metadata": {}, "max_output_tokens": null, "max_tool_calls": null, "service_tier": "auto", "truncation": "disabled", "image": {"context_compression": "disabled"}}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"reasoning_deadline","id":"rd_00f21cc45fbaa14e016b203ba6228087d1a3efa8d8e8db5c60","deadline":"2026-12-15T18:55:34.010996911Z","reason":"activated"}}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":{"type":"reasoning_deadline","id":"rd_00f21cc45fbaa14e016b203ba6228087d1a3efa8d8e8db5c60","deadline":"2026-12-15T18:55:34.010996911Z","reason":"activated"}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","sequence_number":4,"output_index":1,"item":{"type":"current_time_reminder","id":"ctr_00f21cc45fbaa14e016b203ba6296887d1969b87fae7fa7138","current_time":"2026-12-14T18:55:34.135245765Z"}}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","sequence_number":5,"output_index":1,"item":{"type":"current_time_reminder","id":"ctr_00f21cc45fbaa14e016b203ba6296887d1969b87fae7fa7138","current_time":"2026-12-14T18:55:34.135245765Z"}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","sequence_number":6,"output_index":2,"item":{"type":"clock_call","id":"cc_00f21cc45fbaa14e016b203ba721d087d1864027446c8f1e4d","call_id":"call_f86cba1f57f44ae1a0f148479e9dd920"}}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","sequence_number":7,"output_index":2,"item":{"type":"clock_call","id":"cc_00f21cc45fbaa14e016b203ba721d087d1864027446c8f1e4d","call_id":"call_f86cba1f57f44ae1a0f148479e9dd920"}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","sequence_number":8,"output_index":3,"item":{"type":"clock_call_output","id":"cco_00f21cc45fbaa14e016b203ba72a9487d18f7b7758b7ee7ddd","call_id":"call_f86cba1f57f44ae1a0f148479e9dd920","output":"2026-12-14T18:55:35.166358938Z"}}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","sequence_number":9,"output_index":3,"item":{"type":"clock_call_output","id":"cco_00f21cc45fbaa14e016b203ba72a9487d18f7b7758b7ee7ddd","call_id":"call_f86cba1f57f44ae1a0f148479e9dd920","output":"2026-12-14T18:55:35.166358938Z"}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","sequence_number":10,"output_index":4,"item":{"type":"current_time_reminder","id":"ctr_00f21cc45fbaa14e016b203ba743e487d18c63b46cc0c3f407","current_time":"2026-12-14T18:55:35.239217149Z"}}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","sequence_number":11,"output_index":4,"item":{"type":"current_time_reminder","id":"ctr_00f21cc45fbaa14e016b203ba743e487d18c63b46cc0c3f407","current_time":"2026-12-14T18:55:35.239217149Z"}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","sequence_number":12,"output_index":5,"item":{"type":"function_call","id":"fc_00f21cc45fbaa14e016b203ba839cc87d1bea3ff6a42831a84","call_id":"call_414162e490c34810ae3b88ab3d61262b","name":"get_weather","arguments":"","status":"in_progress"}}
+
+        event: response.function_call_arguments.delta
+        data: {"type":"response.function_call_arguments.delta","sequence_number":13,"item_id":"fc_00f21cc45fbaa14e016b203ba839cc87d1bea3ff6a42831a84","output_index":5,"delta":"{\"","obfuscation":"yigmE6PzXCBuZf"}
+
+        event: response.function_call_arguments.delta
+        data: {"type":"response.function_call_arguments.delta","sequence_number":14,"item_id":"fc_00f21cc45fbaa14e016b203ba839cc87d1bea3ff6a42831a84","output_index":5,"delta":"city","obfuscation":"wDogghUBmdgo"}
+
+        event: response.function_call_arguments.delta
+        data: {"type":"response.function_call_arguments.delta","sequence_number":15,"item_id":"fc_00f21cc45fbaa14e016b203ba839cc87d1bea3ff6a42831a84","output_index":5,"delta":"\":\"","obfuscation":"4lRwxb2TgtrYv"}
+
+        event: response.function_call_arguments.delta
+        data: {"type":"response.function_call_arguments.delta","sequence_number":16,"item_id":"fc_00f21cc45fbaa14e016b203ba839cc87d1bea3ff6a42831a84","output_index":5,"delta":"Paris","obfuscation":"1jtLiqSO4zw"}
+
+        event: response.function_call_arguments.delta
+        data: {"type":"response.function_call_arguments.delta","sequence_number":17,"item_id":"fc_00f21cc45fbaa14e016b203ba839cc87d1bea3ff6a42831a84","output_index":5,"delta":"\"}","obfuscation":"KscAMo9BEoC0rG"}
+
+        event: response.function_call_arguments.done
+        data: {"type":"response.function_call_arguments.done","sequence_number":18,"item_id":"fc_00f21cc45fbaa14e016b203ba839cc87d1bea3ff6a42831a84","output_index":5,"arguments":"{\"city\":\"Paris\"}"}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","sequence_number":19,"output_index":5,"item":{"type":"function_call","id":"fc_00f21cc45fbaa14e016b203ba839cc87d1bea3ff6a42831a84","call_id":"call_414162e490c34810ae3b88ab3d61262b","name":"get_weather","arguments":"{\"city\":\"Paris\"}","status":"completed"}}
+
+        event: response.completed
+        data: {"type": "response.completed", "sequence_number": 20, "response": {"input_transformations": [], "id": "resp_00f21cc45fbaa14e016b203ba602c887d1a8da4995c8987ae1", "object": "response", "created_at": 1797274534, "completed_at": 1797274536, "status": "completed", "background": false, "frequency_penalty": 0.0, "presence_penalty": 0.0, "moderation": null, "model": "gpt-6.3-astra", "access_programs": null, "previous_response_id": null, "instructions": null, "output": [{"type": "reasoning_deadline", "id": "rd_00f21cc45fbaa14e016b203ba6228087d1a3efa8d8e8db5c60", "deadline": "2026-12-15T18:55:34.010996911Z", "reason": "activated"}, {"type": "current_time_reminder", "id": "ctr_00f21cc45fbaa14e016b203ba6296887d1969b87fae7fa7138", "current_time": "2026-12-14T18:55:34.135245765Z"}, {"type": "clock_call", "id": "cc_00f21cc45fbaa14e016b203ba721d087d1864027446c8f1e4d", "call_id": "call_f86cba1f57f44ae1a0f148479e9dd920"}, {"type": "clock_call_output", "id": "cco_00f21cc45fbaa14e016b203ba72a9487d18f7b7758b7ee7ddd", "call_id": "call_f86cba1f57f44ae1a0f148479e9dd920", "output": "2026-12-14T18:55:35.166358938Z"}, {"type": "current_time_reminder", "id": "ctr_00f21cc45fbaa14e016b203ba743e487d18c63b46cc0c3f407", "current_time": "2026-12-14T18:55:35.239217149Z"}, {"type": "function_call", "id": "fc_00f21cc45fbaa14e016b203ba839cc87d1bea3ff6a42831a84", "call_id": "call_414162e490c34810ae3b88ab3d61262b", "name": "get_weather", "arguments": "{\"city\":\"Paris\"}", "status": "completed"}], "error": null, "incomplete_details": null, "tools": [{"type": "function", "name": "get_weather", "description": null, "parameters": {"additionalProperties": false, "properties": {"city": {"type": "string"}}, "required": ["city"], "type": "object"}, "output_schema": null, "strict": true}, {"type": "clock"}], "tool_choice": "auto", "parallel_tool_calls": true, "prompt_cache_key": null, "prompt_cache_retention": "24h", "text": {"format": {"type": "text"}, "verbosity": "medium"}, "top_p": 1.0, "top_logprobs": 0, "temperature": 1.0, "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}, "effort": null, "context": "all_turns", "summary": null, "mode": "standard"}, "user": null, "usage": {"input_tokens": 710, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0, "cache_write_tokens_details": {"ttl_30m_tokens": 0, "ttl_12h_tokens": 0}}, "output_tokens": 32, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 742}, "tool_usage": {"image_gen": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "input_tokens_details": {"text_tokens": 0, "image_tokens": 0}, "output_tokens_details": {"image_tokens": 0, "text_tokens": 0}}, "web_search": {"num_requests": 0}}, "safety_identifier": null, "store": false, "metadata": {}, "max_output_tokens": null, "max_tool_calls": null, "service_tier": "default", "truncation": "disabled", "image": {"context_compression": "disabled"}}}
+
+  recorded_at: 2026-12-14T18:55:36.316231+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "1618"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.3-astra
+        stream: true
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: >-
+            Check the clock, then call get_weather for Paris. Reply in one short sentence
+            with the UTC time and the weather.
+        - id: rd_00f21cc45fbaa14e016b203ba6228087d1a3efa8d8e8db5c60
+          type: reasoning_deadline
+          deadline: 2026-12-15T18:55:34.010996911Z
+          reason: activated
+        - id: ctr_00f21cc45fbaa14e016b203ba6296887d1969b87fae7fa7138
+          type: current_time_reminder
+          current_time: 2026-12-14T18:55:34.135245765Z
+        - id: cc_00f21cc45fbaa14e016b203ba721d087d1864027446c8f1e4d
+          type: clock_call
+          call_id: call_f86cba1f57f44ae1a0f148479e9dd920
+        - id: cco_00f21cc45fbaa14e016b203ba72a9487d18f7b7758b7ee7ddd
+          type: clock_call_output
+          call_id: call_f86cba1f57f44ae1a0f148479e9dd920
+          output: 2026-12-14T18:55:35.166358938Z
+        - id: ctr_00f21cc45fbaa14e016b203ba743e487d18c63b46cc0c3f407
+          type: current_time_reminder
+          current_time: 2026-12-14T18:55:35.239217149Z
+        - name: get_weather
+          arguments: "{\"city\":\"Paris\"}"
+          call_id: call_414162e490c34810ae3b88ab3d61262b
+          type: function_call
+          id: fc_00f21cc45fbaa14e016b203ba839cc87d1bea3ff6a42831a84
+        - type: function_call_output
+          call_id: call_414162e490c34810ae3b88ab3d61262b
+          output: Sunny and 21C in Paris.
+        reasoning:
+          experimental:
+            persistent:
+              deadline: 24h
+        store: false
+        tool_choice: auto
+        tools:
+        - name: get_weather
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          type: function
+          description: null
+          strict: true
+        - type: clock
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      cache-control:
+      - no-cache
+      connection:
+      - keep-alive
+      content-type:
+      - text/event-stream
+      openai-processing-ms:
+      - "393"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: text
+      content: |+
+        event: response.created
+        data: {"type": "response.created", "sequence_number": 0, "response": {"input_transformations": [], "id": "resp_00f21cc45fbaa14e016b203ba871f087d1af9e3244f2befd8c", "object": "response", "created_at": 1797274536, "completed_at": null, "status": "in_progress", "background": false, "frequency_penalty": 0.0, "presence_penalty": 0.0, "moderation": null, "model": "gpt-6.3-astra", "access_programs": null, "previous_response_id": null, "instructions": null, "output": [], "error": null, "incomplete_details": null, "tools": [{"type": "function", "name": "get_weather", "description": null, "parameters": {"additionalProperties": false, "properties": {"city": {"type": "string"}}, "required": ["city"], "type": "object"}, "output_schema": null, "strict": true}, {"type": "clock"}], "tool_choice": "auto", "parallel_tool_calls": true, "prompt_cache_key": null, "prompt_cache_retention": "24h", "text": {"format": {"type": "text"}, "verbosity": "medium"}, "top_p": 1.0, "top_logprobs": 0, "temperature": 1.0, "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}, "effort": null, "context": "all_turns", "summary": null, "mode": "standard"}, "user": null, "usage": null, "tool_usage": {"image_gen": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "input_tokens_details": {"text_tokens": 0, "image_tokens": 0}, "output_tokens_details": {"image_tokens": 0, "text_tokens": 0}}, "web_search": {"num_requests": 0}}, "safety_identifier": null, "store": false, "metadata": {}, "max_output_tokens": null, "max_tool_calls": null, "service_tier": "auto", "truncation": "disabled", "image": {"context_compression": "disabled"}}}
+
+        event: response.in_progress
+        data: {"type": "response.in_progress", "sequence_number": 1, "response": {"input_transformations": [], "id": "resp_00f21cc45fbaa14e016b203ba871f087d1af9e3244f2befd8c", "object": "response", "created_at": 1797274536, "completed_at": null, "status": "in_progress", "background": false, "frequency_penalty": 0.0, "presence_penalty": 0.0, "moderation": null, "model": "gpt-6.3-astra", "access_programs": null, "previous_response_id": null, "instructions": null, "output": [], "error": null, "incomplete_details": null, "tools": [{"type": "function", "name": "get_weather", "description": null, "parameters": {"additionalProperties": false, "properties": {"city": {"type": "string"}}, "required": ["city"], "type": "object"}, "output_schema": null, "strict": true}, {"type": "clock"}], "tool_choice": "auto", "parallel_tool_calls": true, "prompt_cache_key": null, "prompt_cache_retention": "24h", "text": {"format": {"type": "text"}, "verbosity": "medium"}, "top_p": 1.0, "top_logprobs": 0, "temperature": 1.0, "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}, "effort": null, "context": "all_turns", "summary": null, "mode": "standard"}, "user": null, "usage": null, "tool_usage": {"image_gen": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "input_tokens_details": {"text_tokens": 0, "image_tokens": 0}, "output_tokens_details": {"image_tokens": 0, "text_tokens": 0}}, "web_search": {"num_requests": 0}}, "safety_identifier": null, "store": false, "metadata": {}, "max_output_tokens": null, "max_tool_calls": null, "service_tier": "auto", "truncation": "disabled", "image": {"context_compression": "disabled"}}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"current_time_reminder","id":"ctr_00f21cc45fbaa14e016b203ba8d67887d18e859258ca716054","current_time":"2026-12-14T18:55:36.5951845Z"}}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":{"type":"current_time_reminder","id":"ctr_00f21cc45fbaa14e016b203ba8d67887d18e859258ca716054","current_time":"2026-12-14T18:55:36.5951845Z"}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","sequence_number":4,"output_index":1,"item":{"type":"reasoning","id":"rs_00f21cc45fbaa14e016b203ba9c84c87d1a0f6a26cb2e9cb06","summary":[],"content":[],"encrypted_content":"gAAAAABrIDupi7JPqxRWgJNNUIF99sxZBc5k3Uo7HzPWYJBIlj4OvNzHO9diT_i8OLErFNRFGQgjEwmhqI6oC-IbS8ENnEA5US9_H0t2qAs0aH6xH-_igAWxKdqxqYiyHu6Dyq-2VoyspANjEw_yQaEIK7lqQq_dGdStmPqCmRVsqCyDDOn6p5vdwMNIpII-bfOcN6C4DrdN4ectrHA8r79jwzqlKzsMV0AUAOoWg2UAt_hPSNs4Y8inz32nBHf3umTqylG6QxCKwlP0IuCRXhj4BzCVeqKTRKdIQHZQsoeYRL7Z65rDBw13uBdq5JA6cJoG3Eu7rkOMHDPk8OMhRUFSs6SMFmQq5nAVuAEW922L9QmDzLlxfrdiDb3Lrl6H9PQyS2tI5sa278F4P-4ltl1jQqsD0LXVWrXwCQL9YQ-AJBt4gOXkYEBlJ7fhIaB8O4r55z6TSpWcNUfK9LBuczhqgiOKF0ml1WcuOQWHZOrbyReecpQc7fn9IkNdeXzoNzw10CstJOnVQVn4t88352HHhhqunyZF6blIUT90Za-4PI0tP03VgHw_xLK8mqSBzzshEhESGf6yQES9JWVxAPIOPyLOWwJ5GhaNj-kR4ihA-aTvkhFjnC0z977g8n_kno1EZA5VdBc5qo54oW6vpfcEbA6FnkQth837eRLT9LLbp9XMhrwrlFGYW-AkHlHECiwuKK5JHGNWBRj89jaWy04fUhFk2KPuPiAGVivtU5DcamquuKZD-1Ol2mtp-4xUv-Xbzx3co0Sptb4ebhputcrrzFxsWAur4o90nO2KTlNEzXzx4d59sTeOFDMfzTODKEd9HFVBv-o1v7fqTsB5kY67110mkugqQelRXzu7IgcG7WJZyQqEr80guGFXv3ID1Qe0n7sZ5MnO0iqWSuGt2Lbyai3kedpFkgiNNxpXMPusloKq9YEHhABYFcQNJ5puebwUT65-8uOwFDWuGEvEHeyng-Zdj8ja2N55GHccBB6xMY4MuljSf6lNa7d198MqNrSvCWatj7EASkovBZH-n9g7Exq-808vS33IFvYrRtOUz0yf0UWRmziQAwORvhE_IqO0Ny2q7mZlyBw5NiLk1YPLnSzDNKHvxzNZUrwK-JrO0aPj0uhNJuNIspZTldR9aiEYh2tOfOPRbczm8eClCHCPO5h7XNs_h3JVXYSZ4xbGH5MBtdWwNBz6OZRiqIdudT8C1F_2-o8CHa1gEKZdptM5ejMjgoBGqNlSgZY2WCuiOvGjMBrNLCayVU2iCjrgbSiaNSw2jKt4-U7LDwBSS-cQbS-CJ9uOBvk3ebcntJWsFZ9jkiak6InqIBjzc_l2xPjy2DXFE9-VkV9NFfs-tuPVcS5IntSYyv-fhlQSD3basi4bymKinKY="}}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","sequence_number":5,"output_index":1,"item":{"type":"reasoning","id":"rs_00f21cc45fbaa14e016b203ba9c84c87d1a0f6a26cb2e9cb06","summary":[],"content":[],"encrypted_content":"gAAAAABrIDuqozBPy04vTQNPg6Z16OYnazzjpwWZVOFOu-82tdLGXHCX0tbPGLAhGdiihQBZUbHIplnc4xjd3havq6iTxnvX5L1rn_bhumYcqNK0vc2rVfuJUbx1voRCQ-jYPpwnwZdE2i8DqHv9U5voLHLY_n3mEvMQrYGRWFplq_wfzfnZSINN4Qcl6NcgSnMLulc3LW_89mKJ4LBJcGYxZk-rcmkE5Si1pxyX-jKD3SSH-dFzMyY574N_tlIjWPASwUy7mcRsq4QeZDfv0ooe4PSQ6SZJGWwgpKrOmxbjOOFgRmqptiomxMUnT39JjhjA0PT-n0RoWWyKyQjhvA-scjsrcJoN1UOOnzgQAL8ncVI3MmR8SmheguXrYGD_CSH89AEObNJVktotuCvmRH5_nIdiUHYio167Ewc0ywgRThTWbWHkAOsPZuLnOEB1TMOgqbFqAyQ6s8iv75z_9ia_k-2hkxFFcwWRPdtWySb7CVtQn4TNwmURDCh18BFfGKRX3Gq4ZsZjP5KXrttpUZyr3eSCQsApSd9rr53WqC2Q0I0spg2wUeDVUwMSJFmU1kw5j0euw9HMm8xfhDsuDsilkvHe5Gjl4umKTtV4fVpT5VPWbAIaPdt5dqId6d6IRVhYdX0AsRnRRjxYCMIKkJXqgu0iiZq2qTHKlShfC-79hRCm9VQbul1ajs-TTlIyKCBKvHb03uB3unh6qybd_g56flN0WmE3cjYMRKtXOjecuBJnbVk0m2lgMefJY9o5GnvgWHt8MftI5soLVyxlIUjxacCKqR89pmTSVfZ62ACzg7AypM_BYB-ueBksuNVuvQvOF_HPy0rHVVo8pLM_UXG-v3kY-jbtXYzSjON-RBoNzd9jdpj3CHE5HakD4LQZ_k61PW1MWnxEXPRvFzMe_PsybCRtEvl1mfKY0NVk88JBgMYkmp3dRSCf8Q-axRjKn851L9U3w1ksqiCov4VOgt1R_z9EAcKJ7L5ib57mMvbM5aWGDLhOCOAHi_ZtOmAdZMm6Nz9t89dXjuiwv34E9OpX4_46Nol7uq8urzrBfea7rjVENTTYarq4sQOXhYuFTD_pA4L_OfSPtKedhP06IoPU7LJAm_L10myFAEuc3rWaimKIGkF5u99TUpG3D-NA3dCjW5zCY8dq7Ih2hbrA1Xg38D_rIUjADgXj5Hc11tHFRaw7VOsmu7QG6pU5-MTPmCQGsvnSovoZSXoJnBuqILPI6Gd0IuShWPygKbhMxKXCv0CjLwS1pbjHzGP7GiWx8hVsjW9S3ATDJqJ3KWIE_CWZVV_zFSWv0TdQT5wkuCwwbYXXbeujDe9UrO_zWCHaZDPAvnKguqdQhyM1nvQnqCXLem7whZBB9EPGG_iYYU8tp1na7L5-H80reYqy3-gw3ybF3dala_nj-Mr2ARJPL6fy1NN8ynKvZZ1VN4TUybSo3DPsLHVn3PgoLtInpcVbgyQU-fqDpVPdWHxfCVXtXUdi-Z-kJJ_6r-8SlfuKe8DXeuSdi-RdC3veLsBQI5CMvHoOK_ceIGW-GdcmUVVfVL9NL-BS2M-2bPXZ-0Zz6LuCBNYBg3dYNwdSc0sM4U9oagoXPQR9CmfVvlo90TjlrLw8MwFPHOPcQNhf3l6ytym-O2Cz7qQe-HBPClqnbVqjWvG4dR3NoEYtlls7NFMdNJn_vmLo2eJgO26-hfXCoeAVGXUSJDUVdchF4cA7-WArDHQ2-VPtjqPtLf9Br_UC4ftJKrKoe9pf6L4xzztbN3phRDIxaGlYrrR4EXHA9xY7IMyKHjhAkZ4flgjqqMHX0uuW2rLMwQjU2_Dz7XTSYmDyRoensDqsswfEYdiOeukIdCwf4ZSbIC8MhfEZq7q_RA3MdIv_XBpyk8Z3mqxwlRtO7C8tPsgqX2IDPZ-Hkcggp167bRymn45bH_fQGLpWxOS-xcbI4nzYHV19vijpvU6XMc976sh19DGiNOzHjWTbF4v_p-MpC0A0qMIf5vuog3Ddg4G24a-l8XUKxbJJb9HKet_2rsYPA5fq_qb3YyKea3MHo8xdBcUjV_Y8k1u5kVLEAGLEc3hyFj3tDnvWOUCuQgbjKvE4H_pgQdzoiJ9y1jTHSXcWnCWxHIbNeO7dbYWMd7HcclSoV8_bRKGaQcMfW-W4i-fR6ZwReYVvc_zW-rJ10BKw8uh887zfWwTA_1SkJZaheOlbUtjyepPGYE35hSvn2yCPmeHbVKGVcX6BDVin2zIH43XXCBDVckFvpIn5_k9YQy55MEhP5HZFbTMsRf8aL1ieT3w8MIOw_Ik_oO_4KrAViDnJWR5N3YxMo1yqQnl7X9f9buh1BjeOMCG_SVJfRvicfvHZBZRipMGxuaOmXXR2ERwSKAYgHbhInodr6RhgI0lcIXpzfIuTVcqOErZyzNGaUpwaTx0fJ4DCOVLHo3m0_pYRmOiQvdMPkwHYsdaXPfTg9C9PnjZVHjVBAfiELKA21ze3CYa1sf3yO6-0MigOuHx7ffjBW6rHHEUZ8i44xBTwV4pE1ZMr4MHgj8x3YmsQv-g9PwuLrIvXv02IiEWJQLtbL6jNL1kv5E76P13DzgjbafMDRAFE_IOYfxgdLus5eQVggFpvs6JSrsqQ1nmj4Yrb5eM4gMQzZbVXg6A7wl_sXE7ytURIFxshkcJd7hHGrdrIuTXkssNgashamcAKY6ClDYTNTairwTsR9STNjOwgquAlmGOn1-jLKokeyD2JYVcjOVXDVSBNVPukIXgrUEUDGtjU3hm99KedjY0pH5YAsguryovRYi_spCuYJma3CJvRBWiizV7F9aG3ZWSq9fJ2nyO_Oob2Jqa-hJrmWBTEplDxCATtVw3dckUUgbexT21ed5mg3o1GTNq-0Eb7Hs9pNSLmukhhukMVZYSNAsIcstrSb17xlXzZUwLdSEWVpHdfSyfMnGfN-OhJbT3fFwKHwzT4pNfWJGTnclE5y8rb_z0o8jtLJNr3HEw118V2IJDvKXWEXt-LHszxvRLhgEm64Sl__O53nfYXt2z-njq8XqKaUza31FCxYS2NxMr_YjHsTxgS9kHAd9fXiL_vktbZjR3m4Uq-zX2hEYtz6yu1qiWj4f5Z8yBbRMpjRvmA4GYXfDsP4e9aN1FJCnSDzegAbLKSxsOwJXY6gfwddf6m1gEROdSpsIcS9bU3UWzclqZhQzNYFiZ6zmh6yURg1ccOGq3Go2sPWcdXIyUQWAZoaNeMtGFty7W9VTd-6PjZx6dRTBfl5T9te0VzlPBRcg8kT1cHKC5xhtvn831Au5oDgkbVMFSVi_I4RcLzLqBebdFG3YkppaycWOH2HiYhVo9MPi4Pdj1CaVbyW0W0cKCKVbezyQoyq9IbjSq1wyoIhmE2TTqmxYVPwn7-6o8YXD33iN0I-fF2-nPPCylEllzBT9tFZh8l-krn3FJrGvkRA5sfUpcoMNwiArLnh2yaiLJCdrJcylUu1NOVSG8tklcSwv22tLsVLYzapoj_EF35-_5VG68LaoPImh_n2HpWCxjrLVYL-TtAo4E_JCKOhEjvY5pAqiM6iyATaY04gEWyrKJhB0oeU9Dl5a6WCt2l2W5EJqYf7LC8JVXFlR2p_X63YQv_HFAaVY527f02FwIBie6f559nzrAgMQgfZhf61-BnP5jhpyjppRLz3P-nfdqrKLtLVr12XZV-c34a8qJ-6uABON-tJlAppSyYXjj0tuBw"}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","sequence_number":6,"output_index":2,"item":{"type":"message","id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","role":"assistant","status":"in_progress","content":[],"phase":"final_answer"}}
+
+        event: response.content_part.added
+        data: {"type":"response.content_part.added","sequence_number":7,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":8,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":"At","logprobs":[],"obfuscation":"rQ9RHkRmeYocWa"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":9,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":" ","logprobs":[],"obfuscation":"oC9E2lUvCzRECjk"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":10,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":"18","logprobs":[],"obfuscation":"AK0ArvxTuubShf"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":11,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":":","logprobs":[],"obfuscation":"9da9qSXSEy0EgGD"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":12,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":"55","logprobs":[],"obfuscation":"cLjNZjVRA26aRF"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":13,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":":","logprobs":[],"obfuscation":"R1RlS5m78hgXNXq"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":14,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":"35","logprobs":[],"obfuscation":"VZLo8kDfUXji7U"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":15,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":" UTC","logprobs":[],"obfuscation":"bJfZyT9PVvps"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":16,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":",","logprobs":[],"obfuscation":"gnRyIw0IqPb4D7F"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":17,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":" it","logprobs":[],"obfuscation":"6QcDEDMp3OCpp"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":18,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":"’s","logprobs":[],"obfuscation":"1ddSNa6B4wkAvH"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":19,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":" sunny","logprobs":[],"obfuscation":"gmdWc8ZJx0"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":20,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":" and","logprobs":[],"obfuscation":"JiFK4ORvEJkA"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":21,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":" ","logprobs":[],"obfuscation":"lsoeWPi5FoNgeEi"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":22,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":"21","logprobs":[],"obfuscation":"WiIOy2kVuyV0NW"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":23,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":"°C","logprobs":[],"obfuscation":"KuPBHNo6X1fnIU"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":24,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":" in","logprobs":[],"obfuscation":"FUYTNBm17sumt"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":25,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":" Paris","logprobs":[],"obfuscation":"Xx9mNRekkZ"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":26,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"delta":".","logprobs":[],"obfuscation":"iDVldq2NNAZFuTh"}
+
+        event: response.output_text.done
+        data: {"type":"response.output_text.done","sequence_number":27,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"text":"At 18:55:35 UTC, it’s sunny and 21°C in Paris.","logprobs":[]}
+
+        event: response.content_part.done
+        data: {"type":"response.content_part.done","sequence_number":28,"item_id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","output_index":2,"content_index":0,"part":{"type":"output_text","text":"At 18:55:35 UTC, it’s sunny and 21°C in Paris.","annotations":[],"logprobs":[]}}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","sequence_number":29,"output_index":2,"item":{"type":"message","id":"msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce","role":"assistant","status":"completed","content":[{"type":"output_text","text":"At 18:55:35 UTC, it’s sunny and 21°C in Paris.","annotations":[],"logprobs":[]}],"phase":"final_answer"}}
+
+        event: response.completed
+        data: {"type": "response.completed", "sequence_number": 30, "response": {"input_transformations": [], "id": "resp_00f21cc45fbaa14e016b203ba871f087d1af9e3244f2befd8c", "object": "response", "created_at": 1797274536, "completed_at": 1797274538, "status": "completed", "background": false, "frequency_penalty": 0.0, "presence_penalty": 0.0, "moderation": null, "model": "gpt-6.3-astra", "access_programs": null, "previous_response_id": null, "instructions": null, "output": [{"type": "current_time_reminder", "id": "ctr_00f21cc45fbaa14e016b203ba8d67887d18e859258ca716054", "current_time": "2026-12-14T18:55:36.5951845Z"}, {"type": "reasoning", "id": "rs_00f21cc45fbaa14e016b203ba9c84c87d1a0f6a26cb2e9cb06", "summary": [], "content": [], "encrypted_content": "gAAAAABrIDuqozBPy04vTQNPg6Z16OYnazzjpwWZVOFOu-82tdLGXHCX0tbPGLAhGdiihQBZUbHIplnc4xjd3havq6iTxnvX5L1rn_bhumYcqNK0vc2rVfuJUbx1voRCQ-jYPpwnwZdE2i8DqHv9U5voLHLY_n3mEvMQrYGRWFplq_wfzfnZSINN4Qcl6NcgSnMLulc3LW_89mKJ4LBJcGYxZk-rcmkE5Si1pxyX-jKD3SSH-dFzMyY574N_tlIjWPASwUy7mcRsq4QeZDfv0ooe4PSQ6SZJGWwgpKrOmxbjOOFgRmqptiomxMUnT39JjhjA0PT-n0RoWWyKyQjhvA-scjsrcJoN1UOOnzgQAL8ncVI3MmR8SmheguXrYGD_CSH89AEObNJVktotuCvmRH5_nIdiUHYio167Ewc0ywgRThTWbWHkAOsPZuLnOEB1TMOgqbFqAyQ6s8iv75z_9ia_k-2hkxFFcwWRPdtWySb7CVtQn4TNwmURDCh18BFfGKRX3Gq4ZsZjP5KXrttpUZyr3eSCQsApSd9rr53WqC2Q0I0spg2wUeDVUwMSJFmU1kw5j0euw9HMm8xfhDsuDsilkvHe5Gjl4umKTtV4fVpT5VPWbAIaPdt5dqId6d6IRVhYdX0AsRnRRjxYCMIKkJXqgu0iiZq2qTHKlShfC-79hRCm9VQbul1ajs-TTlIyKCBKvHb03uB3unh6qybd_g56flN0WmE3cjYMRKtXOjecuBJnbVk0m2lgMefJY9o5GnvgWHt8MftI5soLVyxlIUjxacCKqR89pmTSVfZ62ACzg7AypM_BYB-ueBksuNVuvQvOF_HPy0rHVVo8pLM_UXG-v3kY-jbtXYzSjON-RBoNzd9jdpj3CHE5HakD4LQZ_k61PW1MWnxEXPRvFzMe_PsybCRtEvl1mfKY0NVk88JBgMYkmp3dRSCf8Q-axRjKn851L9U3w1ksqiCov4VOgt1R_z9EAcKJ7L5ib57mMvbM5aWGDLhOCOAHi_ZtOmAdZMm6Nz9t89dXjuiwv34E9OpX4_46Nol7uq8urzrBfea7rjVENTTYarq4sQOXhYuFTD_pA4L_OfSPtKedhP06IoPU7LJAm_L10myFAEuc3rWaimKIGkF5u99TUpG3D-NA3dCjW5zCY8dq7Ih2hbrA1Xg38D_rIUjADgXj5Hc11tHFRaw7VOsmu7QG6pU5-MTPmCQGsvnSovoZSXoJnBuqILPI6Gd0IuShWPygKbhMxKXCv0CjLwS1pbjHzGP7GiWx8hVsjW9S3ATDJqJ3KWIE_CWZVV_zFSWv0TdQT5wkuCwwbYXXbeujDe9UrO_zWCHaZDPAvnKguqdQhyM1nvQnqCXLem7whZBB9EPGG_iYYU8tp1na7L5-H80reYqy3-gw3ybF3dala_nj-Mr2ARJPL6fy1NN8ynKvZZ1VN4TUybSo3DPsLHVn3PgoLtInpcVbgyQU-fqDpVPdWHxfCVXtXUdi-Z-kJJ_6r-8SlfuKe8DXeuSdi-RdC3veLsBQI5CMvHoOK_ceIGW-GdcmUVVfVL9NL-BS2M-2bPXZ-0Zz6LuCBNYBg3dYNwdSc0sM4U9oagoXPQR9CmfVvlo90TjlrLw8MwFPHOPcQNhf3l6ytym-O2Cz7qQe-HBPClqnbVqjWvG4dR3NoEYtlls7NFMdNJn_vmLo2eJgO26-hfXCoeAVGXUSJDUVdchF4cA7-WArDHQ2-VPtjqPtLf9Br_UC4ftJKrKoe9pf6L4xzztbN3phRDIxaGlYrrR4EXHA9xY7IMyKHjhAkZ4flgjqqMHX0uuW2rLMwQjU2_Dz7XTSYmDyRoensDqsswfEYdiOeukIdCwf4ZSbIC8MhfEZq7q_RA3MdIv_XBpyk8Z3mqxwlRtO7C8tPsgqX2IDPZ-Hkcggp167bRymn45bH_fQGLpWxOS-xcbI4nzYHV19vijpvU6XMc976sh19DGiNOzHjWTbF4v_p-MpC0A0qMIf5vuog3Ddg4G24a-l8XUKxbJJb9HKet_2rsYPA5fq_qb3YyKea3MHo8xdBcUjV_Y8k1u5kVLEAGLEc3hyFj3tDnvWOUCuQgbjKvE4H_pgQdzoiJ9y1jTHSXcWnCWxHIbNeO7dbYWMd7HcclSoV8_bRKGaQcMfW-W4i-fR6ZwReYVvc_zW-rJ10BKw8uh887zfWwTA_1SkJZaheOlbUtjyepPGYE35hSvn2yCPmeHbVKGVcX6BDVin2zIH43XXCBDVckFvpIn5_k9YQy55MEhP5HZFbTMsRf8aL1ieT3w8MIOw_Ik_oO_4KrAViDnJWR5N3YxMo1yqQnl7X9f9buh1BjeOMCG_SVJfRvicfvHZBZRipMGxuaOmXXR2ERwSKAYgHbhInodr6RhgI0lcIXpzfIuTVcqOErZyzNGaUpwaTx0fJ4DCOVLHo3m0_pYRmOiQvdMPkwHYsdaXPfTg9C9PnjZVHjVBAfiELKA21ze3CYa1sf3yO6-0MigOuHx7ffjBW6rHHEUZ8i44xBTwV4pE1ZMr4MHgj8x3YmsQv-g9PwuLrIvXv02IiEWJQLtbL6jNL1kv5E76P13DzgjbafMDRAFE_IOYfxgdLus5eQVggFpvs6JSrsqQ1nmj4Yrb5eM4gMQzZbVXg6A7wl_sXE7ytURIFxshkcJd7hHGrdrIuTXkssNgashamcAKY6ClDYTNTairwTsR9STNjOwgquAlmGOn1-jLKokeyD2JYVcjOVXDVSBNVPukIXgrUEUDGtjU3hm99KedjY0pH5YAsguryovRYi_spCuYJma3CJvRBWiizV7F9aG3ZWSq9fJ2nyO_Oob2Jqa-hJrmWBTEplDxCATtVw3dckUUgbexT21ed5mg3o1GTNq-0Eb7Hs9pNSLmukhhukMVZYSNAsIcstrSb17xlXzZUwLdSEWVpHdfSyfMnGfN-OhJbT3fFwKHwzT4pNfWJGTnclE5y8rb_z0o8jtLJNr3HEw118V2IJDvKXWEXt-LHszxvRLhgEm64Sl__O53nfYXt2z-njq8XqKaUza31FCxYS2NxMr_YjHsTxgS9kHAd9fXiL_vktbZjR3m4Uq-zX2hEYtz6yu1qiWj4f5Z8yBbRMpjRvmA4GYXfDsP4e9aN1FJCnSDzegAbLKSxsOwJXY6gfwddf6m1gEROdSpsIcS9bU3UWzclqZhQzNYFiZ6zmh6yURg1ccOGq3Go2sPWcdXIyUQWAZoaNeMtGFty7W9VTd-6PjZx6dRTBfl5T9te0VzlPBRcg8kT1cHKC5xhtvn831Au5oDgkbVMFSVi_I4RcLzLqBebdFG3YkppaycWOH2HiYhVo9MPi4Pdj1CaVbyW0W0cKCKVbezyQoyq9IbjSq1wyoIhmE2TTqmxYVPwn7-6o8YXD33iN0I-fF2-nPPCylEllzBT9tFZh8l-krn3FJrGvkRA5sfUpcoMNwiArLnh2yaiLJCdrJcylUu1NOVSG8tklcSwv22tLsVLYzapoj_EF35-_5VG68LaoPImh_n2HpWCxjrLVYL-TtAo4E_JCKOhEjvY5pAqiM6iyATaY04gEWyrKJhB0oeU9Dl5a6WCt2l2W5EJqYf7LC8JVXFlR2p_X63YQv_HFAaVY527f02FwIBie6f559nzrAgMQgfZhf61-BnP5jhpyjppRLz3P-nfdqrKLtLVr12XZV-c34a8qJ-6uABON-tJlAppSyYXjj0tuBw"}, {"type": "message", "id": "msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "At 18:55:35 UTC, it\u2019s sunny and 21\u00b0C in Paris.", "annotations": [], "logprobs": []}], "phase": "final_answer"}], "error": null, "incomplete_details": null, "tools": [{"type": "function", "name": "get_weather", "description": null, "parameters": {"additionalProperties": false, "properties": {"city": {"type": "string"}}, "required": ["city"], "type": "object"}, "output_schema": null, "strict": true}, {"type": "clock"}], "tool_choice": "auto", "parallel_tool_calls": true, "prompt_cache_key": null, "prompt_cache_retention": "24h", "text": {"format": {"type": "text"}, "verbosity": "medium"}, "top_p": 1.0, "top_logprobs": 0, "temperature": 1.0, "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}, "effort": null, "context": "all_turns", "summary": null, "mode": "standard"}, "user": null, "usage": {"input_tokens": 461, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0, "cache_write_tokens_details": {"ttl_30m_tokens": 0, "ttl_12h_tokens": 0}}, "output_tokens": 89, "output_tokens_details": {"reasoning_tokens": 64}, "total_tokens": 550}, "tool_usage": {"image_gen": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "input_tokens_details": {"text_tokens": 0, "image_tokens": 0}, "output_tokens_details": {"image_tokens": 0, "text_tokens": 0}}, "web_search": {"num_requests": 0}}, "safety_identifier": null, "store": false, "metadata": {}, "max_output_tokens": null, "max_tool_calls": null, "service_tier": "default", "truncation": "disabled", "image": {"context_compression": "disabled"}}}
+
+  recorded_at: 2026-12-14T18:55:38.976804+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "5953"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.3-astra
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: >-
+            Check the clock, then call get_weather for Paris. Reply in one short sentence
+            with the UTC time and the weather.
+        - id: rd_00f21cc45fbaa14e016b203ba6228087d1a3efa8d8e8db5c60
+          type: reasoning_deadline
+          deadline: 2026-12-15T18:55:34.010996911Z
+          reason: activated
+        - id: ctr_00f21cc45fbaa14e016b203ba6296887d1969b87fae7fa7138
+          type: current_time_reminder
+          current_time: 2026-12-14T18:55:34.135245765Z
+        - id: cc_00f21cc45fbaa14e016b203ba721d087d1864027446c8f1e4d
+          type: clock_call
+          call_id: call_f86cba1f57f44ae1a0f148479e9dd920
+        - id: cco_00f21cc45fbaa14e016b203ba72a9487d18f7b7758b7ee7ddd
+          type: clock_call_output
+          call_id: call_f86cba1f57f44ae1a0f148479e9dd920
+          output: 2026-12-14T18:55:35.166358938Z
+        - id: ctr_00f21cc45fbaa14e016b203ba743e487d18c63b46cc0c3f407
+          type: current_time_reminder
+          current_time: 2026-12-14T18:55:35.239217149Z
+        - name: get_weather
+          arguments: "{\"city\":\"Paris\"}"
+          call_id: call_414162e490c34810ae3b88ab3d61262b
+          type: function_call
+          id: fc_00f21cc45fbaa14e016b203ba839cc87d1bea3ff6a42831a84
+        - type: function_call_output
+          call_id: call_414162e490c34810ae3b88ab3d61262b
+          output: Sunny and 21C in Paris.
+        - id: ctr_00f21cc45fbaa14e016b203ba8d67887d18e859258ca716054
+          type: current_time_reminder
+          current_time: 2026-12-14T18:55:36.5951845Z
+        - summary: []
+          encrypted_content: >-
+            gAAAAABrIDuqozBPy04vTQNPg6Z16OYnazzjpwWZVOFOu-82tdLGXHCX0tbPGLAhGdiihQBZUbHIplnc4xjd3havq6iTxnvX5L1rn_bhumYcqNK0vc2rVfuJUbx1voRCQ-jYPpwnwZdE2i8DqHv9U5voLHLY_n3mEvMQrYGRWFplq_wfzfnZSINN4Qcl6NcgSnMLulc3LW_89mKJ4LBJcGYxZk-rcmkE5Si1pxyX-jKD3SSH-dFzMyY574N_tlIjWPASwUy7mcRsq4QeZDfv0ooe4PSQ6SZJGWwgpKrOmxbjOOFgRmqptiomxMUnT39JjhjA0PT-n0RoWWyKyQjhvA-scjsrcJoN1UOOnzgQAL8ncVI3MmR8SmheguXrYGD_CSH89AEObNJVktotuCvmRH5_nIdiUHYio167Ewc0ywgRThTWbWHkAOsPZuLnOEB1TMOgqbFqAyQ6s8iv75z_9ia_k-2hkxFFcwWRPdtWySb7CVtQn4TNwmURDCh18BFfGKRX3Gq4ZsZjP5KXrttpUZyr3eSCQsApSd9rr53WqC2Q0I0spg2wUeDVUwMSJFmU1kw5j0euw9HMm8xfhDsuDsilkvHe5Gjl4umKTtV4fVpT5VPWbAIaPdt5dqId6d6IRVhYdX0AsRnRRjxYCMIKkJXqgu0iiZq2qTHKlShfC-79hRCm9VQbul1ajs-TTlIyKCBKvHb03uB3unh6qybd_g56flN0WmE3cjYMRKtXOjecuBJnbVk0m2lgMefJY9o5GnvgWHt8MftI5soLVyxlIUjxacCKqR89pmTSVfZ62ACzg7AypM_BYB-ueBksuNVuvQvOF_HPy0rHVVo8pLM_UXG-v3kY-jbtXYzSjON-RBoNzd9jdpj3CHE5HakD4LQZ_k61PW1MWnxEXPRvFzMe_PsybCRtEvl1mfKY0NVk88JBgMYkmp3dRSCf8Q-axRjKn851L9U3w1ksqiCov4VOgt1R_z9EAcKJ7L5ib57mMvbM5aWGDLhOCOAHi_ZtOmAdZMm6Nz9t89dXjuiwv34E9OpX4_46Nol7uq8urzrBfea7rjVENTTYarq4sQOXhYuFTD_pA4L_OfSPtKedhP06IoPU7LJAm_L10myFAEuc3rWaimKIGkF5u99TUpG3D-NA3dCjW5zCY8dq7Ih2hbrA1Xg38D_rIUjADgXj5Hc11tHFRaw7VOsmu7QG6pU5-MTPmCQGsvnSovoZSXoJnBuqILPI6Gd0IuShWPygKbhMxKXCv0CjLwS1pbjHzGP7GiWx8hVsjW9S3ATDJqJ3KWIE_CWZVV_zFSWv0TdQT5wkuCwwbYXXbeujDe9UrO_zWCHaZDPAvnKguqdQhyM1nvQnqCXLem7whZBB9EPGG_iYYU8tp1na7L5-H80reYqy3-gw3ybF3dala_nj-Mr2ARJPL6fy1NN8ynKvZZ1VN4TUybSo3DPsLHVn3PgoLtInpcVbgyQU-fqDpVPdWHxfCVXtXUdi-Z-kJJ_6r-8SlfuKe8DXeuSdi-RdC3veLsBQI5CMvHoOK_ceIGW-GdcmUVVfVL9NL-BS2M-2bPXZ-0Zz6LuCBNYBg3dYNwdSc0sM4U9oagoXPQR9CmfVvlo90TjlrLw8MwFPHOPcQNhf3l6ytym-O2Cz7qQe-HBPClqnbVqjWvG4dR3NoEYtlls7NFMdNJn_vmLo2eJgO26-hfXCoeAVGXUSJDUVdchF4cA7-WArDHQ2-VPtjqPtLf9Br_UC4ftJKrKoe9pf6L4xzztbN3phRDIxaGlYrrR4EXHA9xY7IMyKHjhAkZ4flgjqqMHX0uuW2rLMwQjU2_Dz7XTSYmDyRoensDqsswfEYdiOeukIdCwf4ZSbIC8MhfEZq7q_RA3MdIv_XBpyk8Z3mqxwlRtO7C8tPsgqX2IDPZ-Hkcggp167bRymn45bH_fQGLpWxOS-xcbI4nzYHV19vijpvU6XMc976sh19DGiNOzHjWTbF4v_p-MpC0A0qMIf5vuog3Ddg4G24a-l8XUKxbJJb9HKet_2rsYPA5fq_qb3YyKea3MHo8xdBcUjV_Y8k1u5kVLEAGLEc3hyFj3tDnvWOUCuQgbjKvE4H_pgQdzoiJ9y1jTHSXcWnCWxHIbNeO7dbYWMd7HcclSoV8_bRKGaQcMfW-W4i-fR6ZwReYVvc_zW-rJ10BKw8uh887zfWwTA_1SkJZaheOlbUtjyepPGYE35hSvn2yCPmeHbVKGVcX6BDVin2zIH43XXCBDVckFvpIn5_k9YQy55MEhP5HZFbTMsRf8aL1ieT3w8MIOw_Ik_oO_4KrAViDnJWR5N3YxMo1yqQnl7X9f9buh1BjeOMCG_SVJfRvicfvHZBZRipMGxuaOmXXR2ERwSKAYgHbhInodr6RhgI0lcIXpzfIuTVcqOErZyzNGaUpwaTx0fJ4DCOVLHo3m0_pYRmOiQvdMPkwHYsdaXPfTg9C9PnjZVHjVBAfiELKA21ze3CYa1sf3yO6-0MigOuHx7ffjBW6rHHEUZ8i44xBTwV4pE1ZMr4MHgj8x3YmsQv-g9PwuLrIvXv02IiEWJQLtbL6jNL1kv5E76P13DzgjbafMDRAFE_IOYfxgdLus5eQVggFpvs6JSrsqQ1nmj4Yrb5eM4gMQzZbVXg6A7wl_sXE7ytURIFxshkcJd7hHGrdrIuTXkssNgashamcAKY6ClDYTNTairwTsR9STNjOwgquAlmGOn1-jLKokeyD2JYVcjOVXDVSBNVPukIXgrUEUDGtjU3hm99KedjY0pH5YAsguryovRYi_spCuYJma3CJvRBWiizV7F9aG3ZWSq9fJ2nyO_Oob2Jqa-hJrmWBTEplDxCATtVw3dckUUgbexT21ed5mg3o1GTNq-0Eb7Hs9pNSLmukhhukMVZYSNAsIcstrSb17xlXzZUwLdSEWVpHdfSyfMnGfN-OhJbT3fFwKHwzT4pNfWJGTnclE5y8rb_z0o8jtLJNr3HEw118V2IJDvKXWEXt-LHszxvRLhgEm64Sl__O53nfYXt2z-njq8XqKaUza31FCxYS2NxMr_YjHsTxgS9kHAd9fXiL_vktbZjR3m4Uq-zX2hEYtz6yu1qiWj4f5Z8yBbRMpjRvmA4GYXfDsP4e9aN1FJCnSDzegAbLKSxsOwJXY6gfwddf6m1gEROdSpsIcS9bU3UWzclqZhQzNYFiZ6zmh6yURg1ccOGq3Go2sPWcdXIyUQWAZoaNeMtGFty7W9VTd-6PjZx6dRTBfl5T9te0VzlPBRcg8kT1cHKC5xhtvn831Au5oDgkbVMFSVi_I4RcLzLqBebdFG3YkppaycWOH2HiYhVo9MPi4Pdj1CaVbyW0W0cKCKVbezyQoyq9IbjSq1wyoIhmE2TTqmxYVPwn7-6o8YXD33iN0I-fF2-nPPCylEllzBT9tFZh8l-krn3FJrGvkRA5sfUpcoMNwiArLnh2yaiLJCdrJcylUu1NOVSG8tklcSwv22tLsVLYzapoj_EF35-_5VG68LaoPImh_n2HpWCxjrLVYL-TtAo4E_JCKOhEjvY5pAqiM6iyATaY04gEWyrKJhB0oeU9Dl5a6WCt2l2W5EJqYf7LC8JVXFlR2p_X63YQv_HFAaVY527f02FwIBie6f559nzrAgMQgfZhf61-BnP5jhpyjppRLz3P-nfdqrKLtLVr12XZV-c34a8qJ-6uABON-tJlAppSyYXjj0tuBw
+          type: reasoning
+          id: rs_00f21cc45fbaa14e016b203ba9c84c87d1a0f6a26cb2e9cb06
+        - role: assistant
+          id: msg_00f21cc45fbaa14e016b203baaccfc87d1bb7b75be693d25ce
+          content:
+          - text: At 18:55:35 UTC, it's sunny and 21°C in Paris.
+            type: output_text
+            annotations: []
+          type: message
+          status: completed
+          phase: final_answer
+        - role: user
+          content: Check the clock again. How many seconds passed? One short sentence.
+        reasoning:
+          experimental:
+            persistent:
+              deadline: 24h
+        store: false
+        tool_choice: auto
+        tools:
+        - name: get_weather
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          type: function
+          description: null
+          strict: true
+        - type: clock
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "3610"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1797274542
+        created_at: 1797274539
+        error: null
+        frequency_penalty: 0.0
+        id: resp_00f21cc45fbaa14e016b203bab117487d188fb4786d9c44f57
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.3-astra
+        moderation: null
+        object: response
+        output:
+        - deadline: 2026-12-15T18:55:39.068274395Z
+          id: rd_00f21cc45fbaa14e016b203bab464887d1b2a7f92801541f6d
+          reason: turn_start
+          type: reasoning_deadline
+        - current_time: 2026-12-14T18:55:39.284171285Z
+          id: ctr_00f21cc45fbaa14e016b203bab4ffc87d1be4862bf1da588d7
+          type: current_time_reminder
+        - call_id: call_9c945d1362d64972b49ed42ca4562083
+          id: cc_00f21cc45fbaa14e016b203bacb72487d1ad517a3456fdd19b
+          type: clock_call
+        - call_id: call_9c945d1362d64972b49ed42ca4562083
+          id: cco_00f21cc45fbaa14e016b203bacf96087d1a78f4bc4fa8e2610
+          output: 2026-12-14T18:55:40.97416522Z
+          type: clock_call_output
+        - current_time: 2026-12-14T18:55:41.03358484Z
+          id: ctr_00f21cc45fbaa14e016b203bad0f3887d1aafbf609843a60d2
+          type: current_time_reminder
+        - content: []
+          encrypted_content: >-
+            gAAAAABrIDuuhMlMXlJapCtZgp2UOAtoPHch_l1nGJR7CmGuSpzSEHFRXKBAtYiOBwbe-qjStRasd4ljaMvg0VW9i7_tk-PA712lpqKs0PaunzY-kNjHgBQ8BZcpj402GaRSGqVLHxm2nZDwdCw22RVahc7QPag7r90unDOStlpu7GmtQWZHUKFRF59gGmxgiZLzMF-sr3m5_6pYx8EbRX74jDIaNwffIV88r3FB22JOsSnNAH6irpC9SGHQhoRDGtxDA5pzjxj4fTMIClT8HfRPcEsU2Baq-e_omBfvyHhA3FPP_uRqq3hr1yotnmT_xcwMZIksrzncbBM5jTGVRKMNEicos4RtSN8_Pmb1jVX11KNn0qBXJTPiZmVTF-B3X-574eEIuF1d6HUC6CGmYLYxO02kKfG7kmj4hjc2uhqtWGPjcIDQflycXpipB2-CREdEbciID1TExegp259z8cVsjwwYAuca1o4V_86QLBdvX30balrQKeD6IL9jAwcZLiEQNOrfNTx-DksnE5Sl2tG6DQOAgSim9mWAyrMtJ1HD6RQ9PaxZMVB4O2O6DPH6pD-T-SH7EXLeqocETxx_uAIzHQ3QemlMT6UzRqu2pykTM5JWwxRHFHGfNAXBUm27GTPipZ5w4Vp9ySg1b15lF_j8kb9_7S9xyGUTUyLxH6NcHzfkhAOAW-8iaHO9V9I_IBx3i-pL1C11KULurMYwo5DsP8rioyl1xIv00AjLeq_QUBuLsF85yvq7-jHO2pisi4w5rrKPVBeN86_BjA5SQgsF9yDYGsQxS9sxTvmEPGPSyWEkH-ULBiQ5D6E0sSOeU4gifb2u8q_l12H84rCYP5d7oa_TKpR8FwEzHn3vHjz69HxCjRCzRsJSU7ERHkCL4SU8pU2jcyUxvQut1OJCKitEvGCvh_QgQ5bgq_jOms0njGNCH7jsllFE_tutPRTP78ZHx2oR4wyvE-uxFTI7PTLqrzAKnZkszNJuGlh-G5n1YS1Mxn9kJpcfIeqlnyS0Pb2Xiv8T8ndcoHxindqGt_dn5P6AW_EFSGq4GZbkncRLt_nsuaX2LbcVfSLiM3NZMTnkkCpjc7PV4UoSnfytLYLBGPBK_7TR7jUTcQCumDVhBrYd0K0-TEK3e3hjRXuXg9hjEV20xcSNVgk1Bf4EF0Leg9tkpf5Z_wDyPVaGNBotxnWXQ2ikKIkSmQqrX5TXSfd2Ziu0TEAyHyjHu-dX3TS5SDhEY9wTtM9c-7qcHyCKkK3ThUr-sLW0qbiQzTpE8tM7WuzY3MgozaZWf76ugk5-CaGF-dzSLstK92ajV6_eJ9YkZgp0EBO6dpuo8ktAdTTT_1zJSoddaz5dc-LYGHwExm-pFvCZUy3j2-b9_A4AlY00QzLHhSgzAjAlOJWeEOxlyYUfZ4s1sTs5tY_SPvpP5ip9UVXuV1ISuDlRYvfSO8_2qSRj5kwhtNV6VUUY_vvgjVFbnUAGcHm-vG4o_nFwgfp_dTVThe3ztnsFfdHGKK1kcreUqENeGDFNgdi1pLag__3DfVOyGoEKwV3J0TfTzKsf6aUS6DisPtjz6CCr6c86IiBlHsj_VaJkLPl11i_EBSe01IOnyt0SasrpHDEspRdl8nhiiYd6Y5TjTLiMezTbyFHQNfQQiGFGT9QbK2HZj6AdB39T1ymIQYcpuJV4NNnqI80U_AfWjElvfwIDQ3ZpleB4Zm9eGUdD4luvV03r18SU1s64EPGicHfNUg8utAgL0c01WQEnFMQBM3HF2rHUVxYutS_ue0S2Xs3ofYXt8Jj5s7_tfaQnuY26xqcGEhLPB__8yetbHGye1G1WPtW1gmOPcQLR7tlZ677-zxJlB9W-odXpXT4Bxh81_ntzGYsYdmO5s1BHrtXZvH_F07rBIk_VKy4yH94qaNa6bJ_ztApLcxOO_aI0BhD4-JJqIET0xVF1iChsdxKoQn5t3t2salGvteMz7ArVamF1a8lKQCuPsF6C4hen9bUphddep3sBZZ6zbHHDc9drAhMTtJclFA2owr0Qd71C0ye9UyyoaSnHRGnsV8KVxcPAAgmD7SDENpXGfqwXuvegZ7MtCy8bydLbYy1Czrh9xguEJKu0E6SKUYIP3X4aEI6TAy8DLHj_bRv3enulfhvmP7uthSaFegzM7Hx4zwT94U__BA6oc06pLrX_yKODJk_TkFxfBSLXWvHAzJym6G87D0ZqZFW00JckCE5T7mVfKijF_uhD6vtegfA0PjphS6wG0rNGx0GpJ_7ZDTs1rptydx28GheX7H3GfCRMF1OX9ZM29w3QBtCUvxz4QLtObKSlVqzHLssCoKdtSomqtmzR3omAwcoZ9dH6KhpsSVv4RIjp3L93Zwo3zz7bwSDnjSCcjDwwzIjB8AMwD3gPeOOxek36vAI3WZObLSYZkOim7FAgIoYFmoIIn1cX95k_oZqEqx9muuaFqTP9t57Bb2U9p-YocqrXGBe0_iZOMZTIxyHUYHkA6NJ9oEwMezSJABcFlV1t29Zz1tPB8hHOz1ja0tU6BLB9quJnwpyTerPmpf6RavfmrdGrZR6JKvx6XQWYSEyTJfBAmMdKLI310-3R5J5u6Uj1bj4ybVpjRksWMx_dYKOJXs-mROeN9nR3hA7lYqefjFF0UtkDNXPLAIhc73Ba3N8En1E2ZZymUu_ptiKeR0hd67IRYee_ZifvQBJ32k6RGShfQDcuMOCRsDCFdZirviwHhvBwHu4KB7wkZgKX_-LuwvCEs1ZLjwa_Jgua1qu8mxYH5vJvFT4_BOwemHLZGE-crpL9V0ZD7CJ30qaBA4qd9SyVhkx8xTGzM6eC6xjnm4MAuNg3UVXZrvAgUIktHguYccswtob_zHzsbydio_FlQmGEcb31GLWwzdMJwEMaSrJPAMXz0aH6Ikui_P1rPBCrjdHZ10A10zOVdOqU8WOOni85wy-A-nmIfxStSOnCI0LZaCclqHNql-ie0wVguYny1YDdDtcwVJFmFU83jsVkdRfUgvrTIvF0yhGmFCFFJfFtIVOK8n9tmIWJjDMx2JY0qbpKJuxzTDkOs61_ZDkWoz1LwDno44_n6OvO206C1UzALPxsfCrC3arTslNU5oFzzOMpFclQxQpOMwnEL4CqEwwjKxsK4kjSar4hhMMePeMdO6hUvcXCnBMOatmX62h5DHzFFIeniGHfVREyvYrdl9QHXC5TLatmCPElkWN8gjt6-AFPeWP9Qs5jcvlGUN5yYp1WmUWE9LL-Y52lthLls1aijE_nLhY0ZIUDuBd-YK8p21sida-dn6yEsdYIzrzkGdG7lWvAvwL_WesSnvg9pahGVncSWqBrQYzioPx8ZgLWSvxFR6Iw2so41dh_2Thj4ekwQmZVOoWGbO8cEBZ0OLg3oY8MVZPTAqfa38rqz3PKFlLdlS5ewFpbomcUtPOEf4ELSTowgweFALHvBklLwAz_mDnaug_WJbY6EjO25BFhce6gbscBMn0PGzqpVgThIjmZOO8LupvI3Ncvs6FVKvDb729XH5LjJSUnxNcxgLUn169ju6oWhEgHFg3lQp4YkwPA5FOkxGoSpDfEGbgr2nJHgol-9vWNSm2BCtBjI_GF3-fteMEFmrpTPHLLjF283VgzUZJregOH61sVWlgCgYMvlFFtAy-Pkt5FV255hQWtHQjIDXW9aBYlB0II2qMt5bU1_mg=
+          id: rs_00f21cc45fbaa14e016b203bae2d9c87d1805f19ee883c0ee0
+          summary: []
+          type: reasoning
+        - content:
+          - annotations: []
+            logprobs: []
+            text: Five seconds passed.
+            type: output_text
+          id: msg_00f21cc45fbaa14e016b203bae2d9487d1b17e57cdb257dcc5
+          phase: final_answer
+          role: assistant
+          status: completed
+          type: message
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: null
+          experimental:
+            persistent:
+              deadline: 24h
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        status: completed
+        store: false
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - description: null
+          name: get_weather
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          strict: true
+          type: function
+        - type: clock
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage:
+          input_tokens: 1492
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 36
+          output_tokens_details:
+            reasoning_tokens: 12
+          total_tokens: 1528
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-14T18:55:42.696070+00:00
