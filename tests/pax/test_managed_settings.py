@@ -4,7 +4,7 @@ import json
 import os
 import sys
 import warnings
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from pathlib import Path
 from typing import cast
 
@@ -99,8 +99,10 @@ def loaded(tmp_path: Path, body: Mapping[str, object] | str) -> LoadedManaged:
 
 
 @pytest.fixture(autouse=True)
-def fresh_startup_read() -> None:
-    """The file at `managed_settings_path()` is read once per process, so each test starts without that read."""
+def fresh_startup_read() -> Iterator[None]:
+    """The file at `managed_settings_path()` is read once per process, so each test starts and ends without that read."""
+    managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    yield
     managed_module._startup.cache_clear()  # pyright: ignore[reportPrivateUsage]
 
 
