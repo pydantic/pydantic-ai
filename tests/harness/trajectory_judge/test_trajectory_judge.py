@@ -2231,6 +2231,7 @@ class TestDurableExecution:
         assert verdicts == [AllGood()]
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_judge_reviews_calls_compaction_drops_before_its_tick():
     """Every response reaches a judge, even one compaction summarized away before the judge's next tick."""
     seen: list[str] = []
@@ -2289,7 +2290,7 @@ async def test_judge_reads_tool_result_the_agent_pruned():
 
     agent = Agent(
         FunctionModel(agent_fn),
-        capabilities=[PruneToolResults(), TrajectoryJudge(model=_all_good_model_seeing(seen), every=1)],
+        capabilities=[PruneToolResults(), TrajectoryJudge(model=_all_good_model_seeing(seen), every=3)],
     )
 
     @agent.tool_plain
