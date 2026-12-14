@@ -65,6 +65,17 @@ flowchart TB
 discarding earlier request-only edits even when it has nothing to shorten. List request-only
 injectors such as `Memory` after it so they apply to the clamped request.
 
+## Searching compacted history
+
+Compaction drops or rewrites older turns, so exact details can end up only in a summary's
+paraphrase. To keep the original turns findable, add [`StepPersistence`](../step_persistence/) and
+[`ConversationSearch`](../conversation_search/) on the same store alongside the compaction
+capability: search writes nothing itself, and reads the snapshots `StepPersistence` saved, which
+still hold the original turns. Over a plain `HistorySource` it scores only the newest
+`max_scanned_messages` in-scope messages and warns when it cuts the corpus, so pass a
+`SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay
+searchable.
+
 ## Triggers
 
 The strategies decide how to compact, not when. Pydantic AI [compacts when something on the run
@@ -552,7 +563,7 @@ agent = Agent(
 
 The replacement happens as soon as the call is accepted, in a hook after the tool runs, so it holds even when the run then ends or pauses for an approval. It persists in the run's message history as a cleared result does, and the tool call stays paired with it. Only results the model's latest response answered can be pruned, so the edit lands at the end of the history and the cached prefix before it is kept. The tool return tells the model when a call is refused: for an ID that is not one of those results, a typed result that `ClearToolResults` would also leave intact, or a summary that is not shorter than the result.
 
-A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `prune_tool_results` and `compaction.model_requested` set. The original result is not kept in the history; with instrumentation that includes content, the tool's execution span still records it. A pruned Code Mode `run_code` result loses its nested returns too, as with `ClearToolResults`. A prune isn't a compaction, so it emits no `CompactionStartEvent` to cancel: to hold one back, skip the `prune_tool_result` call from a `before_tool_execute` hook by raising `SkipToolExecution` with the answer for the model, or require approval for it.
+A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `prune_tool_results` and `compaction.model_requested` set. The original result is not kept in the history; a [`TrajectoryJudge`](../trajectory_judge/) still reviews it, and with instrumentation that includes content, the tool's execution span still records it. A pruned Code Mode `run_code` result loses its nested returns too, as with `ClearToolResults`. A prune isn't a compaction, so it emits no `CompactionStartEvent` to cancel: to hold one back, skip the `prune_tool_result` call from a `before_tool_execute` hook by raising `SkipToolExecution` with the answer for the model, or require approval for it.
 
 ## `ClampOversizedMessages`: surviving a runaway generation
 
@@ -1002,6 +1013,19 @@ To tell the model on every request how much of the run's `UsageLimits` and spend
 from the first request rather than past a threshold, use [Report Remaining Budget](../report_remaining_budget/).
 
 ## Cost: why summarization is the last resort
+
+Compacting early isn't free on a model with prompt caching. A stable history prefix is read
+from the cache at a fraction of the input price, and every compaction rewrites that prefix,
+so the next request pays for it in full, on top of any summary call. Until the context window
+actually fills, keeping the full history is usually cheaper than compacting it. So compact
+near the limit, which is what `CompactionThreshold`'s default of 85% of the model's context
+window does. Run the zero-LLM tiers first, and give `SummarizingCompaction` a cheaper `model=`
+than the conversation's own.
+
+A summary keeps the gist of what it replaces, not the details: exact paths, values and quoted
+output are often gone after it, and the model can't get them back. Prefer the zero-LLM
+strategies, which keep recent messages verbatim, and keep `SummarizingCompaction` as the last
+tier of a `TieredCompaction`, for when they aren't enough.
 
 Summarization turns input tokens into output tokens, which cost more and are generated serially; the
 zero-LLM strategies touch only the cheaper input side. `TieredCompaction` runs its tiers in order,
@@ -1512,17 +1536,22 @@ SlidingWindowCompaction(keep_messages=40, receipts=True)
   capability parts out of the dump, so history the client sends back has no receipts.
 - **Transcript handle.** Attach a capability exposing `compaction_transcript_handle() -> str | None`
   (the `TranscriptHandleProvider` protocol), such as `StepPersistence`, which returns its `run_id`,
-  and the receipt gains a `Persisted run handle: <handle>` line. The handle points to the persisted
-  *run*, not a pristine transcript: compaction's edits persist, so the run's latest snapshot holds
-  the **compacted** history and does not recover what was dropped. A store keeping per-step
-  snapshots may still hold pre-compaction steps, subject to its retention (`max_snapshots_per_run`
-  on the shipped stores); check it before promising an agent it can read the original.
+  and the receipt gains a `Persisted run handle: <handle>` line, from a provider with `'operator'`
+  authority and for an identifier-shaped handle (letters, digits and `._:/-`, up to 200 characters)
+  only: the receipt is in the application's voice, so any other handle is left out of its text. Only
+  the shape is checked, not where the handle came from: an identifier-shaped handle, such as a
+  client's thread ID used as the `run_id`, is stated as is. A handle is recorded on the span event
+  only when trace content capture is on. The handle points to the persisted *run*, not a pristine
+  transcript: compaction's edits persist, so the run's latest snapshot holds the **compacted**
+  history and does not recover what was dropped. A store keeping per-step snapshots may still hold
+  pre-compaction steps, subject to its retention (`max_snapshots_per_run` on the shipped stores); check
+  it before promising an agent it can read the original.
 - **Attribution.** The receipt's `by` attribution uses the bridge prefix's coarse family heuristic,
   with [the same approximations](#anchored-incremental-summarization-and-the-cross-model-bridge).
 - **Observability.** Each receipt is also a `compaction.receipt` event on the `compact_messages`
   span, with `compaction.receipt.strategy`, `compaction.receipt.messages_dropped`,
-  `compaction.receipt.tokens_dropped`, `compaction.receipt.by`, and `compaction.receipt.handle` when
-  a handle was found.
+  `compaction.receipt.tokens_dropped`, `compaction.receipt.by`, and, when a handle was found and trace
+  content capture is on, `compaction.receipt.handle`.
 
 Receipts are opt-in (`receipts=False` by default) because they add a message the model reads.
 
@@ -1651,7 +1680,7 @@ what compaction keeps or drops.
 ## Out of scope
 
 These strategies compress or drop context *inside* the window. Moving large tool outputs *out* of
-it, to a file the agent (or a subagent) can query on demand, is the job of a separate capability,
+it, to a file the agent (or a sub-agent) can query on demand, is the job of a separate capability,
 tool output limits. `SummarizingCompaction`'s summarizer reads tool returns whole unless
 `tool_return_max_chars` caps them, but the summary it writes is still lossy; prefer tool output
 limits when a payload must stay queryable in full.

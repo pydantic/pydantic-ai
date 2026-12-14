@@ -51,7 +51,7 @@ from typing_extensions import TypeAliasType, TypedDict, TypeVar, deprecated
 
 from pydantic_ai._genai_prices import calculate_price_for_usage
 
-from . import _otel_messages, _utils
+from . import _otel_messages, _state, _utils
 from ._event_registry import (
     RESERVED_EVENT_TAGS as _RESERVED_EVENT_TAGS,
     EventRegistry as _EventRegistry,
@@ -364,7 +364,7 @@ class FileUrl(ABC):
                 raise
         else:
             _record_file(dumped)
-            return dumped
+            return _with_set_file_fields(dumped, info, media_type=self._media_type, identifier=self._identifier)
         # A URL with no usable extension and no given media type: `media_type` raises, and the computed field
         # reads it before any serializer of its own could step in. Dumping must not raise, or a history that
         # ran can't be saved or sent to a frontend (https://github.com/pydantic/pydantic-ai/issues/8388).
@@ -879,12 +879,12 @@ class BinaryContent:
         return self._identifier or _multi_modal_content_identifier(self.data)
 
     @pydantic.model_serializer(mode='wrap')
-    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
+    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.SerializationInfo):
         # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
         serialized = handler(self)
         if _records_binary_files.get():
             _record_file(serialized)
-        return serialized
+        return _with_set_file_fields(serialized, info, identifier=self._identifier)
 
     @property
     def data_uri(self) -> str:
@@ -1018,8 +1018,8 @@ class CachePoint:
     - Anthropic
     - Amazon Bedrock (Converse API)
     - OpenAI (GPT-5.6 models)
-    - OpenRouter (Anthropic and Gemini models via `OpenRouterModel`, plus OpenAI GPT-5.6 models when
-      using `OpenAIChatModel` or `OpenAIResponsesModel` with `OpenRouterProvider`)
+    - OpenRouter (Anthropic, Gemini and OpenAI GPT-5.6 and GPT-6 models via `OpenRouterModel`, plus OpenAI GPT-5.6 models
+      when using `OpenAIChatModel` or `OpenAIResponsesModel` with `OpenRouterProvider`)
     """
 
     kind: Literal['cache-point'] = 'cache-point'
@@ -1033,7 +1033,7 @@ class CachePoint:
     * Anthropic — see https://docs.claude.com/en/docs/build-with-claude/prompt-caching#1-hour-cache-duration for more information.
     * Amazon Bedrock (Converse API) — see https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html for more information.
     * OpenAI ignores this per-marker value and uses the request-wide `openai_prompt_cache_options['ttl']` setting instead.
-    * OpenRouter with Anthropic models (automatically omitted for Gemini models, which do not support explicit TTL).
+    * OpenRouter with Anthropic models (automatically omitted for Gemini and OpenAI GPT-5.6 and GPT-6 models, which do not support explicit TTL).
     """
 
 
@@ -1165,11 +1165,11 @@ class UploadedFile:
         return self._identifier or _multi_modal_content_identifier(self.file_id)
 
     @pydantic.model_serializer(mode='wrap')
-    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
+    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.SerializationInfo):
         # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
         serialized = handler(self)
         _record_file(serialized)
-        return serialized
+        return _with_set_file_fields(serialized, info, media_type=self._media_type, identifier=self._identifier)
 
     @property
     def format(self) -> str:
@@ -1270,6 +1270,26 @@ _loaded_file_digests: ContextVar[frozenset[str] | _Unrecorded | _RebuildAll | No
 
 _records_binary_files: ContextVar[bool] = ContextVar('_records_binary_files', default=False)
 """Whether `BinaryContent` is recorded too, which only `_recording_files` asks for."""
+
+_keeps_set_file_fields: ContextVar[bool] = ContextVar('_keeps_set_file_fields', default=False)
+"""Whether a `round_trip` dump keeps the `media_type` and `identifier` a file item's caller set.
+
+Only the dump of durable function tool arguments sets it: see `FunctionSchema.dump_json_parameters`.
+"""
+
+
+def _with_set_file_fields(
+    serialized: Any, info: pydantic.SerializationInfo, *, media_type: str | None = None, identifier: str | None = None
+) -> Any:
+    """`serialized`, with the `media_type` and `identifier` the file item's caller set, when `_keeps_set_file_fields`.
+
+    A `round_trip` dump leaves out the computed fields that read them and the excluded fields that hold them, so
+    the item validated from it would infer both again, as a different identifier or a media type that raises.
+    """
+    if not (info.round_trip and _keeps_set_file_fields.get()):
+        return serialized
+    set_fields = {'media_type': media_type, 'identifier': identifier}
+    return serialized | {key: value for key, value in set_fields.items() if value is not None}
 
 
 def _file_digest(serialized: Mapping[str, Any]) -> str | None:
@@ -1452,8 +1472,9 @@ def _check_file_provenance(value: Any) -> Any:
 
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
     mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: a URL that
-    isn't a provider file URL (see `_utils.is_provider_file_url`), with `force_download` reset. An `UploadedFile`
-    or a provider file URL, such as a non-HTTP one, stays a mapping.
+    isn't a provider file URL or a YouTube URL (see `_utils.is_provider_file_url` and `_utils.is_youtube_url`),
+    with `force_download` reset. An `UploadedFile`, a provider file URL, such as a non-HTTP one, or a YouTube
+    URL stays a mapping.
     """
     record = _loaded_file_digests.get()
     if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
@@ -1461,7 +1482,12 @@ def _check_file_provenance(value: Any) -> Any:
     mapping = cast(Mapping[str, Any], value)
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
-        if mapping.get('kind') == 'uploaded-file' or not isinstance(url, str) or _utils.is_provider_file_url(url):
+        if (
+            mapping.get('kind') == 'uploaded-file'
+            or not isinstance(url, str)
+            or _utils.is_provider_file_url(url)
+            or _utils.is_youtube_url(url)
+        ):
             raise PydanticCustomError('unrecorded_file', 'Not a file this tool result recorded')
         if mapping.get('force_download', False) is not False:
             return {**mapping, 'force_download': False}
@@ -3769,16 +3795,13 @@ class InstructionDeltaPart(_SerializesItself):
             previous: The block's text as the model last received it, if known.
         """
         if self.content is not None:
-            full = _context_element(self.id, self.content)
-            if (
-                previous is not None
-                and self.base_hash is not None
-                and _instruction_text_hash(previous) == self.base_hash
-            ):
-                diff = _context_diff_element(self.id, previous, self.content)
-                if len(diff) < len(full):
-                    return diff
-            return full
+            content = self.content
+            return _state.render_change(
+                full=_context_element(self.id, content),
+                previous=previous,
+                base_hash=self.base_hash,
+                diff=lambda before: _context_diff_element(self.id, before, content),
+            )
         return _context_element(self.id, _withdrawal_text(inline_system=inline_system))
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
@@ -3905,11 +3928,6 @@ def _validate_instruction_delta(value: Any, handler: pydantic.ValidatorFunctionW
 
 def _serialize_instruction_delta(part: InstructionDeltaPart, handler: pydantic.SerializerFunctionWrapHandler) -> Any:
     return {**handler(part), 'authority': part.authority}
-
-
-def _instruction_text_hash(text: str) -> str:
-    """The digest an `InstructionDeltaPart.base_hash` records for the text it replaces."""
-    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def _withdrawal_text(*, inline_system: bool) -> str:
@@ -4157,7 +4175,7 @@ class InstructionDigest:
     @classmethod
     def of(cls, part: InstructionPart) -> InstructionDigest:
         """The digest of a rewrite-mode `part`."""
-        return cls(id=part.id, dynamic=part.dynamic, content_hash=_instruction_text_hash(part.content))
+        return cls(id=part.id, dynamic=part.dynamic, content_hash=_state.text_hash(part.content))
 
     def matches(self, part: InstructionPart) -> bool:
         """Whether `part` is a rewrite-mode block this digest records unchanged."""
@@ -6406,7 +6424,14 @@ class ModelResponse:
     """The name of the LLM provider that generated the response."""
 
     provider_url: str | None = None
-    """The base URL of the LLM provider that generated the response."""
+    """The base URL of the LLM provider that generated the response.
+
+    Any user info is removed. Each query key is kept, and its value is replaced with `REDACTED-` and a short digest,
+    which lets someone holding the history confirm a guess at a low-entropy value. Put a password in a header or the
+    `http_client`'s auth rather than the path or query. A value already in the `REDACTED-<8 hex>` form is recorded
+    as is. The path and a fragment are kept. A URL too malformed to split is recorded as just `REDACTED` if it may
+    contain user info or a query.
+    """
 
     pricing_provider: str | None = None
     """The [`genai-prices`](https://github.com/pydantic/genai-prices) provider to price this response as, when it isn't `provider_name`.
@@ -6530,6 +6555,8 @@ class ModelResponse:
         # This runs for every message, so parts that need no check are passed over in one C-level pass.
         if not _CHECKED_PART_TYPES.isdisjoint(map(type, self.parts)):
             self.parts = _check_parts(self.parts, 'assistant')
+        if self.provider_url is not None:
+            self.provider_url = _utils.redact_url(self.provider_url)
 
     @property
     def text(self) -> str | None:
@@ -6593,9 +6620,9 @@ class ModelResponse:
     def cost(self) -> genai_types.PriceCalculation:
         """Calculate the cost of this response's usage with [`genai-prices`](https://github.com/pydantic/genai-prices).
 
-        Requires `model_name` to be set. On [Pydantic AI Gateway](../gateway.md#request-cost), `response.usage.cost`
-        already holds the gateway-reported cost when available, whereas `cost()` always computes a local estimate
-        via `genai-prices`.
+        Requires `model_name` to be set. On the [Pydantic AI Gateway](../gateway.md#request-cost) and
+        [OpenRouter](../models/openrouter.md#request-cost), `response.usage.cost` already holds the cost they reported
+        when available, whereas `cost()` always computes a local estimate via `genai-prices`.
 
         If `cost()` raises `LookupError` because the provider wasn't matched, set
         [`pricing_provider`][pydantic_ai.messages.ModelResponse.pricing_provider] to the `genai-prices` provider whose
@@ -7439,8 +7466,8 @@ def sanitize_messages(
     - [`FileUrl`][pydantic_ai.messages.FileUrl] parts that name a file some model passes on for its provider to
       resolve with the application's credentials, unless `allow_uploaded_files=True`, just like an `UploadedFile`:
       Gemini Files API URLs in any form, including a bare `files/<id>` name, Cloud Storage URLs on
-      `storage.googleapis.com`, and any URL without a scheme. Ordinary public `http(s)` URLs are kept. A non-HTTP
-      scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
+      `storage.googleapis.com`, YouTube URLs, and any URL without a scheme. Other public `http(s)` URLs are kept.
+      A non-HTTP scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
     - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref], resetting it
       to `None` (disable with `strip_workspace_refs=False`). The most recent reference in history is
       otherwise offered to a capability's `get_workspace`, so a client that can set it could point a
@@ -7723,8 +7750,8 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
     if context.dropped_provider_file_urls:
         warnings.warn(
             f'{len(context.dropped_provider_file_urls)} client-submitted file URL(s) naming a file the model provider '
-            f"resolves with the application's credentials, such as a Gemini Files API or Cloud Storage URL, or a "
-            f'URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
+            f"resolves with the application's credentials, such as a Gemini Files API, Cloud Storage or YouTube URL, or "
+            f'a URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
             f'uploaded file, such a reference should only be accepted from trusted clients. To keep them, set '
             f'`allow_uploaded_files=True`, or pass them on trusted server-side `message_history` directly to '
             f'`Agent.run`.',
@@ -8030,7 +8057,7 @@ def _keeps_file_url(
 
     One whose scheme isn't in `allowed_file_url_schemes` is dropped and its scheme added to `disallowed_schemes`. Unless
     `allow_uploaded_files` is set, one some model passes on for its provider to resolve with the application's
-    credentials, such as a Gemini Files API URL or a bare `files/<id>` name, is dropped like an
+    credentials, such as a Gemini Files API URL, a bare `files/<id>` name or a YouTube video, is dropped like an
     [`UploadedFile`][pydantic_ai.messages.UploadedFile] and added to `dropped_provider_file_urls`. A non-HTTP scheme
     that `allowed_file_url_schemes` lists is the application's own opt-in for those references, so it is kept.
     """
@@ -8038,7 +8065,11 @@ def _keeps_file_url(
     if scheme and scheme not in allowed_file_url_schemes:
         disallowed_schemes.add(scheme)
         return False
-    if not allow_uploaded_files and scheme in ('', 'http', 'https') and _utils.is_provider_file_url(item.url):
+    if (
+        not allow_uploaded_files
+        and scheme in ('', 'http', 'https')
+        and (_utils.is_provider_file_url(item.url) or _utils.is_youtube_url(item.url))
+    ):
         dropped_provider_file_urls.append(item)
         return False
     return True
