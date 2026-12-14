@@ -1714,3 +1714,39 @@ async def test_console_table_keeps_custom_duration_formatters_on_ascii_only(samp
     )
 
     assert 'custom µs' in render_table(table)
+
+
+def _assertion_case(base: ReportCase, **outcomes: bool) -> ReportCase:
+    source = base.assertions['MockEvaluator'].source
+    return replace(
+        base,
+        assertions={n: EvaluationResult(name=n, value=v, reason=None, source=source) for n, v in outcomes.items()},
+    )
+
+
+def _render_assertions_only(baseline_case: ReportCase, new_case: ReportCase) -> str:
+    baseline_report = EvaluationReport(cases=[baseline_case], name='baseline_report')
+    new_report = EvaluationReport(cases=[new_case], name='new_report')
+    output = new_report.render(baseline=baseline_report, width=200, include_durations=False, include_averages=False)
+    return trim_trailing_whitespace(output)
+
+
+async def test_assertions_diff_pairs_reordered_assertions_by_name(sample_report_case: ReportCase):
+    """Reordering evaluators between runs must not hide a flipped assertion behind identical marks."""
+    baseline_case = _assertion_case(sample_report_case, NoSecretLeak=True, Polite=False)
+    new_case = _assertion_case(sample_report_case, Polite=True, NoSecretLeak=False)
+    assert _render_assertions_only(baseline_case, new_case) == snapshot()
+
+
+async def test_assertions_diff_marks_added_and_removed_assertions(sample_report_case: ReportCase):
+    """An assertion present on one side only is shown by name, so unchanged marks are not misattributed."""
+    baseline_case = _assertion_case(sample_report_case, Removed=True, Kept=True)
+    new_case = _assertion_case(sample_report_case, Kept=True, Added=False)
+    assert _render_assertions_only(baseline_case, new_case) == snapshot()
+
+
+async def test_assertions_diff_keeps_compact_marks_for_same_order(sample_report_case: ReportCase):
+    """With the same assertion names in the same order, the compact mark string is unchanged."""
+    baseline_case = _assertion_case(sample_report_case, NoSecretLeak=True, Polite=False)
+    new_case = _assertion_case(sample_report_case, NoSecretLeak=False, Polite=True)
+    assert _render_assertions_only(baseline_case, new_case) == snapshot()

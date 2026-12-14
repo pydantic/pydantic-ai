@@ -1261,9 +1261,7 @@ class ReportCaseRenderer:
             row.append(metrics_diff)
 
         if self.include_assertions:  # pragma: no branch
-            assertions_diff = self._render_assertions_diff(
-                list(baseline.assertions.values()), list(new_case.assertions.values())
-            )
+            assertions_diff = self._render_assertions_diff(baseline.assertions, new_case.assertions)
             row.append(assertions_diff)
 
         if self.include_evaluator_failures:  # pragma: no branch
@@ -1447,14 +1445,34 @@ class ReportCaseRenderer:
         )
 
     def _render_assertions_diff(
-        self, assertions: list[EvaluationResult[bool]], new_assertions: list[EvaluationResult[bool]]
+        self, assertions: dict[str, EvaluationResult[bool]], new_assertions: dict[str, EvaluationResult[bool]]
     ) -> str:
         if not assertions and not new_assertions:  # pragma: no cover
             return EMPTY_CELL_STR
 
-        old = ''.join([self._render_assertion_mark(a) for a in assertions])
-        new = ''.join([self._render_assertion_mark(a) for a in new_assertions])
-        return old if old == new else f'{old} {_arrow(self.ascii_only)} {new}'
+        arrow = _arrow(self.ascii_only)
+        if list(assertions) == list(new_assertions):
+            old = ''.join([self._render_assertion_mark(a) for a in assertions.values()])
+            new = ''.join([self._render_assertion_mark(a) for a in new_assertions.values()])
+            return old if old == new else f'{old} {arrow} {new}'
+
+        return self._render_assertions_diff_by_name(assertions, new_assertions)
+
+    def _render_assertions_diff_by_name(
+        self, assertions: dict[str, EvaluationResult[bool]], new_assertions: dict[str, EvaluationResult[bool]]
+    ) -> str:
+        arrow = _arrow(self.ascii_only)
+        # The assertion names differ in order or membership, so marks can't be paired by position.
+        lines: list[str] = []
+        for name in sorted({*assertions, *new_assertions}):
+            old_mark = self._render_assertion_mark(assertions[name]) if name in assertions else EMPTY_CELL_STR
+            new_mark = self._render_assertion_mark(new_assertions[name]) if name in new_assertions else EMPTY_CELL_STR
+            lines.append(
+                f'{_escape_markup(name)}: {old_mark}'
+                if old_mark == new_mark
+                else f'{_escape_markup(name)}: {old_mark} {arrow} {new_mark}'
+            )
+        return '\n'.join(lines)
 
     def _render_assertion_mark(self, assertion: EvaluationResult[bool]) -> str:
         if assertion.value:
