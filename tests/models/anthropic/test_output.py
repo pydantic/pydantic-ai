@@ -26,7 +26,7 @@ from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelResponse, ThinkingPart
 from pydantic_ai.models import ModelRequestParameters
-from pydantic_ai.output import NativeOutput
+from pydantic_ai.output import NativeOutput, ToolOutput
 from pydantic_ai.profiles import ModelProfile, ModelProfileSpec, merge_profile
 from pydantic_ai.providers import Provider
 from pydantic_ai.settings import ModelSettings
@@ -34,6 +34,7 @@ from pydantic_ai.settings import ModelSettings
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
 from ..test_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
+from .conftest import reject_request
 
 with try_import() as imports_successful:
     from anthropic import (
@@ -46,7 +47,7 @@ with try_import() as imports_successful:
     )
     from anthropic.types.beta import BetaMessage, BetaTextBlock, BetaUsage
 
-    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import (
         AnthropicJsonSchemaTransformer,
         AnthropicProvider,
@@ -55,7 +56,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.gateway import gateway_provider
 
 if TYPE_CHECKING:
-    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
 
     ANTHROPIC_MODEL_FIXTURE = Callable[..., AnthropicModel]
 
@@ -1138,6 +1139,51 @@ def test_structured_output_mode_follows_whether_the_request_thinks(
     response = result.all_messages()[1]
     assert isinstance(response, ModelResponse)
     assert any(isinstance(part, ThinkingPart) for part in response.parts) is case.thinks
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+async def test_structured_output_mode_on_the_wire_when_the_request_thinks(
+    allow_model_requests: None, request_capture: RequestCapture
+) -> None:
+    """The ways of thinking that the recorded cases above don't reach, and an explicit `ToolOutput`.
+
+    Not a VCR test: cassettes match on method and URI only, so this asserts on the request itself and answers it with
+    an error.
+    """
+
+    client = request_capture.http_client(transport=httpx2.MockTransport(reject_request))
+    provider = AnthropicProvider(api_key='key', http_client=client)
+    budget: AnthropicModelSettings = {'anthropic_thinking': {'type': 'enabled', 'budget_tokens': 1024}}
+    cases: dict[str, tuple[str, AnthropicModelSettings, type[CityInfo] | ToolOutput[CityInfo]]] = {
+        'unified budget': ('claude-sonnet-4-5', {'thinking': 'high'}, CityInfo),
+        'explicit adaptive': ('claude-opus-4-6', {'anthropic_thinking': {'type': 'adaptive'}}, CityInfo),
+        'explicit budget': ('claude-sonnet-4-5', budget, CityInfo),
+        'cannot force a tool': ('claude-fable-5-1', {'thinking': 'high'}, CityInfo),
+        'explicit tool output, cannot force': ('claude-fable-5-1', {'thinking': 'high'}, ToolOutput(CityInfo)),
+        'explicit tool output, budget': ('claude-sonnet-4-5', budget, ToolOutput(CityInfo)),
+    }
+    sent: dict[str, dict[str, JsonValue]] = {}
+    for name, (model_name, settings, output_type) in cases.items():
+        agent = Agent(AnthropicModel(model_name, provider=provider), output_type=output_type)
+        with pytest.raises(ModelHTTPError):
+            await agent.run('Hello', model_settings=settings)
+        body = request_capture.body('/v1/messages', index=-1)
+        output_config = body.get('output_config')
+        sent[name] = {
+            'tool_choice': body.get('tool_choice'),
+            'output_format': isinstance(output_config, dict) and 'format' in output_config,
+        }
+
+    assert sent == snapshot(
+        {
+            'unified budget': {'tool_choice': None, 'output_format': True},
+            'explicit adaptive': {'tool_choice': None, 'output_format': True},
+            'explicit budget': {'tool_choice': None, 'output_format': True},
+            'cannot force a tool': {'tool_choice': None, 'output_format': True},
+            'explicit tool output, cannot force': {'tool_choice': {'type': 'auto'}, 'output_format': False},
+            'explicit tool output, budget': {'tool_choice': {'type': 'auto'}, 'output_format': False},
+        }
+    )
 
 
 def test_default_output_mode_stays_put_when_thinking_toggles_per_step(

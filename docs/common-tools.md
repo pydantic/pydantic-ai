@@ -24,7 +24,7 @@ pip/uv-add "pydantic-ai-slim[duckduckgo]"
 
 Here's an example of how you can use the DuckDuckGo search tool with an agent:
 
-```py {title="duckduckgo_search.py" test="skip"}
+```py {title="duckduckgo_search.py"}
 from pydantic_ai import Agent
 from pydantic_ai.common_tools.duckduckgo import duckduckgo_search_tool
 
@@ -104,7 +104,7 @@ pip/uv-add "pydantic-ai-slim[web-fetch]"
 
 Here's an example of how you can use the web fetch tool with an agent:
 
-```py {title="web_fetch.py" test="skip"}
+```py {title="web_fetch.py"}
 from pydantic_ai import Agent
 from pydantic_ai.common_tools.web_fetch import web_fetch_tool
 
@@ -116,6 +116,7 @@ agent = Agent(
 
 result = agent.run_sync('What is on https://ai.pydantic.dev?')
 print(result.output)
+#> Pydantic AI is a Python agent framework for building AI applications.
 ```
 
 !!! tip "Automatic fallback via WebFetch capability"
@@ -161,7 +162,7 @@ pip/uv-add "pydantic-ai-slim[tavily]"
 
 Here's an example of how you can use the Tavily search tool with an agent:
 
-```py {title="tavily_search.py" test="skip"}
+```py {title="tavily_search.py"}
 import os
 
 from pydantic_ai import Agent
@@ -241,7 +242,7 @@ Here are some recent papers about transformer architectures from arxiv.org:
     pip/uv-add "pydantic-ai-harness[exa]"
     ```
 
-    ```py {title="exa_search.py" test="skip"}
+    ```py {title="exa_search.py"}
     from pydantic_ai_harness.exa import ExaSearch
 
     from pydantic_ai import Agent
@@ -250,4 +251,5 @@ Here are some recent papers about transformer architectures from arxiv.org:
 
     result = agent.run_sync('What are the latest developments in quantum computing?')
     print(result.output)
+    #> Recent work focuses on error-corrected logical qubits.
     ```

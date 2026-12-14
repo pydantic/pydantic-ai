@@ -50,6 +50,8 @@ class WebServer:
             )
             # Here rather than in the task, where a broken configuration would fail after `/web` reported success.
             config.load()
+            # Before the task starts: a bound socket that does not listen refuses connections until uvicorn does.
+            sock.listen(config.backlog)
         except BaseException:
             sock.close()
             raise
@@ -63,5 +65,7 @@ class WebServer:
         """Close every connection and wait for the server to finish."""
         self._server.should_exit = True
         self._server.force_exit = True
-        await self._task
-        self._socket.close()
+        try:
+            await self._task
+        finally:
+            self._socket.close()

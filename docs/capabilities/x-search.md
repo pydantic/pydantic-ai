@@ -8,7 +8,7 @@ The [`XSearch`][pydantic_ai.capabilities.XSearch] [capability](overview.md) give
 
 Unlike [Web Search](web-search.md) and [Web Fetch](web-fetch.md), there is no default non-xAI fallback: X search is only available natively on xAI models. If your agent is not running on an xAI model, set `fallback_subagent_model` explicitly to an xAI model that supports [`XSearchTool`][pydantic_ai.native_tools.XSearchTool], and search requests are delegated to that model as a subagent tool:
 
-```python {title="x_search.py" test="skip" lint="skip"}
+```python {title="x_search.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import XSearch
 

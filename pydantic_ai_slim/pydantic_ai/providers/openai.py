@@ -4,14 +4,17 @@ import os
 from datetime import timedelta
 from typing import TYPE_CHECKING, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES
 from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS, ComputerTool
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
+from pydantic_ai.profiles.meta import _is_muse_model  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.profiles.openai import (
-    _GPT_6_2_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     _GPT_6_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     OpenAIJsonSchemaTransformer,
     OpenAIModelProfile,
     # Keep the provider-specific specialization private; the provider only selects it.
@@ -159,13 +162,15 @@ class OpenAIProvider(_OpenAISDKProvider):
                 openai_responses_tool_choice_accepts_additional_tools=bool(
                     profile.get('openai_supports_prompt_cache_breakpoints')
                 ),
-                # `gpt-6.2-sol` and `gpt-6.2-astra` put the top-level `instructions` after `input` and bill them at
-                # the uncached rate, and OpenAI recommends leading input messages for reusable instructions
+                # `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra` put the top-level `instructions` after `input`
+                # and bill them at the uncached rate, and OpenAI recommends leading input messages for reusable instructions
                 # (measured live: https://github.com/pydantic/pydantic-ai/pull/14095). Set here rather than in
                 # `openai_model_profile` because OpenAI-compatible endpoints that share it may render instructions
                 # differently.
                 # https://developers.openai.com/api/docs/guides/latest-model
-                openai_responses_stable_instructions_as_input=model_name.startswith(_GPT_6_2_MODEL_PREFIXES),
+                openai_responses_stable_instructions_as_input=model_name.startswith(
+                    _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES
+                ),
                 # GPT-5.6 and later, the models with explicit cache breakpoints, accept `reasoning.effort='max'`
                 # (verified live). Set here rather than in `openai_model_profile` because `max` is unverified on
                 # the OpenAI-compatible endpoints that share it.
@@ -234,6 +239,13 @@ class OpenAIProvider(_OpenAISDKProvider):
                 rejects_unpaired_tool_calls=True,
             ),
             special_token_route_profile('openai', model_name),
+            # Muse ids reach `OpenAIProvider` through OpenAI-compatible routes such as the Gateway's (a BYOK route to
+            # Meta's API, or Doubleword's vLLM), not from OpenAI. Meta's API rejects a forced `tool_choice` with a 400
+            # ("only "auto" is supported"), and Doubleword answers one with the tool call written as text, so forcing
+            # falls back to `auto` as on `MetaProvider`. https://github.com/pydantic/pydantic-ai/issues/14996
+            OpenAIModelProfile(supports_forced_tool_choice=False)
+            if _is_muse_model(model_name.rpartition('/')[2])
+            else None,
             # `gpt-5-search-api` matches the shared `'gpt-5'` reasoning row, but OpenAI's API rejects any
             # `reasoning_effort` on it with a 400, so unified `thinking` sends none; sampling parameters stay dropped,
             # as it rejects `temperature` too (verified live, 2026-11). Set here rather than in `openai_model_profile`
@@ -259,7 +271,7 @@ class OpenAIProvider(_OpenAISDKProvider):
     def __init__(
         self,
         base_url: str | None = None,
-        api_key: OpenAIAPIKey | None = None,
+        api_key: OpenAIAPIKey | SecretStr | None = None,
         openai_client: None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None: ...
@@ -267,7 +279,7 @@ class OpenAIProvider(_OpenAISDKProvider):
     def __init__(
         self,
         base_url: str | None = None,
-        api_key: OpenAIAPIKey | None = None,
+        api_key: OpenAIAPIKey | SecretStr | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
@@ -284,6 +296,8 @@ class OpenAIProvider(_OpenAISDKProvider):
                 client to use. If provided, `base_url`, `api_key`, and `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
+        if isinstance(api_key, SecretStr):
+            api_key = api_key.get_secret_value()
         if api_key is None and 'OPENAI_API_KEY' not in os.environ and openai_client is None:
             if base_url is None and 'OPENAI_BASE_URL' not in os.environ:
                 # When talking to OpenAI directly, a missing key would otherwise surface as a raw

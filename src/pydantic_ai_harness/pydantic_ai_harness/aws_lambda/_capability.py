@@ -103,12 +103,17 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
         engine_name=_ENGINE_NAME,
         durable_unit_noun='step',
         durable_container_noun='handler',
+        # Each invocation re-runs the handler and matches its steps to checkpoints in order (SDK 2.0+ raises
+        # `NonDeterministicExecutionError` when a replay takes a different path).
+        replays_orchestrator_code=True,
         codec=JSON_CODEC,
         serialization_failure=lambda exc: ExecutionError(str(exc)),
         sequential_tools_in_durable_context=True,
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         tool_config_key=_TOOL_CONFIG_KEY,
         control_flow_error_types=(SuspendExecution,),
+        # Steps are keyed by sequence, and a callback wait or a durable sleep ends the invocation.
+        _steps_identified_by_start_order=True,
         # Raised by SDK 2.0 and later only; SDK 1.x does not check a replayed step's identity.
         nondeterminism_error_types=(NonDeterministicExecutionError,),
     )

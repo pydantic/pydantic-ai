@@ -9,11 +9,12 @@ Mock transports use `localhost` base URLs, which VCR ignores.
 from __future__ import annotations as _annotations
 
 import json
+import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 import httpx2
 import pytest
@@ -34,6 +35,7 @@ from pydantic_ai import (
     ModelTimeoutError,
     ModelUnavailableError,
 )
+from pydantic_ai._model_errors import aws_credential_retrieval_errors
 from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import UnsupportedSettingWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
@@ -52,6 +54,7 @@ with try_import() as imports_successful:
         CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        HTTPClientError,
         MetadataRetrievalError,
         ReadTimeoutError,
     )
@@ -304,6 +307,11 @@ def _raise(kind: Literal['connect', 'timeout', 'pool']) -> Handler:
         raise error_class2('failed', request=request)
 
     return handler
+
+
+def _reject_header(request: httpx2.Request) -> NoReturn:
+    """What the HTTP client raises for a header value it can't send, echoing the value, as for a key with a trailing newline."""
+    raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
 
 
 class _ErrorBodyBreakingOff(httpx2.AsyncByteStream):
@@ -1503,6 +1511,13 @@ CASES = [
         stream=True,
     ),
     Case(
+        id='mistral-echoed-header-value-redacted',
+        model=_mistral,
+        handler=_reject_header,
+        categories={ModelConnectionError},
+        attrs={'message': "Illegal header value '[redacted]'"},
+    ),
+    Case(
         id='mistral-rate-limit',
         model=_mistral,
         handler=_json(429, {'object': 'error', 'message': 'Requests rate limit exceeded', 'type': 'rate_limited'}),
@@ -2667,6 +2682,13 @@ CASES.extend(
             attrs={'phase': 'connect'},
         ),
         Case(
+            id='google-interactions-echoed-header-value-redacted',
+            model=_google_interactions,
+            handler=_reject_header,
+            categories={ModelConnectionError},
+            attrs={'message': "Illegal header value '[redacted]'"},
+        ),
+        Case(
             id='google-interactions-timeout',
             model=_google_interactions,
             handler=_raise('timeout'),
@@ -3239,6 +3261,12 @@ def _bedrock_error(
             id='connection',
         ),
         pytest.param(
+            lambda: HTTPClientError(error=ValueError("Invalid header value b'Bearer sk-SECRET-KEY-1234\\n'")),
+            {ModelConnectionError},
+            {'message': "An HTTP Client raised an unhandled exception: Invalid header value '[redacted]'"},
+            id='echoed-header-value-redacted',
+        ),
+        pytest.param(
             lambda: CredentialRetrievalError(provider='container-role', error_msg='response body'),
             {ModelConnectionError},
             {'phase': None, 'message': 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'},
@@ -3269,6 +3297,17 @@ async def test_bedrock_error_category(
     for attr, expected in attrs.items():
         assert getattr(exc, attr) == expected, attr
     assert exc.__cause__ is error
+
+
+def test_aws_credential_retrieval_errors_does_not_import_botocore(monkeypatch: pytest.MonkeyPatch):
+    """Model adapters call this in `except` clauses on the event loop, where a first `botocore` import would block.
+
+    Not a VCR test: no request is involved.
+    """
+    monkeypatch.delitem(sys.modules, 'botocore.exceptions')
+
+    assert aws_credential_retrieval_errors() == ()
+    assert 'botocore.exceptions' not in sys.modules
 
 
 def _rpc_error(status: str, details: str) -> grpc.RpcError:

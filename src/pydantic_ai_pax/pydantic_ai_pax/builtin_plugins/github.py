@@ -17,7 +17,7 @@ from typing import Generic, Literal
 from urllib.parse import urlsplit
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
@@ -26,10 +26,8 @@ from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.gh_cli import GhLogin, GhToken, gh_host, gh_token, start_login
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.ui.browser import open_browser
-from pydantic_ai_pax.ui.menus.field_menu import first_error
-from pydantic_ai_pax.ui.rendering import theme
 
 KEY_NAME = 'GITHUB_TOKEN'
 """The conventional `/keys` label, shared by every plugin that uses a GitHub token. Not read from the environment."""
@@ -110,9 +108,7 @@ class GitHubPlugin(Plugin[GitHubSettings, DepsT]):
         # A worker thread, because `gh` and the `/keys` lock can take a while.
         problem = await anyio.to_thread.run_sync(_token_problem, self.settings, abandon_on_cancel=True)
         if problem is not None:
-            self.host.console.print(
-                f'GitHub has no token: {problem} {SETUP}', style=theme.color(theme.WARNING), markup=False
-            )
+            self.host.warn(f'GitHub has no token: {problem} {SETUP}')
 
 
 def _token_problem(settings: GitHubSettings) -> str | None:
@@ -199,22 +195,16 @@ _ROWS = (
         allow_custom=False,
     ),
 )
-_FIELDS = {'url': 'url', 'enterprise_url': 'url'}
 
 
-class GitHubSource(Generic[DepsT]):
+class GitHubSource(ModelFieldSource[GitHubSettings], Generic[DepsT]):
     """The settings menu's rows, read from and saved straight to the plugin's settings."""
 
     title = 'GitHub'
 
     def __init__(self, host: PluginHost[DepsT]) -> None:
         """Every edit goes through `host.save_settings`."""
-        self._host = host
-
-    @property
-    def settings(self) -> GitHubSettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(GitHubSettings)
+        super().__init__(host, GitHubSettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
         """Every option, with sign-in marked when no token is available."""
@@ -228,44 +218,17 @@ class GitHubSource(Generic[DepsT]):
             return f'{settings.token.name} in /keys'
         if row.key == 'toolsets':
             return ','.join(settings.toolsets) if settings.toolsets else 'default'
-        value: object = getattr(settings, _FIELDS.get(row.key, row.key))
-        return str(value).lower() if isinstance(value, bool) else str(value)
+        return super().current(row)
 
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Validate against the whole settings model, as saving would."""
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
+    def parse(self, row: FieldRow, raw: str) -> JsonValue:
+        if row.key == 'toolsets':
+            return None if raw == 'default' else [group.strip() for group in raw.split(',')]
+        return super().parse(row, raw)
 
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Save immediately; the loader loads the plugin again when the menu closes."""
-        self.save(self._updated(row, raw))
-        return f'Saved {row.label}.'
-
-    def reset(self, row: FieldRow) -> str:
-        """Restore one option's default."""
-        data = self.settings.model_dump(mode='json')
-        del data[_FIELDS.get(row.key, row.key)]
-        self.save(GitHubSettings.model_validate(data))
-        return f'Reset {row.label}.'
-
-    def save(self, settings: GitHubSettings) -> None:
-        """Persist to the plugin's declaration."""
-        self._host.save_settings(settings)
-
-    def _updated(self, row: FieldRow, raw: str) -> GitHubSettings:
-        data = self.settings.model_dump(mode='json')
-        value: JsonValue = raw
-        if row.key in ('read_only', 'include_instructions'):
-            value = raw == 'true' if raw in ('true', 'false') else raw
-        elif row.key == 'toolsets':
-            value = None if raw == 'default' else [group.strip() for group in raw.split(',')]
-        elif row.key == 'enterprise_url':
-            value = enterprise_url(raw)
-        data[_FIELDS.get(row.key, row.key)] = value
-        return GitHubSettings.model_validate(data)
+    def updated(self, row: FieldRow, raw: str) -> GitHubSettings:
+        if row.key == 'enterprise_url':
+            return super().updated(_HOST, enterprise_url(raw))
+        return super().updated(row, raw)
 
 
 def _options(row: FieldRow) -> list[Option]:

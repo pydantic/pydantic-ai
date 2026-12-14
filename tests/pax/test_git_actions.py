@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_pax import gh_cli
 from pydantic_ai_pax.commands import Command, Commands
+from pydantic_ai_pax.gh_cli import gh_command
 from pydantic_ai_pax.runtime import git_actions
 from pydantic_ai_pax.runtime.git_actions import (
     ChangedFile,
@@ -481,6 +483,21 @@ async def test_open_a_pull_request(repo: Path, gh_state: Path) -> None:
     (gh_state / 'silent').write_text('')
     with pytest.raises(GitError, match='printed no pull request URL'):
         await open_pull_request(repo, title='Again', body='')
+
+
+async def test_gh_is_found_off_the_event_loop(repo: Path, gh_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding `gh.exe` on Windows reads each `PATH` directory, so `/pr` does it in a thread, as BlockBuster checks."""
+    tools = repo.parent / 'tools'
+    tools.mkdir()
+    (tools / 'gh.exe').symlink_to(repo.parent / 'gh')
+    monkeypatch.setenv('PATH', os.pathsep.join((str(tools), os.environ['PATH'])))
+    monkeypatch.setattr(gh_cli, 'gh_command', partial(gh_command, windows=True))
+    git(repo, 'checkout', '-b', 'feature')
+    (repo / 'notes.txt').write_text('feature\n')
+    await commit(repo, message='Feature')
+
+    assert await open_pull_request(repo, title='Add a feature', body='') == PR_URL
+    assert calls(gh_state)[-1] == 'pr create --head=feature --title=Add a feature --body-file=-'
 
 
 @pytest.mark.skipif(sys.platform == 'darwin', reason='macOS file systems refuse names that are not UTF-8')

@@ -51,7 +51,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, width=200, force_terminal=terminal),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 

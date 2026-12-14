@@ -65,6 +65,16 @@ GENERAL = ReviewCheck(
     scope='every changed source, workflow and configuration file that no other security check owns',
 )
 
+AREA_LABELER = ReviewCheck(
+    name='area-labeler',
+    title='Area labeler',
+    scope='which review areas the pull request touches, so that each area is reviewed by its own owner',
+    security_rubric=False,
+    max_steps=60,
+    max_minutes=15,
+)
+"""Labels the pull request with `area-review:<id>` for every area it touches. It never reports findings or fails the status."""
+
 SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
     SpecialistCheck(
         name='url-fetch',
@@ -73,7 +83,8 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         paths=re.compile(
             r'pydantic_ai_slim/pydantic_ai/(_ssrf\.py|common_tools/web_fetch\.py'
             r'|capabilities/(web_fetch|file_understanding)\.py)'
-            r'|src/pydantic_ai_harness/pydantic_ai_harness/(_browser_egress\.py|(playwright|browser_use|cdp_browser)/.*)'
+            r'|src/pydantic_ai_harness/pydantic_ai_harness/(_browser_(egress|proxy)\.py|(playwright|browser_use|cdp_browser|firecrawl)/.*)'
+            r'|src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/cdp_browser\.py'
             r'|tests/test_(ssrf|web_fetch)\.py'
         ),
         diff_tokens=re.compile(
@@ -104,17 +115,15 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
     SpecialistCheck(
         name='telemetry',
         title='Telemetry',
-        scope='instrumentation, spans, logs and the content controls on them',
+        scope='instrumentation, spans, logs and the content controls on them, and the version check',
         paths=re.compile(
-            r'pydantic_ai_slim/pydantic_ai/(_instrumentation|_otel_messages|capabilities/instrumentation'
+            r'pydantic_ai_slim/pydantic_ai/(_instrumentation|_otel_messages|_telemetry|_version_check|capabilities/instrumentation'
             r'|models/instrumented|embeddings/instrumented|images/instrumented|realtime/_instrumentation)\.py'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/logfire/.*'
             r'|src/pydantic_ai_pax/pydantic_ai_pax/runtime/agent_instrumentation\.py'
         ),
         diff_tokens=re.compile(r'otel_|include_content|gen_ai\.|set_attribute|record_exception|span_name'),
         token_paths=re.compile(r'pydantic_ai_slim/pydantic_ai/(messages\.py|durable_exec/.*)'),
-        # The gh-aw provider-health controller exports its decisions as spans; the general check keeps owning it.
-        joint_paths=re.compile(r'\.github/scripts/agent_provider_health\.py'),
     ),
     SpecialistCheck(
         name='sandboxes',
@@ -140,7 +149,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
     ),
 )
 
-CHECKS: tuple[ReviewCheck, ...] = (GENERAL, *SPECIALIST_CHECKS)
+CHECKS: tuple[ReviewCheck, ...] = (GENERAL, AREA_LABELER, *SPECIALIST_CHECKS)
 
 # Mirrors `is_non_test_content` in the `classify` job of `ci.yml`.
 _CONTENT = (
@@ -188,7 +197,10 @@ def _general_reviews(file: ChangedFile) -> bool:
 
 
 def select(files: list[ChangedFile]) -> dict[str, list[str]]:
-    """Map each selected check to the paths it reviews, in `CHECKS` order."""
+    """Map each selected check to the paths it reviews: specialist checks in table order, the general check first.
+
+    `select_checks` puts the area labeler ahead of these.
+    """
     selected: dict[str, list[str]] = {}
     owned: set[str] = set()
     for check in SPECIALIST_CHECKS:
@@ -220,6 +232,14 @@ def select(files: list[ChangedFile]) -> dict[str, list[str]]:
     if general:
         return {GENERAL.name: general, **selected}
     return selected
+
+
+def select_checks(files: list[ChangedFile]) -> dict[str, list[str]]:
+    """`select`, plus the area labeler, which reads every changed file: an area's docs and tests belong to it."""
+    selected = select(files)
+    if not files:
+        return selected
+    return {AREA_LABELER.name: [file.path for file in files], **selected}
 
 
 HUNK = re.compile(r'@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@')
@@ -303,7 +323,7 @@ def check_named(name: str) -> ReviewCheck:
 def main() -> None:
     """Print the review matrix as JSON: one `{"check": name, "job_minutes": n}` entry per selected check."""
     repository, base, head = sys.argv[1:4]
-    selection = select(changed_files(Path(repository), base, head))
+    selection = select_checks(changed_files(Path(repository), base, head))
     matrix = [{'check': name, 'job_minutes': check_named(name).max_minutes + SETUP_MINUTES} for name in selection]
     print(json.dumps(matrix, separators=(',', ':')))
 

@@ -7,10 +7,9 @@ commit, raises `GitError` with what the command printed, so the user sees why.
 
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from fnmatch import fnmatchcase
 from pathlib import Path
 from subprocess import DEVNULL
 from urllib.parse import urlsplit
@@ -23,10 +22,10 @@ from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_pax import gh_cli
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.runtime.git_command import git_command
+from pydantic_ai_pax.runtime.git_command import GitError as GitError, git_command, git_environment, without_api_keys
+from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 
 GIT_TIMEOUT = 60.0
@@ -40,10 +39,6 @@ NEW_FILE_LIMIT = 4_000
 
 ModelSource = Callable[[], Awaitable[Model | str | None]]
 """The model the session would run next, which drafts messages."""
-
-
-class GitError(RuntimeError):
-    """A `git` or `gh` command failed; the message is what it printed."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -134,20 +129,16 @@ def _label(args: Sequence[str]) -> str:
     return f'{Path(args[0]).name} {subcommand}'.strip()
 
 
-def _without_api_keys(environment: Mapping[str, str]) -> dict[str, str]:
-    """`environment` minus LLM API keys, as the model's own commands get it: hooks and helpers Git runs need none."""
-    return {
-        name: value
-        for name, value in environment.items()
-        if not any(fnmatchcase(name, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
-    }
-
-
 def _git_environment() -> dict[str, str]:
-    environment = {**_without_api_keys(os.environ), 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0'}
-    # Never wait on a password or passphrase prompt nobody can see; the user's own SSH command is theirs.
-    environment.setdefault('GIT_SSH_COMMAND', 'ssh -o BatchMode=yes')
-    return environment
+    return git_environment(batch_ssh=True)
+
+
+async def _git_program() -> str:
+    """Where Git is, found off the event loop; `GitError` when it is not installed."""
+    try:
+        return await to_thread.run_sync(git_executable)
+    except FileNotFoundError:
+        raise GitError('git is not installed.') from None
 
 
 async def _git(
@@ -161,7 +152,7 @@ async def _git(
     """`git ARGS` in `workspace`, its output; `GitError` with what it printed when it fails."""
     ran = await _run(
         workspace,
-        *git_command('--literal-pathspecs', *args, hooks=hooks),
+        *git_command(await _git_program(), '--literal-pathspecs', *args, hooks=hooks),
         timeout=timeout,
         env=_git_environment(),
         input=input,
@@ -174,7 +165,7 @@ async def _git(
 
 async def _try_git(workspace: Path, *args: str) -> str | None:
     """`git ARGS` in `workspace`, its output stripped, or `None` when it fails."""
-    ran = await _run(workspace, *git_command(*args), env=_git_environment())
+    ran = await _run(workspace, *git_command(await _git_program(), *args), env=_git_environment())
     return ran.output.strip() if ran.code == 0 else None
 
 
@@ -322,7 +313,7 @@ async def _pull_request_problem(remote: str | None, *, branch: str | None, on_de
         return 'origin is not a GitHub remote.'
     if on_default:
         return f'{branch} is the default branch: open a pull request from another branch.'
-    if gh_cli.gh_command() is None:
+    if await to_thread.run_sync(gh_cli.gh_command) is None:
         return f'The GitHub CLI (gh) is not installed. {gh_cli.INSTALL}'
     try:
         token = await to_thread.run_sync(gh_cli.gh_token, host)
@@ -470,7 +461,7 @@ async def open_pull_request(workspace: Path, *, title: str, body: str) -> str:
         await _git(
             root, 'push', '--set-upstream', 'origin', f'refs/heads/{status.branch}', timeout=LONG_TIMEOUT, hooks=True
         )
-    gh = gh_cli.gh_command()
+    gh = await to_thread.run_sync(gh_cli.gh_command)
     assert gh is not None  # `pull_request` said why otherwise.
     ran = await _run(
         root,
@@ -481,7 +472,7 @@ async def open_pull_request(workspace: Path, *, title: str, body: str) -> str:
         f'--title={title}',
         '--body-file=-',
         timeout=LONG_TIMEOUT,
-        env=_without_api_keys(gh_cli.gh_environment()),
+        env=without_api_keys(gh_cli.gh_environment()),
         input=body.strip().encode(),
     )
     if ran.code != 0:
