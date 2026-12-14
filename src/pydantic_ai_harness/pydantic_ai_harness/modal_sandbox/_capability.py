@@ -186,6 +186,9 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
     idle_timeout: int | None = None
     """Seconds without activity after which Modal terminates a newly created sandbox; `None` never does."""
 
+    allow_internet_access: bool = True
+    """Whether a newly created sandbox can reach the network (Modal's `block_network` when `False`)."""
+
     working_dir: str | None = None
     """Absolute directory commands start in and relative paths resolve against; when `None`, `/root` on the
     default image, otherwise the image's own working directory."""
@@ -242,6 +245,7 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
         create_app_if_missing: bool = True,
         sandbox_timeout: int = DEFAULT_SANDBOX_TIMEOUT,
         idle_timeout: int | None = None,
+        allow_internet_access: bool = True,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
         desktop: bool | tuple[int, int] = False,
@@ -276,6 +280,8 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
                 f'seconds, got {sandbox_timeout!r}.'
             )
         check_integer('idle_timeout', idle_timeout, optional=True)
+        if type(allow_internet_access) is not bool:
+            raise UserError(f'allow_internet_access must be a bool, got {allow_internet_access!r}.')
         check_working_dir(working_dir)
         check_path_authority(path_authority)
         checked_desktop_size(desktop)
@@ -287,6 +293,7 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
         self.create_app_if_missing = create_app_if_missing
         self.sandbox_timeout = sandbox_timeout
         self.idle_timeout = idle_timeout
+        self.allow_internet_access = allow_internet_access
         self.working_dir = working_dir
         self.env = env
         self.client = client
@@ -308,6 +315,7 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
         create_app_if_missing: bool = True,
         sandbox_timeout: int = DEFAULT_SANDBOX_TIMEOUT,
         idle_timeout: int | None = None,
+        allow_internet_access: bool = True,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
         desktop: bool | tuple[int, int] = False,
@@ -333,6 +341,7 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
             create_app_if_missing=create_app_if_missing,
             sandbox_timeout=sandbox_timeout,
             idle_timeout=idle_timeout,
+            allow_internet_access=allow_internet_access,
             working_dir=working_dir,
             env=env,
             desktop=desktop,
@@ -372,6 +381,7 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
             create_app_if_missing=self.create_app_if_missing,
             sandbox_timeout=self.sandbox_timeout,
             idle_timeout=self.idle_timeout,
+            allow_internet_access=self.allow_internet_access,
             working_dir=self.working_dir,
             env=self.env,
             client=self.client,

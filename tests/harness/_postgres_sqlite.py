@@ -87,13 +87,33 @@ class SqliteConnection:
     def __init__(self, db: sqlite3.Connection, statements: list[str]) -> None:
         self._db = db
         self._statements = statements
+        self._depth = 0
+        """How many `transaction()` blocks are open on this connection."""
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncGenerator[object]:
-        self._db.execute('BEGIN')
-        # The connection's context manager commits on success and rolls back on error.
-        with self._db:
-            yield None
+        if self._db.in_transaction and not self._depth:
+            # asyncpg refuses to nest in a transaction a `BEGIN` statement started.
+            raise sqlite3.InterfaceError('cannot use Connection.transaction() in a manually started transaction')
+        self._depth += 1
+        try:
+            if self._db.in_transaction:
+                # Inside a transaction asyncpg opens a savepoint, which an error rolls back to.
+                self._db.execute('SAVEPOINT nested')
+                try:
+                    yield None
+                except BaseException:
+                    self._db.execute('ROLLBACK TO nested')
+                    raise
+                finally:
+                    self._db.execute('RELEASE nested')
+            else:
+                self._db.execute('BEGIN')
+                # The connection's context manager commits on success and rolls back on error.
+                with self._db:
+                    yield None
+        finally:
+            self._depth -= 1
 
     def transaction(self) -> AbstractAsyncContextManager[object]:
         return self._transaction()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import tomllib
 from collections.abc import Iterator
 from importlib.resources import files
@@ -16,6 +17,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_pax import pax_docs
+from pydantic_ai_pax.config import SETTING_FIELDS
 from pydantic_ai_pax.pax_docs import (
     _DOC_IDS,  # pyright: ignore[reportPrivateUsage]
     _HARNESS_DOCS,  # pyright: ignore[reportPrivateUsage]
@@ -343,9 +345,10 @@ def test_every_clai_user_doc_is_cataloged() -> None:
 
 
 def test_every_harness_capability_clai_imports_has_its_readme_listed() -> None:
-    """A capability Pax starts using gets its README into `_HARNESS_DOCS`; one it stops using leaves it."""
+    """A capability Pax starts using, itself or through `Coder`, gets its README into `_HARNESS_DOCS`; one it stops using leaves it."""
     imported: set[str] = set()
-    for module in (PROJECT / 'pydantic_ai_pax').rglob('*.py'):
+    modules = [*(PROJECT / 'pydantic_ai_pax').rglob('*.py'), *(HARNESS_PACKAGE / 'coder').glob('*.py')]
+    for module in modules:
         for node in ast.walk(ast.parse(module.read_text(encoding='utf-8'))):
             names = [node.module or ''] if isinstance(node, ast.ImportFrom) else []
             if isinstance(node, ast.Import):
@@ -383,3 +386,15 @@ async def test_agent_searches_then_reads_a_section() -> None:
     assert len(returns) == 2
     assert isinstance(returns[0], str) and '- reference#saved-api-keys: Saved API keys' in returns[0]
     assert isinstance(returns[1], str) and returns[1].startswith('### Saved API keys\n')
+
+
+def test_reference_lists_every_field_name_that_is_not_its_set_key() -> None:
+    """Not a VCR test: it checks the shipped reference against `SETTING_FIELDS` and makes no model request."""
+    reference = (PROJECT / 'docs' / 'reference.md').read_text(encoding='utf-8')
+    table = reference.split('These differ:\n\n', 1)[1].split('\n\n', 1)[0]
+    rows = {tuple(re.findall(r'`([^`]+)`', row)) for row in table.splitlines()[2:]}
+    assert rows == {
+        (key, field)
+        for key, field in SETTING_FIELDS.items()
+        if field not in (key.rpartition('.')[2], key.replace('.', '_'))
+    }

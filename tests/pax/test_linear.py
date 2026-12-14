@@ -32,13 +32,12 @@ from pydantic_ai_pax.builtin_plugins import linear
 from pydantic_ai_pax.builtin_plugins.linear import ACCOUNT, KEY_NAME, TOKEN_ACCOUNT, reference
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config.api_keys import delete_key, key_users, load_keys, rename_key, save_key
-from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, TokenStore, http_client
 from pydantic_ai_pax.plugins import SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.menus import dialogs
 from tests.pax.conftest import stored_accounts
 from tests.pax.dialog_script import Answer, Back, Confirm, Finish, Pick, ScriptedDialogs, Type
@@ -95,7 +94,7 @@ def make(tmp_path: Path, *, terminal: bool = False) -> tuple[PluginLoader[None],
         store=store,
         console=Console(file=output, width=400, force_terminal=terminal),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=[plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'linear'],
     )
     return loader, commands, output
@@ -146,7 +145,7 @@ async def for_run(loader: PluginLoader[None]) -> Linear[None] | None:
     assert entry.loaded is not None
     plugin = entry.loaded.plugin
     assert isinstance(plugin, linear.LinearPlugin)
-    assert loader.capabilities() == [WorkspacelessCapability(plugin.for_run)]
+    assert loader.capabilities() == [plugin.for_run]
     capability = await plugin.for_run(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
     assert capability is None or capability.defer_loading
     return capability
@@ -261,7 +260,7 @@ async def test_rows_follow_the_sign_in(tmp_path: Path, vault: Vault) -> None:
         ('Access', 'true', ''),
         ('Server instructions', 'true', ''),
     ]
-    save_codex_credentials(account=ACCOUNT, value='{"token": "inline-secret"}')
+    save_credentials(account=ACCOUNT, value='{"token": "inline-secret"}')
     key_row = source.rows()[1]
     assert source.current(key_row) == '(invalid choice)'
     assert key_row.note == 'The saved Linear key choice is invalid. Choose again with /plugins configure linear.'
@@ -347,7 +346,7 @@ async def test_key_row_picks_a_saved_key_and_resets(tmp_path: Path, vault: Vault
     assert choose.title == 'Linear API key'
     assert [option.label for option in choose.options] == ['GITHUB_TOKEN', 'SHARED_LINEAR', 'Enter a different API key']
     assert token(loader) == 'lin_shared'
-    raw = load_codex_credentials(account=ACCOUNT)
+    raw = load_credentials(account=ACCOUNT)
     assert raw is not None and json.loads(raw) == {'token': {'name': 'SHARED_LINEAR'}}
     assert 'lin_' not in json.dumps(saved(tmp_path)) and saved(tmp_path) == {}
     assert key_users(name='SHARED_LINEAR') == ['linear']
@@ -375,7 +374,7 @@ async def test_missing_key_is_reported_at_load_and_typed_in_the_menu(tmp_path: P
     [text] = scripted.asked
     assert (text.kind, text.title, text.secret) == ('text', 'Linear API key', True)
     assert token(loader) == 'lin_typed'
-    assert 'lin_' not in (load_codex_credentials(account=ACCOUNT) or ''), 'the entry holds a name, never the key'
+    assert 'lin_' not in (load_credentials(account=ACCOUNT) or ''), 'the entry holds a name, never the key'
     await loader.close('exit')
 
 
@@ -410,7 +409,7 @@ async def test_key_deleted_while_choosing(tmp_path: Path, vault: Vault) -> None:
     assert await linear.pick_key(Deleting([Pick(value='GONE')])) == [
         'The selected API key no longer exists. Select a saved key again through /plugins configure linear.'
     ]
-    assert load_codex_credentials(account=ACCOUNT) is None
+    assert load_credentials(account=ACCOUNT) is None
 
 
 @pytest.mark.parametrize('settings', [{'api_key': 'lin_secret'}, {'oauth': True}, {'auth': 'token'}])

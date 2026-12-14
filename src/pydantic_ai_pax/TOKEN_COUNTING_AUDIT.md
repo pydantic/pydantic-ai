@@ -26,17 +26,17 @@ already includes cache reads and writes; no Pax sum adds them again.
 | Status row `context`, during streaming | `Session._stream`, every event | Latest response's `context_tokens` (input as `context_input_tokens` reads it, plus output) |
 | Status row `context`, end of turn | `_run_prompt` | Last response's `context_tokens` |
 | Status row `context`, resumed conversation before a turn | `SessionRuntime.show_model` | Last retained response's `context_tokens` |
-| Status row window `Y` | gauge window (honours the `compaction` override), else `Model.context_window`; before a request, the selected model's `infer_model_profile` window (a plugin model's `settings_from` provider's) | Model window |
-| Status row `~N streamed tokens` / `N output tokens` | streamed characters / 4, then `result.usage.output_tokens` | Turn output, including a summary call and forwarded subagent usage |
+| Status row window `Y` | gauge window (honours the `compaction` override), else `Model.context_window`; before a request, the selected model's saved `/model settings` window, else its `infer_model_profile` window (a plugin model's `settings_from` provider's) | Model window |
+| Status row `~N streamed tokens` / `N output tokens` | streamed characters / 4, then `result.usage.output_tokens` | Turn output, including a summary call and forwarded sub-agent usage |
 | Status row cost, `/cost`, `/usage` | `usage_report.session_usage`: sum of `ModelResponse.usage` in retained history | Tokens processed and billed, per turn |
-| Subagent status row | `tasks.py`: child's last `context_tokens`, child model window | Same as the main row |
+| Sub-agent status row | `tasks.py`: child's last `context_tokens`, child model window | Same as the main row |
 | `host.tasks` and the web UI's Workers tree | `Tasks.info`: sum of `ModelResponse.usage` in the task's messages | Tokens the task processed |
 | Web UI status, `/usage` and `/cost` cards | the terminal `Status` fields (`Remote`), `session_usage` (`protocol.usage_report`) | Same as the terminal rows |
 | `herdr` pane: `tokens`, `context` | `session_usage(...).total.total_tokens`; gauge fraction | Tokens processed; context fraction |
 | `/resume` browser `N tok` | harness `ConversationStore`: sum of `total_tokens` | Tokens processed |
 | Automatic compaction (0.85), `coder` `ClearToolResults` (0.7; #9930 would drop it) | `estimate_context_tokens` | Trigger for each |
 | Experimental background compaction (`background_start` of the 0.85 trigger), and whether its held summary still fits under the trigger | `estimate_context_tokens`, minus the `estimate_token_count` reclaim of the swap | Start and fit check |
-| `protected_tokens` tail, `/compact` "tokens saved" | `estimate_message_tokens` (`find_token_cutoff` for the tail): per-message heuristic scaled to the reported `input_tokens` between responses, heuristic alone without usage | Estimate |
+| `protected_tokens` tail, `/compact` "tokens saved" | `estimate_message_tokens` (`find_token_cutoff` for the tail): per-message heuristic scaled to the reported `input_tokens` between responses, heuristic alone without usage; the reported total is `estimate_context_tokens` (the status row's figure) capped at that sum, and the saving is the total less the kept messages | Estimate |
 | Reclaim, `compact_messages` span `tokens_before`/`tokens_after` | `estimate_token_count` (heuristic only) | Estimate |
 | Imported Claude Code and Codex sessions | per-request usage (`input + cache read + cache write`; Codex `last_token_usage`) | Set once per response, never summed |
 | Session naming | naming run's `total_tokens` | Naming cost only |
@@ -85,12 +85,12 @@ which leaves files out, as `FilePart` and user-prompt images already were.
    compaction again at once, and the gauge stays high until a response arrives. In a run, the next
    response re-anchors and `ReportContextUsage` subtracts the reclaim; nothing carries that
    correction across turns. A fix needs a harness rule for anchors that predate a rewrite.
-4. **Gauge readings from subagents and forks.** Plugins are bound into the stock agent, so a
+4. **Gauge readings from sub-agents and forks.** Plugins are bound into the stock agent, so a
    self-delegated child and a `/fork` session run the `compaction` gauge and the `herdr` reporter
    too. A replay with `SubAgents(include_self=True)` confirmed that the parent's capability
    instance receives the child's `ContextUsageMeasuredEvent`. Both handlers write the foreground status, so
    a background child can repaint the main row, and its alert, while the user is at the prompt. The handlers need a signal for which run is the
-   foreground one. `ctx.conversation_id` against `host.session_id` would cover subagents but not
+   foreground one. `ctx.conversation_id` against `host.session_id` would cover sub-agents but not
    forks.
 5. **The `compaction` `context_window` override does not reach `coder`.** `Coder` binds
    `ClearToolResults(max_fraction=0.7)` without a `context_window`, and the `coder` plugin cannot
@@ -120,5 +120,5 @@ which leaves files out, as `FilePart` and user-prompt images already were.
     that agent's own system prompt and tools, so the first Pax request overestimates until the
     response re-anchors.
 11. **Request limit.** The default is 10,000 requests per prompt. The summary call and forwarded
-    subagent requests count against it by design. This is not an early-limit cause unless
+    sub-agent requests count against it by design. This is not an early-limit cause unless
     `--request-limit` is lowered.

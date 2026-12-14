@@ -7,24 +7,26 @@ or a private file when no keyring exists. FastMCP keys entries by server URL, so
 
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, SupportsFloat
+from typing import TYPE_CHECKING, SupportsFloat, TypeVar
 
 from anyio import to_thread
 from keyring.errors import KeyringError
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import delete_credentials, load_credentials, save_credentials
 from pydantic_ai_pax.mcp.settings import OAUTH_TIMEOUT
-from pydantic_ai_pax.plugins.sign_in import not_signed_in
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, not_signed_in
 
 if TYPE_CHECKING:
     from fastmcp import Client
     from fastmcp.client.transports import SSETransport, StreamableHttpTransport
 
     from pydantic_ai_pax.mcp.client import SignIn
+
+_CapT = TypeVar('_CapT')
 
 _TOKENS = 'mcp-oauth-token'
 """The collection FastMCP keeps access and refresh tokens in."""
@@ -54,7 +56,7 @@ def _slot(collection: str | None, key: str) -> str:
 
 def _load(name: str) -> Bundle:
     try:
-        raw = load_codex_credentials(account=account(name))
+        raw = load_credentials(account=account(name))
         return _BUNDLE.validate_json(raw) if raw else {}
     except (UserError, ValidationError, UnicodeDecodeError):
         return {}  # An unreadable bundle means signing in again, not a failed connection.
@@ -64,7 +66,7 @@ def _save(name: str, bundle: Bundle) -> None:
     now = time.time()
     live = {slot: entry for slot, entry in bundle.items() if entry.live(now)}
     if live:
-        save_codex_credentials(value=_BUNDLE.dump_json(live).decode(), account=account(name))
+        save_credentials(value=_BUNDLE.dump_json(live).decode(), account=account(name))
     else:
         delete_credentials(account=account(name))
 
@@ -200,6 +202,24 @@ class OAuthSignIn:
         a region) is signed out after the URL changes, and its menu offers to sign in again.
         """
         return TokenStore(self.name).signed_in(url=self.url)
+
+    def for_run(
+        self,
+        build: Callable[['Client[StreamableHttpTransport | SSETransport]'], _CapT | None],
+    ) -> Callable[[object], Awaitable[_CapT | None]]:
+        """Per-run capability function: returns `None` while signed out, else `build(self.client())`.
+
+        Checks stored tokens off the event loop on every run, so signing in or out from a menu or command
+        reaches the next prompt without reloading the plugin. Each run gets a fresh client so a sign-out
+        drops in-memory tokens.
+        """
+
+        async def _for_run(_ctx: object) -> _CapT | None:
+            if not await is_signed_in(self):
+                return None
+            return build(self.client())
+
+        return _for_run
 
     def sign_out(self) -> None:
         """Forget the tokens and the registered client."""

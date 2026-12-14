@@ -77,6 +77,8 @@ interface Props {
   onPlugins: () => void
   onSettings: () => void
   onError: (message: string) => void
+  /** A session was deleted, so its draft and images go too. */
+  onDeleted: (id: string) => void
   /** The current session's delegated tasks, shown under it. */
   tasks: TaskEntry[]
   /** The worker open in the main pane. */
@@ -152,6 +154,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     onPlugins,
     onSettings,
     onError,
+    onDeleted,
     tasks,
     worker,
     onWorker,
@@ -487,7 +490,10 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
               title={session.id in live || session.id === shown ? 'A session open in Pax cannot be deleted' : undefined}
               onClick={() =>
                 window.confirm(`Delete "${session.title}"? This cannot be undone.`) &&
-                void act(() => api.remove(session.id))
+                void act(async () => {
+                  await api.remove(session.id)
+                  onDeleted(session.id)
+                })
               }
             >
               Delete

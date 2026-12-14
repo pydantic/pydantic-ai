@@ -132,6 +132,8 @@ Urgency = Annotated[
     WithJsonSchema(
         {
             'type': 'integer',
+            'minimum': 0,
+            'maximum': 2,
             'anyOf': [
                 {'const': 0, 'description': 'Can wait a week'},
                 {'const': 1, 'description': 'Should be handled today'},

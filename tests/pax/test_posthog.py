@@ -41,13 +41,12 @@ from pydantic_ai_pax.builtin_plugins.posthog import (
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import CUSTOM
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu, open_plugins_menu
@@ -107,7 +106,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, width=200, force_terminal=terminal),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 
@@ -127,7 +126,7 @@ class Shell:
         assert entry.loaded is not None
         plugin = entry.loaded.plugin
         assert isinstance(plugin, posthog.PostHogPlugin)
-        assert self.loader.capabilities() == [WorkspacelessCapability(plugin.for_run)]
+        assert self.loader.capabilities() == [plugin.for_run]
         capability = await plugin.for_run(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
         assert capability is None or capability.defer_loading
         return capability
@@ -240,7 +239,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
         'include_instructions': False,
     }
     assert b'phx_new' not in shell.path.read_bytes()
-    raw = load_codex_credentials(account='posthog')
+    raw = load_credentials(account='posthog')
     assert raw is not None and 'phx_new' not in raw
     capability = shell.capability()
     assert not capability.include_instructions and not capability.read_only and capability.auth is None
@@ -410,18 +409,18 @@ async def test_saved_key_auth_fails_closed() -> None:
         bearer()
     with pytest.raises(UserError, match='PostHog has no key'):
         await async_bearer()
-    save_codex_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
+    save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     with pytest.raises(UserError, match=f'{KEY} is missing'):
         bearer()
-    save_codex_credentials(account='posthog', value='{"token": "inline-secret"}')
-    with pytest.raises(UserError, match='reference is invalid'):
+    save_credentials(account='posthog', value='{"token": "inline-secret"}')
+    with pytest.raises(UserError, match='key choice is invalid'):
         bearer()
 
 
 async def test_fastmcp_4_connections_accept_saved_key_auth() -> None:
     """FastMCP 4 connects with `httpx2`, which rejected a legacy `httpx.Auth` as an invalid `auth`."""
     api_keys.save_key(name=KEY, value='phx_saved')
-    save_codex_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
+    save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     bearers: list[str] = []
 
     def mcp(request: httpx2.Request) -> httpx2.Response:
@@ -457,7 +456,7 @@ def test_menu_validates_resets_and_flags_a_missing_key() -> None:
     assert source.current(rows['features']) == 'every group'
     assert source.reset(rows['key']).startswith('The API key has no default')
     api_keys.save_key(name=KEY, value='saved')
-    save_codex_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
+    save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     rows = {row.key: row for row in source.rows()}
     assert rows['key'].note == '' and source.current(rows['key']) == KEY
     api_keys.delete_key(name=KEY)
@@ -467,7 +466,7 @@ def test_menu_validates_resets_and_flags_a_missing_key() -> None:
 
 
 async def test_missing_key_warns_on_load_but_keeps_the_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    save_codex_credentials(account='posthog', value='{"token": {"name": "DELETED"}}')
+    save_credentials(account='posthog', value='{"token": {"name": "DELETED"}}')
     shell = Shell(tmp_path, terminal=False)
     script(monkeypatch, lists=[])
     await shell.loader.enable('posthog')
@@ -496,11 +495,11 @@ async def test_edits_saved_before_the_menu_fails_still_apply(tmp_path: Path, mon
 async def test_a_corrupt_key_reference_still_loads_so_the_menu_can_fix_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    save_codex_credentials(account='posthog', value='{"token": "inline-secret"}')
+    save_credentials(account='posthog', value='{"token": "inline-secret"}')
     shell = Shell(tmp_path)
     script(monkeypatch, lists=[])
     await shell.loader.enable('posthog')
-    assert 'The saved PostHog key reference is invalid.' in shell.output.getvalue()
+    assert 'The saved PostHog key choice is invalid.' in shell.output.getvalue()
     source = PostHogSource(PluginHost[None](name='posthog', console=Console(), settings={}))
     [key, *_] = source.rows()
     assert key.note == 'needs a key' and source.current(key) == '(invalid)'
@@ -523,7 +522,7 @@ async def test_status_command_in_key_mode(tmp_path: Path) -> None:
     commands = shell.commands
     assert 'has no key yet' in await commands.execute_async('/posthog')
     api_keys.save_key(name=KEY, value='saved')
-    save_codex_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
+    save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     assert await commands.execute_async('/posthog') == f'PostHog (read-only, {US_URL}) connects with {KEY} from /keys.'
     api_keys.delete_key(name=KEY)
     assert f'PostHog uses {KEY}, which is missing from /keys.' in await commands.execute_async('/posthog')

@@ -1,16 +1,19 @@
 """Pax lists its docs as one deferred capability, then reads them only on demand."""
 
+import inspect
 from collections.abc import AsyncIterator
 from importlib.resources import files
+from io import StringIO
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 from unittest.mock import patch
 
 import pytest
+from pydantic import BaseModel
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace, WindowsWorkspace
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WindowsWorkspace
 from pydantic_ai.messages import (
     InstructionDeltaPart,
     ModelMessage,
@@ -22,13 +25,15 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.app import create_agent
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.customization import customization_guide
 from pydantic_ai_pax.pax_docs import CAPABILITY_ID, PaxDocs
-from pydantic_ai_pax.plugins import PluginHost, load_plugin
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
+from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
 
 DOC_TOOLS = {'search_pax_docs', 'read_pax_docs'}
 CATALOG_LINE = f'- {CAPABILITY_ID}: Use when asked to customize Pax itself'
@@ -38,6 +43,7 @@ CATALOG_LINE = f'- {CAPABILITY_ID}: Use when asked to customize Pax itself'
 async def test_workspace_defaults_follow_platform_support(supported: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('pydantic_ai_pax.runtime.session.sys.platform', 'linux' if supported else 'win32')
     monkeypatch.setenv('OPENAI_API_KEY', 'held-back')
+    monkeypatch.setenv('DEEPINFRA_API_KEY', 'held-back')
     monkeypatch.setenv('CLAI_USER_VARIABLE', 'forwarded')
     agent = Agent(TestModel(custom_output_text='hello'), deps_type=type(None))
     session = Session(agent, deps=None)
@@ -56,9 +62,18 @@ async def test_workspace_defaults_follow_platform_support(supported: bool, monke
     assert workspace.env is not None
     assert workspace.env['CLAI_USER_VARIABLE'] == 'forwarded'
     assert 'OPENAI_API_KEY' not in workspace.env
+    assert 'DEEPINFRA_API_KEY' not in workspace.env
 
     loaded = load_plugin(RepoContextPlugin, PluginHost[None](name='repo_context', console=Console(), settings={}))
-    assert any(isinstance(capability, WorkspacelessCapability) for capability in loaded.capabilities) is supported
+    if not supported:
+        assert loaded.capabilities == ()
+        return
+    # A plain capability function: core asks the workspace it might supply before any `for_run`.
+    factory, _sentences = loaded.capabilities
+    assert not isinstance(factory, AbstractCapability)
+    capability = factory(RunContext(deps=None, model=TestModel(), usage=RunUsage()))
+    assert inspect.isawaitable(capability)
+    assert isinstance(await capability, RepoContext)
 
 
 def tool_returns(messages: list[ModelMessage]) -> list[object]:
@@ -214,3 +229,47 @@ async def test_loading_docs_does_not_read_docs_or_inject_the_guide(monkeypatch: 
     assert loaded.content is not None
     assert 'search_pax_docs' in loaded.content and 'read_pax_docs' in loaded.content
     assert '# Customizing Pax' not in loaded.content
+
+
+async def test_guide_concise_example_reads_through_the_workspace(tmp_path: Path) -> None:
+    """The guide's `Concise` plugin example runs and reads through `ctx.workspace`."""
+    guide = files('pydantic_ai_pax').joinpath('customization.md').read_text(encoding='utf-8')
+    code = (
+        guide.split('class Concise(', 1)[0].rsplit('```python\n', 1)[1]
+        + 'class Concise('
+        + guide.split('class Concise(', 1)[1].split('```', 1)[0]
+    )
+    namespace: dict[str, object] = {}
+    exec(code, namespace)
+    plugin_class = namespace['Concise']
+    assert isinstance(plugin_class, type) and issubclass(plugin_class, Plugin)
+    # `issubclass` cannot narrow `Plugin`'s generic parameters at runtime.
+    concise = cast(type[Plugin[BaseModel, None]], plugin_class)
+
+    (tmp_path / 'notes.txt').write_text('one\ntwo\nthree\n')
+    loaded = load_plugin(concise, PluginHost[None](name='concise', console=Console(file=StringIO()), settings={}))
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('line_count', {'path': 'notes.txt'})])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('line_count', {'path': 'missing.txt'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[*loaded.capabilities, LocalWorkspace(tmp_path)],
+    )
+    result = await agent.run('Count lines')
+    returns = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert [(part.outcome, part.content) for part in returns] == [
+        ('success', 3),
+        ('retried', 'missing.txt does not exist.'),
+    ]

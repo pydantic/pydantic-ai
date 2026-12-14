@@ -72,6 +72,10 @@ class HostSession:
         return False
 
     @property
+    def idle(self) -> bool:
+        return self._host.idle
+
+    @property
     def waiting_for(self) -> str | None:
         return self._user_waits.current
 

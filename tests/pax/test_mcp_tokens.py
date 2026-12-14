@@ -17,10 +17,11 @@ from pydantic import AnyUrl, HttpUrl
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.mcp import (
     HTTPServer,
     MCPCommand,
@@ -69,7 +70,7 @@ async def test_tokens_survive_a_restart_in_the_keyring(vault: Vault) -> None:
     client = OAuthClientInformationFull(client_id='cid', redirect_uris=[AnyUrl('http://127.0.0.1/cb')])
     await first.set_client_info(client)
     assert stored_accounts() == {'mcp-logfire'}
-    assert 'refresh' in (load_codex_credentials(account='mcp-logfire') or '')
+    assert 'refresh' in (load_credentials(account='mcp-logfire') or '')
 
     restarted = TokenStorageAdapter(TokenStore('logfire'), server_url=URL)
     assert await restarted.get_tokens() == token()
@@ -249,3 +250,27 @@ async def test_locked_keyring_does_not_break_status(tmp_path: Path, monkeypatch:
     store.put('docs', HTTPServer(type='http', url=HttpUrl(URL), auth='oauth'))
     assert TokenStore('docs').signed_in() is None
     assert 'oauth    unknown; the keyring could not be read' in await command(['status', 'docs'])
+
+
+class _DummyCapability(AbstractCapability[None]):
+    def __init__(self, client: object) -> None:
+        self.client = client
+
+
+async def test_oauth_sign_in_for_run(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    sign_in = OAuthSignIn(name='plugin_demo', service='Demo', setup='/demo login', url=URL)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    per_run = sign_in.for_run(_DummyCapability)
+
+    assert await per_run(ctx) is None
+
+    await TokenStorageAdapter(TokenStore('plugin_demo'), server_url=URL).set_tokens(token())
+    built = await per_run(ctx)
+    assert isinstance(built, _DummyCapability)
+
+    # Unreadable keyring (`signed_in() -> None`) yields `None`.
+    def unreadable(_self: OAuthSignIn) -> None:
+        return None
+
+    monkeypatch.setattr(OAuthSignIn, 'signed_in', unreadable)
+    assert await per_run(ctx) is None

@@ -88,6 +88,7 @@ from pydantic_ai_pax.runtime.project_identity import (
 )
 from pydantic_ai_pax.runtime.session import busy_elsewhere
 from pydantic_ai_pax.runtime.session_workspace import workspace_directory
+from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.task_prompts import is_task_prompt
 from pydantic_ai_pax.runtime.worktrees import new_worktree
 from pydantic_ai_pax.ui.menus.update_menu import VERSION
@@ -119,6 +120,7 @@ class WebService:
             terminal=terminal,
             session=self._asking,
             terminal_approval=None if terminal is None else terminal.ask_approval,
+            terminal_plan_approval=None if terminal is None else terminal.ask_plan_approval,
         )
         """Asks the model's questions in the browsers watching the session asking."""
         self.dialogs = BrowserDialogs(publish=self.hub.publish)
@@ -327,7 +329,7 @@ class WebService:
             if directory != default.session.workspace:
                 if not self.catalog.follows_workspace:
                     raise ValueError(f'This Pax works in {default.session.workspace}. Start Pax in {directory}.')
-                default.session.send_input(f'/workspace {directory}')
+                default.session.send_input(f'/cd {directory}')
             else:
                 default.session.send_input('/new')
             return default.id
@@ -773,11 +775,13 @@ class WebService:
         saved = await self.catalog.saved(conversation_id)
         continuable = await self._continuable(saved.summary.workspace)
         busy = continuable and await to_thread.run_sync(busy_elsewhere, saved.summary)
+        catalog = self.catalog
+        write_diffs = await catalog.write_diffs(saved.summary.id) if isinstance(catalog, Sessions) else None
         return Transcript(
             id=saved.summary.id,
             title=saved.summary.title,
             workspace=saved.summary.workspace,
-            items=history_items(saved.messages),
+            items=history_items(saved.messages, write_diffs=write_diffs),
             openable=continuable and not busy,
             missing=self.catalog.follows_workspace and not continuable,
             owner_pid=saved.summary.owner_pid if busy else None,
