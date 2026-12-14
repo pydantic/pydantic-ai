@@ -1030,12 +1030,15 @@ class TestStopReason:
         """A prompt refused before it reached the model is not committed, so the next turn does not resend it."""
         agent = Agent(TestModel())  # never called: the limit refuses the first request
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent, usage_limits=UsageLimits(request_limit=0))
-        session_id = await _start(adapter, FakeClient())
+        client = FakeClient()
+        session_id = await _start(adapter, client)
 
         response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
 
         assert response.stop_reason == 'max_turn_requests'
         assert adapter._sessions[session_id].history == []  # pyright: ignore[reportPrivateUsage]
+        # No request was made, so there is no context reading to report.
+        assert not [item for item in client.updates if isinstance(item, schema.UsageUpdate)]
 
     async def test_limit_inside_a_running_tool_keeps_the_interrupted_call(self) -> None:
         """A limit raised while a tool runs (e.g. a delegate sharing the usage) keeps and fails that call."""

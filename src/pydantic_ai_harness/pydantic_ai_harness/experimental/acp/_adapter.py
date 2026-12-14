@@ -286,6 +286,8 @@ class _TurnCancelled(Exception):
 
 @dataclass
 class _RequestModelTracker(Generic[AgentDepsT]):
+    """Record the model that served the last request, after `SelectModel`, overrides and `model=` applied."""
+
     model: Model | None = None
 
     async def prepare_model_request(

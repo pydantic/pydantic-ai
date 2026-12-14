@@ -226,7 +226,7 @@ A model id is any string a Pydantic AI model accepts, so models not listed in `K
 
 Each completed turn reports its token counts (input/output/total, plus cached tokens) on the ACP `PromptResponse`, summed across any approval pauses. This is an UNSTABLE ACP field, so clients that don't support it simply ignore it.
 
-Each completed turn also ends with a `usage_update` session notification. `used` is the context size the next request starts from (the latest response's context tokens, as `estimate_context_tokens` counts them), rather than the turn-wide usage, and `size` is the context window of the model that served that request, falling back to [`DEFAULT_CONTEXT_WINDOW`][pydantic_ai_harness.compaction.DEFAULT_CONTEXT_WINDOW] when it cannot be resolved. The notification is not persisted in the session transcript or replayed by `session/load`.
+Each completed turn that made a model request also ends with a `usage_update` session notification. `used` is the context size the next request starts from (estimated with [`estimate_context_tokens`][pydantic_ai_harness.compaction.estimate_context_tokens]: the latest response's reported context plus anything committed after it), rather than the turn-wide usage, and `size` is the context window of the model that served that request, falling back to [`DEFAULT_CONTEXT_WINDOW`][pydantic_ai_harness.compaction.DEFAULT_CONTEXT_WINDOW] when it cannot be resolved. The notification is not persisted in the session transcript or replayed by `session/load`.
 
 ## Cancellation and limitations
 
