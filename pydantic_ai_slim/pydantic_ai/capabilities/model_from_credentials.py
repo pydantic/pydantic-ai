@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic_ai._fallback import FallbackOn, spec_exception_types, spec_list
 from pydantic_ai._utils import replace_no_init
@@ -23,6 +23,9 @@ from .combined import CombinedCapability
 from .model_fallback import _SPEC_FALLBACK_ERRORS, ModelFallback, _SpecFallbackError  # pyright: ignore[reportPrivateUsage]
 
 __all__ = ('ModelFromCredentials',)
+
+if TYPE_CHECKING:
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 _USABLE_MODELS_ATTRIBUTE = 'pydantic_ai.usable_models.models'
 
@@ -176,6 +179,10 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
             # it runs as it would without this capability, with its model's errors raised as they are.
             return CombinedCapability([])
         return await super(ModelFromCredentials, replace_no_init(self, models=usable, _checked=True)).for_run(ctx)
+
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Refuse every durable engine: the usable candidates are read from the environment in workflow code."""
+        return f'which models are usable is read from the worker environment, which can differ on {spec.durable_unit_noun} replay'
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Record the run's usable candidates."""

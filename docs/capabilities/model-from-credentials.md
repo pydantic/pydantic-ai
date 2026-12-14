@@ -61,6 +61,12 @@ No model has credentials available: checked `gateway/anthropic:...` (`PYDANTIC_A
 
 As with `ModelFallback`, a model given to the agent, to [`agent.run(model=...)`][pydantic_ai.agent.AbstractAgent.run] or to [`Agent.override`][pydantic_ai.agent.Agent.override] is attempted first, and the usable candidates follow it as fallbacks. When none is usable, the run goes on with that model alone, as it would without `ModelFromCredentials`, so a test that overrides the model with a [`TestModel`](../testing.md) doesn't need any keys set.
 
+Checking a candidate imports its provider's package, so `ModelFromCredentials()` imports the SDK of each default candidate that's installed.
+
+## Durable execution
+
+`ModelFromCredentials` can't be used on an agent with a [durable execution](../durable_execution/overview.md) engine: which candidates are usable is read from the environment of the worker running the agent's code, which can differ when a run is replayed, so the agent raises a [`UserError`][pydantic_ai.exceptions.UserError] when it's built. Give a durable agent its model instead.
+
 ## Telemetry
 
 When the agent is [instrumented](../logfire.md), the run records a `usable models` span listing the run's usable candidates, in order, in its `pydantic_ai.usable_models.models` attribute. Each model request span names the model that answered, and lists the attempts that failed before it, as described in [Failed attempts and telemetry](model-fallback.md#failed-attempts-and-telemetry).
