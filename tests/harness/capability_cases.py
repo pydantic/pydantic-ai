@@ -577,6 +577,11 @@ CASES: dict[str, CapabilityCase] = {
                 'toolset__spend__call_tool',
                 *_spend_steps(*_SPEND_REQUEST, separator='__'),
             ),
+            prefect=(
+                *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
+                'Call Tool: get_spend',
+                *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
+            ),
             requests=('spend.accrue',) * 2,
         ),
     ),
@@ -712,6 +717,12 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__computer_use__display_size',
                 'capability__computer_use__call',
             ),
+            prefect=(
+                'workspace_create_token',
+                'Capability: workspace.call',
+                'Capability: computer_use.display_size',
+                'Capability: computer_use.call',
+            ),
             requests=('display.act',),
         ),
     ),
@@ -787,7 +798,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['SubAgents'],
         # Under DBOS the delegation runs inline in the workflow, so recovery sends the helper's request again: its
         # cell in DBOS's support table is `broken`, matching exactly that repeat (#16919).
-        durable_steps=DurableSteps(temporal=('toolset__sub_agents__call_tool',), requests=('sub_agents.helper',)),
+        durable_steps=DurableSteps(
+            temporal=('toolset__sub_agents__call_tool',),
+            prefect=('Call Tool: delegate_task',),
+            requests=('sub_agents.helper',),
+        ),
     ),
     'AdaptiveReasoning': CapabilityCase(
         Combines(
@@ -995,6 +1010,11 @@ CASES: dict[str, CapabilityCase] = {
     '_WorkerLink': CapabilityCase(Anonymous('`SubAgentWorker` attaches one to each task run it serves')),
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
+    ),
+    '_StandaloneSubAgents': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `SubAgentToolset` records its spans for; never configured'
+        )
     ),
     '_CompleteSummary': CapabilityCase(
         Anonymous('`SummarizingCompaction` adds one to each summary run; a second rejects the same truncated summary')
@@ -1264,6 +1284,11 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             dbos=('external_event.ask_user_question', 'external_event.ask_user_question.ask'),
             temporal=('toolset__ask_user__call_tool', 'capability__ask_user__ask'),
+            prefect=(
+                'Call Tool: ask_user_question',
+                'external_event.ask_user_question',
+                'external_event.ask_user_question.ask',
+            ),
             requests=('ask_user.answer',),
         ),
     ),
@@ -1753,6 +1778,7 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             dbos=('capability__firecrawl_search.web_search', 'capability__firecrawl_search.get_page'),
             temporal=('toolset__firecrawl_search__call_tool',) * 2,
+            prefect=('Call Tool: web_search', 'Call Tool: get_page'),
             requests=('firecrawl.search', 'firecrawl.scrape'),
         ),
     ),

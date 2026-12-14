@@ -60,7 +60,7 @@ browser-use runs that loop as an agent: it indexes the
 live DOM into numbered elements, feeds the model page state (optionally with
 screenshots), plans, detects loops, and recovers from failed actions.
 `BrowserUse` integrates it the way the harness integrates other agents (see
-[Subagents](subagents.md) and `ExaAgent` on [Exa Search](exa-search.md)): as a
+[Sub-agents](subagents.md) and `ExaAgent` on [Exa Search](exa-search.md)): as a
 delegation target rather than a set of low-level tools. The host agent stays
 high-level and calls `browse_web` with a goal; the sub-agent does the browsing
 and reports back.

@@ -17,6 +17,7 @@ from typing import ParamSpec
 import anyio
 import httpx
 import pytest
+import uvicorn
 from pydantic import JsonValue
 from rich.console import Console
 
@@ -41,6 +42,7 @@ from pydantic_ai.messages import (
     ThinkingPartDelta,
     ToolCallPart,
     ToolCallPartDelta,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -63,7 +65,7 @@ from pydantic_ai_pax.builtin_plugins.web import (
     live as live_module,
     server as server_module,
 )
-from pydantic_ai_pax.builtin_plugins.web.app import HEADER, Receive, Scope, Send
+from pydantic_ai_pax.builtin_plugins.web.app import HEADER, ASGIApp, Receive, Scope, Send
 from pydantic_ai_pax.builtin_plugins.web.dialogs import BrowserDialogs
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer, Hub
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
@@ -119,6 +121,7 @@ from pydantic_ai_pax.runtime.monty_cells import MontyCell
 from pydantic_ai_pax.runtime.permissions import call_approval_question
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
@@ -333,6 +336,31 @@ def test_history_items() -> None:
     note = MontyCell(code='x = 1', returned='{}').note()
     assert history_items([ModelRequest(parts=[UserPromptPart([note, 'what is x?'])])])[0].text == 'what is x?'
     assert items[3].text.endswith('\n… 5 more characters') and len(items[3].text) < len(long) + 40
+
+
+def test_shell_output_is_a_history_item() -> None:
+    content = 'Exit code 1\n\nstdout:\nchanged\n\nstderr:\n' + 'x' * RESULT_CHARS
+    items = history_items(
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
+                    ShellOutputPart(
+                        command='git status',
+                        exit_code=1,
+                        content=content,
+                        source=ToolResultSource(tool_name='user_shell'),
+                    ),
+                ]
+            )
+        ]
+    )
+    assert [(item.kind, item.name, item.text) for item in items] == [
+        ('user', '', 'The user ran a local shell command (not an agent tool call):\n$ git status'),
+        ('tool', 'shell', content[:RESULT_CHARS] + f'\n… {len(content) - RESULT_CHARS} more characters'),
+    ]
+    assert json.loads(items[1].args) == {'command': 'git status'}
+    assert items[1].exit_code == 1
 
 
 def test_a_reloaded_edit_without_a_diff() -> None:
@@ -625,6 +653,46 @@ async def test_a_taken_port_is_reported() -> None:
 
 async def _unused(scope: Scope, receive: Receive, send: Send) -> None:  # pragma: no cover
     pass
+
+
+async def test_a_served_port_accepts_connections_before_its_task_starts() -> None:
+    """`serve` returns before uvicorn's task runs, so the socket must already listen: a connection is not refused."""
+    served = WebServer.serve(lambda port: _unused, host='127.0.0.1', port=0)
+    try:
+        socket.create_connection(('127.0.0.1', served.port), timeout=5).close()
+    finally:
+        await served.stop()
+
+
+async def test_an_address_taken_while_serving_is_reported() -> None:
+    """Another socket on `SO_REUSEADDR` that listens first leaves `serve` without the port: it raises, not its task."""
+    other = socket.socket()
+    other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    other.bind(('127.0.0.1', 0))
+
+    def app(port: int) -> ASGIApp:
+        other.listen()
+        return _unused
+
+    try:
+        with pytest.raises(OSError):
+            WebServer.serve(app, host='127.0.0.1', port=other.getsockname()[1])
+    finally:
+        other.close()
+
+
+async def test_stopping_a_server_whose_task_died_frees_its_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`stop` re-raises the task's error and still closes the socket, which listens from `serve` on."""
+
+    async def died(self: uvicorn.Server, sockets: list[socket.socket] | None = None) -> None:
+        raise RuntimeError('died')
+
+    monkeypatch.setattr(uvicorn.Server, 'serve', died)
+    served = WebServer.serve(lambda port: _unused, host='127.0.0.1', port=0)
+    with pytest.raises(RuntimeError, match='died'):
+        await served.stop()
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(('127.0.0.1', served.port), timeout=5)
 
 
 async def test_windows_keeps_its_port_exclusive(monkeypatch: pytest.MonkeyPatch) -> None:

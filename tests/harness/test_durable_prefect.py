@@ -85,6 +85,8 @@ class _Flow:
     """A flow run the suite started: its first attempt's run, and what lets its retry go."""
 
     task: asyncio.Task[None]
+    agent_name: str
+    """The run's agent's name, which prefixes the tasks a capability names after it, such as a workspace's token."""
     recover: asyncio.Event = field(default_factory=asyncio.Event)
     recovered: asyncio.Future[str | BaseException] = field(default_factory=asyncio.Future[str | BaseException])
     seen: int = 0
@@ -126,7 +128,8 @@ class PrefectEngine:
             assert started is not None
             started.recovered.set_result(output)
 
-        started = _Flow(asyncio.create_task(run_agent()))
+        assert agent.name is not None
+        started = _Flow(asyncio.create_task(run_agent()), agent.name)
         # The flow can end before its first attempt hands the run over, if it raises outside the agent run.
         await asyncio.wait({first, started.task}, return_when=asyncio.FIRST_COMPLETED)
         # Only a flow that fails outside the agent run gets here.
@@ -173,12 +176,13 @@ class PrefectEngine:
         ended = _FINAL_STATES.get(flow_run_id, [])
         new, started.seen = sorted(ended[started.seen :], key=lambda ended: ended[0]), len(ended)
         retry = started.seen > len(new)
+        prefix = f'{started.agent_name}__'
         units = [
-            name + (_RAN_AGAIN if retry and state.name != 'Cached' else '')
+            name.removeprefix(prefix) + (_RAN_AGAIN if retry and state.name != 'Cached' else '')
             for _, name, state in new
             if state.is_completed() and not name.endswith(_RUN_BOOKKEEPING)
         ]
-        failed = [name for _, name, state in new if state.is_failed()]
+        failed = [name.removeprefix(prefix) for _, name, state in new if state.is_failed()]
         return units, failed
 
 
