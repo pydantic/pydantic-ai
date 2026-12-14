@@ -4,14 +4,14 @@ Enabled servers are offered to every run, by default as the on-demand capability
 sees one catalog line until it loads it, and only then does a run connect the server and list its tools.
 A server with `"defer_loading": false` is eager instead: the first prompt (or `/mcp start`) connects it.
 A connected server holds the connection open between prompts, which the dashboard reports as `running`.
-A server that fails to connect is marked `error` and left out, so it cannot fail the prompt.
+A server that fails to connect is marked `error` and cannot fail the prompt: an eager one is left out, an
+on-demand one keeps its catalog line, so the catalog stays the same for the conversation.
 `stop` releases the connection and disables the server.
 
 An OAuth server connects with its stored sign-in only; `/mcp auth NAME` is the one place that opens the browser.
 Signed out, it is marked `error` with that hint instead of holding the prompt up for a sign-in.
 """
 
-import textwrap
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
@@ -46,9 +46,6 @@ if TYPE_CHECKING:
 Source = Literal['user', 'plugin', 'project']
 State = Literal['running', 'ready', 'stopped', 'error']
 
-ABOUT_LIMIT = 200
-"""The most characters of a server's own instructions an on-demand catalog line shows."""
-
 
 def capability_id(name: str) -> str:
     """The server's toolset and on-demand capability id; fixed, so a resumed conversation keeps it loaded."""
@@ -81,8 +78,6 @@ class _Connection:
     started: float | None = None
     error: str | None = None
     tools: tuple[str, ...] = field(default_factory=tuple[str, ...])
-    about: str | None = None
-    """What the server said about itself when it last connected, for an on-demand catalog line."""
 
 
 def _shape(server: Server) -> Server:
@@ -157,10 +152,8 @@ class MCPServers:
         return connection.tools if connection is not None else ()
 
     def description(self, entry: ServerEntry) -> str:
-        """The catalog line: the configured one, else what the server said about itself, else its name."""
-        connection = self._connections.get(entry.name)
-        about = connection.about if connection is not None else None
-        return entry.server.description or about or f'Tools from the {entry.name} MCP server.'
+        """The catalog line: the configured one, else its name; never the server's own text, which is untrusted."""
+        return entry.server.description or f'Tools from the {entry.name} MCP server.'
 
     async def start(self, name: str) -> str:
         """Enable the server and hold a connection open."""
@@ -197,7 +190,6 @@ class MCPServers:
             return connection.error
         connection.stack, connection.started, connection.error = stack, time.monotonic(), None
         connection.tools = tuple(f'{name}_{tool.name}' for tool in listed)
-        connection.about = _about(connection.toolset)
         await to_thread.run_sync(self.log, name, f'started with {len(listed)} tools')
         return None
 
@@ -267,8 +259,8 @@ class MCPServers:
                 description=self.description(entry),
                 defer_loading=True,
             )
-            for entry in self._usable()
-            if entry.server.defer_loading
+            for entry in self.entries()
+            if entry.server.defer_loading and self.enabled(entry) and not missing(entry.server)
         ]
         return CombinedCapability(capabilities) if capabilities else None
 
@@ -294,7 +286,6 @@ class MCPServers:
         try:
             async with connection.toolset:
                 tools = await connection.toolset.list_tools()
-                connection.about = _about(connection.toolset)
         except Exception as exc:
             required = _sign_in_required(exc)
             if required is None:
@@ -399,17 +390,6 @@ class _OnDemandToolset(AbstractToolset[None]):
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
     ) -> Any:
         return await tool.toolset.call_tool(name, tool_args, ctx, tool)
-
-
-def _about(toolset: 'MCPToolset[None]') -> str | None:
-    """The first line of the server's instructions, else the title it gave itself; `None` when it gave neither."""
-    lines = (toolset.instructions or '').strip().splitlines()
-    if lines:
-        return textwrap.shorten(lines[0], ABOUT_LIMIT, placeholder='...')
-    try:
-        return toolset.server_info.title
-    except AttributeError:  # The server sent no server info.
-        return None
 
 
 def sign_in(name: str, server: Server) -> OAuthSignIn | None:

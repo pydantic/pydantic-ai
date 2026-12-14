@@ -20,7 +20,7 @@ from pydantic_ai.providers import Provider
 from pydantic_ai_pax.builtin_plugins.web.menu_forms import menu_info, run_action
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference, save_key
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import key_profiles
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm
@@ -39,7 +39,7 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SettingsStore:
     """The environment's key, a saved `/keys` entry, and a `work` profile with a key of its own."""
     monkeypatch.setenv('OPENAI_API_KEY', 'sk-env')
     save_key(name='TEAM_KEY', value='sk-team')
-    save_codex_credentials(account='openai@work', value=json.dumps({'token': 'sk-work'}))
+    save_credentials(account='openai@work', value=json.dumps({'token': 'sk-work'}))
     return SettingsStore(tmp_path / 'config.db')
 
 
