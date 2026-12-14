@@ -63,6 +63,7 @@ class FakeLogfire:
     )
     projects: Answer = field(default_factory=lambda: httpx.Response(200, json=PROJECTS))
     write_token: Answer = field(default_factory=lambda: httpx.Response(200, json={'token': 'pylf_v1_us_write'}))
+    write_path: str = '/v1/organizations/pydantic/projects/clai2/write-tokens/'
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -77,7 +78,7 @@ class FakeLogfire:
         elif path == '/v1/writable-projects/':
             answer = self.projects
         else:
-            assert path == '/v1/organizations/pydantic/projects/clai2/write-tokens/'
+            assert request.url.raw_path.decode() == self.write_path
             answer = self.write_token
         return answer if isinstance(answer, httpx.Response) else answer(request)
 
@@ -501,14 +502,10 @@ def test_credentials_in_an_address_are_rejected_without_echoing_them() -> None:
     assert 'hunter2' not in str(error.value)
 
 
-async def test_the_write_token_path_escapes_project_names() -> None:
-    paths: list[bytes] = []
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        paths.append(request.url.raw_path)
-        return httpx.Response(200, json={'token': 'pylf'})
-
-    project = logfire_setup.Project(organization_name='a b', project_name='x/y?z')
-    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
-        assert await logfire_setup._write_token(http, 'https://logfire.example', 'user', project) == 'pylf'  # pyright: ignore[reportPrivateUsage]
-    assert paths == [b'/v1/organizations/a%20b/projects/x%2Fy%3Fz/write-tokens/']
+async def test_the_write_token_path_escapes_project_names(set_up: SetUp) -> None:
+    server = FakeLogfire(
+        projects=httpx.Response(200, json=[{'organization_name': 'a b', 'project_name': 'x/y?z'}]),
+        write_path='/v1/organizations/a%20b/projects/x%2Fy%3Fz/write-tokens/',
+    )
+    ran = await set_up(make_host(), Harness(server=server), SET_UP)
+    assert ran.messages[0].startswith('Logfire traces now go to a b/x/y?z.')

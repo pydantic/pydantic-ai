@@ -23,7 +23,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
-from pydantic_ai_pax.commands import PLUGINS_USAGE, Commands, added_plugin
+from pydantic_ai_pax.commands import SESSION_PLUGINS_USAGE, Commands, added_plugin
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.features import CAPABILITY_REQUIREMENTS
 from pydantic_ai_pax.config.plugin_requirements import (
@@ -1340,7 +1340,7 @@ class SessionPlugins(Generic[DepsT]):
         if action == 'add':
             return await self._add(rest)
         if len(rest) != 1:
-            raise ValueError(PLUGINS_USAGE)
+            raise ValueError(SESSION_PLUGINS_USAGE)
         name = rest[0]
         if action == 'remove':
             return await self.remove(name)

@@ -465,6 +465,10 @@ def config_completions(args: list[str]) -> Iterable[str]:
 
 
 PLUGINS_USAGE = (
+    'Usage: plugins list|add ID MODULE[:ATTR] [JSON]|enable ID|disable ID|remove ID'
+    '\nGit repositories can be installed only inside a Pax session: /plugins add GIT_URL'
+)
+SESSION_PLUGINS_USAGE = (
     'Usage: /plugins [list|add GIT_URL|add ID MODULE[:ATTR] [JSON]|enable ID|disable ID|remove ID|reload ID'
     '|configure ID]'
 )
@@ -476,7 +480,7 @@ _SHELL_PLUGINS_USAGE = (
 def added_plugin(args: list[str]) -> PluginSettings:
     """The declaration `/plugins add ID MODULE[:ATTR] [JSON]` describes, without saving it."""
     if len(args) not in (3, 4) or args[0] != 'add':
-        raise ValueError(PLUGINS_USAGE)
+        raise ValueError(SESSION_PLUGINS_USAGE)
     settings = TypeAdapter(dict[str, JsonValue]).validate_json(args[3]) if len(args) == 4 else {}
     return PluginSettings(id=args[1], factory=args[2], settings=settings)
 

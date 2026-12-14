@@ -298,6 +298,7 @@ async def test_a_command_that_starts_ahead_of_an_earlier_prompt(monkeypatch: pyt
 
 
 def test_a_wait_dialog_shows_its_latest_text() -> None:
+    """The client's message-state handling alone, with no model or provider request, so no VCR test."""
     view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
     view.apply(DialogOpened(dialog=Dialog(id='d', kind='wait', title='Sign in')))
     view.apply(DialogShown(id='d', text='Code: 1234'))
