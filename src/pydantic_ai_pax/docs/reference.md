@@ -38,7 +38,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/project [approve NAME...\|all \| revoke NAME...\|all]` | Review what `.pax/settings.json` sets, and approve or revoke its keys for this repository |
 | `/trust [yes\|no]` | Show whether you trust this session's folder, or trust it or not; see [Folder trust](#folder-trust) |
 | `/set [KEY [VALUE]]` | Change a setting; no arguments opens the menu (alias `/settings`) |
-| `/config show\|get\|set\|reset` | Read or write saved settings; writes apply at the next start or `/reload` |
+| `/config show\|get\|set\|reset` | Read this session's settings, or write them as `/set` does |
 | `/system_prompt` | View the system prompt and edit your own instructions |
 | `/theme [NAME]` | Pick a colour palette |
 | `/spinner [NAME [SECONDS]]` | Pick the working animation; `/spinner init` writes a starter `spinners.json` |
@@ -776,9 +776,8 @@ turns it off until you enable it again (Pax checks such a program each time it
 starts it), and removing the table stops
 its commands (the listing keeps `project_hooks` until you remove it).
 
-The project file is read-only from inside Pax. `/set KEY VALUE` writes your user
-settings and applies for the current session; `/config set` writes your user
-settings and applies at the next start or `/reload`. Either way the project value returns at the
+The project file is read-only from inside Pax. `/set KEY VALUE` and `/config set` write your user
+settings and apply for the current session; the project value returns at the
 next start. In the `/set` menu a value the project
 sets carries a muted `project` mark after it, and the details panel names the
 origin. Pax prints the file it found when it starts.
@@ -1260,7 +1259,7 @@ and preserve conversation history; splash changes apply at next startup.
 
 Precedence is defaults, SQLite overrides, the project file, `PAX_MODEL`, then
 explicit CLI flags. Settings are validated before writes. `/set` updates the
-active settings snapshot; legacy `/config` writes apply at the next start or `/reload`; plugin
+active settings snapshot, as `/config set` does; plugin
 changes apply on the next prompt. `--request-limit` controls the full prompt's
 model-request budget.
 

@@ -69,7 +69,6 @@ from pydantic_ai_pax.cli.shell_passthrough import (
 from pydantic_ai_pax.commands import (
     Command,
     Commands,
-    config_command,
     config_completions,
     expand_bare_command,
     is_command_input,
@@ -720,7 +719,7 @@ def create_shell(
         Command(
             name='config',
             description='show|get|set|reset settings',
-            handler=lambda args: config_command(store, args),
+            handler=context.config_command,
             complete=config_completions,
             during_turn=True,
             args_during_turn=True,

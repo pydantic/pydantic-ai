@@ -1,5 +1,6 @@
 """Conversation-local settings and actions behind `/set`."""
 
+import json
 import threading
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -9,7 +10,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from pydantic import JsonValue
 
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai_pax.commands import Command, set_completions
+from pydantic_ai_pax.commands import Command, config_command, set_completions
 from pydantic_ai_pax.config import (
     SETTING_FIELDS,
     SETTING_KEYS,
@@ -176,6 +177,7 @@ class CommandContext:
             value, settings = self.validate(key, raw)
             self.store.set(key, value)
             self._apply(key, settings)
+        self.saved(key)
         return f'Saved {key}. ' + self._when(key)
 
     def validate(self, key: str, raw: str) -> tuple[JsonValue, Settings]:
@@ -188,8 +190,7 @@ class CommandContext:
         updated = self.settings.model_dump(exclude_unset=True)
         updated[SETTING_FIELDS[key]] = value
         settings = Settings.model_validate(updated)
-        checked = settings.model if key == 'model' else settings.decision_model if key == 'run.decision_model' else None
-        if checked:
+        if key in _MODEL_KEYS and (checked := getattr(settings, SETTING_FIELDS[key])):
             from pydantic_ai_pax.models.model_catalog import check_installed
 
             try:
@@ -258,26 +259,42 @@ class CommandContext:
             updated = self.settings.model_dump(exclude_unset=True)
             updated.pop(SETTING_FIELDS[key], None)
             self._apply(key, Settings.model_validate(updated))
+        self.saved(key)
         return f'Reset {key}. ' + self._when(key)
+
+    def config_command(self, args: list[str]) -> str:
+        """`/config` in a session: reads this session's settings, and saves and applies as `/set` does."""
+        match args:
+            case [] | ['show']:
+                return self.settings.model_dump_json(indent=2)
+            case ['get', key] if key in SETTING_FIELDS:
+                return json.dumps(self.setting(key))
+            case ['set', key, raw] if key in SETTING_FIELDS:
+                return self.set_setting([key, raw])
+            case ['reset', key] if key in SETTING_FIELDS:
+                return self.reset_setting(key)
+            case _:
+                return config_command(self.store, args)  # Raises the same errors `pax config` does.
 
     def adopt(self, key: str, source: Settings) -> None:
         """Apply `key` as `source`, another live session's settings, holds it now, unless the project file sets it here."""
-        if self.from_project(key):
-            return
         field = SETTING_FIELDS[key]
-        updated = self.settings.model_dump(exclude_unset=True)
-        if field in source.model_fields_set:
-            updated[field] = source.model_dump(include={field})[field]
-        else:
-            updated.pop(field, None)
-        self.settings = Settings.model_validate(updated)
-        self.apply_setting(key, self.settings)
+        with self.edits:
+            if self.from_project(key):
+                return
+            updated = self.settings.model_dump(exclude_unset=True)
+            if field in source.model_fields_set:
+                updated[field] = source.model_dump(include={field})[field]
+            else:
+                updated.pop(field, None)
+            self.settings = Settings.model_validate(updated)
+            self.apply_setting(key, self.settings)
 
     def _apply(self, key: str, settings: Settings) -> None:
+        """Hold and apply `settings`; the caller tells other sessions with `saved` once it releases `edits`."""
         self.settings = settings
         self.apply_setting(key, settings)
         telemetry.record('setting {setting} changed', setting=key, value=_shown(key, settings))
-        self.saved(key)
 
     def _when(self, key: str) -> str:
         when = 'Applies at next startup.' if key in ('display.splash', 'display.full_screen') else 'Applied.'
@@ -289,6 +306,8 @@ class CommandContext:
 
 
 PROJECT_USAGE = 'Usage: /project [approve NAME...|all | revoke NAME...|all]'
+_MODEL_KEYS = frozenset({'model', 'run.decision_model', 'sessions.naming_model'})
+"""Settings naming a model whose provider SDK `validate` checks is installed."""
 
 
 def _one_line(path: Path) -> str:

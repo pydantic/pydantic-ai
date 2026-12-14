@@ -331,10 +331,8 @@ def _launch(
             print(_run_command(args, store))
             return
         if args.update:
-            settings = _settings_for(store, model=None, request_limit=None)(
-                load_project_settings(Path.cwd(), store=store)
-            )
-            raise SystemExit(asyncio.run(_update(settings.update_channel)))
+            # `updates.channel` is user-only, so the project file here is not read.
+            raise SystemExit(asyncio.run(_update(store.load().update_channel)))
         agent_folder = _agent_folder(args)
         # Where the shell that runs the resume command is, also after `/update` restarted Pax elsewhere.
         launch_folder = os.environ.pop(_RELAUNCH_LAUNCH_FOLDER, str(Path.cwd().resolve()))

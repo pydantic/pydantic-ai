@@ -308,7 +308,7 @@ class Settings(BaseModel):
         ),
     )
     session_namer_model: str | None = Field(
-        default=None, description='Naming model override; null uses the current model.'
+        default=None, min_length=1, description='Naming model override; null uses the current model.'
     )
     session_import_external: bool = Field(
         default=True,
