@@ -558,6 +558,7 @@ async def test_file_and_non_http_urls_are_refused_even_with_block_private_addres
 
 
 def test_settings_menu_edits_every_setting() -> None:
+    """Not a VCR test: it pins local settings-menu rows and edits, with no model or network call."""
     host = _host()
     menu = BrowserPlugin[None].from_host(host).settings_menu()
     assert menu is not None
@@ -566,10 +567,11 @@ def test_settings_menu_edits_every_setting() -> None:
     assert list(rows) == list(BrowserSettings.model_fields)
     assert source.current(rows['allowed_domains']) == rows['allowed_domains'].default
     assert source.problem(rows['headless'], 'maybe') is not None
-    source.apply(rows['allowed_domains'], '["example.com"]')
+    source.apply(rows['allowed_domains'], 'example.com, docs.python.org')
+    assert source.current(rows['allowed_domains']) == 'example.com, docs.python.org'
     source.apply(rows['block_private_addresses'], 'false')
     assert host.settings(BrowserSettings) == BrowserSettings(
-        allowed_domains=['example.com'], block_private_addresses=False
+        allowed_domains=['example.com', 'docs.python.org'], block_private_addresses=False
     )
     source.reset(rows['allowed_domains'])
     assert host.settings(BrowserSettings).allowed_domains is None

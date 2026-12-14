@@ -67,6 +67,11 @@ class Shell:
         assert isinstance(built.auth, str)
         return built.auth
 
+    async def command(self, text: str) -> str:
+        [entry] = self.plugins.entries()
+        assert entry.loaded is not None
+        return await entry.loaded.commands.execute_async(text)
+
     def saved(self) -> dict[str, JsonValue]:
         [declaration] = self.store.plugins()
         return declaration.settings

@@ -2,7 +2,7 @@
 
 The built-in `grain` plugin: harness's `Grain` capability, with no secret in plugin settings.
 
-`/grain` (or `c` in `/plugins`, and turning the plugin on) opens a menu for the token source and the non-secret settings,
+`/plugins configure grain` (or `c` in `/plugins`, and turning the plugin on) opens a menu for the token source and the non-secret settings,
 also shown in the web UI's plugins panel; each change is saved at once and applies to the next prompt. The token comes from, in order: the `GRAIN_ACCESS_TOKEN` environment variable; a named key from
 `/keys` (only the key's name is saved, and it is resolved on every run, so replacing the key in `/keys` applies and
 deleting it fails closed); or a browser sign-in whose tokens go to the OS keyring the way `/mcp` OAuth servers keep
@@ -66,7 +66,7 @@ def saved_key() -> KeyReference | None:
 
 
 class GrainSettings(BaseModel):
-    """Plugin settings, edited in the `/grain` menu. They are plaintext, so they hold no token.
+    """Plugin settings, edited in the Grain settings menu. They are plaintext, so they hold no token.
 
     Grain's MCP endpoint is fixed and has no workspace or base URL option, so these are all the knobs `Grain` has.
     """
@@ -91,7 +91,7 @@ SIGN_IN = OAuthSignIn(
 
 
 class GrainConnection:
-    """What `/grain` changes mid-session: the settings, the chosen key, and the `Grain` built from them."""
+    """What the Grain menu and `/grain key` change mid-session: the settings, the chosen key, and the `Grain` built from them."""
 
     def __init__(self, host: PluginHost[None]) -> None:
         """Read the saved settings and key choice."""
@@ -208,7 +208,7 @@ def _resolve(reference: KeyReference, _ctx: RunContext[None]) -> str:
 
 
 async def grain_command(args: list[str], *, plugin: GrainPlugin) -> str:
-    """Open the settings menu, report the token source, choose a `/keys` token, sign in, or sign out."""
+    """Report the token source, choose a `/keys` token, sign in, or sign out."""
     return await plugin.command.run(args)
 
 

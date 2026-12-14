@@ -8,7 +8,7 @@ or Chromium is unavailable, loading the capability returns a clear, actionable e
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Generic
+from typing import Generic, TypeVar
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
@@ -178,6 +178,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
 
 
 _BOOL_CHOICES = ('true', 'false')
+_SettingsT = TypeVar('_SettingsT', bound=BaseModel)
 
 _ROWS: tuple[FieldRow, ...] = (
     FieldRow(
@@ -225,17 +226,11 @@ _ROWS: tuple[FieldRow, ...] = (
 )
 
 
-class CDPBrowserSource(ModelFieldSource[CDPBrowserSettings], Generic[DepsT]):
-    """The settings menu's rows, read from and saved straight to the plugin's settings."""
-
-    title = 'CDP Browser'
-
-    def __init__(self, host: PluginHost[DepsT]) -> None:
-        super().__init__(host, CDPBrowserSettings, title=self.title, rows=_ROWS)
+class DomainsFieldSource(ModelFieldSource[_SettingsT]):
+    """A browser settings menu whose `allowed_domains` row is typed and shown comma-separated."""
 
     def current(self, row: FieldRow) -> str:
-        """Allowed domains as typed, comma-separated."""
-        domains = self.settings.allowed_domains
+        domains = getattr(self.settings, row.key)
         if row.key == 'allowed_domains' and domains is not None:
             return ', '.join(domains)
         return super().current(row)
@@ -244,3 +239,12 @@ class CDPBrowserSource(ModelFieldSource[CDPBrowserSettings], Generic[DepsT]):
         if row.key == 'allowed_domains':
             return [part.strip() for part in raw.split(',')]
         return super().parse(row, raw)
+
+
+class CDPBrowserSource(DomainsFieldSource[CDPBrowserSettings], Generic[DepsT]):
+    """The settings menu's rows, read from and saved straight to the plugin's settings."""
+
+    title = 'CDP Browser'
+
+    def __init__(self, host: PluginHost[DepsT]) -> None:
+        super().__init__(host, CDPBrowserSettings, title=self.title, rows=_ROWS)

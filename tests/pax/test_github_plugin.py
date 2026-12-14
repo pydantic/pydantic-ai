@@ -167,6 +167,18 @@ async def test_status_names_the_saved_key(tmp_path: Path) -> None:
     assert await entry.loaded.commands.execute_async('/github status') == 'GitHub uses GITHUB_TOKEN from /keys.'
 
 
+async def test_status_names_the_gh_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def gh_token(hostname: str) -> str:
+        return 'gho_token'
+
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.gh_token', gh_token)
+    shell = Shell(tmp_path, terminal=False)
+    await shell.loader.enable('github')
+    [entry] = shell.loader.entries()
+    assert entry.loaded is not None
+    assert await entry.loaded.commands.execute_async('/github') == 'GitHub uses the GitHub CLI login for github.com.'
+
+
 async def test_declares_its_rows_and_the_sign_in_and_host_actions(tmp_path: Path) -> None:
     shell = Shell(tmp_path, terminal=False)
     await shell.loader.enable('github')

@@ -300,7 +300,9 @@ class TestSettingsMenu:
     def test_declares_its_rows_and_the_sign_in_and_key_actions(self) -> None:
         loaded = make_plugin()
         declared = menu(loaded)
-        assert isinstance(declared.source, pylon.PylonSource)
+        loaded.host.save_settings(pylon.PylonSettings(read_only=False))
+        [read_only] = [row for row in declared.source.rows() if row.key == 'read_only']
+        assert declared.source.current(read_only) == 'false', 'the menu reads the plugin host'
         assert set(declared.actions) == {'auth', 'key'} and declared.searchable
 
     async def test_choosing_the_browser_signs_in_through_the_dialogs(self) -> None:

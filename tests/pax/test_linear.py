@@ -199,6 +199,7 @@ async def test_each_run_resolves_the_named_key(tmp_path: Path, vault: Vault) -> 
         UserError, match=f'{KEY_NAME} is missing. Restore it in /keys or reconfigure through /plugins configure linear'
     ):
         token(loader)
+    assert f'{KEY_NAME} is missing' in await run(commands, '/linear status')
     await loader.close('exit')
 
 

@@ -441,4 +441,10 @@ async def test_slack_status_says_how_slack_connects() -> None:
     save_key(name='SLACK_USER_TOKEN', value='xoxp-saved')
     slack_plugin.save_connection(KeyReference(name='SLACK_USER_TOKEN'))
     assert await commands.execute_async('/slack status') == 'Slack uses SLACK_USER_TOKEN from /keys.'
+    delete_key(name='SLACK_USER_TOKEN')
+    assert await commands.execute_async('/slack') == (
+        f'Slack uses SLACK_USER_TOKEN, which is missing from /keys. {slack_plugin.SETUP}'
+    )
+    save_codex_credentials(account='slack', value='{"token": "xoxp-inline"}')
+    assert (await commands.execute_async('/slack')).startswith('The saved Slack key choice is invalid.')
     await app.plugins.close('exit')

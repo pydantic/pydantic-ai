@@ -21,9 +21,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.cdp_browser import EgressPolicy, EgressRequest
+from pydantic_ai_pax.builtin_plugins.cdp_browser import DomainsFieldSource
 from pydantic_ai_pax.cli.install import install_hint
 from pydantic_ai_pax.plugins import DepsT, Plugin
-from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
 
 CAPABILITY_ID = 'playwright_browser'
@@ -146,7 +147,7 @@ def _row(key: str, label: str, default: str) -> FieldRow:
 _ROWS = (
     _row('headless', 'Headless', 'true'),
     _row('chromium_sandbox', 'Renderer sandbox', 'true'),
-    _row('allowed_domains', 'Allowed domains', 'every public host'),
+    _row('allowed_domains', 'Allowed domains', ''),
     _row('block_private_addresses', 'Block private addresses', 'true'),
 )
 
@@ -155,7 +156,7 @@ class BrowserPlugin(Plugin[BrowserSettings, DepsT]):
     """Harness `PlaywrightBrowser`, headless and refusing private addresses by default, deferred until loaded."""
 
     def settings_menu(self) -> SettingsMenu:
-        return SettingsMenu(source=ModelFieldSource(self.host, BrowserSettings, title='Browser', rows=_ROWS))
+        return SettingsMenu(source=DomainsFieldSource(self.host, BrowserSettings, title='Browser', rows=_ROWS))
 
     def _permission_mode(self) -> str:
         return host_permission_mode(self.host.setting)
