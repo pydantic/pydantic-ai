@@ -1265,6 +1265,96 @@ def test_over_budget_refs_do_not_rebuild_the_types_built_once_beside_them(monkey
     assert builds == {f'T{i}': 1 for i in range(depth)}
 
 
+def _ref(name: str) -> dict[str, Any]:
+    return {'$ref': f'#/$defs/{name}'}
+
+
+def _over_budget_signature(
+    properties: dict[str, Any], defs: dict[str, Any], required: list[str]
+) -> tuple[str, list[str]]:
+    """Render a signature in which `Big` passes the limit, so each `$ref` to it renders `Any`."""
+    return _rendered_with_types(
+        {
+            'type': 'object',
+            'properties': properties,
+            'required': required,
+            '$defs': {**defs, 'Big': {'enum': list(range(300))}},
+        }
+    )
+
+
+def test_a_ref_past_the_limit_keeps_the_signature_valid(monkeypatch: pytest.MonkeyPatch):
+    """The types an abandoned `$ref` registered stay only when the signature renders them, and none is left unfinished."""
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 100)
+    integer = {'type': 'integer'}
+
+    # A type the abandoned `$ref` left unfinished, which a titled type built meanwhile names, renders `Any`.
+    titled = {
+        'type': 'object',
+        'title': 'T',
+        'properties': {'_': {'type': 'object', 'properties': {'k': integer}}, 'n': integer},
+    }
+    assert _over_budget_signature(
+        {'x': _ref('L'), 'y': titled},
+        {'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'-': titled, 'z': _ref('Big')}}}},
+        ['x'],
+    ) == snapshot(
+        (
+            """\
+def tool(*, x: Any, y: T | None = None) -> Any:
+    ...\
+""",
+            [
+                """\
+class T(TypedDict):
+    _: NotRequired[Any]
+    n: NotRequired[int]\
+"""
+            ],
+        )
+    )
+
+    # A titled type built inside the abandoned `$ref`, which nothing refers to, is not rendered.
+    orphan = {'type': 'object', 'title': 'Orphan', 'properties': {'n': integer}}
+    assert _over_budget_signature(
+        {'x': _ref('L')}, {'L': {'type': 'array', 'items': {'anyOf': [orphan, _ref('Big')]}}}, ['x']
+    ) == snapshot(('def tool(*, x: Any) -> Any:\n    ...', []))
+
+    # Nor are the titled and path-named types nested inside it, however deep.
+    inner = {
+        'type': 'object',
+        'properties': {
+            'deep': {
+                'type': 'object',
+                'properties': {'v': _ref('Big'), 'w': {'type': 'object', 'properties': {'q': {'type': 'string'}}}},
+            }
+        },
+    }
+    mid = {'type': 'object', 'title': 'Mid', 'properties': {'a': inner, 'b': _ref('M')}}
+    assert _over_budget_signature(
+        {'x': _ref('L'), 'y': _ref('L')},
+        {
+            'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'t': mid, 'u': _ref('Big')}}},
+            'M': {'type': 'array', 'items': {'type': 'object', 'properties': {'g': _ref('Big'), 'h': _ref('L')}}},
+        },
+        ['x'],
+    ) == snapshot(('def tool(*, x: Any, y: Any | None = None) -> Any:\n    ...', []))
+
+    # A title equal to the path name of a type the `$ref` counts does not keep anything either.
+    keep = {
+        'type': 'object',
+        'title': 'Keep',
+        'properties': {
+            'back': {'type': 'object', 'title': 'ToolXitem', 'properties': {'zz': integer}},
+        },
+    }
+    assert _over_budget_signature(
+        {'x': _ref('L')},
+        {'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'t': keep, 'u': _ref('Big')}}}},
+        ['x'],
+    ) == snapshot(('def tool(*, x: Any) -> Any:\n    ...', []))
+
+
 def test_recursive_non_object_type_ref_renders_any():
     """A self-referential non-object def has no TypedDict to name, so the cycle renders as `Any`."""
     sig = FunctionSignature.from_schema(

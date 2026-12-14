@@ -427,21 +427,27 @@ class FunctionSignature:
         types (e.g. both define a `User` `$def` with different structures) are handled
         by `get_conflicting_type_names` at a later stage.
         """
-        # Process parameter schema with its own $defs
-        param_defs = parameters_schema.get('$defs', {})
-        param_referenced: dict[str, TypeSignature] = {}
-        _process_schema_defs(param_defs, param_referenced, name)
-        params = _build_params_from_schema(parameters_schema, param_defs, param_referenced, name)
+        token = _abandoned_types.set(_AbandonedTypes())
+        try:
+            # Process parameter schema with its own $defs
+            param_defs = parameters_schema.get('$defs', {})
+            param_referenced: dict[str, TypeSignature] = {}
+            _process_schema_defs(param_defs, param_referenced, name)
+            params = _build_params_from_schema(parameters_schema, param_defs, param_referenced, name)
+            _drop_unreferenced_abandoned_types(param_referenced, [param.type for param in params.values()])
 
-        # Process return schema independently (its own $defs)
-        resolved_return_type: TypeExpr = _ANY
-        return_referenced: dict[str, TypeSignature] = {}
-        if return_schema is not None:
-            return_defs = return_schema.get('$defs', {})
-            _process_schema_defs(return_defs, return_referenced, name)
-            resolved_return_type = _schema_to_type_expr(
-                return_schema, return_defs, return_referenced, name, path='Return'
-            )
+            # Process return schema independently (its own $defs)
+            resolved_return_type: TypeExpr = _ANY
+            return_referenced: dict[str, TypeSignature] = {}
+            if return_schema is not None:
+                return_defs = return_schema.get('$defs', {})
+                _process_schema_defs(return_defs, return_referenced, name)
+                resolved_return_type = _schema_to_type_expr(
+                    return_schema, return_defs, return_referenced, name, path='Return'
+                )
+                _drop_unreferenced_abandoned_types(return_referenced, [resolved_return_type])
+        finally:
+            _abandoned_types.reset(token)
 
         # Merge referenced types, deduplicating structurally identical types within this signature.
         # Cross-signature collisions are handled later by get_conflicting_type_names.
@@ -618,19 +624,24 @@ _JSON_TYPE_TO_PYTHON: dict[str, str] = {
 _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', default=frozenset())
 
 
-@dataclass
-class _InlineBudget:
-    """What resolving one `$ref` to a non-object def has copied so far, counting the defs that def refers to."""
-
-    values: InlinedValues
-    counted_types: list[str] = field(default_factory=list[str])
-    """The types it registered that are another type at each path, so they are part of what it counts."""
-
-
-# `None` outside such a resolution. `_ref_to_expr` sets it for the outermost `$ref`, and resolves that one to `Any`
-# once the count passes `MAX_INLINED_SCHEMA_VALUES`: the count follows the resolution itself, so a `$ref` the
+# The JSON values that resolving one `$ref` to a non-object def has copied so far, counting the defs that def refers
+# to. `None` outside such a resolution. `_ref_to_expr` sets it for the outermost `$ref`, and resolves that one to
+# `Any` once the count passes `MAX_INLINED_SCHEMA_VALUES`: the count follows the resolution itself, so a `$ref` the
 # resolution skips or cuts short counts nothing.
-_inlined_values: ContextVar[_InlineBudget | None] = ContextVar('_inlined_values', default=None)
+_inlined_values: ContextVar[InlinedValues | None] = ContextVar('_inlined_values', default=None)
+
+
+@dataclass
+class _AbandonedTypes:
+    """The types that `$ref`s which passed the limit registered or left unfinished, in one `from_schema` call."""
+
+    registered: dict[int, set[str]] = field(default_factory=dict[int, set[str]])
+    """The types registered meanwhile, by the `referenced_types` they are in."""
+    unfinished: list[TypeSignature] = field(default_factory=list[TypeSignature])
+    """The types left without their fields, which a type built meanwhile may still name."""
+
+
+_abandoned_types: ContextVar[_AbandonedTypes] = ContextVar('_abandoned_types')
 
 
 def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
@@ -812,19 +823,54 @@ def _schema_to_type_expr(
 
 
 def _over_budget_ref_to_expr(
-    outer: _InlineBudget | None, referenced_types: dict[str, TypeSignature], budget: _InlineBudget
+    outer: InlinedValues | None, referenced_types: dict[str, TypeSignature], registered: int
 ) -> TypeExpr:
     """Resolve a `$ref` whose resolution passed `MAX_INLINED_SCHEMA_VALUES`, while handling that error.
 
     A `$ref` inside another one's resolution re-raises, so the outermost one resolves to `Any`: that keeps one
-    oversized tool from failing the listing of every tool. The types it counted go with it, since the abandoned
-    resolution left them unfinished. The ones it did not count are built once and are kept for later references.
+    oversized tool from failing the listing of every tool. The types the abandoned resolution registered stay, so a
+    later reference reuses them as it would on `main`, and `from_schema` drops the ones nothing refers to.
     """
     if outer is not None:
         raise
-    for name in budget.counted_types:
-        del referenced_types[name]
+    _abandoned_types.get().registered.setdefault(id(referenced_types), set()).update(
+        list(referenced_types)[registered:]
+    )
     return _ANY
+
+
+def _without_types(expr: TypeExpr, types: set[int]) -> TypeExpr:
+    """`expr`, with `Any` in place of each of the given types, by `id`."""
+    if isinstance(expr, TypeSignature):
+        return _ANY if id(expr) in types else expr
+    if isinstance(expr, GenericTypeExpr):
+        expr.args = [_without_types(arg, types) for arg in expr.args]
+    elif isinstance(expr, UnionTypeExpr):
+        expr.members = [_without_types(member, types) for member in expr.members]
+    return expr
+
+
+def _drop_unreferenced_abandoned_types(referenced_types: dict[str, TypeSignature], roots: list[TypeExpr]) -> None:
+    """Drop the types that `$ref`s past the limit registered and that the signature does not render.
+
+    A type is rendered when a root, or a type that no such `$ref` registered, reaches it. Every other type is
+    registered as on `main`, so none of them is dropped. A rendered type that names a type the `$ref`s left
+    unfinished names `Any` instead, since that one is not rendered.
+    """
+    abandoned = _abandoned_types.get()
+    if id(referenced_types) not in abandoned.registered and not abandoned.unfinished:
+        return
+    registered = {name for name in abandoned.registered.get(id(referenced_types), ()) if name in referenced_types}
+    kept = [type_sig for name, type_sig in referenced_types.items() if name not in registered]
+    reachable = _with_nested_types([*kept, *(t for root in roots for t in _types_in(root))])
+    unfinished = {id(type_sig) for type_sig in abandoned.unfinished}
+    for type_sig in reachable:
+        for type_field in type_sig.fields.values():
+            type_field.type = _without_types(type_field.type, unfinished)
+    reachable_ids = {id(type_sig) for type_sig in reachable}
+    for name in registered:
+        if id(referenced_types[name]) not in reachable_ids:
+            del referenced_types[name]
 
 
 def _ref_to_expr(
@@ -852,14 +898,15 @@ def _ref_to_expr(
                 # TypedDict to name, so `Any` keeps the rendered signature self-contained.
                 return _ANY
             outer = _inlined_values.get()
+            registered = len(referenced_types)
             token = _resolving_refs.set(resolving | {ref_name})
-            budget = outer or _InlineBudget(InlinedValues(subject=tool_name))
-            values_token = _inlined_values.set(budget)
+            values = outer or InlinedValues(subject=tool_name)
+            values_token = _inlined_values.set(values)
             try:
-                budget.values.add_copy(ref_schema)
+                values.add_copy(ref_schema)
                 return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
             except InlinedSchemaTooLargeError:
-                return _over_budget_ref_to_expr(outer, referenced_types, budget)
+                return _over_budget_ref_to_expr(outer, referenced_types, registered)
             finally:
                 _inlined_values.reset(values_token)
                 _resolving_refs.reset(token)
@@ -1029,12 +1076,14 @@ def _build_and_register_type(
     placeholder = TypeSignature(name=name)
     referenced_types[name] = placeholder
     # A type built once under its own name adds nothing to the `$ref` it is first reached from, unless `counted`.
-    budget = _inlined_values.get() if counted else None
-    if budget is not None:
-        budget.counted_types.append(name)
-    token = _inlined_values.set(budget)
+    token = _inlined_values.set(_inlined_values.get() if counted else None)
     try:
         built = _build_type_signature(name, schema, defs, referenced_types, tool_name, path)
+    except InlinedSchemaTooLargeError:
+        # The `$ref` this type is counted in passed the limit, so the type is left without its fields. Another
+        # reference to it would find it as it is, so it goes, and is built again where it is next referred to.
+        _abandoned_types.get().unfinished.append(referenced_types.pop(name))
+        raise
     finally:
         _inlined_values.reset(token)
     placeholder.fields = built.fields
