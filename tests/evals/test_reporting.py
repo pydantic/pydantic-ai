@@ -1735,18 +1735,42 @@ async def test_assertions_diff_pairs_reordered_assertions_by_name(sample_report_
     """Reordering evaluators between runs must not hide a flipped assertion behind identical marks."""
     baseline_case = _assertion_case(sample_report_case, NoSecretLeak=True, Polite=False)
     new_case = _assertion_case(sample_report_case, Polite=True, NoSecretLeak=False)
-    assert _render_assertions_only(baseline_case, new_case) == snapshot()
+    assert _render_assertions_only(baseline_case, new_case) == snapshot("""\
+                   Evaluation Diff: baseline_report → new_report
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┓
+┃ Case ID   ┃ Scores       ┃ Labels        ┃ Metrics         ┃ Assertions          ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━┩
+│ test_case │ score1: 2.50 │ label1: hello │ accuracy: 0.950 │ NoSecretLeak: ✔ → ✗ │
+│           │              │               │                 │ Polite: ✗ → ✔       │
+└───────────┴──────────────┴───────────────┴─────────────────┴─────────────────────┘
+""")
 
 
 async def test_assertions_diff_marks_added_and_removed_assertions(sample_report_case: ReportCase):
     """An assertion present on one side only is shown by name, so unchanged marks are not misattributed."""
     baseline_case = _assertion_case(sample_report_case, Removed=True, Kept=True)
     new_case = _assertion_case(sample_report_case, Kept=True, Added=False)
-    assert _render_assertions_only(baseline_case, new_case) == snapshot()
+    assert _render_assertions_only(baseline_case, new_case) == snapshot("""\
+                 Evaluation Diff: baseline_report → new_report
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━┓
+┃ Case ID   ┃ Scores       ┃ Labels        ┃ Metrics         ┃ Assertions     ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━┩
+│ test_case │ score1: 2.50 │ label1: hello │ accuracy: 0.950 │ Added: - → ✗   │
+│           │              │               │                 │ Kept: ✔        │
+│           │              │               │                 │ Removed: ✔ → - │
+└───────────┴──────────────┴───────────────┴─────────────────┴────────────────┘
+""")
 
 
 async def test_assertions_diff_keeps_compact_marks_for_same_order(sample_report_case: ReportCase):
     """With the same assertion names in the same order, the compact mark string is unchanged."""
     baseline_case = _assertion_case(sample_report_case, NoSecretLeak=True, Polite=False)
     new_case = _assertion_case(sample_report_case, NoSecretLeak=False, Polite=True)
-    assert _render_assertions_only(baseline_case, new_case) == snapshot()
+    assert _render_assertions_only(baseline_case, new_case) == snapshot("""\
+               Evaluation Diff: baseline_report → new_report
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┓
+┃ Case ID   ┃ Scores       ┃ Labels        ┃ Metrics         ┃ Assertions ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━┩
+│ test_case │ score1: 2.50 │ label1: hello │ accuracy: 0.950 │ ✔✗ → ✗✔    │
+└───────────┴──────────────┴───────────────┴─────────────────┴────────────┘
+""")
