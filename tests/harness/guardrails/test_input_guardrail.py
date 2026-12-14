@@ -2372,9 +2372,8 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
                     if isinstance(p, UserPromptPart) and isinstance(p.content, str)
                 ]
             )
-            if len(sent) == 1:
-                return ModelResponse(parts=[ToolCallPart('queue', '{}', tool_call_id='c1')])
-            return ModelResponse(parts=[TextPart('done')])
+            # Every later request is blocked before it reaches the model, so this is the only call.
+            return ModelResponse(parts=[ToolCallPart('queue', '{}', tool_call_id='c1')])
 
         agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
 
@@ -2387,7 +2386,7 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
 
         result = await agent.run('hello')
 
-        assert all('FORBIDDEN' not in text for texts in sent for text in texts)
+        assert sent == [['hello']]
         assert 'FORBIDDEN' not in ModelMessagesTypeAdapter.dump_json(result.all_messages()).decode()
         assert 'FORBIDDEN: second' in seen
 
