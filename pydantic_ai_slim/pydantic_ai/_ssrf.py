@@ -840,7 +840,7 @@ async def safe_download(
         ValueError: If the URL fails SSRF validation or domain validation, too many
                 redirects occur, the body exceeds `max_bytes`, or `max_bytes` is set and the body
                 has a content encoding other than `gzip` or `x-gzip`.
-        UserError: If `per_request_headers` returns a `Host` header, or something but a mapping or `None`.
+        UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`.
         httpx2.HTTPStatusError: If the response has an error status code. When legacy
             `httpx` is installed, this also matches `httpx.HTTPStatusError` handlers.
         httpx2.RequestError: If the request fails or the response body cannot be read.
@@ -956,7 +956,7 @@ async def _add_per_request_headers(
     """Return one request's `headers` with the ones `per_request_headers` returns for it, if it is set.
 
     Raises:
-        UserError: If `per_request_headers` returns a `Host` header, or something but a mapping or `None`.
+        UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`.
     """
     if per_request_headers is None:
         return headers
