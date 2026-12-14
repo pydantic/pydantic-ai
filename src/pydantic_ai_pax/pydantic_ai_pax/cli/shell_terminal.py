@@ -80,6 +80,19 @@ class TerminalText:
         return _LINE_END.sub(b'\n', _ESCAPE.sub(b'', data)).replace(b'\x1b', b'')
 
 
+def _read_keys(fd: int) -> bytes:
+    """The keys waiting on `fd`; once it ends or hangs up, it stops being read."""
+    try:
+        data = os.read(fd, 4096)
+    except BlockingIOError:  # A spurious wakeup.
+        return b''
+    except OSError:  # A hung-up terminal reports `EIO`.
+        data = b''
+    if not data:
+        asyncio.get_running_loop().remove_reader(fd)
+    return data
+
+
 @contextlib.contextmanager
 def ctrl_c_as_key(terminal: Terminal, interrupt: Callable[[], object]) -> Generator[None]:
     """Read Ctrl+C as a key that calls `interrupt`, while a command that takes no input runs elsewhere.
@@ -93,7 +106,7 @@ def ctrl_c_as_key(terminal: Terminal, interrupt: Callable[[], object]) -> Genera
     loop = asyncio.get_running_loop()
 
     def key() -> None:
-        if _INTERRUPT in os.read(terminal.input, 4096):
+        if _INTERRUPT in _read_keys(terminal.input):
             interrupt()
 
     with raw_mode(terminal.input):
@@ -202,7 +215,7 @@ class PtyRun:
         self.pass_through(data[start:])
 
     def _key(self) -> None:
-        data = os.read(self.terminal.input, 4096)
+        data = _read_keys(self.terminal.input)
         if not self.handed_over and _INTERRUPT in data:
             data = data[: data.index(_INTERRUPT)]
             self.interrupt()

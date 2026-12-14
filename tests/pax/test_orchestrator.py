@@ -930,6 +930,27 @@ async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> N
             'a session runs bare `clear` as `/clear`'
         )
         await made.tools.session_wait(made.ctx, workspace, timeout=10)
+        assert await sending(made.ctx, workspace, '/tmp/project/file') == 'Sent. Wait with `session_wait`.', (
+            'a session runs a path as a prompt'
+        )
+        await made.tools.session_wait(made.ctx, workspace, timeout=10)
+
+
+async def test_shell_lines_are_not_forwarded(tmp_path: Path, repository: Path) -> None:
+    """A `!` or `!!` shell line would run in the workspace bypassing its permissions."""
+    async with parent(tmp_path) as made:
+        workspace = await created(made.tools, repository)
+        refusal = 'Error: Send prompts only.'
+        marker = tmp_path / 'ran'
+        starting = tools_module.reported(made.tools.session_start)
+        assert (await starting(made.ctx, workspace, f' !touch {marker}')).startswith(refusal)
+        assert (await made.tools.workspaces().get(workspace)).conversation is None, 'nothing started'
+        await made.tools.session_start(made.ctx, workspace, 'hi')
+        sending = tools_module.reported(made.tools.session_send)
+        assert (await sending(made.ctx, workspace, f'!touch {marker}')).startswith(refusal)
+        assert (await sending(made.ctx, workspace, f'!!touch {marker}')).startswith(refusal)
+        await made.tools.session_wait(made.ctx, workspace, timeout=10)
+        assert not marker.exists()
 
 
 async def test_a_bug_in_a_tool_fails_the_turn() -> None:

@@ -21,6 +21,9 @@ from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     ApprovalInfo,
+    Dialog,
+    DialogOpened,
+    DialogShown,
     Item,
     MenuEdited,
     Option,
@@ -335,6 +338,15 @@ async def test_queued_input_that_leaves_the_queue_without_a_turn(
         assert await view.wait(timeout=0) == 'timeout', 'queued by another page'
         view.apply(QueueChanged(queue=[]))
         assert await view.wait(timeout=0) == 'idle'
+
+
+def test_a_wait_dialog_shows_its_latest_text() -> None:
+    """The client's message-state handling alone, with no model or provider request, so no VCR test."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+    view.apply(DialogOpened(dialog=Dialog(id='d', kind='wait', title='Sign in')))
+    view.apply(DialogShown(id='d', text='Code: 1234'))
+    view.apply(DialogShown(id='gone', text='ignored'))
+    assert view.dialogs == {'d': Dialog(id='d', kind='wait', title='Sign in', shown='Code: 1234')}
 
 
 async def test_messages_without_a_snapshot_or_a_prompt() -> None:
