@@ -25,6 +25,7 @@ from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
+from pydantic_ai_harness._code_tools import NATIVE_IN_CODE_MODE
 from pydantic_ai_harness._output import TRUNCATED_METADATA_KEY, TRUNCATION_MARKER_START, truncate_tail
 from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
@@ -202,7 +203,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         self._register_tools()
 
     def _register_tools(self) -> None:
-        command_metadata = {'code_arg_name': 'command', 'code_arg_language': 'shell'}
+        command_metadata = {'code_arg_name': 'command', 'code_arg_language': 'shell', NATIVE_IN_CODE_MODE: True}
         registrations: dict[str, Callable[..., Awaitable[str | ToolReturn[str]]]] = {
             'run_command': self.run_command,
             'start_command': self.start_command,
@@ -217,6 +218,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
                 )
                 if name == 'start_command':
                     metadata['starts_background_command'] = True
+                if name in ('check_command', 'stop_command'):
+                    # Native beside `start_command`, so a command's id never crosses into `run_code`.
+                    metadata[NATIVE_IN_CODE_MODE] = True
                 if name in ('run_command', PERSISTENT_TOOL_NAME):
                     metadata['temporal'] = {'start_to_close_timeout': timedelta(seconds=MAX_FOREGROUND_WAIT + 30)}
                 self.add_function(registrations[name], name=name, metadata=metadata or None)
