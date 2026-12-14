@@ -7,19 +7,20 @@ from uuid import uuid4
 
 import pytest
 
+try:
+    from temporalio import workflow
+    from temporalio.client import Client
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
+
+    from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
+except ImportError:  # pragma: lax no cover
+    pytest.skip('temporalio not installed', allow_module_level=True)
+
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.models.test import TestModel
-
-pytest.importorskip('temporalio')
-
-from temporalio import workflow
-from temporalio.client import Client
-from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Worker
-from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
-
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai_harness import ConversationSearch, ToolBudgets
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
@@ -69,19 +70,22 @@ class DeferredSearchWorkflow(PydanticAIWorkflow):
         return (await deferred_agent.run('hi')).output
 
 
-@pytest.mark.parametrize('workflow_type', [BudgetedSearchWorkflow, DeferredSearchWorkflow])
-async def test_search_runs_beside_capabilities_that_recollect_toolsets(workflow_type: type[PydanticAIWorkflow]) -> None:
+async def test_search_runs_beside_capabilities_that_recollect_toolsets() -> None:
+    workflows = [BudgetedSearchWorkflow, DeferredSearchWorkflow]
     runner = SandboxedWorkflowRunner(
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
     )
     async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
         client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-        async with Worker(client, task_queue='search', workflows=[workflow_type], workflow_runner=runner):
-            output: str = await client.execute_workflow(
-                workflow_type.__name__,
-                result_type=str,
-                id=uuid4().hex,
-                task_queue='search',
-                execution_timeout=timedelta(seconds=60),
-            )
-    assert output == 'ok'
+        async with Worker(client, task_queue='search', workflows=workflows, workflow_runner=runner):
+            outputs = [
+                await client.execute_workflow(
+                    workflow_type.__name__,
+                    result_type=str,
+                    id=uuid4().hex,
+                    task_queue='search',
+                    execution_timeout=timedelta(seconds=60),
+                )
+                for workflow_type in workflows
+            ]
+    assert outputs == ['ok', 'ok']
