@@ -515,7 +515,6 @@ async def test_remembered_follow_up_queues_the_draft_without_routing() -> None:
 
 async def test_batch_requires_explicit_next_question_intent_and_paste_never_selects() -> None:
     async with editor() as (live, _, _):
-        live.questions.preference = lambda: 'answer'
         responses: list[AskUserResponse] = []
 
         async def ask() -> None:
@@ -1752,3 +1751,49 @@ async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_pa
             assert 'Unsupported terminal key report' not in '\n'.join(live.frame())
             live.feed('escape')
         assert not live.interrupts.active and live.notice == ''
+
+
+async def test_answering_a_question_drops_the_draft_suggestions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / 'notes.md').touch()
+    monkeypatch.chdir(tmp_path)
+    async with editor() as (live, _, _):
+        live.questions.preference = lambda: 'ask'
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            for key in 'look at @no':
+                live.feed(key)
+            await popup_shows(live, 'notes.md')
+            live.feed('enter')
+            await anyio.lowlevel.checkpoint()
+            live.feed('a')
+        assert responses[0].answers[0].custom_answer == 'look at @no'
+        assert 'notes.md' not in Text.from_ansi('\n'.join(live.frame())).plain
+
+
+@pytest.mark.parametrize('height', [6, 8, 10])
+async def test_routing_takes_over_a_short_composer(height: int) -> None:
+    async with editor() as (live, _, _):
+        live.console.size = (80, height)
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            live.buffer.replace('draft')
+            live.feed('enter')
+            assert live.questions.routing
+            shown = Text.from_ansi('\n'.join(live.frame())).plain
+            assert 'a Answer this question' in shown and 'r Remember my choice' in shown
+            live.questions.submit(None)
+        assert responses[0].cancelled

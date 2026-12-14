@@ -381,7 +381,7 @@ async def test_closed_input_reports_eof() -> None:
 async def test_paste_is_atomic_and_alt_word_editing_works() -> None:
     async with editor() as (live, pipe, _):
         pipe.send_text('\x1b[200~one\ntwo\x1b[201~\x1bbX\r')
-        assert await live.read() == 'Xone\ntwo'
+        assert await live.read() == 'one\nXtwo'
         assert live.buffer.text == ''
 
 

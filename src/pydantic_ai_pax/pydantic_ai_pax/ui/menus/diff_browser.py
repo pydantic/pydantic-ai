@@ -170,6 +170,16 @@ def _heading(text: str, *, focused: bool) -> str:
     return f'{_BOLD}{safe}{_RESET}' if focused else safe
 
 
+def _head_cells(text: str, cells: int) -> str:
+    """The longest start of `text` that fits in `cells` terminal cells."""
+    used = 0
+    for index, char in enumerate(text):
+        used += visible_length(char)
+        if used > cells:
+            return text[:index]
+    return text
+
+
 def _colored(text: str, *, role: str, bold: bool = False) -> str:
     return f'{theme.sgr(role, bold=bold)}{_safe(text)}{_RESET}'
 
@@ -908,17 +918,12 @@ class DiffBrowser:
         return ''
 
     def _render_input_line(self, prefix: str, *, width: int, role: str) -> str:
-        safe_prefix = _safe(prefix)
-        max_prefix = max(0, width - min(12, max(2, width // 3)))
-        if len(safe_prefix) > max_prefix:
-            safe_prefix = safe_prefix[:max_prefix]
+        safe_prefix = _head_cells(_safe(prefix), max(0, width - min(12, max(2, width // 3))))
         text = _safe(self.input_buffer)
         cursor = min(len(_safe(self.input_buffer[: self.input_cursor])), len(text))
-        avail = max(1, width - len(safe_prefix) - 1)
-        start = max(0, cursor - avail + 1)
-        window = text[start : start + avail]
-        rel = cursor - start
-        before, after = window[:rel], window[rel:]
+        avail = max(1, width - visible_length(safe_prefix) - 1)
+        before = _head_cells(text[:cursor][::-1], avail - 1)[::-1]
+        after = _head_cells(text[cursor:], avail - visible_length(before))
         return f'{_colored(safe_prefix, role=role, bold=True)}{before}▌{after}'
 
     def footer(self, *, width: int = 120) -> str:

@@ -479,9 +479,12 @@ class LivePrompt:
             self.notice = 'Enlarge the terminal to review the question; nothing was chosen.'
             self.paint()
             return
+        text = self.buffer.text
         if self.questions.feed(
             key, data, draft=self.buffer, bindings=bindings, queue=lambda: self.accept(follow_up=True)
         ):
+            if self.buffer.text != text:
+                self.refresh_completions()
             self.paint()
             return
         self.notice = ''
@@ -797,7 +800,6 @@ class LivePrompt:
         if not text and target is None:
             return
         recalled = self.buffer.history_index is not None
-        self.buffer.history_index = None
         self.buffer.reset()
         if target is not None and self._action_draft is None:
             # Every way out of an edit brings back the draft set aside to make it, as Esc does.
@@ -1023,7 +1025,7 @@ class LivePrompt:
             )
         ) is not None:
             return rows
-        if self.questions.focused:
+        if self.questions.focused or self.questions.routing:
             rows = self.questions.rows(
                 width=width,
                 height=height,
@@ -1031,7 +1033,7 @@ class LivePrompt:
                 newline_label=self.key_label('newline'),
                 question_label=self.key_label('question'),
             )
-            # A focused question the composer frame would cut takes the frame, so its chosen row stays visible.
+            # Choices or routing keys the composer frame would cut take the frame, so no key acts on a hidden row.
             if len(rows) > height - 6 - (self._editing is not None):
                 return rows[: max(1, height - 2)]
         return self.queue_panel.frame(draft=self.buffer, width=width, height=height)

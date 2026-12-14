@@ -959,3 +959,57 @@ def test_rebind_restores_row_cache_budget_enforcement() -> None:
     for index in range(3):
         rebind_buf.rows(index, width=40)
     assert _cached_rows(rebind_buf) <= rebind_buf.max_lines
+
+
+def _echo(*, source: str, width: int) -> str:
+    del width
+    return source
+
+
+def test_invalidate_never_evicts_the_block_it_charges() -> None:
+    buffer = TranscriptBuffer(max_chars=100)
+    buffer.write('old\n')
+    block = buffer.markdown(render=_echo, width=80)
+    block.extend('x' * 50)
+    block.invalidate(extra_chars=99)
+    assert block.chars <= buffer.max_chars
+    assert 'x' * 50 in plain(buffer, width=60)
+
+
+def test_rebind_recounts_retained_chars() -> None:
+    buffer = TranscriptBuffer(max_chars=10)
+    buffer.write('aaaa\nbbbb\n')
+    buffer._chars = 0  # pyright: ignore[reportPrivateUsage]
+    TranscriptBuffer.rebind(buffer)
+    buffer.write('cccc\n')
+    assert plain(buffer) == ['bbbb', 'cccc', '']
+
+
+def test_markdown_stream_prune_keeps_escapes_whole() -> None:
+    block = TranscriptBuffer(max_chars=4).markdown(render=_echo, width=80, streaming=True)
+    block.write('abcdefgh\x1b[31mX')
+    (row,) = block.rows(width=80)
+    assert Text.from_ansi(row).plain == 'X'
+    assert '\x1b[31m' in row
+
+
+def test_line_rows_share_the_row_cache_budget() -> None:
+    buffer = TranscriptBuffer(max_lines=10)
+    buffer.write(('x' * 100 + '\n') * 10)
+    for item in buffer.ids()[:-1]:
+        assert len(buffer.rows(item, width=10)) == 10
+    cached = [item for item in buffer._items if item._rows[1]]  # pyright: ignore[reportPrivateUsage]
+    assert len(cached) == 1
+
+
+def test_colon_sgr_keeps_the_streaming_line_visible() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('\x1b[4:3mcurly \x1b[38:2::255:0:0mred')
+    assert plain(buffer) == ['curly red']
+
+
+def test_wrap_never_splits_a_grapheme_cluster() -> None:
+    family = '\U0001f468\u200d\U0001f469\u200d\U0001f467'
+    buffer = TranscriptBuffer()
+    buffer.write(f'a{family}b\n')
+    assert plain(buffer, width=4)[:-1] == [f'a{family}', 'b']
