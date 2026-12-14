@@ -569,14 +569,17 @@ class Job:
             return f'& {_powershell.literal(self.workspace.paths.join(self.directory, "stop.ps1"))}'
         return f'kill -- -{self.pgid}' if self.pgid is not None else f'kill {self.pid}'
 
-    async def status_text(self) -> str | None:
-        """`status.json` as the wrapper published it, or `None` before the first publication."""
+    async def status_text(self, *, bounded: bool = False) -> str | None:
+        """`status.json` as the wrapper published it, or `None` before the first publication.
+
+        `bounded` stats it first and skips an oversized one, for a watcher polling on its own schedule.
+        """
         if self._final_status is not None:
             return self._final_status
         attempts = 1
         while True:
             try:
-                data = await self._read_small(self.status_path)
+                data = await (self._read_small if bounded else self.workspace.read_bytes)(self.status_path)
                 text = '' if data is None else data.decode('utf-8', errors='replace')
                 break
             except FileNotFoundError:
@@ -602,6 +605,11 @@ class Job:
     async def status(self) -> tuple[bool, int | None]:
         """`(running, exit_code)`; a job whose status is not yet published counts as running."""
         _, exit_code = await self.read_status()
+        return exit_code is None, exit_code
+
+    async def watched_status(self) -> tuple[bool, int | None]:
+        """`status()` for a watcher: an oversized `status.json`, which the command can write, is never read."""
+        exit_code = _parse_exit_code(await self.status_text(bounded=True))
         return exit_code is None, exit_code
 
     async def is_alive(self) -> bool:

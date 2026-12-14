@@ -2986,7 +2986,7 @@ class _RefusedReads(_WindowsCommandsBackend):
         raise NotImplementedError
 
     async def stat(self, path: str) -> FileEntry:
-        return FileEntry(name='status.json', path=path, is_dir=False, size=None)
+        raise NotImplementedError
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         raise NotImplementedError

@@ -493,7 +493,7 @@ def backgrounded_event(
             conversation_id=ctx.conversation_id,
             output_path=job.output_path,
             status_path=job.status_path,
-            status=job.status,
+            status=job.watched_status,
             is_alive=job.is_alive,
         ),
     )
