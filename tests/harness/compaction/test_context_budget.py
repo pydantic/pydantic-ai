@@ -81,7 +81,7 @@ class _FakeModel:
     context_window: int | None = None
 
 
-def _ctx(model: Any = None, *, emitted: list[Any] | None = None) -> Any:
+def _ctx(model: Any = None, *, emitted: list[ContextUsageMeasuredEvent] | None = None) -> Any:
     """Minimal `RunContext`-like object for driving a monitor's `before_model_request` hook."""
 
     @dataclasses.dataclass
