@@ -4,8 +4,11 @@ import os
 from datetime import timedelta
 from typing import Literal, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS
 from pydantic_ai.profiles import merge_profile
@@ -64,9 +67,10 @@ class OpenRouterModelProfile(OpenAIModelProfile, total=False):
     openrouter_supports_dynamic_instruction_cache: bool
     """Whether instruction cache boundaries can exclude later dynamic instruction blocks."""
     openrouter_max_cache_points: int | None
-    """Maximum number of `cache_control` breakpoints the downstream provider allows per request.
+    """Maximum number of `cache_control` breakpoints to send per request.
 
-    Anthropic enforces a limit of 4. When set, excess breakpoints are silently removed
+    Anthropic rejects more than 4. OpenAI GPT-5.6 and GPT-6 keep only a request's last 4, which would drop the
+    instruction breakpoint first, so the cap is 4 there too. When set, excess breakpoints are silently removed
     from messages (newest kept first). `None` means no limit."""
     openrouter_system_messages_precede_generation: bool
     """Whether the downstream provider keeps a mid-conversation `system` message only right before an assistant turn or at the end of the request.
@@ -379,7 +383,10 @@ class OpenRouterProvider(_OpenAISDKProvider):
         ) and not model_name.lower().endswith('-pro')
 
         supports_inline_system_prompts = (
-            provider == 'openai' and not model_name.lower().startswith('gpt-oss-')
+            provider == 'openai'
+            and not model_name.lower().startswith('gpt-oss-')
+            # A model the OpenAI profile gives sealed `<system>` blocks, as GPT-6.1 Sol, doesn't get the role.
+            and not (profile is not None and profile.get('needs_sealed_system_blocks', False))
         ) or model_name.lower().startswith(_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES.get(provider, ()))
 
         # Cache capability flags are set on the gateway layer based on the downstream provider.
@@ -389,6 +396,17 @@ class OpenRouterProvider(_OpenAISDKProvider):
         # future non-Anthropic downstream can enable any of them independently without re-coupling them.
         supports_cache_control = provider in ('anthropic', 'google')
         supports_anthropic_cache = provider == 'anthropic'
+        # OpenRouter turns a text block's `cache_control` into an OpenAI `prompt_cache_breakpoint` on GPT-5.6 and
+        # newer, the models whose profile sets `openai_supports_prompt_cache_breakpoints`. Only the `cache_control`
+        # flag and the breakpoint cap are set for them: OpenRouter doesn't translate TTLs, and the unified `cache`
+        # setting stays off. OpenAI keeps only a request's last four breakpoints, which would drop the instruction
+        # breakpoint first, so the cap trims the oldest message breakpoints instead.
+        # https://openrouter.ai/docs/guides/best-practices/prompt-caching
+        supports_openai_breakpoint_cache_control = (
+            provider == 'openai'
+            and profile is not None
+            and profile.get('openai_supports_prompt_cache_breakpoints', False)
+        )
 
         # Four-layer merge:
         # 1. Fallback layer — `OpenAIJsonSchemaTransformer` is the default unless an upstream profile sets one explicitly
@@ -436,14 +454,16 @@ class OpenRouterProvider(_OpenAISDKProvider):
                 supports_cache=supports_cache_control,
                 # Only Anthropic routes take a TTL; Gemini caches at its 5-minute default.
                 supported_cache_retentions=('5m', '1h') if supports_anthropic_cache else (),
-                openrouter_supports_cache_control=supports_cache_control,
+                openrouter_supports_cache_control=supports_cache_control or supports_openai_breakpoint_cache_control,
                 # On Gemini routes, a breakpoint at the end of the request doubles the billed prompt on OpenRouter's
                 # Google Vertex endpoint, so the message breakpoint goes on an earlier message.
                 openrouter_supports_trailing_cache_control=provider != 'google',
                 openrouter_supports_cache_ttl=supports_anthropic_cache,
                 openrouter_supports_tool_cache=supports_anthropic_cache,
                 openrouter_supports_dynamic_instruction_cache=supports_anthropic_cache,
-                openrouter_max_cache_points=4 if supports_anthropic_cache else None,
+                openrouter_max_cache_points=4
+                if supports_anthropic_cache or supports_openai_breakpoint_cache_control
+                else None,
                 # Anthropic errors on a forced `tool_choice` with thinking enabled; OpenRouter instead
                 # drops `reasoning` from the request and returns a response with no reasoning at all.
                 # https://platform.claude.com/docs/en/agents-and-tools/tool-use/implement-tool-use#forcing-tool-use
@@ -466,7 +486,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         app_url: str | None = None,
         app_title: str | None = None,
@@ -477,7 +497,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         app_url: str | None = None,
         app_title: str | None = None,
@@ -503,6 +523,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
             UserError: If no API key is available and no `openai_client` is
                 provided.
         """
+        api_key = secret_value(api_key)
         api_key = api_key or os.getenv('OPENROUTER_API_KEY')
         if not api_key and openai_client is None:
             raise UserError(

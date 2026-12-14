@@ -43,6 +43,23 @@ _GEMINI_25_DIMENSIONS: dict[ImageGenerationAspectRatio, ImageDimensions] = {
     '16:9': (1344, 768),
     '21:9': (1536, 672),
 }
+# Observed against the live API: no tier scales uniformly from another across every ratio.
+_NANO_BANANA_3_DIMENSIONS: dict[ImageGenerationAspectRatio, dict[str | None, ImageDimensions]] = {
+    '1:1': {'1K': (1024, 1024), '2K': (2048, 2048), '4K': (4096, 4096), '8K': (8192, 8192)},
+    '2:3': {'1K': (832, 1248), '2K': (1664, 2496), '4K': (3328, 4992), '8K': (6656, 9984)},
+    '3:2': {'1K': (1248, 832), '2K': (2496, 1664), '4K': (4992, 3328), '8K': (9984, 6656)},
+    '3:4': {'1K': (864, 1152), '2K': (1752, 2336), '4K': (3504, 4672), '8K': (7008, 9344)},
+    '4:3': {'1K': (1152, 864), '2K': (2336, 1752), '4K': (4672, 3504), '8K': (9344, 7008)},
+    '4:5': {'1K': (895, 1120), '2K': (1817, 2272), '4K': (3634, 4544), '8K': (7268, 9088)},
+    '5:4': {'1K': (1120, 895), '2K': (2272, 1817), '4K': (4544, 3634), '8K': (9088, 7268)},
+    '9:16': {'1K': (756, 1344), '2K': (1530, 2720), '4K': (3060, 5440), '8K': (6120, 10880)},
+    '16:9': {'1K': (1344, 756), '2K': (2720, 1530), '4K': (5440, 3060), '8K': (10880, 6120)},
+    '21:9': {'1K': (1493, 640), '2K': (3061, 1312), '4K': (6122, 2624), '8K': (12244, 5248)},
+    '1:4': {'1K': (512, 2048), '2K': (1024, 4096), '4K': (2048, 8192), '8K': (4096, 16384)},
+    '4:1': {'1K': (2048, 512), '2K': (4096, 1024), '4K': (8192, 2048), '8K': (16384, 4096)},
+    '1:8': {'1K': (352, 2816), '2K': (704, 5632), '4K': (1408, 11264), '8K': (2816, 22528)},
+    '8:1': {'1K': (2816, 352), '2K': (5632, 704), '4K': (11264, 1408), '8K': (22528, 2816)},
+}
 
 
 @dataclass(frozen=True)
@@ -75,6 +92,15 @@ _GEMINI_31_FLASH_LITE_PROFILE = _GoogleImageGeometryProfile(
     dimensions={ratio: {'1K': sizes['1K']} for ratio, sizes in _GEMINI_31_FLASH_DIMENSIONS.items()},
     default_size='1K',
 )
+# Nano Banana 2.1 serves the same shapes as Gemini 3.1 Flash, without the 512 tier.
+_NANO_BANANA_21_PROFILE = _GoogleImageGeometryProfile(
+    dimensions={
+        ratio: {size: dimensions for size, dimensions in sizes.items() if size != '512'}
+        for ratio, sizes in _GEMINI_31_FLASH_DIMENSIONS.items()
+    },
+    default_size='1K',
+)
+_NANO_BANANA_3_PROFILE = _GoogleImageGeometryProfile(dimensions=_NANO_BANANA_3_DIMENSIONS, default_size='1K')
 _GEMINI_25_FLASH_PROFILE = _GoogleImageGeometryProfile(
     dimensions={ratio: {None: dimensions} for ratio, dimensions in _GEMINI_25_DIMENSIONS.items()},
     default_size=None,
@@ -117,6 +143,11 @@ def resolve_google_geometry(
         if profile is not None and profile.default_size is not None and not provider_size_is_set:
             image_size = profile.default_size
 
+    # A model with no geometry profile is left to the API.
+    profile = _google_image_geometry_profile(model_name)
+    if image_size == '8K' and profile and not any('8K' in sizes for sizes in profile.dimensions.values()):
+        raise UserError(f'Google model {model_name!r} does not support the 8K image size')
+
     return _GoogleGeometry(aspect_ratio=aspect_ratio, image_size=image_size, conflicts=conflicts)
 
 
@@ -135,6 +166,10 @@ def resolve_google_dimensions(
 
 
 def _google_image_geometry_profile(model_name: str) -> _GoogleImageGeometryProfile | None:
+    if 'gemini-nano-banana-2.1' in model_name:
+        return _NANO_BANANA_21_PROFILE
+    if 'gemini-nano-banana-3' in model_name:
+        return _NANO_BANANA_3_PROFILE
     if 'gemini-3.1-flash-lite-image' in model_name:
         return _GEMINI_31_FLASH_LITE_PROFILE
     if 'gemini-3.1-flash-image' in model_name:
