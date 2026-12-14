@@ -62,8 +62,6 @@ ACTIVE = timedelta(days=14)
 """How recently a worktree has a session to be listed on its own, rather than among the older ones."""
 
 SourceFilter = ImportSource | Literal['clai'] | None
-_FILTERS: tuple[SourceFilter, ...] = (None, 'clai', *IMPORT_SOURCES)
-"""What `f` cycles through: every session, Pax's own, then each agent's imports."""
 
 
 def colored(text: str, *, role: str = theme.INFO, bold: bool = False) -> str:
@@ -95,12 +93,14 @@ class SessionBrowser:
         rename: Callable[[ConversationSummary, str], None],
         archive: Callable[[ConversationSummary, bool], None],
         importing: Callable[[ConversationSummary], bool] = lambda entry: False,
+        changed_since_import: Callable[[ConversationSummary], bool] = lambda entry: False,
+        sources: Sequence[ImportSource] = IMPORT_SOURCES,
         output: TextIO | None = None,
         key_source: Callable[[], str] = menu_key,
         size: Callable[[], tuple[int, int]] = terminal_size,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        """Bind an initial catalog and explicit IO operations."""
+        """Bind an initial catalog and explicit IO operations; `f` lists `sources`' imports on their own too."""
         self.entries = list(entries)
         self.workspace = workspace
         self.active_id = active_id
@@ -112,12 +112,16 @@ class SessionBrowser:
         """Archives (`True`) or unarchives (`False`) a saved session."""
         self.importing = importing
         """Whether an entry is a Claude Code or Codex session that resuming copies into the store."""
+        self.changed_since_import = changed_since_import
+        """Whether an imported copy's Claude Code or Codex original has changed since it was imported."""
         self.output = output or sys.stdout
         self.key_source = key_source
         self.size = size
         self.now = now
         self.source: SourceFilter = None
         """The one source whose sessions are listed, or `None` for all."""
+        self.filters: tuple[SourceFilter, ...] = (None, 'clai', *sources)
+        """What `f` cycles through: every session, Pax's own, then each agent's imports."""
         self.older: dict[str, frozenset[str]] = {}
         """Each project's checkout roots that the sidebar gathers into one row, as removed or idle."""
         self.found: dict[str, ProjectIdentity] = {}
@@ -155,11 +159,22 @@ class SessionBrowser:
 
     @property
     def visible(self) -> list[ConversationSummary]:
-        """The sessions the source filter lets through."""
+        """The sessions the source filter lets through.
+
+        Pax lists its own sessions and the ones imported into it, since an import makes a Pax session; an agent's
+        filter lists its sessions, imported or not.
+        """
         if self.source is None:
             return self.entries
-        wanted = None if self.source == 'clai' else self.source
-        return [entry for entry in self.entries if source_of(entry) == wanted]
+        if self.source == 'clai':
+            return [entry for entry in self.entries if source_of(entry) is None or not self.importing(entry)]
+        return [entry for entry in self.entries if source_of(entry) == self.source]
+
+    def select_source(self, source: SourceFilter) -> None:
+        """List only `source`'s sessions, or all with `None`, moving off a project that has none of them."""
+        self.source = source
+        self._fold()
+        self._keep_row()
 
     def source_name(self) -> str:
         """What the source filter lists, for the header and notices."""
@@ -280,9 +295,9 @@ class SessionBrowser:
         width, height = max(1, width - 1), max(3, height)
         budget = max(1, height - 5)
         shown = ', archived included' if self.archived else ''
-        source = f' | Source: {self.source_name()}' if self.source is not None else ''
         header = plain(
-            f'Pax > Resume session    {len(self.visible)} sessions / {len(self.projects)} projects{shown}{source}'
+            f'Pax > Resume session    {len(self.visible)} sessions / {len(self.projects)} projects{shown}'
+            f' | Source: {self.source_name()}'
         )
         if self.mode == 'preview':
             preview = self.preview_text[:24_000]
@@ -379,11 +394,15 @@ class SessionBrowser:
         short = f'{entry.message_count} msgs'
         if len(counts) > width // 2:
             counts = short
+        source = imported_from(entry)
+        origin = source
         if self.importing(entry):
             counts = short = 'to import'
-        source = imported_from(entry)
-        # Drop the source label before it squeezes the title below a third of the row.
-        labelled = () if source is None else (f'{source} · {counts}', f'{source} · {short}')
+        elif source is not None:
+            changed = ', changed since' if self.changed_since_import(entry) else ''
+            origin = f'{source} · imported{changed}'
+        # Drop what the import says, then the source label, before they squeeze the title below a third of the row.
+        labelled = () if source is None else (f'{origin} · {counts}', f'{origin} · {short}', f'{source} · {short}')
         counts = next((text for text in labelled if len(text) <= width - width // 3), counts)
         title = truncate(plain(title), max(1, width - len(counts) - 1))
         if entry == selected and self.mode == 'sessions':
@@ -449,10 +468,8 @@ class SessionBrowser:
                 self.notice = 'Archived sessions are listed.' if self.archived else 'Archived sessions are hidden.'
                 self.reload()
             case 'f':
-                self.source = _FILTERS[(_FILTERS.index(self.source) + 1) % len(_FILTERS)]
+                self.select_source(self.filters[(self.filters.index(self.source) + 1) % len(self.filters)])
                 self.notice = f'Listing {self.source_name()} sessions.'
-                self._fold()
-                self._keep_row()
             case _ if self.mode == 'projects':
                 if key in (Key.ENTER, Key.RIGHT, Key.TAB):
                     self.mode = 'sessions'

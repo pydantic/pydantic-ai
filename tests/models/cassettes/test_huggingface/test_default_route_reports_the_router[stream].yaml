@@ -1,0 +1,65 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://router.huggingface.co/v1/chat/completions
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "163"
+      content-type:
+      - application/json
+      host:
+      - router.huggingface.co
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content: What is the capital of France? Answer with one word.
+        model: meta-llama/Llama-3.1-8B-Instruct
+        tools: []
+        stream: true
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        WWW-Authenticate,PAYMENT-REQUIRED,Payment-Receipt,PAYMENT-RESPONSE,Location,X-Generation-Id,x-openrouter-error-origin,x-openrouter-error-tool,X-Provider-Name,request-id,x-openrouter-subscription-passthrough,anthropic-ratelimit-unified-status,Retry-After,cf-ray
+      cache-control:
+      - no-cache
+      content-type:
+      - text/event-stream
+      cross-origin-opener-policy:
+      - same-origin
+      permissions-policy:
+      - >-
+        payment=(self "https://checkout.stripe.com" "https://connect-js.stripe.com"
+        "https://js.stripe.com" "https://*.js.stripe.com" "https://hooks.stripe.com")
+      referrer-policy:
+      - no-referrer, strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+    body:
+      type: text
+      content: |+
+        data: {"id":"gen-1796315834-X3QxzyLPO9KiK1yhKeCD","object":"chat.completion.chunk","created":1796315834,"model":"meta-llama/llama-3.1-8b-instruct","provider":"CoreWeave","choices":[{"index":0,"delta":{"content":"Paris","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
+
+        data: {"id":"gen-1796315834-X3QxzyLPO9KiK1yhKeCD","object":"chat.completion.chunk","created":1796315834,"model":"meta-llama/llama-3.1-8b-instruct","provider":"CoreWeave","system_fingerprint":"vllm-0.22.1.dev0+g0b3ba88f1.d20260529-25c7fbc0","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop","native_finish_reason":"stop"}]}
+
+        data: {"id":"gen-1796315834-X3QxzyLPO9KiK1yhKeCD","object":"chat.completion.chunk","created":1796315834,"model":"meta-llama/llama-3.1-8b-instruct","provider":"CoreWeave","system_fingerprint":"vllm-0.22.1.dev0+g0b3ba88f1.d20260529-25c7fbc0","service_tier":null,"choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop","native_finish_reason":"stop"}],"usage":{"prompt_tokens":23,"completion_tokens":2,"total_tokens":25,"cost":0.0000055,"is_byok":false,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"audio_tokens":0,"video_tokens":0},"cost_details":{"upstream_inference_cost":0.0000055,"upstream_inference_prompt_cost":0.00000506,"upstream_inference_completions_cost":4.4e-7},"completion_tokens_details":{"reasoning_tokens":0,"image_tokens":0,"audio_tokens":0}}}
+
+        data: [DONE]
+
+  recorded_at: 2026-12-03T16:37:14.707794+00:00

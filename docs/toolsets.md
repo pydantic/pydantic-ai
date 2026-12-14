@@ -610,7 +610,7 @@ _(This example is complete, it can be run "as is")_
 
 [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] also accepts `defer_loading=True` in its constructor to mark all tools for deferred loading. It applies to `Tool` instances too; only a function added with `defer_loading=False` opts out. For other toolsets, call [`.defer_loading()`][pydantic_ai.toolsets.AbstractToolset.defer_loading] — pass a list of tool names to hide only specific tools, or `None` (the default) to hide all.
 
-```python {title="deferred_loading_toolset.py" lint="skip" test="skip"}
+```python {title="deferred_loading_toolset.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 
@@ -973,6 +973,8 @@ The toolset lifecycle provides hooks for managing state at different scopes:
 - [`for_run_step()`][pydantic_ai.toolsets.AbstractToolset.for_run_step]: Called at the start of each run step. Return a modified instance for per-step state transitions. If managing inner toolset transitions (e.g. swapping one toolset for another), you are responsible for the inner lifecycle (exiting the old, entering the new).
 - [`__aenter__()`][pydantic_ai.toolsets.AbstractToolset.__aenter__] and [`__aexit__()`][pydantic_ai.toolsets.AbstractToolset.__aexit__]: Set up and tear down resources (e.g. network connections) that should live for the duration of the agent run.
 
+Under an `anyio` cancellation, such as an `anyio.fail_after()` deadline around a run or an `async with agent:` block, a toolset's `__aexit__()` is cut at its next `await`. Run teardown that must finish inside `anyio.CancelScope(shield=True)`. Bound shielded teardown that does I/O with `anyio.move_on_after(..., shield=True)` instead, so a hung call can't hang the exit indefinitely.
+
 ### Per-run and per-step lifecycle
 
 Toolsets support lifecycle hooks for per-run isolation and per-step state management:
@@ -1064,7 +1066,7 @@ If you'd like to use tools or a [toolkit](https://python.langchain.com/docs/conc
 
 You will need to install the `langchain-community` package and any others required by the tools in question.
 
-```python {test="skip" typecheck="skip - langchain-community is not installed in the test environment"}
+```python {test="skip - needs langchain-community, which the docs tests do not install" typecheck="skip - langchain-community is not installed in the test environment"}
 from langchain_community.agent_toolkits import SlackToolkit
 
 from pydantic_ai import Agent
@@ -1083,7 +1085,7 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 
 You will need to install the `pydantic-ai-ejentum` package and set your Ejentum API key in the `EJENTUM_API_KEY` environment variable (free and paid tiers at <https://ejentum.com/pricing>), or pass `api_key=` to the constructor.
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs pydantic-ai-ejentum, which the docs tests do not install" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_ejentum import EjentumToolset
 

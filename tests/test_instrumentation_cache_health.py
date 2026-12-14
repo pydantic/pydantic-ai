@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -23,6 +24,7 @@ from pydantic_ai import (
     RunContext,
     TextPart,
     ToolCallPart,
+    _cache_health,
 )
 from pydantic_ai._cache_health import CacheHealthDetector, CacheMark, ConversationCacheMarkStore
 from pydantic_ai.capabilities import AbstractCapability
@@ -97,6 +99,15 @@ class CacheUsage:
 class ResponseNameFunctionModel(FunctionModel):
     def set_response_model_name(self, model_name: str) -> None:
         self._model_name = model_name
+
+
+def _patch_cache_health_clock(mocker: MockerFixture, times: list[datetime]) -> None:
+    """Give the cache-health tracker `times` as its clock, read in `_cache_health` only.
+
+    Patching `_utils.now_utc` itself would also feed these values to the run's other clock reads, like the request
+    timestamp the model boundary records, so the tracker would see a different sequence.
+    """
+    mocker.patch.object(_cache_health, '_utils', SimpleNamespace(now_utc=mocker.Mock(side_effect=times)))
 
 
 def cache_spans(
@@ -463,10 +474,7 @@ def test_collapse_without_an_event_does_not_latch(mocker: MockerFixture) -> None
     """Only a collapse that emitted the event holds back the next one: an unexpected collapse right after
     a `ttl_expired` one (the prefix kept moving once the cache was re-written) still emits it."""
     t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    mocker.patch(
-        'pydantic_ai._utils.now_utc',
-        side_effect=[t0, t0 + timedelta(hours=2), t0 + timedelta(hours=2, minutes=1)],
-    )
+    _patch_cache_health_clock(mocker, [t0, t0 + timedelta(hours=2), t0 + timedelta(hours=2, minutes=1)])
     spans, _ = cache_spans(
         [CacheUsage(write=14000), CacheUsage(write=14000), CacheUsage(write=14000)],
         retention=timedelta(hours=1),
@@ -541,10 +549,7 @@ def test_unreported_request_does_not_refresh_idle_clock(mocker: MockerFixture) -
     classified against the *first* request's timestamp (`ttl_expired`), which a clock-refreshing
     implementation would misreport as `unexpected`."""
     t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    mocker.patch(
-        'pydantic_ai._utils.now_utc',
-        side_effect=[t0, t0 + timedelta(minutes=100), t0 + timedelta(minutes=101)],
-    )
+    _patch_cache_health_clock(mocker, [t0, t0 + timedelta(minutes=100), t0 + timedelta(minutes=101)])
     spans, _ = cache_spans(
         [CacheUsage(write=14000), CacheUsage(), CacheUsage(read=1000)],
         retention=timedelta(minutes=15),
@@ -832,7 +837,7 @@ def test_a_summary_with_the_same_text_as_the_one_it_replaced_is_compacted() -> N
 
 def test_continuation_after_cache_expiry_is_ttl_expired(mocker: MockerFixture) -> None:
     t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    mocker.patch('pydantic_ai._utils.now_utc', side_effect=[t0, t0 + timedelta(minutes=30)])
+    _patch_cache_health_clock(mocker, [t0, t0 + timedelta(minutes=30)])
     model = ConversationModel(retention=timedelta(minutes=5))
     agent, exporter = conversation_agent(model)
 
@@ -862,7 +867,7 @@ def test_collapse_classified_with_resolved_retention(
     """Classification uses `Model.resolve_cache_retention()` for the request's settings, falling back to
     the profile's `default_cache_retention`."""
     t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    mocker.patch('pydantic_ai._utils.now_utc', side_effect=[t0, t0 + timedelta(minutes=30)])
+    _patch_cache_health_clock(mocker, [t0, t0 + timedelta(minutes=30)])
     model = ConversationModel(retention=retention, requested=requested)
     agent, exporter = conversation_agent(model)
 
@@ -879,10 +884,7 @@ def test_collapse_classified_with_resolved_retention(
 def test_idle_conversations_are_forgotten(mocker: MockerFixture) -> None:
     """A conversation idle past the longest documented cache retention is dropped, bounding memory."""
     t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    mocker.patch(
-        'pydantic_ai._utils.now_utc',
-        side_effect=[t0, t0 + timedelta(hours=25), t0 + timedelta(hours=25)],
-    )
+    _patch_cache_health_clock(mocker, [t0, t0 + timedelta(hours=25), t0 + timedelta(hours=25)])
     model = ConversationModel()
     agent, exporter = conversation_agent(model)
 

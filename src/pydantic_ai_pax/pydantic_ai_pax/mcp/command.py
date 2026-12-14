@@ -303,7 +303,7 @@ class MCPCommand:
             names = ', '.join(name for servers in store.project_servers().values() for name in servers) or 'none'
             return f'Trusted {listed}. Servers loaded: {names}. Any edit to a file requires trusting it again.'
         if action == 'revoke':
-            revoked = store.revoke(*paths)
+            revoked = store.revoke_project_files()
             await self.servers.sync()
             return f'Revoked trust in {", ".join(map(str, revoked))}.' if revoked else f'Not trusted: {listed}.'
         return '\n'.join(f'{path}: {store.trust_state(path)}' for path in paths)

@@ -4,14 +4,17 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInput, TextInputResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.menus import chain_menu
 from pydantic_ai_pax.ui.menus.chain_menu import chain_details
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
+from pydantic_ai_pax.ui.menus.model_menu import configurable_models
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
     EditChain,
@@ -153,9 +156,14 @@ async def test_model_chains_opens_the_picker_on_its_chains(tmp_path: Path) -> No
 
     runners = Runners(run_list=run_list, run_choice=TERMINAL.run_choice, run_text=TERMINAL.run_text)
     assert await model_command(context, ['chains'], console=QUIET, runners=runners) == 'No changes.'
+    # A chain the settings set alone is listed, and configured, like a saved one.
+    context.settings = Settings.model_validate({'chains': {'team': ['openai:gpt-5', 'openai@work:gpt-5']}})
+    assert await model_command(context, ['chains'], console=QUIET, runners=runners) == 'No changes.'
+    assert 'chain:team' in configurable_models(context)
+    context.settings = Settings()
     context.store.save_chain(name='best', models=['openai:gpt-5', 'openai@work:gpt-5'])
     assert await model_command(context, ['chains'], console=QUIET, runners=runners) == 'No changes.'
-    assert highlighted == [ModelPickerAction.NEW_CHAIN, 'chain:best']
+    assert highlighted == [ModelPickerAction.NEW_CHAIN, 'chain:team', 'chain:best']
     with pytest.raises(ValueError, match=r'^Usage: /model chains\. Create, edit, rename, and delete'):
         await model_command(context, ['chains', 'best'], console=QUIET)
 
@@ -272,3 +280,39 @@ def test_store_renames_a_chain_unless_it_is_the_saved_default(tmp_path: Path) ->
 def test_chain_details() -> None:
     assert chain_details(['a:1', 'b:2']) == ['Tries in order:', '1. a:1', '2. b:2']
     assert chain_details(None) == ['Its models could not be read.']
+
+
+def test_configured_chains_are_validated() -> None:
+    for chains, message in [
+        ({'Team': ['a:1', 'b:2']}, 'Chain name'),
+        ({'team': ['a:1']}, 'at least two models'),
+        ({'team': ['a:1', 'chain:other']}, 'not a chain'),
+        ({'team': ['a:1', 'gpt-5']}, 'not a chain'),
+        ({'team': ['a:1', 'b:\x1b[2J']}, 'not a chain'),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            Settings.model_validate({'chains': chains})
+
+
+async def test_configured_chains_are_listed_but_changed_only_in_settings(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_chain(name='team', models=['a:1', 'b:2'])
+    context.store.save_chain(name='mine', models=['a:1', 'c:3'])
+    context.settings = Settings.model_validate({'chains': {'team': ['openai:gpt-5', 'anthropic:claude-sonnet-4-5']}})
+    assert context.chains() == {'mine': ['a:1', 'c:3'], 'team': ['openai:gpt-5', 'anthropic:claude-sonnet-4-5']}
+    assert context.models().count('chain:team') == 1
+    context.settings = Settings.model_validate({'chains': {'other': ['openai:gpt-5', 'anthropic:claude-sonnet-4-5']}})
+    assert context.models()[-1] == 'chain:other'
+    refused = 'chain:other is set in the models.chains setting; change it there.'
+    for action in (EditChain(name='other'), RenameChain(name='other'), DeleteModel(name='chain:other')):
+        shown: list[list[str]] = []
+        script = Script(lists=[pick(action), CLOSE], choices=[], texts=[])
+
+        def run_list(menu: Menu, script: Script = script, shown: list[list[str]] = shown) -> MenuResult:
+            shown.append([item.label for item in menu._items])  # pyright: ignore[reportPrivateUsage]
+            return script.run_list(menu)
+
+        runners = Runners(run_list=run_list, run_choice=script.run_choice, run_text=script.run_text)
+        assert await model_command(context, [], console=QUIET, runners=runners) == 'No changes.'
+        assert 'chain:other (settings)' in shown[0] and refused in shown[1]
+    assert 'other' not in context.store.chains()

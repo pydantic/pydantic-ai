@@ -874,7 +874,7 @@ Available sub-agents:
         (tmp_path / 'other.txt').write_text('One\n')
         assert await call(tmp_path, 'list_files', {'glob': '*.py'}) == 'test.py'
         output = await call(tmp_path, 'grep', {'pattern': 'one', 'ignore_case': True, 'file_type': 'py'})
-        assert output == 'test.py:1:One'
+        assert output == '[1 matching line in 1 file]\ntest.py:1:One'
 
     @pytest.mark.parametrize('read_only', [True, False], ids=['read-only', 'filesystem-only'])
     async def test_search_without_commands(self, tmp_path: Path, read_only: bool) -> None:
@@ -892,7 +892,7 @@ Available sub-agents:
         assert {'list_files', 'grep'} <= names
         assert 'shell' not in names
         assert await call_tool([Coder[None]()], 'grep', {'pattern': 'needle'}, workspace=workspace) == (
-            'notes.txt:1:needle'
+            '[1 matching line in 1 file]\nnotes.txt:1:needle'
         )
         assert await call_tool([Coder[None]()], 'list_files', {}, workspace=workspace) == 'notes.txt'
 

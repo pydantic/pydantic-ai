@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 import pytest
@@ -119,7 +119,7 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
         settings=Settings(),
         store=store,
         apply_setting=lambda key, value: None,
-        settings_model=lambda name: settings_model(store, name),
+        settings_model=lambda name: settings_model(store.chains(), name),
     )
     settings: dict[str, JsonValue] = {
         'repo_context': False,
@@ -364,3 +364,172 @@ async def test_two_sessions_keep_their_delegate_models(tmp_path: Path) -> None:
             'first': 'first',
             'second': 'second',
         }
+
+
+def _saved_models_host(
+    tmp_path: Path,
+    saved: list[str],
+    *,
+    active: str | None,
+    delegate_models: dict[str, JsonValue] | None = None,
+    sub_agents: bool = True,
+    setting: Callable[[str], JsonValue] | None = None,
+) -> tuple[PluginHost[object], list[str]]:
+    store = SettingsStore(tmp_path / 'config.db')
+    for name in saved:
+        store.add_model(name=name)
+    resolved: list[str] = []
+
+    async def resolve(name: str) -> Model | str:
+        resolved.append(name)
+        return TestModel(call_tools=[], custom_output_text=f'ran on {name}')
+
+    async def default_model_name() -> str | None:
+        return active
+
+    settings: dict[str, JsonValue] = {
+        'repo_context': False,
+        'skill_folders': [],
+        'agent_folders': [],
+        'sub_agents': sub_agents,
+    }
+    if delegate_models is not None:
+        settings['delegate_models'] = delegate_models
+    host = PluginHost[object](
+        name='coder',
+        console=Console(file=io.StringIO()),
+        settings=settings,
+        settings_database=store.path,
+        resolve_model=resolve,
+        default_model_name=default_model_name,
+        setting=setting,
+    )
+    return host, resolved
+
+
+async def _stock_agent(host: PluginHost[object], parent: FunctionModel) -> Agent[object, str]:
+    plugin = CoderPlugin[object].from_host(host)
+    await plugin.prepare()
+    return Agent(parent, deps_type=object, capabilities=plugin.get_capabilities())
+
+
+async def test_delegation_offers_the_other_saved_models_by_their_model_names(tmp_path: Path) -> None:
+    host, resolved = _saved_models_host(
+        tmp_path, ['fixture:light', 'fixture:deep', 'chain:cheap'], active='fixture:deep'
+    )
+    schemas: list[JsonValue] = []
+    tool_return: list[str] = []
+
+    def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+        schemas.append(delegation.parameters_json_schema['properties']['model'])
+        assert info.instructions is not None and 'chain:cheap' in info.instructions
+        if len(messages) == 1:
+            args = {'agent_name': 'self', 'task': 'inspect', 'model': 'fixture:light'}
+            return ModelResponse(parts=[ToolCallPart('delegate_task', args)])
+        tool_return.extend(
+            str(part.content) for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+        )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = await _stock_agent(host, FunctionModel(parent))
+    async with DelegationTasks().opened() as owner:
+        with owner.bind():
+            await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert resolved == ['fixture:light']
+    assert any('ran on fixture:light' in text for text in tool_return)
+    # Name order, the same on every run, so the schema (and the prompt cache) moves only when the saved models do.
+    assert schemas[0] == schemas[-1]
+    assert "'enum': ['chain:cheap', 'fixture:deep', 'fixture:light']" in str(schemas[0])
+
+
+@pytest.mark.parametrize('saved', [[], ['fixture:only']])
+async def test_delegation_keeps_inheriting_without_another_saved_model(tmp_path: Path, saved: list[str]) -> None:
+    host, _ = _saved_models_host(tmp_path, saved, active='fixture:only')
+
+    def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+        assert 'model' not in delegation.parameters_json_schema['properties']
+        return ModelResponse(parts=[TextPart('checked')])
+
+    agent = await _stock_agent(host, FunctionModel(parent))
+    await agent.run('inspect', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+
+
+async def test_a_configured_menu_replaces_the_saved_models(tmp_path: Path) -> None:
+    host, _ = _saved_models_host(
+        tmp_path, ['fixture:light', 'fixture:deep'], active=None, delegate_models={'quick': {'model': 'fixture:light'}}
+    )
+
+    def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+        assert 'quick' in str(delegation.parameters_json_schema['properties']['model'])
+        assert 'fixture:deep' not in str(delegation.parameters_json_schema['properties']['model'])
+        return ModelResponse(parts=[TextPart('checked')])
+
+    agent = await _stock_agent(host, FunctionModel(parent))
+    await agent.run('inspect', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+
+
+@pytest.mark.parametrize('delegates_unprompted', [False, True])
+async def test_saved_models_delegation_keeps_unprompted_delegation_rule(
+    tmp_path: Path, delegates_unprompted: bool
+) -> None:
+    host, _ = _saved_models_host(tmp_path, ['fixture:light', 'fixture:deep'], active='fixture:deep')
+    instructions: list[str] = []
+
+    def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+        assert 'model' in delegation.parameters_json_schema['properties']
+        instructions.append(info.instructions or '')
+        return ModelResponse(parts=[TextPart('checked')])
+
+    model = FunctionModel(parent, profile=ModelProfile(delegates_unprompted=delegates_unprompted))
+    agent = await _stock_agent(host, model)
+    await agent.run('inspect', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert ("Don't spawn sub-agents with `delegate_task`" in instructions[0]) is delegates_unprompted
+
+
+async def test_saved_models_filter_skips_invalid_rows(tmp_path: Path) -> None:
+    # Invalid stored rows (empty, padded, control chars) are dropped rather than breaking `coder` load.
+    host, _ = _saved_models_host(
+        tmp_path,
+        ['', '  padded  ', 'bad\x00name', 'fixture:light', 'fixture:deep'],
+        active='fixture:deep',
+        setting=lambda key: None,
+    )
+
+    def inspect(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+        assert "'enum': ['fixture:deep', 'fixture:light']" in str(
+            delegation.parameters_json_schema['properties']['model']
+        )
+        return ModelResponse(parts=[TextPart('checked')])
+
+    agent = await _stock_agent(host, FunctionModel(inspect))
+    await agent.run('inspect', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+
+
+async def test_saved_models_uses_session_model_setting_over_default_model_name(tmp_path: Path) -> None:
+    # When `setting('model')` names the only saved model (for example `pax -m fixture:only` with no saved override),
+    # no model enum is added even if `default_model_name()` is `None`.
+    host, _ = _saved_models_host(tmp_path, ['fixture:only'], active=None, setting=lambda key: 'fixture:only')
+
+    def inspect(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+        assert 'model' not in delegation.parameters_json_schema['properties']
+        return ModelResponse(parts=[TextPart('checked')])
+
+    agent = await _stock_agent(host, FunctionModel(inspect))
+    await agent.run('inspect', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+
+
+async def test_saved_models_do_not_enable_delegation_when_sub_agents_disabled(tmp_path: Path) -> None:
+    host, _ = _saved_models_host(tmp_path, ['fixture:light', 'fixture:deep'], active='fixture:deep', sub_agents=False)
+
+    def inspect(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert not any(tool.name == 'delegate_task' for tool in info.function_tools)
+        return ModelResponse(parts=[TextPart('checked')])
+
+    agent = await _stock_agent(host, FunctionModel(inspect))
+    await agent.run('inspect', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))

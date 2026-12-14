@@ -20,7 +20,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
 from pydantic_ai_pax.cli import cli
@@ -612,17 +612,14 @@ async def _run(
     workspace: Path,
     managed: LoadedManaged,
     *calls: tuple[str, Mapping[str, object]],
-    mode: str = 'full',
+    mode: PermissionMode = 'full',
     delegating: bool = False,
 ) -> Person:
     RAN.clear()
     person = Person()
     shell = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
-    capabilities: list[AbstractCapability[None]] = [
-        LocalWorkspace(workspace),
-        *session_permissions(lambda: mode, managed=managed),  # pyright: ignore[reportArgumentType]
-        approval_handler(person),
-    ]
+    permissions: tuple[AbstractCapability[None], ...] = session_permissions(lambda: mode, managed=managed)
+    capabilities: list[AbstractCapability[None]] = [LocalWorkspace(workspace), *permissions, approval_handler(person)]
     if delegating:
         capabilities.append(SubAgents[None](include_self=True, max_depth=2, agent_folders=None))
         model = FunctionModel(_delegate_then_run)

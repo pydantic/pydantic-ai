@@ -10,7 +10,7 @@ from rich.color import Color
 from rich.console import Console
 from rich.syntax import ANSI_LIGHT
 from rich.text import Text
-from termflow.ansi.utils import visible_length
+from termflow.ansi.utils import visible, visible_length
 from termflow.themes import PALETTES
 
 from pydantic_ai import PartStartEvent, TextPart
@@ -59,7 +59,7 @@ def test_conversation_preview_uses_candidate_colours(name: str, width: int, monk
     assert text.get_style_at_offset(console, text.plain.index('Summarize')).color == (
         Color.parse(palette.fg) if palette is not None else None
     )
-    # The sample prompt has the palette's prompt tint, as the transcript does; `default` has none.
+    # The sample prompt has the palette's prompt tint, as the transcript does; `default` has none without a reported background.
     assert text.get_style_at_offset(console, text.plain.index('Summarize')).bgcolor == (
         Color.parse(tint) if tint is not None else None
     )
@@ -306,3 +306,97 @@ async def test_default_preview_over_a_dark_palette_paints_the_light_background()
     assert {(fg, bg) for fg, bg in painted if _contrast(fg, bg) < 4.5} <= {
         (theme.LOGO.removeprefix('bold '), '#FFFFFF')
     }
+
+
+def test_default_preview_over_a_light_palette_paints_the_reported_dark_background(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Browsing `/theme` on a reported dark terminal with a light palette previews `default` on its own background."""
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    with theme.use(lambda: 'github_light', background='#000000', reported=True):
+        preview = theme_preview('default', width=60)
+    painted = _hex_colours(preview)
+    assert {bg for _, bg in painted} == {'#000000', '#1F1F1F'}
+    text, console = Text.from_ansi(preview), Console()
+    prompt = text.get_style_at_offset(console, text.plain.index('Summarize'))
+    assert prompt.color == Color.parse('#FFFFFF')
+    assert prompt.bgcolor == Color.parse('#1F1F1F')
+    body = text.get_style_at_offset(console, text.plain.index('Adds'))
+    assert body.color == Color.parse('#FFFFFF')
+    assert body.bgcolor == Color.parse('#000000')
+
+
+@pytest.mark.parametrize(
+    ('background', 'tint'),
+    [('#000000', '#1F1F1F'), ('#1E1E2E', '#393947'), ('#FFFFFF', '#F5F5F5'), ('#FDF6E3', '#F3ECDA')],
+    ids=['black', 'dark', 'white', 'cream'],
+)
+def test_the_default_theme_tints_prompts_from_the_reported_background(
+    background: str, tint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Towards white on a dark terminal, a little towards black on a light one."""
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    with theme.use(lambda: 'default', background=background, reported=True):
+        assert theme.prompt_background() == tint
+
+
+@pytest.mark.parametrize(('colorterm', 'reported'), [('truecolor', False), ('', True)], ids=['guessed', 'no-truecolor'])
+def test_the_default_theme_keeps_bold_prompts_without_a_reported_truecolor_background(
+    colorterm: str, reported: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `COLORFGBG` guess, an unanswering terminal, and 256 colours (where a tint is rarely grey) all keep bold only."""
+    monkeypatch.setenv('COLORTERM', colorterm)
+    with theme.use(lambda: 'default', background='#FFFFFF', reported=reported):
+        assert theme.prompt_background() is None
+    with theme.use(lambda: 'default'):
+        assert theme.prompt_background() is None
+
+
+def test_nested_unreported_background_clears_outer_reported_background(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A nested scope with a guessed background resets both light and reported background together."""
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    with theme.use(lambda: 'default', background='#000000', reported=True):
+        assert theme.reported_background() == '#000000'
+        with theme.use(lambda: 'default', background='#FFFFFF'):
+            assert theme.light_background() == '#FFFFFF'
+            assert theme.reported_background() is None
+            assert theme.prompt_background() is None
+        assert theme.light_background() is None
+        assert theme.reported_background() == '#000000'
+
+
+def test_an_explicit_palette_keeps_its_own_prompt_tint_on_any_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user's `/theme` choice wins over the terminal's background."""
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    with theme.use(lambda: 'tokyo_night'):
+        chosen = theme.prompt_background()
+    with theme.use(lambda: 'tokyo_night', background='#FFFFFF', reported=True):
+        assert theme.prompt_background() == chosen
+
+
+@pytest.mark.parametrize('name', ['default', 'github_light'])
+def test_diff_blocks_fill_added_and_removed_rows(name: str) -> None:
+    """`display.diff_blocks` pads changed lines in their colour to the end of their last row; it is off by default."""
+    diff = f'+new\n-{"o" * 30}\n same'
+    with theme.use(lambda: name):
+        colours = theme.diff_theme()
+        added, removed, context = theme.diff_renderer(width=20).render(diff).split('\n')
+        with theme.use(lambda: name, diff_blocks=lambda: True):
+            blocks = theme.diff_renderer(width=20).render(diff).split('\n')
+            assert theme.diff_renderer().render(diff).split('\n') == [added, removed, context]
+    assert blocks == [
+        f'{added}\x1b[48;2;{_rgb(colours.addition)}m{" " * 15}\x1b[0m',
+        f'{removed}\x1b[48;2;{_rgb(colours.deletion)}m{" " * 8}\x1b[0m',
+        context,
+    ]
+    assert [visible_length(line) for line in blocks] == [20, 40, 6]
+
+    # A tab moves to the next 8-column stop in the terminal, so the fill measures the expanded row.
+    with theme.use(lambda: name, diff_blocks=lambda: True):
+        tabbed = theme.diff_renderer(width=20).render('+\tfoo')
+    assert visible(tabbed).startswith('+ \tfoo')
+    assert visible_length(visible(tabbed).expandtabs()) == 20
+
+
+def _rgb(colour: str) -> str:
+    return ';'.join(str(int(colour[index : index + 2], 16)) for index in (1, 3, 5))

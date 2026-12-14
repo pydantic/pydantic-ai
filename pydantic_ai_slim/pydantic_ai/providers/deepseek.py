@@ -3,7 +3,10 @@ from __future__ import annotations as _annotations
 import os
 from typing import Literal, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.deepseek import _DEEPSEEK_V4_PATTERN, deepseek_model_profile  # pyright: ignore[reportPrivateUsage]
@@ -30,7 +33,7 @@ DeepSeekModelName = Literal[
 
 
 class DeepSeekModelProfile(OpenAIModelProfile, total=False):
-    """Profile for models used with [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel].
+    """Profile for models used with [`DeepSeekChatModel`][pydantic_ai.models.deepseek.DeepSeekChatModel] or [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel].
 
     ALL FIELDS MUST BE `deepseek_` PREFIXED SO YOU CAN MERGE THEM WITH OTHER MODELS.
     """
@@ -38,7 +41,8 @@ class DeepSeekModelProfile(OpenAIModelProfile, total=False):
     deepseek_supports_web_tools: bool
     """Whether the model runs DeepSeek's server-side `deepseek_web_search` and `deepseek_read_url` tools. Default: `False`.
 
-    When set, [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] sends
+    When set, [`DeepSeekChatModel`][pydantic_ai.models.deepseek.DeepSeekChatModel] and
+    [`DeepSeekResponsesModel`][pydantic_ai.models.deepseek.DeepSeekResponsesModel] send
     [`WebSearchTool`][pydantic_ai.native_tools.WebSearchTool] and [`WebFetchTool`][pydantic_ai.native_tools.WebFetchTool]
     as these tools. See [DeepSeek's web tools guide](https://api-docs.deepseek.com/guides/web_tools/).
     """
@@ -124,7 +128,7 @@ class DeepSeekProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         openai_client: None = None,
         http_client: _OpenAIHTTPClient | None = None,
@@ -133,11 +137,12 @@ class DeepSeekProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
+        api_key = secret_value(api_key)
         api_key = api_key or os.getenv('DEEPSEEK_API_KEY')
         if not api_key and openai_client is None:
             raise UserError(

@@ -128,7 +128,9 @@ async def test_auto_mode_holds_rm_rf_for_approval(page: Page, approvals: Approva
     await expect(page.locator('.session.current .session-title')).to_have_text('Browser Approvals')
 
     mode = page.get_by_label('Permissions')
-    await expect(mode).to_have_value('full')
+    await expect(mode).to_have_value('auto')
+    await mode.select_option('read-only')
+    await expect(mode).to_have_value('read-only')
     await mode.select_option('auto')
     await expect(mode).to_have_value('auto')
 
