@@ -13,6 +13,7 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, StructuredDict, UserContent, models
+from pydantic_ai._file_input import text_file_content
 from pydantic_ai._utils import has_yaml_structured_suffix, is_model_like, is_str_dict, is_text_like_media_type
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import MULTI_MODAL_CONTENT_TYPES, BinaryContent, ModelResponse
@@ -433,17 +434,26 @@ def _section_items(content: Any) -> list[str | UserContent]:
 
 
 def _text_file_texts(sections: Sequence[Sequence[str | UserContent]]) -> list[str]:
-    """The text of each file in `sections` that an adapter inlines into the prompt as text, or sends as a text document."""
-    return [
-        item.data.decode(errors='replace')
+    """The text of each file in `sections` that an adapter inlines into the prompt as text, framed as it writes it.
+
+    The judge has no model when it builds the prompt, so a file counts when any adapter inlines it: the widest rule,
+    which is the OpenAI and Mistral one.
+    """
+    texts = (
+        text_file_content(
+            item,
+            inlines_text_file=lambda file: (
+                isinstance(file, BinaryContent)
+                and (
+                    is_text_like_media_type(file.media_type)
+                    or (has_yaml_structured_suffix(file.media_type) and not file.is_image)
+                )
+            ),
+        )
         for items in sections
         for item in items
-        if isinstance(item, BinaryContent)
-        and (
-            is_text_like_media_type(item.media_type)
-            or (has_yaml_structured_suffix(item.media_type) and not item.is_image)
-        )
-    ]
+    )
+    return [text for text in texts if text is not None]
 
 
 def _section_tag_suffix(sections: Sequence[Sequence[str | UserContent]], rubric: str | None) -> str:
