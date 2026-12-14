@@ -936,13 +936,28 @@ def create_shell(
 
     sessions.on_resume = show_resumed
     sessions.show_live = shell.show_live
-    _follow_imports(shell, headless=headless, settings_for=settings_for)
     shell.session.claim = lambda conversation_id: process.live.claim(conversation_id, holder=shell.live_session)
-    process.live.add(shell)
-    # Headless, a session still edits prompts in a terminal console, but reads no lines from a pipe.
-    if not headless or console.is_terminal:
-        _show_in_terminal(shell, transcript=transcript, shows_others=not headless)
+    _go_live(shell, transcript=transcript, headless=headless, settings_for=settings_for)
     return shell
+
+
+def _go_live(
+    shell: 'SessionRuntime[DepsT, OutputT]',
+    *,
+    transcript: TranscriptBuffer | None,
+    headless: bool,
+    settings_for: Callable[[ProjectSettings], Settings] | None,
+) -> None:
+    """Count `shell` among its process's live sessions and show it in the terminal; failing, it leaves them again."""
+    try:
+        _follow_imports(shell, headless=headless, settings_for=settings_for)
+        shell.process.live.add(shell)
+        # Headless, a session still edits prompts in a terminal console, but reads no lines from a pipe.
+        if not headless or shell.console.is_terminal:
+            _show_in_terminal(shell, transcript=transcript, shows_others=not headless)
+    except BaseException:
+        shell.leave()
+        raise
 
 
 def _follow_imports(
@@ -1264,9 +1279,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             finally:
                 await self.loader.close(reason)
         finally:
-            self.sessions.close()
-            self.tasks.close()
-            self.process.live.remove(self)
+            self.leave()
+
+    def leave(self) -> None:
+        """Leave the process's live sessions, naming and tasks, as `close` does last; `join` rejoins them."""
+        self.sessions.close()
+        self.tasks.close()
+        self.process.live.remove(self)
 
     @contextmanager
     def _handling_input(self) -> Generator[None]:

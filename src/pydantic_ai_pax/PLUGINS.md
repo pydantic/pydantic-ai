@@ -896,10 +896,11 @@ port today, so the panel opens the live view in a window beside the web UI. The 
 
 Agent runs and UI records nest under a `Pax session` root whose
 `agent_session_id` is the saved conversation ID. Leaving a conversation, with
-`/clear`, `/new` or `/resume`, ends its root unless another live session holds it;
-resuming it later opens a new root under the ended one, in the same trace, until
-`ROOT_LIFETIME`. Unloading the plugin ends its roots; reloading starts new traces
-with the same saved conversation IDs. A root is exported only when it ends, so a
+`/clear`, `/new` or `/resume`, or closing its live session, ends its root unless
+another live session holds it, so it is exported at once; resuming it later
+opens a new root under the ended one, in the same trace, until `ROOT_LIFETIME`.
+Unloading the plugin ends its roots; reloading starts new traces with the same
+saved conversation IDs. A root is exported only when it ends, so a
 `Pax session opened` log under it carries its `agent_session_id` and email
 from the start. With `--resume`, the root opens before the conversation is
 chosen, so it is logged again with the saved ID once startup selects it.
@@ -915,8 +916,10 @@ the `user.email` attribute.
 the **Logfire project** setup, while `token` still names the key that setup
 saved. A token from elsewhere, a setup made before this setting existed, or a
 server that does not report the email leaves roots untagged until setup runs
-again. `git-email` uses `git config user.email` (Git is queried only then), and
-`false` turns the tag off. Set **User tag** in
+again. `git-email` uses `git config user.email` (Git is queried only then), in
+each live session's workspace, so sessions in different repositories get their
+own email; a root that opened before Git answered is tagged then, with a second
+`Pax session opened` log. `false` turns the tag off. Set **User tag** in
 `/plugins configure observability`.
 
 `ui_events` (default `true`; set `false` to opt out) also records Pax's UI interactions on the same
@@ -1586,7 +1589,8 @@ and image markers out), or the command's own if a plugin rewrote the line. A ski
 takes the line's place in the prompt, as before. One whose `SKILL.md` has less than `'operator'`
 authority leaves the line and follows it as a `SkillCommandPart` with its `WorkspaceSource`, as
 data. A skill outside the repository (the git root above the launch directory), such as a personal
-one, is yours unless a `workspace.untrusted_paths` entry covers it. A run in another workspace, such
+one, is yours unless a `workspace.untrusted_paths` entry covers it; one linking into the repository
+has its target's authority there. A run in another workspace, such
 as a sandbox's, judges the `SKILL.md` in the launch directory with the folder's trust
 (`run_folder_authority`) and lowered paths. A cancelled turn sends nothing later.
 `TurnStart.text` is the command line (`/review app.py`), not the rendered `SKILL.md`, so `on_turn_start`
