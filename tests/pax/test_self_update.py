@@ -1297,7 +1297,7 @@ async def test_shell_relaunches_after_an_install(tmp_path: Path, monkeypatch: py
         return factory()
 
     # `/reload` rebuilds the shell, which keeps the conversation the launch options chose.
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     reloaded = await _relaunch_after(
         monkeypatch, tmp_path, ['/reload'], session_id='0b4f5d8e-3c1a-4e6b-9f2d-7a8c9b0d1e2f'
     )
