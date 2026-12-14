@@ -7,6 +7,7 @@ import re
 import shlex
 import sys
 import threading
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import partial
 from importlib import metadata
@@ -24,7 +25,8 @@ from packaging.requirements import Requirement
 from rich.console import Console
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, _display as display, _version_check as version_check
+from pydantic_ai._version_check import VERSION_CHECK_URL
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import app, chat, cli, paths
@@ -46,6 +48,7 @@ from pydantic_ai_pax.cli.self_update import (
     _run_uv,  # pyright: ignore[reportPrivateUsage]
     after_exit_script,
     bleeding_url,
+    checked_latest,
     find_update,
     find_uv,
     install_after_exit,
@@ -53,6 +56,7 @@ from pydantic_ai_pax.cli.self_update import (
     latest,
     powershell,
     required_extras,
+    running,
     tool_build,
     tool_executable,
 )
@@ -68,6 +72,7 @@ from pydantic_ai_pax.ui.menus import dialogs, update_menu as update_menu_module
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 from pydantic_ai_pax.ui.menus.update_menu import ABOUT_MAX_AGE, VERSION, AboutSource, update_menu
+from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from tests.pax.dialog_script import Back, Confirm, ScriptedDialogs
 from tests.pax.menu_script import Script, make_context, pick
 from tests.pax.test_app_edges import inputs
@@ -144,6 +149,29 @@ def test_installed_reads_metadata_and_receipt(
     assert installed() == Installed(version='0.52.0', commit=commit, tool=False)
     (tmp_path / 'uv-receipt.toml').write_text('[tool]\n')
     assert installed().tool
+
+
+@pytest.fixture(autouse=True)
+def version_check_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """The version check's shared cache file, in a fresh cache directory where no banner has announced the check yet.
+
+    The background check honors the version check's opt-outs; tests opt out explicitly, not via the shell.
+    """
+    monkeypatch.delenv('PYDANTIC_AI_NO_VERSION_CHECK', raising=False)
+    monkeypatch.delenv('DO_NOT_TRACK', raising=False)
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'cache'))
+    # A fresh process, which hasn't shown the announcement.
+    monkeypatch.setattr(version_check, '_announced_here', threading.Event())
+    return tmp_path / 'cache' / 'pydantic-ai' / 'version-check.json'
+
+
+@pytest.fixture
+def announced(version_check_cache: Path) -> Path:
+    """A banner has announced the version check, so the next lookup may make it."""
+    version_check_cache.parent.mkdir(parents=True)
+    version_check_cache.write_text(json.dumps({'checked_at': None, 'latest': {}}), encoding='utf-8')
+    return version_check_cache
 
 
 @pytest.mark.parametrize(
@@ -248,10 +276,104 @@ def test_latest_reads_pypi_and_the_bleeding_release(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv('CLAI_BLEEDING_URL', 'http://localhost:8000/')
     assert latest('main', transport=transport) == NEWER
     # A release download, not a GitHub API request.
-    assert seen[1:] == [
+    assert seen == [
+        PYPI_URL,
         'https://github.com/pydantic/pydantic-ai/releases/download/clai2-bleeding/clai2-bleeding.json',
         'http://localhost:8000/clai2-bleeding.json',
     ]
+
+
+def _registry(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            'pypi': {
+                'pydantic-ai-pax': {'latest': '1.0.0'},
+                'pydantic-ai-slim': {'latest': '99.0.0'},
+                'pydantic-ai-harness': {'latest': '98.0.0'},
+                'other': {'x': 1},
+            }
+        },
+    )
+
+
+def test_checked_latest_asks_the_version_check_once_a_day(announced: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: the endpoint's answer is pinned to show what Pax reads and what it keeps for the banner."""
+    monkeypatch.setattr(display, 'known_coding_agent', lambda: 'codex')
+    # The installer depends on how the test environment was installed, and would sit between Pax and the agent.
+    monkeypatch.setattr(version_check, '_installer', lambda: None)
+    seen: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return _registry(request)
+
+    transport = httpx.MockTransport(respond)
+    assert checked_latest(transport=transport) == '1.0.0'
+    [request] = seen
+    assert str(request.url) == VERSION_CHECK_URL
+    pax = f'pydantic-ai-pax/{running().version}'
+    assert request.headers['user-agent'].startswith('pydantic-ai/')
+    # Pax is named because it's installed, last of the products, and the coding agent always ends the header.
+    assert request.headers['user-agent'].split()[-2:] == [pax, 'agent/codex']
+    # The banner reads what Pax found, and counts Pax's request as the day's check.
+    cache = json.loads(announced.read_text(encoding='utf-8'))
+    assert cache['latest'] == {'pydantic-ai': '99.0.0', 'pydantic-ai-harness': '98.0.0'}
+    assert version_check.start_version_check(version_check.read_cache()) is None
+
+    # Every other lookup that day asks PyPI.
+    assert checked_latest(transport=transport) is None
+    assert len(seen) == 1
+
+
+def test_checked_latest_never_asks_before_the_check_is_announced(version_check_cache: Path) -> None:
+    """Not a VCR test: what's pinned is that no request is made, before and after a banner checked today."""
+    transport = httpx.MockTransport(lambda request: pytest.fail(f'asked {request.url}'))
+    assert checked_latest(transport=transport) is None
+    assert not version_check_cache.exists()
+    # Nor after a banner made the day's check.
+    version_check_cache.parent.mkdir(parents=True)
+    version_check_cache.write_text(json.dumps({'checked_at': time.time(), 'latest': {}}), encoding='utf-8')
+    assert checked_latest(transport=transport) is None
+
+
+@pytest.mark.parametrize(
+    'endpoint',
+    [
+        pytest.param(httpx.Response(503), id='unavailable'),
+        pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-slim': {'latest': '2.70.0'}}}), id='no-pax'),
+        pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-pax': {'latest': '1.0\x1b[31m'}}}), id='unsafe'),
+        pytest.param(httpx.Response(200, json={'pypi': {'pydantic-ai-pax': {'latest': '1.0.0b2'}}}), id='pre-release'),
+        pytest.param(httpx.Response(200, text='not json'), id='not-json'),
+    ],
+)
+@pytest.mark.usefixtures('announced')
+def test_checked_latest_falls_back_to_pypi(endpoint: httpx.Response) -> None:
+    """Not a VCR test: the live endpoint can't be made to fail, omit Pax, or send terminal escapes on demand."""
+    assert checked_latest(transport=httpx.MockTransport(lambda request: endpoint)) is None
+
+
+@pytest.mark.parametrize(
+    ('checked', 'hint'),
+    [('0.60.0', '0.60.0'), ('0.50.0', '0.53.0'), (None, '0.53.0')],
+    ids=['newer', 'lagging', 'unchecked'],
+)
+async def test_only_the_status_row_uses_the_version_check(checked: str | None, hint: str) -> None:
+    """The endpoint can lag PyPI just after a release, so `/update` always installs PyPI's newest.
+
+    Not a VCR test: `checked` and `fetch` are injected to assert which lookup the status row and `/update` each
+    use; no request is made.
+    """
+    current = Installed(version='0.50.0', tool=True)
+    updates, _ = _updates(['stable'], current=current, fetch=lambda _: '0.53.0', uv=None)
+    updates.checked = lambda: checked
+    assert updates.segment() == f'update {hint}: /update'
+    # A source checkout's About Pax lookup never asks the version check.
+    source, _ = _updates(['stable'], current=Installed(version='0.50.0'), fetch=lambda _: '0.53.0')
+    source.checked = lambda: pytest.fail('a source checkout asked the version check')
+    assert source.check() is not None
+    updates.checked = lambda: pytest.fail('`/update` asked the version check')
+    assert 'pydantic-ai-pax==0.53.0' in await updates.command([])
 
 
 def test_bleeding_url() -> None:
@@ -435,6 +557,24 @@ def test_segment_is_quiet_offline_and_outside_uv_tool() -> None:
     assert updates.segment() == ''
     source, _ = _updates(['main'], current=Installed(version='0.52.0'), fetch=offline)
     assert source.segment() == ''
+
+
+@pytest.mark.parametrize('variable', ['PYDANTIC_AI_NO_VERSION_CHECK', 'DO_NOT_TRACK'])
+def test_segment_never_checks_when_the_version_check_is_off(monkeypatch: pytest.MonkeyPatch, variable: str) -> None:
+    """Not a VCR test: the opt-out is set in the environment, and the point is that no lookup is made at all."""
+    fetched: list[UpdateChannel] = []
+
+    def fetch(channel: UpdateChannel) -> str:
+        fetched.append(channel)
+        return NEWER
+
+    monkeypatch.setenv(variable, '1')
+    updates, _ = _updates(['stable'], current=TOOL, fetch=fetch)
+    assert updates.segment() == ''
+    assert fetched == []
+    # Asking for it, as the About Pax menu does, still looks.
+    assert updates.check() is not None
+    assert fetched == ['stable']
 
 
 def test_segment_ignores_a_result_for_another_channel() -> None:
@@ -903,6 +1043,7 @@ async def test_update_in_a_pydantic_clai2_environment_restarts_as_pax_with_the_s
 
     monkeypatch.setattr(session_runtime, 'Updates', build)
     inputs(monkeypatch, ['hello', '/update now', '/exit'])
+    resumable: list[tuple[str, Path]] = []
     with pytest.raises(Relaunch) as raised:
         await chat(
             Agent(TestModel()),
@@ -910,7 +1051,9 @@ async def test_update_in_a_pydantic_clai2_environment_restarts_as_pax_with_the_s
             settings=Settings(model='test', update_channel='main'),
             console=Console(file=StringIO(), width=200),
             store=SettingsStore(),
+            on_resumable_exit=lambda session_id, folder: resumable.append((session_id, folder)),
         )
+    assert resumable == [], 'the restarted Pax continues the session'
     [command] = ran
     assert command[-1] == 'pydantic-ai-pax'
     relaunch = raised.value
@@ -1348,7 +1491,7 @@ def test_cli_execs_the_new_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 
 def test_cli_execs_the_new_build_with_resolved_agent_spec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A relative `--agent` spec path is resolved at launch so `/update` finds it from a `--worktree` checkout."""
+    """A relative `--agent` spec path is resolved at launch so `/update` finds it from another folder."""
     spec = tmp_path / 'agent.yml'
     spec.write_text('model: test\n', encoding='utf-8')
     other = tmp_path / 'worktree'
@@ -1921,3 +2064,65 @@ def test_help_lists_update(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
     text = ' '.join(capsys.readouterr().out.split())
     assert 'acp, config, plugins, sessions, and update are subcommands' in text
     assert '--update' in text
+
+
+def _welcome() -> str:
+    output = StringIO()
+    print_welcome(ProjectSettings(), Console(file=output, width=300))
+    return output.getvalue()
+
+
+def test_first_launch_announces_the_version_check(monkeypatch: pytest.MonkeyPatch, version_check_cache: Path) -> None:
+    """Not a VCR test: what's pinned is the launch banner and when the update status asks the endpoint, across launches."""
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return _registry(request)
+
+    transport = httpx.MockTransport(respond)
+    # Before any banner announced it, the check is never made.
+    assert checked_latest(transport=transport) is None
+
+    assert _welcome().count(version_check.ANNOUNCEMENT) == 1
+    assert json.loads(version_check_cache.read_text(encoding='utf-8')) == {'checked_at': None, 'latest': {}}
+    # `/clear` shows the welcome again, without the announcement, and the launch that announced never checks.
+    assert version_check.ANNOUNCEMENT not in _welcome()
+    assert checked_latest(transport=transport) is None
+    assert seen == []
+
+    # The next launch makes the check, and doesn't announce it again.
+    monkeypatch.setattr(version_check, '_announced_here', threading.Event())
+    assert version_check.ANNOUNCEMENT not in _welcome()
+    assert checked_latest(transport=transport) == '1.0.0'
+    assert seen == [VERSION_CHECK_URL]
+
+
+@pytest.mark.parametrize('variable', ['PYDANTIC_AI_NO_VERSION_CHECK', 'DO_NOT_TRACK'])
+def test_version_check_opt_outs_suppress_the_announcement(
+    monkeypatch: pytest.MonkeyPatch, version_check_cache: Path, variable: str
+) -> None:
+    """Not a VCR test: what's pinned is that nothing is announced, written or requested from Pydantic."""
+    monkeypatch.setenv(variable, '1')
+    transport = httpx.MockTransport(lambda request: pytest.fail(f'asked {request.url}'))
+
+    assert version_check.ANNOUNCEMENT not in _welcome()
+    assert not version_check_cache.exists()
+    assert checked_latest(transport=transport) is None
+
+
+def test_announcement_shows_even_when_it_cannot_be_remembered(
+    monkeypatch: pytest.MonkeyPatch, version_check_cache: Path
+) -> None:
+    """Not a VCR test: an unwritable cache can't be recorded, so the check it announces is never made."""
+    monkeypatch.setattr(version_check, '_write_cache', Mock(side_effect=OSError('read-only')))
+    assert version_check.ANNOUNCEMENT in _welcome()
+    assert not version_check_cache.exists()
+    # Shown once per process, not again on `/clear`.
+    assert version_check.ANNOUNCEMENT not in _welcome()
+
+    transport = httpx.MockTransport(lambda request: pytest.fail(f'asked {request.url}'))
+    assert checked_latest(transport=transport) is None
+    # Nor does a later launch: with nothing remembered, no banner has announced the check.
+    monkeypatch.setattr(version_check, '_announced_here', threading.Event())
+    assert checked_latest(transport=transport) is None

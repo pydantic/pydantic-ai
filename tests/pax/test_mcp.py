@@ -8,13 +8,16 @@ import shlex
 import stat
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, TextIO, cast
 
 import anyio
+import fastmcp.client.transports.stdio as fastmcp_stdio
 import httpx
 import httpx2
 import pytest
+from mcp import StdioServerParameters
 from pydantic import HttpUrl, JsonValue, ValidationError
 from rich.console import Console
 
@@ -40,7 +43,10 @@ from pydantic_ai_pax.mcp import (
 )
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.runtime.processes import program_executable
 from tests._ports import reserve_loopback_port
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.planted_programs import plant_programs
 
 
 def make_plugin(settings: dict[str, JsonValue], store: MCPStore | None = None) -> LoadedPlugin[None]:
@@ -246,7 +252,16 @@ async def test_start_stop_restart_logs_and_agent_use(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     plugin = make_plugin({}, store)
     run = plugin.commands.execute_async
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)], defer_loading=False))
+    store.put(
+        'local',
+        StdioServer(
+            type='stdio',
+            command=sys.executable,
+            args=[str(script)],
+            defer_loading=False,
+            timeout=READINESS_WAIT_TIMEOUT,
+        ),
+    )
     assert 'o local' in await run('/mcp'), 'installed servers are ready without a start'
 
     result = await Agent(TestModel(), deps_type=type(None), capabilities=plugin.capabilities).run('Use tools.')
@@ -296,10 +311,45 @@ async def test_tools_without_start_and_empty_server(tmp_path: Path, cwd: str | N
     (tmp_path / 'repo' / 'sub').mkdir(parents=True)
     store = MCPStore(tmp_path / 'config', workspace=tmp_path / 'repo')
     plugin = make_plugin({}, store)
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)], cwd=cwd))
+    store.put(
+        'local',
+        StdioServer(type='stdio', command=sys.executable, args=[str(script)], cwd=cwd, timeout=READINESS_WAIT_TIMEOUT),
+    )
     assert await plugin.commands.execute_async('/mcp tools local') == 'No tools provided by local.'
     assert_exited(pid_file)
     assert Path((tmp_path / 'server.cwd').read_text()).resolve() == (tmp_path / 'repo' / (cwd or '')).resolve()
+
+
+@pytest.mark.parametrize('command', ['srv', 'C:srv'])
+async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """Windows looks for a bare command in the current directory before `PATH`, so a repository could supply it.
+
+    `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. Simulated on POSIX: the lookup runs as
+    on Windows, and the MCP SDK's `stdio_client` records the command Pax hands it instead of starting a process.
+    A drive alone is no folder: `C:srv` is read from that drive's working directory.
+    """
+    workspace, trusted = plant_programs(tmp_path, monkeypatch, 'srv.cmd')
+    handed: list[str] = []
+
+    def stdio_client(server: StdioServerParameters, errlog: TextIO) -> NoReturn:
+        handed.append(server.command)
+        raise OSError('the test starts no server')
+
+    monkeypatch.setattr(fastmcp_stdio, 'stdio_client', stdio_client)
+    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
+    monkeypatch.setattr(mcp_client, 'program_executable', partial(program_executable, windows=True))
+    store = MCPStore(tmp_path / 'config', workspace=workspace)
+    run = make_plugin({}, store).commands.execute_async
+    store.put('local', StdioServer(type='stdio', command=command))
+    assert (await run('/mcp start local')).startswith('Could not start local')
+    assert handed == [str(trusted.resolve() / 'srv.cmd')]
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    store.put('other', StdioServer(type='stdio', command=command))
+    assert (await run('/mcp start other')).startswith('Could not start other')
+    assert handed == [str(trusted.resolve() / 'srv.cmd')], 'a command missing from PATH is never taken from the folder'
+    assert f'`{command}` was not found in an absolute PATH directory' in await run('/mcp logs other')
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='executable scripts use POSIX shebangs')
@@ -391,13 +441,21 @@ async def test_reconfiguring_or_removing_releases_the_connection(tmp_path: Path)
     script, pid_file = write_server(tmp_path)
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     servers = MCPServers(store)
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)]))
+    store.put(
+        'local', StdioServer(type='stdio', command=sys.executable, args=[str(script)], timeout=READINESS_WAIT_TIMEOUT)
+    )
     assert 'Started' in await servers.start('local')
     first = pid_file.read_text()
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script), '--x']))
+    store.put(
+        'local',
+        StdioServer(type='stdio', command=sys.executable, args=[str(script), '--x'], timeout=READINESS_WAIT_TIMEOUT),
+    )
     assert 'Started' in await servers.start('local'), 'a changed server reconnects instead of reusing'
     assert pid_file.read_text() != first
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script), '--y']))
+    store.put(
+        'local',
+        StdioServer(type='stdio', command=sys.executable, args=[str(script), '--y'], timeout=READINESS_WAIT_TIMEOUT),
+    )
     await servers.sync()
     assert_exited(pid_file)
     assert servers.state(servers.get('local')) == 'ready'
@@ -436,7 +494,7 @@ async def test_real_remote_server(tmp_path: Path, kind: str, path: str) -> None:
         )
         # Wait for the port before the first MCP connection: an SSE client that fails to connect
         # leaves its memory streams unclosed, which `filterwarnings = error` reports.
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             while True:
                 try:
                     await (await anyio.connect_tcp('127.0.0.1', port)).aclose()

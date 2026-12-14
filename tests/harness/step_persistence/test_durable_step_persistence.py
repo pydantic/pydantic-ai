@@ -301,3 +301,53 @@ async def test_dbos_replay_keeps_a_retried_tool_call_failed(dbos: DBOS) -> None:
     assert await store.list_unresolved_tool_effects(run_id=run.run_id) == []
     assert await store.get_tool_effect(run_id=run.run_id, tool_call_id='call-1') == effect
     assert await store.list_events(run_id=run.run_id) == events
+
+
+@pytest.mark.moves_cache_prefix(
+    reason='mutates the first user request in place so the forked run can be distinguished from the later checkpoint'
+)
+async def test_dbos_fork_does_not_copy_messages_from_a_later_checkpoint(dbos: DBOS, tmp_path: Path) -> None:
+    """A DBOS fork replaying an earlier step must not reuse refs from the original run's later checkpoint."""
+    store = SqliteStepStore(database=str(tmp_path / 'steps.sqlite'), media_store=None)
+    agent = Agent(
+        FunctionModel(lookup_twice),
+        name='fork_incremental_step_persistence',
+        deps_type=type(None),
+        capabilities=[StepPersistence[None](store=store, run_id='shared-run'), DBOSDurability[None]()],
+    )
+    forking = False
+
+    @agent.tool
+    def lookup(ctx: RunContext[None], q: str) -> str:
+        if q == 'y':
+            if forking:
+                raise RuntimeError('fork diverged')
+            first = ctx.messages[0]
+            assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
+            first.parts[0].content = 'later-secret'
+        return q
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        return (await agent.run('start')).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await run_workflow() == 'done'
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    save_steps = [step for step in steps if step['function_name'].endswith('.save_snapshot')]
+    assert len(save_steps) >= 2
+
+    forking = True
+    # Fork right after the first saved checkpoint (`'start'`), while the store caches the later `'later-secret'` save.
+    fork = await dbos.fork_workflow_async(workflow_id, save_steps[0]['function_id'] + 1)
+    with pytest.raises(RuntimeError, match='fork diverged'):
+        await fork.get_result()
+
+    interrupted = [
+        s for s in await store.list_snapshots(run_id='shared-run', include_interrupted=True) if s.state == 'interrupted'
+    ]
+    assert len(interrupted) == 1
+    first = interrupted[0].messages[0]
+    assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
+    assert first.parts[0].content == 'start'

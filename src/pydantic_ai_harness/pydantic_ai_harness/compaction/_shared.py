@@ -1,24 +1,21 @@
 """Shared utilities for the compaction capabilities.
 
-Token estimation, the `CompactionStrategy` protocol, tool-pair-safe cutoff logic, first-user
-preservation, and in-place tool-result clearing -- anything used by more than one capability.
+Token estimation, tool-pair-safe cutoff logic, first-user lookup, and in-place tool-result
+clearing -- anything used by more than one capability.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, fields, replace
 from typing import (
     TYPE_CHECKING,
     Literal,
     NamedTuple,
-    Protocol,
-    Self,
     TypeAlias,
     TypeGuard,
-    runtime_checkable,
 )
 
 from pydantic_ai._token_estimate import (
@@ -28,11 +25,9 @@ from pydantic_ai._token_estimate import (
     estimate_message_tokens as estimate_message_tokens,
     estimate_text_tokens as estimate_text_tokens,
     estimate_token_count as estimate_token_count,
-    has_context_usage_anchor as has_context_usage_anchor,
     has_reported_usage,
 )
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     DataCapabilityPart,
     LoadCapabilityCallPart,
@@ -51,93 +46,24 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import AbstractModel, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._provenance import harness_origin
+from pydantic_ai_harness._typeguards import is_object_dict
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from pydantic_ai_harness.compaction._pinning import is_pinned
-from pydantic_ai_harness.compaction._receipts import (
-    RECEIPT_EVENT_NAME,
-    drain_receipts,
-    is_receipt_part,
-    open_receipt_scope,
-    record_receipt,
-    reset_receipt_scope,
-)
+from pydantic_ai_harness.compaction._receipts import is_receipt_part
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 
 if TYPE_CHECKING:
     from opentelemetry.util.types import AttributeValue
 
-    from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+    from pydantic_ai.models import ModelRequestContext
 
 # ---------------------------------------------------------------------------
 # Token estimation
 # ---------------------------------------------------------------------------
 
-_COMPACTION_RECLAIM: ContextVar[tuple[str | None, int, int] | None] = ContextVar(
-    'pydantic_ai_harness.compaction.reclaim', default=None
-)
-"""`(run_id, run_step, reclaimed)`: heuristic reclaim from compaction earlier in this request's hook chain.
-
-Keyed by the request (`run_step` advances once per model request) rather than by request-context
-identity: strategies return `replace()` copies of the context, so an identity key would have to be
-re-attached at every hop, and a strategy that forgot would silently drop the correction.
-"""
-
-
-def reset_compaction_reclaim() -> None:
-    """Start a run without corrections inherited from a previous invocation."""
-    _COMPACTION_RECLAIM.set(None)
-
-
-def record_compaction_reclaim(ctx: RunContext[AgentDepsT], before: int, after: int) -> None:
-    """Record a conservative correction for a later usage reporter in this hook chain."""
-    previous = _COMPACTION_RECLAIM.get()
-    reclaimed = max(before - after, 0)
-    if previous is not None and previous[:2] == (ctx.run_id, ctx.run_step):
-        reclaimed += previous[2]
-    _COMPACTION_RECLAIM.set((ctx.run_id, ctx.run_step, reclaimed))
-
-
-def get_compaction_reclaim(ctx: RunContext[AgentDepsT]) -> int:
-    """Return the reclaim recorded for this request, or 0 for one left over from another."""
-    previous = _COMPACTION_RECLAIM.get()
-    if previous is None or previous[:2] != (ctx.run_id, ctx.run_step):
-        return 0
-    return previous[2]
-
-
-def exceeds(
-    messages: Sequence[ModelMessage],
-    max_messages: int | None,
-    max_tokens: int | None,
-    tokenizer: Callable[[str], int] | None,
-    *,
-    model_request_parameters: ModelRequestParameters | None = None,
-) -> bool:
-    """Return True if *messages* exceeds either configured size threshold."""
-    if max_messages is not None and len(messages) > max_messages:
-        return True
-    if (
-        max_tokens is not None
-        and estimate_context_tokens(messages, tokenizer, model_request_parameters=model_request_parameters) > max_tokens
-    ):
-        return True
-    return False
-
-
 # ---------------------------------------------------------------------------
 # Token triggers
 # ---------------------------------------------------------------------------
-
-
-def require_trigger(
-    strategy: str, max_messages: int | None, max_tokens: int | None, max_fraction: float | None
-) -> None:
-    """Reject *strategy* registered on an agent without a trigger, where its request hook would never compact."""
-    if max_messages is None and max_tokens is None and max_fraction is None:
-        raise UserError(
-            f'`{strategy}` registered as a capability needs one of max_messages, max_tokens, or max_fraction. '
-            'Without a trigger it only runs when its `compact` is called, as a `TieredCompaction` tier does.'
-        )
 
 
 def validate_token_trigger(
@@ -248,7 +174,7 @@ def resolve_token_trigger(
 BackgroundOutcome: TypeAlias = Literal['used', 'stale', 'failed']
 """What became of a background compaction when the chain was due: recorded on the `compact_messages` span."""
 
-_SPAN_NAME = 'compact_messages'
+SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
 goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
 
@@ -264,6 +190,18 @@ def record_span_attributes(attributes: Mapping[str, AttributeValue]) -> None:
     pending = _pending_span_attributes.get()
     if pending is not None:
         pending.update(attributes)
+
+
+def pending_span_attributes() -> Token[dict[str, AttributeValue] | None]:
+    """Start collecting the attributes `record_span_attributes` records, for a span emitted afterwards."""
+    return _pending_span_attributes.set({})
+
+
+def reset_pending_span_attributes(token: Token[dict[str, AttributeValue] | None]) -> dict[str, AttributeValue]:
+    """Stop collecting span attributes, returning what was recorded since `pending_span_attributes`."""
+    recorded = _pending_span_attributes.get() or {}
+    _pending_span_attributes.reset(token)
+    return recorded
 
 
 def _history_changed(before: list[ModelMessage], after: list[ModelMessage]) -> bool:
@@ -306,18 +244,15 @@ async def compact_with_span(
         background: What became of a background compaction, recorded as `compaction.background`
             when there was one.
     """
-    token = open_receipt_scope()
     recorded_attributes: dict[str, AttributeValue] = {}
     attributes_token = _pending_span_attributes.set(recorded_attributes)
     try:
         compacted = await compact()
-        receipts = drain_receipts()
     finally:
         _pending_span_attributes.reset(attributes_token)
-        reset_receipt_scope(token)
     if not _history_changed(messages, compacted):
         return messages
-    with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
         if span.is_recording():
             span.set_attributes(
                 {
@@ -335,16 +270,6 @@ async def compact_with_span(
             if background is not None:
                 span.set_attribute('compaction.background', background)
             span.set_attributes(recorded_attributes)
-            for receipt in receipts:
-                attributes = {
-                    'compaction.receipt.strategy': receipt.strategy,
-                    'compaction.receipt.messages_dropped': receipt.dropped_messages,
-                    'compaction.receipt.tokens_dropped': receipt.dropped_tokens,
-                    'compaction.receipt.by': receipt.by,
-                }
-                if receipt.handle is not None:
-                    attributes['compaction.receipt.handle'] = receipt.handle
-                span.add_event(RECEIPT_EVENT_NAME, attributes)
     return compacted
 
 
@@ -358,7 +283,7 @@ def record_failed_compaction(
     tokenizer: Callable[[str], int] | None = None,
 ) -> None:
     """Emit a `compact_messages` span recording a compaction attempt that raised *error* and was skipped."""
-    with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
         span.set_attributes(
             {
                 'compaction.strategy': strategy,
@@ -370,98 +295,13 @@ def record_failed_compaction(
         )
 
 
-async def compact_if_smaller(
-    ctx: RunContext[AgentDepsT],
-    *,
-    strategy: str,
-    messages: list[ModelMessage],
-    compact: Callable[[], Awaitable[list[ModelMessage]]],
-    tokenizer: Callable[[str], int] | None = None,
-    skip_on: tuple[type[Exception], ...] = (),
-) -> list[ModelMessage] | None:
-    """Run *compact*, and return `None` when its result is not estimated smaller than *messages*.
-
-    Automatic compaction runs to make the request smaller, so a result that isn't is rejected: the
-    receipts the attempt recorded are discarded with it, and a `compact_messages` span with
-    `compaction.skipped='not_smaller'` records the attempt's estimated size. A result that is smaller,
-    or the unchanged history, is returned, and its receipts reach the enclosing `compact_with_span`.
-
-    An exception in *skip_on* rejects the attempt the same way, recorded as
-    `compaction.skipped='summary_failed'` with its `error.type`.
-    """
-    token = open_receipt_scope()
-    try:
-        compacted = await compact()
-        receipts = drain_receipts()
-    except skip_on as error:
-        with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
-            span.set_attributes(
-                {
-                    'compaction.strategy': strategy,
-                    'compaction.skipped': 'summary_failed',
-                    'error.type': f'{type(error).__module__}.{type(error).__qualname__}',
-                    'compaction.messages_before': len(messages),
-                    'compaction.tokens_before': estimate_token_count(messages, tokenizer),
-                }
-            )
-        return None
-    finally:
-        reset_receipt_scope(token)
-    if _history_changed(messages, compacted):
-        tokens_before = estimate_token_count(messages, tokenizer)
-        tokens_after = estimate_token_count(compacted, tokenizer)
-        if tokens_after >= tokens_before:
-            with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
-                span.set_attributes(
-                    {
-                        'compaction.strategy': strategy,
-                        'compaction.skipped': 'not_smaller',
-                        'compaction.messages_before': len(messages),
-                        'compaction.messages_after': len(compacted),
-                        'compaction.tokens_before': tokens_before,
-                        'compaction.tokens_after': tokens_after,
-                    }
-                )
-            return None
-    for receipt in receipts:
-        record_receipt(receipt)
-    return compacted
-
-
-# ---------------------------------------------------------------------------
-# Compaction strategy protocol
-# ---------------------------------------------------------------------------
-
-
-@runtime_checkable
-class SupportsFocus(Protocol):
-    """A strategy whose output can be steered toward a topic.
-
-    Only a strategy that *writes* something -- a summary -- can be focused. One that drops or
-    blanks content by rule has nothing to steer, so `compact_now` passes a focus it cannot
-    honour over rather than rejecting it. A composing strategy is focusable when any strategy
-    it wraps is, so the hint reaches the tier that writes the prose.
-    """
-
-    def with_focus(self, focus: str) -> Self:
-        """Return a copy of this strategy that prioritizes `focus`."""
-        ...  # pragma: no cover
-
-
-class CompactionStrategy(Protocol[AgentDepsT]):
-    """A history transform that can be used standalone or as a `TieredCompaction` tier.
-
-    `compact` applies the transform *unconditionally* (the trigger check lives in the
-    capability's `before_model_request`).  A strategy that composes others may define its own
-    stop condition instead -- `TieredCompaction` escalates only until the history fits its
-    target.  Implementations must preserve tool-call / tool-return pairing.
-    """
-
-    async def compact(
-        self,
-        messages: list[ModelMessage],
-        ctx: RunContext[AgentDepsT],
-    ) -> list[ModelMessage]: ...  # pragma: no cover
+def strategy_id(strategy: object) -> str:
+    """The stable identifier *strategy*'s span attributes, receipts and compaction records carry."""
+    declared = getattr(strategy, 'strategy_id', None)
+    if isinstance(declared, str) and declared:
+        return declared
+    name = type(strategy).__name__.removesuffix('Compaction') or type(strategy).__name__
+    return ''.join(f'_{c.lower()}' if c.isupper() else c for c in name).lstrip('_')
 
 
 # ---------------------------------------------------------------------------
@@ -523,6 +363,11 @@ def _replies_to(message: ModelMessage, call_ids: set[str]) -> bool:
     )
 
 
+def _ends_with_empty_request(messages: Sequence[ModelMessage]) -> bool:
+    """Whether *messages* ends with a request with no parts, as core's `compact_history` adds for the next turn."""
+    return len(messages) > 1 and isinstance(last := messages[-1], ModelRequest) and not last.parts
+
+
 def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
     """Find a cutoff index that keeps *keep* tail messages without splitting tool pairs.
 
@@ -531,6 +376,10 @@ def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
     The tail also reaches back to the latest response when it names a workspace, as the next run
     finds its workspace there.
     """
+    if _ends_with_empty_request(messages):
+        # Compacting between turns, core adds the request being answered with no parts: the newest message kept
+        # is the one before it, as in the run that continues the history.
+        return find_safe_cutoff(messages[:-1], keep)
     keep = max(keep, 1)
     if len(messages) <= keep:
         return 0
@@ -540,6 +389,11 @@ def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
         if _is_safe_cutoff(messages, index):
             return index
     return 0  # pragma: no cover
+
+
+def safe_cutoff_from(messages: list[ModelMessage], start: int) -> int:
+    """The first cutoff at or after *start* that doesn't split a tool pair, or `len(messages)` when there's none."""
+    return next((index for index in range(start, len(messages)) if _is_safe_cutoff(messages, index)), len(messages))
 
 
 def _keeping_workspace(messages: list[ModelMessage], cutoff: int) -> int:
@@ -554,6 +408,14 @@ def _keeping_workspace(messages: list[ModelMessage], cutoff: int) -> int:
         if isinstance(message, ModelResponse):
             return index if index < cutoff and message.workspace_ref is not None else cutoff
     return cutoff
+
+
+def leaves_out_workspace(messages: list[ModelMessage], cutoff: int) -> bool:
+    """Whether a cut at *cutoff* leaves out the latest response when it names a workspace.
+
+    A cutoff moved past a provider's compaction in that response does, and the next run would lose its workspace.
+    """
+    return _keeping_workspace(messages, cutoff) < cutoff
 
 
 def _include_tool_dependencies(messages: list[ModelMessage], cutoff: int) -> int:
@@ -617,6 +479,8 @@ def find_token_cutoff(
     target retains the legacy behavior below. Either way the suffix also reaches back to the latest
     response when it names a workspace, as the next run finds its workspace there.
     """
+    if _ends_with_empty_request(messages):
+        return find_token_cutoff(messages[:-1], target_tokens, tokenizer)
     if has_reported_usage(messages):
         counts = estimate_message_tokens(messages, tokenizer)
 
@@ -806,29 +670,6 @@ def find_first_user_message(messages: list[ModelMessage]) -> ModelRequest | None
     return None
 
 
-def prepend_first_user_message(
-    original: list[ModelMessage],
-    cutoff: int,
-    trimmed: list[ModelMessage],
-) -> list[ModelMessage]:
-    """Ensure the first user message from *original* appears in *trimmed*.
-
-    If the first `ModelRequest` containing a `UserPromptPart` in *original*
-    was discarded (its index is before *cutoff*) and is not already in *trimmed*,
-    prepend it. Harness data merged into that request, such as a `SubAgents` task
-    report delivered with the user's prompt, is left out: it isn't the user's turn,
-    and keeping it would hold it outside the window on every run.
-    """
-    first = find_first_user_message(original)
-    if first is None:
-        return trimmed
-    index = original.index(first)
-    if index < cutoff and first not in trimmed:
-        genuine = [part for part in first.parts if not is_harness_data(part)]
-        return [first if len(genuine) == len(first.parts) else replace(first, parts=genuine), *trimmed]
-    return trimmed
-
-
 # ---------------------------------------------------------------------------
 # Tool-pair inspection and in-place clearing
 # ---------------------------------------------------------------------------
@@ -968,7 +809,7 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
     -- so they are left alone, even when the placeholder happens to fit their shape.
 
     The cleared part is marked in its `metadata` when that is `None` or a `dict`, so
-    `is_cleared_return` recognizes it without trusting its model-visible content. A typed part with
+    `has_cleared_mark` recognizes it without trusting its model-visible content. A typed part with
     other metadata can't be marked, so it isn't cleared.
     """
     if not _has_clearable_type(part):
@@ -978,13 +819,51 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
     if metadata is None:
         metadata = {CLEARED_TOOL_RESULT_METADATA: True}
     elif is_str_dict(metadata):
-        metadata = {**metadata, CLEARED_TOOL_RESULT_METADATA: True}
+        metadata = {**_with_cleared_nested_returns(metadata), CLEARED_TOOL_RESULT_METADATA: True}
     elif not is_plain:
-        # `is_cleared_return` only falls back to the content for plain parts, so a cleared typed part
-        # without the mark would go unrecognized, and `ClearToolResults` would count from the start of
-        # history again on every request.
+        # Only a plain part's clear is recognized by its content, so a cleared typed part without the mark
+        # would go unrecognized.
         return None
     return replace(part, content=placeholder, metadata=metadata)
+
+
+_NESTED_RETURN_CLEARED = '[cleared with the enclosing result]'
+"""Content of each nested return in a cleared Code Mode `run_code` result's `metadata['tool_returns']`."""
+
+
+def _with_cleared_nested_returns(metadata: dict[str, object]) -> dict[str, object]:
+    """*metadata* with the nested returns a Code Mode `run_code` result keeps under `tool_returns` cleared too.
+
+    The model never sees them, but they hold every nested call's full result. Each is a `ToolReturnPart` in
+    memory, or a dict after a JSON round trip; either way only its content is replaced, with a fixed marker
+    rather than the carrier's placeholder, so a pruned result's summary isn't copied into each.
+    """
+    returns = metadata.get('tool_returns')
+    if metadata.get('code_mode') is not True or not is_object_dict(returns):
+        return metadata
+    cleared: dict[object, object] = {}
+    for key, nested in returns.items():
+        if _is_tool_return(nested):
+            cleared[key] = _cleared_nested(nested)
+        elif is_str_dict(nested):
+            entry = {**nested, 'content': _NESTED_RETURN_CLEARED}
+            entry.pop('content_file_digests', None)
+            cleared[key] = entry
+        else:
+            cleared[key] = nested
+    return {**metadata, 'tool_returns': cleared}
+
+
+def _cleared_nested(part: ToolReturnPart) -> ToolReturnPart:
+    """*part* with the marker as content; a typed part whose content has a declared shape becomes a plain one."""
+    if _has_clearable_type(part):
+        return replace(part, content=_NESTED_RETURN_CLEARED)
+    plain = {f.name: getattr(part, f.name) for f in fields(ToolReturnPart) if f.name != 'content'}
+    return ToolReturnPart(**plain, content=_NESTED_RETURN_CLEARED)
+
+
+def _is_tool_return(value: object) -> TypeGuard[ToolReturnPart]:
+    return isinstance(value, ToolReturnPart)
 
 
 def has_cleared_mark(part: ToolReturnPart) -> bool:
@@ -992,31 +871,16 @@ def has_cleared_mark(part: ToolReturnPart) -> bool:
     return is_str_dict(part.metadata) and part.metadata.get(CLEARED_TOOL_RESULT_METADATA) is True
 
 
-def is_cleared_return(part: ToolReturnPart, placeholder: str) -> bool:
-    """Whether a compaction using *placeholder* cleared *part*.
-
-    The content must be *placeholder*, so another strategy's clears, which use their own placeholder,
-    don't count. A typed result must also carry the mark `cleared_return` leaves in its metadata, as
-    its content is the tool's output and may equal the placeholder by coincidence. A plain
-    `ToolReturnPart` counts without the mark: histories cleared before the mark existed only ever
-    cleared plain parts.
-    """
-    if str(part.content) != placeholder:
-        return False
-    return type(part) is ToolReturnPart or has_cleared_mark(part)
+def _is_code_mode_result(part: ToolReturnPart) -> bool:
+    return is_str_dict(part.metadata) and part.metadata.get('code_mode') is True
 
 
 PLACEHOLDER_FUNCTION_METADATA = 'pydantic-ai-harness.compaction.cleared-by-placeholder-function.v1'
 """Model-invisible `ToolReturnPart.metadata` key marking a result cleared with a placeholder function.
 
 Set next to `CLEARED_TOOL_RESULT_METADATA`, which other strategies set too: a function's output differs
-per result, so this key is what tells `ClearToolResults` which cleared results are its own.
+per result, so this key tells a result `ClearToolResults` cleared with one apart from other strategies' clears.
 """
-
-
-def is_cleared_by_placeholder_function(part: ToolReturnPart) -> bool:
-    """Whether a compaction with a placeholder function cleared *part*."""
-    return is_str_dict(part.metadata) and part.metadata.get(PLACEHOLDER_FUNCTION_METADATA) is True
 
 
 def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPart], str]) -> ToolReturnPart | None:
@@ -1025,15 +889,27 @@ def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPar
     A string placeholder recognizes its own clears by their content, as it always has. A function's
     output differs per part, so its clears are recognized by their metadata marks instead, and a part
     whose metadata can't hold them is left alone: clearing it again would call the placeholder on its
-    own output.
+    own output. An already cleared `run_code` result whose nested returns an older version left in place
+    only gets those cleared.
     """
     if isinstance(placeholder, str):
-        return cleared_return(part, placeholder) if str(part.content) != placeholder else None
+        done = str(part.content) == placeholder and (has_cleared_mark(part) or not _is_code_mode_result(part))
+        return _with_nested_cleared(part) if done else cleared_return(part, placeholder)
     metadata: object = {} if part.metadata is None else part.metadata
-    if not is_str_dict(metadata) or has_cleared_mark(part) or not _has_clearable_type(part):
+    if not is_str_dict(metadata) or not _has_clearable_type(part):
         return None
+    if has_cleared_mark(part):
+        return _with_nested_cleared(part)
     marks = {CLEARED_TOOL_RESULT_METADATA: True, PLACEHOLDER_FUNCTION_METADATA: True}
-    return replace(part, content=placeholder(part), metadata={**metadata, **marks})
+    return replace(part, content=placeholder(part), metadata={**_with_cleared_nested_returns(metadata), **marks})
+
+
+def _with_nested_cleared(part: ToolReturnPart) -> ToolReturnPart | None:
+    """*part* with only its nested returns cleared, or `None` if there are none left to clear."""
+    if not is_str_dict(part.metadata):
+        return None
+    metadata = _with_cleared_nested_returns(part.metadata)
+    return None if metadata == part.metadata else replace(part, metadata=metadata)
 
 
 def rebuild_with_cleared(
@@ -1083,6 +959,17 @@ def _clear_returns(
         else:
             request_parts.append(part)
     return replace(message, parts=request_parts) if changed else message
+
+
+def cleared_count(messages: Sequence[ModelMessage], cleared: Sequence[ModelMessage]) -> int:
+    """How many tool results `rebuild_with_cleared` cleared in *messages* to make *cleared*, position by position."""
+    return sum(
+        before is not after
+        for message, rebuilt in zip(messages, cleared)
+        if isinstance(message, ModelRequest) and message is not rebuilt
+        for before, after in zip(message.parts, rebuilt.parts)
+        if isinstance(before, ToolReturnPart)
+    )
 
 
 def replace_returns(messages: Sequence[ModelMessage], contents: Mapping[str, str]) -> list[ModelMessage]:

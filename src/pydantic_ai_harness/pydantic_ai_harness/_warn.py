@@ -106,13 +106,14 @@ def warn_class_renamed(old: str, new: str, module: str, *, new_module: str | Non
     )
 
 
-def warn_argument_renamed(owner: str, old: str, new: str, *, stacklevel: int = 3) -> None:
+def warn_argument_renamed(owner: str, old: str, new: str, *, note: str = '', stacklevel: int = 3) -> None:
     """Emit a `HarnessDeprecationWarning` that `<owner>(<old>=...)` is now `<owner>(<new>=...)`.
 
-    For an argument accepted under its old name as an alias of the new one.
+    For an argument accepted under its old name as an alias of the new one. `note` follows the new name, such as
+    a unit change.
     """
     warnings.warn(
-        f'`{owner}({old}=...)` has been renamed to `{owner}({new}=...)`. '
+        f'`{owner}({old}=...)` has been renamed to `{owner}({new}=...)`{note}. '
         'Update the call; this deprecated alias will be removed in a future release.',
         category=HarnessDeprecationWarning,
         stacklevel=stacklevel_past_positional_shim(stacklevel),
@@ -137,6 +138,12 @@ SET_WORKING_DIR_ON_THE_WORKSPACE = (
     "`LocalWorkspace('./repo')`."
 )
 """The fix for a removed working-directory argument, for `warn_argument_ignored`."""
+
+PASS_WORKING_DIR = (
+    "commands/paths start in the workspace's working directory; pass `working_dir='./repo'`, or set it on the "
+    "workspace, e.g. `LocalWorkspace('./repo')`."
+)
+"""`SET_WORKING_DIR_ON_THE_WORKSPACE` for a capability that takes `working_dir=`."""
 
 
 def warn_argument_ignored(owner: str, argument: str, fix: str, *, stacklevel: int = 4) -> None:
@@ -203,7 +210,16 @@ def stacklevel_past_positional_shim(stacklevel: int) -> int:
         if frame is None:  # pragma: no cover
             return stacklevel
         frame = frame.f_back
-    return stacklevel + 1 if frame is not None and frame.f_code in _SHIM_INIT_CODES else stacklevel
+    # Shims can stack, like `reject_trigger_fields`' wrapper around this one's.
+    while frame is not None and frame.f_code in _SHIM_INIT_CODES:
+        stacklevel += 1
+        frame = frame.f_back
+    return stacklevel
+
+
+def register_init_shim(code: CodeType) -> None:
+    """Register another `__init__` wrapper's code, so a warning raised under it blames the caller."""
+    _SHIM_INIT_CODES.add(code)
 
 
 def _wrap_init(cls: type, kept: tuple[str, ...], accepted: frozenset[str], old_order: tuple[str, ...]) -> None:
@@ -298,8 +314,7 @@ def _check_moved_arguments(
 ) -> None:
     """Raise the `TypeError` a call would get if the positional arguments for `names` were passed by keyword."""
     for name in names:
-        # Reached once #12997 removes a field from a positional slot.
-        if name not in accepted:  # pragma: no cover
+        if name not in accepted:
             other_than = f' other than {", ".join(f"`{p}`" for p in kept)}' if kept else ''
             raise TypeError(
                 f'{owner}() got a positional argument for `{name}`, which it no longer takes. '
@@ -316,5 +331,6 @@ def _warn_positional_arguments(owner: str, names: tuple[str, ...]) -> None:
         f'pass {"it" if len(names) == 1 else "them"} by keyword. '
         'Positional arguments will stop working in 1.0.',
         category=HarnessDeprecationWarning,
-        stacklevel=3,
+        # Past this shim, and any wrapping it, to the caller.
+        stacklevel=stacklevel_past_positional_shim(2),
     )

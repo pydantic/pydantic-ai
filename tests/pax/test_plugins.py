@@ -26,6 +26,7 @@ from pydantic_ai import (
     ToolDefinition,
 )
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, Hooks, ValidatedToolArgs, on_event
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_pax import Session, StreamRenderer, plugins as plugins_module
@@ -42,8 +43,13 @@ from pydantic_ai_pax.plugins import (
     Transcript,
     TurnEnd,
     TurnStart,
+    keys as plugin_keys,
     load_plugin,
+    menus as plugin_menus,
+    prepare_plugin,
 )
+from pydantic_ai_pax.plugins.loader import plugin_handles, plugin_summary
+from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 
 
@@ -167,7 +173,7 @@ def test_current_settings_reads_fresh_saved_settings() -> None:
 def test_a_plugin_that_overrides_nothing_contributes_nothing() -> None:
     loaded = load_plugin(Bare, host())
     assert loaded.capabilities == ()
-    assert loaded.summary() == 'nothing yet'
+    assert plugin_summary(loaded) == 'nothing yet'
     assert loaded.plugin.settings_menu() is None
     assert loaded.plugin.render(FunctionToolCallEvent(part=ToolCallPart(tool_name='shout', args={}))) is None
 
@@ -203,7 +209,7 @@ async def test_host_hooks_dispatch_by_event_type() -> None:
         await loaded.dispatch(event)
     assert seen == ['start:True', 'turn:hi', 'done:completed', 'end:eof']
     assert loaded.capabilities == ()
-    assert loaded.summary() == '4 hooks'
+    assert plugin_summary(loaded) == '4 hooks'
 
 
 def progress_events() -> tuple[TaskProgress, InstallProgress]:
@@ -226,6 +232,9 @@ def progress_events() -> tuple[TaskProgress, InstallProgress]:
     return TaskProgress(task=task), InstallProgress(stage='installing', target='1.2.3')
 
 
+MENU_INTERNAL = r'` is a `/plugins` menu internal and will be removed in 1\.0'
+
+
 async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
     seen: list[str] = []
 
@@ -237,12 +246,18 @@ async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
             seen.append(f'install:{event.stage}:{event.target}')
 
     loaded = load_plugin(Progress, host())
-    assert loaded.handles(TaskProgress)
-    assert loaded.handles(InstallProgress)
+    assert plugin_handles(loaded, TaskProgress)
+    assert plugin_handles(loaded, InstallProgress)
+    with pytest.warns(PydanticAIDeprecationWarning, match=rf'LoadedPlugin\.handles\(\){MENU_INTERNAL}'):
+        assert loaded.handles(TaskProgress)  # pyright: ignore[reportDeprecated]
+    with pytest.warns(PydanticAIDeprecationWarning, match=rf'LoadedPlugin\.summary\(\){MENU_INTERNAL}'):
+        assert loaded.summary() == '2 hooks'  # pyright: ignore[reportDeprecated]
+    with pytest.warns(PydanticAIDeprecationWarning, match=rf'LoadedPlugin\.tool_names\(\){MENU_INTERNAL}'):
+        assert loaded.tool_names() == []  # pyright: ignore[reportDeprecated]
     for event in progress_events():
         await loaded.dispatch(event)
     assert seen == ['task:t1', 'install:installing:1.2.3']
-    assert loaded.summary() == '2 hooks'
+    assert plugin_summary(loaded) == '2 hooks'
 
 
 def test_plugins_all_exports_curated_public_surface() -> None:
@@ -252,6 +267,42 @@ def test_plugins_all_exports_curated_public_surface() -> None:
         plugins_module.Missing
     for removed in ('TaskEvent', 'UpdateProgress'):
         assert not hasattr(plugins_module, removed)
+    assert plugins_module.WorkspacelessCapability is WorkspacelessCapability
+    assert {'WorkspacelessCapability', 'prepare_plugin'} <= set(plugins_module.__all__)
+
+
+class Prepared(Plugin):
+    prepared = False
+
+    async def prepare(self) -> None:
+        self.prepared = True
+
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        assert self.prepared, 'collected before prepare'
+        return ()
+
+
+async def test_prepare_plugin_awaits_prepare() -> None:
+    with pytest.raises(TypeError, match='use `await prepare_plugin'):
+        load_plugin(Prepared, host())
+    loaded = await prepare_plugin(Prepared, host())
+    assert isinstance(loaded.plugin, Prepared)
+    assert loaded.plugin.prepared
+
+
+def test_what_a_plugin_declares_lists_every_contribution() -> None:
+    guide = (Path(__file__).parents[2] / 'src' / 'pydantic_ai_pax' / 'docs' / 'writing-plugins.md').read_text()
+    table = guide.split('\n## What a plugin declares\n')[1].split('\n### ')[0]
+    contributions = [name for name in vars(Plugin) if name.startswith('get_')]
+    contributions += ['prepare', 'render', 'render_task', 'settings_menu', 'configure']
+    assert [name for name in contributions if f'`{name}(' not in table] == []
+
+
+def test_authoring_submodules_export_only_what_plugins_re_exports() -> None:
+    for module in (plugin_menus, plugin_keys):
+        assert set(module.__all__) <= set(plugins_module.__all__)
+        for name in module.__all__:
+            assert getattr(plugins_module, name) is getattr(module, name)
 
 
 def test_public_all_exports_are_covered_by_api_compatibility_gate() -> None:
@@ -332,7 +383,7 @@ async def test_contributions_are_collected_once_and_reach_the_run() -> None:
     loaded = load_plugin(Everything, host())
     plugin = loaded.plugin
     assert isinstance(plugin, Everything)
-    assert loaded.summary() == '1 command, 3 capabilities, 1 renderer, 1 status segment'
+    assert plugin_summary(loaded) == '1 command, 3 capabilities, 1 renderer, 1 status segment'
     assert loaded.status_segments[0]() == 'here'
     assert [command.name for command in loaded.commands] == ['noop']
     session = Session(Agent(TestModel(call_tools=['shout'])), deps=None, plugins=list(loaded.capabilities))

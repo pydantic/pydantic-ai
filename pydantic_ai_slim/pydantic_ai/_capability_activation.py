@@ -6,7 +6,7 @@ fire `on_activate` once per activation, and which run teardown reads to deactiva
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Sequence
 from dataclasses import replace
 
 import anyio
@@ -24,15 +24,19 @@ def _dispatcher(ctx: RunContext[AgentDepsT]) -> CombinedCapability[AgentDepsT]:
     return root_capability if isinstance(root_capability, CombinedCapability) else CombinedCapability([root_capability])
 
 
-async def activate_capabilities(ctx: RunContext[AgentDepsT], *, loading: str | None = None) -> None:
+async def activate_capabilities(
+    ctx: RunContext[AgentDepsT], *, loading: str | None = None
+) -> list[AbstractCapability[AgentDepsT]]:
     """Fire `on_activate` for each capability that is active and hasn't been activated in this run.
 
     `loading` is a deferred capability that's being loaded right now, which isn't in the message history yet:
     it counts as active, along with the capabilities inside it, while its hooks run.
+
+    Returns the capabilities this call activated, in order of activation.
     """
     if loading is not None:
         ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, loading})
-    await _dispatcher(ctx).on_activate(ctx)
+    return await _dispatcher(ctx)._activate(ctx)  # pyright: ignore[reportPrivateUsage]
 
 
 async def deactivate_capabilities(ctx: RunContext[AgentDepsT]) -> None:
@@ -41,16 +45,19 @@ async def deactivate_capabilities(ctx: RunContext[AgentDepsT]) -> None:
         await _dispatcher(ctx).on_deactivate(ctx)
 
 
-async def roll_back_activation(ctx: RunContext[AgentDepsT], *, since: Collection[int]) -> list[Exception]:
-    """Fire `on_deactivate`, shielded from cancellation, for what the run activated after `since` was recorded.
+async def roll_back_activation(
+    ctx: RunContext[AgentDepsT], activated: Sequence[AbstractCapability[AgentDepsT]]
+) -> list[Exception]:
+    """Fire `on_deactivate`, shielded from cancellation, for the still-active ones of `activated`, in reverse order.
 
-    `since` holds the keys of the activation record at that point. Returns what the hooks raised rather than raising it,
+    `activated` is what one `activate_capabilities` call returned, so a load that fails undoes its own activation only,
+    not that of a load of another capability running beside it. Returns what the hooks raised rather than raising it,
     so that none of them is skipped.
     """
-    activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+    record = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
     errors: list[Exception] = []
     with anyio.CancelScope(shield=True):
         errors = await _deactivate_in_order(
-            [capability for key, capability in reversed(activated.items()) if key not in since], ctx
+            [capability for capability in reversed(activated) if id(capability) in record], ctx
         )
     return errors

@@ -46,7 +46,7 @@ pip/uv-add "pydantic-ai-harness[pixeltable]" "pydantic-ai-slim[openai,spec]"
 A table with an embedding index, created once (in an application, declare it on a Pixeltable
 `TableModel` and apply it with `pxt schema update`):
 
-```python {test="skip" py="3.11"}
+```python {test="skip - creates Pixeltable tables in Pixeltable's local database" py="3.11"}
 import pixeltable as pxt
 from pixeltable.functions.openai import embeddings
 
@@ -58,7 +58,7 @@ handbook.add_embedding_index('text', embedding=embeddings.using(model='{{ openai
 
 An agent that searches it and keeps notes across runs:
 
-```python {test="skip" py="3.11"}
+```python {test="skip - queries the Pixeltable tables created above" py="3.11"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import Memory, Pixeltable
 from pydantic_ai_harness.memory import PixeltableMemoryStore
@@ -160,7 +160,7 @@ capabilities:
   - Pixeltable: ['hr.handbook']
 ```
 
-```python {test="skip" py="3.11"}
+```python {test="skip - loads agent.yaml from disk" py="3.11"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import Pixeltable
 

@@ -13,14 +13,15 @@ from typing import Any, ClassVar
 
 import anyio
 import pytest
+from pydantic import ValidationError
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai._capability_state import CapabilityStateWrite
+from pydantic_ai._capability_state import TOOL_CALL_OUTCOMES, CapabilityStateWrite
 from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.durable_exec import JSON_CODEC
-from pydantic_ai.durable_exec._toolset import CallToolResult
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.durable_exec._toolset import CallToolResult, wrap_tool_call_result
+from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -232,3 +233,80 @@ def test_side_effects_without_state_changes_keep_their_payload_shape():
     assert 'capability_state' not in JSON_CODEC.dump(UnitSideEffects, UnitSideEffects())
     assert not UnitSideEffects()
     assert UnitSideEffects(capability_state={'Ledger.entries': CapabilityStateWrite(base={}, value={})})
+
+
+@dataclass
+class _RecoverErrors(AbstractCapability[Any]):
+    """Turns a tool's unexpected error into its result, so the run goes on after it."""
+
+    async def on_tool_execute_error(
+        self, ctx: RunContext[Any], *, call: Any, tool_def: Any, args: Any, error: Exception
+    ) -> Any:
+        return f'recovered from {error}'
+
+
+@pytest.mark.parametrize('durable', [False, True], ids=['plain', 'journal'])
+@pytest.mark.parametrize('error', ['model_retry', 'tool_failed', 'unexpected'])
+async def test_a_tool_that_raises_after_changing_snapshot_state(durable: bool, error: str):
+    """What a call changed before it raised: kept for an outcome the run continues from, dropped for any other error.
+
+    The same with and without durable execution, and on a replay, which returns the recorded results.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    tool_runs: list[str] = []
+
+    def build(ledger: Ledger) -> Agent[None, str]:
+        capabilities: list[AbstractCapability[Any]] = [ledger, _RecoverErrors()]
+        if durable:
+            capabilities.append(JournalDurability(journal))
+        agent = Agent(
+            FunctionModel(_sequential_calls('change', 'change')),
+            name='ledger',
+            deps_type=type(None),
+            capabilities=capabilities,
+        )
+
+        @agent.tool
+        def change(ctx: RunContext[None]) -> str:
+            tool_runs.append(ctx.tool_call_id or '')
+            ledger.entries(ctx).items.append(f'{ctx.tool_call_id}')
+            if ctx.tool_call_id == 'call-0':
+                if error == 'model_retry':
+                    raise ModelRetry('Again.')
+                if error == 'tool_failed':
+                    raise ToolFailed('Failed.')
+                raise RuntimeError('boom')
+            return 'changed'
+
+        return agent
+
+    first = Ledger()
+    await build(first).run('Go')
+    assert tool_runs == ['call-0', 'call-1']
+    expected = ['call-1'] if error == 'unexpected' else ['call-0', 'call-1']
+    assert first.reports == [expected]
+
+    replayed = Ledger()
+    await build(replayed).run('Go')
+    assert replayed.reports == first.reports
+
+
+async def test_a_unit_records_exactly_the_outcomes_whose_state_changes_are_kept():
+    """A durable unit carries a change back only in a recorded result, so these must match the in-process rule."""
+    outcomes = [
+        ApprovalRequired(),
+        CallDeferred(),
+        ModelRetry('Again.'),
+        ToolFailed('Failed.'),
+        RunCancelled('Cancelled.'),
+        ValidationError.from_exception_data('Tool', []),
+    ]
+    assert {type(outcome) for outcome in outcomes} == set(TOOL_CALL_OUTCOMES)
+
+    async def raising(error: Exception) -> None:
+        raise error
+
+    for outcome in outcomes:
+        await wrap_tool_call_result(raising(outcome))
+    with pytest.raises(RuntimeError):
+        await wrap_tool_call_result(raising(RuntimeError('boom')))

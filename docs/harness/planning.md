@@ -147,7 +147,11 @@ The executor starts with no `message_history`, so it never pays for the planner'
 
 The planner's read-only discipline is a property of how you configure that agent (which toolsets it gets, and what its instructions say), not something the capability enforces.
 
-## Events
+## Telemetry
+
+`Planning` emits no spans of its own. Each plan tool is a tool call in core's tool spans. Plan changes made through its tools are typed capability events, below, and before each model request it reads the plan store and adds the plan as a `plan_reminder` block when the model can't see it, which shows in the `chat` span's messages. It makes no model or network calls of its own.
+
+### Events
 
 Subscribe to typed plan events to react to changes made through the `Planning` tools:
 
