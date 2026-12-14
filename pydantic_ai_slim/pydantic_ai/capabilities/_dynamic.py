@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from pydantic_ai._deferred_capabilities import is_deferred
+from pydantic_ai._deferred_capabilities import is_deferred, requires_load_approval
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
 from pydantic_ai.exceptions import UserError
@@ -391,7 +391,7 @@ def _check_per_step_capability(capability: AbstractCapability[Any]) -> None:
     """
     for branch in _combination_roots(capability):
         name = f'{type(branch).__name__}(id={branch.id!r})'
-        if branch.defer_loading == 'require_approval':
+        if requires_load_approval(branch):
             # Whether a run can gate loads on the user's approval depends on who holds its history, which is checked
             # when the run starts: a capability a factory returns at a later step would skip that check.
             raise UserError(
