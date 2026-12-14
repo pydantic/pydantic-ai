@@ -33,7 +33,7 @@ from pydantic_ai_harness.step_persistence.conversations import ConversationOrder
 from pydantic_ai_harness.sub_agents import DelegationOutcome
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
-from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
+from pydantic_ai_pax.models import LOGIN_ALIASES, LOGINS, PAX_PROVIDERS
 from pydantic_ai_pax.plugins.menus import (
     Action,
     ChoicePreview,
@@ -244,7 +244,7 @@ class Conversation(Protocol):
         ...
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
-        """Swap the retained history, as `/compact` does after summarising it."""
+        """Swap the retained history in memory; `commit_messages` also persists and publishes it."""
         ...
 
     async def resolved_model(self) -> Model | str | None:
@@ -1186,7 +1186,7 @@ def _runs_already(prefix: str) -> bool:
     An unknown prefix raises `ValueError` without importing anything; a known one whose SDK is missing
     raises `ImportError`, and is still taken.
     """
-    if prefix in CLAI_PROVIDERS:
+    if prefix in PAX_PROVIDERS:
         return True
     try:
         infer_provider_class(prefix)

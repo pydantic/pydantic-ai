@@ -27,7 +27,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import Item, SessionsChanged, 
 from pydantic_ai_pax.builtin_plugins.web.workspaces import required_workspaces, workspace_session
 from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, describe
 from pydantic_ai_pax.builtin_plugins.workspaces.manager import works_in
-from pydantic_ai_pax.commands import expand_bare_command
+from pydantic_ai_pax.commands import expand_bare_command, is_command_input
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.builtin_plugins.web.service import WebService
@@ -459,7 +459,8 @@ async def _stopped(link: _Link) -> None:
 
 def _prompt_only(text: str) -> None:
     """Refuse a `/command`, which would run unconfirmed in a workspace's session, or a `!` line, terminal-only."""
-    if expand_bare_command(text).lstrip().startswith(('/', '!')):
+    command = expand_bare_command(text.strip())
+    if command.startswith('!') or is_command_input(command):
         raise ValueError(
             'Send prompts only. A `/command`, such as `/workspaces destroy`, would run in the workspace with no one '
             'to confirm it, and a `!` shell line runs only in the terminal; ask the user to run it themselves.'
