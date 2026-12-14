@@ -429,6 +429,16 @@ compacted history, and retention may delete older ones.
   replay-suppression keys through snapshot pruning; `{table}_tool_effects`
   upserts per `(run_id, tool_call_id)`. Timestamps and JSON are `TEXT`.
 
+`from_spec(backend='file')` and `from_spec(backend='sqlite')` default to
+`.pydantic-ai-harness/step-persistence` and
+`.pydantic-ai-harness/step-persistence.db`, which `FileSystem`'s default
+read-only patterns cover (see its [security
+model](https://pydantic.dev/docs/ai/harness/filesystem/#security-model));
+`Shell` can still write there. It is git-ignored only once another harness
+capability has created `.pydantic-ai-harness/.gitignore`. A store at the old
+`.step-persistence` or `.step-persistence.db` default stays in use until the new
+one exists.
+
 All implement the async `StepStore` protocol. File and SQLite I/O runs through
 `anyio.to_thread`, so hooks never block the event loop; Mongo and Postgres are
 natively async.
@@ -868,6 +878,9 @@ so tools with external effects need their own idempotency or reconciliation.
   the caller's job.
 - No garbage collection of externalized media: pruning leaves content-addressed
   blobs that other snapshots and runs may share.
-- No OpenTelemetry spans: Pydantic AI's `Instrumentation` capability already
-  spans `agent run` / `chat` / `running tool` and sets `gen_ai.agent.name`,
-  `gen_ai.agent.call.id`, and `gen_ai.conversation.id` via baggage.
+
+## Telemetry
+
+`StepPersistence` emits no spans of its own: core's `agent run`, `chat`, and tool spans cover the run and carry `gen_ai.agent.name`, `gen_ai.agent.call.id`, and `gen_ai.conversation.id` through baggage. Writes to the step store are not traced separately.
+
+After each checkpoint write it emits a `SnapshotSavedEvent` in the `step_persistence` namespace (see [Failure recovery](#failure-recovery)). It runs no models and makes no network calls of its own. Snapshots or files that cannot be parsed are skipped with a warning logged through `logging`.

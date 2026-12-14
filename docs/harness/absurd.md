@@ -195,6 +195,12 @@ with a different step sequence: let them finish on the previous version before u
 - Function, MCP, or dynamic toolsets passed per run with `run(toolsets=...)` inside a task raise a
   `UserError`; register them on the agent instead. `ExternalToolset` is allowed, and so is a
   `FunctionToolset` whose tools are all async and set `durable=False`.
+- Inside a task, a capability passed to `run(capabilities=[...])` or added by
+  `override(capabilities=...)` whose
+  [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind
+  raises a `UserError`. Attach it to the agent instead; a replacement that keeps the `id` of one of
+  the agent's own capabilities and its implementation of each operation dispatches through that
+  capability's operations. See the [wrapper rules](../capabilities/custom.md#durable-capability-operations).
 - Streaming inside a task is not live: the model stream is consumed inside the step, then its
   final response is replayed to the caller, one event per part.
 - The waits between checks of a background response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are
@@ -250,6 +256,13 @@ The event key is in the task's checkpoints and isn't a secret: anyone who can wr
 database can emit the event and resolve the wait without going through your approval endpoint, so
 protect the database as you would the tasks themselves, and authorize the approver in your endpoint.
 
+No work keeps running alongside the run across a wait, as the suspension ends the run:
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a `UserError` in a task
+([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)), so a wait can't be combined with
+background work, and [`BackgroundTools`](background-tools.md) runs its tools in the foreground, or
+refuses `parallel_execution_mode='parallel_ordered_events'`. See
+[Waiting inside a run](../durable_execution/overview.md#waiting-inside-a-run).
+
 The suspension leaves `agent.run` as Absurd's `SuspendTask`, as a durable sleep does; let it
 propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
 step names, so let in-flight tasks finish on the previous version before deploying it.
@@ -283,6 +296,10 @@ re-runs that toolset's steps in tasks in flight. `AbsurdAgent`, `AbsurdModel`,
 `AbsurdDurability` resumes a single run after a crash. [Step Persistence](step-persistence.md)
 records runs so they can be resumed, forked, or replayed later as separate invocations. The two
 compose.
+
+## Telemetry
+
+`AbsurdDurability` emits no spans of its own. Pydantic AI's agent run, model request, and tool spans cover the work, and Absurd records the durable steps it runs (see [What gets checkpointed](#what-gets-checkpointed)).
 
 ## Further reading
 

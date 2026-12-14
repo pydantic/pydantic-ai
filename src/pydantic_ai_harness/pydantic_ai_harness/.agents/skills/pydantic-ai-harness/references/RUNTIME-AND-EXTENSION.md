@@ -221,7 +221,9 @@ Gotchas:
 - The default `id` is `'step_persistence'`, and store writes are durable operations, so it works
   alongside a durability capability. Pass `id=` only for a second instance.
 - Spec form: `{'StepPersistence': {'backend': 'memory' | 'file' | 'sqlite', 'directory': ..., 'database':
-  ..., 'max_snapshots_per_run': ...}}`. Any other `backend` raises `ValueError`. Mongo is Python-only.
+  ..., 'max_snapshots_per_run': ...}}`, plus the capability's own fields (`agent_name`, `run_id`,
+  `capture_frontier`, `defer_loading`, ...). Any other `backend`, or a `directory`/`database` the backend
+  doesn't use, raises `ValueError`. Mongo is Python-only.
 
 ## Conversation stores
 
@@ -680,7 +682,7 @@ Python-only. Pass those instances with the
 `capabilities=` keyword of `Agent.from_spec`/`Agent.from_file`, which adds them to the spec's list.
 Keep secrets out of spec files and let capabilities read their env vars.
 
-`ToolCallJudge` and `ApprovalReviewer` are spec-loadable when the model is a string and `tools` is
+`ToolCallJudge` and `ApprovalReviewer` are spec-loadable when the model is a string (or, for `ApprovalReviewer`, omitted) and `tools` is
 `'all'`, a name list, or a metadata match. A live model, predicate selector, and the `on_verdict` or
 `on_review` callback are code-only.
 
@@ -740,9 +742,10 @@ Gotchas: root tools at `session.cwd` through `session_config`, not a static `Fil
 loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
 (importing `pydantic_ai_harness.experimental` itself does not warn).
 
-For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves its stock
-agent through this adapter, each session rooted at the folder the client opens and every file write and
-command sent to the client for approval.
+For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves Pax through
+this adapter with each session rooted at the folder the client opens. User plugins load by default
+(`--stock` opts out to the stock agent alone); file writes, shell commands, and IPython cells go to the
+client for approval, while other plugin tools run without a prompt.
 
 ## GitHub Agentic Workflows
 

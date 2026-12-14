@@ -104,6 +104,20 @@ async def test_a_trusted_folder_lowers_vendored_code_submodules_and_your_entries
         await shell.close('exit')
 
 
+async def test_a_fork_keeps_the_foregrounds_lowered_paths_global_files_and_project_instructions(tmp_path: Path) -> None:
+    probe = AuthorityProbe()
+    shell = _shell(tmp_path, probe, trusted=True)
+    try:
+        await shell.commands.execute_async('/set workspace.untrusted_paths \'["extra"]\'')
+        fork = await shell.fork_session(None, [])
+        await fork.prompt('one')
+        assert probe.seen['extra/AGENTS.md'] == 'none'
+        assert fork.global_instruction_files is shell.session.global_instruction_files
+        assert fork.project_instructions is shell.session.project_instructions
+    finally:
+        await shell.close('exit')
+
+
 def _agent_shell(
     folder: Path,
     store: SettingsStore,
@@ -189,6 +203,11 @@ def test_pax_grants_stay_beneath_an_agents_directory_entries_through_a_symlinked
     assert isinstance(set_up, LocalWorkspace)
     assert set_up.path_authority is not None
     assert set_up.path_authority[str(real / 'x/AGENTS.md')] == 'none'
+
+
+def test_an_agents_workspace_at_its_own_authority_is_left_as_is(tmp_path: Path) -> None:
+    """Unit-tested: Pax sets up only a workspace left at the default authority."""
+    assert agent_workspace([LocalWorkspace[None](tmp_path, authority='user')], tmp_path) is None
 
 
 def test_an_agents_lowered_workspace_keeps_its_authority_ceiling(tmp_path: Path) -> None:

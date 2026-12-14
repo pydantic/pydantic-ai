@@ -15,6 +15,7 @@ import anyio.lowlevel
 import pydantic_core
 from pydantic import ValidationError
 
+from pydantic_ai._instrumentation import exception_type_name, record_exception, set_error_status
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -24,7 +25,6 @@ from pydantic_ai.capabilities import (
     RawToolArgs,
     SetToolMetadata,
 )
-from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -109,25 +109,10 @@ def _foreground_reason(ctx: RunContext[Any]) -> str | None:
     return None
 
 
-def _active_durability(ctx: RunContext[Any]) -> list[BaseDurabilityCapability[Any]]:
-    """The run's durability capabilities whose durable container is executing this code."""
-    return [
-        capability
-        for capability in ctx.capabilities.values()
-        if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
-    ]
-
-
 def _engine_suspending_by_ending_run(ctx: RunContext[Any]) -> str | None:
     """The name of the durable engine running this code, if it suspends a run by ending it, which cancels its tasks."""
-    return next(
-        (
-            capability.engine_name
-            for capability in _active_durability(ctx)
-            if capability.engine_spec.control_flow_error_types
-        ),
-        None,
-    )
+    durability = ctx.durability
+    return durability.name if durability.suspends_by_ending_run else None
 
 
 def _refuse_if_suspending_by_ending_run(ctx: RunContext[Any], background: list[str]) -> None:
@@ -226,6 +211,62 @@ _SignalledError = (
 """Errors a background task reports to the model as a failed result instead of ending the run."""
 
 
+_RETRIED_ERRORS = (ToolRetryError, ModelRetry, ValidationError)
+"""Errors a background task reports to the model as a failed result that counts toward the tool's `max_retries`."""
+
+_FAILED_ERRORS = (ApprovalRequired, CallDeferred, ToolFailedError, ToolFailed)
+"""Errors a background task reports to the model as a failed result that is not retried."""
+
+_OutcomeLabel = Literal['success', 'retried', 'failed', 'interrupted', 'error']
+"""How a background call ended, recorded as `pydantic_ai.background_tools.outcome`."""
+
+_OUTCOME_ATTR = 'pydantic_ai.background_tools.outcome'
+
+
+def _outcome_of_error(error: BaseException) -> _OutcomeLabel:
+    """Classify an error raised by a background call for its execution span.
+
+    The names are `ToolReturnPart.outcome`'s, plus `error` for an exception that ends the run.
+    """
+    if isinstance(error, _RETRIED_ERRORS):
+        return 'retried'
+    if isinstance(error, _FAILED_ERRORS):
+        return 'failed'
+    if isinstance(error, anyio.get_cancelled_exc_class()):
+        # Also when the tool raised it itself with no cancellation pending, which `_call` treats as ending
+        # the run: telling the two apart needs a checkpoint, which would change how the task unwinds.
+        return 'interrupted'
+    return 'error'
+
+
+async def _execute_traced(
+    ctx: RunContext[Any], call: ToolCallPart, handler: WrapToolExecuteHandler, args: dict[str, Any]
+) -> Any:
+    """Run a background call under its own span, since its `execute_tool` span ended with the placeholder reply.
+
+    The span goes under the run's span, as the call's span ends before the work does, and links to the call's
+    `execute_tool` span. `retried`, `failed` and `error` mark the span as failed: in the background,
+    `ApprovalRequired` and `CallDeferred` can't defer the call, so they fail it.
+    """
+    attributes = {'gen_ai.tool.name': call.tool_name, 'gen_ai.tool.call.id': call.tool_call_id}
+    with ctx.instrumentation.open_span(
+        f'background_tools execute {call.tool_name}', attributes=attributes, parent='run', link_tool_call=True
+    ) as span:
+        try:
+            result = await handler(args)
+        except BaseException as error:
+            span.set_attribute(_OUTCOME_ATTR, _outcome_of_error(error))
+            if isinstance(error, (ApprovalRequired, CallDeferred)):
+                # `open_span` records a deferral as control flow, not an error, but here it fails the call. Its
+                # message quotes nothing.
+                span.set_attribute('error.type', exception_type_name(error))
+                record_exception(span, error, include_content=False, escaped=False)
+                set_error_status(span, error, include_content=False)
+            raise
+        span.set_attribute(_OUTCOME_ATTR, 'success')
+        return result
+
+
 def _format_background_failure(tool_name: str, task_id: str, error: _SignalledError) -> BackgroundToolResultPart:
     """Describe a tool-signalled failure to the model, as the call's failed result."""
     if isinstance(error, (ApprovalRequired, CallDeferred)):
@@ -302,7 +343,7 @@ def _runs_on_unthreaded_loop(ctx: RunContext[Any]) -> bool:
 
     Code there runs no worker threads: its tools run in the engine's durable units.
     """
-    return any(not capability.engine_spec.thread_wakeable_loop for capability in _active_durability(ctx))
+    return not ctx.durability.thread_wakeable_loop
 
 
 async def _run_call(ctx: RunContext[Any], call: Callable[[], Coroutine[Any, Any, None]]) -> None:
@@ -382,6 +423,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
 
     See the Background Tools guide for streaming, realtime, and durable execution.
     """
+
+    telemetry_namespace = 'background_tools'
 
     tools: ToolSelector[AgentDepsT] = _marked_or_long_running
     """Which tools always run in the background, unless the run executes tools sequentially.
@@ -624,7 +667,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             # Set inside the task, so only this call's own handler chain sees it.
             _backgrounded_call.set(call)
             try:
-                result = await handler(args)
+                result = await _execute_traced(ctx, call, handler, args)
             except ToolRetryError as exc:
                 # Core charged the tool body's `ModelRetry` to the issuing step, whose count the next step may
                 # already have carried over. `_settle` charges it on delivery instead, so it counts exactly once.
@@ -635,7 +678,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 # Raised by an execute hook such as `before_tool_execute`. Core counts it outside
                 # `wrap_tool_execute`, so `_settle` does.
                 completion = failure(exc, retry=exc)
-            except (ApprovalRequired, CallDeferred, ToolFailedError, ToolFailed) as exc:
+            except _FAILED_ERRORS as exc:
                 completion = failure(exc)
             except anyio.get_cancelled_exc_class():
                 # If no cancellation was requested from outside, the tool raised this itself, which a task can't

@@ -106,8 +106,8 @@ def _unavailable(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse
 
 
 FAILING_SUMMARIZERS = {
-    'tool_call': (FunctionModel(_imitate_tool_call), 'UnexpectedModelBehavior'),
-    'empty_summary': (FunctionModel(_empty_summary), 'UnexpectedModelBehavior'),
+    'tool_call': (FunctionModel(_imitate_tool_call), 'ToolRetriesExceeded'),
+    'empty_summary': (FunctionModel(_empty_summary), 'OutputRetriesExceeded'),
     'api_error': (FunctionModel(_unavailable), 'ModelAPIError'),
     'fallback_model': (
         FallbackModel(FunctionModel(_unavailable), FunctionModel(_unavailable)),
@@ -233,7 +233,7 @@ class TestSummarizingCompaction:
         assert result.compactions == []
         [span] = _compact_spans(capfire)
         assert span['attributes']['compaction.skipped'] == 'summary_failed'
-        assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.UnexpectedModelBehavior'
+        assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.ToolRetriesExceeded'
         with pytest.raises(UnexpectedModelBehavior, match="Tool 'lookup' exceeded max retries count of 1"):
             await compacted(compaction, _history(), reason='manual')
 

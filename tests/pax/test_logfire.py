@@ -6,6 +6,7 @@ import json
 import os
 import warnings
 from collections.abc import Callable, Generator, Sequence
+from functools import partial
 from pathlib import Path
 from threading import Event, Thread
 from typing import Literal
@@ -40,6 +41,7 @@ from pydantic_ai_pax.builtin_plugins.logfire import (
     LogfireSource,
 )
 from pydantic_ai_pax.builtin_plugins.logfire_destination import logfire_dir
+from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -51,6 +53,7 @@ from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus import dialogs
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.menu_script import Script, pick, typed
 
 
@@ -832,12 +835,12 @@ async def test_interrupted_startup_shuts_down_plugin_providers(
     if cancel:
         with anyio.fail_after(10):
             async with anyio.create_task_group() as tasks:
-                tasks.start_soon(loader.load, 'observability')
+                tasks.start_soon(partial(loader.load, 'observability', reason='startup'))
                 await started.wait()
                 tasks.cancel_scope.cancel()
     else:
         with pytest.raises(PluginError, match='startup failed'):
-            await loader.load('observability')
+            await loader.load('observability', reason='startup')
     assert recorder.exporters[0].closed
     assert not loader.capabilities()
     assert loader.entries()[0].loaded is None
@@ -1185,3 +1188,69 @@ async def test_one_configuration_serves_every_live_session_with_a_root_each(tmp_
         'conversation-b',
         'conversation-a',
     ]
+
+
+async def test_a_closing_session_ends_its_root_and_each_workspace_tags_its_own_git_email(
+    tmp_path: Path, recorder: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    released, identified = anyio.Event(), anyio.Event()
+    identify = SessionTracing.identify
+
+    def identifying(tracing: SessionTracing, held: set[str], email: str) -> None:
+        identify(tracing, held, email)
+        if 'conversation-b' in held:
+            identified.set()
+
+    monkeypatch.setattr(SessionTracing, 'identify', identifying)
+
+    async def git_email(*, cwd: Path) -> str:
+        if cwd.name == 'b':
+            await released.wait()
+        if cwd.name == 'c':
+            await anyio.sleep_forever()
+        return f'{cwd.name}@example.com'
+
+    monkeypatch.setattr(logfire_plugin, 'git_email', git_email)
+    store = SettingsStore(tmp_path / 'config.db')
+    builtin = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'observability')
+    builtin = builtin.model_copy(update={'settings': {'user_tag': 'git-email'}})
+    process = ProcessPlugins[None](store=store, builtin=(builtin,))
+
+    def session(name: str) -> PluginLoader[None]:
+        return PluginLoader(
+            process=process,
+            console=Console(file=io.StringIO()),
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
+            session_id=lambda: f'conversation-{name}',
+            workspace=lambda: tmp_path / name,
+            live_id=name,
+        )
+
+    def emails(name: str) -> dict[object, object]:
+        return {
+            (span.attributes or {})['agent_session_id']: (span.attributes or {}).get('user.email')
+            for span in recorder.spans()
+            if span.name == name
+        }
+
+    a, b, c = session('a'), session('b'), session('c')
+    await a.load_all()
+    await b.load_all()
+    await b.fire(TurnEnd(text='hi', outcome='completed'))
+    released.set()
+    # Its root opened before Git answered, so it is tagged and announced again once it does.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await identified.wait()
+    assert emails('Pax session opened')['conversation-b'] == 'b@example.com'
+    await c.load_all()
+    await c.fire(TurnEnd(text='hi', outcome='completed'))
+    await a.close('exit')
+    assert emails('Pax session') == {'conversation-a': 'a@example.com'}
+    await b.close('exit')
+    await c.close('exit')
+    assert emails('Pax session') == {
+        'conversation-a': 'a@example.com',
+        'conversation-b': 'b@example.com',
+        'conversation-c': None,
+    }

@@ -16,7 +16,12 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, with_config
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
-from pydantic_ai.durable_exec._capability_operation import CapabilityMethodDeclaration, CapabilityOperationParams
+from pydantic_ai.durable_exec._capability_operation import (
+    CapabilityMethodDeclaration,
+    CapabilityOperationParams,
+    serialized_with_history_processed,
+    split_history_processed,
+)
 from pydantic_ai.durable_exec._operation import (
     DynamicToolsetCallToolParams,
     EventStreamHandlerParams,
@@ -170,6 +175,20 @@ class _CallToolWire:
 
 
 @dataclass(kw_only=True)
+class _DynamicCallToolWire(_CallToolWire):
+    """A dynamic toolset's tool call, which also carries the fingerprint of the definition the run discovered.
+
+    A class of its own, so the task inputs of function and MCP tool calls stay what they were before it existed.
+    """
+
+    discovered_fingerprint: str | None = None
+    """A fingerprint of the definition the dynamic toolset returned at discovery.
+
+    It decodes as `None` from an input recorded before it existed, which skips the check.
+    """
+
+
+@dataclass(kw_only=True)
 class _RunContextWire:
     serialized_run_context: dict[str, Any]
 
@@ -238,23 +257,30 @@ class _MCPCallTransport(_JSONTransport[ToolsetCallToolParams, _CallToolWire]):
         )
 
 
-class _DynamicCallTransport(_JSONTransport[DynamicToolsetCallToolParams, _CallToolWire]):
-    wire_type = _CallToolWire
+class _DynamicCallTransport(_JSONTransport[DynamicToolsetCallToolParams, _DynamicCallToolWire]):
+    wire_type = _DynamicCallToolWire
 
-    def to_wire(self, params: DynamicToolsetCallToolParams) -> tuple[_CallToolWire, Any]:
+    def to_wire(self, params: DynamicToolsetCallToolParams) -> tuple[_DynamicCallToolWire, Any]:
         return (
-            _CallToolWire(
+            _DynamicCallToolWire(
                 name=params.name,
                 tool_args=params.tool_args,
                 serialized_run_context=self._serialize(params.ctx),
                 tool_def=params.tool_def,
+                discovered_fingerprint=params.discovered_fingerprint,
             ),
             params.ctx.deps,
         )
 
-    def from_wire(self, wire: _CallToolWire, ctx_deps: Any) -> DynamicToolsetCallToolParams:
+    def from_wire(self, wire: _DynamicCallToolWire, ctx_deps: Any) -> DynamicToolsetCallToolParams:
         ctx = self._deserialize(wire.serialized_run_context, ctx_deps)
-        return DynamicToolsetCallToolParams(wire.name, tool_args=wire.tool_args, ctx=ctx, tool_def=wire.tool_def)
+        return DynamicToolsetCallToolParams(
+            wire.name,
+            tool_args=wire.tool_args,
+            ctx=ctx,
+            tool_def=wire.tool_def,
+            discovered_fingerprint=wire.discovered_fingerprint,
+        )
 
 
 class _GetToolsTransport(_JSONTransport[ToolsetGetToolsParams, _RunContextWire]):
@@ -439,15 +465,18 @@ class _CapabilityOperationTransport(_JSONTransport[CapabilityOperationParams, _C
         return (
             _CapabilityOperationWire(
                 arguments=params.arguments,
-                serialized_run_context=self._serialize(params.run_context),
+                serialized_run_context=serialized_with_history_processed(self._serialize(params.run_context), params),
                 model_id=params.model_id,
             ),
             params.run_context.deps,
         )
 
     def from_wire(self, wire: _CapabilityOperationWire, ctx_deps: Any) -> CapabilityOperationParams:
-        ctx = self._deserialize(wire.serialized_run_context, ctx_deps)
-        return CapabilityOperationParams(ctx, arguments=wire.arguments, model_id=wire.model_id)
+        serialized_run_context, history_processed = split_history_processed(wire.serialized_run_context)
+        ctx = self._deserialize(serialized_run_context, ctx_deps)
+        return CapabilityOperationParams(
+            ctx, arguments=wire.arguments, model_id=wire.model_id, history_processed=history_processed
+        )
 
 
 @dataclass(kw_only=True)

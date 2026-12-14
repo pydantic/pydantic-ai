@@ -334,6 +334,8 @@ async def set_label(ctx: RunContext[Deps], issue: int, label: str) -> str:
 - `MongoStepStore(client= or db_url=, database=...)`: collections `runs`, `events`, `snapshots`, `snapshot_messages`, `snapshot_instructions`, `snapshot_idempotency_keys`, `tool_effects`, and `counters` (atomic `$inc` allocates `seq`). Registration atomically inserts `runs._id = run_id`; a duplicate raises `ValueError`. Needs the `mongodb` extra (`pymongo>=4.17.0`). Pass a shared `AsyncMongoClient` as `client=`, or a connection string as `db_url=`, in which case the store owns the client; release it with `await store.aclose()`. A store-owned client adds `pydantic-ai-harness` and its version to the driver metadata of the MongoDB connection handshake, which server logs show; a `client=` you pass is left as you configured it. Parts at or above `media_threshold_bytes` go to a `MongoMediaStore` on the same client by default. The threshold is per value, so a message of many smaller parts can still exceed MongoDB's 16 MiB document limit and fail on insert; lower it if that is a risk.
 - `PostgresStepStore(pool, table='step_persistence')`: tables `{table}_runs`, `{table}_events`, `{table}_snapshots`, `{table}_snapshot_keys`, `{table}_messages`, `{table}_instructions`, `{table}_tool_effects`, and `{table}_media` (see [Persisting media](#persisting-media)); `table` is a prefix. `pool` is a caller-owned asyncpg-compatible pool: the harness imports no driver, defines no extra for one, and never closes the pool. Registration inserts on the `run_id` primary key; a duplicate raises `ValueError`. Events and snapshots are ordered by a `BIGINT GENERATED ALWAYS AS IDENTITY` `seq` that keeps counting when `ctx.run_step` resets. `{table}_snapshot_keys` keeps replay-suppression keys through snapshot pruning; `{table}_tool_effects` upserts per `(run_id, tool_call_id)`. Timestamps and JSON are `TEXT`.
 
+`from_spec(backend='file')` and `from_spec(backend='sqlite')` default to `.pydantic-ai-harness/step-persistence` and `.pydantic-ai-harness/step-persistence.db`, which `FileSystem`'s default read-only patterns cover (see its [security model](filesystem.md#security-model)); `Shell` can still write there. It is git-ignored only once another harness capability has created `.pydantic-ai-harness/.gitignore`. A store at the old `.step-persistence` or `.step-persistence.db` default stays in use until the new one exists.
+
 All implement the async `StepStore` protocol. File and SQLite I/O runs through `anyio.to_thread`, so hooks never block the event loop; Mongo and Postgres are natively async.
 
 `FileStepStore` validates `run_id` against `[A-Za-z0-9_.-]{1,200}` and rejects `..` to prevent path traversal; still sanitize user-controlled IDs.
@@ -554,7 +556,12 @@ There is no automatic execution recovery. Snapshots are saved per settled batch,
 - No automatic deduplication of replayed side effects: tools that write artifacts, labels, PRs, or other external state should call `annotate_tool_effect(store, ctx, ...)` (see [Failure recovery](#failure-recovery)) so the orchestrator can judge whether replay is safe.
 - No event pruning, and snapshot pruning only with `max_snapshots_per_run` (see [Bounding snapshot growth](#bounding-snapshot-growth)); otherwise retention is the caller's job.
 - No garbage collection of externalized media: pruning leaves content-addressed blobs that other snapshots and runs may share.
-- No OpenTelemetry spans: Pydantic AI's [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] capability already spans `agent run` / `chat` / `running tool` and sets `gen_ai.agent.name`, `gen_ai.agent.call.id`, and `gen_ai.conversation.id` via baggage.
+
+## Telemetry
+
+`StepPersistence` emits no spans of its own: core's `agent run`, `chat`, and tool spans cover the run and carry `gen_ai.agent.name`, `gen_ai.agent.call.id`, and `gen_ai.conversation.id` through baggage. Writes to the step store are not traced separately.
+
+After each checkpoint write it emits a `SnapshotSavedEvent` in the `step_persistence` namespace (see [Failure recovery](#failure-recovery)). It runs no models and makes no network calls of its own. Snapshots or files that cannot be parsed are skipped with a warning logged through `logging`.
 
 ## Related
 

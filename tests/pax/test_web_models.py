@@ -10,7 +10,7 @@ from termflow.tui.menu import MenuResult
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.builtin_plugins.web.protocol import PROTOCOL, DialogOpened, SettingsChanged, StatusChanged
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.model_menu import add_model
 from pydantic_ai_pax.ui.menus.model_picker import (
@@ -122,13 +122,15 @@ async def test_adding_a_model_asks_provider_model_and_account(tmp_path: Path) ->
     assert await add_model(context, dialogs) == ['Saved model. Applied.']
     providers = dialogs.asked[0]
     assert 'openai' in [option.value for option in providers.options]
-    assert not {'github-copilot', 'openrouter', 'vllm'} & {option.value for option in providers.options}
+    assert not {'github-copilot', 'openrouter', 'openai-compatible', 'anthropic-compatible'} & {
+        option.value for option in providers.options
+    }
     assert providers.current == 'openai-codex', 'the current model is a Codex one'
     assert dialogs.asked[1].title == 'Add a model: openai'
     assert context.settings.model == ADDED and ADDED in context.store.models()
     # Two signed-in accounts: which one runs it, or every one in turn.
-    save_codex_credentials(account='openai-codex', value=CODEX)
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
     model = 'openai-codex:gpt-6-astra'
     every = 'openai-codex@*:gpt-6-astra'
     dialogs = ScriptedDialogs(

@@ -42,10 +42,10 @@ _WRAPPER = (
 $ready = Join-Path $dir 'launch.ready'
 $launcher = [int][IO.File]::ReadAllText((Join-Path $dir 'launcher'))
 while (-not (Test-Path -LiteralPath $ready)) {
-  if (-not (Get-Process -Id $launcher -ErrorAction Ignore) -and -not (Test-Path -LiteralPath $ready)) { Publish 143; exit }
+  if (-not (Get-Process -Id $launcher -ErrorAction Ignore) -and -not (Test-Path -LiteralPath $ready)) { Publish 143; exit 143 }
   Start-Sleep -Milliseconds 100
 }
-if (Test-Path -LiteralPath (Join-Path $dir 'stop')) { Publish 143; exit }
+if (Test-Path -LiteralPath (Join-Path $dir 'stop')) { Publish 143; exit 143 }
 function Open-Log($name) {
   $stream = [IO.FileStream]::new((Join-Path $dir $name), 'Open', 'Write', 'ReadWrite, Delete')
   $null = $stream.Seek(0, 'End')
@@ -78,6 +78,8 @@ $start.RedirectStandardInput = $true
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 $process = [Diagnostics.Process]::Start($start)
+# `exit $null` would exit 0, which the launcher reports as a command that passed.
+if ($null -eq $process) { Publish 1; exit 1 }
 $process.StandardInput.Close()
 $logs = @{}
 $pipes = @(@{ source = $process.StandardOutput.BaseStream; log = $out }, @{ source = $process.StandardError.BaseStream; log = $err })
@@ -104,7 +106,11 @@ while ($open = @($pipes | Where-Object { $_.read })) {
 if ($limit) { Clear-Logs }
 foreach ($stream in $logs.Values) { $stream.Dispose() }
 $process.WaitForExit()
-Publish $process.ExitCode
+$code = $process.ExitCode
+# `exit $null` would exit 0, a pass: a process that left no exit code counts as a failure.
+if ($null -eq $code) { $code = 1 }
+Publish $code
+exit $code
 """
 )
 """The job's supervisor, given `$dir`, `$cwd`, the logs `$out` and `$err`, the log limit `$limit` (`0` for none),
@@ -135,10 +141,26 @@ try {
 foreach ($log in $logs) { [IO.File]::WriteAllBytes((Join-Path $dir $log), [byte[]]@()) }
 [IO.File]::WriteAllText((Join-Path $dir 'command.ps1'), $script, [Text.UTF8Encoding]::new($true))
 [IO.File]::WriteAllText((Join-Path $dir 'supervisor.ps1'), $supervisor, [Text.UTF8Encoding]::new($true))
+# Held open for reading until this launcher exits, which is as long as it waits for a verdict: Windows refuses to write,
+# delete or rename over a file held without `FileShare.Write`, so the wrapper reads the scripts written above.
+$held = @()
+foreach ($file in @(@('command.ps1', $script), @('supervisor.ps1', $supervisor))) {
+  $stream = [IO.FileStream]::new((Join-Path $dir $file[0]), 'Open', 'Read', 'Read')
+  $held += $stream
+  $text = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($true), $true, 1024, $true).ReadToEnd()
+  # Case-sensitive: `-ne` ignores case, and a case-only edit can change what a script does.
+  if ($text -cne $file[1]) {
+    foreach ($open in $held) { $open.Dispose() }
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Ignore
+    exit 125
+  }
+}
 [IO.File]::WriteAllText((Join-Path $dir 'launcher'), "$PID")
 $wrapper = Start-Process -FilePath (Get-Process -Id $PID).Path -WindowStyle Hidden -PassThru -ArgumentList (
   '-NoLogo -NoProfile -NonInteractive -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText(''{0}'')))"' -f `
   (Join-Path $dir 'supervisor.ps1').Replace("'", "''"))
+# Read before the wrapper can exit: `ExitCode` of a `Start-Process -PassThru` process is empty without an open handle.
+$null = $wrapper.Handle
 while (-not (Test-Path -LiteralPath (Join-Path $dir 'status.json'))) { Start-Sleep -Milliseconds 100 }
 [IO.File]::WriteAllText((Join-Path $dir 'launch.ready'), '')
 # Its start time tells the wrapper from a later process that reuses its PID, which Windows does soon.
@@ -146,6 +168,17 @@ while (-not (Test-Path -LiteralPath (Join-Path $dir 'status.json'))) { Start-Sle
 [IO.File]::WriteAllText((Join-Path $dir 'stop.ps1'), $stop, [Text.UTF8Encoding]::new($true))
 [IO.File]::WriteAllText((Join-Path $dir 'handle'), "$($wrapper.Id) -")
 [Console]::Out.Write("$($wrapper.Id) -")
+if ($wait) {
+  # The wrapper's own exit code, which `Job.launch` reads from this script's exit status like the `sh` launcher's.
+  if ($wrapper.WaitForExit([int]($wait * 1000))) {
+    $code = $wrapper.ExitCode
+    # As in the wrapper: `exit $null` would exit 0, so a wrapper that left no exit code counts as a failure.
+    if ($null -eq $code) { $code = 1 }
+    exit $code
+  }
+  [Console]::Out.Write("`ndetached`n")
+  exit 124
+}
 """
 """Create the job directory, write the command and the wrapper to it, start the wrapper, and print `<pid> -`.
 
@@ -156,7 +189,15 @@ is no process group to signal: `Job.kill` ends the wrapper's process tree instea
 
 
 def launch_script(
-    directory: str, cwd: str, command: str, *, exclusive: bool, combined: bool, log_limit: int | None, interval: float
+    directory: str,
+    cwd: str,
+    command: str,
+    *,
+    exclusive: bool,
+    combined: bool,
+    log_limit: int | None,
+    interval: float,
+    wait: float,
 ) -> str:
     """The PowerShell that launches `command` as a job in `directory`, starting in `cwd`."""
     stdout_log, stderr_log = ('output.log', 'output.log') if combined else ('stdout.log', 'stderr.log')
@@ -167,7 +208,7 @@ def launch_script(
     )
     logs = ', '.join(literal(log) for log in dict.fromkeys((stdout_log, stderr_log)))
     return (
-        f'$dir = {literal(directory)}\n$exclusive = ${str(exclusive).lower()}\n$logs = @({logs})\n'
+        f'$dir = {literal(directory)}\n$exclusive = ${str(exclusive).lower()}\n$logs = @({logs})\n$wait = {wait:g}\n'
         f'$script = {literal(powershell_script(command))}\n$supervisor = {literal(wrapper)}\n'
         f'$stop = {literal(stop_script(directory))}\n' + _LAUNCHER
     )
