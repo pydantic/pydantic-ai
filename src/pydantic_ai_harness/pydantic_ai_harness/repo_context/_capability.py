@@ -852,8 +852,10 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # A configured name such as `.github/copilot-instructions.md` can sit in a clone of its own inside `directory`.
         lowered = lowered or state == 'clone'
         # Only text that can be inlined is checked for a look-alike frame, which normalizes all of it: a pointer, or a
-        # file over the budget, sends none of it.
-        operator_text = None if lowered or not self._fits(len(raw)) else _inline_text(context_file, source, label)
+        # file whose rendered note is over the budget, sends none of it.
+        operator_text = (
+            None if lowered or not self._fits(len(raw)) else _inline_text(context_file, source, label, self._fits)
+        )
         content = raw if operator_text is None else operator_text
         # A note an earlier version, or the other kind, left holds the file's text as it was sent then.
         if self._already_noted(key, in_history, (raw, content)):
@@ -1150,17 +1152,20 @@ async def _lower_source(workspace: Workspace, context_file: ContextFile) -> Work
     return min((by_link, by_target), key=lambda source: _AUTHORITY_RANK[source.authority])
 
 
-def _inline_text(context_file: ContextFile, source: WorkspaceSource, label: str) -> str | None:
+def _inline_text(
+    context_file: ContextFile, source: WorkspaceSource, label: str, fits: Callable[[int], bool]
+) -> str | None:
     """What a nested file at `'operator'` authority sends in the application's voice, or `None` to send it as data.
 
     The walk-up's rendering of the file, so the model reads the same text whichever way RepoContext found it. Text
     that still looks like a framework frame after it (an escaped `<system>` tag is still one to the model) can't be in
-    the application's voice, so that file is data, which a lower authority always allows.
+    the application's voice, so that file is data, which a lower authority always allows. A rendering that doesn't
+    `fit` the budget is sent as a pointer, with none of its text, so it isn't checked.
     """
     if source.authority != 'operator':
         return None
     text = render_context_file(context_file, label=label)
-    return None if resembles_frame(text) else text
+    return text if not fits(len(text)) or not resembles_frame(text) else None
 
 
 def _sync_and_enqueue_data_parts(

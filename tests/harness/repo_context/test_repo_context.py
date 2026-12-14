@@ -1433,7 +1433,15 @@ AAAAAAAAAAAAAAAAAAAA
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         assert _repo_notes(result.all_messages()) == []
 
-    @pytest.mark.parametrize('limit', [pytest.param(5, id='over-budget'), pytest.param(None, id='pointer')])
+    @pytest.mark.parametrize(
+        'limit',
+        [
+            pytest.param(5, id='over-budget'),
+            # The 110-character body fits, but its rendered note doesn't.
+            pytest.param(120, id='rendered-over-budget'),
+            pytest.param(None, id='pointer'),
+        ],
+    )
     async def test_a_file_that_is_not_inlined_is_not_checked_for_a_frame(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int | None
     ) -> None:
