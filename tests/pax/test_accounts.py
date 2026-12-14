@@ -20,7 +20,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.config import Settings
-from pydantic_ai_pax.config.credential_store import has_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import has_credentials, save_credentials
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.errors import error_message
@@ -102,9 +102,9 @@ def test_the_store_keeps_order_labels_and_owners(tmp_path: Path) -> None:
 
 def test_accounts_find_existing_logins_and_their_state(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex', value=CODEX)
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
-    save_codex_credentials(account='gateway/openai@team', value='{}')
+    save_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='gateway/openai@team', value='{}')
     store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
     store.add_account(StoredAccount(provider='github-copilot', profile='gone'))
     found = {(item.provider, item.profile): item for item in accounts(store)}
@@ -128,7 +128,7 @@ def test_accounts_find_existing_logins_and_their_state(tmp_path: Path) -> None:
 
 def test_a_login_an_older_clai_kept_in_the_keyring_is_listed_and_pooled(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
     keyring.set_password('pydantic-clai2', 'openai-codex', CODEX)  # how Pax stored logins before files
     assert [item.login for item in accounts(store)] == ['openai-codex', 'openai-codex@work']
     assert [item.profile for item in pool(store, 'openai-codex')] == [None, 'work']
@@ -139,7 +139,7 @@ def test_remember_and_sign_out(tmp_path: Path) -> None:
     store = store_at(tmp_path)
     remember(store, login='claude', profile='work', plugin=plugin_login())
     remember(store, login='solo', profile=None, plugin=plugin_login(name='solo', models=()))
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
     remember(store, login='openai-codex', profile='work')
     rows = {(row.provider, row.profile): row for row in store.accounts()}
     assert rows['claude-code', 'work'].plugin_login == 'claude'
@@ -376,8 +376,8 @@ def test_menu_rows_details_and_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert is_save_and_close(rows[-1])
     assert 'Sign in to another account.' in menu.details(rows[1])
     assert menu.details(rows[-1]) == SAVE_AND_CLOSE_DETAILS
-    save_codex_credentials(account='openai-codex', value=CODEX)
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
     remember(store, login='claude', profile='work', plugin=plugin_login())
     store.add_account(StoredAccount(provider='claude-code', profile='old'))
     rows = menu.items()
@@ -437,7 +437,7 @@ def test_the_cursor_follows_a_moved_account(
 ) -> None:
     store = store_at(tmp_path)
     for profile in ('a', 'b', 'c'):
-        save_codex_credentials(account=f'openai-codex@{profile}', value=CODEX)
+        save_credentials(account=f'openai-codex@{profile}', value=CODEX)
     menu = AccountsMenu(store)
     menu.focus = 'openai-codex@a'
     result, _ = run_keys(menu, [']', ']', Key.ENTER], monkeypatch=monkeypatch, capsys=capsys)
@@ -452,7 +452,7 @@ def menu_script(lists: list[MenuResult], *, choices: Sequence[MenuResult] = (), 
 
 async def test_open_accounts_menu_adds_signs_in_renames_and_signs_out(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
     logins: list[list[str]] = []
     forgotten: list[str] = []
 
@@ -460,7 +460,7 @@ async def test_open_accounts_menu_adds_signs_in_renames_and_signs_out(tmp_path: 
         logins.append(args)
         if args == ['openai-codex@broken']:
             raise UserError('Codex login timed out.')
-        save_codex_credentials(account=args[0], value=CODEX)
+        save_credentials(account=args[0], value=CODEX)
         remember(store, login='openai-codex', profile=args[0].partition('@')[2] or None)
         return f'Signed in as {args[0]}.'
 
@@ -518,8 +518,8 @@ async def test_new_account_names_and_defaults(tmp_path: Path) -> None:
     openai = LoginChoice(login='openai', provider='openai', kind='api key', profiles=True)
     # No default account yet: sign in to it, with no name to type.
     assert await new_account(store, {}, ScriptedDialogs([Pick(value='openai-codex')])) == 'openai-codex'
-    save_codex_credentials(account='openai-codex', value=CODEX)
-    save_codex_credentials(account='openai-codex@account-2', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex@account-2', value=CODEX)
     dialogs = ScriptedDialogs([Pick(value='openai-codex'), Type(text='  account-3 ')])
     assert await new_account(store, {}, dialogs) == 'openai-codex@account-3'
     assert dialogs.asked[1].initial == 'account-3', 'the first free name is suggested'
@@ -546,9 +546,9 @@ async def test_new_account_names_and_defaults(tmp_path: Path) -> None:
 def test_choose_account(tmp_path: Path) -> None:
     store = store_at(tmp_path)
     assert choose_account(store, 'openai-codex:gpt-6', menu_script([]).runners) == 'openai-codex:gpt-6'
-    save_codex_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
     assert choose_account(store, 'openai-codex:gpt-6', menu_script([]).runners) == 'openai-codex:gpt-6'
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
     assert choose_account(store, 'openai-codex@work:gpt-6', menu_script([]).runners) == 'openai-codex@work:gpt-6'
     every = pick('openai-codex@*:gpt-6')
     assert choose_account(store, 'openai-codex:gpt-6', menu_script([], choices=[every]).runners) == (
@@ -557,7 +557,7 @@ def test_choose_account(tmp_path: Path) -> None:
     cancelled = menu_script([], choices=[MenuResult(cancelled=True)])
     assert choose_account(store, 'openai-codex:gpt-6', cancelled.runners) is None
     # One named API-key account: the environment's default is offered too, but not all accounts.
-    save_codex_credentials(account='openai@team', value='{}')
+    save_credentials(account='openai@team', value='{}')
     shown: list[list[tuple[str, object]]] = []
 
     def run_choice(menu: object) -> MenuResult:
@@ -575,8 +575,8 @@ def test_choose_account(tmp_path: Path) -> None:
 
 def test_model_add_asks_which_account(tmp_path: Path) -> None:
     context, applied = make_context(tmp_path)
-    save_codex_credentials(account='openai-codex', value=CODEX)
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
     script = Script(
         lists=[pick('openai-codex'), pick('openai-codex:gpt-6-astra'), pick('openai-codex:gpt-6-astra')],
         choices=[MenuResult(cancelled=True), pick('openai-codex@*:gpt-6-astra')],
@@ -677,8 +677,8 @@ def test_listed_accounts_are_validated() -> None:
 def test_listed_accounts_come_first_and_alone_make_the_pool(tmp_path: Path) -> None:
     store = store_at(tmp_path)
     for profile in ('home', 'work'):
-        save_codex_credentials(account=f'openai-codex@{profile}', value=CODEX)
-    save_codex_credentials(account='openai-codex', value=CODEX)
+        save_credentials(account=f'openai-codex@{profile}', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
     store.add_account(StoredAccount(provider='openai-codex', profile=None))
     store.rename_account(provider='openai-codex', profile=None, label='Mine')
     store.add_account(StoredAccount(provider='claude-code', profile=None, plugin_login='claude'))
@@ -705,7 +705,7 @@ def test_listed_accounts_come_first_and_alone_make_the_pool(tmp_path: Path) -> N
 def test_the_menu_keeps_listed_accounts_in_place(tmp_path: Path) -> None:
     store = store_at(tmp_path)
     for name in ('openai-codex', 'openai-codex@home', 'openai-codex@work'):
-        save_codex_credentials(account=name, value=CODEX)
+        save_credentials(account=name, value=CODEX)
     menu = AccountsMenu(store, listed=LISTED.accounts)
     rows = {row.description: row for row in menu.items() if row.description}
     fake = FakeMenu()
@@ -715,7 +715,7 @@ def test_the_menu_keeps_listed_accounts_in_place(tmp_path: Path) -> None:
     assert 'this one is number 1.' in menu.details(rows['openai-codex@work'])
     assert '@*:MODEL skips it: accounts.list lists the ones it tries.' in menu.details(rows['openai-codex@home'])
     # `[` and `]` move unlisted accounts among themselves, past the listed ones' places.
-    save_codex_credentials(account='openai-codex@side', value=CODEX)
+    save_credentials(account='openai-codex@side', value=CODEX)
     rows = {row.description: row for row in menu.items() if row.description}
     menu.move_up(fake, rows['openai-codex@home'])  # already the first unlisted account
     menu.move_down(fake, rows['openai-codex@home'])
@@ -752,7 +752,7 @@ def test_account_settings_are_for_one_account() -> None:
 
 def test_a_listed_account_pax_has_no_record_of_is_left_alone(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='mcp-tools', value='{}')
+    save_credentials(account='mcp-tools', value='{}')
     listed = Settings.model_validate({'accounts': [{'account': 'mcp-tools'}]}).accounts
     (item,) = accounts(store, listed)
     assert not item.signed_in
@@ -839,7 +839,7 @@ async def test_a_listed_keyed_default_account_uses_the_environment(
 ) -> None:
     store = store_at(tmp_path)
     monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
-    save_codex_credentials(account='openai@team', value='{}')
+    save_credentials(account='openai@team', value='{}')
     settings = Settings.model_validate(
         {'accounts': [{'account': 'openai', 'settings': {'max_tokens': 32000}}, {'account': 'openai@team'}]}
     )
@@ -880,7 +880,7 @@ async def test_a_listed_keyed_default_account_uses_the_environment(
 async def test_a_listed_account_is_never_offered_a_move(tmp_path: Path) -> None:
     store = store_at(tmp_path)
     for name in ('openai-codex@work', 'openai-codex@home', 'openai-codex@side'):
-        save_codex_credentials(account=name, value=CODEX)
+        save_credentials(account=name, value=CODEX)
 
     async def sign_in(target: str, dialogs: Dialogs) -> str:
         raise AssertionError(target)  # pragma: no cover
