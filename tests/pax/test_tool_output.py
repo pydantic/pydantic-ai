@@ -30,7 +30,7 @@ from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, 
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
-from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering import theme, tool_output
 from tests.pax.function_models import streamed
 
 
@@ -641,16 +641,30 @@ async def test_a_live_command_expands_to_what_the_shell_tool_returned_without_it
     assert rows[start + 1 : start + 5] == ['    one', '    two', '    three', '']
 
 
-async def test_a_newline_less_preview_line_and_refused_calls_stay_bounded() -> None:
-    renderer = StreamRenderer(Console(file=io.StringIO(), width=40), stop_loading=lambda: None, show_tool_output=True)
-    tool_output = renderer._tool_output  # pyright: ignore[reportPrivateUsage]
+async def test_a_newline_less_preview_line_and_refused_calls_stay_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tool_output, '_MAX_PREVIEW_LINE', 8)
+    output = io.StringIO()
+    renderer = StreamRenderer(Console(file=output, width=80), stop_loading=lambda: None, show_tool_output=True)
+    shells = renderer._tool_output._shells  # pyright: ignore[reportPrivateUsage]
     await renderer.on_stream_event(CommandStartedEvent(tool_call_id='long', command='yes', pid=1))
-    for _ in range(100):
-        await renderer.on_stream_event(CommandOutputEvent(tool_call_id='long', text='y' * 10_000))
-    assert len(tool_output._shells['long'].pending) < 10_000  # pyright: ignore[reportPrivateUsage]
+    for _ in range(3):
+        await renderer.on_stream_event(CommandOutputEvent(tool_call_id='long', text='y' * 5))
+    assert shells['long'].pending == 'y' * 8
+    await renderer.on_stream_event(
+        CommandFinishedEvent(
+            tool_call_id='long',
+            pid=1,
+            output_path='/l.log',
+            status_path='/s',
+            exit_code=0,
+            truncated=False,
+            line_count=1,
+        )
+    )
+    assert output.getvalue().rstrip().endswith('exit 0 · 1 line · log /l.log')
     for name, args in (('shell', {'command': 'rm -rf /'}), ('write_file', {'path': 'a.txt', 'content': ''})):
         await renderer.on_stream_event(FunctionToolCallEvent(part=ToolCallPart(name, args, tool_call_id=name)))
         await renderer.on_stream_event(
             FunctionToolResultEvent(part=ToolReturnPart(name, 'Refused.', tool_call_id=name, outcome='failed'))
         )
-    assert tool_output._headers == set()  # pyright: ignore[reportPrivateUsage]
+    assert renderer._tool_output._headers == set()  # pyright: ignore[reportPrivateUsage]

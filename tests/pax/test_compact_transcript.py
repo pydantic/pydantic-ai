@@ -4,6 +4,7 @@ import gc
 import io
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,7 @@ from pydantic_ai_pax.ui.rendering import compact_renderer, theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
 from pydantic_ai_pax.ui.rendering.history import render_history
+from pydantic_ai_pax.ui.rendering.native_tool_calls import NativeToolResultEvent
 from pydantic_ai_pax.ui.rendering.rendering import print_prompt, render_markdown
 from pydantic_ai_pax.ui.rendering.tool_output import ColorSystemName
 from tests.pax.menu_script import make_context
@@ -1895,23 +1897,21 @@ async def test_evicting_an_expanded_blocks_rows_releases_its_entries_renders() -
     assert len(transcript.rows(item, width=80)) == transcript.max_lines
     before = renders
 
-    def echo(*, source: str, width: int) -> str:
-        del width
-        return source
-
-    other = surf.markdown(render=echo, width=80)
+    other = surf.markdown(render=partial(render_markdown, thinking=False, colors=None), width=80)
     other.write('ok\n')
     assert transcript.rows(transcript.ids()[-2], width=80) == ('ok',)
     transcript.rows(item, width=80)
     assert renders == before + 1
 
 
-async def test_evicted_tool_entries_release_their_charged_chars() -> None:
+@pytest.mark.parametrize('native', [False, True])
+async def test_evicted_tool_entries_release_their_charged_chars(native: bool) -> None:
     con = Console(file=io.StringIO(), width=80)
     compact = CompactTranscript(con, render_markdown=render_markdown, max_entries=1)
     charged: list[int] = []
     for index in range(3):
         compact.add_tool_call(_call('lookup', f'f{index}'))
-        compact.add_tool_result(_result('lookup', f'f{index}', 'boom ' * 40, outcome='failed'))
+        result = _result('lookup', f'f{index}', 'boom ' * 40, outcome='success' if native else 'failed')
+        compact.add_tool_result(NativeToolResultEvent(result.part) if native else result)
         charged.append(compact._state.charged_chars)  # pyright: ignore[reportPrivateUsage]
     assert charged[0] == charged[1] == charged[2]

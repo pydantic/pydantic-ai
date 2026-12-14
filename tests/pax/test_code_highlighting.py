@@ -14,7 +14,7 @@ from pydantic_ai import PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta,
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import DROP, PREVIEW
-from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering import rendering, theme
 from pydantic_ai_pax.ui.rendering.rendering import MarkdownPipeline, PartWriter
 
 
@@ -183,11 +183,14 @@ async def test_live_panel_shows_code_lines_as_they_arrive_and_lexes_the_block_at
 
 
 @pytest.mark.parametrize('preview', [False, True])
-def test_a_huge_code_block_is_lexed_in_bounded_parts_under_one_pair_of_rules(preview: bool) -> None:
+def test_a_long_code_block_is_lexed_in_bounded_parts_under_one_pair_of_rules(
+    preview: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rendering, '_MAX_CODE_CHARS', 50)
     output = io.StringIO()
     console = Console(file=io.StringIO(), force_terminal=True, color_system=None, width=40)
     markdown = MarkdownPipeline(output=output, console=console, thinking=False, hyperlinks=False, preview=preview)
-    code = [f'value_{index} = {index}' for index in range(20_000)] + ['x' * 70_000]
+    code = [f'value_{index} = {index}' for index in range(12)] + ['x' * 60]
     markdown.line('```python')
     buffered = 0
     for line in code:
@@ -196,6 +199,20 @@ def test_a_huge_code_block_is_lexed_in_bounded_parts_under_one_pair_of_rules(pre
     markdown.finish()
     shown = re.sub(f'{PREVIEW}[^{DROP}]*{DROP}', '', output.getvalue())
     rows = [row.rstrip() for row in Text.from_ansi(shown).plain.splitlines()]
-    assert buffered < 10_000
-    assert [row for row in rows if row.startswith(('python', '─'))] == ['python ' + '─' * 33, '─' * 40]
-    assert ''.join(row for row in rows if not row.startswith(('python', '─'))) == ''.join(code)
+    assert buffered <= 4
+    assert [row for row in rows if row.startswith(('python', '\u2500'))] == ['python ' + '\u2500' * 33, '\u2500' * 40]
+    assert ''.join(row for row in rows if not row.startswith(('python', '\u2500'))) == ''.join(code)
+
+
+def test_a_long_continued_code_block_still_closes_its_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rendering, '_MAX_CODE_CHARS', 50)
+    console = Console(file=io.StringIO(), force_terminal=True, color_system=None, width=40)
+    opened = MarkdownPipeline(output=io.StringIO(), console=console, thinking=False, hyperlinks=False)
+    opened.line('```python')
+    output = io.StringIO()
+    markdown = MarkdownPipeline(
+        output=output, console=console, thinking=False, hyperlinks=False, continuation=opened.continuation()
+    )
+    markdown.line('x' * 60)
+    markdown.line('```')
+    assert Text.from_ansi(output.getvalue()).plain.splitlines()[-1] == '\u2500' * 40

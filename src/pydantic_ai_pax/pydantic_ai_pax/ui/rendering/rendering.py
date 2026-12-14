@@ -387,11 +387,11 @@ class MarkdownPipeline:
             # Steering immediately before the closing fence has no code left to display.
             self._continued_fence = False
         else:
-            self._continued_fence = False
             self._write_code(end=True)
 
     def _write_code(self, *, end: bool = False) -> None:
         """Replace the preview with the buffered lines lexed at once, closing the block at its `end`."""
+        self._continued_fence = False
         if self._code_shown:
             self._rendered.write(DROP)
             self._code_shown = False
