@@ -1729,6 +1729,17 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:8]
 
+    async def test_a_windows_reading_never_asks_less_than_the_posix_one(self) -> None:
+        """A later shell with a `-c` is checked, however a PowerShell or `cmd` before it takes its words."""
+        commands = [
+            "<# powershell marker -File #> sh -ec 'echo x > .pax/settings.json'",
+            "powershell marker -File a ; sh -ec 'echo x > .pax/settings.json'",
+            "powershell marker ; sh -ec '/bin/rm .pax/settings.json'",
+            "cmd marker ; sh -c 'echo x > .pax/settings.json' ; x /c y",
+            "pwsh -File a ; sh -lc 'echo x > .pax/settings.json' ; grep -c x y",
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands
+
     async def test_a_string_piped_into_invoke_expression_is_checked(self) -> None:
         commands = [
             '"Set-Content .pax\\settings.json x" | iex',

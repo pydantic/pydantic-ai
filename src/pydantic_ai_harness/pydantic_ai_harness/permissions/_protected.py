@@ -692,9 +692,13 @@ def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:
         if parts is None:
             return None
         words += parts
-    # A Windows script is read with only its enclosing quotes removed, so a quoted path holding a space stays whole.
-    raw = tokens if posix else _operands(_tokens(command, posix=posix, keep_quotes=True), of=lexed)
-    for script in _scripts(tokens, raw, posix=posix):
+    scripts = _scripts(tokens)
+    if not posix:
+        # What Windows reads is added to what the POSIX reading finds, never instead of it. A Windows script is read
+        # with only its enclosing quotes removed, so a quoted path holding a space stays whole.
+        raw = _operands(_tokens(command, posix=posix, keep_quotes=True), of=lexed)
+        scripts = list(dict.fromkeys([*scripts, *_windows_scripts(tokens, raw)]))
+    for script in scripts:
         inner = None if depth >= _SCRIPT_DEPTH_LIMIT else _words(script, posix=posix, depth=depth + 1)
         if inner is None:
             return None
@@ -862,18 +866,15 @@ def _positional_scripts(words: list[str], raw: list[str], start: int) -> tuple[l
     return list(dict.fromkeys(scripts)), end
 
 
-def _scripts(words: list[str], raw: list[str], *, posix: bool) -> list[str]:
+def _scripts(words: list[str]) -> list[str]:
     """The scripts `words` may hand a shell's `-c`, such as `sh -c '...'` or `bash -lc -- '...'`, or `eval`.
 
     A shell or `eval` counts wherever it is among the words, so behind a prefix such as `env` or `sudo` too. Rather
     than parse a shell's options, every word after its `-c` counts as a script, which only checks more words. Only the
     first `eval`, or shell with a `-c`, is looked at: the words after it hold any later one, whose script is checked
     inside them. A shell without a `-c`, as in `sh build.sh`, runs no script of its words, but a later `eval` still
-    counts. When `posix` is `False`, `raw`, the words with their quotes, is read instead, and PowerShell, `cmd` and
-    `Invoke-Expression` / `iex` count too.
+    counts.
     """
-    if not posix:
-        return _windows_scripts(words, raw)
     shells = True
     for i, word in enumerate(words):
         program = word.replace('\\', '/').rsplit('/', 1)[-1]
