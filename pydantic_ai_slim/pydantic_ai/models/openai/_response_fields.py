@@ -17,10 +17,13 @@ from ..._utils import is_str_dict as _is_str_dict
 from ...messages import STANDING_PROMPT_PLANTED_KEY, CompactionPart, FinishReason, ModelResponseState
 
 RESPONSES_FINISH_REASON_MAP: dict[
-    Literal['max_output_tokens', 'max_messages', 'content_filter', 'steered'] | ResponseStatus, FinishReason
+    Literal['max_output_tokens', 'max_messages', 'content_filter', 'steered', 'reasoning_deadline_exceeded']
+    | ResponseStatus,
+    FinishReason,
 ] = {
     'max_output_tokens': 'length',
     'content_filter': 'content_filter',
+    'reasoning_deadline_exceeded': 'error',
     'completed': 'stop',
     'cancelled': 'error',
     'failed': 'error',

@@ -140,6 +140,12 @@ _GOOGLE_STRING_KEYED_FINISH_REASONS: dict[str, Exempt] = {
     ),
 }
 """`_FINISH_REASON_MAP` keys an older google-genai's `FinishReason` doesn't list; exempt only while it doesn't."""
+_OPENAI_STRING_KEYED_FINISH_REASONS: dict[str, Exempt] = {
+    'reasoning_deadline_exceeded': Exempt(
+        'openai lists it from 3.68.0, and the map keys it by its string so an earlier release maps it.'
+    ),
+}
+"""`RESPONSES_FINISH_REASON_MAP` keys an older openai's `IncompleteDetails.reason` doesn't list; exempt only while it doesn't."""
 _PENDING = Exempt('A pending status: the response has no finish reason yet, and `response_status_to_state` carries it.')
 _OPENAI_STYLE = Exempt(
     'The chat-completion API types `finish_reason` as `str` and returns OpenAI-style values, as the '
@@ -228,6 +234,11 @@ MAPS: dict[str, Case | Exempt] = {
                 'The SDK declares it without documenting it (its docstring explains only `steered`), so the map '
                 'leaves the finish reason unset.'
             ),
+        },
+        unlisted={
+            value: exempt
+            for value, exempt in _OPENAI_STRING_KEYED_FINISH_REASONS.items()
+            if openai_available() and value not in literal_values(IncompleteDetails.model_fields['reason'].annotation)
         },
         marks=requires(openai_available, 'openai'),
     ),

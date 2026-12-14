@@ -8861,3 +8861,51 @@ async def test_non_json_response_body_raises_model_api_error(
 
     assert isinstance(exc_info.value.__cause__, cause)
     assert exc_info.value.message.startswith('Failed to decode response as JSON')
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_responses_reasoning_deadline_exceeded_finish_reason(allow_model_requests: None, stream: bool) -> None:
+    """OpenAI Responses `reasoning_deadline_exceeded` incomplete reason maps cleanly to `'error'`."""
+    from openai.types import responses as resp
+    from openai.types.responses.response import IncompleteDetails
+
+    created_response = response_message([])
+    created_response.status = 'in_progress'
+    incomplete_response = created_response.model_copy(update={'status': 'incomplete'})
+    # model_construct allows exercising newer OpenAI enum values against locked SDK versions.
+    incomplete_response.incomplete_details = IncompleteDetails.model_construct(
+        reason=cast(Any, 'reasoning_deadline_exceeded')
+    )
+
+    if stream:
+        mock_client = MockOpenAIResponses.create_mock_stream(
+            [
+                resp.ResponseCreatedEvent(
+                    response=created_response,
+                    type='response.created',
+                    sequence_number=0,
+                ),
+                resp.ResponseIncompleteEvent(
+                    response=incomplete_response,
+                    type='response.incomplete',
+                    sequence_number=1,
+                ),
+            ]
+        )
+    else:
+        mock_client = MockOpenAIResponses.create_mock(incomplete_response)
+
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hello')])]
+
+    if stream:
+        async with model.request_stream(messages, None, ModelRequestParameters()) as response_stream:
+            async for _ in response_stream:
+                pass
+            response = response_stream.get()
+    else:
+        response = await model.request(messages, None, ModelRequestParameters())
+
+    assert response.finish_reason == 'error'
+    assert response.provider_details is not None
+    assert response.provider_details['finish_reason'] == 'reasoning_deadline_exceeded'
