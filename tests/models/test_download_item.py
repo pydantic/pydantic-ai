@@ -111,7 +111,12 @@ async def test_download_item_rejects_oversized_body(
 
 
 async def test_download_item_max_bytes_lowers_the_file_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The library's own `max_bytes` lowers the per-file limit, inside a request's budget, and never raises it past the default."""
+    """The library's own `max_bytes` lowers the per-file limit, inside a request's budget, and never raises it past the default.
+
+    Not a VCR test: the files are served locally and no model request is sent. `_download_item(max_bytes=...)` is
+    called directly because the Clairic adapter, its only caller, sets the limit from a request's media budget, and
+    the lowered limits here are chosen to hit each boundary, which a model request cannot do.
+    """
     url = ImageUrl(url='https://93.184.215.14/image.png', media_type='image/png')
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:

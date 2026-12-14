@@ -847,6 +847,18 @@ async def test_transport_error():
             )
 
 
+async def test_chat_prefix_never_selects_clairic(monkeypatch: pytest.MonkeyPatch):
+    """`cloudflare:` is the chat adapter for every ID, so a Clairic ID there is not routed to the Clairic adapter.
+
+    Not a VCR test: `infer_model` resolves the prefix locally and no model request is sent.
+    """
+    monkeypatch.setenv('CLOUDFLARE_API_TOKEN', 'token')
+    monkeypatch.setenv('CLOUDFLARE_ACCOUNT_ID', 'account')
+    model = infer_model('cloudflare:@cf/cloudflare/clairic')
+    assert not isinstance(model, CloudflareClairicModel)
+    assert type(model).__name__ == 'CloudflareChatModel'
+
+
 @pytest.mark.parametrize('model_name', ['@cf/cloudflare/clairic', '@cf/cloudflare/clairic-flash'])
 async def test_inference_selects_clairic_by_prefix(model_name: str, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv('CLOUDFLARE_API_TOKEN', 'token')
@@ -1226,8 +1238,17 @@ async def test_live_scalar_extraction(model_name: str):
     result = await Agent(live_model(model_name), output_type=Invoice).run(
         'Extract the vendor and total from this invoice: Acme Supplies, total $42.75.'
     )
-    assert result.output.vendor
+    assert result.output.vendor == 'Acme Supplies'
     assert result.output.total == pytest.approx(42.75, abs=0.01)
+    # The endpoint reports the model it resolved the alias to, which is not the name the request sent.
+    assert result.response.provider_details is not None
+    assert (
+        result.response.provider_details['model']
+        == {
+            '@cf/cloudflare/clairic': 'clairic-27b',
+            '@cf/cloudflare/clairic-flash': 'clairic-flash',
+        }[model_name]
+    )
 
 
 @pytest.mark.vcr()
@@ -1239,8 +1260,12 @@ async def test_live_native_distribution_output():
         'Estimate the typical invoice amount from these records: $40, $42, $44, $41, $43.'
     )
     assert isinstance(result.output.amount, ClairicNumberEstimate)
-    assert 0 <= result.output.amount.value <= 100
-    assert 0 <= result.output.amount.p10 <= result.output.amount.p90 <= 100
+    amount = result.output.amount
+    assert amount.value == pytest.approx(42.29697559063644)
+    assert amount.mean == pytest.approx(42.29697559063644)
+    assert amount.median == pytest.approx(42.21556608815954)
+    assert amount.p10 == pytest.approx(41.823854712445346)
+    assert amount.p90 == pytest.approx(42.885174093878994)
 
 
 @pytest.mark.vcr()
