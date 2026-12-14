@@ -132,8 +132,8 @@ async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) 
 
 
 async def test_a_failed_command_shows_a_rejected_header_value_redacted(tmp_path: Path) -> None:
-    """`/mcp tools` raises the transport's rejection, which echoes the header value; the printed error hides it."""
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    """A command whose error echoes a rejected header value, as a transport's `Illegal header value` does, prints it redacted."""
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, output = runtime_over(process, tmp_path / 'project')
 
     def reject(_: list[str]) -> str:
