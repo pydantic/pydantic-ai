@@ -57,17 +57,16 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 
 from pydantic_ai_harness import Researcher
-from pydantic_ai_harness.researcher import DEFAULT_RESEARCHER_INSTRUCTIONS
 
 agent = Agent('test', capabilities=[LocalWorkspace('.'), Researcher()])
 
-custom = Researcher(instructions=DEFAULT_RESEARCHER_INSTRUCTIONS + 'Answer in French.\n')
+custom = Researcher(instructions='Answer in French.')
 ```
 
-`Researcher(*, instructions=DEFAULT_RESEARCHER_INSTRUCTIONS, subagents=None, store=None)`:
+`Researcher(*, instructions='', sub_agents=None, store=None)`:
 
-- `instructions`: replace the defaults with a string, or `None` for no instructions.
-- `subagents`: `None` = the built-in `researcher` delegate; `[]` disables delegation; or your own
+- `instructions`: appended to `DEFAULT_RESEARCHER_INSTRUCTIONS`, as on `Coder`.
+- `sub_agents`: `None` = the built-in `researcher` delegate; `[]` disables delegation; or your own
   `SubAgent` entries.
 - `store`: overflow store for `ToolOutputLimits`. `None` spills into the run's workspace under
   `.pydantic-ai-harness/tool-output/`.
