@@ -889,12 +889,12 @@ async def test_only_capability_operation_payloads_after_processed_history_carry_
     from pydantic_ai.capabilities import durable_operation
     from pydantic_ai.durable_exec import CapabilityOperationParams
 
-    class BeforeModelRequest(AbstractCapability[None]):
+    class BeforeModelRequest(AbstractCapability[Any]):
         id = 'before'
 
         @durable_operation('before_model_request')
         async def before_model_request(  # pragma: no cover - only its declaration is used
-            self, ctx: RunContext[None], request_context: ModelRequestContext
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             return request_context
 
