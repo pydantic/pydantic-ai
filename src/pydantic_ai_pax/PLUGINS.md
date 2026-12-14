@@ -1964,7 +1964,7 @@ there (`host.sessions.follows_workspace`); its session-scoped plugins load again
 `on_session_end` and then `on_session_start`, as on `/plugins reload`, and process-scoped ones
 stay loaded. Nothing moves while a turn, a background
 `/fork`, or a delegated task runs. `pax --web --resume ID` starts in that session's directory.
-The [wire protocol](clai2_web_README.md#wire-protocol) names each message's session and lists the
+The [wire protocol](WEB_UI.md#wire-protocol) names each message's session and lists the
 routes for one session.
 
 A session whose directory is gone opens read-only, as does one another Pax is running, until

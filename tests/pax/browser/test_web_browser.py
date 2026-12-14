@@ -1666,6 +1666,23 @@ async def test_sidebar_ignores_saved_state_of_another_shape(page: Page, web_ui: 
     await expect(sidebar.get_by_text('Browser Alpha', exact=True)).to_be_visible()
 
 
+async def test_page_state_saved_under_former_names_moves_to_pax_names(page: Page, web_ui: WebUI) -> None:
+    """What a page from before the `pax` name kept under `clai-*` keys is read under `pax-*` ones, never over them."""
+    await page.add_init_script("""
+      localStorage.setItem('clai-probe', 'old');
+      localStorage.setItem('clai-kept', 'old');
+      localStorage.setItem('pax-kept', 'new');
+    """)
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    keys = ['pax-probe', 'clai-probe', 'pax-kept', 'clai-kept']
+    assert await page.evaluate('(keys) => keys.map((key) => localStorage.getItem(key))', keys) == [
+        'old',
+        None,
+        'new',
+        None,
+    ]
+
+
 def git(*args: str) -> str:
     return subprocess.run(['git', *args], check=True, capture_output=True, text=True).stdout.strip()
 

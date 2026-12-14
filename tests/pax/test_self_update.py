@@ -748,11 +748,14 @@ async def test_command_refuses_while_other_processes_run_from_the_install(tmp_pa
         updates.locate = AsyncMock(return_value=None)
         return updates, ran
 
-    # The last is a process in another PID namespace, such as a container, with this process's PID.
+    # The second is an older build's, locked where it locked them; the last is a process in another PID
+    # namespace, such as a container, with this process's PID.
+    former = environment / self_update.FORMER_RUNNING
+    former.mkdir()
     names = ['4343-0-a.lock', '4545-0-b.lock', f'{os.getpid()}-1-c.lock']
     with (
         (running / names[0]).open('wb') as one,
-        (running / names[1]).open('wb') as two,
+        (former / names[1]).open('wb') as two,
         (running / names[2]).open('wb') as three,
     ):
         for sibling in (one, two, three):

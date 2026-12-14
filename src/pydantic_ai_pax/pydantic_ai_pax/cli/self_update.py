@@ -485,8 +485,10 @@ async def tool_build(uv: str) -> Installed | None:
     return None if directory is None else await to_thread.run_sync(_environment_build, directory / DISTRIBUTION)
 
 
-RUNNING = 'clai2-running'
+RUNNING = 'pax-running'
 """The folder in a `uv tool` environment where each `pax` running from it locks a `PID-NAMESPACE-TOKEN.lock` file."""
+FORMER_RUNNING = 'clai2-running'
+"""Where builds from before the `pax-running` name lock theirs, which `running_elsewhere` still checks."""
 
 
 def _process_prefix() -> str:
@@ -531,7 +533,7 @@ def running_elsewhere(environment: Path) -> list[str]:
 
     pids: list[str] = []
     own = _process_prefix()
-    for path in (environment / RUNNING).glob('*.lock'):
+    for path in [lock for folder in (RUNNING, FORMER_RUNNING) for lock in (environment / folder).glob('*.lock')]:
         if path.name.startswith(own):
             continue
         try:

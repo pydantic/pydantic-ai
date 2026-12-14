@@ -64,6 +64,7 @@ from pydantic_ai_pax.builtin_plugins.web import (
     service as service_module,
 )
 from pydantic_ai_pax.builtin_plugins.web.app import (
+    FORMER_HEADER,
     HEADER,
     UNBUILT,
     ASGIApp,
@@ -1801,6 +1802,9 @@ def test_access_checks(make_web: 'MakeWeb') -> None:
     assert client.get('/api/state').status_code == 403
     assert client.get('/api/state', headers={HEADER: 'wrong'}).status_code == 403
     assert client.get(f'/api/state?token={TOKEN}').status_code == 403, 'the API takes only the header'
+    assert client.get('/api/state', headers={FORMER_HEADER: TOKEN}).status_code == 200, (
+        'as pages from before `pax` send it'
+    )
     assert client.get('/api/state', headers={HEADER: TOKEN, 'host': 'evil.example'}).status_code == 403
     page = client.get('/')
     assert (page.status_code, page.text) == (

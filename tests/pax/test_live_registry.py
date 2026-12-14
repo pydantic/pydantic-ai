@@ -313,7 +313,7 @@ async def test_cleanup_preserves_socket_replaced_during_probe(
     private_runtime: Path, runtime_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pid = os.getpid() + 100_000_000
-    folder = runtime_directory / f'pydantic-clai2-{os.getuid()}'
+    folder = runtime_directory / f'pydantic-ai-pax-{os.getuid()}'
     folder.mkdir(mode=0o700)
     path = folder / f'{pid}.sock'
     with socket.socket(socket.AF_UNIX) as abandoned, socket.socket(socket.AF_UNIX) as replacement:
@@ -336,9 +336,12 @@ async def test_cleanup_preserves_socket_replaced_during_probe(
         assert path.exists() and not record_path.exists()
 
 
-async def test_abandoned_socket_and_dead_pid_are_cleaned(private_runtime: Path, runtime_directory: Path) -> None:
+@pytest.mark.parametrize('name', ['pydantic-ai-pax', 'pydantic-clai2'], ids=['pax', 'older-build'])
+async def test_abandoned_socket_and_dead_pid_are_cleaned(
+    private_runtime: Path, runtime_directory: Path, name: str
+) -> None:
     pid = os.getpid() + 100_000_000
-    folder = runtime_directory / f'pydantic-clai2-{os.getuid()}'
+    folder = runtime_directory / f'{name}-{os.getuid()}'
     folder.mkdir(mode=0o700)
     path = folder / f'{pid}.sock'
     with socket.socket(socket.AF_UNIX) as abandoned:
@@ -448,7 +451,7 @@ async def test_relative_runtime_environment_is_discoverable(
 async def test_socket_directory_symlink_is_not_followed(private_runtime: Path, runtime_directory: Path) -> None:
     target = runtime_directory / 'private-target'
     target.mkdir(mode=0o700)
-    (runtime_directory / f'pydantic-clai2-{os.getuid()}').symlink_to(target, target_is_directory=True)
+    (runtime_directory / f'pydantic-ai-pax-{os.getuid()}').symlink_to(target, target_is_directory=True)
     registry = LiveRegistry(lambda: [], directory=private_runtime)
     with pytest.raises(PermissionError, match='Unsafe Pax directory'):
         async with registry.serving(subscribe):
