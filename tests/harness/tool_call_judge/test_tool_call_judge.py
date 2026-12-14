@@ -490,6 +490,43 @@ class TestToolSelection:
                 args={},
             )
 
+    @pytest.mark.parametrize('tools', [['run_danger'], 'run_danger'], ids=['list', 'name'])
+    async def test_a_listed_name_the_run_never_had_warns(self, tools: list[str] | str) -> None:
+        ran: list[str] = []
+        verdicts: list[ToolCallVerdict] = []
+        agent = _agent(
+            _judge(_judge_model('yes'), tools=tools, on_verdict=verdicts.append),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            ran=ran,
+        )
+        with pytest.warns(UserWarning, match=r"`ToolCallJudge\(tools=\.\.\.\)` names 'run_danger', which no tool"):
+            await agent.run('go')
+        assert ran == ['danger:1']
+        assert verdicts == []
+
+    async def test_a_tool_offered_only_on_a_later_step_does_not_warn(self) -> None:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('safe', {'x': 1}, tool_call_id='call-1')])
+            if len(messages) == 3:
+                return ModelResponse(parts=[ToolCallPart('late', {}, tool_call_id='call-2')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        verdicts: list[ToolCallVerdict] = []
+        agent = _agent(
+            _judge(_judge_model('no'), tools=['late'], on_verdict=verdicts.append), FunctionModel(respond), ran=[]
+        )
+
+        async def after_first_step(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition | None:
+            return tool_def if ctx.run_step > 1 else None
+
+        @agent.tool_plain(prepare=after_first_step)
+        def late() -> str:
+            return 'late ran'
+
+        await agent.run('go')
+        assert [v.tool_name for v in verdicts] == ['late']
+
 
 class TestHumanApproval:
     async def test_a_requires_approval_tool_is_judged_only_after_the_person_approves(self) -> None:
@@ -873,6 +910,23 @@ assistant: spoken reply
 
 
 class TestObservability:
+    async def test_the_run_span_records_the_matched_call_count(self) -> None:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = _agent(
+            _judge(_judge_model('no')),
+            _outer_model(
+                ToolCallPart('danger', {'x': 1}, tool_call_id='call-1'),
+                ToolCallPart('safe', {'x': 2}, tool_call_id='call-2'),
+            ),
+            ran=[],
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+        await agent.run('go')
+        [run_span] = [span for span in exporter.get_finished_spans() if span.name.startswith('invoke_agent')]
+        assert (run_span.attributes or {})['tool_call_judge.matched_calls'] == 1
+
     async def test_the_span_records_the_verdict_and_confidence_without_arguments(self) -> None:
         tracer, exporter = _recording_tracer()
         judge = _judge(_judge_model('yes', confidence=0.75))

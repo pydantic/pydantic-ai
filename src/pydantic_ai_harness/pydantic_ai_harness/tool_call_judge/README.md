@@ -94,7 +94,7 @@ The judging model returns only the literal `yes`, `no`, or `unsure`, not a free-
 | `{'risk': 'high'}` | tools whose metadata includes those pairs |
 | `lambda ctx, tool_def: ...` | whatever the predicate returns |
 
-Calls to tools the selector does not match run unjudged, and cost nothing.
+Calls to tools the selector does not match run unjudged, and cost nothing. A run that never had a tool named in a `tools` list warns when it ends, naming it, as a typo or a toolset prefix would otherwise leave those calls unjudged with no sign.
 
 Native tools that the provider executes server-side (hosted web search, code execution) never transit the client, so they are not judged.
 
@@ -246,6 +246,8 @@ Every judged call opens a `judge tool call` span on the run's tracer:
 | `tool_call_judge.confidence` | answer confidence from provider metadata, when reported |
 | `tool_call_judge.error.type` | exception type when the judge failed |
 | `tool_call_judge.arguments` | validated arguments, only when `trace_include_content` is on |
+
+The run's `invoke_agent` span gets `tool_call_judge.matched_calls`: how many calls the selector matched in that run.
 
 The internal judge agent is not instrumented, so its prompt (which contains the call's arguments) is not recorded even when global instrumentation is on. Its usage is still added to the outer run's usage.
 

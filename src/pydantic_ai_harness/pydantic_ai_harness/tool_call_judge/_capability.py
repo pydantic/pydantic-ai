@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal
 
@@ -12,7 +13,9 @@ from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, dur
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import ToolCallPart, ToolReturn
 from pydantic_ai.models import KnownModelName, Model
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector, matches_tool_selector
+from pydantic_ai_harness._tool_names import SelectorCoverage
 
 from .._judge import (
     TRANSCRIPT_FORMAT_NOTE,
@@ -153,6 +156,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
     """
 
     _judge: Agent[None, JudgeAnswer] = field(init=False, repr=False, compare=False)
+    _coverage: SelectorCoverage = field(init=False, repr=False, compare=False, default_factory=SelectorCoverage)
 
     def __post_init__(self) -> None:
         """Validate the configuration and construct the typed internal judge agent."""
@@ -221,6 +225,22 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
             defer_loading=defer_loading,
         )
 
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> ToolCallJudge[AgentDepsT]:
+        """Count this run's tools and matches apart from other runs'."""
+        run = copy(self)
+        run._coverage = SelectorCoverage()
+        return run
+
+    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        """Note the tools offered this step, unchanged."""
+        self._coverage.offered.update(tool_def.name for tool_def in tool_defs)
+        return tool_defs
+
+    async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        """Warn about a listed tool name the run never had, and record the matched count."""
+        self._coverage.report(ctx, self.tools, owner='ToolCallJudge', prefix='tool_call_judge')
+        return result
+
     async def before_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
@@ -232,6 +252,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
         """Judge a selected call and stop it before the tool function runs."""
         if not await matches_tool_selector(self.tools, ctx, tool_def):
             return args
+        self._coverage.matched += 1
         verdict = await self._judge_call(ctx, call, args)
         if self.on_verdict is not None:
             self.on_verdict(verdict)

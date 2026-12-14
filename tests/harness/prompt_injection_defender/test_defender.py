@@ -519,6 +519,19 @@ async def test_agent_passes_clean_result_through() -> None:
     assert returns[0].content == {'body': 'quarterly numbers'}
 
 
+async def test_agent_warns_about_a_listed_tool_the_run_never_had() -> None:
+    agent: Agent[None, str] = Agent(
+        TestModel(call_tools=['fetch']), capabilities=[PromptInjectionDefender(tools=['fetch_url'])]
+    )
+
+    @agent.tool_plain
+    def fetch() -> dict[str, str]:
+        return {'body': INJECTION}
+
+    with pytest.warns(UserWarning, match=r"`PromptInjectionDefender\(tools=\.\.\.\)` names 'fetch_url'"):
+        await agent.run('go')
+
+
 # --- Durable execution ------------------------------------------------------
 
 
