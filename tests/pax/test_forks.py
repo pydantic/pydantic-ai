@@ -72,6 +72,12 @@ class Model:
         if prompt == 'block':
             self.started.set()
             await self.release.wait()
+        if prompt == 'stubborn':
+            self.started.set()
+            try:
+                await anyio.sleep_forever()
+            except asyncio.CancelledError:
+                await anyio.sleep_forever()
         if prompt == 'explode':
             raise RuntimeError('provider down\nsecond line')
         if prompt == 'cancel me':
@@ -791,7 +797,19 @@ class SlowForkEnd(Plugin):
         self.ends.append(event)
 
 
-async def test_cancelled_loop_lets_forks_finish_their_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ('prompt', 'fork_ends'),
+    [
+        ('block', ['cancelled']),
+        pytest.param('stubborn', [], id='close timeout cuts off a fork that swallows cancellation'),
+    ],
+)
+async def test_cancelled_loop_lets_forks_finish_their_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt: str, fork_ends: list[str]
+) -> None:
+    if not fork_ends:
+        monkeypatch.setattr('pydantic_ai_pax.runtime.session_runtime._FORKS_CLOSE_TIMEOUT', 0.01)
+    monkeypatch.setattr(SlowForkEnd, 'ends', [])
     model, output = Model(), io.StringIO()
     shell = create_shell(
         Agent(FunctionModel(stream_function=model.respond)),
@@ -807,8 +825,9 @@ async def test_cancelled_loop_lets_forks_finish_their_cleanup(tmp_path: Path, mo
     )
     try:
         await shell.loader.load_all()
-        await shell.commands.execute_async('/fork block')
+        await shell.commands.execute_async(f'/fork {prompt}')
         await model.started.wait()
+        (record,) = shell.forks.records
 
         reading = anyio.Event()
 
@@ -823,6 +842,7 @@ async def test_cancelled_loop_lets_forks_finish_their_cleanup(tmp_path: Path, mo
                 tg.start_soon(shell.loop)
                 await reading.wait()
                 scope.cancel()
-        assert [end.fork.status for end in SlowForkEnd.ends] == ['cancelled']
+        assert record.task.done() and record.status == 'cancelled'
+        assert [end.fork.status for end in SlowForkEnd.ends] == fork_ends
     finally:
         await shell.close('exit')
