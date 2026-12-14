@@ -1821,3 +1821,16 @@ async def test_a_submission_taken_to_edit_before_the_reader_resumes_does_not_wak
             assert received == [] and "Editing - won't send while you edit it" in '\n'.join(live.frame())
             live.stop_editing()
         assert received == ['queued']
+
+
+async def test_discarding_a_queue_edit_keeps_the_walked_composer_draft_in_history() -> None:
+    async with editor() as (live, _, _):
+        live.submit('queued')
+        (entry,) = live.queued_prompts()
+        live.buffer.history.append('older prompt')
+        live.buffer.insert('unsent draft')
+        live.buffer.recall(backwards=True)
+        live.edit_queue_entry(entry)
+        live.discard(entry)
+        assert live.buffer.text == 'queued\nolder prompt'
+        assert live.buffer.history[-1] == 'unsent draft'
