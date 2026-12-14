@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import uuid
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,7 +26,7 @@ from pydantic_ai.tools import RunContext
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-    from pydantic_ai.durable_exec.dbos import DBOSAgent, DBOSDurability
+    from pydantic_ai.durable_exec.dbos import DBOSAgent, DBOSDurability  # pyright: ignore[reportDeprecated]
 except ImportError:  # pragma: lax no cover
     pytest.skip('DBOS is not installed', allow_module_level=True)
 
@@ -85,7 +85,7 @@ def _recording_model(sent: list[ModelSettings | None]) -> FunctionModel:
         sent.append(info.model_settings)
         return ModelResponse(parts=[TextPart('done')])
 
-    async def stream_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterable[str]:
+    async def stream_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         sent.append(info.model_settings)
         yield 'done'
 

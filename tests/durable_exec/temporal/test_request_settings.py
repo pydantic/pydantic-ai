@@ -10,7 +10,7 @@ import base64
 import json
 import sys
 import uuid
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass
 from typing import cast
 
@@ -30,7 +30,11 @@ try:
     from temporalio.contrib.pydantic import pydantic_data_converter
     from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
 
-    from pydantic_ai.durable_exec.temporal import AgentPlugin, TemporalAgent, TemporalDurability
+    from pydantic_ai.durable_exec.temporal import (
+        AgentPlugin,
+        TemporalAgent,  # pyright: ignore[reportDeprecated]
+        TemporalDurability,
+    )
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
 
@@ -68,7 +72,7 @@ def _reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('done')])
 
 
-async def _stream_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterable[str]:
+async def _stream_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     _sent_settings.append(info.model_settings)
     yield 'done'
 
@@ -94,7 +98,7 @@ class RequestSettingsWorkflow:
         return result.output
 
 
-def _legacy_agent(name: str, *, streamed: bool) -> TemporalAgent[str, str]:
+def _legacy_agent(name: str, *, streamed: bool) -> TemporalAgent[str, str]:  # pyright: ignore[reportDeprecated]
     return TemporalAgent(  # pyright: ignore[reportDeprecated]
         Agent(
             FunctionModel(_reply, stream_function=_stream_reply),

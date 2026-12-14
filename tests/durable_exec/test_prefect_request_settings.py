@@ -7,7 +7,7 @@ settings the task sent it with.
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,10 +29,11 @@ with try_import() as imports_successful:
     from prefect import flow
     from prefect.client.orchestration import get_client
     from prefect.client.schemas.filters import FlowRunFilter, FlowRunFilterId, FlowRunFilterParentFlowRunId
+    from prefect.context import FlowRunContext
     from prefect.results import ResultRecord
     from prefect.settings import PREFECT_LOCAL_STORAGE_PATH
 
-    from pydantic_ai.durable_exec.prefect import PrefectAgent, PrefectDurability
+    from pydantic_ai.durable_exec.prefect import PrefectAgent, PrefectDurability  # pyright: ignore[reportDeprecated]
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='prefect not installed'),
@@ -66,7 +67,7 @@ def _recording_model(sent: list[ModelSettings | None]) -> FunctionModel:
         sent.append(info.model_settings)
         return ModelResponse(parts=[TextPart('done')])
 
-    async def stream_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterable[str]:
+    async def stream_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         sent.append(info.model_settings)
         yield 'done'
 
@@ -80,6 +81,12 @@ async def _drain(ctx: RunContext[str], events: AsyncIterable[AgentStreamEvent]) 
 
 _RUN_SETTINGS: ModelSettings = {'extra_headers': {'X-Request-Id': 'r1'}}
 _SENT: ModelSettings = {'extra_headers': {'X-Request-Id': 'r1', 'Authorization': f'Bearer {SECRET}'}}
+
+
+def _current_flow_run_id() -> UUID:
+    context = FlowRunContext.get()
+    assert context is not None and context.flow_run is not None
+    return context.flow_run.id
 
 
 async def _recorded(flow_run_id: UUID, since: float) -> str:
@@ -116,15 +123,17 @@ async def test_resolved_settings_are_sent_but_never_recorded(stream: bool) -> No
         capabilities=[TenantCredentials(), PrefectDurability(event_stream_handler=_drain if stream else None)],
     )
 
+    flow_run_ids: list[UUID] = []
+
     @flow
     async def run_flow(tenant: str) -> str:
+        flow_run_ids.append(_current_flow_run_id())
         return (await agent.run('go', deps=tenant, model_settings=_RUN_SETTINGS)).output
 
     since = time.time()
-    state = await run_flow('acme', return_state=True)
-    assert await state.result() == 'done'
+    assert await run_flow('acme') == 'done'
     assert sent == [_SENT]
-    recorded = await _recorded(state.state_details.flow_run_id, since)
+    recorded = await _recorded(flow_run_ids[0], since)
     # The model's response is persisted as its task's result.
     assert "TextPart(content='done'" in recorded
     assert SECRET not in recorded
@@ -144,14 +153,16 @@ async def test_legacy_prefect_agent_sends_resolved_settings_without_recording_th
         event_stream_handler=_drain if stream else None,
     )
 
+    flow_run_ids: list[UUID] = []
+
     @flow
     async def run_flow(tenant: str) -> str:
+        flow_run_ids.append(_current_flow_run_id())
         return (await agent.run('go', deps=tenant, model_settings=_RUN_SETTINGS)).output
 
     since = time.time()
-    state = await run_flow('acme', return_state=True)
-    assert await state.result() == 'done'
+    assert await run_flow('acme') == 'done'
     assert sent == [_SENT]
-    recorded = await _recorded(state.state_details.flow_run_id, since)
+    recorded = await _recorded(flow_run_ids[0], since)
     assert "TextPart(content='done'" in recorded
     assert SECRET not in recorded

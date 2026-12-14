@@ -60,7 +60,7 @@ class Resolved(AbstractCapability[Any]):
 class RecordedSettings(AbstractCapability[Any]):
     """Records `ctx.model_settings` as each request finishes."""
 
-    seen: list[ModelSettings | None]
+    seen: list[object]
 
     async def after_model_request(
         self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
@@ -71,12 +71,13 @@ class RecordedSettings(AbstractCapability[Any]):
 
 def _chat_completion(request: httpx2.Request) -> httpx2.Response:
     if json.loads(request.content).get('stream'):
-        chunks = [
+        choices: list[dict[str, Any]] = [
+            {'index': 0, 'delta': {'role': 'assistant', 'content': 'done'}, 'finish_reason': None},
+            {'index': 0, 'delta': {}, 'finish_reason': 'stop'},
+        ]
+        chunks: list[dict[str, Any]] = [
             {'id': 'c', 'object': 'chat.completion.chunk', 'created': 0, 'model': 'gpt-5', 'choices': [choice]}
-            for choice in (
-                {'index': 0, 'delta': {'role': 'assistant', 'content': 'done'}, 'finish_reason': None},
-                {'index': 0, 'delta': {}, 'finish_reason': 'stop'},
-            )
+            for choice in choices
         ]
         body = ''.join(f'data: {json.dumps(chunk)}\n\n' for chunk in chunks) + 'data: [DONE]\n\n'
         return httpx2.Response(200, content=body.encode(), headers={'content-type': 'text/event-stream'})
@@ -100,7 +101,7 @@ async def test_resolved_headers_reach_the_request_but_not_the_run(
     spans never see it."""
     client = request_capture.http_client(transport=httpx2.MockTransport(_chat_completion))
     model = OpenAIChatModel('gpt-5', provider=OpenAIProvider(api_key='key', http_client=client))
-    seen: list[ModelSettings | None] = []
+    seen: list[object] = []
     agent = Agent(model, deps_type=str, capabilities=[TenantCredentials(), RecordedSettings(seen), Instrumentation()])
     settings: ModelSettings = {'extra_headers': {'authorization': 'Bearer static', 'X-Request-Id': 'r1'}}
 
