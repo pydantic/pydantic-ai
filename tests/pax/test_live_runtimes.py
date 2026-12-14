@@ -854,7 +854,10 @@ async def test_a_session_runs_as_the_one_being_handled(tmp_path: Path, monkeypat
 
 
 async def test_a_task_prompt_runs_as_its_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Resuming a task, as the browser does from another session, runs it as the session that owns it."""
+    """Resuming a task, as the browser does from another session, runs it as the session that owns it.
+
+    Not a VCR test: the task run is replaced; what is pinned is the session handled around it.
+    """
     fleet = Fleet(tmp_path, builtin=())
     opener, owner = fleet.build(fleet.folder('opener')), fleet.build(fleet.folder('owner'))
     fleet.live.add(opener)
@@ -873,7 +876,10 @@ async def test_a_task_prompt_runs_as_its_session(tmp_path: Path, monkeypatch: py
 
 
 async def test_run_web_starts_the_web_ui_as_its_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The startup `/web` runs as the launching session, as the same command typed there would."""
+    """The startup `/web` runs as the launching session, as the same command typed there would.
+
+    Not a VCR test: it pins the session handled during local web startup; no model request is made.
+    """
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', list[str]().append)
     monkeypatch.chdir(tmp_path)
     shells: list[SessionRuntime[None, str]] = []
