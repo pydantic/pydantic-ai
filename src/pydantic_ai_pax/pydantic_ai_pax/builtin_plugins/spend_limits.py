@@ -228,14 +228,12 @@ class SpendLimitsPlugin(Plugin[SpendLimitsSettings]):
         """Each budget's spend in the shown conversation against its ceilings; empty without budgets."""
         conversation = self.host.conversation.conversation_id
         figures = [
-            _figure(budget, self._readings.get((conversation, budget.name or _DEFAULT_NAME, budget.window), _NOTHING))
-            for budget in self.settings.budgets
+            _figure(setting, self._readings.get((conversation, budget.name, budget.window), _NOTHING))
+            for setting, budget in zip(self.settings.budgets, self.limits.budgets, strict=True)
         ]
         return f'spend: {", ".join(figures)}' if figures else ''
 
 
-_DEFAULT_NAME = 'default'
-"""The name harness `Budget` takes when none is given."""
 _NOTHING = _Reading(usd=Decimal(0), tokens=0, unpriced=0)
 """A counter nothing has been recorded against yet, as a new run's or conversation's is."""
 
