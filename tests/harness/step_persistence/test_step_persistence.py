@@ -1422,7 +1422,7 @@ class TestStepPersistenceCapability:
     ) -> None:
         monkeypatch.chdir(tmp_path)
 
-        def at(path: str) -> StepPersistence[Any]:
+        def at(path: str) -> StepPersistence[None]:
             if backend == 'file':
                 return StepPersistence.from_spec(backend=backend, directory=path)
             return StepPersistence.from_spec(backend=backend, database=path)
