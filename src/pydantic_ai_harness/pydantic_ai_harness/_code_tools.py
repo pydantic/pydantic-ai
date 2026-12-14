@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import builtins
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from pydantic_ai import ToolDefinition
 from pydantic_ai._tool_execution import NestedCallContent
+from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature, _to_python_identifier  # pyright: ignore[reportPrivateUsage]
@@ -25,14 +26,19 @@ from pydantic_ai.messages import (
     is_multi_modal_content,
 )
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDenied
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDenied, ToolUIVisibility
 from pydantic_ai.toolsets.abstract import ToolsetTool
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
 
 FOLD_INTO_CODE_MODE = 'fold_into_code_mode'
 """Tool metadata key that, set to `True`, lets `CodeMode` and `IPythonCodeMode` fold a code-execution tool into
 the sandbox anyway, keeping its `code_arg_name` for whatever else reads it."""
+
+NATIVE_IN_CODE_MODE = 'native_in_code_mode'
+"""Tool metadata key that, set to `True`, keeps a tool out of `CodeMode`'s and `IPythonCodeMode`'s sandbox whatever
+their `tools` selector picks, as `Shell` does for `check_command` and `stop_command`. `FOLD_INTO_CODE_MODE` overrides it."""
 
 _MODEL_FACING_TOOL_KINDS = frozenset({'tool-search', 'capability-load', COMPUTER_KIND.id})
 """Kinds of tools that stay native when they leave `ToolAnnotations.model_facing` unset: the framework's control tools,
@@ -50,6 +56,15 @@ cannot take over a tool that works today.
 """
 
 
+def strictest_ui_visibility(tool_defs: Iterable[ToolDefinition]) -> ToolUIVisibility | None:
+    """The strictest non-public `ui_visibility` of `tool_defs`, for a tool that returns their results as its own.
+
+    `None` when none is stricter than `'public'`, so the outer tool keeps the adapter's default.
+    """
+    visibilities = {tool_def.ui_visibility for tool_def in tool_defs}
+    return next((v for v in ('private', 'redacted') if v in visibilities), None)
+
+
 def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
     """Whether a tool may go inside `run_code` at all, whatever the selector says.
 
@@ -59,16 +74,40 @@ def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
     always stays native, so the approval gate stays directly callable even when code execution is blocked or
     restricted. A local fallback (`unless_native`) has to stay native so `Model.prepare_request`
     can drop it when the provider supports the native tool; and a tool that is itself a code-execution sandbox (e.g.
-    DynamicWorkflow's `run_workflow`) is a peer of `run_code`, not something to fold inside it, unless its metadata sets
-    `FOLD_INTO_CODE_MODE`.
+    DynamicWorkflow's `run_workflow`) is a peer of `run_code`, not something to fold inside it, and neither is a tool
+    whose metadata sets `NATIVE_IN_CODE_MODE`, unless it also sets `FOLD_INTO_CODE_MODE`.
     """
-    folds = bool(tool_def.metadata and tool_def.metadata.get(FOLD_INTO_CODE_MODE) is True)
+    metadata = tool_def.metadata or {}
     model_facing = tool_def.annotations.model_facing if tool_def.annotations is not None else None
     if model_facing is None:
         model_facing = tool_def.tool_kind in _MODEL_FACING_TOOL_KINDS
     if model_facing or tool_def.tool_kind == EXIT_PLAN_MODE_KIND.id:
         return False
-    return not tool_def.unless_native and (folds or not is_code_execution_tool(tool_def))
+    if tool_def.unless_native:
+        return False
+    if metadata.get(FOLD_INTO_CODE_MODE) is True:
+        return True
+    return metadata.get(NATIVE_IN_CODE_MODE) is not True and not is_code_execution_tool(tool_def)
+
+
+def check_native_capabilities(classes: Sequence[object]) -> None:
+    """Refuse a `native_capabilities` entry that isn't a capability class."""
+    for entry in classes:
+        if not (isinstance(entry, type) and issubclass(entry, AbstractCapability)):
+            raise UserError(f'`native_capabilities` takes capability classes such as `FileSystem`, not {entry!r}.')
+
+
+def from_native_capability(
+    ctx: RunContext[Any], tool_def: ToolDefinition, classes: Sequence[type[AbstractCapability[Any]]]
+) -> bool:
+    """Whether the tool's capability, or one it wraps (e.g. `PrefixTools`), is an instance of one of `classes`."""
+    kinds = tuple(classes)
+    owner = ctx.capabilities.get(tool_def.capability_id or '')
+    while owner is not None:
+        if isinstance(owner, kinds):
+            return True
+        owner = owner.wrapped if isinstance(owner, WrapperCapability) else None
+    return False
 
 
 def is_code_execution_tool(tool_def: ToolDefinition) -> bool:
@@ -166,8 +205,8 @@ class NestedCallOutcome:
     denied_message: str | None = None
     """Set when a handler denied the call, so the history records `outcome='denied'`."""
 
-    usage_limit_exceeded: UsageLimitExceeded | None = None
-    """Set, along with `error`, when `tool_calls_limit` refused the call before it ran; it ends the run."""
+    run_ending_error: UsageLimitExceeded | WorkspaceUnavailableError | None = None
+    """Set, along with `error`, when the call failed in a way that must end the run (e.g. `tool_calls_limit` or `WorkspaceUnavailableError`)."""
 
     tool_kind: ToolPartKind | None = None
     """The called tool's `tool_kind`, so the history records the same typed parts a direct call would."""
@@ -210,7 +249,7 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
     try:
         reserved = reserve_nested_call(ctx)
     except UsageLimitExceeded as exc:
-        return NestedCallOutcome(error=exc, usage_limit_exceeded=exc, tool_kind=tool_kind)
+        return NestedCallOutcome(error=exc, run_ending_error=exc, tool_kind=tool_kind)
     try:
         result = await tool_manager.handle_call(call_part, wrap_validation_errors=False)
     except (CallDeferred, ApprovalRequired) as exc:
@@ -224,6 +263,13 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
         )
         error.__cause__ = exc
         return NestedCallOutcome(error=error, tool_kind=tool_kind)
+    except WorkspaceUnavailableError as exc:
+        # A lost workspace ends the run rather than leaking backend details to the sandbox or model.
+        return NestedCallOutcome(
+            error=RuntimeError('The workspace is no longer available.'),
+            run_ending_error=exc,
+            tool_kind=tool_kind,
+        )
     except Exception as exc:
         return NestedCallOutcome(error=exc, tool_kind=tool_kind)
     finally:

@@ -111,6 +111,7 @@ Initial request:
 
 - deferred capability instructions are not included
 - deferred capability function tools are present in the framework toolset but marked with `defer_loading=True`, and they are not callable until the capability loads
+- the capability's `prepare_tools` shapes those deferred definitions before the load too, so a tool it hides or a description it redacts never leaks before the load and the definitions don't change at it; before the load it receives only its own tools, with `ctx.capability_active` set to `False`
 - capability-owned tools are hidden but never searchable, so when every deferred tool is capability-owned no tool search is advertised at all — not the provider's and not the local `search_tools` function. Anthropic pre-advertises those capability-only definitions with `defer_loading=True`; OpenAI Responses leaves them out of `tools` and reveals them through `additional_tools`
 - adding a standalone `defer_loading=True` tool restores search for that searchable tool. Capability-owned tools stay off the wire until reveal; on Anthropic the revealed definition is appended with `defer_loading=True` beside its `tool_addition`. Search stays fully native — server-executed strategies included — because there is nothing hidden on the wire for a query to surface
 - the deferred-capability catalog steers the model to load a capability rather than search for its tools, but only in runs that actually have a search surface (a searchable standalone deferred tool); capability-only runs get catalog wording with no mention of searching
@@ -118,7 +119,7 @@ Initial request:
   `load_capability` (or code called `ctx.load_capability()`), `active` means the contributions are in force. `ctx.active_capability_ids` is
   non-deferred ∪ loaded, so an always-on capability is in it while never appearing in
   `ctx.loaded_capability_ids`
-- the framework adds `load_capability` if any deferred capability exists
+- the framework adds `load_capability` if any deferred capability exists, or a `DynamicCapability(per_run_step=True)` that may return one later
 
 When `load_capability` succeeds:
 
@@ -144,7 +145,7 @@ Application code can load a deferred capability itself with `ctx.load_capability
 
 Use `ctx.is_tool_available(tool_def)` when a wrapping toolset needs to decide whether a definition it holds is currently visible. The definition form remains reliable inside `get_tools`; the name form looks in the current resolved `ctx.tools` snapshot and is intended for model-request hooks and tool execution.
 
-Message history matters. Loaded capability state is reconstructed from each load's record: the model's exchange, or else a delta. A model's load is recorded by its matching `LoadCapabilityCallPart` and `LoadCapabilityReturnPart` pair and writes no delta; a load from code, which has no exchange, is a `CapabilityLoadDeltaPart`. Revealed function-tool state is reconstructed from `ToolAvailabilityDeltaPart.tools_added`. A history processor must preserve the deltas or the complete capability-load pairs from which Pydantic AI can reconstruct them. If it removes both representations, the capability unloads and its tools become hidden again; a load from code is only its `CapabilityLoadDeltaPart`. A processor that *adds* a complete load pair activates that capability for the request it is processing, not the next one: its `prepare_tools` runs before any of its tools are dispatched, so a capability using `prepare_tools` as a permission filter still governs them.
+Message history matters. Loaded capability state is reconstructed from each load's record: the model's exchange, or else a delta. A model's load is recorded by its matching `LoadCapabilityCallPart` and `LoadCapabilityReturnPart` pair and writes no delta; a load from code, which has no exchange, is a `CapabilityLoadDeltaPart`. A later `CapabilityLoadDeltaPart` naming the capability in `unloaded` ends either kind of load and the reveal it left (the `ToolAvailabilityDeltaPart` carrying the `load_capability` call's ID, or the one right after the load's `CapabilityLoadDeltaPart`): that reveal is no longer rendered, and the capability's tools count as revealed again only once a later load reveals them. Revealed function-tool state is reconstructed from `ToolAvailabilityDeltaPart.tools_added`. A history processor must preserve the deltas or the complete capability-load pairs from which Pydantic AI can reconstruct them. If it removes both representations, the capability unloads and its tools become hidden again; a load from code is only its `CapabilityLoadDeltaPart`. A processor that *adds* a complete load pair activates that capability for the request it is processing, not the next one: its `prepare_tools` runs before any of its tools are dispatched, so a capability using `prepare_tools` as a permission filter still governs them.
 
 A `CompactionPart` resets both forms of prospective derived state at its exact position, so future requests load and reveal capability tools again. For a call in the response currently being dispatched, pre-boundary evidence still counts when the serving provider did not honor that boundary on the request wire; otherwise a call without visible load evidence is refused with a "not available yet" retry naming the capability to load. When that pre-boundary evidence does admit the call, the owning capability counts as active for that dispatch, so its `prepare_tools` and tool hooks run over the call — a capability filtering its own tools governs them on whatever evidence authorized them. `ctx.loaded_capability_ids` still reads the conservative window, so it can be empty there.
 
@@ -182,6 +183,16 @@ class AccountCapability(AbstractCapability[SupportDeps]):
 
 account_capability = AccountCapability(id='account-management', defer_loading=True)
 ```
+
+## Capabilities That Change During a Run
+
+`DynamicCapability(func, per_run_step=True)` calls `func(ctx)` at the start of the run and again ahead of each step, like `DynamicToolset(per_run_step=True)` ([docs](https://pydantic.dev/docs/ai/capabilities/on-demand/#per-step)). It may only return on-demand capabilities (`defer_loading=True` with an `id`), a `CombinedCapability` of them, or `None`; an always-on capability, or one with native tools, a `get_wrapper_toolset` wrapper, or `@durable_operation` methods, raises `UserError`.
+
+- A capability that first appears at a later step joins the catalog through an appended `InstructionDeltaPart` for `capability:deferred_capabilities`; the prefix instructions and the `load_capability` definition stay byte-identical, since `load_capability` is offered from the first request.
+- The model loads it with `load_capability`, or code with `ctx.load_capability(id)` from the step it appears on; the history records are the same as for a capability registered at run start.
+- One the function stops returning leaves the catalog through an appended change. If it was loaded, it's unloaded: its instructions are withdrawn with an empty `InstructionDeltaPart`, its tools leave the request (a prefix change on most providers, as for any removed tool), and that step's request appends `CapabilityLoadDeltaPart(unloaded=[<id>])` after the withdrawal; earlier messages are never rewritten. Returned again later, it's in the catalog but not loaded: the model calls `load_capability` again, or code calls `ctx.load_capability()`, and that load writes a fresh reveal of its tools.
+- Derive the result from the run context, preferring server-held state on `ctx.deps` over `ctx.messages` (a client can forge history) for anything that grants access, so resuming a conversation or replaying a durable run returns the same capabilities and finds their loads in history. Returning the same instance as the previous step keeps it (state, MCP connections); a new instance replaces it.
+- Its instructions, tools, model settings, hooks and event listeners apply once loaded; hooks dispatch at the `DynamicCapability`'s position. A compaction that records loads again after its summary does so for these capabilities too.
 
 ## Composition Rules
 
