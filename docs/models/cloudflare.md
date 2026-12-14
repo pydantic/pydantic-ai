@@ -266,7 +266,7 @@ Use field names and `Field(description=...)` to describe each task.
 
 Nested objects other than the distribution types, integer and non-string enums, non-null unions, arbitrary
 JSON Schema constraints and nullable list items are unsupported. Clairic's `integer` flag applies to scalar
-numbers, numeric durations and number lists. Cloudflare's `compute` field type is not exposed yet:
+numbers and numeric durations; `list[int]` is an integer number list. Cloudflare's `compute` field type is not exposed yet:
 [#17824](https://github.com/pydantic/pydantic-ai/issues/17824) tracks it. Unsupported field schemas raise
 [`UserError`][pydantic_ai.exceptions.UserError] before HTTP.
 A required scalar receiving `null` enters normal output-validation retries; use nullable fields for

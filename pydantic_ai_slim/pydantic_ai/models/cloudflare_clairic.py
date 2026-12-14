@@ -685,10 +685,12 @@ def _unwrap_nullable(schema: dict[str, JsonValue], controls: dict[str, JsonValue
 
 def _list_spec(items: dict[str, JsonValue], name: str) -> dict[str, JsonValue]:
     item_spec = _clairic_field(items, name)
-    if item_spec == {'type': 'number', 'integer': True}:
+    # A nullable item or one carrying a `ClairicField` marker has no list form.
+    plain = 'anyOf' not in items and 'x-cloudflare-clairic' not in items
+    if plain and item_spec == {'type': 'number', 'integer': True}:
         # An integer number list, accepted live on 2026-12-14: the answer was `[3, 5, 8]` for an `integer` list.
         return {'type': 'list', 'items': 'number', 'integer': True}
-    if 'anyOf' in items or item_spec.keys() != {'type'} or item_spec['type'] not in ('text', 'number', 'date'):
+    if not plain or item_spec.keys() != {'type'} or item_spec['type'] not in ('text', 'number', 'date'):
         raise UserError(f'Cloudflare Clairic requires text, float or date list items for field {name!r}.')
     return {'type': 'list', 'items': item_spec['type']}
 

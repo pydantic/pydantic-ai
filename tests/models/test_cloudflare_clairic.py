@@ -248,6 +248,8 @@ async def test_aliases_map_without_collisions(alias: str):
         {'type': 'string', 'pattern': 'a+'},
         {'type': 'string', 'format': 'uuid'},
         {'type': 'array', 'items': {'type': 'boolean'}},
+        {'type': 'array', 'items': {'anyOf': [{'type': 'integer'}, {'type': 'null'}]}},
+        {'type': 'array', 'items': {'type': 'number', 'x-cloudflare-clairic': {'integer': True}}},
         {'type': 'array', 'items': {'type': 'string', 'format': 'time'}},
         {'type': 'array'},
         {'type': 'array', 'items': {'anyOf': [{'type': 'string'}, {'type': 'null'}]}},
