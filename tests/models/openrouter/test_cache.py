@@ -1820,14 +1820,18 @@ async def test_openrouter_cache_instructions_and_messages_openai_e2e(
     assert result.usage.cache_read_tokens > 0
 
 
-async def test_openrouter_cache_instructions_openai_skips_dynamic(allow_model_requests: None) -> None:
+async def test_openrouter_cache_instructions_openai_skips_dynamic_e2e(
+    allow_model_requests: None, openrouter_api_key: str, request_capture: RequestCapture
+) -> None:
     """On an OpenAI GPT-5.6+ route, instruction caching is skipped when dynamic instructions are present.
 
     Only the Anthropic profile sets `openrouter_supports_dynamic_instruction_cache`, so the other routes skip the
-    breakpoint, as the docs say. A mocked client: the claim is the absence of a field, which a recording can't pin.
+    breakpoint, as the docs say.
     """
-    mock_client = _done_mock_client()
-    model = OpenRouterModel('openai/gpt-5.6-sol', provider=OpenRouterProvider(openai_client=mock_client))
+    model = OpenRouterModel(
+        'openai/gpt-5.6-sol',
+        provider=OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client),
+    )
     agent = Agent(
         model,
         instructions='You are a helpful assistant that specializes in caching. ' * 20,
@@ -1838,9 +1842,11 @@ async def test_openrouter_cache_instructions_openai_skips_dynamic(allow_model_re
     def dynamic_instructions() -> str:
         return 'The current focus is distributed systems.'
 
-    await agent.run('What do you specialize in?')
+    result = await agent.run('What do you specialize in? Answer in one sentence.')
 
-    for message in get_mock_chat_completion_kwargs(mock_client)[0]['messages']:
+    assert isinstance(result.output, str)
+    [body] = request_capture.bodies('/chat/completions')
+    for message in cast(list[Any], body['messages']):
         content = message['content']
         assert isinstance(content, str) or all('cache_control' not in part for part in content)
 

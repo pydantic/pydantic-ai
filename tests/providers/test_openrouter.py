@@ -296,7 +296,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
     ],
 )
 def test_openrouter_model_profile_cache_capabilities(model_name: str, expected_flags: dict[str, object]) -> None:
-    """Cache capability flags are derived from the downstream provider, not model-name matching."""
+    """Cache capability flags come from the downstream provider and, for OpenAI routes, the upstream model profile's `openai_supports_prompt_cache_breakpoints`."""
     provider = OpenRouterProvider(api_key='api-key')
     profile = provider.model_profile(model_name)
     assert profile is not None
