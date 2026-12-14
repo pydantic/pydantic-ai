@@ -29,12 +29,11 @@ with try_import() as prefect_imports:
     from prefect import flow
     from prefect.settings import PREFECT_LOCAL_STORAGE_PATH, temporary_settings
 
-    from pydantic_ai.durable_exec.prefect import PrefectDurability, TaskConfig
-    from pydantic_ai.durable_exec.prefect._cache_policies import PrefectAgentInputs
+    from pydantic_ai.durable_exec.prefect import PrefectDurability
 
 
 def _plan_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Adds a step, marks it in progress, reads the plan, then answers with what `read_plan` returned."""
+    """Adds a step, marks it in progress, calls `mark` if offered, reads the plan, then answers with what it returned."""
     returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
     if not returns:
         return ModelResponse(parts=[ToolCallPart('add_task', {'content': 'step one'}, tool_call_id='add')])
@@ -43,7 +42,9 @@ def _plan_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         assert match is not None
         args = {'task_id': match[1], 'status': 'in_progress'}
         return ModelResponse(parts=[ToolCallPart('update_task_status', args, tool_call_id='update')])
-    if len(returns) == 2:
+    if len(returns) == 2 and any(tool.name == 'mark' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('mark', {}, tool_call_id='mark')])
+    if returns[-1].tool_name != 'read_plan':
         return ModelResponse(parts=[ToolCallPart('read_plan', {}, tool_call_id='read')])
     return ModelResponse(parts=[TextPart(str(returns[-1].content))])
 
@@ -90,19 +91,29 @@ async def test_dbos_plan_survives_tool_calls_and_recovery(dbos: DBOS) -> None:
 @pytest.mark.xdist_group(name='prefect')
 @pytest.mark.skipif(not prefect_imports(), reason='prefect not installed')
 async def test_prefect_plan_survives_tool_tasks_and_cached_results(prefect_test_server: None, tmp_path: Path) -> None:
+    mark_runs: list[str] = []
+
+    def mark() -> str:
+        """Counts the runs of a tool task's body, which a cache hit skips."""
+        mark_runs.append('mark')
+        return 'marked'
+
     agent = Agent(
         FunctionModel(_plan_model),
         name='planning_prefect',
-        # Cached by input alone, so a second flow run gets each task's result from the cache.
-        capabilities=[Planning(), PrefectDurability(tool_task_config=TaskConfig(cache_policy=PrefectAgentInputs()))],
+        tools=[mark],
+        capabilities=[Planning(), PrefectDurability()],
     )
     prompt = f'Plan {uuid.uuid4()}'
 
     @flow(name='test_planning_prefect')
-    async def run() -> str:
-        return (await agent.run(prompt)).output
+    async def run() -> list[str]:
+        # The default cache policy keys a task by its inputs within one flow run, so the second agent run
+        # gets each tool task's result from the cache instead of running it.
+        return [(await agent.run(prompt)).output, (await agent.run(prompt)).output]
 
     with temporary_settings({PREFECT_LOCAL_STORAGE_PATH: tmp_path}):
-        output = await run()
-        _assert_plan_in_progress(output)
-        assert await run() == output
+        first, second = await run()
+    _assert_plan_in_progress(first)
+    assert second == first
+    assert mark_runs == ['mark']
