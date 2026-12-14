@@ -78,11 +78,13 @@ from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
     Plugin,
+    PluginCatalog,
     PluginHost,
     SessionEnd,
     SessionStart,
     TaskProgress,
     TurnEnd,
+    enabled_settings,
 )
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
@@ -90,6 +92,9 @@ from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
 from pydantic_ai_pax.ui.rendering.status import Status
+
+NAME = 'compaction'
+"""The plugin's id, as `/plugins` lists it."""
 
 
 class CompactionSettings(BaseModel):
@@ -488,6 +493,11 @@ def build_threshold(config: CompactionSettings) -> CompactionThreshold | Fallbac
     if config.context_window is not None:
         return CompactionThreshold(fraction=config.threshold, context_window=config.context_window)
     return FallbackWindowThreshold(fraction=config.threshold)
+
+
+def configured_settings(plugins: PluginCatalog | None) -> CompactionSettings:
+    """The `compaction` plugin's saved settings while it is on, for another plugin's agent; the defaults otherwise."""
+    return enabled_settings(plugins, NAME, CompactionSettings) or CompactionSettings()
 
 
 @dataclass
