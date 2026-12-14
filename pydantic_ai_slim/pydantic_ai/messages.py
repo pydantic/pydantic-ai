@@ -2413,7 +2413,14 @@ class ModelResponse:
     """The name of the LLM provider that generated the response."""
 
     provider_url: str | None = None
-    """The base URL of the LLM provider that generated the response."""
+    """The base URL of the LLM provider that generated the response.
+
+    Any user info is removed. Each query key is kept, and its value is replaced with `REDACTED-` and a short digest,
+    which lets someone holding the history confirm a guess at a low-entropy value. Put a password in a header or the
+    `http_client`'s auth rather than the path or query. A value already in the `REDACTED-<8 hex>` form is recorded
+    as is. The path and a fragment are kept. A URL too malformed to split is recorded as just `REDACTED` if it may
+    contain user info or a query.
+    """
 
     provider_details: Annotated[
         dict[str, Any] | None,
@@ -2447,6 +2454,10 @@ class ModelResponse:
 
     state: ModelResponseState = 'complete'
     """Lifecycle state of the response. See [`ModelResponseState`][pydantic_ai.messages.ModelResponseState]."""
+
+    def __post_init__(self) -> None:
+        if self.provider_url is not None:
+            self.provider_url = _utils.redact_url(self.provider_url)
 
     @property
     def text(self) -> str | None:
