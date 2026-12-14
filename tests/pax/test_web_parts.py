@@ -127,7 +127,7 @@ from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.worktrees import Worktree
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, SqliteWriteDiffs, WriteDiffs, stamped_history
+from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiffs
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from tests._ports import reserve_loopback_port
@@ -440,8 +440,8 @@ def test_a_reloaded_write_overwrite_shows_the_live_diff(make_web: MakeWeb) -> No
     # Retained/fetched history carries no write diff; transcripts rebuild it from the side-store cache.
     assert from_json.diffs == []
     assert web_.shell.session.write_diffs is not None
-    stamped = stamped_history(round_tripped, web_.shell.session.write_diffs.committed_entries())
-    [rebuilt] = [item for item in history_entries(stamped) if isinstance(item, Item) and item.id == 'w1']
+    entries = history_entries(round_tripped, write_diffs=web_.shell.session.write_diffs.committed_entries())
+    [rebuilt] = [item for item in entries if isinstance(item, Item) and item.id == 'w1']
     assert rebuilt.diffs == [live_diff]
 
     # Resume in a fresh runtime: the side store reloads the diff, and the next turn's
@@ -514,50 +514,30 @@ def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web:
     assert reloaded_item.diffs == [live_diff]
 
 
-def test_a_reloaded_write_ignores_invalid_diff_metadata() -> None:
-    """Failed writes or malformed saved diff metadata produce no diffs rather than failing reload.
+def test_a_reloaded_write_shows_its_saved_diff_only_when_it_succeeded() -> None:
+    """A saved diff shows on a successful write's card, not on a failed one or a write with none saved.
 
-    Not a VCR test: a recorded provider exchange cannot produce malformed `ToolReturnPart.metadata`.
+    Not a VCR test: `history_items` reads hand-built messages and sends no provider request.
     """
-    cases: dict[str, tuple[str, object]] = {
-        'failed': ('failed', {WRITE_DIFF: {'path': 'a.py', 'diff': '-a\n+b', 'truncated': False}}),
-        'no_meta': ('success', None),
-        'non_dict_saved': ('success', {WRITE_DIFF: 'not a dict'}),
-        'bad_fields': ('success', {WRITE_DIFF: {'path': 1, 'diff': '-a', 'truncated': False}}),
-        'bad_diff': ('success', {WRITE_DIFF: {'path': 'a.py', 'diff': 1, 'truncated': False}}),
-        'bad_truncated': ('success', {WRITE_DIFF: {'path': 'a.py', 'diff': '-a', 'truncated': 'yes'}}),
-        'foreign_dict': ('success', {'other': 1}),
-        'valid_truncated': (
-            'success',
-            {WRITE_DIFF: {'path': 'a.py', 'diff': '--- a/a.py\n+++ b/a.py', 'truncated': True}},
-        ),
-    }
+    saved = ('a.py', '--- a/a.py\n+++ b/a.py', True)
+    ids = ('ok', 'failed', 'unsaved')
     messages = [
         ModelResponse(
-            parts=[ToolCallPart('write_file', {'path': 'a.py', 'content': 'b\n'}, tool_call_id=id) for id in cases]
+            parts=[ToolCallPart('write_file', {'path': 'a.py', 'content': 'b\n'}, tool_call_id=id) for id in ids]
         ),
         ModelRequest(
             parts=[
-                ToolReturnPart(
-                    'write_file',
-                    'ok',
-                    tool_call_id=id,
-                    outcome='failed' if outcome == 'failed' else 'success',
-                    metadata=metadata,
-                )
-                for id, (outcome, metadata) in cases.items()
+                ToolReturnPart('write_file', 'ok', tool_call_id='ok'),
+                ToolReturnPart('write_file', 'no', tool_call_id='failed', outcome='failed'),
+                ToolReturnPart('write_file', 'ok', tool_call_id='unsaved'),
             ]
         ),
     ]
-    assert [item.diffs for item in history_items(messages)] == [
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
+    items = history_items(messages, write_diffs={'ok': saved, 'failed': saved})
+    assert [item.diffs for item in items] == [
         [Diff(path='a.py', diff='--- a/a.py\n+++ b/a.py', truncated=True)],
+        [],
+        [],
     ]
 
 

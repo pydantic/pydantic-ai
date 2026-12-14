@@ -56,7 +56,6 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import JsonValue, PluginHost, SessionCatalog, Transcript, collect
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_store
 from pydantic_ai_pax.runtime.sessions import Sessions
-from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 
@@ -107,9 +106,6 @@ class _StoreCatalog:
         return await self._store.get(conversation_id=conversation_id)
 
     async def rename(self, conversation_id: str, title: str) -> None:
-        raise NotImplementedError  # pragma: no cover
-
-    async def write_diffs(self, conversation_id: str) -> dict[str, WriteDiff]:
         raise NotImplementedError  # pragma: no cover
 
     async def delete(self, conversation_id: str) -> None:

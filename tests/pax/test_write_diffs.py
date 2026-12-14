@@ -1,4 +1,4 @@
-"""`WriteDiffs`: announced writes are committed, saved beside the history, and stamped for display.
+"""`WriteDiffs`: announced writes are committed and saved beside the history.
 
 Not VCR tests: `FunctionModel` drives the runs and the assertions pin recorder and side-table state, with no
 provider request to record.
@@ -11,14 +11,12 @@ from pathlib import Path
 import anyio
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import AbstractCapability
-from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelRequest, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.tools import ToolDefinition, ToolReturn
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileSystem
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, SqliteWriteDiffs, WriteDiffs, stamped_history
+from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiffs
 
 
 class Recorder(AbstractCapability[None]):
@@ -87,70 +85,6 @@ async def test_only_successful_writes_are_committed(tmp_path: Path) -> None:
     write_diffs.commit(result.all_messages())
     assert [outcome for _, outcome in seen] == [False, True]
     assert list(write_diffs.committed_entries()) == ['wok']
-
-
-async def test_write_diffs_preserves_existing_tool_return_metadata(tmp_path: Path) -> None:
-    """The display copy adds the diff beside existing return metadata, leaves opaque metadata alone, and the history stays clean."""
-    call_metadata: dict[str, object] = {'none': None, 'dict': {'other': 1}, 'opaque': 'keep'}
-    for kind in call_metadata:
-        (tmp_path / f'{kind}.py').write_text('a\n', encoding='utf-8')
-
-    class WrapReturn(AbstractCapability[None]):
-        async def after_tool_execute(
-            self,
-            ctx: RunContext[None],
-            *,
-            call: ToolCallPart,
-            tool_def: ToolDefinition,
-            args: ValidatedToolArgs,
-            result: object,
-        ) -> object:
-            return ToolReturn(result, metadata=call_metadata[call.tool_call_id])
-
-    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            yield 'Done.'
-        else:
-            yield {
-                index: DeltaToolCall(
-                    name='write_file',
-                    json_args=json.dumps({'path': f'{kind}.py', 'content': 'b\n'}),
-                    tool_call_id=kind,
-                )
-                for index, kind in enumerate(call_metadata)
-            }
-
-    write_diffs = WriteDiffs()
-    agent = Agent(
-        FunctionModel(stream_function=turns),
-        deps_type=type(None),
-        capabilities=[FileSystem(root_dir=tmp_path), WrapReturn(), Recorder(write_diffs)],
-    )
-    result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
-    write_diffs.commit(result.all_messages())
-    stamped = stamped_history(result.all_messages(), write_diffs.committed_entries())
-    returns = {
-        part.tool_call_id: part for message in stamped for part in message.parts if isinstance(part, ToolReturnPart)
-    }
-    assert returns['none'].metadata == {
-        WRITE_DIFF: {'path': 'none.py', 'diff': '--- a/none.py\n+++ b/none.py\n@@ -1 +1 @@\n-a\n+b', 'truncated': False}
-    }
-    assert returns['dict'].metadata == {
-        'other': 1,
-        WRITE_DIFF: {
-            'path': 'dict.py',
-            'diff': '--- a/dict.py\n+++ b/dict.py\n@@ -1 +1 @@\n-a\n+b',
-            'truncated': False,
-        },
-    }
-    assert returns['opaque'].metadata == 'keep'
-    original = {
-        part.tool_call_id: part.metadata
-        for message in result.all_messages()
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    }
-    assert original == {'none': None, 'dict': {'other': 1}, 'opaque': 'keep'}
 
 
 async def test_unbound_write_diffs_commit_accepted_and_drop_cancelled(tmp_path: Path) -> None:
@@ -227,10 +161,6 @@ async def test_commit_drops_pending_write_absent_from_messages(tmp_path: Path) -
     await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
     bare.commit([])
     assert bare.committed_entries() == {}
-
-
-def test_stamped_history_of_nothing_is_empty() -> None:
-    assert stamped_history([], {}) == []
 
 
 def test_store_round_trip_writes_only_changes(tmp_path: Path) -> None:

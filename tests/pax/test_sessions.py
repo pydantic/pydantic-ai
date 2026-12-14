@@ -1277,7 +1277,10 @@ async def test_sessions_of_a_session_without_a_repl_fork_and_delete(
     try:
         assert session.repl_states is None
         copy = await sessions.fork('saved')
+        rows = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=copy.id)
+        await anyio.to_thread.run_sync(rows.replace, {'w1': ('a.py', '-a', False)})
         await sessions.delete(copy.id)
+        assert await anyio.to_thread.run_sync(rows.load) == {}
         assert len(await sessions.listing(archived=None, backfill_names=False)) == 2
         # A conversation whose fork another live session shows is shown there rather than resumed here.
 
@@ -1302,7 +1305,8 @@ async def test_unsaved_session_retains_write_diffs_on_replace_and_clear_resets_t
     assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
     session.replace_messages([ModelRequest(parts=[UserPromptPart('summary')])])
     assert session.write_diff_entries() == {}
-    session.track_write_diffs({'w1': ('a.py', '-a', False)})
+    assert session.write_diffs is not None
+    session.write_diffs.seed_committed({'w2': ('c.py', '-c', False)})
     await session.clear(notify=False)
     assert session.write_diff_entries() == {}
     assert session.messages == []

@@ -1,30 +1,19 @@
 """Record announced write diffs by tool-call id, in a side table of the conversation database.
 
-Fetched and saved histories never carry the diffs: web transcripts stamp them onto a display copy
-with `stamped_history`, so the model and callers see clean history.
+Histories never carry the diffs: the web transcript passes them to `history_entries` by call ID.
 """
 
 import sqlite3
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from copy import deepcopy
 from pathlib import Path
-
-from typing_extensions import TypeIs
 
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent
 from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
 
-WRITE_DIFF = 'pax_write_diff'
-"""`ToolReturnPart.metadata` key holding a write's `{'path', 'diff', 'truncated'}` on a display copy."""
-
 WriteDiff = tuple[str, str, bool]
 """A write's `(path, diff, truncated)`."""
-
-
-def _is_dict(value: object) -> TypeIs[dict[object, object]]:
-    return isinstance(value, dict)
 
 
 def _return_ids(messages: Sequence[ModelMessage]) -> set[str]:
@@ -35,39 +24,6 @@ def _return_ids(messages: Sequence[ModelMessage]) -> set[str]:
         for part in message.parts
         if isinstance(part, ToolReturnPart)
     }
-
-
-def saved_write_diff(metadata: object) -> WriteDiff | None:
-    """Read the `WriteDiff` that `stamped_history` put in `ToolReturnPart.metadata`."""
-    if not _is_dict(metadata):
-        return None
-    saved = metadata.get(WRITE_DIFF)
-    if not _is_dict(saved):
-        return None
-    path = saved.get('path')
-    diff = saved.get('diff')
-    truncated = saved.get('truncated', False)
-    if not isinstance(path, str) or not isinstance(diff, str) or not isinstance(truncated, bool):
-        return None
-    return path, diff, truncated
-
-
-def stamped_history(messages: Sequence[ModelMessage], entries: Mapping[str, WriteDiff]) -> list[ModelMessage]:
-    """A deep copy of `messages` with `entries` in the metadata of their return parts, for display."""
-    copied = deepcopy(list(messages))
-    for message in copied:
-        if not isinstance(message, ModelRequest):
-            continue
-        for part in message.parts:
-            if not isinstance(part, ToolReturnPart) or (saved := entries.get(part.tool_call_id)) is None:
-                continue
-            path, diff, truncated = saved
-            payload = {WRITE_DIFF: {'path': path, 'diff': diff, 'truncated': truncated}}
-            if part.metadata is None:
-                part.metadata = payload
-            elif _is_dict(part.metadata):
-                part.metadata = {**part.metadata, **payload}
-    return copied
 
 
 class SqliteWriteDiffs:

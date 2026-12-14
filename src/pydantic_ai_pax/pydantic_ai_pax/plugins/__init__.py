@@ -50,7 +50,6 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     merge_auxiliary_usage,
     usage_from_messages,
 )
-from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
@@ -231,10 +230,6 @@ class Conversation(Protocol):
         """Auxiliary model usage (such as compaction summaries or naming) recorded for this conversation."""
         ...
 
-    def write_diff_entries(self) -> dict[str, WriteDiff]:
-        """The `write_file` diffs to show in the transcript, by tool-call ID."""
-        ...
-
     async def record_usage(
         self,
         source: str,
@@ -307,10 +302,6 @@ class SessionCatalog(Protocol):
         Without `sessions.naming_model` or a saved `sessions.naming true`, only those held with the current model
         are named.
         """
-        ...
-
-    async def write_diffs(self, conversation_id: str) -> dict[str, WriteDiff]:
-        """A saved conversation's `write_file` diffs, by tool-call ID."""
         ...
 
     async def saved(self, conversation_id: str) -> SavedConversation:
@@ -786,10 +777,6 @@ class Transcript:
     def auxiliary_usage(self) -> tuple[AuxiliaryUsage, ...]:
         """Auxiliary model usage recorded for this transcript."""
         return tuple(self._auxiliary_usage.values())
-
-    def write_diff_entries(self) -> dict[str, WriteDiff]:
-        """None: a transcript records no write diffs."""
-        return {}
 
     async def record_usage(
         self,
