@@ -289,7 +289,7 @@ class SessionChannel:
 
     def command_ended(self, event: CommandEnd) -> None:
         if event.error is not None:
-            self.publish(Notice(text=str(event.error), level='error', command=event.text))
+            self.publish(Notice(text=redact_echoed_header_value(str(event.error)), level='error', command=event.text))
         elif event.output:
             command = event.text.split(maxsplit=1)[0]
             usage = (

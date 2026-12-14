@@ -131,6 +131,23 @@ async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) 
     assert Style.parse(theme.color(theme.ERROR)).render(usage, color_system=ColorSystem.TRUECOLOR) in lines
 
 
+async def test_a_failed_command_shows_a_rejected_header_value_redacted(tmp_path: Path) -> None:
+    """`/mcp tools` raises the transport's rejection, which echoes the header value; the printed error hides it."""
+    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    runtime, output = runtime_over(process, tmp_path / 'project')
+
+    def reject(_: list[str]) -> str:
+        raise RuntimeError("Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'")
+
+    runtime.commands.register(Command(name='reject', description='Reject', handler=reject))
+    runtime.send_input('/reject')
+    runtime.send_input('/exit')
+
+    assert await runtime.run() == 'exit'
+    assert "Client failed to connect: Illegal header value '[redacted]'" in output.getvalue()
+    assert 'malformedVALUE9f3a2b' not in output.getvalue()
+
+
 class _CommandEndRecorder(Plugin):
     events: ClassVar[list[CommandEnd]] = []
 
