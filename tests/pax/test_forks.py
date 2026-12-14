@@ -836,7 +836,14 @@ async def test_cancelled_loop_lets_forks_finish_their_cleanup(
             await anyio.sleep_forever()
             raise AssertionError  # pragma: no cover
 
+        ended: list[str] = []
+
+        class Ended:
+            def ended(self, runtime: object, reason: str) -> None:
+                ended.append(reason)
+
         monkeypatch.setattr(shell, '_read_loop', read_until_cancelled)
+        monkeypatch.setattr(shell, 'terminal', Ended())
         with anyio.CancelScope() as scope:
             async with anyio.create_task_group() as tg:
                 tg.start_soon(shell.loop)
@@ -844,5 +851,6 @@ async def test_cancelled_loop_lets_forks_finish_their_cleanup(
                 scope.cancel()
         assert record.task.done() and record.status == 'cancelled'
         assert [end.fork.status for end in SlowForkEnd.ends] == fork_ends
+        assert ended == ['error']
     finally:
         await shell.close('exit')
