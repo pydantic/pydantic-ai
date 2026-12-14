@@ -22,9 +22,10 @@ agent's commands and file tools in a bubblewrap wrapper around this folder (`bub
 import asyncio
 import logging
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from typing import TypeGuard, get_args
@@ -351,11 +352,11 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         if (ref := history_sandbox(messages)) is None:
             return None
         return ShellLineWorkspace(
-            workspace=self._workspace(ref, messages),
+            workspace=_TrustSavingWorkspace(self._workspace(ref, messages), save=partial(self.plugin.sync_trust, ref)),
             name=f'the {self.plugin.sandbox(ref, messages).provider.title} sandbox',
         )
 
-    def _workspace(self, ref: WorkspaceRef, messages: Sequence[ModelMessage]) -> WorkspaceBackend:
+    def _workspace(self, ref: WorkspaceRef, messages: Sequence[ModelMessage]) -> Workspace:
         """The sandbox `ref` names, with the variables `request_env` gave it; agent runs and `!` lines both use it."""
         sandbox = self.plugin.sandbox(ref, messages)
         # The provider's backend stays unwrapped on `_Sandbox`, as `provider.close` keys its clients by it.
@@ -395,6 +396,26 @@ class _EnvWorkspace(WrapperWorkspace):
     ) -> CommandResult:
         # The caller's own `env` wins, so a tool that sets a variable on purpose keeps it.
         return await super().run(command, shell=shell, env={**self._env, **(env or {})}, timeout=timeout, cwd=cwd)
+
+
+class _TrustSavingWorkspace(WrapperWorkspace):
+    """Saves the trust its sandbox is held to before each command, as a run does before it starts; for `!` lines."""
+
+    def __init__(self, wrapped: Workspace, *, save: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(wrapped)
+        self._save = save
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
+        await self._save()
+        return await super().run(command, shell=shell, env=env, timeout=timeout, cwd=cwd)
 
 
 BUBBLEWRAP_INSTRUCTIONS = (
@@ -719,7 +740,10 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         messages = self.host.conversation.messages
         # The trust the sandbox is held to goes with this response too, since a `/compact` can keep it and drop every
         # response that recorded the trust.
-        metadata = {COMPUTER_USE: on, SANDBOX_AUTHORITY: sandbox.hold(*_recorded_authority(messages))}
+        metadata = {
+            COMPUTER_USE: on,
+            SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority(), *_recorded_authority(messages)),
+        }
         response = ModelResponse(parts=[], workspace_ref=sandbox.ref, metadata=metadata)
         await self.host.conversation.commit_messages([*messages, ModelRequest(parts=[request]), response])
 
@@ -748,16 +772,23 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         # A command runs with the editor and status row put away, so these lines are all the user sees meanwhile.
         self._progress(f'Starting the sandbox in {provider.title}...')
         ref, backend = await _create(provider, github, desktop=desktop)
+        sandbox = self._sandboxes[ref] = _Sandbox(provider=provider, ref=ref, desktop=desktop, backend=backend)
         try:
             # Saved before seeding, which can take minutes, so a Pax that dies meanwhile leaves a conversation
             # naming the sandbox, which `/workspace delete` can delete. The request is Pax's, not a prompt the user
             # typed, so `/rewind` cannot cut the history back to before it. The response only names the sandbox:
             # it is empty, so providers send nothing for it, and the run's instructions say where the tools run.
+            # It records the trust of the folder the sandbox copies, which is saved before anything can resume it.
             request = imported_context(
                 f'The user ran /workspace {provider.name}.', source='clai', kind='sandbox', at=datetime.now(UTC)
             )
-            response = ModelResponse(parts=[], workspace_ref=ref, metadata={COMPUTER_USE: True} if desktop else None)
+            metadata = {
+                SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority()),
+                **({COMPUTER_USE: True} if desktop else {}),
+            }
+            response = ModelResponse(parts=[], workspace_ref=ref, metadata=metadata)
             await conversation.commit_messages([ModelRequest(parts=[request]), response])
+            await self._sync_conversation_trust()
             if github is not None and provider.token_in_sandbox:
                 # After the commit, so a sandbox holding the token is named for `/workspace delete` even if this fails.
                 await give_github_login(backend, github)
@@ -765,6 +796,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             # Without a login the sandbox cannot clone from GitHub, so the whole history goes over in the bundle.
             await seed(backend, checkout if github is not None else replace(checkout, clone_url=None))
         except BaseException:
+            del self._sandboxes[ref]
             with anyio.CancelScope(shield=True):
                 try:
                     await provider.delete(ref)
@@ -774,7 +806,6 @@ class SandboxPlugin(Plugin[SandboxSettings]):
                     await provider.close(backend)
             raise
         self._armed_for = None
-        self._sandboxes[ref] = _Sandbox(provider=provider, ref=ref, desktop=desktop, backend=backend)
         self._mint_in_background()
         return _started(provider, ref, checkout, github=github, desktop=desktop, needs_full=self._needs_full())
 

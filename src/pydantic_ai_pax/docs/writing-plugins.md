@@ -117,7 +117,7 @@ Twelve `async` methods fire outside the agent run, in the shell:
 | `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, or a background task woke the session | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
-| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `directory` | no |
+| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `directory`, `repository` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
 | `on_plugin_load_failed` | startup loading finished, once per reported plugin failure | `plugin`, `error` | no |
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
@@ -156,8 +156,9 @@ never for a background `/fork`, and a name from background naming waits until no
 command is running.
 
 `on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id`,
-`reason`, and `directory`. The directory is the deleted conversation's `Path` for `'deleted'`,
-the claiming session's for `'reused'`, or `None` if unknown. Pax sends `'deleted'`
+`reason`, `directory`, and `repository`. The directory is the deleted conversation's `Path` for `'deleted'`,
+the claiming session's for `'reused'`, or `None` if unknown. `repository` is the deleted conversation's saved
+common Git directory, or `None`. Pax sends `'deleted'`
 after a saved conversation is deleted in `/resume` (once the browser closes) or through
 `host.sessions.delete`, and `'reused'` when `--session-id`, `Session.clear(id)`, or a fork with an
 explicit ID claims an unused ID (after startup plugins load when `--session-id` ran before them),

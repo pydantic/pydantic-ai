@@ -885,6 +885,8 @@ class ConversationDeleted:
     """`'deleted'` when a saved conversation was deleted; `'reused'` when a new conversation claimed an unused ID."""
     directory: Path | None = None
     """The deleted conversation's directory, or the claiming session's for `'reused'`. `None` if unknown."""
+    repository: Path | None = None
+    """The deleted conversation's common Git directory as saved, which outlives a removed worktree. `None` if unknown."""
 
 
 @dataclass(kw_only=True)
