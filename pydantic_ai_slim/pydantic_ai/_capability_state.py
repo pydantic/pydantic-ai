@@ -81,16 +81,20 @@ class CapabilityState(Generic[StateT]):
     the hooks run in the durable container, which the engine replays. For state a tool reads or changes, pass
     `durable='snapshot'`: each tool call then works on its own copy, which under durable execution crosses into the
     durable unit and comes back in its recorded result. With the default, `durable='refuse'`, reading the state
-    inside a durable unit raises instead.
+    inside a durable unit raises instead. Either way, a durable unit that isn't a tool call or a capability durable
+    operation, such as a model request's, where an `event_stream_handler` runs, can't read the state: its result
+    doesn't carry changes back.
 
     With `durable='snapshot'`, a change conflicts when a tool call or durable unit changes a state that something
     else changed after the call started: another call running at the same time, or a hook. The call started from
     the value before that other change, so writing its value back would lose the other change, and with parallel
     calls which change was kept would depend on which call finished last. So the call raises a
     [`UserError`][pydantic_ai.exceptions.UserError] when it finishes instead. Calls that only read the state, that
-    change different states, or that run one after the other never conflict. A change is any difference in the
-    serialized value, so parallel calls that change two different fields of one value conflict too: give values that
-    change independently their own `CapabilityState`, or make the tool `sequential`.
+    change different states, or that run one after the other never conflict.
+
+    Conflicts are judged on the whole value of a state, not field by field: a change is any difference in its
+    serialized value. So parallel calls that change two different fields of one value, or append to the same list,
+    conflict too. Give values that change independently their own `CapabilityState`, or make the tool `sequential`.
     """
 
     factory: Callable[[], StateT]

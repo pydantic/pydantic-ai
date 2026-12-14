@@ -211,7 +211,7 @@ async def test_restore_carries_snapshot_state_into_the_unit_and_records_its_chan
     with pytest.raises(UserError) as exc_info:
         counted.snapshot_counts(ctx)
     assert str(exc_info.value) == snapshot(
-        '`_Counted.snapshot_counts` is not available inside this durable job: only the result of a tool call or a capability durable operation carries changes to capability state back to the pipeline. Read it in a capability hook, which runs in pipeline-level code, instead.'
+        "`_Counted.snapshot_counts` is declared with `durable='snapshot'`, but it's not available inside this durable job, such as a model request's, where an `event_stream_handler` runs: only a tool call's or a capability durable operation's job carries changes to capability state back to the pipeline, in its result. Read it in a capability hook, which runs in pipeline-level code, instead."
     )
 
 

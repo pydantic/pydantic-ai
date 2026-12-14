@@ -952,9 +952,11 @@ class UnitCapabilityState(CapabilityStateStore):
             )
         if (copies := unit_state_copies(lambda: self._unit_snapshot)) is None:
             raise UserError(
-                f'`{label}` is not available inside this durable {self._unit_noun}: only the result of a tool call or '
-                f'a capability durable operation carries changes to capability state back to the {self._container_noun}. '
-                f'Read it in a capability hook, which runs in {self._container_noun}-level code, instead.'
+                f"`{label}` is declared with `durable='snapshot'`, but it's not available inside this durable "
+                f"{self._unit_noun}, such as a model request's, where an `event_stream_handler` runs: only a tool call's "
+                f"or a capability durable operation's {self._unit_noun} carries changes to capability state back to the "
+                f'{self._container_noun}, in its result. Read it in a capability hook, which runs in '
+                f'{self._container_noun}-level code, instead.'
             )
         return copies
 
