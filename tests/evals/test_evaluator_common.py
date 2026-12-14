@@ -402,8 +402,12 @@ async def test_llm_judge_omits_an_unavailable_reason(mocker: MockerFixture):
 
 
 def scoring_judge_model(score: float, *, as_tool_call: bool) -> FunctionModel:
-    """A judge that passes the output with `score`, as a tool call or as JSON text."""
-    payload: dict[str, Any] = {'reason': 'r', 'pass': True, 'score': score}
+    """A judge that passes the output with `score`, as a tool call or as JSON text.
+
+    The tests that use it are not VCR tests: an out-of-range or NaN score is a malformed judge answer that a
+    recording of a real judge would not reliably reproduce, and they pin how `LLMJudge` handles exactly that answer.
+    """
+    payload = {'reason': 'r', 'pass': True, 'score': score}
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if as_tool_call:
