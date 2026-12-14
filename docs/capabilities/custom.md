@@ -915,7 +915,7 @@ A short-circuiting wrapper skips `before_*`, including policy hooks. Put mandato
 
 Use them for anything a capability sets up for itself that must also work when it's loaded mid-run: opening a client or a background task, claiming a resource, registering state. Keep `before_run` for what belongs to the run as a whole, and `after_run` for the run's result. Unlike `after_run`, `on_deactivate` also runs when the run fails or is cancelled, so cleanup that must always happen belongs there. A capability in a [deferred group](on-demand.md) is activated and deactivated with the group.
 
-```python {test="skip" lint="skip"}
+```python {test="skip - open_ledger_session stands in for your own client" lint="skip"}
 from dataclasses import dataclass
 from typing import ClassVar
 

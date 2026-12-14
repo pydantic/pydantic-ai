@@ -4348,8 +4348,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         if run_layer is not None:
             runtime_capabilities.extend(leaf_capabilities(run_layer))
-        # An engine added by the run bound only the agent's capabilities.
+        # An engine added by the run bound only the agent's capabilities, and a run capability replacing the agent's
+        # engine under its `id` leaves it out of `run_capability`, so both trees check the additions.
         run_capability._validate_runtime_capabilities(ctx, runtime_capabilities)  # pyright: ignore[reportPrivateUsage]
+        if agent_layer is not run_capability:
+            agent_layer._validate_runtime_capabilities(ctx, runtime_capabilities)  # pyright: ignore[reportPrivateUsage]
 
     async def _resolve_run_capabilities(
         self,
