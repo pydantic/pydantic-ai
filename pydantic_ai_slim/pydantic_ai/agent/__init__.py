@@ -5767,7 +5767,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
 
 
 @asynccontextmanager
-async def _stopping_work_on_failure(in_flight: InFlightRegistry) -> AsyncIterator[None]:
+async def _stopping_work_on_failure(in_flight: InFlightRegistry) -> AsyncGenerator[None]:
     """Cancel the run's in-flight work as a run that fails, is cancelled, times out or is abandoned leaves this block.
 
     Entered inside the run lifecycle, so the work stops before the capabilities' `wrap_run` unwinds: work the run won't

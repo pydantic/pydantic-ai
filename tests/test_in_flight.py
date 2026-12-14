@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial
-from typing import Any, Literal
+from typing import Literal
 
 import anyio
 import pytest
@@ -1469,6 +1469,7 @@ async def test_a_durable_wait_cancels_cancel_work_and_goes_on_without_waiting_fo
     """
     seen: list[list[str]] = []
     handles: dict[str, InFlightWork[None] | InFlightWork[bool]] = {}
+    approved = asyncio.Event()
     states_when_asked: dict[str, InFlightWorkState] = {}
     states_when_approved: dict[str, InFlightWorkState] = {}
     asked = asyncio.Event()
@@ -1485,12 +1486,9 @@ async def test_a_durable_wait_cancels_cancel_work_and_goes_on_without_waiting_fo
     @agent.tool
     async def start(ctx: RunContext) -> str:
         async def report() -> None:
-            # Still running when the approver answers, and for a few turns of the event loop after that, so the
-            # approved call runs first.
+            # Still running when the approved call runs: it finishes only after that call.
             await asked.wait()
-            await anyio.lowlevel.checkpoint()
-            await anyio.lowlevel.checkpoint()
-            await anyio.lowlevel.checkpoint()
+            await approved.wait()
             ctx.enqueue('background result')
 
         handles['cancel'] = ctx.in_flight.start(
@@ -1502,6 +1500,7 @@ async def test_a_durable_wait_cancels_cancel_work_and_goes_on_without_waiting_fo
     @agent.tool_plain(requires_approval=True)
     async def delete() -> str:
         states_when_approved.update({name: work.state for name, work in handles.items()})
+        approved.set()
         return 'deleted'
 
     with no_leaked_tasks(), external_event_scope(_EngineWaiter(on_asked=on_asked)):
@@ -1552,11 +1551,11 @@ async def test_drain_work_waiting_on_an_approved_call_lets_the_run_finish():
 @pytest.mark.parametrize('ending', ['error', 'cancelled'])
 async def test_a_failed_run_stops_its_work_before_the_capabilities_wrap_run_unwinds(ending: str):
     """An outer `wrap_run` that releases what in-flight work uses does so only once that work has stopped."""
-    handles: dict[str, InFlightWork[None]] = {}
+    handles: dict[str, InFlightWork[bool]] = {}
     states_at_unwind: list[InFlightWorkState] = []
 
-    class ReleasesResources(AbstractCapability[Any]):
-        async def wrap_run(self, ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+    class ReleasesResources(AbstractCapability[None]):
+        async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
             try:
                 return await handler()
             finally:
