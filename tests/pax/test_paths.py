@@ -43,6 +43,7 @@ def test_fresh_install_uses_pax(tmp_path: Path, config: Path) -> None:
 def test_empty_or_relative_config_home_falls_back_to_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, xdg: str
 ) -> None:
+    """A unit test: XDG path resolution is local, with no provider exchange to record."""
     monkeypatch.setenv('XDG_CONFIG_HOME', xdg)
     monkeypatch.chdir(tmp_path)
     assert config_dir() == Path.home() / '.config' / DIRECTORY_NAME
