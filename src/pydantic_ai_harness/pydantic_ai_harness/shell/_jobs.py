@@ -576,7 +576,8 @@ class Job:
         attempts = 1
         while True:
             try:
-                text = (await self.workspace.read_bytes(self.status_path)).decode('utf-8', errors='replace')
+                data = await self.workspace.read_bytes(self.status_path)
+                text = data[: _STATUS_MAX_BYTES + 1].decode('utf-8', errors='replace')
                 break
             except FileNotFoundError:
                 return None
@@ -750,9 +751,15 @@ def metadata_exit_code(metadata: object) -> int | None:
     return exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
 
 
+_STATUS_MAX_BYTES = 4096
+"""Larger than any `status.json` the wrappers publish; a rewritten bigger one reads as malformed, and stays too shallow to exhaust the JSON parser."""
+
+
 def _parse_exit_code(text: str | None) -> int | None:
     """The integer `exit_code` in a published `status.json`, or `None` while running or malformed."""
     if text is None:
+        return None
+    if len(text) > _STATUS_MAX_BYTES:
         return None
     try:
         payload: object = json.loads(text)

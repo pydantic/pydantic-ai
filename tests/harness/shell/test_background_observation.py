@@ -7,7 +7,7 @@ import shlex
 import signal
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal, NoReturn
 
@@ -80,6 +80,7 @@ class _WindowsWorkspaceBackend:
     def __init__(self) -> None:
         self.alive = True
         self.started: bytes | None = b'134000000000000000'
+        self.status: bytes = b'{"pid": 42, "exit_code": null}'
         self.commands: list[WorkspaceCommand] = []
         self.status_reads = 0
 
@@ -98,7 +99,7 @@ class _WindowsWorkspaceBackend:
     async def read_bytes(self, path: str) -> bytes:
         if path.endswith('status.json'):
             self.status_reads += 1
-            return b'{"pid": 42, "exit_code": null}'
+            return self.status
         if self.started is None:
             raise FileNotFoundError(path)
         return self.started
@@ -142,10 +143,10 @@ async def _wait_finished(job: BackgroundShellJob) -> int | None:
 
 
 def _pid_state(pid: int) -> str:
-    try:
-        return Path(f'/proc/{pid}/stat').read_text(encoding='utf-8').split(') ')[1][0]
-    except OSError:  # pragma: no cover -- no `/proc`, or the process is already gone
-        return 'unknown'
+    state = 'unknown'  # no `/proc`, or the process is already gone
+    with suppress(OSError):
+        state = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8').split(') ')[1][0]
+    return state
 
 
 def _is_alive_state(state: str) -> bool:
@@ -409,13 +410,12 @@ class TestShellBackgroundEvents:
                 os.killpg(job.pid, signal.SIGKILL)
             except ProcessLookupError:  # pragma: no cover
                 pytest.skip(f'supervisor pid {job.pid} exited before the kill')
-            state = _pid_state(job.pid)
-            if state != 'unknown' and not _is_alive_state(state):  # pragma: no cover
-                pytest.skip(f'supervisor pid {job.pid} already dead before post-kill drain (state: {state})')
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 # real-wait: waiting for the OS to terminate the SIGKILLed supervisor
-                while await job.is_alive():
-                    await anyio.sleep(0.02)  # pragma: no cover
+                while True:
+                    await anyio.sleep(0.02)
+                    if not await job.is_alive():  # pragma: no branch
+                        break
             assert await job.status() == (True, None)
         finally:
             _release_fifo(gate)
@@ -508,6 +508,28 @@ class TestShellBackgroundEvents:
                     await anyio.lowlevel.checkpoint()
             assert _liveness_calls() == 2
             assert not watcher.waiting('conv-win')
+
+    async def test_oversized_or_deeply_nested_status_reads_as_running(self) -> None:
+        """Not a VCR test: a `status.json` the command rewrote too large or too deep is malformed, never a crash."""
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('shell', {'command': 'Start-Sleep 60', 'mode': 'background'}, tool_call_id='bg')
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('started')])
+
+        backend = _WindowsWorkspaceBackend()
+        recorder = _RecordingEvents()
+        agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell']), recorder])
+        await agent.run('start windows job', workspace=backend)
+        job = recorder.backgrounded[0].job
+        assert job is not None
+        for status in (b'[' * 20_000 + b']' * 20_000, b' ' * 5000 + b'{"pid": 42, "exit_code": 0}'):
+            backend.status = status
+            assert await job.status() == (True, None)
 
     async def test_windows_liveness_without_a_readable_start_time_checks_the_pid(self) -> None:
         """Not a VCR test: an unreadable or rewritten `wrapper.started` falls back to `Get-Process` on the PID alone."""
