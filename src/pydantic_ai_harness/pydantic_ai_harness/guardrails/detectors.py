@@ -422,6 +422,34 @@ redact_personal_data = personal_data()
 """`personal_data()` with every default pattern, for the common case."""
 
 
+def _keyword_patterns(
+    terms: tuple[str, ...], *, whole_words: bool, flags: int
+) -> tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]]:
+    """The raw keywords, their non-empty folds, and only the folds that differ from the keyword.
+
+    Raw keywords match the raw text, so one made of hidden characters still finds them; folded keywords
+    match the folded text, so hiding or widening a keyword's letters does not dodge it. Text that is its
+    own fold needs only the folds that differ, since the raw pass covers the rest.
+    """
+
+    def compile_keyword(keyword: str) -> re.Pattern[str]:
+        # `(?<!\w)`/`(?!\w)` rather than `\b`: a boundary needs a word character on
+        # one side, so `\bC\+\+\b` never matches `C++` and the keyword would be
+        # silently inert.
+        return re.compile(rf'(?<!\w){re.escape(keyword)}(?!\w)' if whole_words else re.escape(keyword), flags)
+
+    folds = [(term, fold(term)) for term in terms]
+    return (
+        tuple(map(compile_keyword, terms)),
+        tuple(compile_keyword(folded) for _, folded in folds if folded),
+        tuple(compile_keyword(folded) for term, folded in folds if folded and folded != term),
+    )
+
+
+def _first_match(patterns: Iterable[re.Pattern[str]], text: str) -> re.Match[str] | None:
+    return next((match for pattern in patterns if (match := pattern.search(text))), None)
+
+
 def blocked_keywords(
     keywords: Iterable[str],
     *,
@@ -453,28 +481,15 @@ def blocked_keywords(
     if not terms:
         raise UserError('blocked_keywords() was given no keywords, so it would never match anything.')
 
-    def compile_keyword(keyword: str) -> re.Pattern[str]:
-        # `(?<!\w)`/`(?!\w)` rather than `\b`: a boundary needs a word character on
-        # one side, so `\bC\+\+\b` never matches `C++` and the keyword would be
-        # silently inert.
-        return re.compile(rf'(?<!\w){re.escape(keyword)}(?!\w)' if whole_words else re.escape(keyword), flags)
-
-    # Raw keywords match the raw text, so one made of hidden characters still finds them; folded keywords
-    # match the folded text, so hiding or widening a keyword's letters does not dodge it.
-    raw = tuple(map(compile_keyword, terms))
-    folded_terms = tuple(compile_keyword(folded) for folded in map(fold, terms) if folded)
+    raw, folded_terms, changed_terms = _keyword_patterns(terms, whole_words=whole_words, flags=flags)
 
     def detect(text: object) -> GuardrailResult:
         text = _require_text(text)
         folded = fold(text)
-        for pattern, source in [
-            *((pattern, text) for pattern in raw),
-            *((pattern, folded) for pattern in folded_terms),
-        ]:
-            match = pattern.search(source)
-            if match:
-                return GuardrailResult.block(message or f'Blocked term: {match.group()!r}.')
-        return GuardrailResult.allow()
+        match = _first_match(raw, text) or _first_match(changed_terms if folded == text else folded_terms, folded)
+        return (
+            GuardrailResult.block(message or f'Blocked term: {match.group()!r}.') if match else GuardrailResult.allow()
+        )
 
     return detect
 

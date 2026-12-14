@@ -6,6 +6,7 @@ import re
 import unicodedata
 from array import array
 from bisect import bisect_right
+from functools import lru_cache
 
 HIDDEN = re.compile(
     '[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164'
@@ -62,6 +63,10 @@ class FoldMap:
         return source_start, self._ends[last]
 
 
+_fold_piece = lru_cache(maxsize=4096)(fold)
+"""`fold` for one base character and its marks; text repeats few distinct ones, so most calls are hits."""
+
+
 def fold_spans(text: str) -> tuple[str, FoldMap]:
     """`text` folded, with the map from each folded character back to the text.
 
@@ -96,7 +101,7 @@ def _fold_run(text: str, i: int, stop: int, pieces: list[str], spans: FoldMap) -
         j = i + 1
         while j < stop and unicodedata.combining(text[j]):
             j += 1
-        if piece := fold(text[i:j]):
+        if piece := _fold_piece(text[i:j]):
             pieces.append(piece)
             spans.add(i, j, len(piece), identity=False)
         else:
