@@ -1306,7 +1306,10 @@ async def test_unsaved_session_retains_write_diffs_on_replace_and_clear_resets_t
     session = Session(Agent(TestModel()), deps=None, message_history=[write])
     session.track_write_diffs({'w1': ('a.py', '-a', False), 'gone': ('b.py', '-b', False)})
     assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
-    session.replace_messages([ModelRequest(parts=[UserPromptPart('summary')])])
+    summary = ModelRequest(parts=[UserPromptPart('summary')])
+    session.replace_messages([summary, write])
+    assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
+    session.replace_messages([summary])
     assert session.write_diff_entries() == {}
     assert session.write_diffs is not None
     session.write_diffs.seed_committed({'w2': ('c.py', '-c', False)})

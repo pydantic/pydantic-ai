@@ -518,6 +518,10 @@ def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web:
     assert isinstance(reloaded_snapshot, Snapshot)
     [reloaded_item] = [item for item in reloaded_snapshot.items if isinstance(item, Item) and item.id == 'wbig']
     assert reloaded_item.diffs == [live_diff]
+    # The saved transcript reads the bounded diff back from the side table.
+    transcript = web_.portal.call(web_.plugin.service.transcript, web_.shell.session.summary.id)
+    [saved_item] = [item for item in transcript.items if isinstance(item, Item) and item.id == 'wbig']
+    assert saved_item.diffs == [live_diff]
 
 
 def test_a_reloaded_write_shows_its_saved_diff_only_when_it_succeeded() -> None:
