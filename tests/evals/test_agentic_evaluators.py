@@ -36,8 +36,10 @@ with try_import() as imports_successful:
     from pydantic_evals.otel.span_tree import SpanNode, SpanStatus, SpanTree
 
 
-with try_import():
+with try_import() as logfire_import_successful:
     from logfire.testing import CaptureLogfire
+
+needs_logfire = pytest.mark.skipif(not logfire_import_successful(), reason='logfire not installed')
 
 pytestmark = [pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed')]
 
@@ -491,6 +493,7 @@ def test_agent_span_with_no_calls_passes(index: int):
     assert result.value
 
 
+@needs_logfire
 @pytest.mark.parametrize('instrument', [False, True])
 def test_uninstrumented_agent_does_not_pass_absence_checks(instrument: bool, capfire: CaptureLogfire):
     """With zero-tolerance evaluators, a run that called a tool fails whether or not the agent is instrumented."""
