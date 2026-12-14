@@ -151,6 +151,20 @@ async def test_without_a_terminal_enable_warns_and_says_where_to_configure(tmp_p
         'Enabled github.\nConfigure GitHub from a terminal: /plugins configure github'
     )
     assert 'GitHub has no token: the GitHub CLI is not signed in to github.com.' in shell.output.getvalue()
+    [entry] = shell.loader.entries()
+    assert entry.loaded is not None
+    assert await entry.loaded.commands.execute_async('/github') == (
+        f'GitHub has no token: the GitHub CLI is not signed in to github.com. {SETUP}'
+    )
+
+
+async def test_status_names_the_saved_key(tmp_path: Path) -> None:
+    api_keys.save_key(name='GITHUB_TOKEN', value='saved')
+    shell = Shell(tmp_path, {'login': 'key', 'token': {'name': 'GITHUB_TOKEN'}}, terminal=False)
+    await shell.loader.enable('github')
+    [entry] = shell.loader.entries()
+    assert entry.loaded is not None
+    assert await entry.loaded.commands.execute_async('/github status') == 'GitHub uses GITHUB_TOKEN from /keys.'
 
 
 async def test_declares_its_rows_and_the_sign_in_and_host_actions(tmp_path: Path) -> None:
