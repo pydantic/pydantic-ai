@@ -764,6 +764,7 @@ async def test_a_task_outliving_its_conversation_brings_no_deleted_log_back(tmp_
 
     transcript.conversation_id = 'shown'
     await deleted(loaded, ConversationDeleted(conversation_id='started'))
+    assert 'started' not in logs._task_stores  # pyright: ignore[reportPrivateUsage]
     await logs.append('task-1', work_log_record('2'))
     assert not tasks.exists()
     assert [entry['key'] for entry in await logs.read('task-1')] == ['2']
