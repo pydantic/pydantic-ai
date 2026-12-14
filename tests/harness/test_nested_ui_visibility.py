@@ -29,7 +29,7 @@ def secret() -> str:
 
 
 def shown() -> str:
-    return 'shown'
+    return 'shown'  # pragma: no cover
 
 
 CASES = pytest.mark.parametrize(
