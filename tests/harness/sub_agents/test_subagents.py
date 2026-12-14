@@ -1385,7 +1385,10 @@ steer: decide\
             replayed: list[str] = field(default_factory=list[str])
 
             def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
-                return _Recorded(toolset, self)
+                # A durable engine wraps the leaf toolsets in its own wrappers, which dispatch to its durable units.
+                return toolset.visit_and_replace(
+                    lambda leaf: _Recorded(leaf, self) if isinstance(leaf, SubAgentToolset) else leaf
+                )
 
         @dataclass
         class _Recorded(WrapperToolset[object]):
@@ -1521,49 +1524,39 @@ steer: decide\
         result = await parent.run('go')
         assert _delegate_returns(result) == ['skipped', 'W']
 
-    @pytest.mark.parametrize('retry_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
-    async def test_a_delegation_another_capability_retries_uses_a_max_calls_slot_only_when_ordered_after(
-        self, retry_before_sub_agents: bool
+    @pytest.mark.parametrize('stop', [ModelRetry, ToolFailed])
+    @pytest.mark.parametrize('stopper_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_delegation_another_capability_stops_does_not_use_a_max_calls_slot(
+        self, stop: type[ModelRetry | ToolFailed], stopper_before_sub_agents: bool
     ) -> None:
-        """`SubAgents` charges the slot in its own `before_tool_execute`.
-
-        A `ModelRetry` from a capability's `before_tool_execute` ordered before it stops the call before the charge, so
-        the model's corrected call runs. One from a capability ordered after it comes after the charge, and keeps the
-        slot, as the docs say; a hook there that wants to stop the call without using a slot raises `SkipToolExecution`.
-        """
+        """A delegation another capability's `before_tool_execute` stops never started, wherever it's ordered."""
 
         @dataclass
-        class RetryFirst(AbstractCapability[object]):
-            retried: bool = False
+        class StopFirst(AbstractCapability[object]):
+            stopped: bool = False
 
             async def before_tool_execute(
                 self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
             ) -> ValidatedToolArgs:
-                if not self.retried:
-                    self.retried = True
-                    raise ModelRetry('say it differently')
+                if not self.stopped:
+                    self.stopped = True
+                    raise stop('say it differently')
                 return args
 
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
         sub_agents = SubAgents(agents=[SubAgent(worker, max_calls=1)])
         parent: Agent[object, str] = Agent(
             _delegate_n_then_finish('worker', 2),
-            capabilities=[RetryFirst(), sub_agents] if retry_before_sub_agents else [sub_agents, RetryFirst()],
+            capabilities=[StopFirst(), sub_agents] if stopper_before_sub_agents else [sub_agents, StopFirst()],
         )
         result = await parent.run('go')
-        retries = [
+        contents = [
             part.content
             for message in result.all_messages()
             for part in message.parts
-            if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+            if isinstance(part, ToolReturnPart)
         ]
-        assert retries == ['say it differently']
-        returns = _delegate_returns(result)
-        if retry_before_sub_agents:
-            assert returns == ['W']
-        else:
-            assert len(returns) == 1
-            assert "Delegate budget for 'worker' is exhausted" in returns[0]
+        assert contents == ['say it differently', 'W']
 
     async def test_a_delegation_that_raises_a_retry_after_it_started_keeps_its_max_calls_slot(self) -> None:
         def flaky(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1648,8 +1641,8 @@ steer: decide\
         assert len(returns) == 1
         assert "Delegate budget for 'approver' is exhausted" in returns[0]
 
-    async def test_max_calls_is_charged_to_the_requested_delegate_when_another_capability_rewrites_it(self) -> None:
-        """The charge is for the delegate the model asked for, before `before_tool_execute` redirects the call."""
+    async def test_max_calls_is_charged_to_the_delegate_a_rewritten_call_runs(self) -> None:
+        """The charge is for the delegate the call runs, after another capability's `before_tool_execute` redirects it."""
 
         @dataclass
         class Redirect(AbstractCapability[object]):
@@ -1664,9 +1657,7 @@ steer: decide\
             _delegate_n_then_finish('worker', 2),
             capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1), SubAgent(other)]), Redirect()],
         )
-        returns = _delegate_returns(await parent.run('go'))
-        assert returns[0] == 'O'
-        assert "Delegate budget for 'worker' is exhausted" in returns[1]
+        assert _delegate_returns(await parent.run('go')) == ['O', 'O']
 
     async def test_a_prepare_callback_that_drops_tool_metadata_keeps_the_max_calls_check(self) -> None:
         """A callback that rebuilds the delegate tool's definition without `metadata` doesn't lift `max_calls`."""

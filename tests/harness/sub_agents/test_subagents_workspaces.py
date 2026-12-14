@@ -33,6 +33,7 @@ from pydantic_ai_harness.sub_agents import (
     SubAgentToolset,
     TaskControl,
 )
+from pydantic_ai_harness.sub_agents._toolset import CountedDelegations
 
 from ..file_system.test_windows_paths import DriveBackend
 
@@ -385,18 +386,22 @@ async def test_rejected_resume_directory_does_not_consume_call_budget(tmp_path: 
         workspace_resolver=resolve,
     )
     toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    # `SubAgents` counts the calls that reach its toolset, in the wrapper it returns around the delegate tool.
+    assert isinstance(toolset, CountedDelegations)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), conversation_id='parent', run_id='one-run')
+    tool = (await toolset.get_tools(ctx))['delegate_task']
+
+    async def delegate(**args: str) -> object:
+        return await toolset.call_tool('delegate_task', {'agent_name': 'worker', **args}, ctx, tool)
+
     async with DelegationTasks().opened() as owner:
         with owner.bind():
-            await toolset.delegate_task(ctx, 'worker', 'first', working_directory=str(tmp_path))
+            await delegate(task='first', working_directory=str(tmp_path))
             (record,) = owner.records.values()
             with pytest.raises(ModelRetry, match='cannot change its working directory'):
-                await toolset.delegate_task(
-                    ctx, 'worker', 'invalid', resume=record.id, working_directory=str(elsewhere)
-                )
-            result = await toolset.delegate_task(ctx, 'worker', 'valid', resume=record.id)
-            assert 'finished' in result
+                await delegate(task='invalid', resume=record.id, working_directory=str(elsewhere))
+            result = await delegate(task='valid', resume=record.id)
+            assert 'finished' in str(result)
             assert record.generation == 2
 
 

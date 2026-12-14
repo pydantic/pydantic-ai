@@ -7,7 +7,6 @@ import warnings
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -16,19 +15,12 @@ import anyio
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    AgentCapability,
-    WrapRunHandler,
-    WrapToolExecuteHandler,
-    durable_operation,
-)
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, durable_operation
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._warn import (
@@ -60,13 +52,12 @@ from pydantic_ai_harness.sub_agents._toolset import (
     CREATE_AGENT_TOOL_NAME,
     DEFAULT_MAX_DEPTH,
     SELF_AGENT_NAME,
-    BudgetRefusals,
+    CountedDelegations,
     RecordedDelegation,
     SubAgent,
     SubAgentToolset,
     WorkspaceResolver,
     at_max_depth,
-    charge_delegation,
 )
 
 if TYPE_CHECKING:
@@ -418,8 +409,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     _calls: Counter[str] = field(default_factory=Counter[str], init=False, repr=False, compare=False)
     """This run's delegations by sub-agent name, on the instance `for_run` returns. Backs `SubAgent.max_calls`.
 
-    Charged in `before_tool_execute` and refunded in `wrap_tool_execute`, which run in workflow code under durable
-    execution, so a durable engine rebuilds the counts when it replays the run, and none are left on a worker."""
+    Charged and refunded by the `CountedDelegations` wrapper `get_toolset` returns, which runs in workflow code under
+    durable execution, so a durable engine rebuilds the counts when it replays the run, and none are left on a worker."""
+
+    _counted_toolset: CountedDelegations[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    """The toolset `get_toolset` last returned, wrapped to count against `_calls`."""
 
     _created: dict[str, dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]] = field(
         default_factory=dict[str, 'dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]'],
@@ -654,48 +648,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         finally:
             self._created.pop(ctx.run_id or '', None)
 
-    async def wrap_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-        handler: WrapToolExecuteHandler,
-    ) -> Any:
-        """Run a delegation that `before_tool_execute` charges against its sub-agent's `max_calls`.
-
-        A delegation that never started gives its slot back.
-        """
-        toolset = None if self._delegation_off else self._run_toolset if self._per_run else self._toolset
-        if toolset is None:
-            return await handler(args)
-        return await toolset._run_charged(ctx, call, tool_def, args, self._calls, partial(handler, args))  # pyright: ignore[reportPrivateUsage]
-
-    def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
-        """Answer a delegation `before_tool_execute` refused over `max_calls` with the budget-exhausted message.
-
-        The wrapper sits outside the delegate tool's durable unit, so the refusal doesn't run it, but it's still the
-        result of the tool call, which the run's usage counts and every capability's hooks see.
-        """
-        return None if self._delegation_off else BudgetRefusals(toolset)
-
-    async def before_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Charge a delegation against its sub-agent's `max_calls`, refusing one over budget.
-
-        Here rather than in `wrap_tool_execute`, so a capability ordered before this one that stops the call in its
-        own `before_tool_execute` doesn't use a slot.
-        """
-        charge_delegation(ctx, call, self._calls)
-        return args
-
     def _require_durable_support(self, ctx: RunContext[AgentDepsT], owner: DelegationTasks | None) -> None:
         if self.forward_deferred_calls:
             raise UserError('`SubAgents(forward_deferred_calls=True)` is not supported under durable execution.')
@@ -879,10 +831,23 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         if self._delegation_off:
             return None
         if self._per_run:
-            return lambda _ctx: self._run_toolset
+            return lambda _ctx: self._counted(self._run_toolset)
         if self._toolset is None:
             self._toolset = self._make_toolset()
-        return self._toolset
+        return self._counted(self._toolset)
+
+    def _counted(self, toolset: SubAgentToolset[AgentDepsT] | None) -> AbstractToolset[AgentDepsT] | None:
+        """`toolset`, counting this run's delegations against `max_calls`, the same wrapper for every step of the run.
+
+        Every per-run copy wraps the toolset built when the agent was, which durable execution registered. A toolset
+        without a delegate that has `max_calls` has nothing to count, and is returned as it is.
+        """
+        if toolset is None or not toolset._charged_by_capability:  # pyright: ignore[reportPrivateUsage]
+            return toolset
+        counted = self._counted_toolset
+        if counted is None or counted.delegates is not toolset or counted.counts is not self._calls:
+            counted = self._counted_toolset = CountedDelegations(toolset, delegates=toolset, counts=self._calls)
+        return counted
 
     def _make_toolset(self) -> SubAgentToolset[AgentDepsT] | None:
         if not self._has_delegates():
@@ -909,7 +874,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             _record_delegation=self._delegate
             if self.include_self or self.dynamic_agents is not None or self.task_control is not None
             else None,
-            _charged_by_capability=True,
+            _charged_by_capability=any(sub_agent.max_calls is not None for sub_agent in self._by_name.values()),
         )
 
     @durable_operation('delegate')

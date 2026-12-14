@@ -27,6 +27,7 @@ from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelRetry,
     SkipToolExecution,
+    ToolFailed,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
     UserError,
@@ -596,16 +597,20 @@ class TestAdvisor:
         assert [call.tool_call_id for call in result.output.approvals] == ['held']
         assert consultations == 1
 
-    async def test_a_call_another_capability_retries_does_not_consume_max_uses(self) -> None:
-        """`Advisor` counts in its own `before_tool_execute`, so a retry from a capability ordered before it is free."""
+    @pytest.mark.parametrize('stop', [ModelRetry, ToolFailed])
+    @pytest.mark.parametrize('stopper_before_advisor', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_call_another_capability_stops_does_not_consume_max_uses(
+        self, stop: type[ModelRetry | ToolFailed], stopper_before_advisor: bool
+    ) -> None:
+        """A call another capability's `before_tool_execute` stops never consulted, wherever that capability is ordered."""
 
         @dataclass
-        class RetryFirst(AbstractCapability[object]):
+        class StopFirst(AbstractCapability[object]):
             async def before_tool_execute(
                 self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
             ) -> ValidatedToolArgs:
-                if call.tool_call_id == 'retried':
-                    raise ModelRetry('say it differently')
+                if call.tool_call_id == 'stopped':
+                    raise stop('say it differently')
                 return args
 
         async def one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
@@ -625,28 +630,32 @@ class TestAdvisor:
             if executor_calls == 1:
                 return ModelResponse(
                     parts=[
-                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='retried'),
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='stopped'),
                         ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
                     ]
                 )
             return ModelResponse(parts=[TextPart('done')])
 
-        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        advisor = Advisor(_ProviderFunctionModel('anthropic', advisor_model), max_uses=1)
+        stopper = StopFirst()
         agent = Agent(
             FunctionModel(executor),
-            capabilities=[RetryFirst(), Advisor(advisor, max_uses=1), PrepareTools(one_at_a_time)],
+            capabilities=[
+                *([stopper, advisor] if stopper_before_advisor else [advisor, stopper]),
+                PrepareTools(one_at_a_time),
+            ],
         )
 
         result = await agent.run('Ask twice.')
 
-        returns = [
-            str(part.content)
+        consulted = [
+            part.content
             for message in result.all_messages()
             for part in message.parts
-            if isinstance(part, ToolReturnPart)
+            if isinstance(part, ToolReturnPart) and part.tool_call_id == 'consulted'
         ]
         assert consultations == 1
-        assert returns == ['say it differently', 'advice']
+        assert consulted == ['advice']
 
     async def test_a_call_another_capability_defers_does_not_consume_max_uses(self) -> None:
         @dataclass

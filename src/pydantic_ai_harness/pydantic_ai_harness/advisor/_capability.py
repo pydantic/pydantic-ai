@@ -5,7 +5,6 @@ from __future__ import annotations
 import inspect
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, Self, TypeVar, get_args
 
@@ -13,75 +12,48 @@ from typing_extensions import TypeIs, deprecated
 
 from pydantic_ai import Agent
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    ModelSelection,
-    NativeOrLocalTool,
-    WrapToolExecuteHandler,
-    durable_operation,
-)
+from pydantic_ai.capabilities import AbstractCapability, ModelSelection, NativeOrLocalTool, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
-from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, SkipToolExecution, UnexpectedModelBehavior, UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
+from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestContext, parse_model_id
 from pydantic_ai.native_tools import AdvisorTool
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings
-from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
-from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
-
-_TOOL_KEY = 'pydantic_ai_harness.advisor.tool'
-"""The `ToolDefinition.metadata` key that marks the built `advisor` tool, so `max_uses` finds its calls under a
-`PrefixTools` prefix."""
-
-
-def _is_advisor_tool(tool_def: ToolDefinition) -> bool:
-    """Whether `tool_def` is the built `advisor` tool.
-
-    Found by its `metadata` marker, which survives a `PrefixTools` prefix, else, if a tool-preparation callback rebuilt
-    the definition without it, by its name with or without a prefix.
-    """
-    if tool_def.metadata and tool_def.metadata.get(_TOOL_KEY):
-        return True
-    return tool_name_exposes(tool_def.name, 'advisor')
-
 
 _LIMIT_REACHED = 'Advisor consultation limit reached for this model request. Continue without further advice.'
 
 
 @dataclass
-class _Slot:
-    """An `advisor` call's `max_uses` slot, decided by `Advisor.before_tool_execute` while `wrap_tool_execute` runs."""
+class _CountedConsultations(WrapperToolset[AgentDepsT]):
+    """Counts the calls to the built `advisor` tool against `max_uses` of this run's `Advisor`.
 
-    tool_call_id: str
-    charged: bool = False
-    """Whether the call took a slot, which `wrap_tool_execute` gives back if the call never started."""
-    refused: bool = False
-    """Whether the call was over `max_uses`, so `_LimitRefusals` answers it with the limit message."""
-
-
-_slot: ContextVar[_Slot | None] = ContextVar('pydantic_ai_harness.advisor.slot', default=None)
-"""The `advisor` call `Advisor.wrap_tool_execute` is running in this context."""
-
-
-@dataclass
-class _LimitRefusals(WrapperToolset[AgentDepsT]):
-    """Returns the limit message for an `advisor` call refused over `max_uses`, in place of calling the tool.
-
-    `Advisor` wraps the agent's toolset in it, outside the tool's durable unit, so a refused call never runs that unit,
-    while it is still an ordinary tool result: the run's usage counts it, and every capability's hooks see it, as for a
-    call the tool answers.
+    It wraps the toolset holding the tool, inside every other capability's hooks and toolset wrappers, so a call one of
+    them stops never reaches it, and outside the tool's durable unit, so under durable execution it counts in workflow
+    code: a durable engine rebuilds the count when it replays the run, and a call over the limit never runs the unit.
     """
+
+    advisor: Advisor[AgentDepsT]
+
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        # Fixed once per request, so parallel calls share it.
+        self.advisor._local_max_uses = self.advisor._max_uses_for(ctx)  # pyright: ignore[reportPrivateUsage]
+        return await super().get_tools(ctx)
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
-        if (slot := _slot.get()) is not None and slot.refused and slot.tool_call_id == ctx.tool_call_id:
-            return _LIMIT_REACHED
+        advisor = self.advisor
+        # Checked and counted before any await, so parallel calls can't overshoot.
+        if (limit := advisor._local_max_uses) is not None:  # pyright: ignore[reportPrivateUsage]
+            if advisor._local_uses >= limit:  # pyright: ignore[reportPrivateUsage]
+                return _LIMIT_REACHED
+            advisor._local_uses += 1  # pyright: ignore[reportPrivateUsage]
         return await super().call_tool(name, tool_args, ctx, tool)
 
 
@@ -487,7 +459,6 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
 
         return Tool(
             advisor,
-            metadata={_TOOL_KEY: True},
             description=(
                 'Consult a stronger model about a difficult or high-impact decision. '
                 + ('' if output_type is str else 'Returns a validated answer in the configured output format. ')
@@ -572,83 +543,21 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         return stated[-1] if stated else None
 
     def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
-        """The local `advisor` toolset, the same instance on every per-run copy."""
+        """The local `advisor` toolset, counting consultations against `max_uses` for this run.
+
+        Every per-run copy wraps the toolset built when the agent was, which durable execution registered.
+        """
         if self._toolset is None:
             self._toolset = super().get_toolset()
-        return self._toolset
+        if self._toolset is None or self.max_uses is None or self._declared_local is not True:
+            return self._toolset
+        return _CountedConsultations(self._toolset, advisor=self)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
-        """Return a copy that counts this run's local consultations against `max_uses`.
-
-        The copy keeps the `advisor` tool built when the agent was, which durable execution registered.
-        """
+        """Return a copy that counts this run's local consultations against `max_uses`."""
         if self.max_uses is None or self._declared_local is not True:
             return self
         return replace_no_init(self, _local_uses=0, _local_max_uses=None)
-
-    def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
-        """Answer an `advisor` call `wrap_tool_execute` refused over `max_uses` with the limit message.
-
-        The wrapper sits outside the tool's durable unit, so the refusal doesn't run it.
-        """
-        return None if self.max_uses is None else _LimitRefusals(toolset)
-
-    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        """Fix the local limit once per request, so parallel calls share it."""
-        if self.max_uses is not None and any(_is_advisor_tool(d) for d in tool_defs):
-            self._local_max_uses = self._max_uses_for(ctx)
-        return tool_defs
-
-    async def before_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Count a consultation of the built `advisor` tool against `max_uses`, refusing one over the limit.
-
-        Here rather than in `wrap_tool_execute`, which runs around every capability's `before_tool_execute`, so a
-        capability ordered before this one that stops the call, such as with a `ModelRetry`, doesn't use a slot.
-        Counted in workflow code under durable execution, before the first `await`, so parallel calls can't
-        overshoot and a durable engine rebuilds the count when it replays the run.
-        """
-        slot = _slot.get()
-        limit = self._local_max_uses
-        if slot is None or slot.tool_call_id != call.tool_call_id or limit is None:
-            return args
-        if self._local_uses >= limit:
-            # Refused through the handler, so the call is counted and every hook sees it as on any other call.
-            slot.refused = True
-        else:
-            self._local_uses += 1
-            slot.charged = True
-        return args
-
-    async def wrap_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-        handler: WrapToolExecuteHandler,
-    ) -> Any:
-        """Run a consultation that `before_tool_execute` counts, giving its slot back if it never started."""
-        if self._local_max_uses is None or not _is_advisor_tool(tool_def):
-            return await handler(args)
-        slot = _Slot(call.tool_call_id)
-        token = _slot.set(slot)
-        try:
-            return await handler(args)
-        except (SkipToolExecution, ApprovalRequired, CallDeferred):
-            # Another capability held the call, so the advisor wasn't consulted.
-            if slot.charged:
-                self._local_uses -= 1
-            raise
-        finally:
-            _slot.reset(token)
 
     async def after_model_request(
         self,
