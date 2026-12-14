@@ -823,9 +823,14 @@ async def test_the_client_starts_with_the_session(recorded: RecordingClient, mon
     assert recorded.closed
 
 
-async def test_only_a_session_the_terminal_shows_reports(recorded: RecordingClient) -> None:
+async def test_only_a_session_the_terminal_shows_reports(recorded: RecordingClient, tmp_path: Path) -> None:
     """A session the browser opened reports nothing until the terminal shows it, and stops once it shows another."""
-    hidden = load_plugin(herdr.HerdrPlugin, PluginHost(name='herdr', console=Console(file=Screen()), settings={}))
+    session = Session(
+        Agent(TestModel()), deps=None, conversations=SqliteSessionStore(database=tmp_path / 'sessions.db')
+    )
+    hidden = load_plugin(
+        herdr.HerdrPlugin, PluginHost(name='herdr', console=Console(file=Screen()), settings={}, conversation=session)
+    )
     await hidden.dispatch(SessionStart(agent=Agent(TestModel())))
     await hidden.dispatch(SessionEnd(reason='exit'))
     assert recorded.reports == [] and not recorded.closed, 'never shown, so it never connected'
