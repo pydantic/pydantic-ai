@@ -192,7 +192,7 @@ class CommandContext:
         settings = Settings.model_validate(updated)
         if key == 'sessions.naming_model' and settings.session_namer_model == '':
             # Not a `Settings` constraint, so an empty name saved by an older build still loads.
-            raise ValueError('sessions.naming_model takes a model name, or null for the current model.')
+            raise ValueError('`sessions.naming_model` takes a model name, or `null` for the current model.')
         checked = {
             'model': settings.model,
             'run.decision_model': settings.decision_model,
