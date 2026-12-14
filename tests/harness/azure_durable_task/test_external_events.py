@@ -12,10 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterable, AsyncIterator, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any
 
 import pytest
 
@@ -111,7 +110,9 @@ def _streamed(
     return stream
 
 
-def _observer(observed: list[AgentStreamEvent]) -> Callable[[RunContext[None], AsyncIterable[AgentStreamEvent]], Any]:
+def _observer(
+    observed: list[AgentStreamEvent],
+) -> Callable[[RunContext[None], AsyncIterable[AgentStreamEvent]], Awaitable[None]]:
     async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
         async for event in events:
             observed.append(event)
