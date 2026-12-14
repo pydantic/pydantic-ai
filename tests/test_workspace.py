@@ -1423,7 +1423,11 @@ async def test_the_result_carries_the_workspace_the_run_used() -> None:
 
 
 async def test_a_run_has_its_workspace_before_the_first_request() -> None:
-    """`agent_run.workspace` is the run's workspace from the start: the one tools then see and the result carries."""
+    """`agent_run.workspace` is the run's workspace from the start: the one tools then see and the result carries.
+
+    Not a VCR test: the claim is about the fake workspace's lazy creation and object identity, not any provider
+    exchange, so no cassette is involved.
+    """
     capability = WorkspaceCapability()
     observed: list[Workspace] = []
     agent = Agent(_tool_call_model(), capabilities=[capability])
@@ -1446,6 +1450,24 @@ async def test_a_run_has_its_workspace_before_the_first_request() -> None:
     assert agent_run.result is not None
     assert agent_run.result.workspace is workspace
     assert workspace.ref == WorkspaceRef(provider='fake', id='fake-capability')
+
+
+async def test_a_run_without_a_workspace_has_its_placeholder_from_the_start() -> None:
+    """A run that chooses no workspace has the unattached placeholder, the same one its result carries.
+
+    Not a VCR test: it checks which workspace object the run holds, with no provider exchange.
+    """
+    agent = Agent(TestModel())
+
+    async with agent.iter('go') as agent_run:
+        workspace = agent_run.workspace
+        assert not workspace.attached
+        assert isinstance(workspace.backend, UnavailableWorkspace)
+        async for _ in agent_run:
+            pass
+
+    assert agent_run.result is not None
+    assert agent_run.result.workspace is workspace
 
 
 async def test_workspace_ref_is_persisted_and_reused_from_agent_history() -> None:
