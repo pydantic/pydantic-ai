@@ -17,7 +17,8 @@ from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import Authority, ModelRequest, ToolReturnPart
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.messages import Authority, InstructionDeltaPart, ModelRequest, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
@@ -2041,6 +2042,47 @@ async def test_repo_context_uses_live_user_settings_on_the_next_run(
         assert model.last_model_request_parameters is not None
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
         assert ('Live parent sentinel.' in text) is expected
+
+
+async def test_trusting_the_folder_mid_conversation_appends_the_instruction_file_sentences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/trust yes` after the first turn appends what `RepoContext` loads rather than rewriting the instructions."""
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('Trusted policy sentinel.')
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.chdir(workspace)
+    host = PluginHost[None](name='repo_context', console=Console(file=io.StringIO()), settings={})
+    capabilities = load_plugin(RepoContextPlugin, host).capabilities
+    model = TestModel(call_tools=[])
+
+    def run_at(authority: Authority) -> Agent[None, str]:
+        return Agent(
+            model,
+            deps_type=type(None),
+            capabilities=[*capabilities, LocalWorkspace[None](workspace, authority=authority)],
+        )
+
+    first = await run_at('user').run('untrusted')
+    second = await run_at('operator').run('trusted', message_history=first.all_messages())
+    third = await run_at('user').run('untrusted again', message_history=second.all_messages())
+
+    requests = [
+        m for m in (*first.new_messages(), *second.new_messages(), *third.new_messages()) if isinstance(m, ModelRequest)
+    ]
+    assert requests[0].instructions == requests[1].instructions == requests[2].instructions
+    sentences = [
+        [
+            part.content
+            for part in request.parts
+            if isinstance(part, InstructionDeltaPart)
+            and str(part.id) == 'capability:instruction_file_sentences:sentences'
+        ]
+        for request in requests[1:]
+    ]
+    assert len(sentences[0]) == 1 and sentences[0][0]
+    assert sentences[1] == [None]
 
 
 @pytest.mark.parametrize('walk_up', [False, True])

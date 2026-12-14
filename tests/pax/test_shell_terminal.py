@@ -1,13 +1,14 @@
 """`!command` on Pax's terminal runs on a pseudo-terminal and hands the terminal to full-screen programs."""
 
 import asyncio
+import errno
 import io
 import os
 import signal
 import struct
 import sys
-from collections.abc import Generator, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 
 import anyio
@@ -321,3 +322,50 @@ async def test_only_ctrl_c_interrupts_while_keys_are_read_as_keys(
         os.write(user, b'\x03')
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await interrupted.wait()
+
+
+@contextmanager
+def _pty_run(terminal: Terminal, interrupt: Callable[[], object]) -> Generator[None]:
+    run = PtyRun(terminal=terminal, capture=lambda _: None, interrupt=interrupt)
+    run.start()
+    try:
+        yield
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize('relay', [ctrl_c_as_key, _pty_run])
+@pytest.mark.parametrize(
+    'end', [b'', OSError(errno.EIO, 'hung up'), BlockingIOError()], ids=['eof', 'hangup', 'spurious-wakeup']
+)
+async def test_input_stops_being_read_once_it_ends(
+    monkeypatch: pytest.MonkeyPatch,
+    relay: Callable[[Terminal, Callable[[], object]], AbstractContextManager[None]],
+    end: bytes | OSError,
+) -> None:
+    """Input at its end, or hung up, stops being read rather than waking the event loop on every turn.
+
+    A spurious wakeup leaves it read. Terminal input exchanges nothing with a provider, so VCR has nothing to record.
+    """
+    write, fd = os.openpty()
+    os.write(write, b'x')
+    ended = anyio.Event()
+    read = os.read
+
+    def reading(source: int, size: int) -> bytes:
+        if source != fd:
+            return read(source, size)
+        ended.set()
+        if isinstance(end, OSError):
+            raise end
+        return end
+
+    monkeypatch.setattr(os, 'read', reading)
+    try:
+        with relay(Terminal(input=fd, output=fd), lambda: None):
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await ended.wait()
+            assert asyncio.get_running_loop().remove_reader(fd) is isinstance(end, BlockingIOError)
+    finally:
+        os.close(fd)
+        os.close(write)

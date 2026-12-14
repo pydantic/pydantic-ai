@@ -402,7 +402,7 @@ async def test_the_computer_tool_needs_full_permissions(
         native = [type(tool).__name__ for tool in info.model_request_parameters.native_tools]
         offered.append([tool.name for tool in info.function_tools] + native)
         instructions.append(info.instructions or '')
-        if 'computer' not in offered[-1] or isinstance(messages[-1].parts[-1], ToolReturnPart):
+        if 'computer' not in offered[-1] or any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
             yield 'done'
         else:
             if revoke_mid_turn:
@@ -432,11 +432,19 @@ async def test_the_computer_tool_needs_full_permissions(
     await session.prompt('click it now')
     assert display.actions == [Click(x=1, y=2)]
 
-    # `/permissions` can leave `full` while a turn runs: the steps after that offer no computer tool of any kind.
+    # `/permissions` can leave `full` while a turn runs: the tool stays declared, so the cached prefix holds, but a
+    # call after that does nothing.
     revoke_mid_turn.append(True)
-    await session.prompt('click again')
-    assert {'computer', 'ComputerTool'} <= set(offered[-2])
-    assert {'computer', 'ComputerTool'}.isdisjoint(offered[-1])
+    result = await session.prompt('click again')
+    assert {'computer', 'ComputerTool'} <= set(offered[-2]) == set(offered[-1])
+    assert display.actions == [Click(x=1, y=2)]
+    [refusal] = [
+        part.content
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'cu'
+    ]
+    assert 'left /permissions full' in str(refusal)
     await plugin.on_session_end(SessionEnd(reason='exit'))
 
 

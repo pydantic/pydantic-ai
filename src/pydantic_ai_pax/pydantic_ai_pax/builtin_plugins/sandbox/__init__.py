@@ -41,6 +41,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     DataCapabilityPart,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -239,12 +240,14 @@ class _ConversationSandbox(ConversationWorkspace[None]):
     """Supplies the run's workspace when the run's history names a sandbox."""
 
     plugin: 'SandboxPlugin' = field(repr=False)
+    id: str | None = field(default='conversation_sandbox', kw_only=True)
 
     def supplies(self, messages: Sequence[ModelMessage]) -> bool:
         return history_sandbox(messages) is not None
 
-    def get_instructions(self) -> Callable[[RunContext[None]], str]:
-        return self._instructions
+    def get_instructions(self) -> Callable[[RunContext[None]], InstructionPart]:
+        """Where the tools run; a change, such as `/workspace bubblewrap` or `/permissions full`, is appended."""
+        return lambda ctx: InstructionPart(self._instructions(ctx), dynamic=True, name='workspace', on_change='append')
 
     def local_wrapper(self) -> LocalWrapper[None] | None:
         return wrap_in_bubblewrap if self.plugin.bubblewrap() else None
@@ -261,7 +264,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
             desktop = (
                 ' The sandbox also has a desktop, which you see and control with the `computer` tool.'
                 if self.plugin.full_access()
-                else ' The sandbox also has a desktop, but you get the `computer` tool for it only once the user '
+                else ' The sandbox also has a desktop, but the `computer` tool for it works only once the user '
                 'runs /permissions full.'
             )
         return (
