@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
     post_compaction_window,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector
+from pydantic_ai_harness._code_tools import check_native_capabilities
 from pydantic_ai_harness._combine import one_per_id
 
 # From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
@@ -100,7 +101,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
 
     Pass a list of tool names or a callable predicate to `tools` to split the
     toolset: matching tools become callables inside the sandbox, and the rest
-    stay visible to the model as normal tool calls.
+    stay visible to the model as normal tool calls. List capability classes in
+    `native_capabilities` to keep all of their tools native without naming them.
 
     ```python
     from pydantic_ai import Agent
@@ -152,6 +154,14 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     """
 
     _: KW_ONLY
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = ()
+    """Capability classes whose tools stay regular tool calls, whatever `tools` selects.
+
+    A tool matches when the capability that contributed it, or one it wraps (as `PrefixTools` does), is an
+    instance of a listed class. A deferred `CombinedCapability` contributes its children's tools itself, so
+    list the group's own class to keep them native. Takes classes, so an agent spec can't set it.
+    """
+
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool (syntax errors count as retries)."""
 
@@ -351,6 +361,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
                 f"`speculate` accepts a list of tool names or the string 'declared', not {self.speculate!r}. "
                 'To allowlist one tool, pass a one-element list.'
             )
+        check_native_capabilities(self.native_capabilities)
 
     @classmethod
     def from_spec(
@@ -432,6 +443,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
             return EagerCodeModeToolset(
                 wrapped=toolset,
                 tools=self.tools,
+                native_capabilities=self.native_capabilities,
                 max_retries=self.max_retries,
                 max_tool_calls=self.max_tool_calls,
                 resource_limits=self.resource_limits,
@@ -449,6 +461,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         return CodeModeToolset(
             wrapped=toolset,
             tools=self.tools,
+            native_capabilities=self.native_capabilities,
             max_retries=self.max_retries,
             max_tool_calls=self.max_tool_calls,
             resource_limits=self.resource_limits,

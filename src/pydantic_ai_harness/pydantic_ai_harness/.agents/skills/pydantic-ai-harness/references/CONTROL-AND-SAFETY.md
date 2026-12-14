@@ -25,7 +25,7 @@ judge model, and have the agent revise its answer before the run ends. All are
 | Detect indirect prompt injection in emails/web pages returned by tools | `PromptInjectionDefender` |
 | Keep injected instructions, exfiltration commands, hidden text out of memory and skills | `Memory(scanner=ArtifactScanner())`, `Skills(..., scanner=ArtifactScanner())` |
 | Ask a second model whether each selected tool call should run | `ToolCallJudge(model, question=..., tools=...)` |
-| Let a second model approve low-risk calls that need approval, and ask a person about the rest | `ApprovalReviewer(model, question=..., tools=...)` |
+| Let a second model approve low-risk calls that need approval, and ask a person about the rest | `ApprovalReviewer(question=..., tools=...)` |
 | Ask a person before file writes and commands, by permission mode (full, auto, read-only) | `Permissions(mode)` with core `HandleDeferredToolCalls(approval_ask(approver))` |
 | Allow, ask about, or deny tool calls and shell commands by rule | `Permissions(rules=[PermissionRule(...)])` |
 | Always ask a person before changes to the agent's own settings | `Permissions(protected_paths=[...], protected_commands=[...])` |
@@ -362,8 +362,10 @@ agent = Agent(
 
 Parameters: the judge `model` is positional; `question` is required; `tools='all'` accepts the
 standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
-`on_uncertain='block' | 'allow' | 'ask'`; `denial_message`; `on_verdict` receives a
-`ToolCallVerdict`. The verdict type is in `pydantic_ai_harness.tool_call_judge`.
+`on_uncertain='block' | 'allow' | 'ask'`; `denial_message`; `timeout=None` (seconds for the whole
+judgement, retries included; a passed timeout follows `on_uncertain`, and a model-settings request
+timeout bounds each request instead); `on_verdict` receives a `ToolCallVerdict`. The verdict type is in
+`pydantic_ai_harness.tool_call_judge`.
 
 Gotchas:
 
@@ -390,6 +392,11 @@ approval (`requires_approval=True` or a raised `ApprovalRequired`), a second mod
 risk question: `no` approves the call and it runs in the same run step; `yes`, `unsure`, a model
 failure, or a budget that cannot fit the review leaves the call for the person.
 
+Without a `model`, the reviewer runs on a small model of the run's provider (Anthropic Haiku, OpenAI
+`gpt-6-luna`, Google `gemini-3.1-flash-lite`), on the same provider instance and gateway route, keeping the run's data-handling settings only;
+other providers and servers, a `FallbackModel` and wrappers other than `InstrumentedModel` review on the run's own model. A durable run or a realtime session needs an explicit `model`. The table is `pydantic_ai_harness.cheap_model.CHEAP_MODELS`
+and `cheap_model(ctx)` builds the sibling for any capability.
+
 ```python {test="skip"}
 from pydantic_ai import Agent, DeferredToolRequests
 
@@ -409,8 +416,10 @@ agent = Agent(
 ```
 
 Parameters: the reviewer `model` is positional; `question` is required; `tools='all'` accepts the
-standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`; `on_review`
-receives an `ApprovalReview`. The review type is in `pydantic_ai_harness.approval_reviewer`.
+standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
+`timeout=None` (seconds for the whole review, retries included; a passed timeout leaves the call for the
+person, and a model-settings request timeout bounds each request instead); `on_review` receives an
+`ApprovalReview`. The review type is in `pydantic_ai_harness.approval_reviewer`.
 
 Gotchas:
 
