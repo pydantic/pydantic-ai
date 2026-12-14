@@ -230,8 +230,7 @@ class DomainsFieldSource(ModelFieldSource[_SettingsT]):
     """A browser settings menu whose `allowed_domains` row is typed and shown comma-separated."""
 
     def current(self, row: FieldRow) -> str:
-        domains = getattr(self.settings, row.key)
-        if row.key == 'allowed_domains' and domains is not None:
+        if row.key == 'allowed_domains' and (domains := getattr(self.settings, row.key)) is not None:
             return ', '.join(domains)
         return super().current(row)
 

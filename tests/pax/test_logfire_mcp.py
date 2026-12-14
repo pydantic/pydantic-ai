@@ -476,6 +476,8 @@ async def test_a_key_saved_mid_session_replaces_the_browser_sign_in(tmp_path: Pa
     api_keys.save_key(name='LOGFIRE_API_KEY', value='saved-later')
     capability = await shell.run_capability()
     assert capability is not None and capability.client is None and capability.auth == 'saved-later'
+    api_keys.delete_key(name='LOGFIRE_API_KEY')
+    assert await shell.run_capability() is None, 'back to the browser sign-in, still signed out'
 
 
 async def test_with_sign_in_off_and_no_key_the_menu_still_loads_and_runs_fail_closed(tmp_path: Path) -> None:

@@ -136,11 +136,11 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
             if not await anyio.to_thread.run_sync(_key_available, abandon_on_cancel=True):
                 # Browser sign-in: no tools until `/logfire login`, which applies to the next prompt.
                 return capability if await is_signed_in(_sign_in(self.settings)) else None
-            # A key saved since the session started takes precedence, as it would at the next start.
+            # A key saved since the session started takes precedence for this run; deleting it goes back to the
+            # browser sign-in.
             capability, _ = await anyio.to_thread.run_sync(
                 partial(_capability, settings=self.settings), abandon_on_cancel=True
             )
-            self.capability = capability
         if capability is None or not isinstance(capability.auth, SavedKey):
             return capability
         # Resolved here, not by `LogfireMCP`: a run would not set up its per-run toolset nested in this factory's.

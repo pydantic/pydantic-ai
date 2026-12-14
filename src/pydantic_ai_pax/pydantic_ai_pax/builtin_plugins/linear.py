@@ -104,8 +104,17 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
 
     def get_commands(self) -> Sequence[Command]:
         settings = self.settings
-        status = None if settings.auth == 'oauth' else lambda: to_thread.run_sync(_key_status, abandon_on_cancel=True)
-        return (sign_in_command('linear', sign_in(settings.read_only), status=status),)
+        if settings.auth == 'oauth':
+            return (sign_in_command('linear', sign_in(settings.read_only)),)
+        return (
+            Command.subcommands(
+                'linear',
+                f'Show which /keys entry Linear uses (/linear status); sign-in and key: {_RECONFIGURE}.',
+                {'status': lambda: to_thread.run_sync(_key_status, abandon_on_cancel=True)},
+                default='status',
+                during_turn=True,
+            ),
+        )
 
     async def for_run(self, ctx: RunContext[DepsT]) -> Linear[DepsT] | None:
         """The browser sign-in's `Linear`, or nothing until one is stored. Checked per run, so no reload is needed."""

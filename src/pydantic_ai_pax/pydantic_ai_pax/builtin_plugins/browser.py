@@ -130,25 +130,45 @@ class _BrowserEgressPolicy(EgressPolicy):
         return plain.needs_resolution(request)
 
 
-def _row(key: str, label: str, default: str) -> FieldRow:
-    description = BrowserSettings.model_fields[key].description or ''
-    if default in ('true', 'false'):
-        return FieldRow(
-            key=key,
-            label=label,
-            description=description,
-            default=default,
-            choices=('true', 'false'),
-            allow_custom=False,
-        )
-    return FieldRow(key=key, label=label, description=description, default=default)
+def _description(key: str) -> str:
+    return BrowserSettings.model_fields[key].description or ''
 
 
 _ROWS = (
-    _row('headless', 'Headless', 'true'),
-    _row('chromium_sandbox', 'Renderer sandbox', 'true'),
-    _row('allowed_domains', 'Allowed domains', ''),
-    _row('block_private_addresses', 'Block private addresses', 'true'),
+    FieldRow(
+        key='headless',
+        label='Headless',
+        description=_description('headless'),
+        default='true',
+        choices=('true', 'false'),
+        choice_labels={'true': 'headless', 'false': 'visible window'},
+        allow_custom=False,
+    ),
+    FieldRow(
+        key='chromium_sandbox',
+        label='Renderer sandbox',
+        description=_description('chromium_sandbox'),
+        default='true',
+        choices=('true', 'false'),
+        choice_labels={'true': 'on', 'false': 'off'},
+        allow_custom=False,
+    ),
+    FieldRow(
+        key='allowed_domains',
+        label='Allowed domains',
+        description='Comma-separated domains, with their subdomains, that navigation and page data requests may '
+        'reach; subresources are not limited. Reset to allow every public host.',
+        default='',
+    ),
+    FieldRow(
+        key='block_private_addresses',
+        label='Block private addresses',
+        description=_description('block_private_addresses'),
+        default='true',
+        choices=('true', 'false'),
+        choice_labels={'true': 'blocked', 'false': 'allowed'},
+        allow_custom=False,
+    ),
 )
 
 
