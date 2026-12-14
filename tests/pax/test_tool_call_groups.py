@@ -1,4 +1,7 @@
-"""`display.tool_calls = grouped` counts consecutive calls by tool on one live line; `detailed` collapses gathering calls."""
+"""`display.tool_calls = grouped` counts consecutive calls by tool on one live line; `detailed` collapses gathering calls.
+
+Not VCR tests: they feed synthetic events and calls to local consoles and transcripts, and no model request runs.
+"""
 
 import io
 import itertools
