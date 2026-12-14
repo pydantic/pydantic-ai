@@ -212,6 +212,7 @@ authentication and [`CloudflareProvider`][pydantic_ai.providers.cloudflare.Cloud
 other Cloudflare adapters, and needs nothing beyond `pydantic-ai-slim`.
 Clairic requires structured output, so Pax does not suggest it in its chat model picker.
 
+<!-- test="skip": needs a live Cloudflare account and network access -->
 ```python {test="skip" gateway_toggle="skip"}
 from datetime import date
 from typing import Annotated
@@ -296,6 +297,7 @@ Use [`ClairicNumberEstimate`][pydantic_ai.models.cloudflare_clairic.ClairicNumbe
 [`ClairicDateEstimate`][pydantic_ai.models.cloudflare_clairic.ClairicDateEstimate] or
 [`ClairicForecast`][pydantic_ai.models.cloudflare_clairic.ClairicForecast] directly as output fields:
 
+<!-- test="skip": needs a live Cloudflare account and network access -->
 ```python {test="skip" gateway_toggle="skip"}
 from datetime import date, timedelta
 from typing import Annotated

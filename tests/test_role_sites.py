@@ -209,6 +209,11 @@ ROLE_SITES: dict[Site, str] = {
     ),
     (CORE + 'models/cohere.py', 'CohereModel._map_messages', ROLE_LITERAL): _LIFTS_PREPARED,
     (CORE + 'models/cohere.py', 'CohereModel._map_user_message', ROLE_LITERAL): _MAPS_PREPARED,
+    (CORE + 'models/cloudflare_clairic.py', '_add_text', ROLE_LITERAL): (
+        'appends the role its caller passes: `_add_part` passes `system` only for a `SystemPromptPart`, which '
+        "`prepare_messages` already rendered, so a capability part below 'operator' never reaches it"
+    ),
+    (CORE + 'models/cloudflare_clairic.py', '_add_part', ROLE_LITERAL): _MAPS_PREPARED,
     (CORE + 'models/decision.py', '_request_entry', SYSTEM_CHANNEL): (
         "labels a system part as `{'system': ...}` material in a decision question's history for a judge model to "
         'assess, not as a role; what the model is asked comes from `instructions`'
