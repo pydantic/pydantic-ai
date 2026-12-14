@@ -46,6 +46,7 @@ from pydantic_ai_harness.compaction._handler import (
     sum_usage,
     untraced,
 )
+from pydantic_ai_harness.compaction._receipts import ResolvedReceipts, receipts_resolved, resolve_receipts
 from pydantic_ai_harness.compaction._summarizing_compaction import SummarizingCompaction, run_summary_prompt
 from pydantic_ai_harness.compaction._summary import WrittenSummary
 
@@ -253,6 +254,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
             focus=request.focus,
             model_settings=inherit_run_model_settings(conversation.settings),
             spent=current_spent_earlier(),
+            receipts=resolve_receipts(ctx, strategy),
         )
         if isinstance(result, StrategyFailure):
             raise result.restore(root._handled_errors_along(path))
@@ -346,11 +348,13 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         focus: str | None = None,
         model_settings: dict[str, object] | None = None,
         spent: RequestUsage | None = None,
+        receipts: ResolvedReceipts | None = None,
     ) -> CompactionResult | StrategyFailure | None:
         """The nested strategy at *path*'s compaction of *messages*, as a durable operation of this capability.
 
         *path* holds the strategy's index in each composite from this one down, so it names the same strategy
-        on every replay of the same configuration.
+        on every replay of the same configuration. *receipts* is resolved in workflow code, as an engine may not
+        carry `ctx.capabilities` into the operation.
         """
         strategy = self._strategy_at(path)
         model = ctx.model
@@ -369,7 +373,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         )
         handled = self._handled_errors_along(path)
         try:
-            with untraced(), spent_earlier([spent] if spent is not None else ()):
+            with untraced(), spent_earlier([spent] if spent is not None else ()), receipts_resolved(receipts):
                 return await strategy.compact_history(ctx, request)
         except handled as error:
             return StrategyFailure.record(error)

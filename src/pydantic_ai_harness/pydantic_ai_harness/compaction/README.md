@@ -1118,10 +1118,8 @@ composite without such a strategy, no `id` is needed.
 An exception that `fallback_on` handles (on the composite or an outer `FallbackCompaction`) comes
 back from the operation as data -- keeping only the class names, `status_code` and `model_name`,
 with no provider response body -- and is restored against the handled classes and `AgentRunError`
-subclasses rather than arriving as the engine's error. Under Temporal, `compact_strategy` runs in an
-activity whose run context omits `capabilities`, so a nested `RelevanceCompaction(receipts=True)`
-fails there; a nested `SummarizingCompaction(receipts=True)` assembles its receipt in workflow code
-and works there too.
+subclasses rather than arriving as the engine's error. A receipt or reset notice a nested strategy
+writes is attributed to the composite, resolved in workflow code, so it works under Temporal too.
 
 > [!WARNING]
 > **Compatibility impact: nested durable strategies need an id.** Earlier releases didn't record a

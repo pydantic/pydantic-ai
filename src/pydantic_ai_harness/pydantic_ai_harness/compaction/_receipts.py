@@ -15,7 +15,8 @@ much, and the run handle. Never the summary, the user's words, a tool's output o
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
@@ -68,6 +69,32 @@ def _descendants(capability: AbstractCapability[AgentDepsT]) -> Iterator[Abstrac
         yield from _descendants(child)
 
 
+@dataclass(frozen=True)
+class ResolvedReceipts:
+    """What a receipt reads from `ctx.capabilities`, resolved in workflow code for a durable operation that lacks them."""
+
+    capability_id: str | None
+    transcript_handle: str | None
+
+
+_resolved: ContextVar[ResolvedReceipts | None] = ContextVar('_resolved_receipts', default=None)
+
+
+def resolve_receipts(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> ResolvedReceipts:
+    """What receipts *capability* writes in this run read from `ctx.capabilities`."""
+    return ResolvedReceipts(receipt_capability_id(ctx, capability), discover_transcript_handle(ctx))
+
+
+@contextmanager
+def receipts_resolved(resolved: ResolvedReceipts | None) -> Generator[None]:
+    """Have receipts written within it use *resolved* instead of reading `ctx.capabilities`."""
+    token = _resolved.set(resolved)
+    try:
+        yield
+    finally:
+        _resolved.reset(token)
+
+
 def discover_transcript_handle(ctx: RunContext[AgentDepsT]) -> str | None:
     """Return a transcript handle from the first provider, else `None`.
 
@@ -76,6 +103,8 @@ def discover_transcript_handle(ctx: RunContext[AgentDepsT]) -> str | None:
     text for it. That includes a provider inside a lowered wrapper or combined capability, which is registered on its
     own but is held to the ceiling of what holds it.
     """
+    if (resolved := _resolved.get()) is not None:
+        return resolved.transcript_handle
     lowered_ids = {
         id(lowered)
         for capability in ctx.capabilities.values()
@@ -169,8 +198,10 @@ def receipt_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapab
     That's *capability* itself when it's registered on the run. A strategy composed into another capability, such as a
     tier of `TieredCompaction` or the strategy of `CompactOnRequest`, isn't registered, so its receipt is attributed to
     the registered capability whose hook ran it. `None` only outside any capability's hook, as when the application
-    calls `compact_now`: then the application wrote it.
+    calls `compact_now`: then the application wrote it. Within `receipts_resolved`, it's the id given there.
     """
+    if (resolved := _resolved.get()) is not None:
+        return resolved.capability_id
     own = next((run_id for run_id, registered in ctx.capabilities.items() if registered is capability), None)
     if own is not None:
         return own
