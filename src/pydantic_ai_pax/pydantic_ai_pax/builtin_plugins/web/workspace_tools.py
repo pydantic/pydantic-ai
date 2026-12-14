@@ -168,7 +168,7 @@ class WorkspaceTools:
         """Per workspace, the live session a run tracks and its work, until it settles."""
         self._reported: defaultdict[str, set[str]] = defaultdict(set[str])
         """Per workspace, the open approvals `session_wait` has reported, which it no longer returns for."""
-        self._ended: dict[str, tuple[tuple[str, int], TurnEnded]] = {}
+        self._ended: dict[str, tuple[tuple[str, str, int], TurnEnded]] = {}
         """Per workspace no longer followed, how its last turn ended, which a snapshot leaves out, by `_place`."""
 
     def workspaces(self) -> Workspaces:
@@ -442,9 +442,13 @@ class WorkspaceTools:
         return 'Answered. Wait with `session_wait`.'
 
 
-def _place(live_id: str, view: SessionView) -> tuple[str, int]:
-    """The live session and its transcript's length, which a later turn changes; item IDs differ in a snapshot."""
-    return live_id, len(view.items)
+def _place(live_id: str, view: SessionView) -> tuple[str, str, int]:
+    """The live session, its conversation, and its transcript's length, which a later turn changes.
+
+    Not the last item's ID, which differs in a snapshot.
+    """
+    assert view.session is not None, 'a followed view has its snapshot'
+    return live_id, view.session.id, len(view.items)
 
 
 async def _ended(link: _Link) -> None:
