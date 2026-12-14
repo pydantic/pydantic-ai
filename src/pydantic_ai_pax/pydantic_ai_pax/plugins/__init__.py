@@ -1692,10 +1692,10 @@ class Plugin(Generic[SettingsT, DepsT]):
             cls.settings_type = settings
         if cls.requires and (settings is not None or not getattr(cls, '__parameters__', ())):
             _validate_requires(cls.settings_type, cls.requires)
-        # TODO(1.0): make `configure` internal and drop this.
+        # TODO(1.0): stop calling a subclass's `configure` override and drop this.
         if 'configure' in vars(cls):
             warnings.warn(
-                f'`{cls.__name__}` overrides `Plugin.configure()`, which is deprecated and becomes internal in 1.0; '
+                f'`{cls.__name__}` overrides `Plugin.configure()`, which is deprecated and ignored from 1.0; '
                 'declare the menu with `settings_menu()` instead.',
                 PydanticAIDeprecationWarning,
                 stacklevel=2,
