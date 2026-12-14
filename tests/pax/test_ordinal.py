@@ -1,6 +1,7 @@
 """The built-in `ordinal` plugin: a settings menu, a `/keys` token by name, the environment, or a browser sign-in."""
 
 import io
+import re
 import sys
 from collections.abc import Callable
 from dataclasses import replace
@@ -577,7 +578,8 @@ async def test_command_usage_and_completion(vault: Vault) -> None:
     plugin = load_ordinal(plugin_host())
     [command] = list(plugin.commands)
     assert command.name == 'ordinal'
-    assert await run(plugin, 'nope') == USAGE
+    with pytest.raises(ValueError, match=re.escape(USAGE)):
+        await run(plugin, 'nope')
     assert list(command.complete([''])) == ['login', 'logout', 'status']
     assert list(command.complete(['logout', ''])) == []
 

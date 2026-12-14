@@ -25,7 +25,7 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, resolve_key
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
     is_signed_in,
     sign_in_now,
@@ -96,7 +96,6 @@ class GrainConnection:
     def __init__(self, host: PluginHost[None]) -> None:
         """Read the saved settings and key choice."""
         self.host = host
-        self.settings = host.settings(GrainSettings)
         self.key = saved_key()
         self._built: tuple[Hashable, Grain[None]] | None = None
 
@@ -107,15 +106,15 @@ class GrainConnection:
             return None
         return self.key or SIGN_IN
 
-    def save(self, settings: GrainSettings) -> None:
-        """Keep new settings for the next prompt and save them to the plugin's declaration."""
-        self.settings = settings
-        self.host.save_settings(settings)
+    @property
+    def settings(self) -> GrainSettings:
+        """The saved settings, read each time so an edit made anywhere reaches the next prompt."""
+        return self.host.settings(GrainSettings)
 
     def mark_configured(self) -> None:
         """Save the defaults once, which marks the plugin configured and ends the startup hint."""
         if not self.settings.model_fields_set:
-            self.save(GrainSettings.model_validate(self.settings.model_dump()))
+            self.host.save_settings(GrainSettings.model_validate(self.settings.model_dump()))
 
     async def capability(self, _ctx: RunContext[None]) -> Grain[None] | None:
         """The `Grain` for this run, or nothing while the browser sign-in is not done.
@@ -154,15 +153,15 @@ class GrainPlugin(Plugin[GrainSettings]):
         self.connection = GrainConnection(host)
         self._command = Command.subcommands(
             'grain',
-            'Configure Grain (/grain), or /grain status | key | login | logout.',
+            'Show how Grain connects, choose its /keys token, or sign in or out (/grain key|login|logout).',
             {
                 'key': partial(_grain_key, plugin=self),
                 **sign_in_subcommands(SIGN_IN),
                 'logout': partial(_grain_logout, plugin=self),
                 'status': partial(_grain_status, plugin=self),
             },
-            default=self.configure,
-            usage='Usage: /grain [status | key | login | logout]',
+            default='status',
+            usage='Usage: /grain [status | key | login | logout]; settings: /plugins configure grain',
             during_turn=True,
         )
 
@@ -197,7 +196,8 @@ class GrainPlugin(Plugin[GrainSettings]):
             return
         if not connection.settings.model_fields_set:
             self.host.info(
-                'Grain uses its defaults (read-only, browser sign-in). /grain picks a /keys token and changes settings.'
+                'Grain uses its defaults (read-only, browser sign-in). /grain key picks a /keys token; '
+                '/plugins configure grain changes settings.'
             )
         await warn_if_signed_out(SIGN_IN, self.host.console)
 
@@ -213,7 +213,7 @@ async def grain_command(args: list[str], *, plugin: GrainPlugin) -> str:
 
 
 async def _grain_key(*, plugin: GrainPlugin) -> str:
-    return '\n'.join(await choose_token(terminal.TerminalDialogs(terminal.RUNNERS), connection=plugin.connection))
+    return '\n'.join(await choose_token(terminal.command_dialogs(), connection=plugin.connection))
 
 
 async def _grain_status(*, plugin: GrainPlugin) -> str:
@@ -315,39 +315,38 @@ _ROWS = (
 )
 
 
-class GrainForm:
-    """The `/grain` menu's rows; every edit is saved to the plugin settings at once."""
-
-    title = 'Grain'
+class GrainForm(ModelFieldSource[GrainSettings]):
+    """The Grain settings menu's rows; every edit is saved to the plugin settings at once."""
 
     def __init__(self, connection: GrainConnection) -> None:
-        """Edits go to `connection`, so they apply to the next prompt without a reload."""
+        """The token row reads and edits `connection`, so it applies to the next prompt without a reload."""
+        super().__init__(connection.host, GrainSettings, title='Grain', rows=_ROWS)
         self.connection = connection
-
-    def rows(self) -> Sequence[FieldRow]:
-        """The token source, then each `GrainSettings` field."""
-        return _ROWS
 
     def current(self, row: FieldRow) -> str:
         """The token source by name, or a setting as `true`/`false`."""
         if row.key != TOKEN_ROW:
-            return str(getattr(self.connection.settings, row.key)).lower()
+            return super().current(row)
         source = self.connection.source
         if source is None:
             return f'{KEY_NAME} (environment)'
         return f'/keys: {source.name}' if isinstance(source, KeyReference) else row.default
 
     def problem(self, row: FieldRow, text: str) -> str | None:
-        """Every editable row is a fixed choice, so nothing typed needs checking."""
-        return None
+        """The token row is chosen through its action, so only settings are checked."""
+        return None if row.key == TOKEN_ROW else super().problem(row, text)
 
     def apply(self, row: FieldRow, raw: str) -> str:
         """Save one setting."""
-        self.connection.save(self.connection.settings.model_copy(update={row.key: raw == 'true'}))
-        return f'Grain {row.label.lower()}: {row.display(raw)}. Saved; applies to the next prompt.'
+        super().apply(row, raw)
+        return self._saved(row)
 
     def reset(self, row: FieldRow) -> str:
         """Put a setting back to its default; the token row has no default to go back to."""
         if row.key == TOKEN_ROW:
             return 'Choose "No API key" to go back to the browser sign-in.'
-        return self.apply(row, row.default)
+        super().reset(row)
+        return self._saved(row)
+
+    def _saved(self, row: FieldRow) -> str:
+        return f'Grain {row.label.lower()}: {row.display(self.current(row))}. Saved; applies to the next prompt.'

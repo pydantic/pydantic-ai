@@ -14,10 +14,10 @@ from termflow.tui.menu import Menu
 from termflow.tui.pager import Pager
 from termflow.tui.textinput import TextInput
 
-from pydantic_ai_pax.plugins.menus import Action, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Action, Dialogs, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import ControlAction, ControlHints, HintContext
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, Runners, run_flow_async
-from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, run_worker
+from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, remote_dialogs, run_worker
 from pydantic_ai_pax.ui.prompt.prompt_selection import URL, trim_url
 from pydantic_ai_pax.ui.rendering.rendering import MAX_LINK, markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -270,6 +270,11 @@ def _checked(check: Callable[[str], str | None], text: str) -> str | None:
 
 RUNNERS: Runners = TERMINAL
 """How `run_settings_menu` shows its widgets when a caller passes no runners; tests swap in scripted ones."""
+
+
+def command_dialogs() -> Dialogs:
+    """Where a command asks: the web UI's dialogs while it runs the command, else the terminal's."""
+    return remote_dialogs() or TerminalDialogs(RUNNERS)
 
 
 async def run_settings_menu(menu: SettingsMenu, runners: Runners | None = None) -> list[str]:
