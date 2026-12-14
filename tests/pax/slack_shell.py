@@ -20,7 +20,7 @@ from pydantic_ai_pax.builtin_plugins import slack as slack_plugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart, TurnStart
+from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.ui.menus import dialogs
@@ -44,20 +44,28 @@ class Shell:
     store: SettingsStore
     output: io.StringIO
 
-    def slack(self) -> Slack[None]:
-        [capability] = self.plugins.capabilities()
-        assert is_slack(capability)
-        assert capability.defer_loading
-        return capability
+    async def run_slack(self) -> Slack[None] | None:
+        """The `Slack` a run started now gets, or `None` while Slack has no token."""
+        [factory] = self.plugins.capabilities()
+        assert callable(factory)
+        capability = factory(CONTEXT)
+        assert isinstance(capability, Awaitable)
+        built = await capability
+        assert built is None or (is_slack(built) and built.defer_loading)
+        return built
+
+    async def slack(self) -> Slack[None]:
+        built = await self.run_slack()
+        assert built is not None
+        return built
 
     async def turn_token(self) -> str | None:
-        """The token the Slack connection would use for a turn started now."""
-        await self.plugins.fire(TurnStart(text='hi'))
-        auth = self.slack().auth
-        assert callable(auth)
-        token = auth(CONTEXT)
-        assert not isinstance(token, Awaitable)
-        return token
+        """The token the Slack connection would use for a run started now."""
+        built = await self.run_slack()
+        if built is None:
+            return None
+        assert isinstance(built.auth, str)
+        return built.auth
 
     def saved(self) -> dict[str, JsonValue]:
         [declaration] = self.store.plugins()
