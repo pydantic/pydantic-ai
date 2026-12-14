@@ -419,7 +419,7 @@ class SessionPlugins(Generic[DepsT]):
             includes[AGENT_OWNER] = self._agent_includes
         return includes
 
-    def _registration_order(self) -> list[PluginEntry[DepsT]]:
+    def registration_order(self) -> list[PluginEntry[DepsT]]:
         """Shipped plugins first, in declaration order, then everything else by name.
 
         `entries()` sorts by name so the menu and `/plugins list` are easy to scan, but that sort
@@ -576,7 +576,7 @@ class SessionPlugins(Generic[DepsT]):
             await to_thread.run_sync(self._process.ensure_plugins_dir, self._console)
         self._process.join(self)
         failures: list[PluginLoadFailed] = []
-        for entry in self._registration_order():
+        for entry in self.registration_order():
             reason: SessionStartReason = (
                 'startup' if before is None else 'reloaded' if entry.name in before else 'enabled'
             )
@@ -1131,7 +1131,7 @@ class SessionPlugins(Generic[DepsT]):
     async def _load_released(self, owner: PluginEntry[DepsT]) -> None:
         """Load the enabled plugins `owner` could include that it no longer keeps off."""
         included = INCLUDED.get(owner.declaration.factory, {})
-        for entry in self._registration_order():
+        for entry in self.registration_order():
             if entry.declaration.factory in included and self.wanted(entry) and entry.included_in is None:
                 # Like `load_all`: one that fails is reported and keeps its error, and the rest still load.
                 try:
