@@ -722,7 +722,7 @@ def create_shell(
             handler=context.config_command,
             complete=config_completions,
             during_turn=True,
-            args_during_turn=True,
+            during_turn_subcommands=('show',),
         )
     )
     screen = Screen()

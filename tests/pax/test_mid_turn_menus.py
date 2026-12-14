@@ -767,9 +767,6 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
     allowed_shell = (
         '/config',
         '/config show',
-        '/config get model',
-        '/config set display.thinking false',
-        '/config reset display.thinking',
         '/help',
         '/help extra',
         '/forks',
@@ -790,6 +787,9 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
         '/fast ultrafast',
     )
     queued_shell = (
+        '/config get model',
+        '/config set display.thinking false',
+        '/config reset display.thinking',
         '/forks extra',
         '/cd /tmp',
         '/trust yes',
@@ -1091,8 +1091,7 @@ async def test_read_only_and_quick_control_commands_run_mid_turn(
             await working.wait()
             for cmd in (
                 '/help',
-                '/config get display.thinking',
-                '/config set display.thinking false',
+                '/config show',
                 '/forks',
                 '/cd',
                 '/trust',
@@ -1105,9 +1104,7 @@ async def test_read_only_and_quick_control_commands_run_mid_turn(
             raw_mid_turn = ''.join(written)
             mid_turn_text = ' '.join(raw_mid_turn.split())
             assert '/help: Show commands' in mid_turn_text
-            assert '\ntrue\n' in raw_mid_turn
-            assert 'Saved display.thinking. Applied.' in mid_turn_text
-            assert store.overrides().get('display.thinking') is False
+            assert '"thinking": true' in raw_mid_turn
             assert 'No forks yet.' in mid_turn_text
             assert f'This session works in {tmp_path}.' in mid_turn_text
             assert 'This folder is ' in mid_turn_text

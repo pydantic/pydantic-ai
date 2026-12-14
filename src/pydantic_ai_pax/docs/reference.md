@@ -649,11 +649,11 @@ run right away instead of queueing:
   menus.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
   `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
-  `/project list`), `/workspaces` (and `/workspaces list`), and bare sign-in
-  status commands (`/linear`, `/day_ai`, `/notion`, `/posthog`, `/logfire`,
-  `/logfire_mcp`, `/ordinal`).
+  `/project list`), `/config` (and `/config show`), `/workspaces` (and
+  `/workspaces list`), and bare sign-in status commands (`/linear`, `/day_ai`,
+  `/notion`, `/posthog`, `/logfire`, `/logfire_mcp`, `/ordinal`).
 - Quick controls (with or without arguments): `/theme`, `/spinner`, `/timers`,
-  `/effort`, `/fast`, `/config`, `/web`, `/permissions`, `/plan`, `/input`, and
+  `/effort`, `/fast`, `/web`, `/permissions`, `/plan`, `/input`, and
   `/diffs`.
 
 The turn keeps running: its output is held while a full-screen menu is open
