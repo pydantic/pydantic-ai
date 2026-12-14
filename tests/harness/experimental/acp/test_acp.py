@@ -877,10 +877,13 @@ class TestStopReason:
     async def test_refusal_without_text_ends_the_turn_with_refusal(
         self, chunks: list[str | dict[int, DeltaThinkingPart]]
     ) -> None:
+        follow_up_messages: list[ModelMessage] = []
+
         async def refuse(
             messages: list[ModelMessage], info: AgentInfo
         ) -> AsyncIterator[str | dict[int, DeltaThinkingPart]]:
             if _last_prompt(messages) == 'next':
+                follow_up_messages.extend(messages)
                 yield 'done'
                 return
             for chunk in chunks:
@@ -893,9 +896,15 @@ class TestStopReason:
         response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
 
         assert response.stop_reason == 'refusal'
-        # The refused turn is committed, so the session carries on.
+        # The refused prompt is committed without the refusal, so the session carries on and the model
+        # is never sent an empty or reasoning-only assistant turn.
         follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id, message_id='m2')
         assert follow_up.stop_reason == 'end_turn'
+        assert not any(isinstance(message, ModelResponse) for message in follow_up_messages)
+        prompts = [
+            part.content for message in follow_up_messages for part in message.parts if isinstance(part, UserPromptPart)
+        ]
+        assert prompts == [['go'], ['next']]
 
     async def test_tool_calls_limit_commits_the_turn_without_the_unrun_calls(self) -> None:
         """A limit hit before a response's tool calls run leaves those calls out of the committed history."""

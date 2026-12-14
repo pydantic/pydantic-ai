@@ -858,7 +858,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         except (UsageLimitExceeded, ContentFilterError) as exc:
             # ACP models a turn ending at a limit, or at a refusal with no text to return, as a
             # normal stop reason, not a request error (a refusal with text takes the success path).
-            history = await self._commit_interrupted_turn(turn, captured, history, usage)
+            history = await self._commit_interrupted_turn(turn, captured, history, usage, exc)
             stop_reason = 'refusal' if isinstance(exc, ContentFilterError) else _usage_limit_stop_reason(exc)
         except Exception:
             # The turn is failing with the error the client receives as the prompt's response;
@@ -885,7 +885,12 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
 
     async def _commit_interrupted_turn(
-        self, turn: _TurnState, captured: list[ModelMessage], history: list[ModelMessage], usage: RunUsage
+        self,
+        turn: _TurnState,
+        captured: list[ModelMessage],
+        history: list[ModelMessage],
+        usage: RunUsage,
+        exc: UsageLimitExceeded | ContentFilterError,
     ) -> list[ModelMessage]:
         """Close out a turn a usage limit or a refusal ended, and return the history to commit.
 
@@ -893,12 +898,15 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         have edited files, and rolling the history back would leave the next turn unaware of those
         changes. The interrupted pass has no run result, so its usage is added to `usage` from the
         responses it got before the interruption: those of a run the history does not yet hold.
+        A refusal's own response has no text to keep, and a provider that replays a lone reasoning
+        item or an empty assistant turn can reject it, so the prompt is committed without it.
         """
         await self._fail_outstanding_tool_calls(turn, record=True)
         if not captured:
             return history
         _add_interrupted_pass_usage(usage, captured, history)
-        return _committable_history(captured, turn.started)
+        committable = _committable_history(captured, turn.started)
+        return committable[:-1] if isinstance(exc, ContentFilterError) else committable
 
     async def _commit_cancelled_turn(
         self, state: SessionState[AgentDepsT], turn: _TurnState, history: list[ModelMessage]
