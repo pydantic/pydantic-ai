@@ -1950,6 +1950,35 @@ class TestWebFetchToolFactory:
         )
         assert tool.name == 'web_fetch'
 
+    @pytest.mark.parametrize('source', ['headers', 'per_request_headers'])
+    async def test_fetch_error_text_redacts_rejected_header_values(self, monkeypatch: pytest.MonkeyPatch, source: str):
+        """The HTTP client's rejection of a header value doesn't put the value in the fetch error text.
+
+        Connection errors redact the same text. The transport raises the message h11 gives for a value with a newline.
+        """
+
+        def reject_header_value(request: httpx2.Request) -> httpx2.Response:
+            raise httpx2.LocalProtocolError("Illegal header value b'token-1\\n'", request=request)
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(reject_header_value))
+
+        def create_http_client(*, timeout: httpx2.Timeout) -> httpx2.AsyncClient:
+            return client
+
+        monkeypatch.setattr('pydantic_ai._ssrf.create_async_httpx2_client', create_http_client)
+
+        tool = WebFetchLocalTool(
+            max_content_length=None,
+            allow_local_urls=False,
+            timeout=30,
+            headers={'X-Token': 'token-1\n'} if source == 'headers' else None,
+            per_request_headers=(lambda request: {'X-Token': 'token-1\n'}) if source == 'per_request_headers' else None,
+        )
+        with pytest.raises(ModelRetry) as exc_info:
+            await tool('https://93.184.215.14/')
+
+        assert exc_info.value.message == "Failed to fetch https://93.184.215.14/: Illegal header value '[redacted]'"
+
     async def test_per_request_headers_value_error_becomes_model_retry(self, monkeypatch: pytest.MonkeyPatch):
         """A `ValueError` from the function reaches the model as a `ModelRetry`; other exceptions leave the tool."""
         monkeypatch.setattr('pydantic_ai._ssrf.resolve_hostname', AsyncMock(return_value=['93.184.215.14']))

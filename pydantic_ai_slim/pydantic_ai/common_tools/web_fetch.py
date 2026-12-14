@@ -24,6 +24,7 @@ from pydantic_ai._ssrf import OutgoingRequest, PerRequestHeadersFunc, safe_downl
 from pydantic_ai._utils import is_text_like_media_type, run_in_executor
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.tools import Tool
 
 try:
@@ -179,7 +180,7 @@ class WebFetchLocalTool:
         # act on. `InvalidURL` (an IDNA hostname httpx2 rejects, say) subclasses neither `ValueError`
         # nor `HTTPError`, so it needs naming separately.
         except (ValueError, httpx2.InvalidURL, httpx2.HTTPStatusError, httpx2.RequestError) as e:
-            raise ModelRetry(f'Failed to fetch {url}: {e}') from e
+            raise ModelRetry(f'Failed to fetch {url}: {redact_echoed_header_value(str(e))}') from e
 
         media_type = response.headers.get('content-type', '')
         media_type = media_type.split(';')[0].strip().lower()
