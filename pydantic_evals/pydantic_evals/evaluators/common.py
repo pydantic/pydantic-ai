@@ -213,12 +213,6 @@ def _update_combined_output(
         combined_output[name] = value
 
 
-def _require_unit_score(score: float) -> float:
-    if score < 0.0 or score > 1.0:
-        raise ValueError(f'Judge returned score {score}, outside the 0.0 to 1.0 range')
-    return score
-
-
 def _serialize_model_as_string(arguments: dict[str, Any]) -> dict[str, Any]:
     """Replace a `model` argument's `Model` instance with its `model_id` string, so specs round-trip cleanly."""
     # always serialize the model as a string when present; use its name if it's a KnownModelName
@@ -304,7 +298,7 @@ class LLMJudge(Evaluator[object, object, object]):
         if self.score is not False:
             default_name = f'{evaluation_name}_score' if include_both else evaluation_name
             _update_combined_output(
-                output, _require_unit_score(grading_output.score), grading_output.reason, self.score, default_name
+                output, self._require_unit_score(grading_output.score), grading_output.reason, self.score, default_name
             )
 
         if self.assertion is not False:
@@ -312,6 +306,13 @@ class LLMJudge(Evaluator[object, object, object]):
             _update_combined_output(output, grading_output.pass_, grading_output.reason, self.assertion, default_name)
 
         return output
+
+    @staticmethod
+    def _require_unit_score(score: float) -> float:
+        # Extracted to keep `evaluate` under the cognitive complexity limit; inlined it measures 15 -> 18.
+        if score < 0.0 or score > 1.0:
+            raise ValueError(f'Judge returned score {score}, outside the 0.0 to 1.0 range')
+        return score
 
     def build_serialization_arguments(self):
         return _serialize_model_as_string(super().build_serialization_arguments())
