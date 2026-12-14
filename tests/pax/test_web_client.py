@@ -318,7 +318,16 @@ async def test_queued_input_that_leaves_the_queue_without_a_turn(
             view.apply(QueueChanged(queue=[queued]))
             view.apply(gone)  # Removed, steered, or a conversation switch.
             view.apply(TurnEnded(outcome='completed'))
-            assert await view.wait(timeout=1) == 'idle'
+            assert await view.wait(timeout=0) == 'idle'
+
+        # Behind a running command, which ends with `PluginsChanged`, not a turn.
+        for item in [queued, QueuedItem(id='c', text='/compact', kind='command')]:
+            await view.send(item.text)
+            view.apply(QueueChanged(queue=[item]))
+            view.apply(QueueChanged(queue=[]))
+            assert await view.wait(timeout=0) == 'timeout', 'its command still runs'
+            view.apply(PluginsChanged())
+            assert await view.wait(timeout=0) == 'idle'
 
         view.apply(replace(snapshot, queue=[queued]))
         view.apply(QueueChanged(queue=[queued, replace(queued, id='other')]))
