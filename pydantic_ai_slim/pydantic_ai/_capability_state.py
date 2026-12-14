@@ -262,12 +262,16 @@ class CapabilityStateWrite:
     """The serialized value the unit left."""
 
 
-@dataclass
 class _Copy:
-    capability: AbstractCapability[Any]
-    state: CapabilityState[Any]
-    base: Any
-    value: Any
+    """A call's or unit's copy of one state: the serialized value it started from, and its value now."""
+
+    def __init__(self, capability: AbstractCapability[Any], state: CapabilityState[Any], base: Any, value: Any) -> None:
+        self.capability = capability
+        # An instance attribute, not a class-level field: a type checker treats a class-level `CapabilityState` as the
+        # descriptor it is, so reading it from an instance would go through `CapabilityState.__get__`.
+        self.state = state
+        self.base = base
+        self.value = value
 
 
 class StateCopies:
