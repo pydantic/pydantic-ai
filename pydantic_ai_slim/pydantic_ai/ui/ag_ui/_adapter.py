@@ -840,8 +840,8 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
           text's citations, are lost.
         - Text parts dumped into one `AssistantMessage` reload as one `TextPart`. It keeps the
           `.provider_name` and `.provider_details` the parts that have either agree on, and none when
-          they differ. Parts that have neither don't count, so the merged text can carry fields that
-          only some of its parts had.
+          they differ. Parts that have neither don't count, nor does a part with no replay key beside one
+          that has some, so the merged text can carry fields that only some of its parts had.
         - The `.provider_name` and `.provider_details` of an empty `TextPart` beside tool calls are lost,
           and so is the part: a load only decorates the parts it builds without the carrier, so a signed
           empty text that Gemini put beside a function call isn't restored. The function call's own
@@ -1452,7 +1452,10 @@ def _flush_assistant_content(context: _DumpResponseContext) -> None:
     # `_thought_signature_details` in `models/google.py`). Parts without fields don't count, so a signature Gemini
     # put on the last part of a text still comes back. Google also says not to merge a signed part with an unsigned
     # one; the text reloads as one part anyway, and keeping the signature is the chosen trade-off.
-    providers = context.text_providers
+    # A part left with no replay key doesn't count beside one that has some, as a part without provider fields doesn't.
+    providers = [provider for provider in context.text_providers if 'provider_details' in provider] or (
+        context.text_providers
+    )
     text_provider: PartProviderMetadata = (
         providers[0] if providers and all(provider == providers[0] for provider in providers) else {}
     )

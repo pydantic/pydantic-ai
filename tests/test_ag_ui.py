@@ -4339,6 +4339,37 @@ async def test_dump_sends_the_client_only_the_provider_details_replay_needs(
     assert await _gemini_signatures(mocker, AGUIAdapter.load_messages(dumped)) == [b'text-sig']
 
 
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+async def test_reload_keeps_the_signature_of_a_text_beside_a_part_with_no_replay_key(
+    allow_model_requests: None, mocker: MockerFixture
+) -> None:
+    """A text part with no replay key doesn't count when text parts merge, as a part without provider fields doesn't.
+
+    Gemini can put its grounding citations on one text part and the thought signature on the next. They reload as one
+    text, which keeps the signature rather than dropping it because the two parts differ in their other fields.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Look it up')]),
+        ModelResponse(
+            parts=[
+                TextPart(
+                    'Per the docs, ',
+                    provider_name='google',
+                    provider_details={'citations': [{'grounding_chunks': [{'title': 'doc'}]}]},
+                ),
+                TextPart('it works.', provider_name='google', provider_details={'thought_signature': 'dGV4dC1zaWc='}),
+            ],
+            provider_name='google',
+            canonical_system='google',
+        ),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+
+    assert await _gemini_signatures(mocker, reloaded) == [b'text-sig']
+
+
 def _stamped_script(messages: list[ModelMessage]) -> list[ModelResponsePart]:
     if next(iter_message_parts(messages, ModelRequest, ToolReturnPart), None) is None:
         return [

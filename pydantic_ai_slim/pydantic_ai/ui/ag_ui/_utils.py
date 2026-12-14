@@ -213,8 +213,9 @@ REPLAYED_PROVIDER_DETAILS: Final = frozenset({'thought_signature', 'phase', 'ext
 - `namespace`: `OpenAIResponsesModel`, in `_map_response_function_call`, on a tool call.
 - `extra_content`: `OpenAIChatModel`, in `_map_response_tool_call_part`, on a tool call.
 
-No other model reads a key from a text or tool-call part's `provider_details`. Anything else there, such as a text's
-citations and the grounding data they hold, never goes back to a model, so it stays off the client-visible carrier.
+No other key on a text or tool-call part can be replayed after an AG-UI round trip: the other readers also need
+`TextPart.id`, `TextPart.citations` or response-level data that AG-UI does not carry. Anything else there, such as a
+text's citations, stays off the client-visible carrier.
 """
 
 
