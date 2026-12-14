@@ -17,6 +17,7 @@ from stackone_defender.classifiers.tier2_classifier import Tier2Classifier
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CachePoint, TextContent, ToolCallPart, ToolReturn, ToolReturnPart, UserContent
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage
@@ -530,6 +531,28 @@ async def test_agent_warns_about_a_listed_tool_the_run_never_had() -> None:
 
     with pytest.warns(UserWarning, match=r"`PromptInjectionDefender\(tools=\.\.\.\)` names 'fetch_url'"):
         await agent.run('go')
+
+
+async def test_the_run_span_records_the_matched_call_count() -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    agent: Agent[None, str] = Agent(
+        TestModel(call_tools=['fetch', 'other']), capabilities=[PromptInjectionDefender(tools=['fetch'])]
+    )
+    agent.instrument = InstrumentationSettings(tracer_provider=provider)
+
+    @agent.tool_plain
+    def fetch() -> str:
+        return 'quarterly numbers'
+
+    @agent.tool_plain
+    def other() -> str:
+        return 'unscanned'
+
+    await agent.run('go')
+    [run_span] = [span for span in exporter.get_finished_spans() if span.name.startswith('invoke_agent')]
+    assert (run_span.attributes or {})['prompt_injection.matched_calls'] == 1
 
 
 # --- Durable execution ------------------------------------------------------
