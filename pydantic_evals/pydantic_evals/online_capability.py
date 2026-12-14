@@ -20,6 +20,7 @@ from typing_extensions import TypedDict
 from pydantic_ai.capabilities import durable_operation
 from pydantic_ai.capabilities._internal_agent import run_instrumentation
 from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
+from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.durable_exec._utils import agent_instrumentation_settings
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -248,9 +249,7 @@ class OnlineEvaluation(AbstractCapability[AgentDepsT]):
             metadata=metadata,
             target=agent_name or 'agent',
             span_reference=_parse_traceparent(logfire_api.get_context().get('traceparent')),
-            # A run that isn't instrumented has no setting to follow. Its tracer can't tell it apart: a tracer
-            # provider that records nothing still carries the run's `include_content`.
-            include_content=None if (settings := run_instrumentation(ctx)) is None else settings.include_content,
+            include_content=_include_content(ctx),
         )
 
     def _dispatcher(self, ctx: RunContext[AgentDepsT], run: _StartedRun, output: Any, *, failed: bool) -> _Dispatch:
@@ -333,12 +332,10 @@ class OnlineEvaluation(AbstractCapability[AgentDepsT]):
             attributes=dispatch.attributes,
             metrics=dispatch.metrics,
         )
-        # The evaluators' telemetry goes to this worker, so content the run's instrumentation allows also needs this
-        # worker's to allow it. A run that isn't instrumented keeps its content on every worker. The worker's own
-        # settings come from its agent: a worker whose tracer provider records nothing still has an `include_content`.
-        worker = agent_instrumentation_settings(ctx.agent) if ctx.agent is not None else None
+        # The run decided in `wrap_run`. A unit rebuilt on another worker exports through that worker's instrumentation
+        # too, so content also needs it not to refuse. On a live context this reads the run's own settings again.
         include_content = dispatch.include_content is None or (
-            dispatch.include_content and (worker is None or worker.include_content)
+            dispatch.include_content and _include_content(ctx) is not False
         )
         _online_internal.dispatch_async(
             _online_internal.dispatch_evaluators(
@@ -350,6 +347,21 @@ class OnlineEvaluation(AbstractCapability[AgentDepsT]):
                 include_content=include_content,
             )
         )
+
+
+def _include_content(ctx: RunContext[Any]) -> bool | None:
+    """The `include_content` of the instrumentation that `ctx`'s telemetry belongs to, or `None` without one.
+
+    On a live run context that is the run's own `Instrumentation`, an `Instrumentation` passed to `run()` included.
+    A context rebuilt inside a durable unit on another worker carries no capabilities of the run, so there it is
+    the worker agent's instrumentation. The tracer can't answer either: a tracer provider that records nothing still
+    carries an `include_content`.
+    """
+    if isinstance(ctx, DurableRunContext):
+        settings = agent_instrumentation_settings(ctx.agent) if ctx.agent is not None else None
+    else:
+        settings = run_instrumentation(ctx)
+    return None if settings is None else settings.include_content
 
 
 async def _dispatch_all(
