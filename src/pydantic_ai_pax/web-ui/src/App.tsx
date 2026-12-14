@@ -216,6 +216,13 @@ export function App() {
       setAttached((all) => ({ ...all, [shown ?? '']: update(all[shown ?? ''] ?? NO_ATTACHMENTS) })),
     [shown],
   )
+  /** Drop a deleted session's draft and images, saved or not. */
+  const forgetSession = useCallback((id: string) => {
+    saveSessionDraft(id, '')
+    draftRevisions.current.delete(id)
+    setDrafts((all) => setSessionDraft(all, id, ''))
+    setAttached(({ [id]: _, ...rest }) => rest)
+  }, [])
   const composer = useRef<ComposerHandle>(null)
   // A file dropped beside the composer must not open in the tab, losing every session's draft.
   useEffect(() => {
@@ -773,6 +780,7 @@ export function App() {
           onPlugins={openPlugins}
           onSettings={openSettings}
           onError={showError}
+          onDeleted={forgetSession}
           tasks={chat.tasks}
           worker={workerTask?.id ?? null}
           onWorker={openWorker}

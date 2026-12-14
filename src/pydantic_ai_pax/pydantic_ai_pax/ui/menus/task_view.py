@@ -15,6 +15,7 @@ from textwrap import wrap
 from typing import Literal
 
 import anyio
+from rich.cells import get_character_cell_size
 from termflow.live import (
     KeyEvent,
     KeyState,
@@ -307,7 +308,12 @@ class TaskView:
             return None
         key = (task.id, task.generation)
         if self._history is None or self._history[0] != key:
-            self._history = (key, self.history(task.id))
+            try:
+                messages = self.history(task.id)
+            except OSError as exc:
+                messages = []
+                self.say(f"Could not read {task.id[:8]}'s history: {exc}")
+            self._history = (key, messages)
         return self._history[1]
 
     def move(self, delta: int) -> None:
@@ -471,7 +477,7 @@ class _Input(Widget):
             view.escape()
         elif event.key in _KEYS:
             view.run(_KEYS[event.key])
-        elif event.text.isprintable():
+        elif event.text and event.text.isprintable():
             view.draft += event.text
             self.typed = True
         return True
@@ -479,9 +485,19 @@ class _Input(Widget):
     def draw(self, region: Region, focused: bool) -> None:
         view = self.view
         if view.draft:
-            region.ansi(0, 0, f'{theme.sgr(theme.ACCENT)}› {_RESET}{view.draft[-max(1, region.width - 3) :]}▌')
+            region.ansi(0, 0, f'{theme.sgr(theme.ACCENT)}› {_RESET}{_last_cells(view.draft, region.width - 3)}▌')
         else:
             region.ansi(0, 0, f'{theme.sgr(theme.MUTED)}› {terminal_text(view.placeholder, keep="")}{_RESET}')
+
+
+def _last_cells(text: str, width: int) -> str:
+    """The longest tail of `text` that fits in `width` terminal cells."""
+    cells = 0
+    for start in range(len(text) - 1, -1, -1):
+        cells += get_character_cell_size(text[start])
+        if cells > width:
+            return text[start + 1 :]
+    return text
 
 
 def _run(app: LiveApp) -> None:  # pragma: no cover

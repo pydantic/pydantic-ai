@@ -703,7 +703,7 @@ def test_about_gives_the_launch_sessions_refusal(make_fleet: MakeFleet) -> None:
     fleet.portal.call(until, fleet.launch.process.live, lambda: fleet.runtimes['b'].idle)
 
 
-def test_about_refuses_an_install_while_no_session_restarts_clai(make_fleet: MakeFleet) -> None:
+def test_about_refuses_an_install_while_no_session_restarts_pax(make_fleet: MakeFleet) -> None:
     """While the terminal shows a session not live here, no session restarts Pax, so About's Update says where."""
     fleet = make_fleet()
     b = fleet.new('b')

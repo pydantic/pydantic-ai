@@ -19,7 +19,7 @@ from opentelemetry.trace import Span
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import AgentRunResult
-from pydantic_ai._framing import neutralize_tags
+from pydantic_ai.framing import neutralize_tags
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequestPart,
@@ -46,7 +46,7 @@ SerializableToolSelector: TypeAlias = Literal['all'] | Sequence[str] | dict[str,
 
 # The `<` of every opening or closing `tool_call` or `conversation` tag, the two blocks this prompt is
 # built from. Pydantic AI's own framing tags (`<system>` and the rest) are neutralized by
-# `pydantic_ai._framing.neutralize_tags`, which doesn't know these two. Backslashes before the slash count,
+# `pydantic_ai.framing.neutralize_tags`, which doesn't know these two. Backslashes before the slash count,
 # since the arguments are JSON, where `\/` is a standard escape for `/`. For the same reason a tag name
 # followed by `"` or `\` counts as cut off: in JSON that is the end of the string or the start of an
 # escape such as `\n`, either of which a reader may take as the tag's end.

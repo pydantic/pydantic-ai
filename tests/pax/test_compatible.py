@@ -17,7 +17,7 @@ from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.models import compatible
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, open_add_model_menu
 from tests.pax.menu_script import QUIET, make_context
@@ -147,7 +147,7 @@ async def test_corrupt_connection_recovery(tmp_path: Path, monkeypatch: pytest.M
     def invalid(*, account: str) -> str:
         return 'invalid'
 
-    monkeypatch.setattr(compatible, 'load_codex_credentials', invalid)
+    monkeypatch.setattr(compatible, 'load_credentials', invalid)
     with pytest.raises(UserError, match='Stored connection'):
         compatible.model('openai-compatible:test')
 
@@ -169,7 +169,7 @@ async def test_broken_manifest_recovery(tmp_path: Path, monkeypatch: pytest.Monk
     def broken(*, account: str) -> str:
         raise UserError('Broken manifest')
 
-    monkeypatch.setattr(compatible, 'load_codex_credentials', broken)
+    monkeypatch.setattr(compatible, 'load_credentials', broken)
     monkeypatch.setattr(compatible, 'prompt_connection', no_prompt)
     assert await compatible.connect(context, 'openai-compatible') == 'Connection cancelled.'
 
@@ -317,7 +317,7 @@ async def test_saved_vllm_connection_keeps_working_and_migrates(
     api_keys.save_key(name='LAB_KEY', value='lab-secret')
     with pytest.raises(UserError, match=r'/model add > openai-compatible, then use openai-compatible:my/model'):
         compatible.model('vllm:my/model')
-    save_codex_credentials(account='vllm', value='{"url": "http://lab:8000/v1", "token": {"name": "LAB_KEY"}}')
+    save_credentials(account='vllm', value='{"url": "http://lab:8000/v1", "token": {"name": "LAB_KEY"}}')
     legacy = compatible.model('vllm:my/model')
     assert isinstance(legacy, OpenAIChatModel)
     assert (legacy.system, legacy.base_url, legacy.client.api_key) == (

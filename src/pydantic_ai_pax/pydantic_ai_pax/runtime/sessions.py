@@ -109,9 +109,12 @@ class Sessions(Generic[DepsT, OutputT]):
             self.namer.usage_listeners.append(self.usage_recorded)
 
     def close(self) -> None:
-        """Stop hearing the titles and usage `namer` announces, so nothing the process shares keeps this session alive."""
-        self.namer.listeners.remove(self.named)
-        self.namer.usage_listeners.remove(self.usage_recorded)
+        """Stop hearing `namer` and drop the naming queued here, so nothing the process shares keeps this session alive."""
+        if self.named in self.namer.listeners:
+            self.namer.listeners.remove(self.named)
+        if self.usage_recorded in self.namer.usage_listeners:
+            self.namer.usage_listeners.remove(self.usage_recorded)
+        self.namer.forget(self.naming)
 
     @property
     def follows_workspace(self) -> bool:
@@ -360,7 +363,11 @@ class Sessions(Generic[DepsT, OutputT]):
             raise ValueError('The current session cannot be deleted. Switch to another one first.')
         source = (await self.store.get(conversation_id=conversation_id)).summary
         await self._delete(source)
-        await self.session.deleted(source.id, reason='deleted', workspace=source.workspace)
+        await self._deleted(source)
+
+    async def _deleted(self, source: ConversationSummary) -> None:
+        repository = None if source.checkout is None else source.checkout.repository
+        await self.session.deleted(source.id, reason='deleted', workspace=source.workspace, repository=repository)
 
     async def fork(self, conversation_id: str) -> ConversationSummary:
         """Save a copy of a conversation under a new ID, as `--fork-session` does, without switching to it.
@@ -448,14 +455,14 @@ class Sessions(Generic[DepsT, OutputT]):
             return self._browser_entries(saved, on_disk(query, limit), limit=limit, archived=archived, source=source)
 
         retitled: dict[str, str] = {}
-        deleted: list[tuple[str, str]] = []
+        deleted: list[ConversationSummary] = []
 
         async def archive(source: ConversationSummary, archived: bool) -> None:
             await (self.archive(source.id) if archived else self.unarchive(source.id))
 
         async def delete(source: ConversationSummary) -> None:
             await self._delete(source)
-            deleted.append((source.id, source.workspace))
+            deleted.append(source)
 
         async def rename(source: ConversationSummary, title: str) -> None:
             await self._rename_saved(source, title)
@@ -486,8 +493,8 @@ class Sessions(Generic[DepsT, OutputT]):
         # Plugins hear of renames and deletes once the browser has closed, so none of them draws over it.
         if (title := retitled.get(self.session.conversation_id)) is not None:
             await self.session.renamed(conversation_id=self.session.conversation_id, title=title)
-        for deleted_id, deleted_workspace in deleted:
-            await self.session.deleted(deleted_id, reason='deleted', workspace=deleted_workspace)
+        for summary in deleted:
+            await self._deleted(summary)
         if not selected:
             return ''
         if (imported := imports.get(selected)) is not None:
