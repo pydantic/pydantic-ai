@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import get_args
 
 import anyio
+import httpx2
 import pytest
+from openai import AsyncOpenAI
 from pydantic_core import to_jsonable_python
 from rich.console import Console
 
@@ -38,9 +40,11 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import AbstractModel
+from pydantic_ai.models import AbstractModel, override_allow_model_requests
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
@@ -904,6 +908,40 @@ async def test_without_a_request_response_model_auto_stays_rule_based_and_withou
     assert not await review_call(ctx(made), call, steered)
     # A prompt with an attachment the reviewer can't read may hold what the user asked for.
     assert not await review_call(ctx(made), call, ['ls', BinaryContent(b'', media_type='image/png')])
+
+
+async def test_the_review_runs_on_the_small_model_of_the_sessions_provider() -> None:
+    """Not a VCR test: the request is checked for its model; the provider exchange is `ApprovalReviewer`'s (#17846)."""
+    models: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        models.append(json.loads(request.content)['model'])
+        arguments = json.dumps({'response': 'no'})
+        item = {'type': 'function_call', 'id': 'fc', 'call_id': 'c', 'name': 'final_result', 'arguments': arguments}
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'r',
+                'object': 'response',
+                'created_at': 0,
+                'model': models[-1],
+                'status': 'completed',
+                'output': [{**item, 'status': 'completed'}],
+                'parallel_tool_calls': True,
+                'tool_choice': 'auto',
+                'tools': [],
+                'usage': {'input_tokens': 1, 'output_tokens': 1, 'total_tokens': 2},
+            },
+        )
+
+    client = AsyncOpenAI(api_key='k', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+    model = OpenAIResponsesModel('gpt-6.2-sol', provider=OpenAIProvider(openai_client=client))
+    call = ToolCallPart('run_command', {'command': 'ls'}, tool_call_id='x')
+    ctx = RunContext[None](deps=None, model=model, usage=RunUsage(), messages=[ModelResponse(parts=[call])])
+
+    with override_allow_model_requests(True):
+        assert await review_call(ctx, call, 'list the files')
+    assert models == ['gpt-6-luna']
 
 
 def test_settings_copy_the_harness_permission_mode() -> None:

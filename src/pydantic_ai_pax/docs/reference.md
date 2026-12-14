@@ -2911,8 +2911,8 @@ The mode is the `run.permissions` setting: `/permissions MODE` saves it as the d
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
 the coding tools' file writes and commands, plus the built-in `cdp_browser` and `browser` plugins holding their browser
 calls for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `web_search` plugin's, run as before. In
-`auto`, a reviewer model (the session's own, through harness
-[`ApprovalReviewer`](../../../docs/harness/approval-reviewer.md)) sees each command no rule decides, as the call the
+`auto`, a reviewer model (the small model of the session's provider, or the session's own when it has none, through
+harness [`ApprovalReviewer`](../../../docs/harness/approval-reviewer.md)) sees each command no rule decides, as the call the
 model made (the `run_code` cell, in code mode, when the command is written in it) with your prompt for the turn, but
 never tool results: it runs what it clears, and the rest asks you as above. A command you denied earlier, or one a
 cell computes, asks again; a command a cell runs while the model is still writing it is reviewed with the cell as

@@ -264,7 +264,7 @@ async def review_call(
     cells: dict[tuple[str, int, str, str, str | None], bool] | None = None,
     denials: '_Denials | None' = None,
 ) -> bool:
-    """Whether a command `auto` leaves undecided runs: the run's model clears it, through harness `ApprovalReviewer`.
+    """Whether a command `auto` leaves undecided runs: the provider's small model clears it, through `ApprovalReviewer`.
 
     The reviewer sees the call the model made, or for a command inside a `run_code` cell, that cell, when the command
     is written in it. It also sees `prompt`, what the user typed for the turn and steered it with, never tool
@@ -290,7 +290,7 @@ async def review_call(
     if made is not call and cells is not None and key in cells:
         return cells[key]
     reviewer = ApprovalReviewer[AgentDepsT](
-        ctx.model,
+        None,
         question=REVIEW_QUESTION if prompt else HARM_QUESTION,
         include_conversation=True,
         # Room for the whole prompt, so nothing the user wrote is cut.
