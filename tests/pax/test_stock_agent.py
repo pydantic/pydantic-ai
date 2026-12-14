@@ -16,10 +16,12 @@ from pydantic_ai import DeferredToolRequests
 from pydantic_ai.capabilities import Capability, LocalWorkspace, Thinking
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ToolReturnPart, UserPromptPart
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, override_allow_model_requests
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail
 from pydantic_ai_pax import open_stock_agent
@@ -29,6 +31,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins.loader import PluginSettingsError
 from pydantic_ai_pax.runtime import stock_agent
+from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 
 
 def _answered(messages: list[ModelMessage]) -> str | None:
@@ -157,7 +160,7 @@ async def test_only_the_coding_loop_is_eager(tmp_path: Path) -> None:
 
 
 async def test_plugin_settings_are_validated(tmp_path: Path) -> None:
-    with pytest.raises(UserError, match="configures only 'coder', 'repo_context', 'compaction', not 'mcp'"):
+    with pytest.raises(UserError, match="configures only 'compaction', 'coder', 'repo_context', not 'mcp'"):
         async with open_stock_agent(workspace=tmp_path, plugin_settings={'mcp': {}}):
             pass  # pragma: no cover
     with pytest.raises(PluginSettingsError, match="Plugin 'coder'"):
@@ -399,7 +402,7 @@ async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_p
     assert seen_self[0].index('Global rule: skip heavy local runs.') < seen_self[0].index('Repo rule: use uv.')
 
 
-_FILES_SENTENCE = "Instruction files (AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
+_FILES_SENTENCE = "Instruction files (AGENTS.override.md, AGENTS.md, CLAUDE.md) for the project, if any, are already in your context; don't search for them."
 _NESTED_SENTENCE = (
     "A subdirectory's instruction files are added to your context "
     'the first time you read, list, write or edit something in it.'
@@ -453,3 +456,27 @@ async def test_no_instruction_file_sentences_without_the_repo_context_plugin(
     assert 'Project rules.' not in instructions
     assert _FILES_SENTENCE not in instructions
     assert _NESTED_SENTENCE not in instructions
+
+
+async def test_stock_agent_closes_codex_providers_on_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`open_configured_stock_agent` (used by `open_stock_agent` and `pax acp --stock`) closes cached Codex providers on exit.
+
+    Not a VCR test: loading missing credentials fails before any wire request; we assert the HTTP client closes on exit.
+    """
+    captured: list[OpenAICodexProvider] = []
+    real_resolve = ModelResolver.resolve
+
+    async def capturing_resolve(self: ModelResolver, name: str) -> object:
+        result = await real_resolve(self, name)
+        if isinstance(result, OpenAICodexModel) and isinstance(result.provider, OpenAICodexProvider):
+            captured.append(result.provider)
+        return result
+
+    monkeypatch.setattr(ModelResolver, 'resolve', capturing_resolve)
+    async with open_configured_stock_agent(workspace=tmp_path, model='test') as agent:
+        with override_allow_model_requests(True), pytest.raises(UserError, match='Codex is not connected'):
+            await agent.run('hello', model='openai-codex:gpt-5')
+        assert len(captured) == 1 and not captured[0].client.is_closed()
+        # Resolve the default (non-Codex) model too, covering the non-Codex branch.
+        await agent.run('hello', model='test')
+    assert captured[0].client.is_closed()

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Sequence
+import re
+import threading
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from io import StringIO
 from pathlib import Path
 
 import pytest
+from prompt_toolkit.input import create_pipe_input
 from rich.console import Console
 from rich.text import Text
 from termflow.ansi.utils import visible_length
@@ -49,6 +53,7 @@ from pydantic_ai_pax.ui.menus.diff_browser import (
     open_diff_browser,
 )
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
+from pydantic_ai_pax.ui.prompt.question_input import Paste, TranscriptKey
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_web_changes import git
@@ -911,7 +916,7 @@ def test_open_in_editor_loop_and_error_handling(tmp_path: Path) -> None:
     assert missing_ed.handle_key('ctrl-e') is None
     assert 'does not exist on disk' in missing_ed.notice
 
-    # With an editor configured and an existing file, run() launches the editor at the cursor line and reloads.
+    # With an editor configured and an existing file, run_once() yields OpenInEditor and launch_editor() runs it + reloads.
     ran: list[list[str]] = []
     browser, events = make_browser(
         tmp_path,
@@ -919,8 +924,11 @@ def test_open_in_editor_loop_and_error_handling(tmp_path: Path) -> None:
         editor_cmd=['nvim'],
         ran_editors=ran,
     )
-    notes = browser.run()
-    assert notes == ()
+    action = browser.run_once()
+    assert isinstance(action, OpenInEditor)
+    browser.launch_editor(action)
+    closed = browser.run_once()
+    assert isinstance(closed, CloseReview) and closed.notes == ()
     assert ran == [['nvim', '+11', str(target)]]
     assert events == ['refresh']
 
@@ -931,8 +939,15 @@ def test_open_in_editor_loop_and_error_handling(tmp_path: Path) -> None:
         editor_cmd=['missing-editor'],
         editor_error=OSError('No such file'),
     )
-    assert failing.run() == ()
+    fail_action = failing.run_once()
+    assert isinstance(fail_action, OpenInEditor)
+    failing.launch_editor(fail_action)
+    assert isinstance(failing.run_once(), CloseReview)
     assert 'Could not start editor' in failing.notice
+
+    # Editor that parses `file:line` refuses paths containing `:` with a clear notice.
+    failing.launch_editor(OpenInEditor(command=('hx',), path=tmp_path / 'a:2.py', line=7))
+    assert "would read the ':'" in failing.notice
 
     # Refresh / mark_reviewed errors stay inside the notice bar.
     errored, _ = make_browser(tmp_path, refresh_error='git failed', mark_error='cannot write ref')
@@ -1068,6 +1083,7 @@ def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(
         mark_reviewed=lambda: many_bundle,
         output=StringIO(),
     )
+    assert isinstance(default_browser.run_once(), CloseReview)
     assert default_browser.handle_key('ctrl-e') is None
     assert 'Set $VISUAL or $EDITOR' in default_browser.notice
     monkeypatch.setenv('EDITOR', 'nvim')
@@ -1394,6 +1410,291 @@ async def test_open_diff_browser_and_session_runtime_integration(
         await shell.close('exit')
 
 
+def test_long_diff_lines_wrap_in_diff_pane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Long diff lines wrap lazily at draw time, keep the cursor visible, preserve position on resize, and preserve whitespace."""
+    tail_old = 'OLD_TAIL_MARKER'
+    tail_new = 'NEW_TAIL_MARKER'
+    pad = 'x' * 90
+    spaced = 'x' + ' ' * 89
+    long_diff, _ = parse_unified_diff(
+        f'--- a/wide.py\n+++ b/wide.py\n@@ -1 +1 @@\n-{pad}{tail_old}\n+{spaced}{tail_new}\n'
+    )
+    wide_file = ReviewedFile(path='wide.py', status='M', added=1, removed=1, lines=long_diff)
+    bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(wide_file,), base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(wide_file,), base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    browser, _ = make_browser(tmp_path, bundle=bundle)
+
+    frame = browser.frame(width=80, height=24)
+    text = plain_frame(frame)
+    assert tail_old in text
+    assert tail_new in text
+    rows = text.splitlines()
+    start = next(i for i, row in enumerate(rows) if '+ x' in row)
+    end = next(i for i, row in enumerate(rows) if tail_new in row)
+    column = rows[start].index('+ x')
+    assert ''.join(row[column:] for row in rows[start : end + 1]) == '+ ' + spaced + tail_new
+    assert all(visible_length(line) <= 79 for line in frame)
+
+    # Move onto the removed long line (row 2), attach a note so resize rebuilds rows, and verify cursor stays pinned.
+    browser.handle_key(Key.DOWN)
+    browser.handle_key(Key.DOWN)
+    assert browser.diff_cursor == 2
+    browser.handle_key('ctrl-n')
+    for ch in 'check wrap':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ENTER)
+    wider = browser.frame(width=200, height=24)
+    assert browser.diff_cursor == 2
+    old_rows = [line for line in plain_frame(wider).splitlines() if tail_old in line]
+    assert len(old_rows) == 1 and '❯' in old_rows[0]
+    assert tail_new in plain_frame(wider)
+
+    # When wrapped lines above the cursor exceed viewport height, draw-time scrolling advances `diff_scroll` so the cursor stays visible.
+    tall_lines = '\n'.join(f'+{"y" * 120}_{i}' for i in range(25))
+    tall_diff, _ = parse_unified_diff(f'--- /dev/null\n+++ b/tall.py\n@@ -0,0 +1,25 @@\n{tall_lines}\n')
+    tall_file = ReviewedFile(path='tall.py', status='A', added=25, removed=0, lines=tall_diff)
+    tall_bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(tall_file,), base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(tall_file,), base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser._MAX_CACHE_ENTRIES', 2)
+    tall_browser, _ = make_browser(tmp_path, bundle=tall_bundle)
+    # Advance to row 5 (4th added line) in a short 10-row terminal: wrapped rows above push `diff_scroll` forward.
+    for _ in range(5):
+        tall_browser.handle_key(Key.DOWN)
+    short_frame = tall_browser.frame(width=60, height=10)
+    assert tall_browser.diff_scroll > 0
+    assert '❯' in plain_frame(short_frame)
+
+
+def test_bracketed_paste_inserts_in_inputs_and_drops_in_browse(tmp_path: Path) -> None:
+    """Bracketed paste inserts literal text in note/search modes (no newline submit) and drops in browse mode."""
+    browser, events = make_browser(tmp_path)
+    initial_scope_val = browser.scope
+    # Browse mode drops Paste completely: none of q/v/n/r fire.
+    assert browser.handle_key(Paste(text='qvnr\nq')) is None
+    assert browser.mode == 'browse'
+    assert browser.scope == initial_scope_val
+    assert events == []
+
+    # Note mode inserts multiline paste as literal text and stays in note mode.
+    browser.handle_key('ctrl-n')
+    assert browser.mode == 'note'
+    assert browser.handle_key(Paste(text='line one\nline two\nq')) is None
+    assert browser.mode == 'note'
+    assert browser.input_buffer == 'line one line two q'
+    browser.handle_key(Key.ENTER)
+    assert browser.mode == 'browse'
+    assert browser.ordered_notes()[0].text == 'line one line two q'
+
+    # Search mode inserts multiline paste as literal text and stays in search mode.
+    browser.handle_key('/')
+    assert browser.mode == 'search'
+    assert browser.handle_key(Paste(text='SAMPLE\nq')) is None
+    assert browser.mode == 'search'
+    assert browser.input_buffer == 'SAMPLE q'
+    # Empty/control-only paste is a no-op; TranscriptKey unwraps pageup/pagedown and drops mouse reports.
+    assert browser.handle_key(Paste(text='\x00')) is None
+    assert browser.input_buffer == 'SAMPLE q'
+    browser.handle_key(Key.ESCAPE)
+    assert browser.handle_key(TranscriptKey(key='mouse', data='')) is None
+    assert browser.handle_key(TranscriptKey(key='pagedown')) is None
+    assert browser.handle_key(TranscriptKey(key='pageup')) is None
+
+
+def test_escaped_characters_render_distinctly_from_literal_text(tmp_path: Path) -> None:
+    """Substituted escapes (`\\xa0`, `\\u{200b}`) render with distinct ANSI styling from literal escape text."""
+    ambiguous_diff, _ = parse_unified_diff(
+        '--- a/check.py\n+++ b/check.py\n@@ -1,4 +1,4 @@\n'
+        '-a = "\\xa0"\n+a = "\xa0"\n'
+        '-b = "\\u{200b}"\n+b = "\u200b"\n'
+        '-c = "cr"\n+c = "cr"\r\n'
+        '-d = "cr\u240d"\n+d = "cr\u240d!"\n'
+    )
+    ambiguous_file = ReviewedFile(path='check.py', status='M', added=4, removed=4, lines=ambiguous_diff)
+    bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(ambiguous_file,), base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(ambiguous_file,), base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    browser, _ = make_browser(tmp_path, bundle=bundle)
+    frame = browser.frame(width=110, height=20)
+    # Find the rendered ANSI rows for literal vs real NBSP, ZWSP, and trailing CR marker.
+    nbsp_rows = [line for line in frame if '\\xa0' in Text.from_ansi(line).plain]
+    zwsp_rows = [line for line in frame if '\\u{200b}' in Text.from_ansi(line).plain]
+    cr_marker_rows = [line for line in frame if 'c = "cr"\u240d' in Text.from_ansi(line).plain]
+    cr_literal_rows = [line for line in frame if 'd = "cr\u240d"' in Text.from_ansi(line).plain]
+    assert len(nbsp_rows) == 2
+    assert len(zwsp_rows) == 2
+    assert len(cr_marker_rows) == 1
+    assert len(cr_literal_rows) == 1
+
+    def reversed_text(row: str) -> str:
+        return ''.join(re.findall(r'\x1b\[7m(.*?)\x1b\[27m', row))
+
+    assert [reversed_text(row) for row in nbsp_rows] == ['', r'\xa0']
+    assert [reversed_text(row) for row in zwsp_rows] == ['', r'\u{200b}']
+    assert reversed_text(cr_marker_rows[0]) == '\u240d'
+    assert reversed_text(cr_literal_rows[0]) == ''
+
+
+async def test_cross_repo_session_delete_removes_checkpoint_ref(tmp_path: Path) -> None:
+    """Deleting a saved session from another repo removes `refs/pax/reviews/<id>` in the deleted session's repo."""
+    repo_a = tmp_path / 'repo_a'
+    repo_b = tmp_path / 'repo_b'
+    for repo in (repo_a, repo_b):
+        repo.mkdir()
+        git(repo, 'init', '-q', '-b', 'main')
+        (repo / 'a.py').write_text('x = 1\n')
+        git(repo, 'add', '.')
+        git(repo, 'commit', '-q', '-m', 'init')
+
+    store = SettingsStore(tmp_path / 'settings.db')
+    # Session saved in repo_b with a review checkpoint ref in repo_b.
+    shell_b = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(PluginSettings(id='diffs', factory='pydantic_ai_pax.builtin_plugins.diffs'),),
+        project=ProjectSettings(),
+        workspace=repo_b,
+        headless=True,
+    )
+    try:
+        await shell_b.loader.load_all()
+        await shell_b.session.prompt('in repo b')
+        saved_b_id = shell_b.session.summary.id
+        bundle_b = await load_review_bundle(repo_b, conversation_id=saved_b_id, persistent=True)
+        await save_checkpoint(repo_b, conversation_id=saved_b_id, persistent=True, tree_oid=bundle_b.snapshot_oid)
+        assert git(repo_b, 'for-each-ref', checkpoint_ref(saved_b_id)).strip()
+    finally:
+        await shell_b.close('exit')
+
+    # Now open a shell in repo_a and delete repo_b's saved session.
+    shell_a = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(PluginSettings(id='diffs', factory='pydantic_ai_pax.builtin_plugins.diffs'),),
+        project=ProjectSettings(),
+        workspace=repo_a,
+        headless=True,
+    )
+    try:
+        await shell_a.loader.load_all()
+        await shell_a.sessions.delete(saved_b_id)
+        assert git(repo_b, 'for-each-ref', checkpoint_ref(saved_b_id)).strip() == ''
+    finally:
+        await shell_a.close('exit')
+
+
+async def test_open_diff_browser_detaches_question_input_around_editor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interactive `open_diff_browser` detaches `question_input` while launching an external editor, then reattaches."""
+    repo = tmp_path / 'ed_repo'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    (repo / 'app.py').write_text('x = 1\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-q', '-m', 'init')
+    (repo / 'app.py').write_text('x = 2\n')
+
+    events: list[str] = []
+    loop_thread = threading.current_thread()
+    init_threads: list[threading.Thread] = []
+    real_init = DiffBrowser.__init__
+
+    def track_init(self: DiffBrowser, *args: object, **kwargs: object) -> None:
+        init_threads.append(threading.current_thread())
+        real_init(self, *args, **kwargs)
+
+    @contextmanager
+    def fake_question_input() -> Generator[object]:
+        events.append('attach')
+        try:
+            yield lambda: 'q'
+        finally:
+            events.append('detach')
+
+    actions = iter([OpenInEditor(command=('vi',), path=repo / 'app.py', line=1), CloseReview(notes=())])
+
+    def fake_run_once(self: DiffBrowser) -> CloseReview | OpenInEditor:
+        return next(actions)
+
+    def fake_launch(self: DiffBrowser, request: OpenInEditor) -> None:
+        events.append(f'edit:{request.path.name}')
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.question_input', fake_question_input)
+    monkeypatch.setattr(DiffBrowser, '__init__', track_init)
+    monkeypatch.setattr(DiffBrowser, 'run_once', fake_run_once)
+    monkeypatch.setattr(DiffBrowser, 'launch_editor', fake_launch)
+
+    notes = await open_diff_browser(repo, conversation_id='ed-1', persistent=lambda: True, memory_checkpoints={})
+    assert notes == ()
+    assert events == ['attach', 'detach', 'edit:app.py', 'attach', 'detach']
+    assert len(init_threads) == 1 and init_threads[0] is not loop_thread
+
+
+async def test_open_diff_browser_decodes_bracketed_paste_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Production `open_diff_browser` enables bracketed paste and decodes raw ESC[200~…ESC[201~ via `question_input`."""
+    repo = tmp_path / 'paste_repo'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    (repo / 'app.py').write_text('x = 1\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-q', '-m', 'init')
+    (repo / 'app.py').write_text('x = 2\n')
+
+    out = StringIO()
+
+    def fake_terminal_session(_output: object = None) -> nullcontext[None]:
+        return nullcontext()
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.terminal_session', fake_terminal_session)
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.terminal_size', lambda: (100, 24))
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.sys.stdout', out)
+    with create_pipe_input() as pipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: pipe)
+        # Browse-mode paste (`qvnr`) is dropped; Ctrl+N + multiline paste + Enter + q saves one note.
+        pipe.send_text('\x1b[200~qvnr\x1b[201~\x0e\x1b[200~first\nsecond\x1b[201~\rq')
+        notes = await open_diff_browser(
+            repo, conversation_id='paste-1', persistent=lambda: False, memory_checkpoints={}
+        )
+
+    assert len(notes) == 1
+    assert notes[0].text == 'first second'
+    painted = out.getvalue()
+    assert '\x1b[?2004h' in painted and '\x1b[?2004l' in painted
+
+
+def test_an_editor_closed_by_stopping_skips_the_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.worker_stopping', lambda: True)
+    (tmp_path / 'notes.py').write_text('x = 1\n')
+    ran: list[list[str]] = []
+    browser, events = make_browser(tmp_path, editor_cmd=['nvim'], ran_editors=ran)
+    browser.launch_editor(OpenInEditor(command=('nvim',), path=tmp_path / 'notes.py', line=1))
+    assert ran == [['nvim', '+1', str(tmp_path / 'notes.py')]]
+    assert events == []
+
+
 def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -> None:
     (tmp_path / 'src').mkdir()
     (tmp_path / 'src' / 'a:1.py').write_text('')
@@ -1407,6 +1708,8 @@ def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -
     )
     ran: list[list[str]] = []
     browser, _ = make_browser(tmp_path, bundle=bundle, keys=['ctrl-e', 'q'], editor_cmd=['hx'], ran_editors=ran)
-    browser.run()
+    action = browser.run_once()
+    assert isinstance(action, OpenInEditor)
+    browser.launch_editor(action)
     assert ran == []
     assert "hx would read the ':' in a:1.py as a line number." == browser.notice

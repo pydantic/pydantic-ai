@@ -24,7 +24,7 @@ from pydantic_ai_pax.commands import config_command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session import Session, folder_authority, run_folder_authority
 from pydantic_ai_pax.runtime.session_runtime import PINNED_TRUST_NOTE, SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
@@ -853,9 +853,16 @@ def test_repository_files_lists_names_only(repository: Path) -> None:
     )
     store = SettingsStore(repository.parent / 'config.db')
     assert (
-        'Found here: CLAUDE.md, .agents/agents (agent folders still reach the model as yours either way, for now).'
+        'Found here: CLAUDE.md, .agents/agents (agent folders are not loaded until you trust the folder).'
         in describe(WorkspaceTrust.saved(store, repository), repository)
     )
+
+
+def test_repository_files_lists_the_instruction_file_that_loads(repository: Path) -> None:
+    """The trust question names the file `repo_context` loads from a folder, not another one beside it."""
+    (repository / 'AGENTS.md').write_text('x')
+    (repository / 'AGENTS.override.md').write_text('x')
+    assert repository_files(repository).trusted == ('AGENTS.override.md',)
 
 
 def test_without_a_home_folder_every_folder_is_remembered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -893,7 +900,7 @@ async def test_web_launch_names_an_undecided_folder(tmp_path: Path, monkeypatch:
 async def test_trust_changes_reach_other_live_sessions_in_the_same_process(repository: Path, tmp_path: Path) -> None:
     """`/trust` in one session updates every other live session sharing its scope, including repo subfolders and `$HOME`."""
     store = SettingsStore(tmp_path / 'config.db')
-    process: ClaiProcess[None] = ClaiProcess.open(store)
+    process: PaxProcess[None] = PaxProcess.open(store)
     sub = repository / 'sub'
     sub.mkdir()
     probe_root, probe_sub = AuthorityProbe(), AuthorityProbe()
@@ -976,7 +983,7 @@ async def test_trust_changes_reach_other_live_sessions_in_the_same_process(repos
     try:
         await home_a.commands.execute_async('/trust yes')
         assert home_b.session.trust is not None and home_b.session.trust.trusted
-        reloaded: ClaiProcess[None] = ClaiProcess.open(store)
+        reloaded: PaxProcess[None] = PaxProcess.open(store)
         assert reloaded.trust_for(home, initial=home_a.session.trust) is home_a.session.trust
         assert reloaded.trust_for(home) is home_a.session.trust
     finally:
@@ -987,7 +994,7 @@ async def test_trust_changes_reach_other_live_sessions_in_the_same_process(repos
 async def test_concurrent_trust_lookups_and_updates_share_one_instance(tmp_path: Path) -> None:
     """Concurrent `resolve_trust` misses return the same `WorkspaceTrust`, and concurrent updates stay consistent."""
     store = SettingsStore(tmp_path / 'config.db')
-    process: ClaiProcess[None] = ClaiProcess.open(store)
+    process: PaxProcess[None] = PaxProcess.open(store)
     parent = tmp_path / 'shared'
     child = parent / 'nested'
     child.mkdir(parents=True)
@@ -1120,7 +1127,8 @@ def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> 
     trust = WorkspaceTrust.saved(store, repository)
     assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
 
-    # Agent folders still reach the model either way for now, so the prompt must not claim No keeps them untrusted.
+    # Declining leaves the folder's agent folders unloaded, but the detail still names only instruction files and skills:
+    # agent folders stay out of what the prompt counts as found.
     (repository / '.agents' / 'agents').mkdir(parents=True)
     assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
 

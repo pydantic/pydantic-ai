@@ -16,6 +16,7 @@ from rich.text import Span, Text
 from termflow.ansi.utils import visible_length
 from termflow.themes import PALETTES
 
+from pydantic_ai.messages import TextPart
 from pydantic_ai_pax.ui.prompt.prompt_transcript import (
     DROP,
     PREVIEW,
@@ -933,6 +934,17 @@ def test_transcript_eviction_releases_an_evicted_blocks_cache() -> None:
     assert evicted_ref() is None
 
 
+def test_part_ignores_an_id_the_buffer_no_longer_holds() -> None:
+    buffer = TranscriptBuffer(max_lines=2, max_chars=10_000)
+    for name in ('old', 'middle', 'newest'):
+        block = _block(buffer)
+        block.part = TextPart(content=name)
+        block.write(f'{name}\n')
+    assert buffer.ids().start > 0, 'the oldest answer was evicted'
+    assert buffer.part(0) is None, 'an evicted id must not index a newer answer'
+    assert buffer.part(buffer.end) is None
+
+
 def test_rebind_restores_row_cache_budget_enforcement() -> None:
     rebind_buf = TranscriptBuffer(max_lines=4, max_chars=10_000)
     rebind_calls: list[int] = []
@@ -947,3 +959,22 @@ def test_rebind_restores_row_cache_budget_enforcement() -> None:
     for index in range(3):
         rebind_buf.rows(index, width=40)
     assert _cached_rows(rebind_buf) <= rebind_buf.max_lines
+
+
+@pytest.mark.parametrize('budget', ['rows', 'items', 'paint'])
+def test_every_eviction_releases_what_the_renderer_cached(budget: str) -> None:
+    buffer = TranscriptBuffer(max_lines=5, max_chars=10_000)
+    released: list[MarkdownBlock] = []
+    first, second = _block(buffer, streaming=True), _block(buffer, streaming=True)
+    first.write('a' * 10 + '\n')
+    second.write('b\n')
+    first.released = lambda: released.append(first)
+    assert len(buffer.rows(0, width=2)) == 5
+    if budget == 'rows':
+        buffer.rows(1, width=2)
+    elif budget == 'items':
+        buffer.write('c\n' * 4)
+    else:
+        with buffer.painting():
+            buffer.rows(1, width=2)
+    assert released == [first]
