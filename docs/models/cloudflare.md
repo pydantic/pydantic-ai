@@ -250,21 +250,25 @@ Use field names and `Field(description=...)` to describe each task.
 | Output field | Native Clairic field | Notes |
 | --- | --- | --- |
 | `str` | `text` | Extracted text, with source spans when available. |
-| `int` | `number`, `integer=true` | Extract or compute an integer. |
-| `float` | `number` | Extract or compute a number. |
+| `bool` | `boolean` | A generated yes or no answer, `None` when nullable and absent. |
+| `int` | `number`, `integer=true` | Extract an integer. |
+| `float` | `number` | Extract a number. |
+| `Literal['a', 'b']` of strings, or a string `Enum` | `enum` with the allowed values | The answer is one of the values; a `Literal` is validated by Pydantic as usual. |
 | `date`, `time`, `datetime` | `date`, `time`, `datetime` | Native ISO values validated by Pydantic. No timezone is added to naive timestamps. |
 | `timedelta` | `duration`, `unit=seconds` | Native seconds become a Python duration. |
 | `Annotated[float, ClairicField(kind='duration', unit='months')]` | `duration` | Numeric duration retains its requested unit, including calendar months and years. |
 | `list[str]`, `list[float]`, `list[date]` | `list` with `items=text`, `number`, `date` | Lists normally return `[]` when no values match. |
+| `list[int]` | `list` with `items=number`, `integer=true` | A list of integers. |
 | `ClairicNumberEstimate` | `estimate` | Numeric point prediction and full distribution. |
 | `ClairicDateEstimate` | `estimate` | Date point prediction and full distribution. |
 | `ClairicForecast` | `forecast` | Numeric forecast arrays and per-step distributions. |
 | Nullable supported fields | Same native field | Native `null` remains `None`; guesses never replace missing values. |
 
-Nested objects other than the distribution types, booleans, enums, non-null unions, arbitrary JSON Schema
-constraints, nullable list items and integer lists are unsupported. Clairic's `integer` flag applies to
-scalar numbers and durations; `list[int]` is rejected because the provider does not guarantee integer
-list values. Unsupported field schemas raise [`UserError`][pydantic_ai.exceptions.UserError] before HTTP.
+Nested objects other than the distribution types, integer and non-string enums, non-null unions, arbitrary
+JSON Schema constraints and nullable list items are unsupported. Clairic's `integer` flag applies to scalar
+numbers, numeric durations and number lists. Cloudflare's `compute` field type is not exposed yet:
+[#17824](https://github.com/pydantic/pydantic-ai/issues/17824) tracks it. Unsupported field schemas raise
+[`UserError`][pydantic_ai.exceptions.UserError] before HTTP.
 A required scalar receiving `null` enters normal output-validation retries; use nullable fields for
 information that may be absent.
 

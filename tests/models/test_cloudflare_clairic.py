@@ -5,7 +5,7 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 from unittest.mock import AsyncMock, PropertyMock, patch
 
 import httpx2
@@ -22,6 +22,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     AudioUrl,
+    CachePoint,
     DocumentUrl,
     ModelMessage,
     ModelRequest,
@@ -29,6 +30,7 @@ from pydantic_ai.messages import (
     RetryFeedbackPart,
     RetryInfo,
     SystemPromptPart,
+    TextContent,
     TextPart,
     ThinkingPart,
     ToolCallPart,
@@ -240,13 +242,11 @@ async def test_aliases_map_without_collisions(alias: str):
 @pytest.mark.parametrize(
     'schema',
     [
-        {'type': 'boolean'},
         {'type': 'object', 'properties': {'nested': {'type': 'string'}}},
-        {'type': 'string', 'enum': ['a', 'b']},
+        {'type': 'integer', 'enum': [1, 2]},
         {'type': 'integer', 'minimum': 0},
         {'type': 'string', 'pattern': 'a+'},
         {'type': 'string', 'format': 'uuid'},
-        {'type': 'array', 'items': {'type': 'integer'}},
         {'type': 'array', 'items': {'type': 'boolean'}},
         {'type': 'array', 'items': {'type': 'string', 'format': 'time'}},
         {'type': 'array'},
@@ -526,6 +526,25 @@ async def test_unsupported_prompt_content_rejected_before_http():
             params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
         )
     assert captured.requests == []
+
+
+async def test_cache_points_are_dropped_and_text_content_is_sent_as_text():
+    """Clairic has no prompt caching, so a `CachePoint` is dropped; `TextContent` is text with metadata, so it is sent."""
+    answers: dict[str, object] = {
+        'x': {'type': 'text', 'value': 'alpha', 'span': [0, 5], 'guess': 'alpha', 'p_null': 0.01, 'confidence': 0.99}
+    }
+    captured = mock_model(answers)
+    prompt = ['alpha', CachePoint(), TextContent('beta', metadata={'source': 'crm'})]
+    await captured.model.request(
+        [ModelRequest(parts=[UserPromptPart(prompt)])],
+        None,
+        params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+    )
+    [request] = captured.requests
+    assert json.loads(json.loads(request.content)['state']) == [
+        {'role': 'user', 'content': 'alpha'},
+        {'role': 'user', 'content': 'beta'},
+    ]
 
 
 async def test_native_request_requires_output_object():
@@ -1217,6 +1236,30 @@ async def test_live_pdf_document_input(document_content: BinaryContent, request_
 def _sent_fields(body: dict[str, JsonValue]) -> dict[str, dict[str, JsonValue]]:
     """The `fields` an outbound request body carried."""
     return TypeAdapter(dict[str, dict[str, JsonValue]]).validate_python(body['fields'])
+
+
+@pytest.mark.vcr()
+async def test_live_boolean_enum_and_integer_list(request_capture: RequestCapture):
+    """`bool`, a string `Literal` and `list[int]` map to the `boolean`, `enum` and integer `list` fields Cloudflare accepts."""
+
+    class Order(BaseModel):
+        paid: bool
+        status: Literal['pending', 'shipped', 'delivered']
+        quantities: list[int]
+
+    model = live_model(http_client=request_capture.http_client(timeout=120))
+    result = await Agent(model, output_type=Order).run(
+        'Invoice 7. Paid: yes. Status: shipped. Order quantities: 3, 5 and 8.'
+    )
+    fields = _sent_fields(request_capture.body('/ai/run/@cf/cloudflare/clairic'))
+    assert {
+        name: {key: value for key, value in spec.items() if key != 'instructions'} for name, spec in fields.items()
+    } == {
+        'paid': {'type': 'boolean'},
+        'status': {'type': 'enum', 'enum': ['pending', 'shipped', 'delivered']},
+        'quantities': {'type': 'list', 'items': 'number', 'integer': True},
+    }
+    assert result.output == Order(paid=True, status='shipped', quantities=[3, 5, 8])
 
 
 @pytest.mark.vcr()

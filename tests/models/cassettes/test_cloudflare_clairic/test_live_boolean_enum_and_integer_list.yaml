@@ -1,0 +1,132 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://api.cloudflare.com/client/v4/accounts/ACCOUNT/ai/run/@cf/cloudflare/clairic
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "420"
+      content-type:
+      - application/json
+      host:
+      - api.cloudflare.com
+    body:
+      type: json
+      content:
+        model: clairic
+        state: "Invoice 7. Paid: yes. Status: shipped. Order quantities: 3, 5 and 8."
+        fields:
+          paid:
+            type: boolean
+            instructions: "Field: paid"
+          status:
+            type: enum
+            enum:
+            - pending
+            - shipped
+            - delivered
+            instructions: "Field: status"
+          quantities:
+            type: list
+            items: number
+            integer: true
+            instructions: "Field: quantities"
+        options:
+          return_state_text: true
+          include_quantiles: false
+  response:
+    status: 200
+    headers:
+      api-version:
+      - 2026-10-01.epoch
+      cache-control:
+      - no-store
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        result:
+          model: clairic-27b
+          answers:
+            paid:
+              type: boolean
+              value: true
+              valid: true
+              complete: true
+              decoder: parallel-ar-json-scalar-v1
+              tokens: 2
+              raw: "true"
+              span: null
+              p_null: 0.00010888343011023548
+              p_null_method: ar_first_token_null_probability
+              confidence: 0.9997675959037476
+              log_probability: -0.0002324311062693596
+              confidence_method: ar_sequence_probability
+            status:
+              type: enum
+              value: shipped
+              valid: true
+              complete: true
+              decoder: parallel-ar-json-scalar-v1
+              tokens: 5
+              raw: "\"shipped\""
+              span:
+              - 30
+              - 37
+              p_null: 7.658114747499321e-9
+              p_null_method: ar_first_token_null_probability
+              confidence: 0.9999980926550052
+              log_probability: -1.9073468138230965e-6
+              confidence_method: ar_sequence_probability
+              span_method: unique_literal_match
+            quantities:
+              type: list
+              value:
+              - 3
+              - 5
+              - 8
+              confidences:
+              - 0.9998798514142084
+              - 0.999831347281431
+              - 0.9998244355256716
+              confidence: 0.9994942413346664
+              valid: true
+              complete: true
+              p_null: 7.4104513521531005e-6
+              p_null_method: first_item_null_probability
+              p_nulls:
+              - 7.4104513521531005e-6
+              - 0.00004264208846251801
+              - 0.000025863561388219626
+              log_probability: -0.0005058866043867738
+              confidence_method: ar_sequence_probability
+              spans:
+              - - 57
+                - 58
+              - - 60
+                - 61
+              - - 66
+                - 67
+          truncated: false
+          usage:
+            state_tokens: 24
+            image_tokens: 0
+            schema_tokens: 710
+            input_tokens: 950
+            output_tokens: 23
+            passes: 5
+          state_text: "Invoice 7. Paid: yes. Status: shipped. Order quantities: 3, 5 and 8."
+        success: true
+        errors: []
+        messages: []
+  recorded_at: 2026-12-14T16:00:22.205398+00:00

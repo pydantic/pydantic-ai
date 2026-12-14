@@ -18,6 +18,7 @@ from .._ssrf import DownloadTooLargeError
 from ..exceptions import ModelRequestRejectedError, UnexpectedModelBehavior, UserError
 from ..messages import (
     BinaryContent,
+    CachePoint,
     DocumentUrl,
     ImageUrl,
     InstructionPart,
@@ -27,6 +28,7 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     SystemPromptPart,
+    TextContent,
     TextPart,
     UserContent,
     UserPromptPart,
@@ -278,6 +280,8 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> tuple[ModelSettings | None, ModelRequestParameters]:
+        # The profile alone is not enough: for a plain `BaseModel` output type the agent leaves `allow_text_output`
+        # on, and the base check then refuses the textless profile before the request is built.
         if model_request_parameters.output_object is not None and model_request_parameters.output_mode in (
             'auto',
             'native',
@@ -557,6 +561,11 @@ def _add_text(state: _ClairicState, role: str, text: str) -> None:
 async def _add_user_content(state: _ClairicState, item: UserContent) -> None:
     if isinstance(item, str):
         _add_text(state, 'user', item)
+    elif isinstance(item, TextContent):
+        _add_text(state, 'user', item.content)
+    elif isinstance(item, CachePoint):
+        # Clairic has no prompt caching, so the marker is dropped, as the `CachePoint` docstring promises.
+        pass
     elif isinstance(item, (BinaryContent, ImageUrl, DocumentUrl)):
         media = await _clairic_media(state.model_name, item, used_bytes=state.media_bytes)
         state.media_bytes += _base64_size(len(media.data))
@@ -676,18 +685,45 @@ def _unwrap_nullable(schema: dict[str, JsonValue], controls: dict[str, JsonValue
 
 def _list_spec(items: dict[str, JsonValue], name: str) -> dict[str, JsonValue]:
     item_spec = _clairic_field(items, name)
+    if item_spec == {'type': 'number', 'integer': True}:
+        # An integer number list, accepted live on 2026-12-14: the answer was `[3, 5, 8]` for an `integer` list.
+        return {'type': 'list', 'items': 'number', 'integer': True}
     if 'anyOf' in items or item_spec.keys() != {'type'} or item_spec['type'] not in ('text', 'number', 'date'):
         raise UserError(f'Cloudflare Clairic requires text, float or date list items for field {name!r}.')
     return {'type': 'list', 'items': item_spec['type']}
 
 
+def _choice_spec(schema: dict[str, JsonValue], name: str) -> dict[str, JsonValue] | None:
+    """The native `boolean` or `enum` field of a `bool` or a string choice, or `None` for any other schema."""
+    if schema.get('type') == 'boolean':
+        return {'type': 'boolean'}
+    if 'enum' not in schema:
+        return None
+    allowed = schema['enum']
+    if not isinstance(allowed, list) or schema.get('type') != 'string' or 'format' in schema:
+        raise UserError(f'Cloudflare Clairic supports only string enums for field {name!r}.')
+    # Cloudflare's `enum` field takes the allowed values in `enum`; accepted live on 2026-12-14.
+    return {'type': 'enum', 'enum': allowed}
+
+
 def _scalar_spec(schema: dict[str, JsonValue], name: str) -> dict[str, JsonValue]:
     """The native field of a Python scalar or list, before any `ClairicField` controls."""
-    unsupported = set(schema) - {'type', 'title', 'description', 'default', 'format', 'items', 'x-cloudflare-clairic'}
+    unsupported = set(schema) - {
+        'type',
+        'title',
+        'description',
+        'default',
+        'format',
+        'items',
+        'enum',
+        'x-cloudflare-clairic',
+    }
     if unsupported:
         raise UserError(f'Unsupported Cloudflare Clairic schema keywords for field {name!r}: {sorted(unsupported)}.')
     field_type = schema.get('type')
     text_format = schema.get('format')
+    if (choice := _choice_spec(schema, name)) is not None:
+        return choice
     if field_type == 'string' and text_format in (None, 'date', 'time', 'date-time', 'duration'):
         spec: dict[str, JsonValue] = {
             'type': 'text' if text_format is None else 'datetime' if text_format == 'date-time' else text_format

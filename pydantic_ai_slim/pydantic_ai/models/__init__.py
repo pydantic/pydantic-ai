@@ -4507,8 +4507,6 @@ async def download_item(
     item: FileUrl,
     data_format: Literal['bytes'],
     type_format: Literal['mime', 'extension'] = 'mime',
-    *,
-    max_bytes: int | None = None,
 ) -> DownloadedItem[bytes]: ...
 
 
@@ -4517,8 +4515,6 @@ async def download_item(
     item: FileUrl,
     data_format: Literal['base64', 'base64_uri', 'text'],
     type_format: Literal['mime', 'extension'] = 'mime',
-    *,
-    max_bytes: int | None = None,
 ) -> DownloadedItem[str]: ...
 
 
@@ -4526,8 +4522,6 @@ async def download_item(
     item: FileUrl,
     data_format: Literal['bytes', 'base64', 'base64_uri', 'text'] = 'bytes',
     type_format: Literal['mime', 'extension'] = 'mime',
-    *,
-    max_bytes: int | None = None,
 ) -> DownloadedItem[str] | DownloadedItem[bytes]:
     """Download an item by URL and return the content as a bytes object or a (base64-encoded) string.
 
@@ -4536,7 +4530,7 @@ async def download_item(
     - Private/internal IP addresses are blocked by default
     - Cloud metadata endpoints (169.254.169.254) are always blocked
     - Hostnames are resolved before requests to prevent DNS rebinding
-    - Response bodies are limited to 50 MiB, or `max_bytes` when lower, and the files downloaded for one model or image generation request, or
+    - Response bodies are limited to 50 MiB, and the files downloaded for one model or image generation request, or
       for one realtime session's seeded history or tool result, to 500 MiB in total
 
     Set `item.force_download='allow-local'` to allow private IP addresses.
@@ -4551,20 +4545,18 @@ async def download_item(
         type_format: The format to return the media type in:
             - `mime`: The media type as a MIME type.
             - `extension`: The media type as an extension.
-        max_bytes: Maximum response body size in bytes. Defaults to 50 MiB; a larger value has no effect.
 
     Raises:
         UserError: If the URL points to a YouTube video.
         ValueError: If the URL uses an unsupported protocol or targets a private/internal
-            IP address (unless allow-local is set), the body exceeds 50 MiB or `max_bytes`, or the downloads of one model
+            IP address (unless allow-local is set), the body exceeds 50 MiB, or the downloads of one model
             request exceed 500 MiB in total.
     """
-    if isinstance(item, VideoUrl) and item.is_youtube:
-        raise UserError('Downloading YouTube videos is not supported.')
+    return await _download_file(item, data_format, type_format, max_bytes=None)
 
-    allow_local = item.force_download == 'allow-local'
-    response = await _download_within_request_budget(item.url, allow_local=allow_local, max_bytes=max_bytes)
 
+def _downloaded_media_type(item: FileUrl, response: httpx2.Response) -> str:
+    """The media type of a downloaded file: the caller's, else the server's, else the one the URL implies."""
     # A media type the caller passed explicitly is the only way to correct a wrong server type, so it wins.
     media_type = item._media_type or None  # pyright: ignore[reportPrivateUsage]
     if media_type is not None:
@@ -4582,6 +4574,24 @@ async def download_item(
             media_type = item.media_type
         else:
             media_type = content_type
+    return media_type
+
+
+async def _download_file(
+    item: FileUrl,
+    data_format: Literal['bytes', 'base64', 'base64_uri', 'text'],
+    type_format: Literal['mime', 'extension'],
+    *,
+    max_bytes: int | None,
+) -> DownloadedItem[str] | DownloadedItem[bytes]:
+    """Download `item` within the per-file limit, which `max_bytes` can lower."""
+    if isinstance(item, VideoUrl) and item.is_youtube:
+        raise UserError('Downloading YouTube videos is not supported.')
+
+    allow_local = item.force_download == 'allow-local'
+    response = await _download_within_request_budget(item.url, allow_local=allow_local, max_bytes=max_bytes)
+
+    media_type = _downloaded_media_type(item, response)
 
     data_type = media_type
     if type_format == 'extension':
@@ -4636,7 +4646,7 @@ async def _download_item(  # pyright: ignore[reportUnusedFunction]
             'File URLs must be downloaded within a per-request download budget; '
             'open one with `_open_request_download_budget()`.'
         )
-    return await download_item(item, data_format, type_format, max_bytes=max_bytes)
+    return await _download_file(item, data_format, type_format, max_bytes=max_bytes)
 
 
 @cache

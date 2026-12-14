@@ -111,7 +111,7 @@ async def test_download_item_rejects_oversized_body(
 
 
 async def test_download_item_max_bytes_lowers_the_file_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`max_bytes` lowers the per-file limit, also inside a request's budget, and never raises it past the default."""
+    """The library's own `max_bytes` lowers the per-file limit, inside a request's budget, and never raises it past the default."""
     url = ImageUrl(url='https://93.184.215.14/image.png', media_type='image/png')
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -119,16 +119,15 @@ async def test_download_item_max_bytes_lowers_the_file_limit(monkeypatch: pytest
 
     mock_downloads(monkeypatch, handle_request)
 
-    assert (await download_item(url, data_format='bytes', max_bytes=2048))['data'] == b'x' * 1024
-    with pytest.raises(ValueError, match='maximum size of 512 bytes'):
-        await download_item(url, data_format='bytes', max_bytes=512)
-    with _open_request_download_budget(), pytest.raises(ValueError, match='maximum size of 512 bytes'):
-        await _download_item(url, data_format='bytes', max_bytes=512)
-    with (
-        patch('pydantic_ai.models._MAX_FILE_URL_DOWNLOAD_BYTES', 256),
-        pytest.raises(ValueError, match='maximum size of 256 bytes'),
-    ):
-        await download_item(url, data_format='bytes', max_bytes=2048)
+    with _open_request_download_budget():
+        assert (await _download_item(url, data_format='bytes', max_bytes=2048))['data'] == b'x' * 1024
+        with pytest.raises(ValueError, match='maximum size of 512 bytes'):
+            await _download_item(url, data_format='bytes', max_bytes=512)
+        with (
+            patch('pydantic_ai.models._MAX_FILE_URL_DOWNLOAD_BYTES', 256),
+            pytest.raises(ValueError, match='maximum size of 256 bytes'),
+        ):
+            await _download_item(url, data_format='bytes', max_bytes=2048)
 
 
 def _serve_text_files(monkeypatch: pytest.MonkeyPatch, size: int) -> list[str]:
