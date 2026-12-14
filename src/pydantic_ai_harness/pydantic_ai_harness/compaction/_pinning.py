@@ -1,8 +1,9 @@
 """Pin contract: mark message content that every shipped compaction strategy must preserve.
 
-A *pin* is a lightweight, harness-side convention: content marked with model-invisible
-`TextContent.metadata` that compaction treats as load-bearing -- it is never summarized away or
-dropped, and if a strategy would have discarded it, the strategy re-injects it verbatim.
+A *pin* is a lightweight, harness-side convention that compaction treats as load-bearing: a user
+pin is content marked with model-invisible `TextContent.metadata`, and a tool or model pin is a
+`PinnedPart`, identified by its type. A pin is never summarized away or dropped, and if a strategy
+would have discarded it, the strategy re-injects it verbatim.
 Planning's plan does not need pinning because it is re-injected ephemerally every request in
 `wrap_model_request`; the motivating consumers here are durable task state and a scratchpad the
 model wants guaranteed to ride along.
