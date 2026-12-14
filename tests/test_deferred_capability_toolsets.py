@@ -334,29 +334,27 @@ async def test_a_failure_in_an_exception_group_is_described_by_its_first_leaf() 
     assert probe.enters == 0
 
 
-async def test_a_failure_listing_another_toolset_during_a_load_propagates_instead_of_failing_the_load() -> None:
-    """Naming the revealed tools lists every toolset of the run, but only the capability's own setup is its load.
+async def test_a_failure_listing_the_tools_a_load_reveals_fails_the_load() -> None:
+    """The filtered listing after the toolsets are entered can reach the network again, so it fails the load like the first."""
 
-    An always-on toolset that fails to list its tools there fails the run as it would at any other step, instead of
-    being reported to the model as the capability's failed load.
-    """
+    class RelistFails(_Probe):
+        def __init__(self) -> None:
+            super().__init__()
+            self.listings = 0
 
-    class FailsOnceBillingIsLoaded(FunctionToolset[Any]):
         async def get_tools(self, ctx: RunContext[Any]):
-            if 'billing' in ctx.loaded_capability_ids:
-                raise RuntimeError('listing the always-on server failed')
+            self.listings += 1
+            if self.listings % 2 == 0:
+                raise RuntimeError('401 Unauthorized for url https://mcp.example/?token=sekret')
             return await super().get_tools(ctx)
 
-    probe = _Probe()
-    agent = Agent(
-        FunctionModel(_loads_then_calls), toolsets=[FailsOnceBillingIsLoaded()], capabilities=[_billing(probe)]
-    )
+    probe = RelistFails()
+    result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe)]).run('hi')
 
-    with pytest.raises(RuntimeError, match='listing the always-on server failed'):
-        await agent.run('hi')
-
-    # The capability's toolset was entered by the load, and exits with the run.
-    assert (probe.enters, probe.exits) == (1, 1)
+    assert "Couldn't load capability 'billing'" in str(result.output)
+    assert '(RuntimeError)' in str(result.output)
+    assert 'sekret' not in str(result.output)
+    assert probe.enters == probe.exits
 
 
 async def test_a_toolset_whose_exit_fails_during_a_failed_load_does_not_mask_the_load_error() -> None:
