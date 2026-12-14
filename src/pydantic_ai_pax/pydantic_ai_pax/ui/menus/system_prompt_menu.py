@@ -66,17 +66,18 @@ def sent_instructions(messages: Sequence[ModelMessage]) -> str | None:
 def _system_prompts(messages: Sequence[ModelMessage]) -> list[str]:
     """The system prompt parts the last request in `messages` was sent with, in history order.
 
-    The first request's leading parts are the standing prompt, which a compaction keeps; another part counts from
-    the latest compaction on, and a `'request'`-scoped one only in its own request.
+    The opening requests' leading parts are the standing prompt, which a compaction keeps; another part counts from
+    the latest compaction on, and a `'request'`-scoped one only in its own request, adjacent requests counted as one.
     """
     standing = _standing_prompt(messages)
     parts = [(part, message) for message in messages for part in message.parts]
     compacted = max((i for i, (part, _) in enumerate(parts) if _compacts(part)), default=-1)
+    latest = list(takewhile(lambda m: isinstance(m, ModelRequest), reversed(messages)))
     later = [
         part
         for part, message in parts[compacted + 1 :]
         if isinstance(part, SystemPromptPart)
-        and (part.scope == 'conversation' or message is messages[-1])
+        and (part.scope == 'conversation' or any(message is request for request in latest))
         and not any(part is kept for kept in standing)
     ]
     return [part.content for part in [*standing, *later]]
