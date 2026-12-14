@@ -150,7 +150,7 @@ class SessionTracing(AbstractCapability[None]):
             del self._turns[session_id]
 
     def _announce(self, root: Span, session_id: str, email: str | None) -> None:
-        """Log the root's identity now: a span is exported only when it ends, at exit or after `ROOT_LIFETIME`."""
+        """Log the root's identity now: a span is exported only when it ends, which may be only at exit."""
         with parent_span(root):
             # `tags=`, not a `logfire.tags` attribute, which `log` would serialize to a JSON string.
             self.instance.log(

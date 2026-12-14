@@ -896,9 +896,10 @@ port today, so the panel opens the live view in a window beside the web UI. The 
 Agent runs and UI records nest under a `Pax session` root whose
 `agent_session_id` is the saved conversation ID. Leaving a conversation, with
 `/clear`, `/new` or `/resume`, or closing its live session, ends its root unless
-another live session holds it, so it is exported at once; resuming it later opens a new root under the ended one, in the same trace, until
-`ROOT_LIFETIME`. Unloading the plugin ends its roots; reloading starts new traces
-with the same saved conversation IDs. A root is exported only when it ends, so a
+another live session holds it, so it is exported at once; resuming it later
+opens a new root under the ended one, in the same trace, until `ROOT_LIFETIME`.
+Unloading the plugin ends its roots; reloading starts new traces with the same
+saved conversation IDs. A root is exported only when it ends, so a
 `Pax session opened` log under it carries its `agent_session_id` and email
 from the start. With `--resume`, the root opens before the conversation is
 chosen, so it is logged again with the saved ID once startup selects it.

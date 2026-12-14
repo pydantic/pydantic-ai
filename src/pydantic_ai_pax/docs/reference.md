@@ -4905,9 +4905,10 @@ Agent runs and recorded UI interactions nest under a `Pax session` root span.
 Its `agent_session_id` attribute is the saved conversation ID.
 `/clear` selects a new root; `/resume` returns to that conversation's root if it
 was already opened by this plugin instance. Closing a live session ends its
-conversation's root, unless another live session holds it. Unloading the plugin ends its roots;
-reloading starts new traces with the same saved conversation IDs. A span is only
-exported when it ends, which a root does at exit, so each root also gets a
+conversation's root, unless another live session holds it. Unloading the plugin
+ends its roots; reloading starts new traces with the same saved conversation
+IDs. A span is only exported when it ends, which for a root may be only at exit,
+so each root also gets a
 `Pax session opened` log right away, carrying the same `agent_session_id` and
 email: query that to find a session that is still running. With `--resume`, the
 log is repeated with the saved ID as soon as startup picks the conversation.
