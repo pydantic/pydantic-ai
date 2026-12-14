@@ -1450,7 +1450,7 @@ steer: decide\
                 tool_def: ToolDefinition,
                 args: ValidatedToolArgs,
                 error: Exception,
-            ) -> Any:
+            ) -> object:
                 assert isinstance(error, UnexpectedModelBehavior) and isinstance(error.__cause__, ModelRetry)
                 raise ToolFailed(f'gave up: {error.__cause__.message}') from error
 
