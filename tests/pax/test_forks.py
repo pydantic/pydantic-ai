@@ -543,7 +543,10 @@ class Script:
 async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_diff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A fork saving mid-turn must not prune the foreground's pending write: its reloaded turn still carries the diff."""
+    """A fork saving mid-turn must not prune the foreground's pending write: its reloaded turn still carries the diff.
+
+    Not a VCR test: `FunctionModel` drives the turn, with no provider request to record.
+    """
     monkeypatch.chdir(tmp_path)
     (tmp_path / 'a.py').write_text('b\n', encoding='utf-8')
     output = io.StringIO()
@@ -561,9 +564,8 @@ async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_
     class ForkSave(AbstractCapability[None]):
         async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
             # The fork's save lands while the foreground's write is announced but uncommitted.
-            if isinstance(event, FileChangeRequestedEvent):
-                if self.child is not None and self.child.write_diffs is not None:
-                    self.child.write_diffs.commit(self.child.messages)
+            if isinstance(event, FileChangeRequestedEvent) and self.child and self.child.write_diffs:
+                self.child.write_diffs.commit(self.child.messages)
 
         child: Session[None, str] | None = None
 
@@ -603,7 +605,7 @@ async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.tool_call_id == 'w1'
     ]
-    # Live results stay unstamped (telemetry-safe); the committed cache carries the diff for transcripts.
+    # The live result carries no diff; the committed entries hold it for transcripts.
     assert return_part.metadata is None
     assert shell.session.write_diffs is not None
     assert 'w1' in shell.session.write_diffs.committed_entries()

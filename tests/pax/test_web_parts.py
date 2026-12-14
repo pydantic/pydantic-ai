@@ -391,7 +391,10 @@ def test_a_reloaded_edit_without_a_diff() -> None:
 
 
 def test_a_reloaded_write_overwrite_shows_the_live_diff(make_web: MakeWeb) -> None:
-    """A reloaded `write_file` overwrite shows the live diff, rebuilt from the side store when the saved history carries none."""
+    """A reloaded `write_file` overwrite shows the live diff, rebuilt from the side store when the saved history carries none.
+
+    Not a VCR test: `FunctionModel` drives the turn, with no provider request to record.
+    """
     Path('a.py').write_text('b\n', encoding='utf-8')
 
     async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -477,7 +480,10 @@ def test_a_reloaded_write_overwrite_shows_the_live_diff(make_web: MakeWeb) -> No
 
 
 def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web: MakeWeb) -> None:
-    """A huge `write_file` overwrite persists the bounded, truncated live diff rather than an unbounded one."""
+    """A huge `write_file` overwrite persists the bounded, truncated live diff rather than an unbounded one.
+
+    Not a VCR test: `FunctionModel` drives the turn, with no provider request to record.
+    """
     # Over `_MAX_DIFF_LINE_PAIRS` (65_536) line pairs so `unified_diff` returns headers only with `truncated=True`.
     Path('big.py').write_text('old\n' * 300, encoding='utf-8')
     replacement = 'new\n' * 300
