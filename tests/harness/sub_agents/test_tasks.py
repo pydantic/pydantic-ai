@@ -2325,7 +2325,7 @@ async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path, 
     # Left running by a process that has exited.
     interrupted = tmp_path / f'{gone}.json'
     saved = {**json.loads(interrupted.read_text()), 'status': 'running'}
-    interrupted.write_text(json.dumps({**saved, 'owner_pid': None}))
+    interrupted.write_text(json.dumps({**saved, 'owner_pid': 2**22 + 12345}))
     # Still run by this live process, which keeps saving it.
     live = 'd' * 32
     (tmp_path / f'{live}.json').write_text(
