@@ -451,6 +451,7 @@ def sent_cells(session: Session[None, str]) -> list[MontyCellPart]:
 
 
 async def test_a_cell_waits_for_a_turn_that_starts(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A turn whose setup fails keeps the cells; not a VCR test, as it fails before any provider request."""
     asker = Asker('x')
     shell = monty_shell(workspace, asker)
     await shell.commands.execute_async('/monty x = 41')
