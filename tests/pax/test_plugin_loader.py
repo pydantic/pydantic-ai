@@ -1387,6 +1387,27 @@ async def test_sessions_loading_one_drop_in_keep_their_own_modules(tmp_path: Pat
     assert not drop_in_modules(before)
 
 
+async def test_a_process_scoped_drop_in_keeps_its_modules_until_its_last_session_closes(tmp_path: Path) -> None:
+    """Not a VCR test: loading drop-in plugins and closing sessions makes no model request."""
+    before = set(sys.modules)
+    a, b = two_sessions(tmp_path)
+    package = a.store.plugins_dir / 'shared'
+    package.mkdir()
+    (package / '__init__.py').write_text(
+        SHARED_PACKAGE.replace('class Shared(Plugin):', "class Shared(Plugin):\n    scope = 'process'\n")
+    )
+    (package / 'helper.py').write_text('class Marker:\n    pass\n')
+    await a.loader.load_all()
+    await b.loader.load_all()
+    modules = drop_in_modules(before)
+    assert len({name.partition('.')[0] for name in modules}) == 1, 'built once, so imported once'
+    await a.loader.close('exit')
+    assert drop_in_modules(before) == modules
+    await b.loader.close('eof')
+    assert 'same helper' in b.text
+    assert not drop_in_modules(before)
+
+
 async def test_a_drop_in_failing_to_load_leaves_no_modules(tmp_path: Path) -> None:
     """Neither a package failing mid-import nor a drop-in failing to start leaves modules behind.
 
