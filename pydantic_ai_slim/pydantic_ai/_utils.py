@@ -1189,9 +1189,8 @@ def _update_mapped_json_schema_refs(s: dict[str, Any] | bool, name_mapping: dict
         ref = s['$ref']
         if ref.startswith('#/$defs/'):  # pragma: no branch
             original_name = ref[8:]  # Remove '#/$defs/'
-            if (new_name := name_mapping.get(original_name)) is not None:
-                # The new name can hold a `%` from a `title`, and resolving the `$ref` percent-decodes it.
-                s['$ref'] = '#/$defs/' + new_name.replace('%', '%25')
+            new_name = name_mapping.get(original_name, original_name)
+            s['$ref'] = f'#/$defs/{new_name}'
 
     for subschema in iter_subschemas(s):
         _update_mapped_json_schema_refs(subschema, name_mapping)
@@ -1203,6 +1202,8 @@ def _unique_def_name(name: str, schema: dict[str, Any], all_defs: dict[str, dict
     if title := schema.get('title'):
         new_name = f'{title}_{name}'
 
+    # The name is written into a `$ref`, which resolving percent-decodes, so it holds no `%` (a `title` can).
+    new_name = new_name.replace('%', '_')
     i = 1
     original_new_name = new_name
     new_name = f'{new_name}_{i}'

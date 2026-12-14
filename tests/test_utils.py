@@ -24,7 +24,7 @@ import pytest
 
 import pydantic_ai._utils as utils_module
 from pydantic_ai import Agent, UserError
-from pydantic_ai._json_schema import resolve_json_pointer
+from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer, resolve_json_pointer
 from pydantic_ai._utils import (
     UNSET,
     PeekableAsyncStream,
@@ -1088,8 +1088,11 @@ def test_merge_json_schema_defs_internal_refs_in_renamed_defs():
     )
 
 
-def test_merge_json_schema_defs_renamed_ref_escapes_percent_from_title():
-    """The new name holds a `%` from the `title`, so the `$ref` written for it escapes it and resolves to the new name."""
+def test_merge_json_schema_defs_renamed_def_name_has_no_percent():
+    """A renamed definition's name comes from a `title` that can hold a `%`, and the `$ref` written for it is percent-decoded when resolved.
+
+    Unit test: `merge_json_schema_defs` writes the key and the `$ref` before any request is built.
+    """
 
     def schema(title: str, item_type: str) -> dict[str, Any]:
         return {
@@ -1099,11 +1102,22 @@ def test_merge_json_schema_defs_renamed_ref_escapes_percent_from_title():
             'title': title,
         }
 
-    rewritten_schemas, all_defs = merge_json_schema_defs([schema('First', 'string'), schema('10%Cash', 'integer')])
+    rewritten_schemas, all_defs = merge_json_schema_defs(
+        [schema('First', 'string'), schema('10%Cash', 'integer'), schema('Plain', 'number')]
+    )
 
-    assert rewritten_schemas[1]['properties']['item'] == snapshot({'$ref': '#/$defs/10%25Cash_Item_1'})
-    assert resolve_json_pointer({'$defs': all_defs}, '#/$defs/10%25Cash_Item_1') == all_defs['10%Cash_Item_1']
-    assert all_defs['10%Cash_Item_1'] == snapshot({'type': 'object', 'properties': {'v': {'type': 'integer'}}})
+    assert sorted(all_defs) == snapshot(['10_Cash_Item_1', 'Item', 'Plain_Item_1'])
+    assert [s['properties']['item']['$ref'] for s in rewritten_schemas] == snapshot(
+        ['#/$defs/Item', '#/$defs/10_Cash_Item_1', '#/$defs/Plain_Item_1']
+    )
+    for rewritten in rewritten_schemas:
+        ref = rewritten['properties']['item']['$ref']
+        assert resolve_json_pointer({'$defs': all_defs}, ref) == all_defs[ref.removeprefix('#/$defs/')]
+
+    inlined = InlineDefsJsonSchemaTransformer({'anyOf': rewritten_schemas, '$defs': all_defs}).walk()
+    assert [member['properties']['item']['properties']['v']['type'] for member in inlined['anyOf']] == snapshot(
+        ['string', 'integer', 'number']
+    )
 
 
 def test_merge_json_schema_defs_non_renamed_def_refs_renamed_def():
