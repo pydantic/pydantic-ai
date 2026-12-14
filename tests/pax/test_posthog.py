@@ -460,7 +460,7 @@ def test_menu_validates_resets_and_flags_a_missing_key() -> None:
     assert rows['key'].note == '' and source.current(rows['key']) == KEY
     assert source.reset(rows['key']).startswith('PostHog no longer uses a /keys entry')
     assert source.current(rows['key']) == '(none)' and KEY in api_keys.load_keys(), 'the key itself stays in /keys'
-    save_codex_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
+    save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     api_keys.delete_key(name=KEY)
     assert {row.key: row for row in source.rows()}['key'].note == 'needs a key'
     browser = PostHogSource(PluginHost[None](name='posthog', console=Console(), settings={'auth': 'browser'}))

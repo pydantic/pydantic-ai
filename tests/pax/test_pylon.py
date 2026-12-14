@@ -401,7 +401,7 @@ class TestSettingsMenu:
 
     async def test_settings_saved_elsewhere_reach_the_next_run(self) -> None:
         api_keys.save_key(name='SHARED_PYLON', value='secret')
-        save_codex_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
+        save_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
         loaded = make_plugin()
         loaded.host.save_settings(pylon.PylonSettings(read_only=False))
         assert not (await built(loaded)).read_only
