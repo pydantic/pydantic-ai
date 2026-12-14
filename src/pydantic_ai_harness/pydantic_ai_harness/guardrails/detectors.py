@@ -346,7 +346,8 @@ def _redact_once(
         length += start - kept
         piece = text[start:end] if out is None else out
         parts.append(piece)
-        spans.append((length, length + len(piece)))
+        if piece:
+            spans.append((length, length + len(piece)))
         length += len(piece)
         kept = end
     return ''.join(parts) + text[kept:], spans

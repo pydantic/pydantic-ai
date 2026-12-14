@@ -635,6 +635,11 @@ class TestUnicodeEvasion:
         """A pattern that matches the placeholder's own text must not nest placeholders on a later pass."""
         assert secret_data(only=['jwt'], extra={'word': pattern})('hello').replacement == expected
 
+    def test_an_empty_placeholder_leaves_no_opaque_gap(self):
+        """Deleting `X` joins `secret`, which the next pass must still see across the deletion point."""
+        detector = secret_data(only=['jwt'], extra={'x': 'X', 'word': 'secret'}, placeholder='')
+        assert detector('secXret').replacement == ''
+
     def test_an_empty_match_is_not_redacted(self):
         assert secret_data(only=[], extra={'empty': 'q*'})('abc').action == 'allow'
 
