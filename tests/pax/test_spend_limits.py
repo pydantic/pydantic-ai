@@ -10,9 +10,10 @@ from rich.console import Console
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.spend_limits import SpendLimitExceeded, SpendLimits, UnpricedModelError, UnpricedModelWarning
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session, chat
 from pydantic_ai_pax.app import create_stock_agent
@@ -24,6 +25,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, TurnEnd, TurnStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.rendering.status import Status
 from tests.pax.menu_script import Script, pick, typed
@@ -331,3 +333,41 @@ async def test_configure_opens_the_settings_menu(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
     assert await plugin.configure() == 'Saved Budgets.'
     assert saved == [{'budgets': [{'window': 'conversation', 'usd': '2'}]}]
+
+
+async def test_a_delegated_task_is_not_charged_to_the_run_that_started_it(tmp_path: Path) -> None:
+    # Pins a known limit: `delegate_task` starts its own run and conversation, which harness keys budgets by.
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        yield REPLY
+        first = messages[0]
+        assert isinstance(first, ModelRequest)
+        prompt = next(part.content for part in first.parts if isinstance(part, UserPromptPart))
+        if prompt == 'parent' and len(messages) == 1:
+            yield {0: DeltaToolCall(name='delegate_task', json_args='{"agent_name":"self","task":"child"}')}
+
+    # A run is checked before each request: after the parent's first and the child's, $0.0203 would stop the
+    # parent's second if they shared a counter, but the parent's own $0.0101 lets it through.
+    limits = SpendLimits[None].from_spec(budgets=[{'window': 'run', 'usd': '0.015'}])
+    shell = create_shell(
+        create_stock_agent(FunctionModel(stream_function=stream, model_name=PRICED)),
+        deps=None,
+        plugins=[Coder(repo_context=False), limits],
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        load_plugins=False,
+    )
+    try:
+        async with shell.tasks.router.opened(view=shell.tasks):
+            shell.session.delegations = shell.tasks.owner
+            ended = await shell.run_turn(TurnStart(text='parent'), headless=True)
+        assert ended.outcome == 'completed', ended.error
+        [record] = shell.tasks.records()
+        assert record.status == 'finished'
+    finally:
+        shell.session.delegations = None
+        await shell.close('exit')
