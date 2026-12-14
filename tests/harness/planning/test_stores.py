@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
@@ -35,7 +35,7 @@ StoreFactory = Callable[[PlanEventEmitter | None], PlanStore]
 
 
 @asynccontextmanager
-async def _durable_run_store_factory() -> AsyncIterator[StoreFactory]:
+async def _durable_run_store_factory() -> AsyncGenerator[StoreFactory]:
     """The store `Planning` keeps a durable run's plan in, reached from inside a durable agent's run.
 
     The plan is capability state, available only while the run lasts, so the run is held open until the context exits.
