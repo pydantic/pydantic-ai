@@ -329,6 +329,30 @@ def tool_bound_retry_part(error: ToolRetryError) -> _messages.ToolReturnPart:
     return part
 
 
+def output_tool_retries_exceeded(
+    error: exceptions.UnexpectedModelBehavior, tool_name: str, max_retries: int
+) -> exceptions.UnexpectedModelBehavior:
+    """The error an output tool call ends the run with once the tool manager refuses to retry it.
+
+    The tool manager counts an output tool's retries like any other tool's, so it reports them as
+    `ToolRetriesExceeded`; to the caller they are output retries, so it becomes `OutputRetriesExceeded`.
+    Any other `UnexpectedModelBehavior` isn't a retry limit and stays a plain one. Both keep the message
+    output-tool exhaustion has always had.
+    """
+    if isinstance(error, exceptions.ToolRetriesExceeded):
+        # The message and the field take the count from the same place.
+        wrapped = exceptions.OutputRetriesExceeded(
+            f'Exceeded maximum output retries ({error.max_retries})',
+            tool_name=tool_name,
+            max_retries=error.max_retries,
+            last_cause=error.last_cause,
+        )
+    else:
+        wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({max_retries})')
+    wrapped.__cause__ = error.__cause__ or error
+    return wrapped
+
+
 @dataclasses.dataclass(frozen=True)
 class PendingOutput:
     """What an output can't be used without: `'drain'` work still running, or content queued for the model."""
@@ -776,14 +800,19 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     def is_executable_function(self, index: int) -> bool:
         return self.call_kinds[index] in self.executable_function_kinds and self._is_resume_eligible(index)
 
+    def _check_tool_calls_limit(self, count: int) -> None:
+        """Raise if running `count` more tool calls would exceed `tool_calls_limit`, before any of them runs."""
+        if self.ctx.deps.usage_limits.tool_calls_limit is None or not count:
+            return
+        projected_usage = deepcopy(self.ctx.state.usage)
+        # usage-attribution: a deepcopy, projected forward to check a limit before the calls run
+        projected_usage.tool_calls += count
+        self.ctx.deps.usage_limits.check_before_tool_call(projected_usage)
+
     async def run(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Run the configured strategy, then apply retry-wins and resolve deferred calls."""
         # Check tool-call usage limits up front for the full count of function-kind calls.
-        if self.ctx.deps.usage_limits.tool_calls_limit is not None and self.function_indices:
-            projected_usage = deepcopy(self.ctx.state.usage)
-            # usage-attribution: a deepcopy, projected forward to check a limit before the calls run
-            projected_usage.tool_calls += len(self.function_indices)
-            self.ctx.deps.usage_limits.check_before_tool_call(projected_usage)
+        self._check_tool_calls_limit(len(self.function_indices))
 
         try:
             async with aclosing(self._run_strategy()) as events:
@@ -877,8 +906,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # Defensive: an output tool is always present in the toolset, so the `None` fallback to
             # the agent-level budget isn't expected in normal operation.
             max_retries = tool.max_retries if tool is not None else max_output_retries
-            wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({max_retries})')
-            wrapped.__cause__ = e.__cause__ or e
+            wrapped = output_tool_retries_exceeded(e, call.tool_name, max_retries)
             return _OutputCallResult(call=call, args_valid=False, raise_exc=wrapped)
 
         if not validated.args_valid:
@@ -902,8 +930,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             result_data: Any = await self.tool_manager.execute_output_tool_call(validated, schema=self.schema)
         except exceptions.UnexpectedModelBehavior as e:
             max_retries = validated.tool.max_retries if validated.tool else max_output_retries
-            wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({max_retries})')
-            wrapped.__cause__ = e.__cause__ or e
+            wrapped = output_tool_retries_exceeded(e, call.tool_name, max_retries)
             return _OutputCallResult(call=call, args_valid=True, raise_exc=wrapped)
         except ToolRetryError as e:
             self.output_retries_increment += 1
@@ -1799,6 +1826,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 # validation path above; naturally triggered there, not here.
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
+
+        # The calls the handler approved run now, so they count against `tool_calls_limit` up front, as they do
+        # when approved on resume.
+        self._check_tool_calls_limit(
+            sum(isinstance(handler_tool_call_results[call.tool_call_id], ToolApproved) for call in resolved_calls)
+        )
 
         async with aclosing(
             self._call_tools(

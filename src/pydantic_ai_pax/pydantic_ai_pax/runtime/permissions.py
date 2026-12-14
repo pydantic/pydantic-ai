@@ -143,7 +143,7 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
     project's `.pax/` and `.clai/` folders, the user's Git config files, and every repository's `.git/hooks/` and
-    Git config files, each as written and resolved.
+    Git config files, including a submodule's, each as written and resolved.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
@@ -160,6 +160,13 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
     # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
     patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree']
+    # A submodule's Git directory, `.git/modules/<name>/`, has its own config and hooks, as does one nested in it
+    # and one a linked worktree keeps for itself, in `.git/worktrees/<name>/modules/<name>/`.
+    patterns += [
+        f'.git/{base}modules/*/{leaf}'
+        for base in ('', 'worktrees/*/')
+        for leaf in ('config', 'config.worktree', 'hooks')
+    ]
     return tuple(dict.fromkeys(patterns))
 
 
@@ -296,7 +303,7 @@ def host_permission_mode(read_setting: Callable[[str], object]) -> str:
 class ToolHoldGuard(AbstractCapability[AgentDepsT]):
     """Hold a capability's tools for approval outside `full` or while planning, optionally checking availability when it loads.
 
-    A call uploading a file from outside the workspace is held in every mode.
+    A call `upload_hold` gives a reason for is held in every mode.
 
     Internal to built-ins (`cdp_browser`, `browser`, `macroscope`).
     """
@@ -307,8 +314,8 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
     """Why a held call needs approval, shown on the approval card."""
     check_available: Callable[[], Awaitable[str | None]] | None = None
     """Availability check run on capability load; `None` skips the check."""
-    outside_uploads: Callable[[ValidatedToolArgs], Awaitable[Sequence[str]]] | None = None
-    """The files a call uploads from outside the workspace, which are held for approval in every mode."""
+    upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None
+    """Why a call's uploads are held for approval in every mode, or `None` when they aren't."""
 
     async def before_tool_execute(
         self,
@@ -322,11 +329,8 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
             if self.check_available is not None and (error := await self.check_available()) is not None:
                 raise ModelRetry(error)
         elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
-            if self.outside_uploads is not None and (outside := await self.outside_uploads(args)):
-                raise require_tool_approval(
-                    'Uploads files from outside the workspace, which the page can send to any site it may reach: '
-                    + ', '.join(outside)
-                )
+            if self.upload_hold is not None and (held := await self.upload_hold(ctx, args)) is not None:
+                raise require_tool_approval(held)
             if self._holds(ctx):
                 raise require_tool_approval(self.reason)
         return args

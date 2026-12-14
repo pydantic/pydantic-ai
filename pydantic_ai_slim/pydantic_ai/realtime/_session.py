@@ -18,7 +18,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AsyncExitStack
+from contextlib import AbstractContextManager, AsyncExitStack
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -32,10 +32,14 @@ from opentelemetry import context as otel_context
 from opentelemetry.context import Context
 from typing_extensions import TypeAliasType
 
-from .. import _agent_graph, _instructions, _system_prompt
+from .. import _agent_graph, _instructions, _run_user, _system_prompt
 from .._capability_parts import render_capability_parts_for_live_channel
 from .._deferred import ToolApproved
-from .._deferred_capabilities import LoadCapabilityCallPart, registered_loaded_capability_ids
+from .._deferred_capabilities import (
+    LoadCapabilityCallPart,
+    parse_loaded_capabilities,
+    registered_loaded_capability_ids,
+)
 from .._enqueue import (
     EnqueueContent,
     PendingMessage,
@@ -58,6 +62,11 @@ from .._tool_execution import (
     tool_bound_retry_part,
 )
 from .._utils import aclose_all, cancel_and_drain, dataclasses_no_defaults_repr, fill_run_metadata, now_utc
+from ..capabilities._dynamic import (
+    has_per_step_capabilities,
+    pinned_per_step_capabilities,
+    refresh_per_step_capabilities,
+)
 from ..conversation import Conversation
 from ..exceptions import (
     ApprovalRequired,
@@ -75,6 +84,7 @@ from ..messages import (
     BinaryContent,
     BinaryImage,
     CapabilityEvent,
+    CapabilityLoadDeltaPart,
     CapabilityPart,
     CustomEvent,
     DeferredToolCallsWaitEndEvent,
@@ -806,6 +816,9 @@ class RealtimeSession:
     ) -> None:
         self._connection = connection
         self._tool_manager = tool_manager
+        # The context the run-level hooks (`on_event`, `after_run`) hold, which each step's context is copied from.
+        # What's loaded and revealed is set on it as well as on each step's, so those hooks see the current step's.
+        self._run_context = tool_manager.ctx
         self._tool_run_step = 0
         self._tool_manager_lock = Lock()
         # Held from taking up a call's reveal until its result is sent, so updates go out in the order they're taken
@@ -937,6 +950,8 @@ class RealtimeSession:
         self._seeded: list[ModelMessage] = list(message_history or [])
         # Every tool name history has revealed, so a reveal is recorded once, by the call that made it first.
         self._revealed_tool_names: set[str] = parse_discovered_tools(self._seeded)
+        # Capabilities a per-step `DynamicCapability` stopped returning, until a tool return records their unload.
+        self._unrecorded_unloads: set[str] = set()
         # The request holding the agent's system prompt that the agent opens a fresh conversation with (and
         # already configured the connection with), recorded first as a standard run's first request holds it.
         self._opening = _opening_request
@@ -1159,10 +1174,13 @@ class RealtimeSession:
                 ctx.messages[:] = history
                 run_context = replace(ctx, run_step=max(ctx.run_step, self._tool_run_step))
             try:
-                current = await resolve_instructions(run_context, tool_manager.toolset)
-                statements = await _system_prompt.reevaluate_dynamic_system_prompts(
-                    list(history), self._appending_system_prompts, run_context
-                )
+                # The refresh can start from whatever context processed the response, so a run an instruction or
+                # system prompt function starts is bound to the session's user here.
+                with _run_user.bind_user_id(run_context.user_id):
+                    current = await resolve_instructions(run_context, tool_manager.toolset)
+                    statements = await _system_prompt.reevaluate_dynamic_system_prompts(
+                        list(history), self._appending_system_prompts, run_context
+                    )
             except Exception as e:
                 # An instruction function failed, as it would fail a standard run's request.
                 self._park_error(e)
@@ -1414,6 +1432,7 @@ class RealtimeSession:
         # Drop the manager's run context, whose `realtime_session` points back here. `realtime_session` itself
         # stays set, since `after_run` hooks still read it; `ctx.tool_manager.ctx` is `None` from here on.
         self._tool_manager.ctx = None
+        self._run_context = None
         # The instruction resolver closes over that run context too, and the last refresh over the session.
         self._resolve_instructions = None
         self._appending_system_prompts = {}
@@ -2691,6 +2710,9 @@ class RealtimeSession:
             )
         if content:
             request_parts.append(UserPromptPart(content=content))
+        if self._unrecorded_unloads:
+            request_parts.append(CapabilityLoadDeltaPart(unloaded=sorted(self._unrecorded_unloads)))
+            self._unrecorded_unloads.clear()
         request = self._new_request(request_parts)
         self._apply_core(ToolReturned(tool_call_id=call_part.tool_call_id, request=request))
         return [FunctionToolResultEvent(part=result_part, content=content)]
@@ -2849,6 +2871,15 @@ class RealtimeSession:
         """
         self._queue_put(DeferredToolRequestsEvent(requests))
 
+    def _hold_unloads_of_departed_capabilities(self, ctx: RunContext[Any]) -> None:
+        """Hold the unload of each capability history loaded that a per-step `DynamicCapability` no longer returns.
+
+        As in a run, so a factory returning it again doesn't make its original load count. Held until a call's
+        return records it, so a call settling meanwhile can't see the load.
+        """
+        if has_per_step_capabilities(ctx.capabilities.values()):
+            self._unrecorded_unloads |= parse_loaded_capabilities(ctx.messages) - ctx.capabilities.keys()
+
     async def _give_back_slot_and_announce(self, slot: _ToolCallSlot, requests: DeferredToolRequests) -> None:
         """Free a deferred call's `max_tool_concurrency` slot while a handler decides, then announce the request."""
         await slot.give_back()
@@ -2909,28 +2940,23 @@ class RealtimeSession:
                     # only a reveal does (`_reveal_tools`), so a prepare filter changing here only
                     # affects whether a call the model makes is accepted or settled as unknown-tool.
                     if ctx.run_step < run_step:
-                        # What the model has loaded and had revealed is read off history, as the graph reads
-                        # it before each request, so the tools a reveal gave the model can be called.
-                        # In place: every copy of the context shares these sets.
-                        ctx.loaded_capability_ids.clear()
-                        ctx.loaded_capability_ids.update(
-                            registered_loaded_capability_ids(ctx.messages, ctx.capabilities.keys())
-                        )
-                        ctx.discovered_tool_names.clear()
-                        ctx.discovered_tool_names.update(parse_discovered_tools(ctx.messages))
-                        self._tool_manager = await self._tool_manager.for_run_step(replace(ctx, run_step=run_step))
+                        await self._advance_tool_manager(ctx, run_step)
                 # Pin the step-synchronized manager for this call: a concurrent tool task can swap
                 # `self._tool_manager` (its own `for_run_step` advance) between here and the calls below,
                 # so re-reading the attribute there could run against a different run-step's manager.
                 tool_manager = self._tool_manager
+                # And the capabilities per-step `DynamicCapability`s returned for its step, which a later step's
+                # refresh swaps in place while the call may still be running.
+                pinned = pinned_per_step_capabilities(ctx.capabilities.values() if ctx is not None else ())
 
             async with slot:
-                tool_result = await tool_manager.handle_call(
-                    call_part,
-                    on_validate=on_validate,
-                    on_deferred_requests=partial(self._give_back_slot_and_announce, slot),
-                    on_inline_deferred=on_inline_deferred,
-                )
+                with pinned:
+                    tool_result = await tool_manager.handle_call(
+                        call_part,
+                        on_validate=on_validate,
+                        on_deferred_requests=partial(self._give_back_slot_and_announce, slot),
+                        on_inline_deferred=on_inline_deferred,
+                    )
         except ToolRetryError as e:
             result_part = tool_bound_retry_part(e)
             user_content = None
@@ -2985,6 +3011,31 @@ class RealtimeSession:
             recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
             await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
         return result_part, user_content, recorded
+
+    async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
+        """Prepare the tool manager for `run_step`, as the graph does ahead of each step; held under `_tool_manager_lock`."""
+        step_ctx = replace(ctx, run_step=run_step)
+        # As the graph does ahead of each step: the factories of per-step `DynamicCapability`s
+        # are called again, so a capability one stops returning leaves the registry, and with it
+        # the loaded capabilities below, before the tools are prepared. In place: every copy of
+        # the context shares the registry.
+        await refresh_per_step_capabilities(step_ctx)
+        self._hold_unloads_of_departed_capabilities(ctx)
+        # What the model has loaded and had revealed is read off history, as the graph reads
+        # it before each request, so the tools a reveal gave the model can be called.
+        # In new sets, not in place: a call still running on an earlier step keeps that step's, as
+        # it keeps that step's capabilities (see `_execute_tool`), so a
+        # capability this step drops still has its hooks run on the call it started.
+        step_ctx = replace(
+            step_ctx,
+            loaded_capability_ids=registered_loaded_capability_ids(ctx.messages, ctx.capabilities.keys())
+            - self._unrecorded_unloads,
+            discovered_tool_names=parse_discovered_tools(ctx.messages),
+        )
+        if self._run_context is not None:  # pragma: no branch
+            self._run_context.loaded_capability_ids = step_ctx.loaded_capability_ids
+            self._run_context.discovered_tool_names = step_ctx.discovered_tool_names
+        self._tool_manager = await self._tool_manager.for_run_step(step_ctx)
 
     async def _reveal_tools(
         self,
@@ -3298,6 +3349,19 @@ class RealtimeSession:
         event: RealtimeCodecEvent,
     ) -> bool:
         """Process one upstream event onto the queue; return `True` to stop the pump (a limit tripped)."""
+        # Bound for this event alone, so a run a hook or tool it triggers starts inherits the session's user.
+        with self._bind_session_user():
+            return await self._handle_pump_event_bound(event)
+
+    def _bind_session_user(self) -> AbstractContextManager[None]:
+        """Make the session's user what a run started in the block inherits."""
+        ctx = self._tool_manager.ctx
+        return _run_user.bind_user_id(ctx.user_id if ctx is not None else None)
+
+    async def _handle_pump_event_bound(
+        self,
+        event: RealtimeCodecEvent,
+    ) -> bool:
         if isinstance(event, ToolCall):
             if self._core.take_call(event.tool_call_id):
                 await self._dispatch_tool_call(event)
@@ -3697,20 +3761,29 @@ class RealtimeSession:
         self._start_pump()
         source = self._queue_events()
         stream: AsyncIterable[RealtimeEvent] = source
-        if self._wrap_event_stream is not None:
-            # The wrapper vocabulary is the `AgentStreamEvent` superset, but a wrapper applied to a
-            # realtime stream must yield the `RealtimeEvent` subset exposed by the session.
-            stream = cast('AsyncIterable[RealtimeEvent]', self._wrap_event_stream(source))
-        stream_iterator = aiter(stream)
+        # The consumer drives this iterator, so the event listeners and stream wrappers it runs are bound to the
+        # session's user while they advance or close, and never across a `yield` to the consumer.
+        with self._bind_session_user():
+            if self._wrap_event_stream is not None:
+                # The wrapper vocabulary is the `AgentStreamEvent` superset, but a wrapper applied to a
+                # realtime stream must yield the `RealtimeEvent` subset exposed by the session.
+                stream = cast('AsyncIterable[RealtimeEvent]', self._wrap_event_stream(source))
+            stream_iterator = aiter(stream)
         try:
-            async for event in stream_iterator:  # pragma: no branch
+            while True:
+                with self._bind_session_user():
+                    try:
+                        event = await anext(stream_iterator)
+                    except StopAsyncIteration:
+                        break
                 yield event
         finally:
             # Nobody reads the queue past this point, so the bound applies again before the wrapper's
             # cleanup runs, however long that takes.
             self._iterator_active = False
             self._trim_queue()
-            await aclose_all((stream_iterator, stream, source))
+            with self._bind_session_user():
+                await aclose_all((stream_iterator, stream, source))
 
     async def _queue_events(self) -> AsyncIterator[RealtimeEvent]:
         """The events on the session queue, raising each error on it not delivered already, until the stream ends."""
