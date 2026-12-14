@@ -1370,6 +1370,31 @@ async def test_validation_error_crosses_call_tool_result_boundary() -> None:
         unwrap_tool_call_result(payload)
 
 
+@pytest.mark.parametrize('is_async', [False, True])
+async def test_args_validator_signature_matched_args_across_boundary(is_async: bool) -> None:
+    """A validator that mirrors a `*args` or positional-only tool runs inside the durable unit on JSON-decoded arguments."""
+    received: list[tuple[Any, ...]] = []
+
+    def typed(ctx: RunContext[None], first: int, /, *rest: int) -> int:
+        return first + sum(rest)
+
+    def validate(ctx: RunContext[None], first: int, /, *rest: int) -> None:
+        received.append((first, rest))
+
+    async def validate_async(ctx: RunContext[None], first: int, /, *rest: int) -> None:
+        received.append((first, rest))
+
+    toolset = FunctionToolset(tools=[Tool(typed, args_validator=validate_async if is_async else validate)])
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['typed']
+
+    args = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], {'first': 1, 'rest': [2, 3]}))
+    await run_args_validator(tool, args, ctx)
+    assert await toolset.call_tool('typed', args, ctx, tool) == 6
+    assert args == {'first': 1, 'rest': [2, 3]}
+    assert received == [(1, (2, 3))]
+
+
 @pytest.mark.parametrize('exc_type', [RunCancelled, RunTimedOut])
 async def test_run_cancelled_crosses_call_tool_result_boundary(exc_type: type[RunCancelled]) -> None:
     """A sub-agent's `RunCancelled` raised in a durable unit is raised again, with its type, on the other side.

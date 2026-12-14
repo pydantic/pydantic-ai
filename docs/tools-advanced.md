@@ -799,6 +799,8 @@ print(result.output.approvals[0].args)
 
 _(This example is complete, it can be run "as is")_
 
+A validator receives the same parameters as the tool function. When the tool has positional-only or `*args` parameters, the validator can declare them the same way and is called the way the tool function is. A validator that also accepts `**kwargs` receives every argument by keyword, including the `*args` one by its name.
+
 The `args_validator` parameter is available on [`@agent.tool`][pydantic_ai.agent.Agent.tool], [`@agent.tool_plain`][pydantic_ai.agent.Agent.tool_plain], [`Tool`][pydantic_ai.tools.Tool], [`Tool.from_schema`][pydantic_ai.tools.Tool.from_schema], and [`FunctionToolset`][pydantic_ai.toolsets.function.FunctionToolset]. Validators can be sync or async functions.
 
 Under [durable execution](durable_execution/overview.md), a tool with an `args_validator` gets a dedicated validation activity, step, or task wherever the engine wraps that toolset. The validator may perform I/O and can retry, fail, or defer the call. Tools without an `args_validator` schedule no extra durable unit.
