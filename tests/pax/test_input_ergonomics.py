@@ -36,7 +36,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ComposerAnswerer
 from pydantic_ai_pax.plugins.menus import CloseMenu
 from pydantic_ai_pax.runtime.permissions import decision
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
@@ -192,7 +192,7 @@ async def test_explicit_key_capture_never_executes_and_hides_draft() -> None:
 
 
 async def test_calibration_reports_page_keys_without_scrolling_or_changing_draft(tmp_path: Path) -> None:
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     terminal = SurfaceTerminal(width=80, height=24)
     async with editor(output=terminal) as (live, _, _):
@@ -282,7 +282,7 @@ async def test_choosing_a_key_another_action_holds_swaps_the_two(tmp_path: Path)
 async def test_input_command_resets_every_input_setting_and_hands_key_tests_to_the_composer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     chosen = {
         'input.bindings': '{"send": "ctrl-s"}',
@@ -1683,7 +1683,7 @@ async def test_delivery_choice_pins_unhandled_keys_discard_and_wake() -> None:
 
 async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_path: Path) -> None:
     """Pin calibration reports for every binding, route, and key (not a VCR test: pure key/state machine)."""
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     async with editor() as (live, _, _):
         runtime.editor = live

@@ -109,9 +109,12 @@ class Sessions(Generic[DepsT, OutputT]):
             self.namer.usage_listeners.append(self.usage_recorded)
 
     def close(self) -> None:
-        """Stop hearing the titles and usage `namer` announces, so nothing the process shares keeps this session alive."""
-        self.namer.listeners.remove(self.named)
-        self.namer.usage_listeners.remove(self.usage_recorded)
+        """Stop hearing `namer` and drop the naming queued here, so nothing the process shares keeps this session alive."""
+        if self.named in self.namer.listeners:
+            self.namer.listeners.remove(self.named)
+        if self.usage_recorded in self.namer.usage_listeners:
+            self.namer.usage_listeners.remove(self.usage_recorded)
+        self.namer.forget(self.naming)
 
     @property
     def follows_workspace(self) -> bool:

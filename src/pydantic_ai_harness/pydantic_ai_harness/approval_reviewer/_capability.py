@@ -7,7 +7,6 @@ from dataclasses import KW_ONLY, dataclass, field
 from typing import Literal
 
 from pydantic_ai import Agent
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -15,6 +14,7 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import (
