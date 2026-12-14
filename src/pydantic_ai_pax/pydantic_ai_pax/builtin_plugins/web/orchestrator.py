@@ -11,6 +11,8 @@ import asyncio
 import functools
 import hashlib
 import os
+import sqlite3
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
@@ -22,10 +24,12 @@ from anyio import get_cancelled_exc_class, to_thread
 from pydantic import ValidationError
 
 from pydantic_ai import Agent, AgentStreamEvent
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, repair_messages
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer
+from pydantic_ai_harness.compaction import SlidingWindowCompaction
+from pydantic_ai_pax.builtin_plugins.compaction import build_threshold, configured_settings
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     EventTranslator,
@@ -42,8 +46,12 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     usage_info,
 )
 from pydantic_ai_pax.builtin_plugins.workspaces import configured
+from pydantic_ai_pax.config.private_files import file_lock
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import TurnOutcome
+from pydantic_ai_pax.runtime.session import SavedContextWindows
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 
 if TYPE_CHECKING:
@@ -52,6 +60,9 @@ if TYPE_CHECKING:
 
 HISTORY = 'orchestrator.json'
 """The conversation's file in Pax's state directory."""
+
+_REPLACE_RETRIES = (0.05, 0.1, 0.2, 0.4) if sys.platform == 'win32' else ()
+"""Seconds to wait before each new try at replacing the file another process holds open, which only Windows refuses."""
 
 INSTRUCTIONS = """\
 You are Pax's orchestrator. You manage workspaces: checkouts of a repository on their own branch, each \
@@ -99,20 +110,36 @@ def read_saved(path: Path) -> Saved:
 
 
 def write_saved(path: Path, messages: list[ModelMessage], *, revision: str | None) -> Saved:
-    """Replace `path` with `messages` through a new file only you can read; `ChatChanged` if it is not at `revision`."""
-    if _revision(path)[1] != revision:
-        raise ChatChanged
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Replace `path` with `messages` through a new file only you can read; `ChatChanged` if it is not at `revision`.
+
+    Checked and replaced under a lock every Pax takes to save it, so two saves from one revision can't both land.
+    """
     data = ModelMessagesTypeAdapter.dump_json(messages)
+    try:
+        with file_lock(path.with_name(f'.{HISTORY}.lock')):
+            if _revision(path)[1] != revision:
+                raise ChatChanged
+            _replace(path, data)
+    except sqlite3.Error as exc:
+        raise OSError(f'could not lock it: {exc}') from None
+    return Saved(messages=messages, revision=hashlib.sha256(data).hexdigest())
+
+
+def _replace(path: Path, data: bytes) -> None:
     descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f'.{HISTORY}.', suffix='.tmp')
     try:
         with os.fdopen(descriptor, 'wb') as file:
             file.write(data)
+        for delay in _REPLACE_RETRIES:
+            try:
+                os.replace(name, path)
+                return
+            except PermissionError:  # Windows refuses while another process has `path` open.
+                time.sleep(delay)
         os.replace(name, path)
     except BaseException:
         os.unlink(name)
         raise
-    return Saved(messages=messages, revision=hashlib.sha256(data).hexdigest())
 
 
 class Orchestrator:
@@ -201,6 +228,26 @@ class Orchestrator:
             )
         return self._agent
 
+    def _compaction(self) -> list[AbstractCapability[None]]:
+        """A turn's compaction, which keeps the file and context bounded by dropping the oldest messages.
+
+        It compacts past the saved `compaction` settings' threshold, or their defaults while that plugin is off, over
+        the windows `/model settings` saved. Read for each turn: a changed setting reloads only the `compaction`
+        plugin, not this agent.
+        """
+        compaction = configured_settings(self.host.plugins)
+        database = self.host.settings_database
+        windows = (
+            []
+            if database is None
+            else [SavedContextWindows[None](functools.partial(saved_context_window, SettingsStore(database)))]
+        )
+        return [
+            build_threshold(compaction),
+            SlidingWindowCompaction[None](keep_tokens=compaction.protected_tokens),
+            *windows,
+        ]
+
     # What the browser does.
 
     async def send(self, text: str) -> None:
@@ -232,7 +279,9 @@ class Orchestrator:
             model = await self.host.default_model()
             if model is None:
                 raise RuntimeError('Choose a model with /model first.')
-            async with self.agent().iter(prompt, message_history=messages, model=model) as run:
+            async with self.agent().iter(
+                prompt, message_history=messages, model=model, capabilities=self._compaction()
+            ) as run:
                 try:
                     async for node in run:
                         if Agent.is_model_request_node(node) or Agent.is_call_tools_node(node):
@@ -260,8 +309,10 @@ class Orchestrator:
                     )
                     self._unsaved = None
             except ChatChanged:
-                # Not written over: what the other Pax saved is the chat now.
+                # Not written over: what the other Pax saved is the chat now, and the page shows it.
                 self._unsaved = None
+                self._saved = await to_thread.run_sync(read_saved, self.path)
+                self._send(self._state(self._saved.messages, await self.host.default_model_name()))
                 outcome, error = (
                     'failed',
                     'Another Pax process changed the orchestrator chat during this turn, so it was not kept.',
