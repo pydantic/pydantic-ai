@@ -497,12 +497,25 @@ def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelRe
     if not anchors:
         return None
     index, response = anchors[-1]
-    sizes = (
-        (position + 1 - size)
-        for position in range(index - 1, -1 if holder is None else holder - 1, -1)
-        if isinstance(request := messages[position], ModelRequest) and (size := compacted_size(request))
-    )
-    return index, response, max(next(sizes, 0), 0)
+    return index, response, _unmeasured_prefix(messages, index, response, holder)
+
+
+def _unmeasured_prefix(messages: Sequence[ModelMessage], index: int, anchor: ModelResponse, holder: int | None) -> int:
+    """How many leading messages a reloaded history holds that the compacted request, and so `anchor`, never sent.
+
+    Only a response of the compacting run measured the compacted history alone: a later run sent what it reloaded.
+    """
+    stop = -1 if holder is None else holder - 1
+    for position in range(index - 1, stop, -1):
+        request = messages[position]
+        if not isinstance(request, ModelRequest) or (size := compacted_size(request)) is None:
+            continue
+        answer = next(message for message in messages[position + 1 :] if isinstance(message, ModelResponse))
+        if answer.run_id != anchor.run_id:
+            return 0
+        responses = [i for i in range(position, -1, -1) if isinstance(messages[i], ModelResponse)]
+        return responses[size] + 1 if len(responses) > size else 0
+    return 0
 
 
 def _revealed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:

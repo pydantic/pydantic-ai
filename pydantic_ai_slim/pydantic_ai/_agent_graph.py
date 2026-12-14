@@ -1257,6 +1257,16 @@ def _mark_kept_responses(committed: Sequence[_messages.ModelMessage], holder: in
         mark_compaction_kept_responses(committed[holder], kept)
 
 
+def _mark_compacted_size(committed: Sequence[_messages.ModelMessage], *, sends: bool) -> None:
+    """Record on the request a compaction ends with how many responses the compacted history holds, if it's sent.
+
+    A conversation store keeps the messages the compaction replaced, so a reloaded history can hold more before the
+    compacted request than it sent: the size estimate finds them with this.
+    """
+    if sends and isinstance(last := committed[-1], _messages.ModelRequest):
+        mark_compacted_size(last, sum(isinstance(message, _messages.ModelResponse) for message in committed))
+
+
 def _drop_added_request(
     record: _messages.CompactionRecord, added: _messages.ModelRequest, removed_at: int | None
 ) -> None:
@@ -5364,8 +5374,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # at the start of the run's, so the position holds after it too.
         position = _part_position(committed, result.part)
         _mark_kept_responses(committed, position.message_index)
-        if not ctx.deps.compaction_only and isinstance(last := committed[-1], _messages.ModelRequest):
-            mark_compacted_size(last, len(committed))
+        _mark_compacted_size(committed, sends=not ctx.deps.compaction_only)
         compaction.record = record = _messages.CompactionRecord(
             part=result.part,
             handler=result.handler,

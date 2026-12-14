@@ -12,7 +12,10 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.compaction import SlidingWindowCompaction, estimate_token_count
 
+from ...function_model_prefix import COMPACTION_REWRITES_HISTORY
 
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 @pytest.mark.parametrize('tool_call', [False, True])
 async def test_a_reloaded_history_over_the_threshold_compacts_on_its_first_request(tool_call: bool):
     """The last response measured the compacted request, so the restored messages before it still count.

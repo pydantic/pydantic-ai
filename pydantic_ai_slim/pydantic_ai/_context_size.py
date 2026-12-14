@@ -73,21 +73,24 @@ def marked_context_input_tokens(response: ModelResponse | StreamedResponse) -> i
     return None
 
 
-def mark_compacted_size(request: ModelRequest, size: int) -> None:
-    """Record the compacted message count on the new request, which survives a conversation reload."""
+def mark_compacted_size(request: ModelRequest, responses: int) -> None:
+    """Record on the request a compaction ends with how many responses the compacted history holds.
+
+    Responses rather than messages, as a request is sent merged with the ones next to it.
+    """
     metadata = dict(request.metadata or {})
     namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
     metadata[_PYDANTIC_AI_METADATA_KEY] = {
         **(namespace if _utils.is_str_dict(namespace) else {}),
-        _COMPACTED_SIZE_KEY: size,
+        _COMPACTED_SIZE_KEY: responses,
     }
     request.metadata = metadata
 
 
 def compacted_size(request: ModelRequest) -> int | None:
-    """How many messages the compacted history ending in this request held."""
+    """How many responses the compacted history ending in this request held, if a compaction recorded it."""
     namespace = (request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-    if _utils.is_str_dict(namespace) and isinstance(size := namespace.get(_COMPACTED_SIZE_KEY), int) and size > 0:
+    if _utils.is_str_dict(namespace) and isinstance(size := namespace.get(_COMPACTED_SIZE_KEY), int) and size >= 0:
         return size
     return None
 

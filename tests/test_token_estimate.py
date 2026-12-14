@@ -130,3 +130,25 @@ def test_compaction_anchoring_is_pinned():
             [*compacted[:2], ModelRequest(parts=[CompactionPart(content=TEXTS['prose'])]), *compacted[3:]]
         ),
     } == snapshot({'compacted': 247, 'without_kept_mark': 1625})
+
+
+def test_a_reloaded_compaction_counts_what_its_run_never_sent():
+    """The compacting run's responses measured the compacted history; a later run's measured what it reloaded."""
+    size = {'__pydantic_ai__': {'compacted_size': 0}}
+    reloaded: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(TEXTS['prose'])], run_id='1'),
+        ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=30), run_id='1'),
+        ModelRequest(parts=[CompactionPart(content=TEXTS['short'])], run_id='2'),
+        ModelRequest(parts=[UserPromptPart(TEXTS['json'])], metadata=size, run_id='2'),
+        ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=40), run_id='2'),
+        ModelRequest(parts=[UserPromptPart(TEXTS['digits'])], run_id='3'),
+    ]
+    measured_by_a_later_run = [
+        *reloaded,
+        ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=100), run_id='3'),
+        ModelRequest(parts=[UserPromptPart(TEXTS['short'])], run_id='4'),
+    ]
+    assert {
+        'reloaded': estimate_context_tokens(reloaded),
+        'measured_by_a_later_run': estimate_context_tokens(measured_by_a_later_run),
+    } == snapshot({'reloaded': 93, 'measured_by_a_later_run': 104})
