@@ -252,6 +252,7 @@ async def test_turn_ending_with_job_still_running_keeps_watch_until_finish(tmp_p
             await _wait_until_idle(shell)
             shell.send_input('/exit')
 
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
@@ -326,6 +327,7 @@ async def test_turn_ending_after_tailing_finished_job_log_still_delivers_complet
             await _wait_until_idle(shell)
             shell.send_input('/exit')
 
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
@@ -414,6 +416,7 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
             await _wait_until_idle(shell)
             shell.send_input('/exit')
 
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
@@ -503,6 +506,7 @@ async def test_idle_session_wakes_on_start_command_finish_and_collects_via_check
 
     reason = None
     try:
+        reason = None
         async with anyio.create_task_group() as tg:
             tg.start_soon(drive)
             reason = await shell.loop()
@@ -596,6 +600,7 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
             shell.send_input('/exit')
 
     try:
+        reason = None
         async with anyio.create_task_group() as tg:
             tg.start_soon(drive)
             reason = await shell.loop()
@@ -689,6 +694,7 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
             assert turn_step == 7
             shell.send_input('/exit')
 
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
@@ -770,6 +776,7 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
                 await anyio.lowlevel.checkpoint()
             shell.send_input('/exit')
 
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
@@ -855,6 +862,7 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
             shell.send_input('/exit')
 
     reason = None
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
@@ -937,6 +945,7 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
             await _wait_until_idle(shell)
             shell.send_input('/exit')
 
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
@@ -1121,6 +1130,7 @@ async def test_woken_check_command_runs_all_after_tool_execute_hooks(tmp_path: P
 
     reason = None
     try:
+        reason = None
         async with anyio.create_task_group() as tg:
             tg.start_soon(drive)
             reason = await shell.loop()
@@ -1202,6 +1212,7 @@ async def test_persistent_shell_kill_in_same_turn_delivers_completion_once(tmp_p
 
     reason = None
     try:
+        reason = None
         async with anyio.create_task_group() as tg:
             tg.start_soon(drive)
             reason = await shell.loop()
@@ -1217,8 +1228,8 @@ async def test_persistent_shell_kill_in_same_turn_delivers_completion_once(tmp_p
 
 
 @_requires_posix
-async def test_persistent_shell_status_observation_settles_only_once_finished(tmp_path: Path) -> None:
-    """Reading `status.json` while running keeps the watch; once the run has seen it finished, no notice is delivered."""
+async def test_persistent_shell_status_observation_still_delivers_notice_after_finished_read(tmp_path: Path) -> None:
+    """Reading `status.json` while running keeps the watch; even after the run saw it finished, one notice is delivered."""
     output_path = tmp_path / 'obs.log'
     output_path.write_text('done\n')
     status_path = tmp_path / 'status.json'
@@ -1283,16 +1294,20 @@ async def test_persistent_shell_status_observation_settles_only_once_finished(tm
             for _ in range(5):
                 await anyio.lowlevel.checkpoint()
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
+            notices = _job_notices(shell.session.messages)
+            assert len(notices) == 1
+            assert notices[0].tool_call_id == 'bg_obs'
             shell.send_input('/exit')
 
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
 
     assert reason == 'exit'
     await shell.close(reason)
-    assert turn_step == 3
-    assert _job_notices(shell.session.messages) == []
+    # The `'when_idle'` notice extends the run by one request, even though the model read the finished status.
+    assert turn_step == 4
 
 
 @_requires_posix
@@ -1358,6 +1373,7 @@ async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_pat
             await _wait_until_idle(shell)
             shell.send_input('/exit')
 
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
@@ -1413,10 +1429,14 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell'])])
     marker_tool(agent)
     shell = _make_shell(tmp_path, agent)
+
+    def wake() -> None:
+        shell.wake()
+
     shell.shell_jobs = ShellJobWatcher(
         conversation_id=lambda: shell.session.summary.id,
         can_wake=lambda: shell.can_wake,
-        wake=shell.wake,
+        wake=wake,
         liveness_check_interval=0.05,
     )
     await shell.loader.load_all()
@@ -1438,6 +1458,7 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
             assert not shell.shell_jobs.waiting(shell.session.summary.id)
             shell.send_input('/exit')
 
+    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()

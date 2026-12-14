@@ -11,7 +11,7 @@ import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWorkEvent
-from pydantic_ai.messages import ToolReturnPart
+from pydantic_ai.messages import CapabilityEvent, ToolReturnPart
 from pydantic_ai_harness.shell import (
     CommandBackgroundedEvent,
     CommandOutputEvent,
@@ -269,12 +269,12 @@ async def test_a_cancelled_backgrounded_emit_stops_the_launched_job(
     registries: list[InFlightRegistry] = []
     emit = RunContext.emit
 
-    async def cancelled_emit(self: RunContext[None], event: object) -> object:
+    async def cancelled_emit(self: RunContext[None], event: CapabilityEvent) -> CapabilityEvent:
         if isinstance(event, CommandBackgroundedEvent):
             registries.append(self.in_flight)
             assert _live(self.in_flight) != []
             raise anyio.get_cancelled_exc_class()('cancelled at emit')
-        return await emit(self, event)  # pyright: ignore[reportPrivateUsage]
+        return await emit(self, event)
 
     monkeypatch.setattr(RunContext, 'emit', cancelled_emit)
     agent = Agent(
@@ -294,12 +294,12 @@ async def test_a_cancelled_start_command_emit_stops_the_launched_job(
     registries: list[InFlightRegistry] = []
     emit = RunContext.emit
 
-    async def cancelled_emit(self: RunContext[None], event: object) -> object:
+    async def cancelled_emit(self: RunContext[None], event: CapabilityEvent) -> CapabilityEvent:
         if isinstance(event, CommandBackgroundedEvent):
             registries.append(self.in_flight)
             assert _live(self.in_flight) != []
             raise anyio.get_cancelled_exc_class()('cancelled at emit')
-        return await emit(self, event)  # pyright: ignore[reportPrivateUsage]
+        return await emit(self, event)
 
     monkeypatch.setattr(RunContext, 'emit', cancelled_emit)
     agent = Agent(

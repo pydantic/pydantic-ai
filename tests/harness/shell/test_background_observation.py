@@ -141,8 +141,10 @@ async def _wait_finished(job: BackgroundShellJob) -> int | None:
 
 
 def _pid_state(pid: int) -> str:
-    proc = Path(f'/proc/{pid}/stat')
-    return proc.read_text(encoding='utf-8').split(') ')[1][0] if proc.exists() else 'unknown'
+    try:
+        return Path(f'/proc/{pid}/stat').read_text(encoding='utf-8').split(') ')[1][0]
+    except OSError:  # no `/proc`, or the process is already gone
+        return 'unknown'
 
 
 def _is_alive_state(state: str) -> bool:
@@ -402,7 +404,10 @@ class TestShellBackgroundEvents:
             assert await job.status() == (True, None)
             await _wait_alive(job)
 
-            os.killpg(job.pid, signal.SIGKILL)
+            try:
+                os.killpg(job.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pytest.skip(f'supervisor pid {job.pid} exited before the kill')
             state = _pid_state(job.pid)
             if state != 'unknown' and not _is_alive_state(state):
                 pytest.skip(f'supervisor pid {job.pid} already dead before post-kill drain (state: {state})')
@@ -749,60 +754,55 @@ async def test_bare_toolset_lifecycle_is_best_effort_without_events(tmp_path: Pa
 class TestShellJobWatcherAndReports:
     """`ShellJobWatcher` and `ShellJobReports` edge cases, pause semantics, and structured settlement."""
 
-    async def test_tool_result_finished_status_line_settles_only_that_job(self, tmp_path: Path) -> None:
-        """Not a VCR test: a `shell` result showing the job's own finished status settles it; truncated or foreign lines do not."""
+    async def test_tool_result_finished_status_line_does_not_settle_notice(self, tmp_path: Path) -> None:
+        """Not a VCR test: a `shell` result carrying the job's finished status line does not settle its notice.
+
+        Only `CommandCollectedEvent` (from `check_command`/`stop_command`) settles a job, so a run that merely
+        saw the finished line still gets one `when_idle` notice it can acknowledge in one sentence.
+        """
         crafted = tmp_path / 'crafted.txt'
-        # (file content, whether the completion notice is still delivered at run end)
-        cases = [
-            ('{"pid": 1234, "exit_code": ', True),
-            ('{"pid": 9999, "exit_code": 0}', True),
-            ('{"pid": 1234, "exit_code": null}\n{"pid": 1234, "exit_code": 3}', False),
-        ]
-        for content, expect_notice in cases:
-            crafted.write_text(content)
-            watcher = ShellJobWatcher(
-                conversation_id=lambda: 'conv-x',
-                can_wake=lambda: True,
-                wake=lambda: None,
-                poll_min=0.01,
-                poll_max=0.01,
-            )
+        crafted.write_text('{"pid": 1234, "exit_code": 3}')
+        watcher = ShellJobWatcher(
+            conversation_id=lambda: 'conv-x',
+            can_wake=lambda: True,
+            wake=lambda: None,
+            poll_min=0.01,
+            poll_max=0.01,
+        )
 
-            async def status_done() -> tuple[bool, int | None]:
-                return False, 0
+        async def status_done() -> tuple[bool, int | None]:
+            return False, 0
 
-            step = 0
+        step = 0
 
-            async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-                nonlocal step
-                step += 1
-                if step == 1:
-                    watcher.on_job_started(
-                        _fake_job(
-                            job_id='f' * 32,
-                            conversation_id='conv-x',
-                            pid=1234,
-                            output_path=str(crafted),
-                            status=status_done,
-                        )
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                watcher.on_job_started(
+                    _fake_job(
+                        job_id='f' * 32,
+                        conversation_id='conv-x',
+                        pid=1234,
+                        output_path=str(crafted),
+                        status=status_done,
                     )
-                    while not watcher.waiting('conv-x'):
-                        await anyio.lowlevel.checkpoint()
-                    return ModelResponse(
-                        parts=[ToolCallPart('shell', {'command': f'cat {crafted}'}, tool_call_id='cat_1')]
-                    )
-                return ModelResponse(parts=[TextPart('done')])
+                )
+                while not watcher.waiting('conv-x'):
+                    await anyio.lowlevel.checkpoint()
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'cat {crafted}'}, tool_call_id='cat_1')])
+            return ModelResponse(parts=[TextPart('done')])
 
-            agent = Agent(
-                streamed(respond),
-                capabilities=[
-                    Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']),
-                    watcher.reports(),
-                ],
-            )
-            async with watcher.opened():
-                result = await agent.run('read the crafted status', conversation_id='conv-x')
-            assert len(_job_notices(result.all_messages())) == (1 if expect_notice else 0)
+        agent = Agent(
+            streamed(respond),
+            capabilities=[
+                Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']),
+                watcher.reports(),
+            ],
+        )
+        async with watcher.opened():
+            result = await agent.run('read the crafted status', conversation_id='conv-x')
+        assert len(_job_notices(result.all_messages())) == 1
 
     async def test_deferred_tool_requests_pause_skips_when_idle_drain_and_delivers_on_resume(self) -> None:
         """A run pausing on `DeferredToolRequests` leaves pending notices undrained until the approval resumes."""

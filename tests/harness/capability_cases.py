@@ -111,7 +111,7 @@ from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from pydantic_ai_harness.plan_mode import PlanModeGuard
-from pydantic_ai_harness.shell import ShellJobReports, ShellJobWatcher
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
@@ -457,21 +457,6 @@ _SHELL_JOB_WATCHER_SECOND = ShellJobWatcher(
     conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('second')
 )
 _SHELL_JOB_WATCHER_WAKES: list[str] = []
-
-
-def _check_shell_job_reports(merged: ShellJobReports) -> None:
-    # Two reports for one conversation are one delivery surface stated twice; the last watcher wins.
-    # Both fixtures share conversation 'c1', so the merge is the same-configuration case the reason
-    # states. Observable effect: a completion recorded on the first watcher does not wake through the
-    # merged surface, while one on the second does. (Two watchers for DIFFERENT conversations merging
-    # to one surface is a host misconfiguration the capability contract does not bless: each host
-    # attaches one watcher per conversation; cross-conversation pairing is not a supported shape.)
-    assert merged.watcher is _SHELL_JOB_WATCHER_SECOND
-    _SHELL_JOB_WATCHER_WAKES.clear()
-    _SHELL_JOB_WATCHER_FIRST._record_completion_for_test('c1', 'job-first')
-    assert _SHELL_JOB_WATCHER_WAKES == []
-    _SHELL_JOB_WATCHER_SECOND._record_completion_for_test('c1', 'job-second')
-    assert _SHELL_JOB_WATCHER_WAKES == ['second']
 
 
 CASES: dict[str, CapabilityCase] = {
@@ -964,10 +949,9 @@ CASES: dict[str, CapabilityCase] = {
         ),
     ),
     'ShellJobReports': CapabilityCase(
-        Combines(
-            'two for one conversation are one delivery surface stated twice; the last watcher wins',
-            make=lambda: (_SHELL_JOB_WATCHER_FIRST.reports(), _SHELL_JOB_WATCHER_SECOND.reports()),
-            check=_check_shell_job_reports,
+        Narrows(
+            'one watcher per id; two different watchers disagree, so each needs its own id',
+            lambda cls: (_SHELL_JOB_WATCHER_FIRST.reports(), _SHELL_JOB_WATCHER_SECOND.reports()),
         ),
         build=lambda _: ShellJobWatcher(
             conversation_id=lambda: 'c', can_wake=lambda: False, wake=lambda: None
