@@ -559,8 +559,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         # none, such as `pax acp`, would never delete a log's file.
         self._work_logs_folder = None if database is None or host.sessions is None else database.with_name(WORK_LOGS)
         self._work_logs = None if self._work_logs_folder is None else FileWorkLogStore(self._work_logs_folder)
+        self._memory_logs = InMemoryWorkLogStore()
+        """Conversations' logs where `_work_logs` is `None`."""
         self._logs = SessionWorkLogStore(
-            self._work_logs or InMemoryWorkLogStore(),
+            self._work_logs or self._memory_logs,
             task_files=lambda conversation_id: (
                 InMemoryWorkLogStore()
                 if (folder := self._tasks_folder(conversation_id)) is None
@@ -735,6 +737,8 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             log = Path(self._work_logs.locate(event.conversation_id))
             await anyio.to_thread.run_sync(lambda: log.unlink(missing_ok=True))
             self._work_logs.forget(event.conversation_id)
+        else:
+            self._memory_logs.discard(event.conversation_id)
         if (tasks := self._tasks_folder(event.conversation_id)) is not None and await anyio.to_thread.run_sync(
             tasks.is_dir
         ):

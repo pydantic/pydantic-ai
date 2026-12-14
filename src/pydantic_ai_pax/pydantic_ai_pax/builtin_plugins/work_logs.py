@@ -99,8 +99,6 @@ class SessionWorkLogStore:
         self._starters.pop(conversation_id, None)
         self._checked.discard(conversation_id)
         self._task_stores.pop(conversation_id, None)
-        if isinstance(self.files, InMemoryWorkLogStore):
-            self.files.discard(conversation_id)
         if deleted and conversation_id in self._starters.values():
             self._deleted.add(conversation_id)
         else:
