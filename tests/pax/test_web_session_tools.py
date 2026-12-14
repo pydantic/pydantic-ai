@@ -108,11 +108,12 @@ def test_the_orchestrator_archives_sessions_older_than_three_days(make_web: Make
     found, archived = [event.text for event in seen if isinstance(event, ToolDone)]
     assert found.splitlines()[:3] == [
         '4 of 4 matching sessions, newest first.',
-        '| id | title | project | worktree | last active | archived |',
-        '|---|---|---|---|---|---|',
+        '| id | title | project | worktree | last active | live | archived |',
+        '|---|---|---|---|---|---|---|',
     ]
     rows = {line.split(' | ')[1]: line for line in found.splitlines()[3:]}
     assert list(rows) == ['Feature old', 'Alpha old', 'New session (current session)', 'Beta old']
+    assert '| idle | no |' in rows['New session (current session)']
     assert rows['Feature old'].split(' | ')[2:4] == ['alpha', 'feature']
     assert rows['Alpha old'].split(' | ')[2:4] == ['alpha', 'main']
     assert '(5 days ago) | no |' in rows['Alpha old']
@@ -139,7 +140,7 @@ def test_finding_and_unarchiving(make_web: MakeWeb, tmp_path: Path) -> None:
     """Search by text or project, cut to `limit`; archive and unarchive by ID, refusing unknown ones."""
     web_ = make_web(Agent(TestModel()))
     published: list[ServerMessage] = []
-    tools = SessionTools(web_.plugin.host, publish=published.append)
+    tools = SessionTools(web_.plugin.service, publish=published.append)
 
     def call(tool: Callable[..., Awaitable[str]], *args: object, **kwargs: object) -> str:
         return web_.portal.call(functools.partial(tool, *args, **kwargs))

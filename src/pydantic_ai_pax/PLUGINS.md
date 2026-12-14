@@ -1933,7 +1933,9 @@ worktree under its repository by the checkout saved with it (`ConversationSummar
 page lists them by project, or all together, in the order they were created
 (`ConversationSummary.created_at`). Archived ones are left out except in its Archived view
 (`GET /api/sessions?include_archived=true`; `POST /api/sessions/ID/archive` and `/unarchive`, and
-`POST /api/sessions/archive` for a branch's or project's sessions at once). A session imported from
+`POST /api/sessions/archive` for a branch's or project's sessions at once). Archiving or deleting one an idle
+live session holds closes it first, even while a browser keeps it; the terminal's, the shown one, and a busy
+one are refused. A session imported from
 Claude Code or Codex carries that agent's name (`source`), shown beside its title.
 
 Under `pax --web`, clicking a session opens it live (`POST /api/sessions/ID/open`, which calls
@@ -2092,7 +2094,8 @@ view. A panel sits on the right, resized by dragging its left edge; the browser 
 one is open and how wide. A page that allows the web UI to frame it shows inside the panel;
 others open in a window beside this one, which follows the panel as its page changes. The page's
 own `Content-Security-Policy` admits frames from `https:` and loopback `http:` pages only.
-Opening a side panel closes the Changes panel or Monty, which use the same column.
+Opening a side panel closes the Changes panel or Monty, which use the same column. The page lists the
+panels of the session it shows (`GET /api/sessions/ID/panels`), each view awaited as that session's.
 
 One menu edits a plugin at a time: while the terminal shows its menu, or an action's dialogs
 are open in the page, other edits to that plugin are refused until it closes. The panel cannot
@@ -2293,8 +2296,8 @@ neither waits for nor cancels it; a later run that prompts the same workspace ta
 | `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
 | `session_interrupt(workspace)` | stop the running turn |
 | `session_answer(workspace, request, answers=None)` | answer a question request, not an approval (below); no `answers` declines |
-| `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, archived |
-| `sessions_archive(ids)` | archive them, reporting each one archived and each refused (the current session, running ones) with the reason |
+| `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, live state (`no` when not live), archived |
+| `sessions_archive(ids)` | archive them, closing an idle live one first as the sidebar does, reporting each one archived and each refused (the current session, busy ones) with the reason |
 | `sessions_unarchive(ids)` | list them again |
 
 **Cleaning up sessions is archiving.** Archiving can be undone, so it needs no confirmation; the

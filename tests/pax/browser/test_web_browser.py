@@ -777,7 +777,7 @@ async def test_side_panels_replace_each_other(page: Page, web_ui: WebUI) -> None
         'note': 'Set up Logfire to see traces.',
         'embed': False,
     }
-    await page.route('**/api/panels', lambda route: route.fulfill(json=[logfire]))
+    await page.route('**/panels', lambda route: route.fulfill(json=[logfire]))
     await page.set_viewport_size({'width': 1280, 'height': 800})
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     await page.locator('.sidebar').get_by_text('Browser Beta', exact=True).click()

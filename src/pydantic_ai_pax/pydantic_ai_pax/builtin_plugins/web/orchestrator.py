@@ -188,7 +188,7 @@ class Orchestrator:
             from pydantic_ai_pax.builtin_plugins.web.workspace_tools import WorkspaceTools
 
             self._tools = WorkspaceTools(self.service)
-            sessions = session_tools.SessionTools(self.host, publish=self._publish)
+            sessions = session_tools.SessionTools(self.service, publish=self._publish)
             self._agent = Agent(
                 name='orchestrator',
                 deps_type=type(None),

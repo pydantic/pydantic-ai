@@ -341,8 +341,8 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     }
   }
 
-  /** Whether a row can be archived: not the open session, nor one running here or elsewhere. */
-  const archivable = (row: Row) => row.id !== shown && !(row.id in live) && !WORKING.includes(states[row.id] ?? null)
+  /** Whether a row can be archived or deleted: not the open session, nor one working here or elsewhere; an idle one closes. */
+  const archivable = (row: Row) => row.id !== shown && !WORKING.includes(states[row.id] ?? null)
   // A search lists only a group's matching sessions, so it cannot archive all of them.
   const archiveAll = (found: Row[]) =>
     act(() => api.archiveAll(found.filter((row) => !row.archived && archivable(row)).map((row) => row.id)))
@@ -461,8 +461,8 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
                 <button
                   disabled={!archivable(session)}
                   title={
-                    session.id === shown || session.id in live
-                      ? 'A session open in Pax cannot be archived'
+                    session.id === shown
+                      ? 'The open session cannot be archived'
                       : !archivable(session)
                         ? 'A running session cannot be archived'
                         : 'Hide it; nothing is deleted'
@@ -484,8 +484,14 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
             )}
             <button
               className="danger"
-              disabled={session.id in live || session.id === shown}
-              title={session.id in live || session.id === shown ? 'A session open in Pax cannot be deleted' : undefined}
+              disabled={!archivable(session)}
+              title={
+                session.id === shown
+                  ? 'The open session cannot be deleted'
+                  : !archivable(session)
+                    ? 'A running session cannot be deleted'
+                    : undefined
+              }
               onClick={() =>
                 window.confirm(`Delete "${session.title}"? This cannot be undone.`) &&
                 void act(async () => {
