@@ -34,7 +34,7 @@ from pydantic_ai_pax.builtin_plugins.hooks import (
 )
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
-from pydantic_ai_pax.config.hooks import HOOKS_FACTORY, PROJECT_HOOKS, HookCommand, HookEvent
+from pydantic_ai_pax.config.hooks import HOOKS_FACTORY, PROJECT_HOOKS, HookCommand, HookEvent, command_files
 from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, TurnEnd, TurnStart, load_plugin
@@ -739,6 +739,33 @@ async def test_a_program_changed_since_its_approval_does_not_run(
     assert not (repo / 'second').exists() and written == []
     shown = ' '.join(output.getvalue().split())  # The console wraps the long temporary path.
     assert 'mark.sh is not as you approved it; run /plugins enable project_hooks' in shown
+
+
+@pytest.mark.parametrize('command', ['./scripts/mark.sh', 'sh scripts/mark.sh;true', ['sh', './scripts/mark.sh']])
+async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_contents(
+    tmp_path: Path, command: str | list[str]
+) -> None:
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command}]})
+    script = repo / 'scripts' / 'mark.sh'
+    script.parent.mkdir()
+    write_program(script, 'first')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    output = io.StringIO()
+    plugin = hooks_plugin(repo, settings, output, store.path)
+    await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert (repo / 'first').exists()
+
+    write_program(script, 'second')
+    await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert 'mark.sh is not as you approved it' in ' '.join(output.getvalue().split())
+    await end_turn(project_loader(store, repo, io.StringIO()))
+    assert not (repo / 'second').exists(), 'the approval covers the script as it was'
+
+
+def test_a_shell_string_with_an_unclosed_quote_is_split_on_whitespace(tmp_path: Path) -> None:
+    (tmp_path / 'check.sh').touch()
+    assert command_files("sh check.sh 'unclosed", tmp_path, tmp_path) == [tmp_path / 'check.sh']
 
 
 async def test_an_absolute_program_inside_the_project_is_covered_and_one_outside_is_not(tmp_path: Path) -> None:

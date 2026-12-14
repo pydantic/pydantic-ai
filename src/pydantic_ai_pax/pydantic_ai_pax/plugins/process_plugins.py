@@ -634,7 +634,7 @@ class ProcessPlugins(Generic[DepsT]):
         the plugins folder or the built-in declaration names it. Modules that file imports are not among them.
         """
         if declaration.factory == HOOKS_FACTORY:
-            return HooksSettings.model_validate(declaration.settings).project_programs()
+            return HooksSettings.model_validate(declaration.settings).project_files()
         shipped = self.builtin.get(name)
         if declaration.path is None or (shipped is not None and shipped.path == declaration.path):
             return []

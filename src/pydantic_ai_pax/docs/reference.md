@@ -770,10 +770,10 @@ turn starts and ends; see
 [lifecycle hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings). It is
 listed as the project plugin `project_hooks` and is off until
 `/plugins enable project_hooks`; unlike a plugin's declaration, any change to
-the table, or to a program inside the project that a list command runs, such
-as `["./scripts/check.sh"]` (a string command is approved as written),
-turns it off until you enable it again (Pax checks such a program each time it
-starts it), and removing the table stops
+the table, or to a file inside the project that a command runs, such as
+`["./scripts/check.sh"]` or `"sh scripts/check.sh"`,
+turns it off until you enable it again (Pax checks such a file each time it
+starts the command), and removing the table stops
 its commands (the listing keeps `project_hooks` until you remove it).
 
 The project file is read-only from inside Pax. `/set KEY VALUE` writes your user

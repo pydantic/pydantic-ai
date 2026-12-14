@@ -236,38 +236,47 @@ async def test_project_servers_are_trusted_from_the_menu(tmp_path: Path) -> None
 class EditedWhileOpen(ScriptedDialogs):
     """Rewrites `path` while the first list is open, as an agent's turn or a `git pull` could."""
 
-    def __init__(self, answers: Sequence[Answer], *, path: Path) -> None:
+    def __init__(self, answers: Sequence[Answer], *, path: Path, content: bytes) -> None:
         super().__init__(answers)
         self._path = path
+        self._content = content
 
     async def choose(
         self, *, title: str, options: Sequence[Option], current: str | None = None, description: str = ''
     ) -> str | None:
-        text = json.dumps({'servers': {'team': {'type': 'stdio', 'command': 'other'}}})
-        await anyio.to_thread.run_sync(self._path.write_text, text)
+        await anyio.to_thread.run_sync(self._path.write_bytes, self._content)
         return await super().choose(title=title, options=options, current=current, description=description)
 
 
-async def test_trust_covers_only_what_the_user_reviewed(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ('before', 'after'),
+    [
+        (b'{"servers": {"team": {"type": "stdio", "command": "team-server"}}}', b'{"servers": {}}'),
+        (b'{"servers": {}} \xff', b'{"servers": {}} \xfe'),
+    ],
+    ids=['edited', 'same-text'],
+)
+async def test_trust_covers_only_what_the_user_reviewed(tmp_path: Path, before: bytes, after: bytes) -> None:
+    """Bytes shown the same, as undecodable ones are, still count as a change."""
     _, store, menu = make(tmp_path)
     project = tmp_path / 'repo' / PROJECT_MCP_FILE
     project.parent.mkdir()
-    project.write_text(json.dumps({'servers': {'team': {'type': 'stdio', 'command': 'team-server'}}}))
-    dialogs = EditedWhileOpen([Pick(value='accept')], path=project)
+    project.write_bytes(before)
+    dialogs = EditedWhileOpen([Pick(value='accept')], path=project, content=after)
     assert await menu.actions['trust'](dialogs) == [
         'A project MCP file changed while you reviewed it; review it again.'
     ]
     assert store.trust_state(project.resolve()) == 'untrusted'
 
 
-def test_review_reads_only_regular_files(tmp_path: Path) -> None:
+def test_read_reads_only_regular_files(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     elsewhere = tmp_path / 'elsewhere.json'
     elsewhere.write_text('{}')
     link = tmp_path / 'link.json'
     link.symlink_to(elsewhere)
-    assert store.review(link) == 'A symlink, which is never trusted.'
-    assert store.review(tmp_path).startswith('Cannot read it:'), 'a folder is not a file to read'
+    assert store.read(link) == 'A symlink, which is never trusted.'
+    assert store.read(tmp_path).startswith('Cannot read it:'), 'a folder is not a file to read'
 
 
 async def test_add_opens_the_install_form(tmp_path: Path) -> None:

@@ -379,6 +379,28 @@ async def test_project_stdio_relative_command_anchors_to_project_root(tmp_path: 
     assert Path(ran_cwd).resolve() == pkg.resolve()
 
 
+@pytest.mark.parametrize(
+    'server', [{'command': './scripts/mcp-server'}, {'command': 'sh', 'args': ['scripts/mcp-server']}]
+)
+def test_trust_covers_the_repository_program_a_project_server_runs(
+    tmp_path: Path, server: dict[str, JsonValue]
+) -> None:
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    script = repo / 'scripts' / 'mcp-server'
+    script.parent.mkdir()
+    script.write_text('first')
+    mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(mcp_file)
+    assert [list(servers) for servers in store.project_servers().values()] == [['local']]
+
+    script.write_text('second')
+    assert store.project_servers() == {}
+    assert store.trust_state(mcp_file) == 'changed'
+
+
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
 async def test_failed_start_is_reported_and_logged(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)

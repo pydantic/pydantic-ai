@@ -5,6 +5,9 @@ without importing it.
 """
 
 import os
+import re
+import shlex
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, Literal, get_args
 
@@ -16,6 +19,8 @@ PROJECT_HOOKS = 'project_hooks'
 """The id of the declaration a project file's `hooks` table becomes, which `/plugins enable` approves."""
 
 HookEvent = Literal['before_tool', 'after_tool', 'turn_start', 'turn_end']
+PLACEHOLDER = re.compile(r'\{(\w+)\}')
+"""A `{name}` in a hook's argv, filled from the tool's arguments."""
 
 
 def project_program(program: str, root: Path) -> str:
@@ -23,6 +28,37 @@ def project_program(program: str, root: Path) -> str:
     if ('/' in program or os.sep in program) and not Path(program).is_absolute():
         return str(root / program)
     return program
+
+
+def command_files(command: str | Sequence[str], root: Path, cwd: Path) -> list[Path]:
+    """The files in the project `root` that `command` runs, an argv or a shell string run in `cwd`.
+
+    An argv's program counts when `project_program` takes it from `root` or it is an absolute path inside it.
+    Any other word counts when it names a file inside `root` from `cwd`, such as the script an interpreter
+    runs; one with a `{name}` placeholder is chosen by the tool call, so it does not.
+    """
+    inside = os.path.normpath(root)
+    if isinstance(command, str):
+        programs, words = [], _words(command)
+    else:
+        program, *words = command
+        found = project_program(program, root)
+        absolute = Path(program).is_absolute() and Path(os.path.normpath(program)).is_relative_to(inside)
+        programs = [Path(found)] if found != program or absolute else []
+    named = (cwd / word for word in words if not PLACEHOLDER.search(word))
+    return [
+        *programs,
+        *(path for path in named if Path(os.path.normpath(path)).is_relative_to(inside) and path.is_file()),
+    ]
+
+
+def _words(command: str) -> list[str]:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:  # An unclosed quote.
+        return command.split()
 
 
 class HookCommand(BaseModel):
@@ -74,25 +110,18 @@ class HooksSettings(HookTable):
     """The folder holding `.pax` (or `.clai`) for a project's table. It runs only in sessions under that folder, since
     the approval is saved with your settings, which every repository shares."""
 
-    def project_programs(self) -> list[Path]:
-        """The files in the project that list commands run as their program.
+    def project_files(self) -> list[Path]:
+        """The project files the table's commands run, by `command_files` from the project folder.
 
-        A relative path is taken from the project folder by `project_program`; an absolute one counts when it
-        lies inside that folder. Programs elsewhere, such as `/bin/sh` or one found on `PATH`, are not project files.
+        Programs elsewhere, such as `/bin/sh` or one found on `PATH`, are not project files.
         """
         if self.project is None:
             return []
         root = Path(self.project)
-        programs = [
-            command.command[0]
+        found = (
+            path
             for event in get_args(HookEvent)
             for command in self.commands(event)
-            if isinstance(command.command, list)
-        ]
-        inside = os.path.normpath(root)
-        return [
-            Path(found)
-            for program in dict.fromkeys(programs)
-            if (found := project_program(program, root)) != program
-            or (Path(program).is_absolute() and Path(os.path.normpath(program)).is_relative_to(inside))
-        ]
+            for path in command_files(command.command, root, root)
+        )
+        return list(dict.fromkeys(found))

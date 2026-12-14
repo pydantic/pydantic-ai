@@ -1,7 +1,7 @@
 """The `/mcp` command family, routed like Code Puppy's `MCPCommandHandler`."""
 
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -289,6 +289,15 @@ class MCPCommand:
         entries = self.servers.entries()
         return '\n'.join([await self.servers.stop(entry.name) for entry in entries]) or 'No MCP servers to stop.'
 
+    def accept(self, reviewed: Mapping[Path, bytes | str] | None = None) -> str:
+        """Trust the project MCP files, as `reviewed` or else as they are now, and say which servers that loads."""
+        store = self.servers.store
+        paths = store.project_files()
+        store.trust(*paths, reviewed=reviewed)
+        names = ', '.join(name for servers in store.project_servers().values() for name in servers) or 'none'
+        listed = ', '.join(map(str, paths))
+        return f'Trusted {listed}. Servers loaded: {names}. Any edit to a file requires trusting it again.'
+
     async def _trust(self, args: list[str]) -> str:
         store = self.servers.store
         paths = store.project_files()
@@ -299,9 +308,7 @@ class MCPCommand:
             return 'No .pax/mcp_servers.json or .mcp.json between here and the repository root.'
         listed = ', '.join(map(str, paths))
         if action == 'accept':
-            store.trust(*paths)
-            names = ', '.join(name for servers in store.project_servers().values() for name in servers) or 'none'
-            return f'Trusted {listed}. Servers loaded: {names}. Any edit to a file requires trusting it again.'
+            return self.accept()
         if action == 'revoke':
             revoked = store.revoke_project_files()
             await self.servers.sync()
