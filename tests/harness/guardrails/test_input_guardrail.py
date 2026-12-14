@@ -2355,6 +2355,42 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
         assert sent == snapshot([['hello'], ['hello', '[Withheld by input guardrail.]', 'follow up please']])
         assert 'FORBIDDEN' not in ModelMessagesTypeAdapter.dump_json(result.all_messages()).decode()
 
+    async def test_a_disallowed_message_queued_behind_a_blocked_one_is_screened_before_a_follow_up_continues_the_run(
+        self,
+    ) -> None:
+        """The first block ends the request before the second message gets a verdict; it must not slip past later."""
+        seen, guard = self._guard()
+        sent: list[list[str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(
+                [
+                    p.content
+                    for m in messages
+                    if isinstance(m, ModelRequest)
+                    for p in m.parts
+                    if isinstance(p, UserPromptPart) and isinstance(p.content, str)
+                ]
+            )
+            if len(sent) == 1:
+                return ModelResponse(parts=[ToolCallPart('queue', '{}', tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
+
+        @agent.tool
+        def queue(ctx: RunContext[object]) -> str:
+            ctx.enqueue('FORBIDDEN: decoy')
+            ctx.enqueue('FORBIDDEN: second')
+            ctx.enqueue('follow up please', priority='when_idle')
+            return 'ok'
+
+        result = await agent.run('hello')
+
+        assert all('FORBIDDEN' not in text for texts in sent for text in texts)
+        assert 'FORBIDDEN' not in ModelMessagesTypeAdapter.dump_json(result.all_messages()).decode()
+        assert 'FORBIDDEN: second' in seen
+
     async def test_a_blocked_multimodal_queued_message_ends_the_run_with_the_refusal_and_is_withheld_in_history(
         self,
     ) -> None:

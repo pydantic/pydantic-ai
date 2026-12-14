@@ -430,6 +430,13 @@ def _by_text(parts: dict[_ScreeningKey, _Screened]) -> dict[str, dict[_Screening
     return grouped
 
 
+def _forget_seen(history: dict[int, Any], groups: Sequence[dict[_ScreeningKey, _Screened]]) -> None:
+    """Drop the parts of `groups` from the history the guard has seen, so the next request screens them."""
+    for parts in groups:
+        for part in parts.values():
+            history.pop(id(part), None)
+
+
 def _is_lowered_part(part: ModelRequestPart) -> TypeGuard[_Screened]:
     return isinstance(part, InstructionCapabilityPart) and _is_lowered_system_prompt(part)
 
@@ -696,8 +703,25 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if not unscreened:
             return
         copies = _copies_by_key(request_context.messages, ctx.messages)
-        for text, parts in _by_text(unscreened).items():
-            await self._screen_parts(ctx, text, parts, copies)
+        await self._screen_each_text(ctx, _by_text(unscreened), copies, history)
+
+    async def _screen_each_text(
+        self,
+        ctx: RunContext[AgentDepsT],
+        by_text: dict[str, dict[_ScreeningKey, _Screened]],
+        copies: dict[_ScreeningKey, list[_Screened]],
+        history: dict[int, Any],
+    ) -> None:
+        """Screen each text once, and mark it screened; a block leaves the texts after it for a later request."""
+        groups = list(by_text.items())
+        for index, (text, parts) in enumerate(groups):
+            try:
+                await self._screen_parts(ctx, text, parts, copies)
+            except SkipModelRequest:
+                # A block ends the request before the texts after this one get a verdict. They are in the history now
+                # but not seen as screened, so a request that continues the run screens them as it would a new part.
+                _forget_seen(history, [later for _, later in groups[index + 1 :]])
+                raise
             self._screened.update(parts)
             self._screened.update(_screening_key(part) for part in parts.values())
 
