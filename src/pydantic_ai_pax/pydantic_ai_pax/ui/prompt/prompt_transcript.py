@@ -247,7 +247,9 @@ class _Lines:
     def _write(self, text: str) -> None:
         started = self.pending_theme if self.pending else theme.painted_in()
         self.pending = _strip_terminal_controls(self.pending + text)
-        *done, self.pending = self.pending.split('\n')
+        *done, pending = self.pending.split('\n')
+        # A line shows only what follows its last carriage return, so a redraw replaces what it overwrites.
+        self.pending = pending[pending.rfind('\r', 0, len(pending) - 1) + 1 :]
         for line in done:
             decoded = self._decoder.decode_line(line.removesuffix('\r'))[-self.max_chars :]
             self.lines.append(_Line(decoded, theme_name=started))
