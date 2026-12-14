@@ -234,9 +234,10 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         non-durability.
 
         `directory` and `database` default to `.pydantic-ai-harness/step-persistence`
-        and `.pydantic-ai-harness/step-persistence.db`, where `FileSystem` tools cannot
-        write. A store at the old `.step-persistence` or `.step-persistence.db` default
-        is still used while the new one does not exist.
+        and `.pydantic-ai-harness/step-persistence.db`, which `FileSystem`'s default
+        read-only patterns cover (`Shell` can still write there). A store at the old
+        `.step-persistence` or `.step-persistence.db` default is still used while the
+        new one does not exist.
 
         `max_snapshots_per_run` (default `None`, unbounded) is forwarded to
         the constructed store to bound per-run snapshot growth.
@@ -248,12 +249,16 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         if backend == 'file':
             from pydantic_ai_harness.step_persistence._store import FileStepStore
 
-            directory = kwargs.pop('directory', None) or _default_store_path('step-persistence')
+            directory = kwargs.pop('directory', None)
+            if directory is None:
+                directory = _default_store_path('step-persistence')
             return cls(store=FileStepStore(directory, max_snapshots_per_run=max_snapshots_per_run), **kwargs)
         if backend == 'sqlite':
             from pydantic_ai_harness.step_persistence._store import SqliteStepStore
 
-            database = kwargs.pop('database', None) or _default_store_path('step-persistence.db')
+            database = kwargs.pop('database', None)
+            if database is None:
+                database = _default_store_path('step-persistence.db')
             return cls(store=SqliteStepStore(database=database, max_snapshots_per_run=max_snapshots_per_run), **kwargs)
         raise ValueError(f'unknown backend {backend!r}; expected `memory`, `file`, or `sqlite`')
 
