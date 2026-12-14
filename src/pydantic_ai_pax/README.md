@@ -529,7 +529,8 @@ variable names, never their values). Otherwise it is not loaded, with a notice.
 Only that folder's own `.env` is read, never a parent's, nor one in a folder `--worktree` or `--resume` moves to; to
 use another `.env`, source it before starting Pax. Variables already set in your shell win, and a `.env` cannot
 move Pax's own folders, pick its browser or set its telemetry endpoint, so its `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
-`HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH` and `LOGFIRE_BASE_URL` are ignored. `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely.
+`HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH` and `LOGFIRE_BASE_URL` are ignored.
+`PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely.
 
 Shell commands the agent runs do not see your provider API keys.
 
