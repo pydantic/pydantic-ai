@@ -1452,7 +1452,9 @@ async def test_no_output_retry_goes_out_without_a_filler_user_turn(allow_model_r
     result = await agent.run('What is 2 + 2?')
     assert result.output == 4
 
-    assert get_mock_chat_completion_kwargs(mock_client)[1]['messages'][1:] == snapshot(
+    retry_messages = get_mock_chat_completion_kwargs(mock_client)[1]['messages']
+    assert {'role': 'user', 'content': [{'text': '.', 'type': 'text'}]} not in retry_messages
+    assert retry_messages[1:] == snapshot(
         [
             {'role': 'assistant', 'content': [{'text': 'Four.', 'type': 'text'}]},
             {
