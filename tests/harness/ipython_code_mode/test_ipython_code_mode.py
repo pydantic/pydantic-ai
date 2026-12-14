@@ -184,6 +184,18 @@ async def _run(
 
 
 class TestIPythonCodeMode:
+    async def test_run_code_takes_the_strictest_visibility_of_its_tools(self, kernel: IPythonKernel) -> None:
+        def secret() -> str:
+            return 'secret'
+
+        tools = [Tool(secret, ui_visibility='private')]
+        agent = Agent(_scripted('secret()'), capabilities=[IPythonCodeMode(kernel=kernel)], tools=tools)
+        messages = (await agent.run('Run the code')).all_messages()
+        [returned] = [
+            p for m in messages for p in m.parts if isinstance(p, ToolReturnPart) and p.tool_name == 'run_code'
+        ]
+        assert (returned.content, returned.ui_visibility) == ('secret', 'private')
+
     async def test_results_follow_the_code_mode_return_shapes(self, kernel: IPythonKernel) -> None:
         assert await _run(
             IPythonCodeMode(kernel=kernel),
