@@ -16,6 +16,7 @@ from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.wrapper import WrapperAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -303,7 +304,7 @@ def bang_shell(
     loaded: LoadedPlugin[None],
     folder: Path,
     tmp_path: Path,
-    agent: Agent[None, str] | None = None,
+    agent: AbstractAgent[None, str] | None = None,
     extra: Sequence[AgentCapability[None]] = (),
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     """A headless shell on `folder` with the plugin's capabilities, for `!` lines."""
@@ -438,7 +439,7 @@ async def test_a_shell_line_runs_unwrapped_where_the_agents_commands_do(
 class RemoteGroup(CombinedCapability[None]):
     """A group that supplies its own workspace, as a sandbox bundle might."""
 
-    def __init__(self, capabilities: Sequence[AgentCapability[None]] = (), *, defer_loading: bool = False) -> None:
+    def __init__(self, capabilities: Sequence[AbstractCapability[None]] = (), *, defer_loading: bool = False) -> None:
         super().__init__(capabilities, defer_loading=defer_loading)
         self.backend = FakeWorkspace('remote')
 

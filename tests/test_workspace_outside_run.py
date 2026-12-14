@@ -51,7 +51,7 @@ async def test_the_history_names_the_workspace_and_nothing_of_a_run_happens() ->
     """The history's latest ref is offered to the capability, as a run offers it, and nothing runs or is created."""
     capability = WorkspaceCapability(FakeWorkspace('capability', ref=_REF))
     hooks = _RunHooks()
-    agent = Agent(TestModel(), capabilities=[capability, hooks])
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[capability, hooks])
 
     workspace = await select_workspace_outside_run(agent, message_history=_history(_REF))
 
