@@ -23,8 +23,7 @@ def persistent_reasoning(deadline: str) -> Reasoning:
 
 def add_clock(tools: list[responses.ToolParam]) -> None:
     """Add the hosted clock, which a persistent turn reads the time from."""
-    if not any(str(tool['type']) == 'clock' for tool in tools):
-        tools.append(cast(responses.ToolParam, {'type': 'clock'}))
+    tools.append(cast(responses.ToolParam, {'type': 'clock'}))
 
 
 def timing_part(
