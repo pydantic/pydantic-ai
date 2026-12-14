@@ -8,6 +8,7 @@ from inline_snapshot import snapshot
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import Agent, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError
 from pydantic_ai.messages import ModelRequest, ModelResponse, ThinkingPart
 from pydantic_ai.models import ModelRequestParameters, infer_model
 from pydantic_ai.output import NativeOutput
@@ -39,7 +40,7 @@ with try_import() as imports_successful:
     )
     from pydantic_ai.providers.snowflake import SnowflakeModelProfile, SnowflakeProvider
 
-    from .mock_openai import MockOpenAI
+    from .mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='openai not installed'),
@@ -364,8 +365,6 @@ async def test_snowflake_function_tools_unsupported_family(allow_model_requests:
 
     Not a VCR test: the request is rejected before any request is made.
     """
-    from pydantic_ai.exceptions import ModelFeatureUnsupportedError
-
     agent = Agent(SnowflakeModel('llama4-maverick', provider=provider))
 
     @agent.tool_plain
@@ -383,10 +382,6 @@ async def test_snowflake_deferred_tools_unsupported_family(allow_model_requests:
     So the run raises before anything is sent, as Cortex would reject the `tools` with a 400, and a fallback can
     move on. Not a VCR test: nothing reaches the mocked client.
     """
-    from pydantic_ai.exceptions import ModelFeatureUnsupportedError
-
-    from .mock_openai import completion_message, get_mock_chat_completion_kwargs
-
     mock_client = MockOpenAI.create_mock(
         completion_message(chat.ChatCompletionMessage(content='Mexico City', role='assistant'))
     )
@@ -438,7 +433,7 @@ async def test_snowflake_response_without_finish_reason(
     """Cortex returns an empty `finish_reason` for Claude models, which is then picked as for a stream without one.
 
     A `null` one is treated the same. Neither is in a recorded response: the OpenAI SDK parses responses leniently,
-    so the strict validation only happens in our `_validate_completion` hook, and Cortex hasn't been seen to send `null`.
+    so the strict validation only happens in our `validate_completion` hook, and Cortex hasn't been seen to send `null`.
     """
     completion = chat.ChatCompletion.model_construct(
         id='chatcmpl-123',

@@ -46,6 +46,14 @@ TOOL_INTERRUPTED_BY_ERROR: Final = 'Tool execution was interrupted by an error.'
 """The synthetic result content that closes a pending tool call a run error interrupted."""
 
 
+def load_provider_details(value: object) -> dict[str, Any] | None:
+    """A part's `provider_details` from client-sent metadata, or `None` if it isn't a dict.
+
+    Models read `provider_details` as a dict, so anything else would fail the run.
+    """
+    return value if is_str_dict(value) else None
+
+
 def set_ui_message_id(message: ModelMessage, ui_message_id: str) -> None:
     """Keep the UI message id that `message` was loaded from, for `get_ui_message_id` to restore.
 
@@ -114,7 +122,8 @@ def client_error_text(part: BaseToolReturnPart[Any]) -> str:
 def custom_file_identifier(item: BinaryContent | FileUrl) -> str | None:
     """The identifier `load_messages` could not compute again from the file's content, if any.
 
-    `_identifier` alone doesn't say: `BinaryContent.narrow_type` and a reload from JSON store the computed hash there.
+    `_identifier` alone doesn't say for a `FileUrl`, which keeps the computed hash there after a reload from JSON.
+    `BinaryContent` clears a hash-equal identifier itself, so for it the comparison only confirms a custom one.
     """
     identifier = item._identifier  # pyright: ignore[reportPrivateUsage]
     if not identifier:

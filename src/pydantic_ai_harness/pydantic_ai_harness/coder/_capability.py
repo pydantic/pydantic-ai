@@ -6,7 +6,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
@@ -15,7 +15,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai_harness._warn import warn_argument_ignored
-from pydantic_ai_harness._workspace import RequireWorkspace
+from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
 from pydantic_ai_harness.coder._instructions import (
     BENCHMARK_INSTRUCTIONS,
     Autonomy,
@@ -23,14 +23,17 @@ from pydantic_ai_harness.coder._instructions import (
     model_specific_instructions,
 )
 from pydantic_ai_harness.compaction import ClearToolResults
+from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
+from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
-from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, delegation_depth
-from pydantic_ai_harness.tool_output_limits import Band, ToolOutputLimits, Truncate
+from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
+from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
@@ -48,7 +51,7 @@ class _BoundToolOutputs(ToolOutputLimits[AgentDepsT]):
     id: str | None = None
 
     def get_toolset(self) -> None:
-        """Coder uses bounded truncation, so no spill-retrieval tool is needed."""
+        """No spill-query tools: spills are files in the run's workspace, which `Coder`'s `read_file` and `grep` read."""
         return None
 
 
@@ -123,7 +126,7 @@ after the full-size upload.
 """
 
 MAX_OUTPUT_CHARS = 64000
-"""Characters kept from any tool result."""
+"""Characters of a tool result over which it is spilled to the workspace, and kept if the spill can't be written."""
 
 MAX_FILE_TOOL_RETRIES = 5
 """Consecutive retries each file tool allows before its execution errors come back as plain failures.
@@ -211,18 +214,51 @@ def _file_system(*, unrestricted: bool, max_image_side: int | None) -> FileSyste
     return file_system
 
 
+_CapabilityT = TypeVar('_CapabilityT', bound=AbstractCapability[Any])
+
+
+def _bundled(option: bool | _CapabilityT, default: Callable[[], _CapabilityT]) -> list[_CapabilityT]:
+    """The capability a `Coder` option selects: the bundled `default()` for `True`, the one given, or none for `False`."""
+    if isinstance(option, bool):
+        return [default()] if option else []
+    return [option]
+
+
+def _delegation(
+    *,
+    sub_agents: bool | SubAgents[AgentDepsT],
+    agent_folders: str | Sequence[str | Path] | None,
+    task_control: TaskControl | None,
+) -> SubAgents[AgentDepsT] | None:
+    if isinstance(sub_agents, SubAgents):
+        if agent_folders is not None or task_control is not None:
+            raise ValueError('Pass `agent_folders` and `task_control` on the `SubAgents` instance instead of `Coder`.')
+        return sub_agents
+    if task_control is not None and not sub_agents:
+        raise ValueError('`task_control` requires `sub_agents=True`.')
+    if not sub_agents:
+        return None
+    return SubAgents[AgentDepsT](include_self=True, agent_folders=agent_folders, task_control=task_control)
+
+
 @dataclass(init=False)
 class Coder(CombinedCapability[AgentDepsT]):
     """Autonomous coding with six tools, delegation, and context management, in the run's workspace.
 
     Files and commands go through `ctx.workspace`, and the project directory is
-    its working directory: attach `LocalWorkspace('.')` (or `WindowsWorkspace('.')`
-    on Windows) for a local checkout, or a sandbox provider's capability for
-    untrusted work, alongside `Coder()`. A run without a workspace fails at its
-    start. Commands are unrestricted and can outlive runs.
+    its working directory: pass `working_dir` for a local checkout, or attach a
+    sandbox provider's capability for untrusted work alongside `Coder()`. A run without a workspace fails at its
+    start. Only the file tools stay inside the workspace root (unless
+    `unrestricted_filesystem=True`); `shell` commands are unrestricted, not
+    confined to the workspace root, and can outlive runs. When you need
+    confinement, use a sandbox workspace for isolation, `Permissions` to gate
+    `shell` calls, or `FileSystem` without `Shell`.
 
     Args:
-        workspace: Deprecated and ignored; attach a workspace capability instead.
+        workspace: Deprecated and ignored; pass `working_dir` or attach a workspace capability instead.
+        working_dir: A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace`
+            on Windows) of its own. For when the agent has no other workspace: a run that also has one fails
+            at its start.
         instructions: Appended to the default instructions.
         autonomy: How far the agent works on its own. This is guidance to the model, not a
             limit on its tools: nothing stops it from editing if it ignores the sentence.
@@ -243,12 +279,16 @@ class Coder(CombinedCapability[AgentDepsT]):
         sub_agents: Add `delegate_task`, which hands a self-contained sub-task to a
             fresh run of the same agent `Coder` is bound to, including capabilities
             bound next to `Coder`. This requires binding `Coder` with
-            `Agent(capabilities=[...])` rather than passing it to `run()`.
+            `Agent(capabilities=[...])` rather than passing it to `run()`. Pass a
+            `SubAgents` instance to use it in place of the bundled one while keeping
+            `Coder`'s delegation guidance and tool settings.
         agent_folders: Also load disk-defined delegates, from `SubAgents` folder
-            names or explicit workspace paths. `None` skips disk discovery.
+            names or explicit workspace paths. `None` skips disk discovery. Pass on
+            the `SubAgents` instance instead when supplying `sub_agents=SubAgents(...)`.
         task_control: Passed to `SubAgents(task_control=...)`, so the agent can run
             delegations in the background, steer, answer, and cancel them.
-            Requires `sub_agents=True`.
+            Requires `sub_agents=True`; pass on the `SubAgents` instance instead when
+            supplying `sub_agents=SubAgents(...)`.
         caching: Turn on prompt caching through the unified `cache` model setting,
             unless the model, the agent, or a capability listed before `Coder`
             already sets `cache`. A capability listed after it and the run's own
@@ -261,33 +301,47 @@ class Coder(CombinedCapability[AgentDepsT]):
         max_image_side: Longest side, in pixels, of an image `read_file` returns; a larger
             one is downscaled to it first. Needs Pillow, which the `coder` extra installs.
             `None` sends images at full size and drops the Pillow requirement.
+        detect_loops: Include `DetectLoops(repeated_call_threshold=None)`, which asks the model to change
+            its approach when it repeats the same calls with unchanged results or repeats text without
+            progress. `repeated_call_threshold` is off so edit-then-rerun test cycles don't false-positive
+            while `repeated_result` still catches stalled calls. It adds nothing to a request until it
+            detects a loop. Pass a `DetectLoops` to use it in place of the bundled one, for example
+            `DetectLoops(action='error')`, or `False` to leave it out, such as when the agent binds its own.
+        wrap_up_at_limits: Include `WrapUpAtLimits()`, which makes the run's last allowed request give a
+            final answer instead of raising `UsageLimitExceeded`. It adds nothing to a request until a
+            usage limit or the run's `timeout=` is about to stop the run. A `delegate_task` child shares
+            the parent's budget and can still spend the last request on its own answer, causing the
+            parent to raise. Pass a `WrapUpAtLimits` to use it in place of the bundled one, or `False`
+            to leave it out, such as when the agent binds its own.
     """
 
     def __init__(
         self,
         workspace: str | Path | None = None,
         *,
+        working_dir: str | Path | None = None,
         instructions: str | None = None,
         autonomy: Autonomy = 'high',
         unrestricted_filesystem: bool = False,
         repo_context: bool | RepoContext[AgentDepsT] = True,
-        sub_agents: bool = True,
+        sub_agents: bool | SubAgents[AgentDepsT] = True,
         agent_folders: str | Sequence[str | Path] | None = None,
         task_control: TaskControl | None = None,
         caching: bool = True,
         strict: bool | None = False,
         max_image_side: int | None = MAX_IMAGE_SIDE,
+        detect_loops: bool | DetectLoops[AgentDepsT] = True,
+        wrap_up_at_limits: bool | WrapUpAtLimits[AgentDepsT] = True,
     ) -> None:
         if autonomy not in get_args(Autonomy):
             raise ValueError(f'`autonomy` must be one of {", ".join(map(repr, get_args(Autonomy)))}, not {autonomy!r}.')
-        if task_control is not None and not sub_agents:
-            raise ValueError('`task_control` requires `sub_agents=True`.')
+        delegation = _delegation(sub_agents=sub_agents, agent_folders=agent_folders, task_control=task_control)
         if workspace is not None:
             warn_argument_ignored(
                 'Coder',
                 'workspace',
-                "the project directory is the workspace's working directory; attach "
-                f'`LocalWorkspace({str(workspace)!r})` (or a sandbox) alongside `Coder()`.',
+                "the project directory is the workspace's working directory; pass "
+                f'`working_dir={str(workspace)!r}` (or attach a sandbox) instead.',
                 stacklevel=3,
             )
         bundled_repo_context = (
@@ -297,23 +351,15 @@ class Coder(CombinedCapability[AgentDepsT]):
             if repo_context
             else None
         )
-        delegation = (
-            SubAgents[AgentDepsT](include_self=True, agent_folders=agent_folders, task_control=task_control)
-            if sub_agents
-            else None
-        )
         guidance, delegated_guidance = coder_instructions(
             autonomy=autonomy,
             extra=instructions,
-            repo_files=bundled_repo_context.filenames
-            if bundled_repo_context is not None and bundled_repo_context.autoload_instructions
-            else None,
-            nested_instructions=bundled_repo_context is not None
-            and bundled_repo_context.nested_traversal
-            and bundled_repo_context.nested_inject == 'contents',
+            repo_context=bundled_repo_context,
         )
         capabilities: list[AbstractCapability[AgentDepsT]] = [
-            RequireWorkspace[AgentDepsT]('Coder'),
+            RequireWorkspace[AgentDepsT]('Coder')
+            if working_dir is None
+            else WorkingDirWorkspace[AgentDepsT]('Coder', working_dir),
             _CoderGuidance[AgentDepsT](
                 guidance,
                 delegated_guidance,
@@ -338,17 +384,29 @@ class Coder(CombinedCapability[AgentDepsT]):
         if delegation is not None:
             capabilities.append(delegation)
             tool_names.add(delegation.tool_name)
-            if task_control is not None:
+            if delegation.task_control is not None:
                 # The task-control tools, and the `ask_parent` tool each delegated run gets.
                 tool_names |= {*CONTROL_TOOL_NAMES, ASK_PARENT_TOOL_NAME}
+            if delegation.dynamic_agents is not None:
+                tool_names.add(CREATE_AGENT_TOOL_NAME)
+        clear_tool_results = ClearToolResults[AgentDepsT]()
         capabilities += [
-            ClearToolResults[AgentDepsT](max_fraction=0.7),
+            # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
+            # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold.
+            FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results),
+            clear_tool_results,
             _BoundToolOutputs[AgentDepsT](
                 id='coder_tool_output_limits',
-                bands=[Band(over=MAX_OUTPUT_CHARS, action=Truncate(max_chars=MAX_OUTPUT_CHARS))],
+                bands=[
+                    Band(over=MAX_OUTPUT_CHARS, action=Spill(then=Truncate(max_chars=MAX_OUTPUT_CHARS))),
+                ],
             ),
             RepairToolArguments[AgentDepsT](),
             _ReportExhaustedRetries[AgentDepsT](),
+        ]
+        capabilities += [
+            *_bundled(detect_loops, lambda: DetectLoops[AgentDepsT](repeated_call_threshold=None)),
+            *_bundled(wrap_up_at_limits, WrapUpAtLimits[AgentDepsT]),
         ]
         if caching:
             capabilities.append(_DefaultCaching[AgentDepsT]())

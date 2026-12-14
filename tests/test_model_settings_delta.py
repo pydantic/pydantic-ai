@@ -213,10 +213,10 @@ def test_otel_message_parts():
 
     settings = InstrumentationSettings(include_content=False)
     assert ModelSettingsDeltaPart(settings={'thinking': 'high'}).otel_message_parts(settings) == [
-        {'type': 'text', 'content': "Model settings changed: thinking='high'"}
+        {'type': 'text', 'content': "Model settings changed: thinking='high'", 'kind': 'model-settings-delta'}
     ]
     assert ModelSettingsDeltaPart(settings={'thinking': None}, top_level=True).otel_message_parts(settings) == [
-        {'type': 'text', 'content': 'Model settings changed: thinking=None'}
+        {'type': 'text', 'content': 'Model settings changed: thinking=None', 'kind': 'model-settings-delta'}
     ]
 
 
