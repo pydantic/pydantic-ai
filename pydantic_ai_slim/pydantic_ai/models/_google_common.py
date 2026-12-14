@@ -1,8 +1,12 @@
-"""Wire-format utilities shared by the Google API adapters."""
+"""Utilities shared by the Google API adapters."""
+
+from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 from ..exceptions import UserError
+from ..native_tools import SUPPORTED_NATIVE_TOOLS, AbstractNativeTool
 from ..profiles import ModelProfile, merge_profile
 from ..profiles.google import (
     GOOGLE_THINKING_LEVEL_SCALE,
@@ -12,6 +16,11 @@ from ..profiles.google import (
 )
 from ..providers._model_deprecations import GEMINI_API_MODEL_DEPRECATIONS, GOOGLE_CLOUD_MODEL_DEPRECATIONS
 from ..settings import ThinkingEffort
+
+if TYPE_CHECKING:
+    from google.genai import Client
+
+    from . import Model, ModelRequestParameters
 
 
 def character_index(text: str, byte_index: int) -> int | None:
@@ -32,8 +41,8 @@ def thinking_effort_to_level(thinking: ThinkingEffort) -> GoogleThinkingLevel:
         'low': 'LOW',
         'medium': 'MEDIUM',
         'high': 'HIGH',
-        # Models whose level set lacks `XHIGH` snap these to `HIGH`. `google-genai`'s `ThinkingLevel` doesn't list
-        # `XHIGH` yet, so the SDK warns `XHIGH is not a valid ThinkingLevel` and sends it anyway.
+        # Models whose level set lacks `XHIGH` snap these to `HIGH`. `google-genai`'s `ThinkingLevel` lists `XHIGH`
+        # from 3.3; earlier releases warn `XHIGH is not a valid ThinkingLevel` and send it anyway.
         'xhigh': 'XHIGH',
         'max': 'XHIGH',
     }
@@ -94,12 +103,9 @@ GEMINI_API_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ..
     # accept them) and 2026-11-19 on `/interactions` with `store=false`.
     # https://ai.google.dev/gemini-api/docs/image-generation
     ('gemini-3.1-flash-image', frozenset(('MINIMAL', 'HIGH'))),
-    # The Gemini API 400s `Thinking level MINIMAL is not supported for this model` and accepts the rest: verified
-    # live 2026-11-18 on GenerateContent and 2026-11-19 on `/interactions`. Vertex is not probed and its thinking
-    # table doesn't list the model.
-    # https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
-    # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
-    ('gemini-4-neon', frozenset(('LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
+    # The Gemini API 400s `LOW` on GenerateContent and `/interactions`; Google Cloud accepts it
+    # (verified live 2026-12-07).
+    ('gemini-nano-banana-2.1', frozenset(('MINIMAL', 'MEDIUM', 'HIGH'))),
 )
 
 
@@ -141,3 +147,31 @@ def set_server_timeout(headers: dict[str, str], client_timeout_ms: int | None) -
         headers['X-Server-Timeout'] = headers.pop(caller_name)
     elif client_timeout_ms:
         headers['X-Server-Timeout'] = str(math.ceil(max(client_timeout_ms / 1000, _LONG_DECODE_TIMEOUT)))
+
+
+def rejects_native_tool(model: Model, params: ModelRequestParameters, tool_type: type[AbstractNativeTool]) -> bool:
+    """Whether `model`'s base validation will reject a `tool_type` native tool in `params` as unsupported.
+
+    It does for one the profile's `supported_native_tools` leaves out, that isn't `optional` and has no local fallback,
+    as `Model.prepare_request` decides. The Google models check this first, to name the other Google model instead.
+    """
+    if issubclass(tool_type, tuple(model.profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS))):
+        return False
+    fallback_ids = {t.unless_native for t in params.function_tools if t.unless_native}
+    return any(
+        isinstance(t, tool_type) and not t.optional and t.unique_id not in fallback_ids for t in params.native_tools
+    )
+
+
+def caller_api_version(client: Client) -> str | None:
+    """The API version to send per request through a client the caller built, or `None` to keep the client's own.
+
+    `GoogleProvider` builds its client on the Gemini API's `v1beta`, google-genai 2's default: google-genai 3 defaults
+    to `v1`, which serves neither context caching nor the Live API. A client the caller built on the SDK's default
+    gets `v1beta` per request too. One built on a version from `HttpOptions` or `GOOGLE_GENAI_API_VERSION` keeps it,
+    and so does every client on google-genai before 3.7, which can't tell the two apart
+    (`Client.is_default_api_version`). Google Cloud keeps its own default.
+    """
+    if client.vertexai or not getattr(client, 'is_default_api_version', False):
+        return None
+    return 'v1beta'

@@ -1338,10 +1338,8 @@ class TestAnswerNotes:
         ]
         compacted = await compact_now(
             SummarizingCompaction(
-                max_messages=3,
                 # Leave room for the note copy: with two slots the newer 'next' turn displaces it.
                 keep_messages=3,
-                preserve_first_user_message=False,
                 keep_user_messages=keep_user_messages,
                 bridge_prefix=False,
             ),
@@ -1666,6 +1664,15 @@ class TestAnswerNotes:
                     'provider-uploaded file references',
                 )
                 for url_type in (DocumentUrl, ImageUrl, AudioUrl, VideoUrl)
+            ],
+            *[
+                ((DocumentUrl(url),), 'provider-uploaded file references')
+                for url in (
+                    'https://generativelanguage.googleapis.com/v1/files/private-upload',
+                    'https://GenerativeLanguage.googleapis.com/v1beta/files/private-upload',
+                    'https://storage.googleapis.com/private-bucket/note.txt',
+                    'https://private-bucket.storage.googleapis.com/note.txt',
+                )
             ],
         ],
     )
