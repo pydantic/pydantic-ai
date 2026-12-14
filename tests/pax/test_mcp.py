@@ -385,6 +385,7 @@ async def test_project_stdio_relative_command_anchors_to_project_root(tmp_path: 
         {'command': './scripts/mcp-server'},
         {'command': 'sh', 'args': ['scripts/mcp-server']},
         {'command': 'sh', 'args': ['mcp-server'], 'cwd': 'scripts'},
+        {'command': 'uv', 'args': ['run', 'scripts/mcp-server']},
     ],
 )
 def test_trust_covers_the_repository_program_a_project_server_runs(
@@ -406,14 +407,14 @@ def test_trust_covers_the_repository_program_a_project_server_runs(
     assert store.trust_state(mcp_file) == 'changed'
 
 
-def test_trust_leaves_out_the_data_files_a_project_server_is_given(tmp_path: Path) -> None:
-    """Only a server's script is trusted with its contents: a database it writes keeps it loaded."""
+def test_trust_leaves_out_a_data_file_given_in_one_word(tmp_path: Path) -> None:
+    """A file given as `--option=path` names no file, so a database the server writes there keeps it loaded."""
     repo = tmp_path / 'repo'
     (repo / '.git').mkdir(parents=True)
     (repo / 'server.py').write_text('first')
     (repo / 'data.db').write_text('empty')
     mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
-    server = {'command': 'python', 'args': ['-u', 'server.py', '--db-path', './data.db']}
+    server = {'command': 'python', 'args': ['-u', 'server.py', '--db-path=./data.db']}
     mcp_file.write_text(json.dumps({'mcpServers': {'local': server}}))
     store = MCPStore(tmp_path / 'config', workspace=repo)
     store.trust(mcp_file)
