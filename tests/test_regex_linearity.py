@@ -60,14 +60,16 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
 }
 """The built-in tables the runtime calls below compile: `_griffe`'s docstring style patterns, and the patterns
 `_framing` and `_special_tokens` compile from their built-in tags and tokens, with the flags they compile them with.
-`_data_tag_openers` is compiled here from the built-in tags alone, as it is before any `register_tag` call."""
+`_data_tag_openers` is compiled here from the built-in tags alone, as it is before any `register_tag` call, and
+`_long_combining_runs` from the frozen `_COMBINING_MARK_RANGES` table, which compiles neither tags nor tokens."""
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     '_framing.py::_lookalike_pattern': (
         'an alternation of the escaped system-voice and data frame tags, and of any `add_system_voice_tag` added',
     ),
     '_framing.py::_long_combining_runs': (
-        "a class of the code points with a nonzero combining class in this Python's Unicode data, repeated past the cap",
+        'a class of the code points `_COMBINING_MARK_RANGES` holds, as Unicode 17.0 has them, repeated past'
+        ' `_MAX_COMBINING_RUN`',
     ),
     '_framing.py::_tag_openers': (
         "an alternation of the escaped built-in tags, and of the user's `register_tag` tags",
