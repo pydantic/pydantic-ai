@@ -3923,7 +3923,7 @@ async def test_durability_operation_called_from_a_tool_runs_in_the_tool_activity
 # --- Activation hooks decided from history, in workflow code ---
 
 
-class _ActivationOperations(AbstractCapability[Any]):
+class _ActivationOperations(AbstractCapability[None]):
     """A capability whose activation hooks each run a durable operation, so a replay shows where they fire."""
 
     def __init__(self, capability_id: str, *, defer_loading: bool = False) -> None:
@@ -3934,17 +3934,17 @@ class _ActivationOperations(AbstractCapability[Any]):
             self.description = 'Loaded by the model.'
 
     @durable_operation('set_up')
-    async def set_up(self, ctx: RunContext[Any]) -> str:
+    async def set_up(self, ctx: RunContext[None]) -> str:
         return self.label
 
     @durable_operation('tear_down')
-    async def tear_down(self, ctx: RunContext[Any]) -> str:
+    async def tear_down(self, ctx: RunContext[None]) -> str:
         return self.label
 
-    async def on_activate(self, ctx: RunContext[Any]) -> None:
+    async def on_activate(self, ctx: RunContext[None]) -> None:
         await self.set_up(ctx)
 
-    async def on_deactivate(self, ctx: RunContext[Any]) -> None:
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
         await self.tear_down(ctx)
 
 

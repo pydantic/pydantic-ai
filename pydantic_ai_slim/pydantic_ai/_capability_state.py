@@ -383,7 +383,7 @@ class CapabilityStateValues:
         return self._snapshot()
 
     def apply_writes(
-        self, root_capability: AbstractCapability[Any] | None, writes: Mapping[str, CapabilityStateWrite]
+        self, root_capability: AbstractCapability[Any], writes: Mapping[str, CapabilityStateWrite]
     ) -> None:
         """Write back what a durable unit changed, or raise `UserError` for a change that conflicts with another."""
         for key, write in writes.items():
@@ -474,14 +474,13 @@ class CapabilityStateValues:
             self._merge(copy.capability, copy.state, copy.base, copy.value)
 
     def _resolve(
-        self, root_capability: AbstractCapability[Any] | None, key: str
+        self, root_capability: AbstractCapability[Any], key: str
     ) -> tuple[AbstractCapability[Any], CapabilityState[Any]]:
         """The capability and state a durable unit named `key`, among this run's capabilities."""
         from .capabilities.abstract import leaf_capabilities
 
         capabilities = [capability for capability, _ in self._values.values()]
-        if root_capability is not None:
-            capabilities.extend(self._handle(capability) for capability in leaf_capabilities(root_capability))
+        capabilities.extend(self._handle(capability) for capability in leaf_capabilities(root_capability))
         matches: dict[tuple[int, int], tuple[AbstractCapability[Any], CapabilityState[Any]]] = {}
         for capability in capabilities:
             for state in _copy_states(type(capability)):

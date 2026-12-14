@@ -771,8 +771,11 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
         return
     if effects.capability_state:
         run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
-        assert run_state is not None, 'a durable unit carries capability state only from a run'
-        run_state.apply_writes(ctx.root_capability, effects.capability_state)
+        root_capability = ctx.root_capability
+        assert run_state is not None and root_capability is not None, (
+            'a durable unit carries capability state only from a run'
+        )
+        run_state.apply_writes(root_capability, effects.capability_state)
     call_order = ctx._tool_call_order()  # pyright: ignore[reportPrivateUsage]
     for pending in effects.enqueued:
         ctx._queue_pending(pending, call_order=call_order)  # pyright: ignore[reportPrivateUsage]
@@ -935,10 +938,15 @@ class UnitCapabilityState(CapabilityStateValues):
     def _get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
         return self._copies(state).get(capability, state)
 
-    def _set(self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT) -> None:
+    # Never reached today: only the run's own store is written to (by `_merge`) or snapshotted, as a tool call or a
+    # durable unit started inside a unit runs on the container's context. Overridden all the same, so a call can't
+    # fall through to the in-memory values of the run's store, which a unit doesn't have.
+    def _set(  # pragma: no cover
+        self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT
+    ) -> None:
         self._copies(state).set(capability, state, value)
 
-    def _snapshot(self) -> dict[str, Any]:
+    def _snapshot(self) -> dict[str, Any]:  # pragma: no cover
         copies = unit_state_copies(lambda: self._unit_snapshot)
         return dict(self._unit_snapshot) if copies is None else copies.view()
 
