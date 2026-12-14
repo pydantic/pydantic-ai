@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
@@ -411,6 +411,19 @@ def _update_index(directory: Path, entry: _IndexEntry) -> None:
     entries = _read_index(directory)
     entries[entry.task.id] = entry
     _write_index(directory, entries)
+
+
+def _delete_saved(directory: Path, conversation_id: str, task_ids: Collection[str]) -> None:
+    """Delete the saved files and index entries of `task_ids` and of the indexed tasks of `conversation_id`."""
+    entries = _read_index(directory)
+    deleted = {
+        *task_ids,
+        *(task_id for task_id, entry in entries.items() if entry.task.conversation_id == conversation_id),
+    }
+    for task_id in deleted:
+        (directory / f'{task_id}.json').unlink(missing_ok=True)
+    if deleted & entries.keys():
+        _write_index(directory, {task_id: entry for task_id, entry in entries.items() if task_id not in deleted})
 
 
 @dataclass(kw_only=True)
@@ -1186,6 +1199,21 @@ class DelegationTasks:
             await self.save(record)
         if cleanup.cancel_called:
             raise RuntimeError(f'Task {task_id} did not finish cancellation cleanup')
+
+    async def delete(self, conversation_id: str) -> list[str]:
+        """Cancel and forget the tasks of a deleted conversation, deleting their saved files; returns their IDs."""
+        records = [record for record in self.records.values() if record.conversation_id == conversation_id]
+        for record in records:
+            if record.status == 'running':
+                await self.cancel(record.id, user=False)
+        task_ids = [record.id for record in records]
+        for task_id in task_ids:
+            del self.records[task_id]
+            self._history_on_disk.pop(task_id, None)
+        if self.directory is not None:
+            async with self._index_lock:
+                await to_thread.run_sync(_delete_saved, self.directory, conversation_id, task_ids)
+        return task_ids
 
     def reports(self, *, conversation_id: str, parent_id: str | None = None) -> list[DelegationTask]:
         """Settled background reports awaiting delivery to their own parent only."""

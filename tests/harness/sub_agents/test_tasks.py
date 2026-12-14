@@ -2274,3 +2274,34 @@ async def test_a_resume_accepted_while_its_last_result_is_delivered_can_be_backg
             finish.set()
             await owner.wait_children(None)
     assert (record.generation, record.output) == (2, 'second')
+
+
+async def test_delete_cancels_and_forgets_a_conversations_tasks() -> None:
+    owner = DelegationTasks()
+
+    async def wait(record: DelegationTask) -> str:
+        await asyncio.Event().wait()
+        return 'unreachable'  # pragma: no cover
+
+    async with owner.opened():
+        await owner.delegate(
+            agent_name='worker', prompt='go', conversation_id='gone', model=None, background=True, resume=None, run=wait
+        )
+        (running,) = owner.records.values()
+        await delegate(owner, conversation_id='kept')
+        assert await owner.delete('gone') == [running.id]
+        assert running.outcome == 'cancelled'
+        assert [record.conversation_id for record in owner.records.values()] == ['kept']
+        assert await owner.delete('gone') == []
+
+
+async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path) -> None:
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        await delegate(owner, conversation_id='kept')
+        kept = next(record.id for record in owner.records.values() if record.conversation_id == 'kept')
+    assert await DelegationTasks(directory=tmp_path).delete('gone') == []
+    assert [path.name for path in tmp_path.glob('*.json')] == [f'{kept}.json']
+    assert list(json.loads((tmp_path / '.index').read_bytes())['tasks']) == [kept]
+    async with DelegationTasks(directory=tmp_path).opened() as reopened:
+        assert list(reopened.records) == [kept]

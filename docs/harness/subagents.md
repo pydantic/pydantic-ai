@@ -539,6 +539,7 @@ async def converse():
 - Detached execution is refused for run-owned non-local workspaces; foreground delegation still works.
 - The owner's `max_depth=4` counts the main run and allows three child layers. An explicitly set non-default `SubAgents.max_depth` takes precedence; plain `SubAgents` keeps its own default.
 - `restore(task)` adds a finished `DelegationTask` made elsewhere, such as one imported from another agent's session, so the parent can resume it by ID. It works before `opened()` too; the owner loads the task when it opens. A task with the same ID that has run since, under a different `run_id`, is kept rather than replaced, and `restore` returns `False`.
+- `await delete(conversation_id)` cancels the conversation's running tasks and forgets all of them, deleting their saved files and index entries (including those of tasks this owner hasn't loaded), and returns the IDs it forgot. Call it when the application deletes that conversation.
 
 ### Controlling tasks
 

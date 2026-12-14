@@ -28,7 +28,6 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.step_persistence.recovery import inspect_recovery
-from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.plugins import Plugin
 from pydantic_ai_pax.runtime.imported_sessions import (
@@ -45,6 +44,7 @@ from pydantic_ai_pax.runtime.imported_sessions import (
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.session import Session, fork_summary, interrupted_history
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionNamer, generate_name
+from pydantic_ai_pax.runtime.tasks import TaskRouter
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.rendering.usage_report import cost_line, session_usage, usage_command
@@ -65,12 +65,13 @@ class Sessions(Generic[DepsT, OutputT]):
         context: CommandContext,
         launched: str | None = None,
         namer: SessionNamer | None = None,
-        tasks: DelegationTasks | None = None,
+        tasks: TaskRouter | None = None,
     ) -> None:
         """Bind services to the active shell and its validated settings.
 
         `namer` is the process's naming worker, shared with its other sessions; without one, it gets its own.
-        `tasks` is the process's task owner, which an imported session's sub-agents are saved to, open or not.
+        `tasks` is the process's task router, whose owner an imported session's sub-agents are saved to, open or not,
+        and which a deleted conversation's tasks are deleted from.
         """
         self.session = session
         session.on_resumed = self.show_resumed
@@ -309,7 +310,7 @@ class Sessions(Generic[DepsT, OutputT]):
         imported = await run_sync(find_import, source, native_id)
         if not follow or await self._follower(imported.summary.workspace) is None:
             self.session.check_workspace(imported.summary.workspace)
-        return await save_import(self.store, imported, delegations=self.tasks)
+        return await save_import(self.store, imported, delegations=self.tasks.owner if self.tasks is not None else None)
 
     async def listing(
         self,
@@ -483,7 +484,9 @@ class Sessions(Generic[DepsT, OutputT]):
         if not selected:
             return ''
         if (imported := imports.get(selected)) is not None:
-            selected = await save_import(self.store, imported, delegations=self.tasks)
+            selected = await save_import(
+                self.store, imported, delegations=self.tasks.owner if self.tasks is not None else None
+            )
         # Another session can be shown while this one runs a turn: that turn goes on.
         if (notice := await self.show_live(selected)) is not None:
             return notice
@@ -540,10 +543,12 @@ class Sessions(Generic[DepsT, OutputT]):
         return entries if archived else [entry for entry in entries if entry.archived_at is None]
 
     async def _delete(self, source: ConversationSummary) -> None:
-        """Delete a saved session, then its auxiliary usage and `run_code` REPL; one another live session holds is refused."""
+        """Delete a saved session, then its auxiliary usage, delegated tasks and `run_code` REPL; one another live session holds is refused."""
         with self.session.claim(source.id):
             await self.store.delete(source=source)
         await self.namer.auxiliary_usage.delete(source.id)
+        if self.tasks is not None:
+            await self.tasks.delete(source.id)
         if self.session.repl_states is not None:
             await run_sync(self.session.repl_states.delete, source.id)
 

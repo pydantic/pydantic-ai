@@ -282,6 +282,14 @@ class TaskRouter:
         if view is not None:
             await view.deliver(update)
 
+    async def delete(self, conversation_id: str) -> None:
+        """Delete a deleted conversation's tasks, with the progress kept for them."""
+        for task_id in await self.owner.delete(conversation_id):
+            self.progress.pop(task_id, None)
+            self.partial.pop(task_id, None)
+            self.partial_truncated.discard(task_id)
+            self.started.pop(task_id, None)
+
     def _observe_partial(self, record: DelegationTask, event: AgentStreamEvent | None) -> None:
         """Keep the last 64 KiB of the text `record` streams, until its part ends or it finishes."""
         if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
