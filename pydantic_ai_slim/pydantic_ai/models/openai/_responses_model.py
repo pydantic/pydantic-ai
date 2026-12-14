@@ -766,11 +766,6 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # Chat Completions endpoint rejects it, so the generic flag can only be raised per model class.
         if profile.get('openai_responses_supports_json_schema_output', False):
             profile = merge_profile(profile, ModelProfile(supports_json_schema_output=True))
-        # The profile is shared with Chat Completions, which takes audio on other models.
-        profile = merge_profile(
-            profile,
-            ModelProfile(supports_audio_file_input=profile.get('openai_responses_supports_audio_input', False)),
-        )
         if isinstance(self._provider, OAuthCredentialsProvider):
             # These providers authenticate HTTP requests without configuring the SDK socket client.
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_supports_websocket=False))
@@ -786,9 +781,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
 
+        Audio files follow `openai_responses_supports_audio_input`.
+
         Every model resolves this, so it reads only the client's type and the provider's identity, never client state
         such as URLs, which a mocked or partly built client may not have yet.
         """
+        # The profile is shared with Chat Completions, which takes audio on other models.
+        profile = merge_profile(
+            profile,
+            ModelProfile(supports_audio_file_input=profile.get('openai_responses_supports_audio_input', False)),
+        )
         if 'deprecation' in profile and is_azure(self._provider.client, self._provider.name):
             profile = merge_profile(profile, ModelProfile(deprecation=None))
         if is_azure(self._provider.client, self._provider.name) or is_gateway_provider(self._provider):
@@ -3886,17 +3888,21 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
     def _check_audio_input(self, item: MultiModalContent | UploadedFile) -> None:
         """Raise `UserError` for audio this model can't take as `input_audio`, before it's downloaded."""
+        profile = self.profile
         if isinstance(item, UploadedFile):
             if not item.media_type.startswith('audio/'):
                 return
-            supported = self.profile.get('supported_audio_media_types', _INPUT_AUDIO_MEDIA_TYPES)
-            unsupported = None if registered_media_type(item.media_type) in supported else f'{item.media_type} files'
+            supported = profile.get('supported_audio_media_types', _INPUT_AUDIO_MEDIA_TYPES)
+            if not profile.get('supports_audio_file_input', True):
+                unsupported = 'audio files'
+            elif registered_media_type(item.media_type) not in supported:
+                unsupported = f'{item.media_type} files'
+            else:
+                return
         elif isinstance(item, AudioUrl) or (isinstance(item, BinaryContent) and item.is_audio):
-            unsupported = unsupported_file_input(item, self.profile)
+            unsupported = unsupported_file_input(item, profile)
         else:
             return
-        if not self.profile.get('openai_responses_supports_audio_input', False):
-            unsupported = 'audio files'
         if unsupported:
             raise UserError(f'OpenAI Responses model {self.model_name!r} cannot read {unsupported}.')
 

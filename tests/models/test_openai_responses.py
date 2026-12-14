@@ -1888,11 +1888,26 @@ def test_openai_responses_audio_input_user_profile(model_name: str, opt_in: bool
     """Not a VCR test: profile resolution makes no request."""
 
     model = OpenAIResponsesModel(
-        model_name,
-        provider=OpenAIProvider(api_key='test'),
-        profile=OpenAIModelProfile(openai_responses_supports_audio_input=opt_in),
+        model_name, provider=OpenAIProvider(api_key='test'), profile=ModelProfile(supports_audio_file_input=opt_in)
     )
     assert model.profile.get('supports_audio_file_input') is opt_in
+
+
+async def test_openai_responses_audio_input_user_opt_out(allow_model_requests: None):
+    """Not a VCR test: a pre-request guard, raised before anything is sent."""
+
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel(
+        'gpt-6.3-astra',
+        provider=OpenAIProvider(openai_client=mock_client),
+        profile=ModelProfile(supports_audio_file_input=False),
+    )
+    with pytest.raises(UserError, match=r"model 'gpt-6\.3-astra' cannot read audio files"):
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart(['Listen', BinaryContent(b'RIFF', media_type='audio/wav')])])],
+            None,
+            ModelRequestParameters(),
+        )
 
 
 async def test_openai_responses_document_as_binary_content_input(

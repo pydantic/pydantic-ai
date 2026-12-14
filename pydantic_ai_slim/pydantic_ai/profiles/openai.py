@@ -686,8 +686,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     openai_responses_supports_audio_input: bool
     """Whether the model takes audio files as `input_audio` on the Responses API. Default: `False`.
 
-    `OpenAIResponsesModel` turns this into `supports_audio_file_input`, which the profile shares with Chat
-    Completions. Set by `OpenAIProvider` for `gpt-6.3-astra`.
+    `OpenAIResponsesModel` takes it as its default for `supports_audio_file_input`, which the profile shares with
+    Chat Completions and a user's `profile=` can still set. Set by `OpenAIProvider` for `gpt-6.3-astra`.
     https://developers.openai.com/api/docs/guides/audio-understanding
     """
 
