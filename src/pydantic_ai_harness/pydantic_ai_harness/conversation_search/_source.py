@@ -29,6 +29,7 @@ import json
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from itertools import chain, takewhile
 from typing import Protocol, runtime_checkable
 
@@ -40,6 +41,7 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
+    SystemPromptPart,
 )
 from pydantic_ai_harness.compaction._receipts import is_receipt_part
 from pydantic_ai_harness.compaction._reset_compaction import is_reset_part
@@ -157,12 +159,19 @@ def _canonical_message(message: ModelMessage) -> ModelMessage:
     bookkeeping to a request that an earlier snapshot already holds: an
     `InstructionDeltaPart` when an `on_change='append'` block changes, an
     `InstructionBaselinePart` when an instruction window opens or closes.
-    Clearing exactly those makes the dedup key stable across
-    the boundary; every other field keeps participating in the key, so two
-    genuinely distinct messages sharing parts stay distinct.
+    A run given `message_history` also generates each dynamic system prompt in it again, in a part with a new
+    `timestamp`, so that timestamp is overwritten too. Changing exactly those makes the dedup key
+    stable; every other field keeps participating in the key, so two genuinely distinct messages sharing
+    parts stay distinct.
     """
     if isinstance(message, ModelRequest):
-        parts = [part for part in message.parts if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)]
+        parts = [
+            replace(part, timestamp=datetime.min.replace(tzinfo=UTC))
+            if isinstance(part, SystemPromptPart) and part.dynamic_ref
+            else part
+            for part in message.parts
+            if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
+        ]
         return replace(message, parts=parts, timestamp=None, run_id=None, conversation_id=None, instructions=None)
     # `ModelMessage` is exactly the `ModelRequest | ModelResponse` union, so any
     # other message is a `ModelResponse`.

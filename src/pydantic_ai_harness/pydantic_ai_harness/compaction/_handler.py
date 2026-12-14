@@ -424,7 +424,8 @@ async def _traced_compaction(
                     'compaction.receipt.tokens_dropped': receipt.dropped_tokens,
                     'compaction.receipt.by': receipt.by,
                 }
-                if receipt.handle is not None:
+                # The handle can be derived from an application's run id, so it's content the setting withholds.
+                if receipt.handle is not None and ctx.trace_include_content:
                     attributes['compaction.receipt.handle'] = receipt.handle
                 span.add_event(RECEIPT_EVENT_NAME, attributes)
     return result
