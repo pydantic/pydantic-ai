@@ -112,6 +112,17 @@ from .function_model_prefix import RecordedRequest, render_anthropic_bodies
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
 
 
+def drop_load_exchange(messages: list[ModelMessage]) -> list[ModelMessage]:
+    kept: list[ModelMessage] = []
+    for message in messages:
+        parts = [
+            part for part in message.parts if not isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart))
+        ]
+        if parts:
+            kept.append(replace(message, parts=parts))
+    return kept
+
+
 def loaded_instructions(messages: list[ModelMessage], capability_id: str) -> str | None:
     """The instructions the request after `capability_id`'s load stated for it."""
     return next(
@@ -1750,18 +1761,6 @@ async def test_processor_removed_load_leaves_advertisement_and_gate_in_agreement
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         advertised.append(sorted(tool.name for tool in info.function_tools))
         return _call_secret_op_once(messages, info)
-
-    def drop_load_exchange(messages: list[ModelMessage]) -> list[ModelMessage]:
-        kept: list[ModelMessage] = []
-        for message in messages:
-            parts = [
-                part
-                for part in message.parts
-                if not isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart))
-            ]
-            if parts:
-                kept.append(replace(message, parts=parts))
-        return kept
 
     agent = Agent(
         FunctionModel(model_fn),
@@ -4516,6 +4515,278 @@ async def test_a_callable_description_is_resolved_once_per_step():
         (2, ['load_capability', 'refund_status']),
         (3, ['load_capability', 'refund_status']),
     ]
+
+
+async def test_deferred_group_holds_back_a_user_member_instructions_until_loaded():
+    """A `'user'`-authority member of a deferred group states its instructions only once the group is loaded.
+
+    Not a VCR test: the claim is about which instructions a `FunctionModel` receives on each request, which a recorded
+    provider response can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'notes'})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
+
+    assert 'USER-MEMBER-INSTRUCTION' not in seen[0]
+    assert 'USER-MEMBER-INSTRUCTION' in seen[1]
+
+
+async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authority_not_the_groups():
+    """Loading a deferred group states a `'user'` member's instructions as data at `'user'` authority, not the group's.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    seen: list[tuple[list[ModelMessage], str | None]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append((messages, info.instructions))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'notes'})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
+
+    sent, instructions = seen[1]
+    # Framed as the user's data in history, not stated in the application's voice in the instructions.
+    assert "from the user: the application attached it on the user's behalf" in repr(sent)
+    assert '<capability_instructions>' in repr(sent)
+    assert 'USER-MEMBER-INSTRUCTION' in repr(sent)
+    assert 'USER-MEMBER-INSTRUCTION' not in (instructions or '')
+
+
+async def test_deferred_group_member_instructions_are_not_sent_once_history_processing_removes_the_load():
+    """A `ProcessHistory` that drops the group's load exchange leaves its members' instructions unstated.
+
+    The load is in persisted history when the instructions resolve, so the gate passes, but the processed history
+    the request sends no longer loads the group.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives after a history processor ran, which a
+    recorded provider response can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group, ProcessHistory[object](processor=drop_load_exchange)]).run(
+        'continue',
+        message_history=[
+            ModelRequest(parts=[UserPromptPart(content='load it')]),
+            ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'notes'}, tool_call_id='l1')]),
+            ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='l1')]),
+        ],
+    )
+
+    assert 'USER-MEMBER-INSTRUCTION' not in seen[0]
+
+
+async def test_deferred_group_member_instructions_are_stated_when_a_request_hook_loads_the_group():
+    """A `before_model_request` hook that loads the group has its members' instructions stated on that request.
+
+    The request is the first one that can call the group's tools, so the user's guidance for them reaches the model
+    with them.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadNotes(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group, LoadNotes()]).run('hi')
+
+    assert 'USER-MEMBER-INSTRUCTION' in seen[0]
+
+
+async def test_a_deferred_group_member_does_not_gate_an_always_on_instance_of_its_class():
+    """An always-on capability of the same class as a deferred group's member keeps its instructions when the load goes.
+
+    Both are stated as one block, as they have no `id`, but only the member's text waits on the group's load.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives after a history processor ran, which a
+    recorded provider response can't show.
+    """
+
+    @dataclass
+    class UserNote(AbstractCapability[object]):
+        text: str
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return self.text
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object](
+        [UserNote('GATED-MEMBER-INSTRUCTION')], id='notes', description='Notes group.', defer_loading=True
+    )
+    await Agent(
+        FunctionModel(respond),
+        capabilities=[UserNote('ALWAYS-ON-INSTRUCTION'), group, ProcessHistory[object](processor=drop_load_exchange)],
+    ).run(
+        'continue',
+        message_history=[
+            ModelRequest(parts=[UserPromptPart(content='load it')]),
+            ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'notes'}, tool_call_id='l1')]),
+            ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='l1')]),
+        ],
+    )
+
+    assert 'ALWAYS-ON-INSTRUCTION' in seen[0]
+    assert 'GATED-MEMBER-INSTRUCTION' not in seen[0]
+
+
+async def test_a_hook_loading_a_group_keeps_its_redactions_of_an_unrelated_always_on_block():
+    """A `before_model_request` hook that loads a deferred group and redacts an always-on block's text keeps the redaction.
+
+    Only the blocks the load changes are resolved again, so the always-on one stays as the hook left it.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class AlwaysNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'ALWAYS-ON secret'
+
+    @dataclass
+    class GatedNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'GATED-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadAndRedact(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            for part in request_context.model_request_parameters.instruction_parts or []:
+                part.content = part.content.replace('secret', '[redacted]')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([GatedNote()], id='notes', description='Notes group.', defer_loading=True)
+    result = await Agent(FunctionModel(respond), capabilities=[AlwaysNote(), group, LoadAndRedact()]).run('hi')
+
+    assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
+    assert 'ALWAYS-ON [redacted]' in seen[0]
+    assert 'secret' not in seen[0]
+    assert 'secret' not in repr(result.all_messages())
+
+
+async def test_a_hook_loading_a_group_resolves_only_the_blocks_the_load_changes():
+    """A hook that loads a deferred group makes the request resolve the group's blocks again, not unrelated ones.
+
+    An unrelated always-on block's instructions can be a dynamic function or a toolset's, so resolving them
+    twice per step would repeat that work.
+
+    Not a VCR test: the claim is about how often instructions are resolved, which no provider response shows.
+    """
+    resolved: list[str] = []
+
+    @dataclass
+    class AlwaysNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            resolved.append('always')
+            return 'ALWAYS-ON'
+
+    @dataclass
+    class GatedNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            resolved.append('gated')
+            return 'GATED-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadNotes(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([GatedNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[AlwaysNote(), group, LoadNotes()]).run('hi')
+
+    assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
+    assert resolved == ['always', 'gated']
 
 
 def _redacting_refunds(prepare_calls: list[tuple[bool | None, list[str]]]) -> Capability[object]:
