@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import anyio
+import pytest
 from starlette.testclient import WebSocketTestSession
 
 from pydantic_ai import Agent
@@ -14,6 +15,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai_pax.builtin_plugins.web.orchestrator import HISTORY, Orchestrator, read_saved
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
+    EventTranslator,
     ItemAdded,
     OrchestratorEvent,
     OrchestratorMessage,
@@ -202,6 +204,25 @@ def test_stopping_failing_and_starting_over(make_web: MakeWeb, tmp_path: Path) -
     web_.post('/api/orchestrator/input', {'text': 'Work until I stop you'})
     web_.portal.call(web_.plugin.stop)
     assert not orchestrator.running
+
+
+def test_its_translator_resets_after_each_turn_and_on_clear(make_web: MakeWeb, monkeypatch: pytest.MonkeyPatch) -> None:
+    web_ = orchestrated(make_web)
+    resets: list[EventTranslator] = []
+
+    def reset(self: EventTranslator) -> None:
+        resets.append(self)
+
+    monkeypatch.setattr(EventTranslator, 'reset', reset)
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        web_.post('/api/orchestrator/input', {'text': 'Say hello'})
+        assert orchestrator_until(socket, TurnEnded)[1].outcome == 'completed'
+        assert len(resets) == 1
+        assert web_.post('/api/orchestrator/clear').status_code == 204
+        assert len(resets) == 2
 
 
 def test_the_orchestrator_needs_workspaces(make_web: MakeWeb) -> None:

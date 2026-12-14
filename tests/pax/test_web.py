@@ -79,6 +79,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     DialogClosed,
     DialogOpened,
     DialogShown,
+    EventTranslator,
     ForkEntry,
     Item,
     ItemAdded,
@@ -118,6 +119,7 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
 from pydantic_ai_pax.ui.rendering import theme as terminal_theme
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_session_browser import git, repository
 from tests.pax.test_tasks import task
 
@@ -733,6 +735,34 @@ def test_a_session_lets_go_of_the_images_its_history_drops(make_web: 'MakeWeb') 
     del held, hidden
     gc.collect()
     assert freed() is None, 'freed once only the session held it'
+
+
+def test_a_session_resets_its_translator_when_a_turn_ends_or_it_switches_conversation(
+    make_web: 'MakeWeb', monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web_ = make_web(Agent(TestModel()))
+    channel = web_.plugin.service.default()
+    resets: list[EventTranslator] = []
+
+    def reset(self: EventTranslator) -> None:
+        resets.append(self)
+
+    monkeypatch.setattr(EventTranslator, 'reset', reset)
+    web_.portal.call(channel.run_started, 'go')
+    web_.portal.call(channel.run_ended, 'completed')
+    assert len(resets) == 1
+    web_.portal.call(lambda: channel.conversation_changed(title='Renamed'))
+    assert len(resets) == 1, 'not for a retitle'
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        socket.receive_text()
+        running = web_.run()
+        web_.post('/api/input', {'text': '/new'})
+        receive_until(socket, Snapshot)
+        assert len(resets) == 2
+        web_.post('/api/input', {'text': '/exit'})
+        running.result(timeout=READINESS_WAIT_TIMEOUT)
 
 
 def test_a_prompt_keeps_its_images_while_it_waits_for_the_terminal(

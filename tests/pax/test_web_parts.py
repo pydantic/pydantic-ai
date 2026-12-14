@@ -259,6 +259,35 @@ def test_a_streamed_cell_starts_with_its_arguments_so_far(args: str | dict[str, 
     assert isinstance(added, ItemAdded) and added.item.args == shown
 
 
+def test_a_part_the_browser_does_not_show_takes_its_index_over() -> None:
+    """A later response's part at an earlier cell's or text's index does not stream into that item."""
+    translate = EventTranslator().translate
+    translate(PartStartEvent(index=0, part=ToolCallPart('run_code', '', tool_call_id='cell')))
+    assert translate(PartStartEvent(index=0, part=ToolCallPart('shell', '', tool_call_id='c2'))) == []
+    assert translate(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{"command"'))) == []
+    translate(PartStartEvent(index=1, part=TextPart('hi')))
+    assert translate(PartStartEvent(index=1, part=NativeToolCallPart('web_search', {}))) == []
+    assert translate(PartDeltaEvent(index=1, delta=TextPartDelta('lost'))) == []
+
+
+def test_reset_forgets_the_turns_parts_and_writes_but_keeps_item_ids_unique() -> None:
+    translator = EventTranslator()
+    translate = translator.translate
+    assert translate(PartStartEvent(index=0, part=TextPart(''))) == [
+        ItemAdded(item=Item(id='live1', kind='assistant', text=''))
+    ]
+    request = FileChangeRequestedEvent(
+        tool_call_id='w1', path='n.py', root_dir='/w', operation='write', diff='+new', truncated=False
+    )
+    translate(request)
+    translator.reset()
+    assert translate(PartDeltaEvent(index=0, delta=TextPartDelta('lost'))) == []
+    assert translate(FileWrittenEvent(tool_call_id='w1', path='n.py', root_dir='/w', content_hash='h')) == []
+    assert translate(PartStartEvent(index=0, part=TextPart(''))) == [
+        ItemAdded(item=Item(id='live2', kind='assistant', text=''))
+    ]
+
+
 def test_the_item_log_follows_a_cell() -> None:
     log = ItemLog()
     log.apply(ItemAdded(item=Item(id='cell', kind='tool', name='run_code', state='running')))

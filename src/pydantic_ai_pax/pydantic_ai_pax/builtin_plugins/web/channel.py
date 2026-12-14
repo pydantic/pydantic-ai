@@ -256,6 +256,7 @@ class SessionChannel:
         self._run_messages = None
         self._prompt_images = []
         self._turn.clear()
+        self._translator.reset()
         self.publish(
             TurnEnded(
                 outcome=outcome,
@@ -276,6 +277,7 @@ class SessionChannel:
         hub.rename(replaced, self.id)
         self.shown = self.id
         self.workers.reset()
+        self._translator.reset()
         self._prompt_images = []
         # To the browsers following it; one that watched the new conversation before gets it from `follow`.
         snapshot = replace(self.snapshot(), replaces=replaced)
