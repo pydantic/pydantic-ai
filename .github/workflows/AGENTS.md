@@ -165,9 +165,12 @@ that changes `.github/`. That job is not a required check.
 - Keep the SHA pins in the workflow files. The lockfile adds to them.
 - `gh actions-lock` runs only through `gh` with the extension at `v0.5.1`, the version
   `actions-lockfile.yml` installs.
-- The tool follows `$/` into a local action and locks the remote actions it uses. It cannot follow `./`: it
-  warns, and a remote `uses:` inside such an action stays outside the lockfile, which fails `--verify`.
-  A `./` action therefore runs shell steps only.
+- A local action called with `./` runs shell steps only: see [`./` or `$/` for a local action](#-or--for-a-local-action).
+- A Dependabot bump of an action pin changes the workflow files and not `actions.lock`, and `actions lockfile` is not
+  a required check. Before merging one, a maintainer runs `gh actions-lock --no-narrow` on its branch and pushes the
+  lockfile. GitHub's docs say Dependabot updates the lockfile of an onboarded workflow itself; nobody has
+  observed that here. On the first bump after this file merges, check whether the PR carries the lockfile change, and
+  drop this bullet when it does.
 
 # `./` or `$/` for a local action
 
