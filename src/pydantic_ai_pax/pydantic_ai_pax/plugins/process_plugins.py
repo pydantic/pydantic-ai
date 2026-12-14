@@ -693,8 +693,7 @@ class ProcessPlugins(Generic[DepsT]):
 
     def release(self, loaded: LoadedPlugin[DepsT]) -> None:
         """Take the drop-in module an ended plugin was built from out of `sys.modules`."""
-        if (built := self._modules.pop(id(loaded), None)) is not None:
-            forget_file(built[1])
+        forget_file(self._modules.pop(id(loaded), (loaded, None))[1])
 
     @property
     def sessions(self) -> tuple['SessionPlugins[DepsT]', ...]:

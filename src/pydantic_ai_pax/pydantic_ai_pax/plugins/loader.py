@@ -885,8 +885,7 @@ class SessionPlugins(Generic[DepsT]):
         finally:
             self._drop(entry)
             self._process.forget_shared(entry.name, loaded=loaded)
-            if module is not None:
-                forget_file(module)
+            forget_file(module)
         await checkpoint()
 
     async def unload(self, name: str, *, reason: SessionEndReason = 'exit') -> None:

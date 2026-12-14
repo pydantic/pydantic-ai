@@ -52,12 +52,12 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
     return module
 
 
-def forget_file(module: ModuleType) -> None:
+def forget_file(module: ModuleType | None) -> None:
     """Take a module `import_file` made, its package, and every module imported under it out of `sys.modules`.
 
     Any other module stays.
     """
-    namespace = module.__name__.partition('.')[0]
+    namespace = '' if module is None else module.__name__.partition('.')[0]
     if not namespace.startswith(f'{_FOLDER_PACKAGE}_'):
         return
     for cached in list(sys.modules):
