@@ -500,7 +500,10 @@ async def test_a_declared_menu_needs_a_terminal_to_configure_there() -> None:
 
 
 async def test_without_a_menu_there_is_nothing_to_configure() -> None:
-    with pytest.warns(PydanticAIDeprecationWarning, match=r'`Custom` overrides `Plugin.configure\(\)`'):
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=r'`Custom` overrides `Plugin.configure\(\)`.*declare the menu with `settings_menu\(\)` instead',
+    ):
 
         class Custom(Plugin[Settings]):
             async def configure(self) -> str:
