@@ -17,14 +17,14 @@ from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBacke
 from pydantic_ai_harness.shell import Shell
 
 from .._tool_calls import call_tool
-from ._context import bounded_until, run_context
+from ._context import HELD_DEADLINE, bounded_until, run_context
 from .test_persistent import Recorder, shell
 
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
 NOTICE = '[Log exceeded max_log_bytes=2000; earlier output was cleared.]'
-CHATTY = "while :; do printf '%01000d\\n' 0{redirect}; sleep 0.01; done"
-"""Writes about 100 KB a second until stopped."""
+CHATTY = f"end=$(($(date +%s)+{HELD_DEADLINE})); while [ $(date +%s) -lt $end ]; do printf '%01000d\\n' 0{{redirect}}; sleep 0.01; done"
+"""Writes about 100 KB a second until stopped, or until `HELD_DEADLINE` seconds have passed."""
 
 
 @pytest.fixture(autouse=True)
@@ -47,6 +47,8 @@ def _script(command: WorkspaceCommand) -> str:
     return command if isinstance(command, str) else command[2]
 
 
+WAIT_WATCH_STOP = bounded_until('[ -e "$dir/watch.stop" ]')
+WAIT_RELEASE = bounded_until('[ -e "$dir/release" ]')
 LOG_CLEARED = '[ "$(cat .pydantic-ai-harness/shell/*/log_clears 2> /dev/null | wc -c)" -ge 2 ]'
 
 
@@ -233,7 +235,7 @@ class _WatcherTrapsLate(LocalWorkspaceBackend):
             sh, flag, script, *arguments = command
             late = script.replace(
                 'watch_logs() {\n  trap',
-                'watch_logs() {\n  until [ -e "$dir/watch.stop" ]; do sleep 0.01; done\n  trap',
+                f'watch_logs() {{\n  {WAIT_WATCH_STOP}\n  trap',
             )
             assert late != script
             command = [sh, flag, late, *arguments]
@@ -258,7 +260,7 @@ class _HeldAtWatcherFork(LocalWorkspaceBackend):
         sh, flag, script, *arguments = command
         held = script.replace(
             'watch_logs "$6" "$7" &',
-            ': > "$dir/forking"; until [ -e "$dir/release" ]; do sleep 0.01; done; watch_logs "$6" "$7" &',
+            f': > "$dir/forking"; {WAIT_RELEASE}; watch_logs "$6" "$7" &',
         )
         assert held != script
         return await super().run([sh, flag, held, *arguments], shell=shell, env=env, timeout=timeout)

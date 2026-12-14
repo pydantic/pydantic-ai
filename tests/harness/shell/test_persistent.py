@@ -42,6 +42,7 @@ from pydantic_ai_harness.shell._jobs import Job
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tool, call_tools, scripted_model
+from ._context import bounded_until
 
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
@@ -510,9 +511,10 @@ class TestShellTool:
         # The command removes the job directory once the launcher and the log watcher have written their last files
         # there (`handle`, `watch.trapped`): one that lands in the middle of the `rm` keeps the directory. Reads of the
         # job's files wait until it's gone.
+        wait_for_job_files = bounded_until('[ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]')
         command = (
             'for job in .pydantic-ai-harness/shell/*; do'
-            ' until [ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]; do sleep 0.01; done;'
+            f' {wait_for_job_files};'
             ' done; rm -rf .pydantic-ai-harness/shell/*; sleep 0.3'
         )
         output = await call_tool(
