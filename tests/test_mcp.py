@@ -1437,10 +1437,10 @@ class TestMCPToolsetIntegration:
             return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=1, output_tokens=40))
 
         def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            usage = RequestUsage(input_tokens=1, output_tokens=1)
-            if len(messages) == 1:
-                return ModelResponse(parts=[ToolCallPart('sample_despite_errors', {})], usage=usage)
-            return ModelResponse(parts=[TextPart('done')], usage=usage)
+            # The output token limit stops the run before its second request.
+            return ModelResponse(
+                parts=[ToolCallPart('sample_despite_errors', {})], usage=RequestUsage(input_tokens=1, output_tokens=1)
+            )
 
         # Only a legacy session lets the server send a request in the middle of a tool call.
         toolset = MCPToolset(make_legacy_client(server))
