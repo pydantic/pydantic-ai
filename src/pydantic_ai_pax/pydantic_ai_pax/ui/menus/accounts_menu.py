@@ -222,7 +222,7 @@ async def open_accounts_menu(
     *,
     login: Login,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     usage: Callable[[Account], UsageFetch | None] = lambda _: None,
     runners: Runners = TERMINAL,
     listed: Sequence[AccountSettings] = (),
@@ -258,7 +258,7 @@ async def _run_menu(
     *,
     login: Login,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     runners: Runners,
     listed: Sequence[AccountSettings],
     load_usage: Callable[[list[Account]], None],
@@ -295,7 +295,7 @@ async def _sign_out(
     leaving: Account,
     *,
     dialogs: Dialogs,
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     messages: list[str],
 ) -> None:
     """Sign out of `leaving` once the user confirms, and drop its cached provider."""
@@ -303,7 +303,7 @@ async def _sign_out(
     await menu.usage.stop(leaving.login)
     menu.notice = await sign_out_account(store, leaving, dialogs) or None
     if menu.notice is not None:
-        forget(leaving.login)
+        await forget(leaving.login)
         messages.append(menu.notice)
 
 
@@ -533,7 +533,7 @@ async def _change(
     key: str,
     store: SettingsStore,
     sign_in: SignIn,
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     plugins: Callable[[], Mapping[str, PluginLogin]],
     listed: Sequence[AccountSettings],
 ) -> list[str]:
@@ -561,7 +561,7 @@ async def _change(
         case 'sign-out':
             message = await sign_out_account(store, item, dialogs)
             if message:
-                forget(item.login)
+                await forget(item.login)
         case _:
             message = ''
     return [message] if message else []
@@ -572,7 +572,7 @@ def accounts_settings_menu(
     *,
     sign_in: SignIn,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     listed: Sequence[AccountSettings] = (),
 ) -> SettingsMenu:
     """`/accounts` as a declared menu: a row per account to sign in, rename, reorder, or sign out, and one to add one.

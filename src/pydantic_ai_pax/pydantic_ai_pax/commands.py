@@ -291,14 +291,16 @@ class Commands(Completer):
 
     def runs_ahead(self, text: str) -> bool:
         """Whether `text` names an available `ahead` command, which queues before prompts."""
-        command = self.get(text.split(maxsplit=1)[0][1:]) if is_command_input(text) else None
+        command = self._named(text)
         return command is not None and command.ahead
 
     def runs_live(self, text: str) -> bool:
         """Whether `text` names an available command that keeps the editor live while it runs."""
-        parts = text.removeprefix('/').split(maxsplit=1)
-        command = self._commands.get(parts[0]) if parts else None
-        return command is not None and command.live and command.available()
+        command = self._named(text)
+        return command is not None and command.live
+
+    def _named(self, text: str) -> Command | None:
+        return self.get(text.split(maxsplit=1)[0][1:]) if is_command_input(text) else None
 
     async def execute_async(self, text: str) -> str:
         """Await asynchronous plugin commands without blocking the event loop.
@@ -467,6 +469,12 @@ PLUGINS_USAGE = (
     'Usage: plugins list|add ID MODULE[:ATTR] [JSON]|enable ID|disable ID|remove ID'
     '\nGit repositories can be installed only inside a Pax session: /plugins add GIT_URL'
 )
+"""Unused by Pax, which shows `SESSION_PLUGINS_USAGE`; kept unchanged for code that imports it."""
+SESSION_PLUGINS_USAGE = (
+    'Usage: /plugins [list|add GIT_URL|add ID MODULE[:ATTR] [JSON]|enable ID|disable ID|remove ID|reload ID'
+    '|configure ID]'
+)
+"""The `/plugins` usage a session shows for a bad command."""
 _SHELL_PLUGINS_USAGE = (
     'Usage: plugins list\nAdd, enable, disable, or remove plugins with /plugins inside a Pax session.'
 )
@@ -475,7 +483,7 @@ _SHELL_PLUGINS_USAGE = (
 def added_plugin(args: list[str]) -> PluginSettings:
     """The declaration `/plugins add ID MODULE[:ATTR] [JSON]` describes, without saving it."""
     if len(args) not in (3, 4) or args[0] != 'add':
-        raise ValueError(PLUGINS_USAGE)
+        raise ValueError(SESSION_PLUGINS_USAGE)
     settings = TypeAdapter(dict[str, JsonValue]).validate_json(args[3]) if len(args) == 4 else {}
     return PluginSettings(id=args[1], factory=args[2], settings=settings)
 
