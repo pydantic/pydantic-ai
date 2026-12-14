@@ -95,7 +95,7 @@ function image(base: string, id: string): Promise<string> {
   let found = images.get(id)
   if (found) images.delete(id)
   else {
-    const fetched: Promise<string> = fetch(`${base}/images/${encodeURIComponent(id)}`, { headers: { 'x-clai-token': token } })
+    found = fetch(`${base}/images/${encodeURIComponent(id)}`, { headers: { 'x-clai-token': token } })
       .then(async (response) => {
         if (!response.ok) throw new ApiError(response.statusText, response.status)
         const blob = await response.blob()
@@ -108,10 +108,9 @@ function image(base: string, id: string): Promise<string> {
       })
       // A failure is not kept, so another session, or a later try, can still find the image.
       .catch((error: unknown) => {
-        if (images.get(id) === fetched) images.delete(id)
+        images.delete(id)
         throw error
       })
-    found = fetched
   }
   images.set(id, found)
   if (images.size > MAX_IMAGES) images.delete(images.keys().next().value!)

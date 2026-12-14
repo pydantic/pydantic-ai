@@ -2385,12 +2385,12 @@ async def test_prompt_recall_preserves_saved_draft_until_edited(page: Page, web_
     await expect(composer).to_have_value(f'{anchor} edited')
 
 
-async def _attach_images(page: Page, count: int) -> None:
-    """Drop `count` distinct PNGs on the composer and wait for their previews."""
+async def _attach_images(page: Page, count: int, first: int = 0) -> None:
+    """Drop `count` distinct PNGs, from the `first`th, on the composer and wait for their previews."""
     await page.get_by_role('combobox', name='Message Pax').evaluate(
-        """async (area, count) => {
+        """async (area, [first, count]) => {
             const transfer = new DataTransfer();
-            for (let i = 0; i < count; i++) {
+            for (let i = first; i < first + count; i++) {
                 const canvas = new OffscreenCanvas(4, 4);
                 const context = canvas.getContext('2d');
                 context.fillStyle = `rgb(${i}, 0, 0)`;
@@ -2400,7 +2400,7 @@ async def _attach_images(page: Page, count: int) -> None:
             }
             area.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
         }""",
-        count,
+        [first, count],
     )
     await expect(page.get_by_role('button', name=re.compile(r'^Remove red-'))).to_have_count(count)
 
@@ -2426,22 +2426,39 @@ async def test_attached_images_close_their_bitmaps(page: Page, web_ui: WebUI) ->
 
 
 async def test_fetched_prompt_images_are_cached_within_a_bound(page: Page, web_ui: WebUI) -> None:
-    """The page keeps only the most recently shown prompt images, fetching an evicted one again."""
+    """The page keeps the 32 most recently shown prompt images, fetching an evicted one again."""
     fetched: list[str] = []
-    page.on('request', lambda request: fetched.append(request.url) if '/images/' in request.url else None)
+    page.on(
+        'request', lambda request: fetched.append(request.url.rsplit('/', 1)[-1]) if '/images/' in request.url else None
+    )
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     await _open_draft_session(page, 'Browser Beta')
     composer = page.get_by_role('combobox', name='Message Pax')
-    shown = page.locator('.user-images').last.locator('img')
-    await _attach_images(page, 33)
-    await composer.press('Enter')
-    await expect(shown).to_have_count(33)
-    assert len(fetched) == 33
-    await _attach_images(page, 33)
-    await composer.press('Enter')
-    await expect(page.locator('.user-images')).to_have_count(2)
-    await expect(shown).to_have_count(33)
-    assert len(fetched) > 33
+    prompts = page.locator('.user-images')
+    sent = await prompts.count()
+
+    async def show(first: int, count: int) -> list[str]:
+        """Send images `first` onwards, and the IDs this fetched."""
+        nonlocal sent
+        before = len(fetched)
+        await _attach_images(page, count, first)
+        await composer.press('Enter')
+        sent += 1
+        await expect(prompts).to_have_count(sent)
+        await expect(prompts.last.locator('img')).to_have_count(count)
+        return fetched[before:]
+
+    older = await show(0, 16)
+    newer = await show(16, 16)
+    assert len(set(older + newer)) == 32
+    # Showing the older half again fetches nothing, and makes the newer half the least recently shown.
+    assert await show(0, 16) == []
+    assert len(await show(32, 1)) == 1
+    assert await show(0, 16) == []
+    # Only images of the newer half were pushed out.
+    evicted = await show(16, 16)
+    assert evicted
+    assert set(evicted) <= set(newer)
 
 
 async def test_deleting_a_session_drops_its_unsent_draft_and_images(page: Page, web_ui: WebUI) -> None:
