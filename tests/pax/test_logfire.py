@@ -53,6 +53,7 @@ from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus import dialogs
+from pydantic_ai_pax.ui.telemetry import ContentFreeTracerProvider
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.menu_script import Script, pick, typed
 
@@ -431,6 +432,15 @@ async def test_httpx_span_keeps_a_rejected_header_value_only_with_content(
     assert ('malformedVALUE9f3a2b' in (failed.status.description or '')) is content
     assert (failed.attributes or {})['logfire.level_num'] == 17
     assert ('malformedVALUE9f3a2b' in json.dumps([dict(event.attributes or {}) for event in events])) is content
+
+
+def test_content_free_tracer_starts_a_plain_span_unchanged() -> None:
+    """Only a context-managed span takes over exception recording; `start_span` goes straight to the wrapped tracer."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ContentFreeTracerProvider(provider).get_tracer('plain').start_span('plain-span').end()
+    assert [span.name for span in exporter.get_finished_spans()] == ['plain-span']
 
 
 async def test_httpx_moves_to_remaining_plugin_on_unload(recorder: Recorder, monkeypatch: pytest.MonkeyPatch) -> None:
