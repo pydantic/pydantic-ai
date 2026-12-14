@@ -135,6 +135,7 @@ from ._context_size import (
     mark_compacted_size,
     mark_compaction_kept_responses,
     mark_context_input_tokens,
+    unmark_compacted_size,
 )
 from ._conversation_marks import stored_boundary
 from ._deferred_capabilities import (
@@ -1059,7 +1060,7 @@ class _AttemptCompaction:
     billed: _messages.ModelResponse | None = None
     """The record the compaction's usage was committed with, at the provider boundary."""
     size: tuple[_messages.ModelRequest, int, int] | None = None
-    """The compacted size to record on the compacted history's last request once it's committed: see `_compacted_size`."""
+    """The compacted size recorded on the compacted history's last request, removed if the attempt is discarded."""
 
     def commit(self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
         """Replace the run's history with the compacted one, now that a response to it is kept."""
@@ -1075,8 +1076,6 @@ class _AttemptCompaction:
         removed = compacted - len(self.committed)
         # In place: `capture_run_messages` and every `RunContext` of the run hold this list.
         history[:] = [*self.committed, *history[compacted:]]
-        if self.size is not None:
-            self._mark_size(*self.size)
         # Located again where the part now is in the run's history, so the record can't disagree with it.
         position = _part_position(history, self.record.part)
         self.record.part_message_index, self.record.part_index = position
@@ -1095,16 +1094,12 @@ class _AttemptCompaction:
         _refresh_loaded_capability_ids(ctx)
         _refresh_discovered_tool_names(ctx)
 
-    def _mark_size(self, request: _messages.ModelRequest, prefix: int, responses: int) -> None:
-        """Record the compacted size on the committed request, and on the copy of it that was sent, so they stay equal."""
-        mark_compacted_size(request, prefix, responses)
-        if self.sent and isinstance(sent := self.sent[-1], _messages.ModelRequest) and sent is not request:
-            sent.metadata = request.metadata
-
     def discard(self, request_context: ModelRequestContext) -> None:
         """Count the discarded compaction's usage like that of a response a hook rejected to make another attempt."""
         if self.billed is not None:
             request_context._usage_response_ledger.rejected.append(self.billed)  # pyright: ignore[reportPrivateUsage]
+        if self.size is not None:
+            unmark_compacted_size(self.size[0])
         self.result = self.committed = self.sent = self.record = self.billed = self.error = self.size = None
 
     def restore(self, request_context: ModelRequestContext, prepared: _PreparedAttempt) -> None:
@@ -1147,6 +1142,8 @@ class _AttemptCompaction:
         self.error = other.error
         self.billed = other.billed
         self.size = other.size
+        if self.size is not None:
+            mark_compacted_size(*self.size)
 
 
 _OverflowRetry: TypeAlias = Callable[[exceptions.ModelContextWindowExceededError], Awaitable[bool]]
@@ -1279,7 +1276,7 @@ async def _compacted_size(
 ) -> tuple[_messages.ModelRequest, int, int] | None:
     """The request a compaction ends with, the leading messages it kept unchanged and the responses it left, to record.
 
-    `None` when the compaction isn't sent or isn't recorded. The attempt writes it once the compaction is committed.
+    `None` when the compaction isn't sent or isn't recorded.
     A conversation store keeps the messages the compaction replaced, so a reloaded history can hold more than the
     compacted request sent: the size estimate finds them with this. Only for a part in a request: a provider trims
     the history before a part in a response itself, so a reload sends no more than the compaction left. A durable run
@@ -5415,6 +5412,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             position.message_index,
             sends=not ctx.deps.compaction_only,
         )
+        if compaction.size is not None:
+            # Before it's sent, so the sent request and the history agree; a discarded attempt removes it again.
+            mark_compacted_size(*compaction.size)
         compaction.record = record = _messages.CompactionRecord(
             part=result.part,
             handler=result.handler,
