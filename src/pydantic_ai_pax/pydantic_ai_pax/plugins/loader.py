@@ -1220,7 +1220,7 @@ class SessionPlugins(Generic[DepsT]):
         """The loaded plugin, its menu held open for the block; afterwards it loads again if its saved settings changed.
 
         That reload takes the change lock unless `locked` says the caller holds it, and is skipped once another
-        session has disabled or removed the plugin.
+        session has disabled, removed or included the plugin.
         """
         entry = self._entry(name)
         _check_not_included(entry)
@@ -1322,7 +1322,8 @@ class SessionPlugins(Generic[DepsT]):
                 except PluginSettingsError:
                     raise  # Nothing saved: the other sessions keep what they have.
                 except Exception:
-                    await self._process.follow(name, origin=self, again=True)
+                    if name not in staged:  # Saved before failing, so the other sessions load it too.
+                        await self._process.follow(name, origin=self, again=True)
                     raise
                 await self._process.follow(name, origin=self, again=True)
             finally:

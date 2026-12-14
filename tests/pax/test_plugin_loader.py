@@ -2499,14 +2499,16 @@ async def test_a_process_plugin_whose_command_a_session_has_fails_only_there(tmp
 
 
 async def test_an_add_whose_unload_fails_stages_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An add that fails before loading leaves nothing staged or saved.
+    """An add that fails before loading leaves nothing staged or saved, and the other sessions keep theirs.
 
     Not a VCR test: loading plugins makes no model request.
     """
-    harness = Harness(
+    harness, other = two_sessions(
         tmp_path, builtin=(PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu'),)
     )
     await harness.loader.load_all()
+    await other.loader.load_all()
+    [before] = other.loader.entries()
 
     async def unload(name: str, *, reason: str = 'exit') -> None:
         raise RuntimeError('unload failed')
@@ -2516,3 +2518,5 @@ async def test_an_add_whose_unload_fails_stages_nothing(tmp_path: Path, monkeypa
         await harness.loader.command(['add', 'ask_user', 'pydantic_ai_pax.builtin_plugins.ask_user_menu'])
     assert harness.loader.process.staged == {}
     assert harness.store.plugins() == []
+    [after] = other.loader.entries()
+    assert after.loaded is not None and after.loaded is before.loaded
