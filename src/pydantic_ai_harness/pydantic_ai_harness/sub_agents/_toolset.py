@@ -377,7 +377,7 @@ _DELEGATE_TOOL_KEY = 'pydantic_ai_harness.sub_agents.delegate_tool'
 calls under a `PrefixTools` prefix."""
 
 _NOT_STARTED_KEY = 'pydantic_ai_harness.sub_agents.not_started'
-"""The `ToolReturn.metadata` key that marks a delegate call that never started, for `SubAgents` to refund and unwrap.
+"""The `ToolReturn.metadata` key marking a delegate call that never started, for `BudgetRefusals` to refund and unwrap.
 
 Its value is `'retry'` for a refusal the tool raised as a `ModelRetry`, or `'reply'` for one it returned. It travels in
 the call's result, so a durable engine records it, and a replay that returns the recorded result refunds the same way."""
@@ -480,6 +480,10 @@ class BudgetRefusals(WrapperToolset[AgentDepsT]):
     `SubAgents` wraps the agent's toolset in it, outside the delegate tool's durable unit, so a refused call never runs
     that unit, while it is still an ordinary tool result: the run's usage counts it, and every capability's hooks see
     it, as for a call the tool itself answers.
+
+    It also unwraps a delegate call's result that `SubAgentToolset.call_tool` marked as never started, refunding the
+    call's charge: a refusal the tool raised as a `ModelRetry` is raised again here, inside the tool call, so the run
+    counts the retry and every capability's `on_tool_execute_error` sees it run out, as when nothing wraps the tool.
     """
 
     async def call_tool(
@@ -491,7 +495,15 @@ class BudgetRefusals(WrapperToolset[AgentDepsT]):
                     charge.telemetry, agent_name=charge.agent_name, record=None, outcome='max_calls', model=None
                 )
             return charge.exhausted
-        return await super().call_tool(name, tool_args, ctx, tool)
+        result = await super().call_tool(name, tool_args, ctx, tool)
+        if (refusal := _refusal(result)) is None:
+            return result
+        if charge is not None and charge.tool_call_id == ctx.tool_call_id:
+            charge.refund()
+        message, retry = refusal
+        if retry:
+            raise ModelRetry(message)
+        return message
 
 
 def _defers_child_calls(exc: ApprovalRequired) -> bool:
@@ -845,7 +857,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     'use the `SubAgents` capability, or pass a dict to count in.'
                 )
         # `SubAgents` counts in its per-run instance instead, with `charge_delegation`, and passes no `call_counts`. The
-        # delegate tool then marks a call that never started in its result, which `_run_charged` refunds and unwraps.
+        # delegate tool then marks a call that never started in its result, which `BudgetRefusals` refunds and unwraps.
         self._charged_by_capability = _charged_by_capability
         # A delegation to the running agent runs the child on the same durable agent, so with `include_self`,
         # `delegate_task` runs outside a durable unit, in the workflow, where the child's model requests and tools
@@ -947,7 +959,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
-        """Call a tool, marking the result of a delegate call that never started, for `SubAgents` to refund and unwrap.
+        """Call a tool, marking the result of a delegate call that never started, for `BudgetRefusals` to unwrap.
 
         A refusal the tool raises as a `ModelRetry` before the delegation starts comes back as a marked `ToolReturn`
         too. This runs in the tool's durable unit, if it has one, so the mark is part of the result the engine records.
@@ -985,15 +997,15 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         menu, costs nothing.
 
         A charged delegation that never started gives its slot back: one another capability skipped, deferred or held for
-        approval, and one the tool refused or a listener vetoed. That's decided from what the call returns or raises,
-        which a durable engine records, so a replay refunds the same calls as the original run.
+        approval, and, through `BudgetRefusals`, one the tool refused or a listener vetoed. That's decided from what the
+        call returns or raises, which a durable engine records, so a replay refunds the same calls as the original run.
         """
         if not self._is_delegate_call(call, tool_def, args):
             return await handler()
         charge = self._charge_for(ctx, call, args, counts)
         token = _charge.set(charge)
         try:
-            result = await handler()
+            return await handler()
         except SkipToolExecution:
             charge.refund()
             raise
@@ -1006,13 +1018,6 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             raise
         finally:
             _charge.reset(token)
-        if (refusal := _refusal(result)) is None:
-            return result
-        charge.refund()
-        message, retry = refusal
-        if retry:
-            raise ModelRetry(message)
-        return message
 
     def _is_delegate_call(self, call: ToolCallPart, tool_def: ToolDefinition, args: Mapping[str, Any]) -> bool:
         """Whether `call` is to this toolset's delegate tool.

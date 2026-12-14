@@ -28,6 +28,7 @@ from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelRetry,
     SkipToolExecution,
+    ToolFailed,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
     UserError,
@@ -1429,6 +1430,68 @@ steer: decide\
             assert exhausted in returns[1]
         # The third call is refused over budget before it reaches the tool's unit, on the replay as in the original.
         assert replay.replayed == ['c0', 'c1']
+
+    async def test_a_refused_delegation_retries_as_the_bare_tool_does(self) -> None:
+        """A refusal the delegate tool raises reaches the run as the tool's own `ModelRetry`, despite the charge.
+
+        Each refusal counts against `tool_retries` and isn't a tool call in the run's usage, and the one that runs out
+        reaches every capability's `on_tool_execute_error`, as when the toolset is registered without `SubAgents`.
+        """
+
+        @dataclass
+        class ReportExhausted(AbstractCapability[object]):
+            """Return the last refusal as a failed tool result once the retries run out, as Pax's coder does."""
+
+            async def on_tool_execute_error(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                error: Exception,
+            ) -> Any:
+                assert isinstance(error, UnexpectedModelBehavior) and isinstance(error.__cause__, ModelRetry)
+                raise ToolFailed(f'gave up: {error.__cause__.message}') from error
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) and part.outcome == 'failed' for part in messages[-1].parts):
+                return ModelResponse(parts=[TextPart('all done')])
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'ghost', 'task': 't'})])
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        with_capability: Agent[object, str] = Agent(
+            FunctionModel(parent_fn),
+            capabilities=[
+                SubAgents(agents=[SubAgent(worker, max_calls=1)], tool_retries=2, agent_folders=None),
+                ReportExhausted(),
+            ],
+        )
+        bare_toolset: SubAgentToolset[object] = SubAgentToolset(
+            agents={'worker': SubAgent(worker)},
+            forward_usage=True,
+            inherit_tools=False,
+            shared_capabilities=[],
+            event_stream_handler=None,
+            tool_name='delegate_task',
+            tool_retries=2,
+            contain_errors=False,
+        )
+        bare: Agent[object, str] = Agent(
+            FunctionModel(parent_fn), toolsets=[bare_toolset], capabilities=[ReportExhausted()]
+        )
+
+        unknown = "Unknown sub-agent 'ghost'. Available sub-agents: worker."
+        for agent in (with_capability, bare):
+            result = await agent.run('go')
+            outcomes = [
+                (part.outcome, part.content)
+                for message in result.all_messages()
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+            assert outcomes == [('retried', unknown), ('retried', unknown), ('failed', f'gave up: {unknown}')]
+            assert result.usage.tool_calls == 0
 
     @pytest.mark.parametrize('skip_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
     async def test_a_delegation_another_capability_skips_does_not_use_a_max_calls_slot(

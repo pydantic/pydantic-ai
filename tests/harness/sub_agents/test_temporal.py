@@ -619,8 +619,9 @@ async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> Non
                 )
             )
     refused = '{"error":"`working_directory` requires `SubAgents(workspace_resolver=...)`."}'
-    # The usage counts the call refused over budget, as when the tool refused it in its activity.
-    assert outputs == [f'{refused} | from the worker | {exhausted} (3 tool calls)'] * 2
+    # The usage counts the call refused over budget, as when the tool refused it in its activity, but not the one the
+    # tool refused with a retry, as for any tool that raises `ModelRetry`.
+    assert outputs == [f'{refused} | from the worker | {exhausted} (2 tool calls)'] * 2
     assert budgeted_sub_agents._calls == {}  # pyright: ignore[reportPrivateUsage]
 
     history = await client.get_workflow_handle('test_subagents_temporal_max_calls_2').fetch_history()
@@ -684,7 +685,7 @@ async def test_max_calls_refuses_in_workflow_code_behind_a_patch(
         "choose the next action; do not delegate to 'worker' again."
     )
     refused = '{"error":"`working_directory` requires `SubAgents(workspace_resolver=...)`."}'
-    assert output == f'{refused} | from the worker | {exhausted if patched else "from the worker"} (3 tool calls)'
+    assert output == f'{refused} | from the worker | {exhausted if patched else "from the worker"} (2 tool calls)'
 
     history = await handle.fetch_history()
     delegations = [
