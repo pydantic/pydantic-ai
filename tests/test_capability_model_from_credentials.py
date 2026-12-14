@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import (
     ModelFallback,
     ModelFromCredentials,
     ResolveModelId,
+    SelectModel,
 )
 from pydantic_ai.exceptions import ModelAPIError, ModelRateLimitError, UserError
 from pydantic_ai.models import KnownModelName, known_model_names
@@ -206,6 +207,12 @@ async def test_explicit_run_model_without_credentials():
         assert answered_by(await agent.run('x', model=FunctionModel(_answer, model_name='run'))) == ['run']
         with pytest.raises(UserError, match='No model has credentials available'):
             await agent.run('x')
+
+
+async def test_another_capability_model_outranks_it_without_credentials():
+    selected = FunctionModel(_answer, model_name='selected')
+    agent = Agent(capabilities=[SelectModel(lambda ctx: selected), ModelFromCredentials()])
+    assert answered_by(await agent.run('x')) == ['selected']
 
 
 async def test_explicit_run_model_falls_back_to_usable_candidates(monkeypatch: pytest.MonkeyPatch):

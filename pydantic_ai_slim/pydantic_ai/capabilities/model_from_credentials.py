@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
 from pydantic_ai._fallback import SPEC_FALLBACK_ERRORS, FallbackOn, SpecFallbackError, spec_exception_types, spec_list
 from pydantic_ai._utils import replace_no_init
@@ -14,7 +14,7 @@ from pydantic_ai.exceptions import (
     OutputTokenLimitExceeded,
     UserError,
 )
-from pydantic_ai.models import KnownModelName, Model, parse_model_id
+from pydantic_ai.models import KnownModelName, Model, ModelSelectionContext, parse_model_id
 from pydantic_ai.providers import gateway, infer_provider_class
 from pydantic_ai.tools import AgentDepsT, RunContext
 
@@ -168,8 +168,10 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
     def get_model(self) -> AgentModel[AgentDepsT] | None:
         if not self._supplies_model or self._checked:
             return super().get_model()
-        # The run's first model is picked before `for_run`, so the environment is read here too.
-        return self._usable_models()[0]
+        # The run's first model is picked before `for_run`, so the environment is read here too. With nothing usable,
+        # a selector raises only if the run picks it, so a model from the run or another capability still serves.
+        usable = self._usable()
+        return usable[0] if usable else self._no_usable_model
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Return a copy for the run whose models are the candidates usable now."""
@@ -209,19 +211,17 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
     def _usable(self) -> list[Model | KnownModelName | str]:
         return [model for model in self.models if self._is_usable(model)]
 
-    def _usable_models(self) -> list[Model | KnownModelName | str]:
-        usable = self._usable()
-        if not usable:
-            checked = ', '.join(
-                f'`{model}` ({self._describe_env_vars(self._credentials(model)[0])})'
-                for model in self.models
-                if isinstance(model, str)
-            )
-            raise UserError(
-                f'No model has credentials available: checked {checked}. '
-                'Set one of these environment variables, or give the agent a model.'
-            )
-        return usable
+    def _no_usable_model(self, ctx: ModelSelectionContext[AgentDepsT]) -> NoReturn:
+        """Stand in for the run's model when nothing is usable, raising when the run would use it."""
+        checked = ', '.join(
+            f'`{model}` ({self._describe_env_vars(self._credentials(model)[0])})'
+            for model in self.models
+            if isinstance(model, str)
+        )
+        raise UserError(
+            f'No model has credentials available: checked {checked}. '
+            'Set one of these environment variables, or give the agent a model.'
+        )
 
     @staticmethod
     def _describe_env_vars(env_vars: tuple[str, ...] | None) -> str:
