@@ -78,14 +78,12 @@ def make_host() -> PluginHost[None]:
     return PluginHost(name='herdr', console=Console(file=io.StringIO(), force_terminal=True), settings={})
 
 
-@pytest.mark.parametrize('missing', ['HERDR_ENV', 'HERDR_SOCKET_PATH', 'HERDR_PANE_ID', 'windows', 'terminal'])
+@pytest.mark.parametrize('missing', ['HERDR_ENV', 'HERDR_SOCKET_PATH', 'HERDR_PANE_ID', 'windows'])
 async def test_inactive(missing: str, recorded: RecordingClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Outside herdr, on Windows, or in a session without a terminal, such as one the browser runs."""
+    """Outside herdr or on Windows."""
     host = make_host()
     if missing == 'windows':
         monkeypatch.setattr(herdr.sys, 'platform', 'win32')
-    elif missing == 'terminal':
-        host = PluginHost(name='herdr', console=Console(file=io.StringIO()), settings={})
     else:
         monkeypatch.delenv(missing)
     loaded = load_plugin(herdr.HerdrPlugin, host)
@@ -798,3 +796,47 @@ async def test_cancelled_approval_returns_idle(recorded: RecordingClient) -> Non
     assert recorded.reports[-1] == ('pane.report_agent', {'state': 'idle', 'message': 'ready'})
     await loaded.dispatch(SessionEnd(reason='exit'))
     assert recorded.closed
+
+
+class Screen(io.StringIO):
+    """Output that is the terminal only while `shown`, as a session's console is once the terminal shows it."""
+
+    shown = False
+
+    def isatty(self) -> bool:
+        return self.shown
+
+
+async def test_the_client_starts_with_the_session(recorded: RecordingClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[dict[str, object]] = []
+
+    def create(**kwargs: object) -> RecordingClient:
+        started.append(kwargs)
+        return recorded
+
+    monkeypatch.setattr(herdr, 'HerdrClient', create)
+    loaded = load_plugin(herdr.HerdrPlugin, make_host())
+    assert started == []
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
+    assert started == [{'socket_path': '/unused', 'pane_id': 'w1:p1', 'tab_id': None}]
+    await loaded.dispatch(SessionEnd(reason='exit'))
+    assert recorded.closed
+
+
+async def test_only_a_session_the_terminal_shows_reports(recorded: RecordingClient) -> None:
+    """A session the browser opened reports nothing until the terminal shows it, and stops once it shows another."""
+    hidden = load_plugin(herdr.HerdrPlugin, PluginHost(name='herdr', console=Console(file=Screen()), settings={}))
+    await hidden.dispatch(SessionStart(agent=Agent(TestModel())))
+    await hidden.dispatch(SessionEnd(reason='exit'))
+    assert recorded.reports == [] and not recorded.closed, 'never shown, so it never connected'
+    screen = Screen()
+    loaded = load_plugin(herdr.HerdrPlugin, PluginHost(name='herdr', console=Console(file=screen), settings={}))
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
+    assert recorded.reports == []
+    screen.shown = True
+    await loaded.dispatch(TurnStart(text='hello'))
+    assert [method for method, _ in recorded.reports] == ['pane.report_metadata']
+    screen.shown = False
+    await loaded.dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert len(recorded.reports) == 1
+    await loaded.dispatch(SessionEnd(reason='exit'))

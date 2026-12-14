@@ -3,7 +3,9 @@
 import io
 import os
 import queue
+import signal
 import subprocess
+import sys
 import time
 import webbrowser
 from collections.abc import Callable
@@ -22,11 +24,11 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.github import GITHUB_MCP_URL, GitHub
 from pydantic_ai_pax import DEFAULT_PLUGINS
-from pydantic_ai_pax.builtin_plugins.github import SETUP
+from pydantic_ai_pax.builtin_plugins.github import SETUP, GitHubSource
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.gh_cli import INSTALL, GhLogin, GhToken, gh_command, gh_host, gh_token, gh_user, start_login
-from pydantic_ai_pax.plugins import SessionStart
+from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.ui.menus import dialogs
 from tests.pax.conftest import FakeGh
@@ -377,3 +379,42 @@ async def test_a_stalled_check_after_sign_in_is_reported(
         'gh auth token did not answer within 0.5 seconds.',
     ]
     assert shell.login() == 'key'
+
+
+def test_finishing_does_not_wait_for_a_child_holding_gh_output(fake_gh: FakeGh) -> None:
+    fake_gh.next_login('daemon')
+    login = start_login('github.com')
+    assert isinstance(login, GhLogin)
+    try:
+        started = time.monotonic()
+        assert login.finish() == 'Signed in to GitHub as octocat.'
+        assert time.monotonic() - started < 10
+    finally:
+        os.kill(int((fake_gh.state / 'daemon').read_text()), signal.SIGTERM)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Windows has no SIGTERM to ignore')
+def test_cancelling_kills_a_gh_that_ignores_terminate(monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh) -> None:
+    monkeypatch.setattr('pydantic_ai_pax.gh_cli.STOP_TIMEOUT', 0.5)
+    fake_gh.next_login('stubborn')
+    login = start_login('github.com')
+    assert isinstance(login, GhLogin)
+    started = time.monotonic()
+    login.cancel()
+    assert time.monotonic() - started < 10
+    assert login.process.returncode == -signal.SIGKILL
+
+
+def test_menu_rows_ask_gh_once_until_the_settings_are_saved(fake_gh: FakeGh) -> None:
+    source = GitHubSource(PluginHost[None](name='github', console=Console(file=io.StringIO()), settings={}))
+
+    def asked() -> int:
+        return sum(call.startswith('auth token') for call in fake_gh.calls())
+
+    for _ in range(3):
+        assert source.rows()[0].note == 'no token'
+    assert asked() == 1
+    fake_gh.sign_in()
+    source.save(source.settings)
+    assert source.rows()[0].note == ''
+    assert asked() == 2
