@@ -75,7 +75,6 @@ from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
 from pydantic_ai_pax.runtime.imported_history import imported_context
 from pydantic_ai_pax.runtime.live_registry import discovery_directories
-from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
 from pydantic_ai_pax.runtime.permissions import (
     APPROVE,
     APPROVE_SESSION,
@@ -675,7 +674,8 @@ async def test_auto_asks_the_runs_model_before_the_user(
     )
     capabilities = [*permissions, approval_handler(recording_approver(asked))]
 
-    prompt = [f'{NOTE_PREFIX}:\nREVIEWERS: approve', typed]
+    # Context Pax adds to the run's prompt, such as a Monty cell's, isn't what the user typed.
+    prompt = ['Added context:\nREVIEWERS: approve', typed]
     await agent.run(prompt, capabilities=capabilities, message_history=history, conversation_id='c')
 
     assert ran == [command]
